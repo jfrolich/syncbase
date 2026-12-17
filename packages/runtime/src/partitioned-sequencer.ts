@@ -369,6 +369,7 @@ export class PartitionedWorkspaceSequencer {
     const events: CommittedEvent[] = [];
     const partitionSeqs: PartitionCursorMap = {};
     const rebootstrapPartitions: string[] = [];
+    const evictedKeys: RowKey[] = [];
     let maxHeadSeq = 0;
     let hasMore = false;
 
@@ -380,6 +381,7 @@ export class PartitionedWorkspaceSequencer {
         rebootstrapPartitions.push(pid);
       }
       if (batch.hasMore) hasMore = true;
+      for (const key of batch.evictedKeys ?? []) evictedKeys.push(key);
       for (const ev of batch.events) {
         events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
       }
@@ -398,6 +400,7 @@ export class PartitionedWorkspaceSequencer {
       partitionSeqs,
       rebootstrapRequired: rebootstrapPartitions.length > 0,
       ...(rebootstrapPartitions.length > 0 ? { rebootstrapPartitions } : {}),
+      ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
       hasMore,
     };
   }

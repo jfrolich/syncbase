@@ -332,12 +332,12 @@ export function serializeWalPayload(
   syncGroups?: string[],
   removedSyncGroups?: string[],
 ): string {
-  if ((syncGroups && syncGroups.length > 0) || (removedSyncGroups && removedSyncGroups.length > 0)) {
+  if (syncGroups?.length || removedSyncGroups) {
     return JSON.stringify({
       __sbEv: 1,
       op: serializeOpValue(op),
       ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
-      ...(removedSyncGroups && removedSyncGroups.length > 0 ? { removedSyncGroups } : {}),
+      removedSyncGroups,
     });
   }
   return JSON.stringify(serializeOpValue(op));
@@ -357,7 +357,7 @@ export function deserializeWalPayload(json: string): {
       ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
         ? { syncGroups: raw.syncGroups }
         : {}),
-      ...(Array.isArray(raw.removedSyncGroups) && raw.removedSyncGroups.length > 0
+      ...(Array.isArray(raw.removedSyncGroups)
         ? { removedSyncGroups: raw.removedSyncGroups }
         : {}),
     };

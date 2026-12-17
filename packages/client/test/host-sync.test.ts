@@ -79,6 +79,23 @@ function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreRej
 }
 
 describe("host sync loop (RFC 0004 Phase 2b)", () => {
+  test("disposing a host during bootstrap never opens a late upstream socket", async () => {
+    const { host, transport, srv } = setup();
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    transport.fetchBootstrap = async groups => {
+      started.resolve();
+      await release.promise;
+      return srv.bootstrap(groups);
+    };
+    const connecting = host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    await started.promise;
+    host.host.dispose();
+    release.resolve();
+    await connecting;
+    expect(transport.calls.connect).toBe(0);
+  });
+
   test("a bootstrap of 500 rows with a 50-row view sends the tab the view's rows only", async () => {
     const { host, store, seen } = setup({ rows: 500 });
     const values: number[] = [];

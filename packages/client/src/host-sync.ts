@@ -962,6 +962,8 @@ export class HostSync {
   }
 
   private async openConnection(host: OpfsWorkerHost, transport: SyncTransport): Promise<void> {
+    // A tab may have disposed the host while its bootstrap was in flight.
+    if (this._disposed) return;
     const p = this.defaultParams();
     const pSeqs = host.partitionSeqs;
     const groups = this.groups(host);

@@ -39,6 +39,7 @@ export type BeforeWriteHook = (
 
 export interface RowEviction {
   key: RowKey;
+  /** Empty when the row used to be public. */
   removedFromGroups: string[];
   keptGroups: string[];
 }
@@ -251,7 +252,7 @@ export async function planCommit(
     // /sync/delta never leak Patch/Delete/CrdtUpdate ops that omitted syncGroups.
     const updatedRaw = view.getRawRow(opToApply.model, opToApply.id);
     const effectiveGroups =
-      updatedRaw && updatedRaw.syncGroups.length > 0
+      updatedRaw && (updatedRaw.syncGroups.length > 0 || !isRowDeleted(updatedRaw))
         ? [...updatedRaw.syncGroups]
         : prevRawRow && prevRawRow.syncGroups.length > 0
           ? [...prevRawRow.syncGroups]
@@ -266,10 +267,10 @@ export async function planCommit(
     //     its full live scalar + CRDT state on ev.op so newly-authorized online clients
     //     receive prior fields (like CRDT counters/docs) instead of a partial delta.
     const prevGroups = prevRawRow?.syncGroups ?? [];
-    if (prevGroups.length > 0) {
+    if (prevGroups.length > 0 || (currentRow && effectiveGroups.length > 0)) {
       const nextGroupSet = new Set(effectiveGroups);
       const removedFromGroups = prevGroups.filter((g) => !nextGroupSet.has(g));
-      if (removedFromGroups.length > 0) {
+      if (removedFromGroups.length > 0 || !prevGroups.length) {
         ev.removedSyncGroups = removedFromGroups;
         evictionsBySeq[seq] = [
           {
@@ -303,6 +304,10 @@ export async function planCommit(
         // (they were dropped from the event and the log when the command moved its own row).
         const own = opToApply;
         const others = own.op === "batch" ? own.ops.filter((o) => !(o.model === own.model && o.id === own.id)) : [];
+        // A put with no groups preserves the old groups on replicas that already held the row.
+        if (prevGroups.length && !effectiveGroups.length) {
+          others.push({ op: "patch", model: own.model, id: own.id, fields: {}, syncGroups: [] });
+        }
         opToApply =
           others.length === 0
             ? materialized

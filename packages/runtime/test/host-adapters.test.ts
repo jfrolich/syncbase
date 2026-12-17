@@ -196,7 +196,8 @@ describe("DoSqliteWalStore", () => {
     });
     // More rows than one multi-row INSERT may bind (33 WAL rows, 50 dedup rows).
     const many = Array.from({ length: 120 }, (_, i) => ev(4 + i, { coalescedClientEventIds: [`c-${4 + i}`, `co-${4 + i}`] }));
-    expect(await wal.append(0, 1, batch(1, [ev(1), ev(2), crdt]))).toBe("ok");
+    const restricted = ev(2, { syncGroups: ["team:a"], removedSyncGroups: [] });
+    expect(await wal.append(0, 1, batch(1, [ev(1), restricted, crdt]))).toBe("ok");
     expect(await wal.append(0, 2, batch(2, many))).toBe("ok");
 
     const recovered = await wal.recover(0, 0, 0);
@@ -205,6 +206,7 @@ describe("DoSqliteWalStore", () => {
     expect(recovered[0]!.lastSeq).toBe(123);
     expect(recovered[0]!.events).toHaveLength(123);
     // Binary payloads, sync groups and the partition survive the round trip.
+    expect(recovered[0]!.events[1]).toEqual({ ...restricted, partitionId: "p1" });
     expect(recovered[0]!.events[2]).toEqual({ ...crdt, partitionId: "p1" });
     expect(wal.readDedup()).toHaveLength(3 + 240);
     expect(wal.readDedup().find((d) => d.clientEventId === "co-50")?.seq).toBe(50);

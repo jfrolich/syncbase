@@ -24,7 +24,7 @@ import {
   DocumentCrdtCoalescer,
 } from "./crdt-coalescer.ts";
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
-import { eventForGroups } from "./pack.ts";
+import { DeltaFold, eventForGroups } from "./pack.ts";
 import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
 export interface SocketAttachment {
@@ -33,6 +33,8 @@ export interface SocketAttachment {
   clientId: string;
   userId: string;
   syncGroups: string[];
+  /** Server-granted workspace-wide reads, including groups created after the handshake. */
+  allSyncGroups?: boolean;
   subscriptions: number[];
   /** True when the client speaks compact `SBW1` binary WebSocket frames. */
   binary?: boolean;
@@ -627,7 +629,7 @@ export class WorkspaceFanout implements FanoutTarget {
           matching.push({ ...ev, syncGroups, op: stampScopeOp(ev.op, syncGroups) });
           continue;
         }
-        const shown = eventForGroups(ev, allowedGroups);
+        const shown = att.allSyncGroups ? ev : eventForGroups(ev, allowedGroups);
         if (!shown) continue;
         if (subSet.size > 0) {
           const hashes = eventSubHashes[ev.seq];
@@ -693,14 +695,14 @@ export class WorkspaceFanout implements FanoutTarget {
       }
 
       // Emit eviction frames for rows that moved out of this client's sync groups.
-      if (evictionsBySeq) {
+      if (evictionsBySeq && !att.allSyncGroups) {
         const evictedKeys: RowKey[] = [];
         let maxEvictSeq = 0;
         for (const ev of batch.events) {
           const evictions = evictionsBySeq[ev.seq];
           if (!evictions) continue;
           for (const item of evictions) {
-            const hadAccess = item.removedFromGroups.some((g) => allowedGroups.has(g));
+            const hadAccess = !item.removedFromGroups.length || item.removedFromGroups.some((g) => allowedGroups.has(g));
             const stillHasAccess =
               item.keptGroups.length === 0 ||
               item.keptGroups.some((g) => allowedGroups.has(g));
@@ -889,77 +891,51 @@ export class WorkspaceFanout implements FanoutTarget {
       return { hit: false };
     }
 
-    const allowed = new Set(syncGroups);
-
-    if (options?.partitionSeqs && Object.keys(options.partitionSeqs).length > 0) {
-      const mergedEvents: CommittedEvent[] = [];
-      const outPartitionSeqs: PartitionCursorMap = {};
-      let maxHead = 0;
-
-      for (const [pid, cursor] of Object.entries(options.partitionSeqs)) {
-        const stream = this._hotStreams.get(pid);
-        if (!stream || cursor < stream.coveredFromSeq) {
-          return { hit: false };
-        }
-        outPartitionSeqs[pid] = stream.headSeq;
-        if (stream.headSeq > maxHead) maxHead = stream.headSeq;
-        for (const ev of stream.events) {
-          if (ev.seq <= cursor) continue;
-          const shown = eventForGroups(ev, allowed);
-          if (shown) mergedEvents.push(shown);
-        }
-      }
-
-      const limit = options.limit ?? 0;
-      const hasMore = limit > 0 && mergedEvents.length > limit;
-      if (hasMore) {
-        Object.assign(outPartitionSeqs, options.partitionSeqs);
-        for (const ev of mergedEvents.slice(0, limit)) outPartitionSeqs[ev.partitionId!] = ev.seq;
-        maxHead = Math.max(...Object.values(outPartitionSeqs));
-      }
-      return {
-        hit: true,
-        batch: {
-          events: hasMore ? mergedEvents.slice(0, limit) : mergedEvents,
-          rejected: [],
-          headSeq: maxHead,
-          partitionSeqs: outPartitionSeqs,
-          rebootstrapRequired: false,
-          hasMore,
-        },
-      };
-    }
-
-    const stream = this._hotStreams.get("");
-    if (!stream || afterSeq < stream.coveredFromSeq) {
-      return { hit: false };
-    }
-
+    // Use the same visibility and eviction rules as catch-up from the WAL and packs.
+    const cursors = Object.entries(options?.partitionSeqs ?? {});
+    const partitionSeqs: PartitionCursorMap | undefined = cursors.length ? {} : undefined;
+    if (!cursors.length) cursors.push(["", afterSeq]);
     const matching: CommittedEvent[] = [];
-    const evictedMap = new Map<string, RowKey>();
+    const evictedKeys: RowKey[] = [];
+    let headSeq = 0;
     const limit = options?.limit ?? 0;
     let hasMore = false;
-    for (const ev of stream.events) {
-      if (ev.seq <= afterSeq) continue;
-      if (limit > 0 && matching.length === limit) { hasMore = true; break; }
-      const groups = eventEffectiveGroups(ev);
-      const k = `${ev.op.model}\x1f${ev.op.id}`;
-      const shown = eventForGroups(ev, allowed);
-      if (shown) matching.push(shown);
-      if (groups.length === 0 || groups.some((g) => allowed.has(g))) {
-        evictedMap.delete(k);
-      } else if (ev.removedSyncGroups?.some((g) => allowed.has(g))) {
-        evictedMap.set(k, { model: ev.op.model, id: ev.op.id });
+    for (const [pid, cursor] of cursors) {
+      const stream = this._hotStreams.get(pid);
+      if (!stream || cursor < stream.coveredFromSeq) return { hit: false };
+      if (partitionSeqs) partitionSeqs[pid] = stream.headSeq;
+      headSeq = Math.max(headSeq, stream.headSeq);
+      const fold = new DeltaFold(syncGroups, cursor);
+      for (const ev of stream.events) {
+        if (ev.seq <= cursor) continue;
+        if (!partitionSeqs && limit > 0 && fold.events.length === limit) {
+          hasMore = true;
+          break;
+        }
+        fold.push(ev);
       }
+      for (const ev of fold.events) matching.push(ev);
+      for (const key of fold.evictedKeys) evictedKeys.push(key);
     }
-    const evictedKeys = Array.from(evictedMap.values());
+
+    let events = matching;
+    if (partitionSeqs && limit > 0 && matching.length > limit) {
+      hasMore = true;
+      events = matching.slice(0, limit);
+      Object.assign(partitionSeqs, options!.partitionSeqs);
+      for (const ev of events) partitionSeqs[ev.partitionId!] = ev.seq;
+      headSeq = Math.max(...Object.values(partitionSeqs));
+    } else if (!partitionSeqs && hasMore && events.length > 0) {
+      headSeq = events.at(-1)!.seq;
+    }
 
     return {
       hit: true,
       batch: {
-        events: matching,
+        events,
         rejected: [],
-        headSeq: hasMore ? matching.at(-1)!.seq : stream.headSeq,
+        headSeq,
+        ...(partitionSeqs ? { partitionSeqs } : {}),
         rebootstrapRequired: false,
         hasMore,
         ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
@@ -1461,11 +1437,6 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     );
   }
-}
-
-function eventEffectiveGroups(ev: CommittedEvent): string[] {
-  if (ev.syncGroups && ev.syncGroups.length > 0) return ev.syncGroups;
-  return "syncGroups" in ev.op && Array.isArray(ev.op.syncGroups) ? ev.op.syncGroups : [];
 }
 
 function serializeOpForJson(op: CommittedEvent["op"]): unknown {

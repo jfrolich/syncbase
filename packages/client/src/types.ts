@@ -167,7 +167,7 @@ export interface CommittedEvent {
   op: MutationOp;
   /** Effective row sync groups after applying `op` (used for Fan-out & delta auth filtering). */
   syncGroups?: string[];
-  /** Sync groups removed from this row by this event (used to emit evictions on live & delta catchup). */
+  /** Groups that lost access. An explicit [] means the row was public and became restricted. */
   removedSyncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;

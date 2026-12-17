@@ -421,6 +421,13 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     if (caught.status !== "ok") throw new Error("unreachable");
     expect(caught.fold.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
     expect(caught.fold.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+
+    // A public reader cannot skip a block that only restricts a formerly public row.
+    const restricted = packObjectKey("workspaces/ws", 8, 8);
+    await store.put(restricted, encodeDeltaPack([ev(8, "public", ["team:b"], { removedSyncGroups: [] })]));
+    const guest = await readPackEventsRange(store, restricted, 7, []);
+    expect(guest.events).toEqual([]);
+    expect(guest.evictedKeys).toEqual([{ model: "Issue", id: "public" }]);
   });
 
   test("listPacksAfter starts after the cursor, and overlapping packs deliver each seq once", async () => {

@@ -220,6 +220,7 @@ export function encodeDeltaPack(
         for (const g of visible) groups.add(g);
       }
       // A client that lost access must still see the event to evict the row.
+      if (ev.removedSyncGroups?.length === 0) unskippable = true;
       for (const g of ev.removedSyncGroups ?? []) groups.add(g);
     }
     blocks.push({
@@ -341,7 +342,7 @@ export class DeltaFold {
     if (shown) this.events.push(shown);
     if (groups.length === 0 || groups.some((g) => this._allowed.has(g))) {
       this._evicted.delete(k);
-    } else if (ev.removedSyncGroups?.some((g) => this._allowed.has(g))) {
+    } else if (ev.removedSyncGroups?.length === 0 || ev.removedSyncGroups?.some((g) => this._allowed.has(g))) {
       this._evicted.set(k, { model: ev.op.model, id: ev.op.id });
     }
     return true;
