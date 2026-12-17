@@ -307,6 +307,8 @@ Register the workspace `Session` model too. All models of one kind must share a 
 
 `store.scopeStatus(key)` reports `state` and `error`. States are `detached`, `bootstrapping`, `catchingUp`, `live`, `error`, `evicting` and `revoked`. React's `useScope(Message, id)` or `useScope("session", id)` holds a lease until unmount and returns the status. Watching a collection on the scope foreign key holds a lease automatically. A one-shot `.load()` releases its lease after loading. The host shares one socket per scope across tabs. `scopeDetachMs` defaults to 15,000; `maxCachedScopes` defaults to 32. Eviction skips open scopes, pending writes and drafts. Revocation also purges detached data and discards edits for that scope.
 
+When a follower tab reloads or closes, it releases its BroadcastChannel leases on `pagehide` unless the browser keeps the page in its back/forward cache. A watched `@hasMany` collection becomes empty on revocation without suspending again. Use `useScope` to distinguish revocation from an empty session.
+
 A live scope has the full authorized session. A local query without a session constraint sees only cached scopes. Use a query-only projection for organization-wide search.
 
 ## Store
@@ -935,11 +937,17 @@ Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and
 
 `createSyncbaseWorker` takes `getScopeRoom` and `upgradeToScope` for a `ScopedSyncRoom` per workspace and key. Forward WebSocket events and alarms to the room. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate` and `/explain`. `WebSocketSyncTransport` accepts it as `syncPathPrefix`. Host protocol 2 keeps scope cursors separate from workspace and partition cursors. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
 
-For streamed text, set `streamCoalescing: { fields: ["Message.text"] }`. Send scalar string patches without `syncGroups`. Peers see `streamRelay` immediately; this preview never enters OPFS. The owner combines patches by row and writer for up to 250 ms or 50 patches (`flushIntervalMs`, `maxBufferedPatches`). A non-streaming write flushes earlier patches first. The committed event acknowledges the original `coalescedClientEventIds`.
+On Cloudflare, the room uses the earliest pending deadline for the single Durable Object alarm. Call `room.onAlarm()` to service both consolidation and projection. On a Node cluster, only a completed handoff allows cold reads. If a flush fails, the next owner recovers the write-ahead log.
+
+Node clusters record unfinished deletions under `scope-deletions/` outside the scope prefix. Keep this prefix in the shared object store. Startup and non-dry-run manifest GC resume terminal search delivery and the remaining grace period, even without another client request. A late authorized request still returns 410 and can resume an interrupted deletion. The sink must tolerate repeat delivery.
+
+For streamed text, set `streamCoalescing: { fields: ["Message.text"] }`. Send scalar string patches without `syncGroups`. Peers see `streamRelay` on admission; this preview never enters OPFS. The owner checks for committed IDs before relaying, including IDs in flushed segments. It combines patches by row and writer for up to 250 ms or 50 patches (`flushIntervalMs`, `maxBufferedPatches`). A non-streaming write flushes earlier patches first. Node shards forward subsequent frames in order without waiting for the preceding patch to commit. The committed event acknowledges the original `coalescedClientEventIds`.
 
 For search, supply `searchProjection.projector` to turn changed rows into `{ upserts, deletes }`, with stable unique document IDs, and `searchProjection.sink.emit` to durably enqueue events. The default debounce is 2 seconds. Route a scope consistently to one search partition and deliver events to `SearchProjectionIngestor.applyBatch`. Configure `projectionTargets` as a map from kind to `{ model, scopeIdField }[]` on Node. The cluster's `ingestSearchProjection(workspaceId, partition, events)` routes to the partition owner. Standalone servers take `(partition, events)`. Set `resolveQueryOnlyPartitions` to the authorized partition IDs, such as `["_search"]`, for workspace query, aggregate and explain requests. An empty array returns no results; omitting the resolver returns HTTP 400. Never include search partitions in ordinary workspace sync.
 
 Use one `SearchProjectionIngestor` per partition owner. Node resumes unfinished work when it opens the partition. In a Durable Object, use `DoSqliteProjectionStateStore` with the sequencer's SQLite storage and await `ingestor.resume()` on wake and alarm before serving reads. Acknowledge queue deliveries only after `applyBatch` resolves.
+
+Query-only results include the hot tail in each `partitionSeqs` entry. `headSeq` is the maximum of those heads. Regular sync partitions still report flushed manifest cursors in `partitionSeqs`.
 
 **Search is eventually consistent**, including ACL changes and deletions. Check the current parent ACL again when opening a result. The projection consumer handles retries, out-of-order documents and interrupted ACL rewrites. Do not put content requiring immediate revocation into an asynchronous projection.
 

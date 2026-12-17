@@ -83,6 +83,21 @@ test("one collection lease covers load + watcher and a detached cache can be evi
   host.host.dispose();
 });
 
+test("a watched collection settles empty without suspending again after revocation", async () => {
+  const { store, workspace, host, wait } = await setup();
+  const col = store.where(Message, "sessionId", "a");
+  const stop = autorun(() => col.track());
+  await wait("live");
+  expect(await col.load()).toHaveLength(1);
+  workspace.commit([{ op: { op: "delete", model: "Session", id: "a" } }]);
+  await wait("revoked");
+  expect(col.items).toEqual([]);
+  expect(col.count).toBe(0);
+  expect(col.hasMore).toBeFalse();
+  stop();
+  host.host.dispose();
+});
+
 test("stream values ignore stale frames, yield to optimistic edits and clear on confirmation or detach", async () => {
   const { store, scope, stream, host, wait, settle } = await setup();
   const detach = store.attachScope(key);

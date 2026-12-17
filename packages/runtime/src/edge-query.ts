@@ -300,7 +300,7 @@ export interface EdgeQueryOutcome {
   explain?: Record<string, unknown> & { text: string };
   /** Newest seq the answer reflects. */
   headSeq: number;
-  /** Flushed head (manifest `headSeq`) per partition id. */
+  /** Flushed sync cursors, or the full covered heads for query-only projections. */
   partitionSeqs: Record<string, number>;
   rounds: number;
   /** Executions restarted because an object was gone. */
@@ -495,7 +495,6 @@ async function execute(
   }
   let headSeq = 0;
   const partitionSeqs: Record<string, number> = {};
-  for (const l of loaded) partitionSeqs[l.part.id] = l.headSeq;
   try {
     const caches = loaded.map((l) => p.caches.footers(p.wasm, l.part.prefix));
     const decoded = decodedCachesFor(p.wasm);
@@ -515,8 +514,10 @@ async function execute(
             ? { manifest: l.parsed, caches: decoded, namespace: l.part.prefix, ...(kept ? { tail: kept } : {}) }
             : undefined,
         );
-        headSeq = Math.max(headSeq, l.headSeq, tail?.headSeq ?? 0);
-        for (const r of tail?.rows ?? []) headSeq = Math.max(headSeq, r.row.updatedSeq);
+        let covered = Math.max(l.headSeq, tail?.headSeq ?? 0);
+        for (const r of rows) covered = Math.max(covered, r.row.updatedSeq);
+        partitionSeqs[l.part.id] = p.schema.models[p.spec.model]?.syncMode === "query-only" ? covered : l.headSeq;
+        headSeq = Math.max(headSeq, covered);
       });
     } catch (err) {
       throw asQueryError(err);

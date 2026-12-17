@@ -141,6 +141,7 @@ export function createEdgeCachedR2(
 export interface DurableObjectStateLike {
   storage: {
     sql: SqlStorageLike;
+    getAlarm?(): Promise<number | null>;
     setAlarm?(scheduledTime: number): Promise<void>;
     transactionSync?<T>(fn: () => T): T;
   };

@@ -71,7 +71,15 @@ export interface StreamCoalescingOptions {
 }
 
 export interface WorkspaceFanoutOptions {
-  scope?: { key: string; acl(): ScopeAcl; head(): number; relay?(frame: StreamRelayFrame): void; updateAcl?(acl: ScopeAcl): void };
+  scope?: {
+    key: string;
+    acl(): ScopeAcl;
+    head(): number;
+    hasClientEventIds?(ids: string[]): boolean | Promise<boolean>;
+    forwardStream?(entry: CommitBatchEntry): Promise<ServerBatch>;
+    relay?(frame: StreamRelayFrame): void;
+    updateAcl?(acl: ScopeAcl): void;
+  };
   streamCoalescing?: StreamCoalescingOptions;
   /**
    * Optional adaptive linger window (ms) under sustained load:
@@ -125,19 +133,39 @@ interface BufferedWrite {
 }
 
 class StreamPatchCoalescer {
+  private admission = Promise.resolve();
+  private disposed?: Error;
   private readonly buckets = new Map<string, { write: BufferedWrite; timer: ReturnType<typeof setTimeout> }>();
   private seq = 0;
 
   constructor(private options: StreamCoalescingOptions, private scope: NonNullable<WorkspaceFanoutOptions["scope"]>,
     private emit: (write: BufferedWrite) => void, private relay: (frame: StreamRelayFrame, sender?: HibernatableWebSocket) => void) {}
 
-  enqueue(write: BufferedWrite, clientId: string): void {
+  enqueue(write: BufferedWrite, clientId: string): Promise<void> {
+    // A cold dedup lookup can read a segment. Keep barriers behind the lookup,
+    // but never behind the durable commit of a still-open bucket.
+    const admitted = this.admission.then(() => this.admit(write, clientId));
+    this.admission = admitted.catch(() => {});
+    return admitted;
+  }
+
+  private async admit(write: BufferedWrite, clientId: string) {
+    if (this.disposed) throw this.disposed;
     const mutation = write.mutations[0]!;
     const op = mutation.op;
     if (op.op !== "patch" || op.syncGroups !== undefined || !Object.keys(op.fields).length ||
         !Object.entries(op.fields).every(([k, v]) => typeof v === "string" && this.options.fields.includes(`${op.model}.${k}`))) {
       // A command can touch any row. Put the entire preceding burst in the FIFO first.
-      this.flush();
+      this.drainBuckets();
+      this.emit(write);
+      return;
+    }
+    const ids = [...new Set([mutation.clientEventId, ...mutation.coalescedClientEventIds ?? []])];
+    const seen = this.scope.hasClientEventIds?.(ids);
+    const replay = typeof seen === "boolean" ? seen : await seen;
+    if (this.disposed) throw this.disposed;
+    if (replay) {
+      // Keep retries out of fresh buckets. The normal commit path checks access and acks them.
       this.emit(write);
       return;
     }
@@ -154,7 +182,7 @@ class StreamPatchCoalescer {
     const merged = bucket.write.mutations[0]!;
     if (merged.op.op !== "patch") throw new Error("invalid stream bucket");
     Object.assign(merged.op.fields, op.fields);
-    for (const id of new Set([mutation.clientEventId, ...mutation.coalescedClientEventIds ?? []])) {
+    for (const id of ids) {
       merged.coalescedClientEventIds!.push(id);
       if (write.socket) bucket.write.ownersByEventId!.set(id, write.socket);
     }
@@ -171,16 +199,21 @@ class StreamPatchCoalescer {
     this.emit(bucket.write);
   }
 
-  flush(socket?: HibernatableWebSocket): void {
+  flush(socket?: HibernatableWebSocket): Promise<void> {
+    return this.admission = this.admission.then(() => this.drainBuckets(socket));
+  }
+
+  private drainBuckets(socket?: HibernatableWebSocket): void {
     for (const [key, b] of this.buckets) {
       if (!socket || [...b.write.ownersByEventId!.values()].includes(socket)) this.drain(key);
     }
   }
 
-  dispose(): void {
+  dispose(reason: string): void {
+    this.disposed = new Error(reason);
     for (const b of this.buckets.values()) {
       clearTimeout(b.timer);
-      for (const w of b.write.streamWaiters!) w.reject(new Error("scope_deleted"));
+      for (const w of b.write.streamWaiters!) w.reject(this.disposed);
     }
     this.buckets.clear();
   }
@@ -372,7 +405,10 @@ export class WorkspaceFanout implements FanoutTarget {
         mutations: params.mutations,
         clientSchemaVersion: params.clientSchemaVersion,
       };
-      if (this.stream) return this.stream.enqueue(write, "http");
+      if (this.stream) {
+        void this.stream.enqueue(write, "http").catch(reject);
+        return;
+      }
       this.enqueueWrite(write);
       void this.schedulePump();
     });
@@ -514,12 +550,26 @@ export class WorkspaceFanout implements FanoutTarget {
         return m;
       });
 
+      const stream = this.stream;
+      if (stream) {
+        await Promise.all(normalized.map(mut => stream.enqueue({ socket: ws, userId: att.userId,
+          syncGroups: att.syncGroups, mutations: [mut], clientSchemaVersion: att.schemaVersion }, att.clientId)));
+        return;
+      }
+      if (this.scope?.forwardStream) {
+        // The owner coalesces these frames. Its next barrier must reach it before this one commits.
+        const batch = await this.scope.forwardStream({ userId: att.userId, syncGroups: att.syncGroups,
+          mutations: normalized, clientSchemaVersion: att.schemaVersion });
+        const owners = new Map<string, HibernatableWebSocket>();
+        for (const m of normalized) {
+          owners.set(m.clientEventId, ws);
+          for (const id of m.coalescedClientEventIds ?? []) owners.set(id, ws);
+        }
+        this.routeBatchResults(batch, owners, []);
+        return;
+      }
       const directMutations: PendingMutation[] = [];
       for (const mut of normalized) {
-        if (this.stream) {
-          this.stream.enqueue({ socket: ws, userId: att.userId, syncGroups: att.syncGroups, mutations: [mut], clientSchemaVersion: att.schemaVersion }, att.clientId);
-          continue;
-        }
         if (
           this._crdtCoalescer &&
           mut.op.op === "crdtUpdate" &&
@@ -571,8 +621,8 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   /** Cancel timers (adaptive linger & CRDT flush timers) cleanly. */
-  dispose(): void {
-    this.stream?.dispose();
+  dispose(reason = "owner unavailable"): void {
+    this.stream?.dispose(reason);
     // Cut a linger short so its queued writes still commit and HTTP waiters settle.
     if (this._pump.status === "lingering") this._pump.wake();
     this._crdtCoalescer?.dispose();
@@ -826,7 +876,7 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   async flushStreamBuffers(): Promise<void> {
-    this.stream?.flush();
+    await this.stream?.flush();
     await this.pumping;
   }
 

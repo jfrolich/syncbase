@@ -356,6 +356,7 @@ export class LeaderElectedPort implements SharedPortLike {
       if (env) this.handleEnvelope(env);
     };
     this._channel.addEventListener("message", this._onChannelMsg);
+    if (typeof window !== "undefined") window.addEventListener("pagehide", this.onPageHide);
     this.startElection();
   }
 
@@ -382,8 +383,16 @@ export class LeaderElectedPort implements SharedPortLike {
     this._listeners.delete(listener);
   }
 
+  // Unlike a MessagePort, a BroadcastChannel does not notify peers when a tab disappears.
+  private onPageHide = (event: PageTransitionEvent) => {
+    if (event.persisted || this._role.status !== "follower") return;
+    this.dispatchOutbound({ type: "bye" } satisfies SharedTabMessage);
+    this.close();
+  };
+
   close(): void {
     if (this._role.status === "closed") return;
+    if (typeof window !== "undefined") window.removeEventListener("pagehide", this.onPageHide);
     const prev = this._role;
     this._role = { status: "closed" };
     if (prev.status === "leader") {

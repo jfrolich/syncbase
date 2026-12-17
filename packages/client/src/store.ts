@@ -1040,8 +1040,8 @@ export class SyncedStore {
         const { state, error } = this.scopeStatus(key);
         if (state !== "live" && state !== "revoked" && state !== "error") return;
         this.scopeWaiters.delete(check);
-        if (state === "live") resolve();
-        else reject(new Error(error ?? state));
+        if (state === "error") reject(new Error(error ?? state));
+        else resolve();
       };
       this.scopeWaiters.add(check);
       check();
@@ -1350,17 +1350,24 @@ export class SyncedStore {
     const acquire = () => { if (scopeKey) lease ??= this.attachScope(scopeKey); };
     const releaseIfIdle = () => { if (!watched && !loading) { lease?.(); lease = undefined; } };
     const partial = () => !scope && this._upstream && meta.loadStrategy === "partial";
+    // Revocation is a settled, empty result. Never expose a cached page during the purge.
+    const unavailable = () => {
+      const state = scopeKey && this.scopeStatus(scopeKey).state;
+      return state === "revoked" || state === "evicting";
+    };
     const col = new ReactiveCollection<T>({
       modelName: meta.name,
       indexName,
       keyValue,
       getItems: () => {
+        if (unavailable()) return [];
         const e = page();
         if (!e.result || e.result.error) return [];
         return cache.items(e, e.result) as T[];
       },
       hydrator: {
         isHydrated: () => {
+          if (unavailable()) return true;
           if (scopeKey && this.scopeStatus(scopeKey).state !== "live") return false;
           const e = loaded();
           return e !== undefined && e.status !== "pending";
@@ -1373,6 +1380,7 @@ export class SyncedStore {
           try {
             if (scopeKey) {
               await this.waitForScope(scopeKey);
+              if (unavailable()) return;
               await cache.client.sync();
             }
             await e.ready();
@@ -1382,12 +1390,14 @@ export class SyncedStore {
             releaseIfIdle();
           }
         },
-        hasMore: () => loaded()?.result?.hasNext ?? false,
+        hasMore: () => !unavailable() && (loaded()?.result?.hasNext ?? false),
         count: () => {
+          if (unavailable()) return 0;
           const r = loaded()?.result;
           return r?.total ?? r?.ids?.length ?? 0;
         },
         loadMore: (rows = pageSize) => {
+          if (unavailable()) return Promise.resolve();
           if (more) return more;
           const cur = page();
           if (!cur.result?.hasNext) return cur.ready();

@@ -601,12 +601,7 @@ export class WorkspaceSequencer {
         getRow: (model, id) => this._engine.get(model, id),
         getRawRow: (model, id) => this.rawRow(model, id),
         prefetchRows: (keys) => this.ensureRowsLoaded(keys),
-        hasClientEventIds: (ids) => {
-          if (ids.every((id) => this._dedup.has(id))) return true;
-          // Ids trimmed from the hot map live on as `__sb_dedup` segment rows.
-          if (!this._rowSource) return false;
-          return this._rowSource.hasClientEventIds(ids);
-        },
+        hasClientEventIds: (ids) => this.hasClientEventIds(ids),
         applyEvent: async (ev) => {
           this.notePreImages([ev]);
           await this.engineWrite(() =>
@@ -667,6 +662,13 @@ export class WorkspaceSequencer {
   /** Row source for lazy segment reads (undefined before initialization). */
   get rowSource(): RowSource | undefined {
     return this._rowSource;
+  }
+
+  /** Shared by stream admission and commit. Flushed ids live in `__sb_dedup` segment rows. */
+  hasClientEventIds(ids: string[]): boolean | Promise<boolean> {
+    if (ids.every(id => this._dedup.has(id))) return true;
+    if (!this._rowSource || !this._manifest.flushedSeq) return false;
+    return this._rowSource.hasClientEventIds(ids);
   }
 
   /** Rows currently merged into the in-memory engine from segments. */

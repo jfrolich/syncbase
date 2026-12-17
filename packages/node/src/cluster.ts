@@ -43,7 +43,7 @@ import {
   type AuthenticatedUser,
   type ScopeAcl, type ScopeAuthorization, type SearchProjectionOptions, type StreamCoalescingOptions,
   type WorkspaceSequencerOptions, type ProjectionTargets, type SearchProjectionEvent, type TailSnapshot,
-  ScopedSyncRoom, scopeAclAllows, scopeStoragePrefix, scopeTombstoneKey,
+  ScopedSyncRoom, scopeAclAllows, scopeStoragePrefix, scopeTombstoneKey, pendingScopeDeletionPrefix, sweepDeletedScopePrefix,
   SearchProjectionIngestor, ObjectProjectionStateStore,
   type BeforeWriteHook,
   type ClusterNode,
@@ -481,6 +481,7 @@ interface LocalWorkspace {
   owned: OwnedWorkspace | null;
   activating: Promise<OwnedWorkspace> | null;
   releasing: Promise<void> | null;
+  streamAdmission?: Promise<void>;
   lastActiveMs: number;
   inFlight: number;
 }
@@ -743,16 +744,24 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         local.lastActiveMs = Date.now();
         try {
           await local.fanout.onWebSocketMessage(adapter, typeof msg === "string" ? msg : new Uint8Array(msg));
-        } catch {
+        } catch (err) {
+          if (local.scope && err instanceof Error && err.message === "scope_deleted") {
+            local.fanout.kickAllSockets(4410, "scope_deleted", {
+              type: "scope_revoked", scopeKey: local.scope.scopeKey, reason: "scope_deleted",
+            });
+            return;
+          }
           // The write did not reach an owner. Its mutations are still pending
           // on the clients, which send them again once they reconnect.
           local.fanout.closeAllSockets(1012, "owner unavailable");
         }
       },
-      close(ws) {
+      async close(ws) {
         const adapter = ws.data.adapter;
-        if (adapter) workspaces.get(ws.data.workspaceKey)?.fanout.onWebSocketClose(adapter);
+        const local = workspaces.get(ws.data.workspaceKey);
+        if (adapter) local?.fanout.onWebSocketClose(adapter);
         if (ws.data.scope && options.streamCoalescing && state === "running") {
+          await local?.streamAdmission;
           void sourceAction({ workspaceId: ws.data.workspaceId, scope: ws.data.scope, kind: "flush" }).catch(() => {});
         }
       },
@@ -1087,6 +1096,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         hotTailMaxEvents: 0,
         scope: scope && {
           key: scope.scopeKey, acl: () => scope.acl, head: () => entry.owned?.sequencer.durableSeq ?? 0,
+          forwardStream: options.streamCoalescing ? write => commit(entry, [write]) : undefined,
           updateAcl: acl => { if (acl.aclSeq > scope.acl.aclSeq) scope.acl = acl; },
         },
         schemaVersion: options.schemaVersion,
@@ -1299,8 +1309,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
 
   /**
    * Stop owning `local` here at once (fenced, WAL failure, lost lease). The
-   * coordinator forgets it and clears `own.json` if that still names this
-   * epoch; a record that already names the node that fenced this one is left alone.
+   * coordinator forgets it without touching `own.json`: the next owner must recover the WAL.
    */
   function dropOwned(local: LocalWorkspace): void {
     const owned = local.owned;
@@ -1322,11 +1331,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     const owned = local.owned;
     if (!owned) return Promise.resolve();
     local.releasing = (async () => {
-      try {
-        // Requests that already reached the sequencer finish first; new ones wait for `releasing`.
-        while (owned.active > 0) await new Promise<void>((r) => setTimeout(r, 1));
+      // Requests that already reached the sequencer finish first; new ones wait for `releasing`.
+      while (owned.active > 0) await new Promise<void>((r) => setTimeout(r, 1));
+      if (!owned.room || !(await owned.room.isDeleted())) {
         if (owned.room) {
-          if (await owned.room.isDeleted()) return;
           await owned.room.flushStreamBuffers();
           await owned.room.flushSearchProjection();
         }
@@ -1336,15 +1344,16 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         // Compaction jobs included: `releasing` keeps new ones from starting.
         await owned.sequencer.waitForBackgroundWork();
         if (bundler && !bundler.fenced) await bundler.flush();
-      } finally {
-        owned.room?.dispose();
-        compactionWorker?.forget(local.workspaceKey);
-        local.owned = null;
-        for (const shard of owned.shards.values()) shard.remove();
-        owned.shards.clear();
-        local.ownerIdentity = null;
-        await coordinator.release(local.workspaceKey, owned.epoch).catch(() => {});
       }
+      // Only a successful handoff may enable cold reads. On failure the caller abandons ownership.
+      if (local.owned !== owned) return;
+      owned.room?.dispose();
+      compactionWorker?.forget(local.workspaceKey);
+      local.owned = null;
+      for (const shard of owned.shards.values()) shard.remove();
+      owned.shards.clear();
+      local.ownerIdentity = null;
+      await coordinator.release(local.workspaceKey, owned.epoch).catch(() => {});
     })().finally(() => {
       local.releasing = null;
     });
@@ -1364,7 +1373,12 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   async function commit(local: LocalWorkspace, entries: CommitBatchEntry[]): Promise<ServerBatch> {
     local.lastActiveMs = Date.now();
     local.inFlight++;
+    // Serialize arrival at the owner, not completion: a later frame may flush the first one.
+    const previous = local.streamAdmission;
+    const admitted = local.scope && options.streamCoalescing ? Promise.withResolvers<void>() : undefined;
+    if (admitted) local.streamAdmission = admitted.promise;
     try {
+      if (previous) await previous;
       let lastErr: unknown;
       // One `409` hint per commit is followed straight to the owner it names; after that `own.json` decides.
       let followHint = false;
@@ -1383,7 +1397,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         if (target.local) {
           try {
             const owned = await activate(local, target.epoch);
-            const res = await withOwned(local, owned, () => submit(owned, entries));
+            const res = await withOwned(local, owned, () => {
+              const result = submit(owned, entries);
+              admitted?.resolve();
+              return result;
+            });
             if (res.ran) return res.value;
             lastErr = new NotOwnerError();
           } catch (err) {
@@ -1399,7 +1417,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           res = await fetchImpl(`${target.ownerUrl}${CLUSTER_COMMIT_PATH}`, {
             method: "POST",
             headers: { "content-type": "application/json", ...clusterHeaders() },
-            body: walJsonStringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, scope: local.scope, entries }),
+            body: walJsonStringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, scope: local.scope, entries,
+              stream: admitted ? true : undefined }),
           });
         } catch (err) {
           lastErr = err;
@@ -1407,7 +1426,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         }
         if (res) {
           if (res.ok) {
-            const body = walJsonParse<{ batch: ServerBatch; owner: string }>(await res.text());
+            admitted?.resolve();
+            const body = walJsonParse<{ batch: ServerBatch; owner: string } | { error: string }>(await res.text());
+            if ("error" in body) throw new Error(body.error);
             noteOwner(local, body.owner);
             hintOwner(local.workspaceKey, target.ownerUrl);
             return body.batch;
@@ -1428,6 +1449,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       }
       throw lastErr ?? new Error("no owner accepted the commit");
     } finally {
+      admitted?.resolve();
       local.inFlight--;
       local.lastActiveMs = Date.now();
     }
@@ -1566,6 +1588,25 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
 
   let gcRunning: Promise<unknown> = Promise.resolve();
 
+  async function resumeDeletions(failed: (key: string, error: unknown) => void) {
+    const prefix = pendingScopeDeletionPrefix(keyPrefixMode);
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await store.list({ prefix, startAfter });
+      for (const { key } of page.objects) {
+        if (state !== "running" || leaseLost) return;
+        try {
+          const pending = await store.get(key);
+          if (!pending || pending === "not-modified") continue;
+          const { workspaceId, scopeKey, sweepAfterMs } = JSON.parse(await pending.text());
+          await deleteScope(workspaceId, scopeKey, Math.max(0, sweepAfterMs - Date.now()));
+        } catch (err) { failed(key, err); }
+      }
+      if (!page.truncated || !page.objects.length) break;
+      startAfter = page.nextCursor ?? page.objects.at(-1)!.key;
+    }
+  }
+
   /**
    * Delete what nothing will read again: expired checkpoints and the
    * unreferenced segments, index files and levels manifests of the workspaces
@@ -1593,10 +1634,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       report.errors.push({ scope, message: err instanceof Error ? err.message : String(err) });
     };
 
+    const manifests = sweep.policies.manifests;
+    if (options.authorizeScope && manifests.enabled && !manifests.dryRun && (!sweep.resources || sweep.resources.includes("manifests"))) {
+      await resumeDeletions(failed).catch(err => failed("scope-deletions", err));
+    }
     for (const local of sweepsWorkspaces(sweep) ? Array.from(workspaces.values()) : []) {
       const owned = local.owned;
       if (state !== "running" || leaseLost) break;
       if (!owned || local.releasing || owned.sequencer.walBroken) continue;
+      if (owned.room && await owned.room.isDeleted()) continue;
       // A flush or compaction in flight has uploaded objects its manifest swap does not name yet.
       owned.compactionPaused = true;
       try {
@@ -1727,6 +1773,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     return Object.assign({}, ...parts.map(p => p.tail));
   }
 
+  async function deleteScope(workspaceId: string, scopeKey: string, grace = options.checkpointLifetimeMs) {
+    return sourceAction({ kind: "delete", workspaceId, scope: { scopeKey, acl: { aclSeq: -1, syncGroups: [] } }, grace });
+  }
+
   async function sourceAction(action: SourceAction, forwarded = false): Promise<{
     acl?: ScopeAcl; tail?: Record<string, TailSnapshot>; finalSeq?: number;
   }> {
@@ -1736,6 +1786,22 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (!scope && !partition) throw new Error("missing search partition");
     const key = scope ? scopeStoragePrefix(workspaceId, scope.scopeKey, keyPrefixMode) : workspaceStoragePrefix(workspaceId, partition, keyPrefixMode);
     if (action.kind === "tail" && await coordinator.peekOwnership(key) === "unowned") return { tail: {} };
+    if (scope) {
+      const marker = await store.get(scopeTombstoneKey(workspaceId, scope.scopeKey, keyPrefixMode));
+      if (marker && marker !== "not-modified") {
+        if (action.kind !== "delete") return {};
+        // Never recreate own.json on a late retry. A crash in the sweep may have removed
+        // scope-meta.json before the last page of objects or the pending work item.
+        if (!await store.get(`${key}/scope-meta.json`)) {
+          const pending = pendingScopeDeletionPrefix(keyPrefixMode) + key;
+          if (await store.get(pending)) {
+            await sweepDeletedScopePrefix({ workspaceId, scopeKey: scope.scopeKey, objectStore: store, keyPrefixMode });
+            await store.delete(pending);
+          }
+          return { finalSeq: JSON.parse(await marker.text()).finalSeq };
+        }
+      }
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       const target = await route(key, forwarded || attempt > 0);
       if (!target.local) {
@@ -1790,7 +1856,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       return new Response(walJsonStringify(result));
     }
     if (pathname === CLUSTER_COMMIT_PATH) {
-      const body = walJsonParse<{ workspaceId: string; workspaceKey: string; scope?: ScopeRoute; entries: CommitBatchEntry[] }>(
+      const body = walJsonParse<{ workspaceId: string; workspaceKey: string; scope?: ScopeRoute; entries: CommitBatchEntry[]; stream?: boolean }>(
         await req.text(),
       );
       const local = localWorkspace(body.workspaceId, body.workspaceKey, body.scope);
@@ -1800,21 +1866,32 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const target = await route(body.workspaceKey, true);
       if (!target.local) return json({ error: "not-owner", ownerUrl: target.ownerUrl }, 409);
       const owned = await activate(local, target.epoch);
+      if (local.releasing || local.owned !== owned) throw new NotOwnerError();
       local.inFlight++;
-      try {
-        const res = await withOwned(local, owned, () => submit(owned, body.entries));
-        if (!res.ran) throw new NotOwnerError();
-        return new Response(walJsonStringify({ batch: res.value, owner: `${nodeId}#${owned.epoch}` }), {
-          headers: { "content-type": "application/json" },
+      const result = withOwned(local, owned, () => submit(owned, body.entries))
+        .then(res => {
+          if (!res.ran) throw new NotOwnerError();
+          return walJsonStringify({ batch: res.value, owner: `${nodeId}#${owned.epoch}` });
+        }).catch(err => {
+          const broken = owned.sequencer.walBroken;
+          if (broken && local.owned === owned) dropOwned(local);
+          throw err instanceof WalFencedError || broken ? new WalFencedError() : err;
+        }).finally(() => {
+          local.inFlight--;
+          local.lastActiveMs = Date.now();
         });
-      } catch (err) {
-        const broken = owned.sequencer.walBroken;
-        if (broken) dropOwned(local);
-        throw err instanceof WalFencedError || broken ? new WalFencedError() : err;
-      } finally {
-        local.inFlight--;
-        local.lastActiveMs = Date.now();
-      }
+      const headers = { "content-type": "application/json" };
+      if (!body.stream || !owned.room || !options.streamCoalescing) return new Response(await result, { headers });
+      // Flush headers on admission. Only the completed JSON body acknowledges a durable write.
+      return new Response(new ReadableStream({
+        async start(controller) {
+          const encoder = new TextEncoder();
+          controller.enqueue(encoder.encode(" "));
+          const reply = await result.catch(err => walJsonStringify({ error: err instanceof Error ? err.message : String(err) }));
+          controller.enqueue(encoder.encode(reply));
+          controller.close();
+        },
+      }), { headers });
     }
 
     if (pathname === CLUSTER_REGISTER_SHARD_PATH) {
@@ -1882,7 +1959,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       access = await options.authorizeScope(auth, scopeKey);
       if (access.allowed && !access.acl) return json({ error: "missing scope ACL" }, 500);
       if (!access.allowed || !access.acl || !scopeAclAllows(access.acl, auth.syncGroups)) return json({ error: "forbidden" }, 403);
-      if (await store.get(scopeTombstoneKey(auth.workspaceId, scopeKey, keyPrefixMode))) return json({ error: "scope_deleted" }, 410);
+      if (await store.get(scopeTombstoneKey(auth.workspaceId, scopeKey, keyPrefixMode))) {
+        // Also recover pre-index tombstones on access. A failed sink must not change the 410.
+        if (await store.get(`${workspaceKey}/scope-meta.json`)) await deleteScope(auth.workspaceId, scopeKey).catch(() => {});
+        return json({ error: "scope_deleted" }, 410);
+      }
       scope = { scopeKey, acl: access.acl };
     }
     const endpoint = match ? `/sync/${match[2]}` : pathname;
@@ -2055,6 +2136,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     workspaces.clear();
   }
 
+  // Start without blocking service on a downstream search sink. Manifest GC retries failures.
+  if (options.authorizeScope) gcRunning = resumeDeletions(() => {}).catch(() => {});
+
   return {
     server,
     port: server.port,
@@ -2068,9 +2152,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     async updateScopeAcl(workspaceId: string, scopeKey: string, acl: ScopeAcl) {
       return (await sourceAction({ kind: "acl", workspaceId, scope: { scopeKey, acl } })).acl;
     },
-    async deleteScope(workspaceId: string, scopeKey: string, grace = options.checkpointLifetimeMs) {
-      return sourceAction({ kind: "delete", workspaceId, scope: { scopeKey, acl: { aclSeq: -1, syncGroups: [] } }, grace });
-    },
+    deleteScope,
     scopeRoom(workspaceId: string, scopeKey: string) {
       return workspaces.get(scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode))?.owned?.room;
     },

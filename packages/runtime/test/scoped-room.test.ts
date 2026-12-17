@@ -132,5 +132,28 @@ test("stream relays immediately; a scalar barrier flushes one FIFO event with ev
   expect(batch.events.map(e => e.seq)).toEqual([1, 2, 3]);
   expect(batch.events[1]?.op).toMatchObject({ fields: { title: "49" } });
   expect(new Set(batch.events[1]?.coalescedClientEventIds).size).toBe(50);
+  // A retry of an earlier token gets an ack, never a preview over the newer confirmed text.
+  const retry = entry("burst", [create, burst[0]!]);
+  retry.mutations.shift();
+  for (const cold of [false, true]) {
+    if (cold) await room.flushL0ToR2();
+    expect(await room.submitMutations(retry)).toMatchObject({ events: [], ackedClientEventIds: ["burst-1"] });
+    expect(messages.filter(m => m.includes("streamRelay"))).toHaveLength(50);
+  }
+  room.dispose();
+});
+
+test("scope projection and consolidation share the earliest DO alarm", async () => {
+  const alarms: number[] = [];
+  const room = new ScopedSyncRoom({ ...common, acl, scopeKey: source.scopeKey, objectStore: new MemoryObjectStore(),
+    ctx: { storage: { sql: bunSqlite(), async setAlarm(at) { alarms.push(at); } } },
+    flushMode: "alarm", flushThresholdEvents: 1, alarmFlushDelayMs: 100,
+    searchProjection: { projectionDebounceMs: 60000, projector: () => ({ upserts: [], deletes: [] }), sink: { async emit() {} } },
+  });
+  await room.commitBatch(entry("seed", [create]));
+  expect(alarms).toHaveLength(1);
+  expect(alarms[0]!).toBeLessThanOrEqual(Date.now() + 100);
+  await room.onAlarm();
+  expect(room.sequencer.manifest.flushedSeq).toBe(1);
   room.dispose();
 });
