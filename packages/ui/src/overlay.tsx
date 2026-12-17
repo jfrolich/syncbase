@@ -9,7 +9,7 @@ import { type ComponentProps, type ReactElement, type ReactNode, useEffect, useR
 import { flushSync } from "react-dom";
 import { Kbd } from "./controls.tsx";
 import { type SxStyle, isTransitioning, stateClass } from "./sx.ts";
-import { color, font, motion, radius, shadow, text } from "./tokens.stylex.ts";
+import { color, font, motion, radius, shadow, surface, text } from "./tokens.stylex.ts";
 
 type Side = "top" | "bottom" | "left" | "right";
 type Align = "start" | "center" | "end";
@@ -119,6 +119,20 @@ export function MenuRadioItem({
         <Check size={14} strokeWidth={2} />
       </BaseMenu.RadioItemIndicator>
     </BaseMenu.RadioItem>
+  );
+}
+
+export function MenuCheckboxItem({ children, ...rest }: Omit<ComponentProps<typeof BaseMenu.CheckboxItem>, "className" | "style">) {
+  return (
+    <BaseMenu.CheckboxItem
+      {...rest}
+      className={stateClass((s) => [styles.item, s.highlighted && styles.itemHighlighted, s.disabled && styles.itemDisabled])}
+    >
+      <span {...stylex.props(styles.itemLabel)}>{children}</span>
+      <BaseMenu.CheckboxItemIndicator {...stylex.props(styles.itemCheck)}>
+        <Check size={14} />
+      </BaseMenu.CheckboxItemIndicator>
+    </BaseMenu.CheckboxItem>
   );
 }
 
@@ -569,15 +583,18 @@ const styles = stylex.create({
     justifyContent: "flex-start",
     height: 30,
     paddingInline: 10,
-    backgroundColor: { default: color.raised, ":hover": color.raised },
-    boxShadow: { default: shadow.button, ":focus-visible": shadow.focus },
+    backgroundColor: color.raised,
+    backgroundImage: { default: surface.btnSecondary, ":hover": surface.btnSecondaryHover },
+    boxShadow: { default: shadow.button, ":active": shadow.buttonActive, ":focus-visible": shadow.focus },
   },
   selectPill: {
     height: 26,
     gap: 6,
-    paddingInline: 8,
+    paddingInline: 9,
     fontSize: text.sm,
-    boxShadow: { default: `inset 0 0 0 1px ${color.border}`, ":focus-visible": shadow.focus },
+    backgroundColor: color.raised,
+    backgroundImage: { default: surface.btnSecondary, ":hover": surface.btnSecondaryHover },
+    boxShadow: { default: shadow.button, ":active": shadow.buttonActive, ":focus-visible": shadow.focus },
   },
   selectIconOnly: {
     width: 26,

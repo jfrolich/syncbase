@@ -1,7 +1,7 @@
 import { Button as BaseButton } from "@base-ui/react/button";
 import * as stylex from "@stylexjs/stylex";
 import type { ComponentProps, ReactNode } from "react";
-import { color, font, motion, radius, shadow, text } from "./tokens.stylex.ts";
+import { color, font, motion, radius, shadow, surface, text } from "./tokens.stylex.ts";
 import type { WithXStyle } from "./sx.ts";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
@@ -61,13 +61,14 @@ const styles = stylex.create({
     borderRadius: radius.md,
     fontFamily: font.sans,
     fontWeight: 500,
-    lineHeight: 1,
+    lineHeight: 1.2,
     whiteSpace: "nowrap",
     cursor: { default: "pointer", ":disabled": "default" },
     userSelect: "none",
     outline: "none",
-    opacity: { default: 1, ":disabled": 0.45 },
-    transitionProperty: "background-color, color, box-shadow, opacity",
+    opacity: { default: 1, ":disabled": 0.55 },
+    transform: { default: "translateY(0)", ":active:not(:disabled)": "translateY(0.5px)" },
+    transitionProperty: "background-color, background-image, color, box-shadow, transform, opacity",
     transitionDuration: motion.fast,
     transitionTimingFunction: motion.ease,
     boxShadow: { default: null, ":focus-visible": shadow.focus },
@@ -76,7 +77,7 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    marginLeft: -1,
+    flexShrink: 0,
   },
   shortcut: {
     marginLeft: 4,
@@ -105,16 +106,32 @@ const iconSizes = stylex.create({
 const variants = stylex.create({
   primary: {
     backgroundColor: { default: color.accent, ":hover:not(:disabled)": color.accentHover },
+    backgroundImage: {
+      default: surface.btnPrimary,
+      ":hover:not(:disabled)": surface.btnPrimaryHover,
+      ":active:not(:disabled)": surface.btnPrimaryActive,
+    },
     color: color.accentText,
+    textShadow: "0 1px 1px rgba(0, 0, 0, 0.22)",
     boxShadow: {
-      default: "inset 0 1px 0 rgba(255,255,255,0.12), 0 1px 2px rgba(0,0,0,0.2)",
+      default: shadow.buttonPrimary,
+      ":active:not(:disabled)": shadow.buttonPrimaryActive,
       ":focus-visible": shadow.focus,
     },
   },
   secondary: {
-    backgroundColor: { default: color.raised, ":hover:not(:disabled)": color.hover },
-    color: color.textSecondary,
-    boxShadow: { default: shadow.button, ":focus-visible": shadow.focus },
+    backgroundColor: color.raised,
+    backgroundImage: {
+      default: surface.btnSecondary,
+      ":hover:not(:disabled)": surface.btnSecondaryHover,
+      ":active:not(:disabled)": surface.btnSecondaryActive,
+    },
+    color: { default: color.textSecondary, ":hover:not(:disabled)": color.text },
+    boxShadow: {
+      default: shadow.button,
+      ":active:not(:disabled)": shadow.buttonActive,
+      ":focus-visible": shadow.focus,
+    },
   },
   ghost: {
     backgroundColor: {
@@ -123,10 +140,25 @@ const variants = stylex.create({
       ":active:not(:disabled)": color.active,
     },
     color: { default: color.textMuted, ":hover:not(:disabled)": color.text },
+    boxShadow: {
+      default: null,
+      ":hover:not(:disabled)": `inset 0 0 0 1px ${color.border}`,
+      ":active:not(:disabled)": shadow.buttonActive,
+      ":focus-visible": shadow.focus,
+    },
   },
   danger: {
-    backgroundColor: { default: "transparent", ":hover:not(:disabled)": color.dangerSoft },
+    backgroundColor: color.raised,
+    backgroundImage: {
+      default: surface.btnDanger,
+      ":hover:not(:disabled)": surface.btnDangerHover,
+      ":active:not(:disabled)": surface.btnDangerHover,
+    },
     color: color.danger,
-    boxShadow: { default: shadow.button, ":focus-visible": shadow.focus },
+    boxShadow: {
+      default: shadow.button,
+      ":active:not(:disabled)": shadow.buttonActive,
+      ":focus-visible": shadow.focus,
+    },
   },
 });

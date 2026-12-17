@@ -153,7 +153,7 @@ export function PriorityIcon({ priority, size = 14 }: { priority: 0 | 1 | 2 | 3 
 export function SyncbaseMark({ size = 18 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 18 18" aria-hidden {...stylex.props(styles.icon)}>
-      <rect width="18" height="18" rx="5" fill="#5e6ad2" />
+      <rect width="18" height="18" rx="5" fill={color.accent} />
       <path
         d="M5.2 10.4a3.9 3.9 0 0 1 6.9-3.6M12.8 7.6a3.9 3.9 0 0 1-6.9 3.6"
         fill="none"

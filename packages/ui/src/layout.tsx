@@ -6,7 +6,7 @@ import { type ReactNode, type Ref, type UIEvent, createContext, useContext, useM
 import { Button } from "./button.tsx";
 import { TooltipProvider } from "./overlay.tsx";
 import { type SxStyle, isTransitioning, stateClass } from "./sx.ts";
-import { color, font, motion, radius, shadow, text } from "./tokens.stylex.ts";
+import { color, font, motion, radius, shadow, surface, text } from "./tokens.stylex.ts";
 
 const MOBILE = "@media (max-width: 760px)";
 
@@ -374,8 +374,11 @@ const styles = stylex.create({
     transitionDuration: motion.fast,
   },
   navItemActive: {
-    backgroundColor: { default: color.active, ":hover": color.active },
+    backgroundColor: { default: color.raised, ":hover": color.raised },
+    backgroundImage: surface.btnSecondary,
+    boxShadow: shadow.button,
     color: color.text,
+    fontWeight: 500,
   },
   navIcon: {
     display: "inline-flex",

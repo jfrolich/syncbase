@@ -61,26 +61,81 @@ export const color = stylex.defineVars({
 
 export const shadow = stylex.defineVars({
   panel: {
-    default: "0 0 0 1px rgba(15, 16, 20, 0.06), 0 1px 2px rgba(15, 16, 20, 0.04)",
-    [DARK]: "0 0 0 1px rgba(255, 255, 255, 0.055)",
+    default: "inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(20, 18, 15, 0.07), 0 2px 6px -1px rgba(20, 18, 15, 0.05)",
+    [DARK]: "inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.065), 0 2px 8px rgba(0, 0, 0, 0.45)",
+  },
+  card: {
+    default: "inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(20, 18, 15, 0.055), 0 4px 10px -4px rgba(20, 18, 15, 0.06)",
+    [DARK]: "inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 1px 2px rgba(0, 0, 0, 0.45), 0 4px 12px -4px rgba(0, 0, 0, 0.4)",
   },
   popover: {
     default:
-      "0 0 0 1px rgba(15, 16, 20, 0.08), 0 4px 12px rgba(15, 16, 20, 0.08), 0 16px 32px -8px rgba(15, 16, 20, 0.12)",
+      "inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 0 0 1px rgba(20, 18, 15, 0.09), 0 4px 12px rgba(20, 18, 15, 0.09), 0 16px 32px -8px rgba(20, 18, 15, 0.14)",
     [DARK]:
-      "0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.35), 0 24px 48px -12px rgba(0, 0, 0, 0.6)",
+      "inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.09), 0 4px 12px rgba(0, 0, 0, 0.4), 0 24px 48px -12px rgba(0, 0, 0, 0.65)",
   },
   dialog: {
-    default: "0 0 0 1px rgba(15, 16, 20, 0.08), 0 24px 64px -12px rgba(15, 16, 20, 0.25)",
-    [DARK]: "0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 80px -12px rgba(0, 0, 0, 0.8)",
+    default: "inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 0 0 1px rgba(20, 18, 15, 0.1), 0 24px 64px -12px rgba(20, 18, 15, 0.28)",
+    [DARK]: "inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 24px 80px -12px rgba(0, 0, 0, 0.85)",
   },
   button: {
-    default: "0 0 0 1px rgba(15, 16, 20, 0.1), 0 1px 1px rgba(15, 16, 20, 0.04)",
-    [DARK]: "0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 1px rgba(0, 0, 0, 0.3)",
+    default:
+      "inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(20, 18, 15, 0.07), 0 0 0 1px rgba(20, 18, 15, 0.13), 0 1px 2px rgba(20, 18, 15, 0.08), 0 2px 3px -1px rgba(20, 18, 15, 0.04)",
+    [DARK]:
+      "inset 0 1px 0 rgba(255, 255, 255, 0.1), inset 0 -1px 0 rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.5)",
+  },
+  buttonActive: {
+    default: "inset 0 1.5px 2.5px rgba(20, 18, 15, 0.14), 0 0 0 1px rgba(20, 18, 15, 0.16)",
+    [DARK]: "inset 0 1.5px 3px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.11)",
+  },
+  buttonPrimary: {
+    default:
+      "inset 0 1px 0.5px rgba(255, 255, 255, 0.36), inset 0 -1.5px 0 rgba(0, 0, 0, 0.24), 0 0 0 1px rgba(0, 0, 0, 0.16), 0 1px 2px rgba(0, 0, 0, 0.18), 0 2px 5px -1px rgba(0, 0, 0, 0.15)",
+    [DARK]:
+      "inset 0 1px 0.5px rgba(255, 255, 255, 0.3), inset 0 -1.5px 0 rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.55)",
+  },
+  buttonPrimaryActive: {
+    default: "inset 0 1.5px 3px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(0, 0, 0, 0.22)",
+    [DARK]: "inset 0 1.5px 3px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(0, 0, 0, 0.42)",
+  },
+  inset: {
+    default: "inset 0 1.5px 2.5px rgba(20, 18, 15, 0.065), 0 0 0 1px rgba(20, 18, 15, 0.13), 0 1px 0 rgba(255, 255, 255, 0.85)",
+    [DARK]: "inset 0 1.5px 3px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 0 rgba(255, 255, 255, 0.03)",
   },
   focus: {
     default: "0 0 0 2px rgba(94, 106, 210, 0.35)",
     [DARK]: "0 0 0 2px rgba(130, 143, 255, 0.4)",
+  },
+});
+
+export const surface = stylex.defineVars({
+  btnPrimary: "linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(0, 0, 0, 0.06) 100%)",
+  btnPrimaryHover: "linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(0, 0, 0, 0.03) 100%)",
+  btnPrimaryActive: "linear-gradient(180deg, rgba(0, 0, 0, 0.12) 0%, rgba(255, 255, 255, 0.04) 100%)",
+  btnSecondary: {
+    default: "linear-gradient(180deg, #ffffff 0%, #f3f2ee 100%)",
+    [DARK]: "linear-gradient(180deg, #272523 0%, #1c1b19 100%)",
+  },
+  btnSecondaryHover: {
+    default: "linear-gradient(180deg, #ffffff 0%, #eae8e3 100%)",
+    [DARK]: "linear-gradient(180deg, #2e2c29 0%, #22201e 100%)",
+  },
+  btnSecondaryActive: {
+    default: "linear-gradient(180deg, #e9e7e2 0%, #f3f2ee 100%)",
+    [DARK]: "linear-gradient(180deg, #181715 0%, #201f1d 100%)",
+  },
+  btnDanger: {
+    default: "linear-gradient(180deg, #fffafa 0%, #fceaea 100%)",
+    [DARK]: "linear-gradient(180deg, rgba(235, 87, 87, 0.16) 0%, rgba(235, 87, 87, 0.08) 100%)",
+  },
+  btnDangerHover: {
+    default: "linear-gradient(180deg, #fff4f4 0%, #f9dada 100%)",
+    [DARK]: "linear-gradient(180deg, rgba(235, 87, 87, 0.24) 0%, rgba(235, 87, 87, 0.14) 100%)",
+  },
+  thumb: "linear-gradient(180deg, #ffffff 0%, #efeee9 100%)",
+  kbd: {
+    default: "linear-gradient(180deg, #ffffff 0%, #eceae4 100%)",
+    [DARK]: "linear-gradient(180deg, #2c2a28 0%, #1f1e1c 100%)",
   },
 });
 

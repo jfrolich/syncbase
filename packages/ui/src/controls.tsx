@@ -7,7 +7,7 @@ import { ToggleGroup } from "@base-ui/react/toggle-group";
 import * as stylex from "@stylexjs/stylex";
 import type { ComponentProps, ReactNode } from "react";
 import { type SxStyle, stateClass } from "./sx.ts";
-import { color, font, motion, radius, shadow, text } from "./tokens.stylex.ts";
+import { color, font, motion, radius, shadow, surface, text } from "./tokens.stylex.ts";
 
 /* ─────────────────────────────── Kbd ─────────────────────────────── */
 
@@ -60,7 +60,7 @@ export function TextArea({
   return (
     <textarea
       {...rest}
-      {...stylex.props(styles.input, styles.textarea, appearance === "field" && styles.inputField, xstyle)}
+      {...stylex.props(styles.input, styles.textarea, appearance === "field" && styles.textareaField, xstyle)}
     />
   );
 }
@@ -232,11 +232,12 @@ const styles = stylex.create({
     justifyContent: "center",
     minWidth: 18,
     height: 18,
-    paddingInline: 4,
+    paddingInline: 5,
     borderRadius: radius.xs,
-    backgroundColor: color.hover,
-    boxShadow: `inset 0 0 0 1px ${color.border}`,
-    color: color.textMuted,
+    backgroundColor: color.raised,
+    backgroundImage: surface.kbd,
+    boxShadow: `inset 0 1px 0 rgba(255,255,255,0.85), 0 0 0 1px ${color.borderStrong}, 0 1.5px 0 ${color.borderStrong}`,
+    color: color.textSecondary,
     fontFamily: font.sans,
     fontSize: text.xxs,
     fontWeight: 500,
@@ -263,10 +264,10 @@ const styles = stylex.create({
     borderRadius: radius.md,
     backgroundColor: color.raised,
     boxShadow: {
-      default: shadow.button,
-      ":focus": `0 0 0 1px ${color.borderFocus}, 0 0 0 3px ${color.accentSoft}`,
+      default: shadow.inset,
+      ":focus": `0 0 0 1px ${color.borderFocus}, 0 0 0 3px ${color.accentSoft}, inset 0 1px 2px rgba(20, 18, 15, 0.05)`,
     },
-    transitionProperty: "box-shadow",
+    transitionProperty: "box-shadow, background-color",
     transitionDuration: motion.fast,
   },
   inputTitle: {
@@ -294,22 +295,46 @@ const styles = stylex.create({
   textarea: {
     display: "block",
     resize: "none",
-    lineHeight: 1.6,
+    lineHeight: 1.55,
     paddingBlock: 0,
+  },
+  textareaField: {
+    height: "auto",
+    minHeight: 96,
+    paddingBlock: 8,
+    paddingInline: 10,
+    resize: "vertical",
+    borderRadius: radius.md,
+    backgroundColor: color.raised,
+    boxShadow: {
+      default: shadow.inset,
+      ":focus": `0 0 0 1px ${color.borderFocus}, 0 0 0 3px ${color.accentSoft}, inset 0 1px 2px rgba(20, 18, 15, 0.05)`,
+    },
+    transitionProperty: "box-shadow, background-color",
+    transitionDuration: motion.fast,
   },
   tabList: {
     position: "relative",
-    display: "flex",
+    display: "inline-flex",
     alignItems: "center",
     gap: 2,
+    padding: 4,
+    maxWidth: "100%",
+    overflowX: "auto",
+    borderRadius: radius.lg,
+    backgroundColor: color.sunken,
+    boxShadow: shadow.inset,
     zIndex: 0,
   },
   tab: {
     appearance: "none",
     position: "relative",
     zIndex: 1,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
     height: 26,
-    paddingInline: 10,
+    paddingInline: 11,
     borderWidth: 0,
     borderStyle: "none",
     borderRadius: radius.md,
@@ -318,6 +343,8 @@ const styles = stylex.create({
     fontFamily: font.sans,
     fontSize: text.sm,
     fontWeight: 500,
+    lineHeight: 1.2,
+    whiteSpace: "nowrap",
     cursor: "pointer",
     outline: "none",
     boxShadow: { default: null, ":focus-visible": shadow.focus },
@@ -335,8 +362,10 @@ const styles = stylex.create({
     width: "var(--active-tab-width)",
     height: "var(--active-tab-height)",
     borderRadius: radius.md,
-    backgroundColor: color.active,
-    boxShadow: `inset 0 0 0 1px ${color.border}`,
+    backgroundColor: color.raised,
+    backgroundImage: surface.btnSecondary,
+    boxShadow:
+      "inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(20, 18, 15, 0.12), 0 0 0 0.5px rgba(20, 18, 15, 0.1)",
     transitionProperty: "left, width",
     transitionDuration: motion.base,
     transitionTimingFunction: motion.ease,
@@ -344,11 +373,11 @@ const styles = stylex.create({
   segmented: {
     display: "inline-flex",
     alignItems: "center",
-    gap: 1,
-    padding: 2,
+    gap: 2,
+    padding: 2.5,
     borderRadius: radius.md,
-    backgroundColor: color.hover,
-    boxShadow: `inset 0 0 0 1px ${color.border}`,
+    backgroundColor: color.sunken,
+    boxShadow: shadow.inset,
   },
   segment: {
     appearance: "none",
@@ -373,6 +402,7 @@ const styles = stylex.create({
   },
   segmentPressed: {
     backgroundColor: color.raised,
+    backgroundImage: surface.btnSecondary,
     color: color.text,
     boxShadow: shadow.button,
   },

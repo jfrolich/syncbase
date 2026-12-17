@@ -8,6 +8,10 @@ export interface WithXStyle {
   xstyle?: SxStyle;
 }
 
+export function cssLength(value: number | string): string {
+  return typeof value === "number" ? `${value}px` : value;
+}
+
 /**
  * Turn a state-dependent StyleX selection into a Base UI `className`
  * callback, so StyleX can style `highlighted`, `selected`, `open`,

@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./tokens.stylex": "./src/tokens.stylex.ts",
+    "./cloud-theme.stylex": "./src/cloud-theme.stylex.ts",
     "./global.css": "./src/global.css"
   },
   "dependencies": {
