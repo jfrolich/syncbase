@@ -251,7 +251,7 @@ Works on `accessor` fields (recommended) and on plain class fields.
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `type` | `"string" \| "number" \| "boolean" \| "bytes" \| "json"` | from the TypeScript type | Stored value type. `syncbase lock` and `syncbase serve` read it from the field's TypeScript type. Name it only for an indexed number or boolean field on a server that is given `models` without a lockfile. |
+| `type` | `"string" \| "number" \| "boolean" \| "bytes" \| "json"` | from the initial value | Stored value type. `syncbase lock` and `syncbase serve` read it from the field's TypeScript type; `@model` reads it from the field's initial value (or `default`): a number, boolean, `Uint8Array`, or object/array makes it `number`, `boolean`, `bytes`, or `json`, and `""`, `undefined` or `null` makes it `string`. Name it only when the initial value does not show the type, such as `accessor score: number \| null = null`. |
 | `indexed` | `boolean` | `false` | Build a posting-list index. Required for `where()` slices and `hasMany` foreign keys. |
 | `fullText` | `boolean` | `false` | Tokenize into full-text postings (`__ft:<field>`). Enables `query().search()`. |
 | `lazy` | `boolean` | `false` | Value is fetched on first read instead of with the row. |

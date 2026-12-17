@@ -25,6 +25,43 @@ export interface FieldMeta {
   defaultValue?: () => unknown;
   /** @internal An `accessor` field's initializer value on an instance (what a row lacking the field shows). */
   readInitial?: (instance: object) => unknown;
+  /** @internal No `type` option: `@model` takes the type from the field's initial value. */
+  inferType?: boolean;
+}
+
+/** The field type of an initial value: `0` is a number, `[]` and `{}` are JSON, and so on. */
+function fieldTypeOf(value: unknown): FieldType {
+  if (typeof value === "number") return "number";
+  if (typeof value === "boolean") return "boolean";
+  if (value instanceof Uint8Array) return "bytes";
+  if (typeof value === "object" && value !== null) return "json";
+  return "string";
+}
+
+/**
+ * Give each field declared without a `type` the type of its initial value, read from one
+ * instance built without a store (`@field() accessor tokensUsed = 0` is a number). A field
+ * whose instance cannot be built, or whose initial value is `undefined` or `null`, stays a string.
+ */
+function inferFieldTypes(target: ModelClass, fields: Map<string, FieldMeta>): void {
+  const pending = [...fields.values()].filter((f) => f.inferType);
+  if (pending.length === 0) return;
+  let probe: Record<string, unknown> | null = null;
+  try {
+    probe = new target() as Record<string, unknown>;
+  } catch {
+    // A constructor that needs arguments: use the `default` options only.
+  }
+  for (const f of pending) {
+    let value: unknown;
+    try {
+      value = probe ? (f.readInitial ? f.readInitial(probe) : probe[f.name]) : f.defaultValue?.();
+    } catch {
+      value = f.defaultValue?.();
+    }
+    f.type = fieldTypeOf(value);
+    delete f.inferType;
+  }
 }
 
 export interface BelongsToMeta {
@@ -220,6 +257,8 @@ export function model<T = any>(options: ModelOptions<T> = {}) {
     classMetaMap.set(target, modelMeta);
     // Attach symbol lookup as well for environments inspecting metadata directly.
     (target as unknown as Record<PropertyKey, unknown>)[METADATA_SYMBOL] = modelMeta;
+    // After registration: building the probe instance may read the model's metadata.
+    inferFieldTypes(target, modelMeta.fields);
   };
 }
 
@@ -249,6 +288,7 @@ export function field<T = unknown>(options: FieldOptions<T> = {}) {
     pending.fields.set(propName, {
       name: propName,
       type: options.type ?? "string",
+      ...(options.type || options.enumValues ? {} : { inferType: true }),
       indexed: options.indexed ?? false,
       lazy: options.lazy ?? false,
       fullText: options.fullText ?? false,

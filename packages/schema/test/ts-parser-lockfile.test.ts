@@ -395,7 +395,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       const host = createInProcessHost({ models: UNTYPED_MODELS, lockfile, wasm, opfsOptions: { getOpfsRoot: async () => null } });
       const store = new SyncedStore({ models: UNTYPED_MODELS, lockfile, host, syncGroups: ["proj:p1"] });
 
-      // The types the checker read; the decorators alone call every one of these a string.
+      // The types the checker read; the decorators infer the same ones from the initializers.
       const types = (schema: typeof store.schema) => Object.fromEntries(schema.models.Run!.fields.map((x) => [x.name, x.fieldType]));
       expect(types(store.schema)).toEqual({
         projectId: "string",
@@ -404,7 +404,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
         cancelled: "boolean",
         tags: "json",
       });
-      expect(types(buildSchemaDescriptor(UNTYPED_MODELS)).tokensUsed).toBe("string");
+      expect(types(buildSchemaDescriptor(UNTYPED_MODELS))).toEqual(types(store.schema));
       expect(store.schemaVersion).toBe(3);
       expect(host.host.opfsHost).toBeNull();
       // A server's slice of an indexed number field is keyed by the number, not by its text.
