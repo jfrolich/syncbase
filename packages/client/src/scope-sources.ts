@@ -1,0 +1,295 @@
+import { parseScopeKey } from "./decorators.ts";
+import type { HostSyncTabParams } from "./host-sync.ts";
+import type { OpfsWorkerHost } from "./opfs-worker.ts";
+import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
+import { SyncHttpError, type SyncTransport } from "./transport.ts";
+import { isRowDeleted, type RowKey, type ServerBatch, type StreamRelayFrame, type MutationOp } from "./types.ts";
+
+export interface ScopeSyncStatus {
+  state: "detached" | "bootstrapping" | "catchingUp" | "live" | "revoked" | "error" | "evicting";
+  error: string | null;
+}
+
+class Slot implements ScopeSyncStatus {
+  state: ScopeSyncStatus["state"] = "detached";
+  error: string | null = null;
+  tabs = new Map<string, number>();
+  transport?: SyncTransport;
+  unsub: Array<() => void> = [];
+  sent = new Set<string>();
+  generation = 0;
+  attempt = 0;
+  timer?: ReturnType<typeof setTimeout>;
+  retry?: ReturnType<typeof setTimeout>;
+  constructor(readonly key: string, readonly host: OpfsWorkerHost) {}
+  pending() { return this.host.liveWrites().filter(p => p.scopeKey === this.key); }
+  drafts() { return [...this.host.drafts.values()].flatMap(m => [...m.values()]).filter(p => p.scopeKey === this.key); }
+}
+
+function affected(op: MutationOp): RowKey[] {
+  return op.op === "batch" ? op.ops.flatMap(affected) : [{ model: op.model, id: op.id }];
+}
+
+/** A socket owns its own inbox. Only publishing an answer waits on other sources. */
+export class ScopeSources {
+  private slots = new Map<string, Slot>();
+  constructor(private deps: {
+    ready(): Promise<OpfsWorkerHost>;
+    transport(key: string): SyncTransport;
+    params(): HostSyncTabParams;
+    online(): boolean;
+    publish(fn: () => Promise<void>): Promise<void>;
+    apply(host: OpfsWorkerHost, batch: ServerBatch, key: string): Promise<void>;
+    status(): void;
+    flush(): void;
+    relay(frame: StreamRelayFrame): void;
+    clear(key: string, rows?: RowKey[], seq?: number): void;
+    limit(): number;
+    grace(): number;
+  }) {}
+
+  status(): Record<string, ScopeSyncStatus> {
+    return Object.fromEntries([...this.slots].map(([key, { state, error }]) => [key, { state, error }]));
+  }
+
+  private slot(host: OpfsWorkerHost, key: string) {
+    let s = this.slots.get(key);
+    if (!s) {
+      if (!host.scopeModels(key).length) throw new Error(`Unknown scope: ${key}`);
+      this.slots.set(key, s = new Slot(key, host));
+    }
+    return s;
+  }
+
+  async attach(tab: string, key: string) {
+    const s = this.slot(await this.deps.ready(), key);
+    clearTimeout(s.timer);
+    s.tabs.set(tab, (s.tabs.get(tab) ?? 0) + 1);
+    if (s.state === "revoked") this.set(s, "detached");
+    this.start(s);
+  }
+
+  detach(tab: string, key: string, all = false) {
+    const s = this.slots.get(key);
+    if (!s?.tabs.has(tab)) return;
+    const left = s.tabs.get(tab)! - 1;
+    if (left && !all) s.tabs.set(tab, left);
+    else s.tabs.delete(tab);
+    if (s.tabs.size || s.pending().length) return;
+    const close = () => {
+      if (s.state === "revoked" || s.state === "evicting" || s.pending().length) return;
+      this.close(s);
+      s.host.markDetached(key);
+      this.trim(s.host);
+    };
+    if (this.deps.grace() && s.state === "live") s.timer = setTimeout(close, this.deps.grace());
+    else close();
+  }
+
+  releaseTab(tab: string) { for (const key of this.slots.keys()) this.detach(tab, key, true); }
+  stop() {
+    for (const s of this.slots.values()) if (s.state !== "evicting" && s.state !== "revoked") this.close(s);
+  }
+  resume(host: OpfsWorkerHost) {
+    for (const s of this.slots.values()) if (s.tabs.size) this.start(s);
+    this.sendPending(host);
+  }
+  sendPending(host: OpfsWorkerHost) {
+    for (const key of new Set(host.liveWrites().map(p => p.scopeKey))) {
+      if (!key) continue;
+      const s = this.slot(host, key);
+      if (s.state === "live") this.send(s);
+      else this.start(s);
+    }
+  }
+
+  private send(s: Slot) {
+    const gen = s.generation;
+    const pending = s.pending();
+    const todo = pending.filter(p => !s.sent.has(p.clientEventId));
+    if (!pending.length && !s.tabs.size && !s.timer) {
+      this.close(s);
+      s.host.markDetached(s.key);
+      this.trim(s.host);
+    }
+    if (!todo.length) return;
+    for (const p of todo) s.sent.add(p.clientEventId);
+    void s.transport!.sendMutations(todo).then(sent => {
+      if (sent === false) throw new Error("scope disconnected");
+    }).catch(err => this.fail(s, gen, err));
+  }
+
+  private set(s: Slot, state: Slot["state"], error: string | null = null) {
+    s.state = state;
+    s.error = error;
+    this.deps.status();
+  }
+  private close(s: Slot) {
+    s.generation++;
+    clearTimeout(s.timer);
+    s.timer = undefined;
+    clearTimeout(s.retry);
+    for (const off of s.unsub.splice(0)) off();
+    s.transport?.disconnect();
+    s.transport = undefined;
+    s.sent.clear();
+    this.deps.clear(s.key);
+    this.set(s, "detached");
+  }
+
+  private fail(s: Slot, gen: number, err: unknown) {
+    if (s.generation !== gen) return;
+    if (err instanceof SyncHttpError && [403, 410].includes(err.status)) return this.remove(s, true);
+    this.close(s);
+    this.set(s, "error", String(err));
+    s.retry = setTimeout(() => {
+      this.set(s, "detached");
+      this.start(s);
+    }, Math.min(30000, 250 * 2 ** s.attempt++));
+  }
+
+  private start(s: Slot) {
+    if (!this.deps.online() || s.state !== "detached" || (!s.tabs.size && !s.pending().length)) return;
+    const gen = ++s.generation;
+    void this.open(s, gen).catch(err => this.fail(s, gen, err));
+  }
+
+  private async open(s: Slot, gen: number) {
+    const { host, key } = s;
+    const current = () => gen === s.generation;
+    const cursor = () => host.scopeSeqs[key] ?? 0;
+    this.set(s, cursor() ? "catchingUp" : "bootstrapping");
+    const transport = s.transport = this.deps.transport(key);
+    const params = this.deps.params();
+    const inbox: ServerBatch[] = [];
+    const snapshot = async () => {
+      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion);
+      if (!current()) return;
+      await this.deps.publish(async () => {
+        if (!current()) return;
+        await host.replaceScopeConfirmed(key, encodeRows(boot.rows));
+        host.advanceSource(boot.headSeq, key);
+        this.deps.flush();
+      });
+    };
+    const apply = (batch: ServerBatch) => this.deps.publish(async () => {
+      if (!current()) return;
+      await this.deps.apply(host, batch, key);
+      for (const ev of batch.events) {
+        this.deps.clear(key, affected(ev.op), ev.seq);
+        if (ev.clientEventId) s.sent.delete(ev.clientEventId);
+        for (const id of ev.coalescedClientEventIds ?? []) s.sent.delete(id);
+      }
+      for (const id of batch.ackedClientEventIds ?? []) s.sent.delete(id);
+      for (const r of batch.rejected) s.sent.delete(r.clientEventId);
+      this.deps.status();
+    });
+    const catchUp = async () => {
+      if (!transport.fetchDelta) return snapshot();
+      while (current()) {
+        const from = cursor();
+        const page = await transport.fetchDelta(from, params.syncGroups, { schemaVersion: host.schemaVersion });
+        if (!current()) return;
+        if (page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) return snapshot();
+        await apply(page);
+        if (!page.hasMore) return;
+        if (cursor() <= from) throw new Error("scope delta made no progress");
+      }
+    };
+    let draining = false;
+    const drain = async () => {
+      if (draining) return;
+      draining = true;
+      while (current() && inbox.length) {
+        const b = inbox.shift()!;
+        const prev = Math.max(b.prevSeq ?? 0, b.prevPartitionSeqs?.[`$scope:${key}`] ?? 0);
+        if (prev > cursor()) await catchUp();
+        if (!current()) return;
+        if (prev > cursor()) throw new Error("gap in scope stream");
+        await apply(b);
+      }
+      draining = false;
+      if (!current()) return;
+      s.attempt = 0;
+      this.set(s, "live");
+      this.send(s);
+    };
+    s.unsub.push(transport.onServerBatch(b => {
+      inbox.push(b);
+      if (s.state === "live") void drain().catch(err => this.fail(s, gen, err));
+    }));
+    if (transport.onStreamRelay) s.unsub.push(transport.onStreamRelay(frame => {
+      if (current() && frame.scopeKey === key) this.deps.relay(frame);
+    }));
+    if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (current()) this.remove(s, true); }));
+    let connected = false;
+    if (transport.onConnectionState) s.unsub.push(transport.onConnectionState(state => {
+      if (state === "connected") connected = true;
+      if (connected && state === "disconnected") queueMicrotask(() => this.fail(s, gen, state));
+    }));
+    try {
+      await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [] });
+    } catch (err) {
+      // Browsers hide the HTTP status of a failed WebSocket upgrade. A
+      // one-event delta distinguishes revoked access from an outage.
+      if (current() && !(err instanceof SyncHttpError)) {
+        await transport.fetchDelta?.(cursor(), params.syncGroups, { schemaVersion: host.schemaVersion, limit: 1 });
+      }
+      throw err;
+    }
+    if (!current()) return;
+    if (cursor()) await catchUp();
+    else await snapshot();
+    await drain();
+  }
+
+  parentsChanged(host: OpfsWorkerHost, keys?: RowKey[]) {
+    for (const key of new Set([...Object.keys(host.scopeSeqs), ...this.slots.keys()])) {
+      const { id } = parseScopeKey(key);
+      const model = host.scopeModels(key)[0]?.scope?.parent;
+      if (!model || (keys && !keys.some(k => k.model === model && k.id === id))) continue;
+      const row = host.engine!.getConfirmed!(model, id);
+      if (!row || isRowDeleted(decodeRow(row))) this.remove(this.slot(host, key), true);
+    }
+  }
+
+  private trim(host: OpfsWorkerHost) {
+    const keys = Object.keys(host.scopeSeqs);
+    if (keys.length <= this.deps.limit()) return;
+    const age = (key: string) => host.scopeMeta[key]?.lastDetachedAtMs ?? 0;
+    for (const key of keys.sort((a, b) => age(a) - age(b))) {
+      const s = this.slot(host, key);
+      if (s.state === "evicting") return;
+      if (s.state !== "detached" || s.tabs.size || s.pending().length || s.drafts().length) continue;
+      this.remove(s, false);
+      return;
+    }
+  }
+
+  private remove(s: Slot, revoke: boolean) {
+    if (s.state === "revoked" || (s.state === "evicting" && !revoke)) return;
+    this.close(s);
+    this.set(s, "evicting");
+    const { host, key, generation } = s;
+    void this.deps.publish(async () => {
+      await host.forgetScope(key);
+      if (generation !== s.generation) return;
+      const writes = [...s.pending(), ...s.drafts()];
+      if (!writes.length || revoke) {
+        const { id } = parseScopeKey(key);
+        const fks = new Map(host.scopeModels(key).map(m => [m.name, m.scope!.foreignKey]));
+        const keys = writes.flatMap(w => affected(w.op));
+        for (const r of decodeRows(host.engine!.exportConfirmedRows!(true))) {
+          const fk = fks.get(r.key.model);
+          if (fk && r.row.fields[fk]?.value === id) keys.push(r.key);
+        }
+        if (keys.length) await host.evictRows(keys);
+        if (revoke) for (const draft of host.drafts.values()) for (const [cid, w] of draft) if (w.scopeKey === key) draft.delete(cid);
+        this.deps.flush();
+      }
+      this.set(s, revoke ? "revoked" : "detached");
+      if (!revoke) this.start(s);
+      this.trim(host);
+    }).catch(err => this.set(s, "error", String(err)));
+  }
+}

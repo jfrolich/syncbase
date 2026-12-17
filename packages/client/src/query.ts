@@ -77,6 +77,7 @@ export class SyncbaseQuery<T extends Model> {
   private _limit: number | null = null;
   private _after: QueryCursor | null = null;
   private _includeTotal = false;
+  private _distinctBy?: string;
   private _overlay: string | null = null;
 
   constructor(store: SyncedStore, ctor: ModelClass<T>) {
@@ -146,6 +147,7 @@ export class SyncbaseQuery<T extends Model> {
 
   /** Opaque JS predicate, evaluated after the engine over live models. */
   filter(predicate: (item: T) => boolean): this {
+    if (this._distinctBy) throw new Error("distinctBy cannot be combined with .filter(fn)");
     this._predicates.push(predicate);
     return this;
   }
@@ -178,6 +180,13 @@ export class SyncbaseQuery<T extends Model> {
   /** Append a sort key; later calls break ties (`_id` asc always breaks the rest). */
   orderBy(field: SortableField<T>, direction: SortDirection = "asc", nulls: NullsOrder = "last"): this {
     this._sorts.push({ field, direction, nulls });
+    return this;
+  }
+
+  distinctBy(field: string): this {
+    if (this._predicates.length) throw new Error("distinctBy cannot be combined with .filter(fn)");
+    if (!field || field === "_score") throw new Error("invalid distinctBy field");
+    this._distinctBy = field;
     return this;
   }
 
@@ -218,6 +227,7 @@ export class SyncbaseQuery<T extends Model> {
   toSpec(): QuerySpec {
     const model = getModelMeta(this._ctor).name;
     const spec: QuerySpec = { model };
+    if (this._distinctBy) spec.distinctBy = this._distinctBy;
     const filter = this.filterExpr();
     if (filter) spec.filter = filter;
     if (this._sorts.length > 0) spec.sort = this._sorts.map((s) => ({ ...s }));
@@ -413,6 +423,7 @@ export class SyncbaseQuery<T extends Model> {
 
   private countSpec(): QuerySpec {
     const spec: QuerySpec = { model: getModelMeta(this._ctor).name };
+    if (this._distinctBy) spec.distinctBy = this._distinctBy;
     const filter = this.filterExpr();
     if (filter) spec.filter = filter;
     return spec;

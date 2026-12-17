@@ -190,7 +190,7 @@ export function emitTypeScript(ir: SchemaIR): string {
       ? `, allowedSyncGroupPrefixes: ${JSON.stringify(m.allowedSyncGroupPrefixes)}`
       : "";
     lines.push(
-      `@model({ name: ${JSON.stringify(m.name)}, loadStrategy: ${JSON.stringify(m.loadStrategy)}${prefixes}${tsSyncGroupsFn(m)} })`,
+      `@model({ name: ${JSON.stringify(m.name)}, loadStrategy: ${JSON.stringify(m.loadStrategy)}${m.scope ? `, scope: ${JSON.stringify(m.scope)}` : ""}${m.syncMode ? `, syncMode: ${JSON.stringify(m.syncMode)}` : ""}${prefixes}${tsSyncGroupsFn(m)} })`,
     );
     lines.push(`export class ${m.name} extends Model {`);
     for (const f of m.fields) {

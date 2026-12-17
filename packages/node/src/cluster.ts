@@ -41,6 +41,10 @@ import {
 } from "@syncbase/client";
 import {
   type AuthenticatedUser,
+  type ScopeAcl, type ScopeAuthorization, type SearchProjectionOptions, type StreamCoalescingOptions,
+  type WorkspaceSequencerOptions, type ProjectionTargets, type SearchProjectionEvent, type TailSnapshot,
+  ScopedSyncRoom, scopeAclAllows, scopeStoragePrefix, scopeTombstoneKey,
+  SearchProjectionIngestor, ObjectProjectionStateStore,
   type BeforeWriteHook,
   type ClusterNode,
   type CommitBatchEntry,
@@ -230,6 +234,11 @@ export const CLUSTER_OWNER_HEADER = "x-syncbase-owner";
 export type ClusterWalMode = "follower" | "epoch";
 
 export interface ClusterServerOptions {
+  authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
+  searchProjection?: SearchProjectionOptions;
+  projectionTargets?: ProjectionTargets;
+  streamCoalescing?: StreamCoalescingOptions;
+  resolveQueryOnlyPartitions?(auth: AuthenticatedUser, model: string): string[] | Promise<string[]>;
   /** The `@model` classes of the app. Give this or `schema`. */
   models?: ModelClass[];
   /** A ready schema descriptor (e.g. `schemaIRToDescriptor` of a lockfile), for hosts without the model classes. */
@@ -423,7 +432,16 @@ export interface ClusterGcRunOptions {
   gc?: GcPolicyOverrides;
 }
 
+interface ScopeRoute { scopeKey: string; acl: ScopeAcl }
+type SourceAction = { workspaceId: string } & (
+  | { scope: ScopeRoute; kind: "acl" | "delete" | "flush"; grace?: number }
+  | { partition: string; kind: "project"; events: SearchProjectionEvent[] }
+  | { partition: string; kind: "tail"; model: string }
+);
+
 export interface ClusterWsData {
+  scope?: ScopeRoute;
+  readOnly?: boolean;
   workspaceId: string;
   workspaceKey: string;
   userId: string;
@@ -433,6 +451,8 @@ export interface ClusterWsData {
 }
 
 interface OwnedWorkspace {
+  room?: ScopedSyncRoom;
+  ingestor?: SearchProjectionIngestor;
   epoch: number;
   sequencer: WorkspaceSequencer;
   walStore: WalStore;
@@ -450,6 +470,8 @@ interface OwnedWorkspace {
 }
 
 interface LocalWorkspace {
+  scope?: ScopeRoute;
+  partition?: string;
   workspaceId: string;
   workspaceKey: string;
   fanout: WorkspaceFanout;
@@ -613,6 +635,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   // unowned/evicted workspace (no active owner, no hot WAL): serves straight
   // from object-store segments and delta packs without claiming `own.json`.
   const coldReadWorker = createSyncbaseWorker<undefined>({
+    authorizeScope: async (auth, key) => ({ allowed: false, ...await options.authorizeScope?.(auth, key), cold: true }),
+    getScopeRoom: () => { throw new Error("cold scope cannot wake an owner"); },
+    resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
+    readQueryOnlyTail: searchTail,
     schema,
     authenticate: async (request) => authByRequest.get(request) ?? null,
     getR2: () => r2,
@@ -697,9 +723,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           deserializeAttachment: () => att,
         };
         ws.data.adapter = adapter;
-        const local = localWorkspace(ws.data.workspaceId, ws.data.workspaceKey);
+        const local = localWorkspace(ws.data.workspaceId, ws.data.workspaceKey, ws.data.scope);
         local.lastActiveMs = Date.now();
         local.fanout.acceptClient(adapter, {
+          scopeAuthorized: !!local.scope, readOnly: ws.data.readOnly,
           clientId: ws.data.clientId,
           userId: ws.data.userId,
           syncGroups: ws.data.syncGroups,
@@ -725,6 +752,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       close(ws) {
         const adapter = ws.data.adapter;
         if (adapter) workspaces.get(ws.data.workspaceKey)?.fanout.onWebSocketClose(adapter);
+        if (ws.data.scope && options.streamCoalescing && state === "running") {
+          void sourceAction({ workspaceId: ws.data.workspaceId, scope: ws.data.scope, kind: "flush" }).catch(() => {});
+        }
       },
     },
   });
@@ -1033,10 +1063,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   /** Outgoing side of the fan-out bus on an owner, receiving side on every replica. */
   const bus = new HttpFanoutBus({ fetch: fetchImpl, headers: clusterHeaders(), maxRetries: 2, retryBaseDelayMs: 25 });
 
-  function localWorkspace(workspaceId: string, workspaceKey: string): LocalWorkspace {
+  function localWorkspace(workspaceId: string, workspaceKey: string, scope?: ScopeRoute, partition?: string): LocalWorkspace {
     let local = workspaces.get(workspaceKey);
     if (local) return local;
     const entry: LocalWorkspace = {
+      scope, partition,
       workspaceId,
       workspaceKey,
       fanout: undefined as unknown as WorkspaceFanout,
@@ -1054,6 +1085,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       {
         // The mirror would serve events the owner may still take back.
         hotTailMaxEvents: 0,
+        scope: scope && {
+          key: scope.scopeKey, acl: () => scope.acl, head: () => entry.owned?.sequencer.durableSeq ?? 0,
+          updateAcl: acl => { if (acl.aclSeq > scope.acl.aclSeq) scope.acl = acl; },
+        },
         schemaVersion: options.schemaVersion,
         minClientSchemaVersion: options.minClientSchemaVersion,
       },
@@ -1077,15 +1112,16 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     local.activating ??= (async () => {
       if (local.releasing) await local.releasing.catch(() => {});
       const walStore = await createWal(local.workspaceId, local.workspaceKey, epoch);
-      const sequencer = new OwnerSequencer({
+      const config: WorkspaceSequencerOptions = {
         workspaceId: local.workspaceId,
+        partitionId: local.partition,
         schema,
         objectStore: store,
         r2,
         keyPrefixMode,
         blockCache,
         // With a worker the owner only consolidates; the worker compacts after each consolidation.
-        autoCompaction: compactionWorker ? false : autoCompaction,
+        autoCompaction: compactionWorker && !local.scope ? false : autoCompaction,
         ...(options.tombstoneRetentionMs !== undefined ? { tombstoneRetentionMs: options.tombstoneRetentionMs } : {}),
         ...(options.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: options.checkpointLifetimeMs } : {}),
         segmentCodec: codec,
@@ -1108,12 +1144,32 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           : options.onMetric,
         walStore,
         ownerEpoch: epoch,
-        speculativeRelay,
+        speculativeRelay: !local.partition && speculativeRelay,
         fanoutBus: bus,
         onFenced: () => dropOwned(local),
+      };
+      const room: ScopedSyncRoom | undefined = local.scope && new ScopedSyncRoom({
+        ...config, ...local.scope, deltaPacks: true,
+        searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing,
+        createSequencer: opts => new OwnerSequencer(opts),
+        onAclChange: scopeAcl => void signalScope(local, epoch, { scopeAcl }),
+        onStreamRelay: streamRelay => void signalScope(local, epoch, { streamRelay, scopeAcl: room!.acl }),
       });
-      await sequencer.ensureInitialized();
+      const sequencer = room?.sequencer ?? new OwnerSequencer(config);
+      if (room) {
+        await room.ensureInitialized();
+        local.scope!.acl = room.acl;
+      } else await sequencer.ensureInitialized();
+      const ingestor = local.partition && options.projectionTargets ? new SearchProjectionIngestor({
+        sequencer, targets: options.projectionTargets,
+        stateStore: new ObjectProjectionStateStore(store, local.workspaceKey, epoch),
+      }) : undefined;
+      await ingestor?.resume();
       const worker = createSyncbaseWorker<undefined>({
+        authorizeScope: options.authorizeScope,
+        getScopeRoom: () => room!,
+        resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
+        readQueryOnlyTail: searchTail,
         schema,
         authenticate: async (request) => authByRequest.get(request) ?? null,
         getR2: () => r2,
@@ -1145,6 +1201,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         migrations: options.migrations,
       });
       const owned: OwnedWorkspace = {
+        room, ingestor,
         epoch,
         sequencer,
         walStore,
@@ -1155,9 +1212,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         compactAgain: false,
         compactionPaused: false,
       };
-      sequencer.backgroundCompaction = () => owned.compaction;
+      if (sequencer instanceof OwnerSequencer) sequencer.backgroundCompaction = () => owned.compaction;
       // Lost while waking up (lease lost, fenced, or the server stopped)?
       if (coordinator.takeoverInfo(local.workspaceKey)?.epoch !== epoch || state === "stopped") {
+        room?.dispose();
         throw new NotOwnerError();
       }
       local.owned = owned;
@@ -1178,7 +1236,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
    */
   function requestCompaction(local: LocalWorkspace): void {
     const owned = local.owned;
-    if (!owned || !compactionWorker) return;
+    // Scoped publishers must share the room's deletion fence.
+    if (!owned || !compactionWorker || local.scope) return;
     if (owned.compaction) {
       owned.compactAgain = true;
       return;
@@ -1246,6 +1305,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   function dropOwned(local: LocalWorkspace): void {
     const owned = local.owned;
     if (!owned) return;
+    owned.room?.dispose();
     local.owned = null;
     for (const shard of owned.shards.values()) shard.remove();
     owned.shards.clear();
@@ -1265,6 +1325,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       try {
         // Requests that already reached the sequencer finish first; new ones wait for `releasing`.
         while (owned.active > 0) await new Promise<void>((r) => setTimeout(r, 1));
+        if (owned.room) {
+          if (await owned.room.isDeleted()) return;
+          await owned.room.flushStreamBuffers();
+          await owned.room.flushSearchProjection();
+        }
         await owned.sequencer.waitForBackgroundWork();
         // Consolidate, so the next owner starts from segments and has no WAL to recover.
         await owned.sequencer.flushL0ToR2();
@@ -1272,6 +1337,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         await owned.sequencer.waitForBackgroundWork();
         if (bundler && !bundler.fenced) await bundler.flush();
       } finally {
+        owned.room?.dispose();
         compactionWorker?.forget(local.workspaceKey);
         local.owned = null;
         for (const shard of owned.shards.values()) shard.remove();
@@ -1286,6 +1352,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   }
 
   /** Commit through whoever owns the workspace: the local sequencer, or the owner over HTTP. */
+  async function submit(owned: OwnedWorkspace, entries: CommitBatchEntry[]): Promise<ServerBatch> {
+    const { room } = owned;
+    if (!room) return owned.sequencer.commitMultiUserBatch(entries);
+    if (!options.streamCoalescing) return room.commitMultiUserBatch(entries);
+    const parts = await Promise.all(entries.map(e => room.submitMutations(e)));
+    return { ...parts.at(-1)!, events: parts.flatMap(p => p.events), rejected: parts.flatMap(p => p.rejected),
+      ackedClientEventIds: parts.flatMap(p => p.ackedClientEventIds ?? []) };
+  }
+
   async function commit(local: LocalWorkspace, entries: CommitBatchEntry[]): Promise<ServerBatch> {
     local.lastActiveMs = Date.now();
     local.inFlight++;
@@ -1308,7 +1383,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         if (target.local) {
           try {
             const owned = await activate(local, target.epoch);
-            const res = await withOwned(local, owned, () => owned.sequencer.commitMultiUserBatch(entries));
+            const res = await withOwned(local, owned, () => submit(owned, entries));
             if (res.ran) return res.value;
             lastErr = new NotOwnerError();
           } catch (err) {
@@ -1324,7 +1399,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           res = await fetchImpl(`${target.ownerUrl}${CLUSTER_COMMIT_PATH}`, {
             method: "POST",
             headers: { "content-type": "application/json", ...clusterHeaders() },
-            body: walJsonStringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, entries }),
+            body: walJsonStringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, scope: local.scope, entries }),
           });
         } catch (err) {
           lastErr = err;
@@ -1386,10 +1461,14 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         const res = await fetchImpl(`${target.ownerUrl}${CLUSTER_REGISTER_SHARD_PATH}`, {
           method: "POST",
           headers: { "content-type": "application/json", ...clusterHeaders() },
-          body: JSON.stringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, shardUrl: url }),
+          body: JSON.stringify({ workspaceId: local.workspaceId, workspaceKey: local.workspaceKey, scope: local.scope, shardUrl: url }),
         });
         if (res.ok) {
-          const body = (await res.json()) as { owner: string; headSeq: number };
+          const body = (await res.json()) as { owner: string; headSeq: number; acl?: ScopeAcl };
+          if (local.scope && body.acl && body.acl.aclSeq >= local.scope.acl.aclSeq) {
+            local.scope.acl = body.acl;
+            local.fanout.kickUnauthorizedSockets(body.acl);
+          }
           noteOwner(local, body.owner);
           hintOwner(local.workspaceKey, target.ownerUrl);
           // Whatever the owner committed before this replica was on its bus was never pushed here.
@@ -1444,6 +1523,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       }
       const idle =
         local.inFlight === 0 &&
+        !owned?.room?.deletionPending &&
         !local.activating &&
         !local.releasing &&
         local.fanout.socketCount === 0 &&
@@ -1634,6 +1714,70 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     return !options.clusterSecret || req.headers.get(CLUSTER_SECRET_HEADER) === options.clusterSecret;
   }
 
+  function signalScope(local: LocalWorkspace, epoch: number, signal: {
+    scopeAcl?: ScopeAcl; streamRelay?: import("@syncbase/client").StreamRelayFrame; scopeDeleted?: boolean;
+  }) {
+    const head = local.owned?.sequencer.durableSeq ?? 0;
+    return bus.publish({ workspaceKey: local.workspaceKey, ...signal,
+      batch: { batchId: crypto.randomUUID(), batchNum: 0, firstSeq: head, lastSeq: head, epoch, events: [] } });
+  }
+
+  async function searchTail(model: string, partitions: string[], _fresh: boolean | undefined, workspaceId: string) {
+    const parts = await Promise.all(partitions.map(partition => sourceAction({ workspaceId, partition, model, kind: "tail" })));
+    return Object.assign({}, ...parts.map(p => p.tail));
+  }
+
+  async function sourceAction(action: SourceAction, forwarded = false): Promise<{
+    acl?: ScopeAcl; tail?: Record<string, TailSnapshot>; finalSeq?: number;
+  }> {
+    const { workspaceId } = action;
+    const scope = "scope" in action ? action.scope : undefined;
+    const partition = "partition" in action ? action.partition : undefined;
+    if (!scope && !partition) throw new Error("missing search partition");
+    const key = scope ? scopeStoragePrefix(workspaceId, scope.scopeKey, keyPrefixMode) : workspaceStoragePrefix(workspaceId, partition, keyPrefixMode);
+    if (action.kind === "tail" && await coordinator.peekOwnership(key) === "unowned") return { tail: {} };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const target = await route(key, forwarded || attempt > 0);
+      if (!target.local) {
+        if (forwarded) throw new NotOwnerError();
+        const res = await fetchImpl(`${target.ownerUrl}${CLUSTER_PATH_PREFIX}/source`, {
+          method: "POST", headers: clusterHeaders(), body: walJsonStringify(action),
+        }).catch(() => {
+          suspects.add(target.ownerUrl);
+          return null;
+        });
+        if (res?.ok) return walJsonParse(await res.text());
+        if (res && !RETRYABLE_FORWARD_STATUS.has(res.status)) throw new Error(`source owner returned ${res.status}`);
+        coordinator.invalidate(key);
+        continue;
+      }
+      const local = localWorkspace(workspaceId, key, scope, partition);
+      local.lastActiveMs = Date.now();
+      const owned = await activate(local, target.epoch);
+      const result = await withOwned(local, owned, async () => {
+        if (action.kind === "tail") return { tail: await owned.sequencer.readDurableTail(action.model) };
+        if (action.kind === "project") {
+          if (!owned.ingestor) throw new Error("projectionTargets required");
+          await owned.ingestor.applyBatch(action.events);
+          return {};
+        }
+        const room = owned.room!;
+        if (action.kind === "delete") {
+          const { finalSeq } = await room.destroyScope(action.grace);
+          await signalScope(local, owned.epoch, { scopeDeleted: true });
+          await room.finishDeletion();
+          return { finalSeq };
+        }
+        if (await room.isDeleted()) return {};
+        if (action.kind === "flush") await room.flushStreamBuffers();
+        return { acl: await room.updateScopeAcl(action.scope.acl) };
+      });
+      if (result.ran) return result.value;
+      await local.releasing;
+    }
+    throw new NotOwnerError();
+  }
+
   async function handleCluster(req: Request, pathname: string): Promise<Response> {
     if (pathname === CLUSTER_HEALTH_PATH) {
       if (state !== "running" || leaseLost) return json({ ok: false, nodeId }, 503);
@@ -1641,11 +1785,15 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
     if (req.method !== "POST") return json({ error: "method-not-allowed" }, 405);
 
+    if (pathname === `${CLUSTER_PATH_PREFIX}/source`) {
+      const result = await sourceAction(walJsonParse<SourceAction>(await req.text()), true);
+      return new Response(walJsonStringify(result));
+    }
     if (pathname === CLUSTER_COMMIT_PATH) {
-      const body = walJsonParse<{ workspaceId: string; workspaceKey: string; entries: CommitBatchEntry[] }>(
+      const body = walJsonParse<{ workspaceId: string; workspaceKey: string; scope?: ScopeRoute; entries: CommitBatchEntry[] }>(
         await req.text(),
       );
-      const local = localWorkspace(body.workspaceId, body.workspaceKey);
+      const local = localWorkspace(body.workspaceId, body.workspaceKey, body.scope);
       local.lastActiveMs = Date.now();
       if (local.releasing) await local.releasing.catch(() => {});
       // Another replica sent this here: own the workspace or say so, never forward it on.
@@ -1654,7 +1802,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const owned = await activate(local, target.epoch);
       local.inFlight++;
       try {
-        const res = await withOwned(local, owned, () => owned.sequencer.commitMultiUserBatch(body.entries));
+        const res = await withOwned(local, owned, () => submit(owned, body.entries));
         if (!res.ran) throw new NotOwnerError();
         return new Response(walJsonStringify({ batch: res.value, owner: `${nodeId}#${owned.epoch}` }), {
           headers: { "content-type": "application/json" },
@@ -1670,8 +1818,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
 
     if (pathname === CLUSTER_REGISTER_SHARD_PATH) {
-      const body = (await req.json()) as { workspaceId: string; workspaceKey: string; shardUrl: string };
-      const local = localWorkspace(body.workspaceId, body.workspaceKey);
+      const body = (await req.json()) as { workspaceId: string; workspaceKey: string; shardUrl: string; scope?: ScopeRoute };
+      const local = localWorkspace(body.workspaceId, body.workspaceKey, body.scope);
       local.lastActiveMs = Date.now();
       if (local.releasing) await local.releasing.catch(() => {});
       const target = await route(body.workspaceKey, true);
@@ -1681,7 +1829,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const existing = owned.shards.get(shardUrl);
       if (existing) existing.at = Date.now();
       else owned.shards.set(shardUrl, { at: Date.now(), remove: bus.registerShard(body.workspaceKey, shardUrl) });
-      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, headSeq: owned.sequencer.visibleHeadSeq });
+      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, headSeq: owned.sequencer.visibleHeadSeq, acl: owned.room?.acl });
     }
     return json({ error: "not-found" }, 404);
   }
@@ -1718,11 +1866,36 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       return handleFileRequest(req, requestUrl, auth, r2, options);
     }
     if (!auth) return new Response("Unauthorized", { status: 401 });
-    const workspaceKey = workspaceStoragePrefix(auth.workspaceId, undefined, keyPrefixMode);
-
-    if (pathname === "/sync/ws") {
+    const match = /^\/sync\/scopes\/([^/]+)\/(ws|bootstrap|delta|partial|partial-batch|mutate|query|aggregate|explain)$/.exec(pathname);
+    let scope: ScopeRoute | undefined;
+    let access: ScopeAuthorization | undefined;
+    let workspaceKey = workspaceStoragePrefix(auth.workspaceId, undefined, keyPrefixMode);
+    if (match) {
+      if (!options.authorizeScope) return json({ error: "not-found" }, 404);
+      let scopeKey: string;
+      try {
+        scopeKey = decodeURIComponent(match[1]!);
+        workspaceKey = scopeStoragePrefix(auth.workspaceId, scopeKey, keyPrefixMode);
+      } catch { return json({ error: "invalid scope" }, 400); }
+      const version = req.headers.get("x-syncbase-schema-version") ?? searchParams.get("schemaVersion");
+      if (version && Number(version) < (options.minClientSchemaVersion ?? 1)) return json({ error: "upgrade_required" }, 426);
+      access = await options.authorizeScope(auth, scopeKey);
+      if (access.allowed && !access.acl) return json({ error: "missing scope ACL" }, 500);
+      if (!access.allowed || !access.acl || !scopeAclAllows(access.acl, auth.syncGroups)) return json({ error: "forbidden" }, 403);
+      if (await store.get(scopeTombstoneKey(auth.workspaceId, scopeKey, keyPrefixMode))) return json({ error: "scope_deleted" }, 410);
+      scope = { scopeKey, acl: access.acl };
+    }
+    const endpoint = match ? `/sync/${match[2]}` : pathname;
+    if (endpoint === "/sync/ws") {
+      if (scope) {
+        const result = await sourceAction({ workspaceId: auth.workspaceId, scope, kind: "acl" });
+        if (!result.acl) return json({ error: "scope_deleted" }, 410);
+        if (!scopeAclAllows(result.acl, auth.syncGroups)) return json({ error: "forbidden" }, 403);
+        scope.acl = result.acl;
+      }
       const clientId = searchParams.get("clientId") ?? crypto.randomUUID();
       const data: ClusterWsData = {
+        scope, readOnly: access?.readOnly,
         workspaceId: auth.workspaceId,
         workspaceKey,
         userId: auth.userId,
@@ -1743,7 +1916,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     // avoiding an ownership CAS, sequencer wake, and cross-node forward. A
     // forwarded read gets the same treatment: the replica that sent it may
     // still remember this one as the owner of a workspace it has released.
-    if (isColdReadRequest(req.method, pathname)) {
+    if (isColdReadRequest(req.method, endpoint) && !(scope && endpoint === "/sync/delta")) {
       const localExisting = workspaces.get(workspaceKey);
       if (!localExisting?.owned && !localExisting?.activating && !localExisting?.releasing) {
         const ownership = await coordinator.peekOwnership(workspaceKey);
@@ -1766,7 +1939,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       followHint = false;
       const target = await route(workspaceKey, claim);
       if (target.local) {
-        const local = localWorkspace(auth.workspaceId, workspaceKey);
+        const local = localWorkspace(auth.workspaceId, workspaceKey, scope);
         local.lastActiveMs = Date.now();
         let owned: OwnedWorkspace;
         try {
@@ -1786,7 +1959,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
             last = json({ error: "fenced" }, 503);
             continue;
           }
-          const served = await owned.worker.fetch(request, undefined);
+          const result = owned.room ? await withOwned(local, owned, () => owned.worker.fetch(request, undefined)) :
+            { ran: true as const, value: await owned.worker.fetch(request, undefined) };
+          if (!result.ran) continue;
+          const served = result.value;
           // The header tells the replica that forwarded this that it reached the owner.
           return withCors(served, forwarded ? { [CLUSTER_OWNER_HEADER]: `${nodeId}#${owned.epoch}` } : {});
         } catch (err) {
@@ -1845,6 +2021,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     for (const timer of gcTimers) clearInterval(timer);
     if (!opts.release) {
       state = "stopped";
+      for (const local of workspaces.values()) local.owned?.room?.dispose();
       for (const handle of bundleTimers) clearTimeout(handle);
       bundleTimers.clear();
       server.stop(true);
@@ -1885,6 +2062,18 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     nodeId,
     walMode,
     coordinator,
+    async ingestSearchProjection(workspaceId: string, partition: string, events: SearchProjectionEvent[]) {
+      await sourceAction({ kind: "project", workspaceId, partition, events });
+    },
+    async updateScopeAcl(workspaceId: string, scopeKey: string, acl: ScopeAcl) {
+      return (await sourceAction({ kind: "acl", workspaceId, scope: { scopeKey, acl } })).acl;
+    },
+    async deleteScope(workspaceId: string, scopeKey: string, grace = options.checkpointLifetimeMs) {
+      return sourceAction({ kind: "delete", workspaceId, scope: { scopeKey, acl: { aclSeq: -1, syncGroups: [] } }, grace });
+    },
+    scopeRoom(workspaceId: string, scopeKey: string) {
+      return workspaces.get(scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode))?.owned?.room;
+    },
     /** Fan-out bus of this replica (delivery stats). */
     fanoutBus: bus,
     /** `walMode: "follower"`: the cross-workspace bundler (`null` otherwise). */

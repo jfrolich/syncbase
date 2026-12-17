@@ -556,6 +556,22 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   }, 60_000);
 
+  test("a complete distinct page does not make its underlying slice local", async () => {
+    const { host, store, quiet, held, close } = setup(9);
+    await store.connect();
+    const grouped = store.query(Issue).where("teamId", "eng").distinctBy("teamId");
+    expect(() => grouped.filter(() => true)).toThrow("distinctBy");
+    expect(() => store.query(Issue).filter(() => true).distinctBy("teamId")).toThrow("distinctBy");
+    const view = watch(() => grouped.page({ suspend: true }).items.length);
+    await quiet();
+    expect(view.values.at(-1)).toBe(1);
+    expect(held("eng")).toHaveLength(1);
+    expect(host.host.sync.slices()).toEqual([]);
+    expect(await store.where(Issue, "teamId", "eng").load()).toHaveLength(6);
+    view.stop();
+    close();
+  });
+
   test("a collection whose first page is the whole slice makes the slice local: its queries are the engine's", async () => {
     const { transport, host, store, quiet, held, close } = setup();
     await store.connect();

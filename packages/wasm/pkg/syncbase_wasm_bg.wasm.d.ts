@@ -107,6 +107,7 @@ export const wasmengine_query: (a: number, b: number, c: number, d: number, e: n
 export const wasmengine_queryInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_reclaimStep: (a: number, b: number) => number;
 export const wasmengine_registerCommand: (a: number, b: number, c: number, d: any) => void;
+export const wasmengine_replaceScopeConfirmed: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
 export const wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
 export const wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];

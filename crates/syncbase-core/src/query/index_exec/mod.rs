@@ -1962,6 +1962,13 @@ impl<'t> IndexExecution<'t> {
             .get_model(&spec.model)
             .ok_or_else(|| Error::UnknownModel(spec.model.clone()))?
             .clone();
+        if let Some(field) = &spec.distinct_by {
+            if field != "_id" && !model.fields.iter().any(|f| {
+                f.name == *field && f.field_type != crate::schema::FieldType::Crdt
+            }) {
+                return Err(Error::InvalidQuery(format!("invalid distinctBy field: {field}")));
+            }
+        }
         let name = spec.model.as_str();
         let files = manifest
             .index
@@ -2465,14 +2472,14 @@ impl<'t> IndexExecution<'t> {
             self.count_plan = None;
         }
         match &self.mode {
-            Mode::Count | Mode::ScanCount(_) => {
+            Mode::Count | Mode::ScanCount(_) if self.spec.distinct_by.is_none() => {
                 let ev = self.evaluated.as_ref().expect("evaluated");
                 if ev.maybe.is_empty() {
                     self.counts.rows_matched = ev.sure.len();
                     return Ok(Some(IndexOutput::Count(ev.sure.len())));
                 }
             }
-            Mode::Query if self.strategy.is_none() => {
+            Mode::Query if self.strategy.is_none() && self.spec.distinct_by.is_none() => {
                 let s = self.choose_strategy();
                 self.strategy = Some(s);
             }
@@ -2623,6 +2630,13 @@ impl<'t> IndexExecution<'t> {
             }
         }
         let matched = rows.len() as u64;
+        if self.spec.distinct_by.is_some() {
+            let rows = rows.into_iter().map(|(id, row)| ScoredRow {
+                sort_values: extract_sort_values(&self.spec.sort, id, &row.row(), None),
+                id: id.to_owned(), row: row.to_row(), score: None,
+            }).collect();
+            return self.finish_distinct(rows, None).map(Some);
+        }
         match &self.mode {
             Mode::Count => {
                 self.counts.rows_matched = matched;
@@ -3771,6 +3785,9 @@ impl<'t> IndexExecution<'t> {
         let ev = self.evaluated.as_ref().expect("evaluated");
         let all = ev.sure.union(&ev.maybe);
         let flushed = |s: &DocSet64| s.split_at_part(TAIL_HI).0;
+        if self.spec.distinct_by.is_some() {
+            return Selection { ids: flushed(&all), window: all, order: Vec::new(), ranks: None };
+        }
         match &self.mode {
             Mode::Count | Mode::ScanCount(_) => Selection {
                 ids: ev.maybe.clone(),
@@ -4263,6 +4280,9 @@ impl<'t> IndexExecution<'t> {
             rows: out.into_iter().collect(),
             candidates,
         };
+        if self.spec.distinct_by.is_some() {
+            return plan(flushed_window.iter().collect(), None);
+        }
         match &self.mode {
             Mode::Count | Mode::ScanCount(_) => return plan(out, None),
             Mode::Aggregate => {
@@ -4489,10 +4509,43 @@ impl<'t> IndexExecution<'t> {
         }
     }
 
+    fn finish_distinct(&mut self, mut rows: Vec<ScoredRow>, stats: Option<ScoreStats>) -> Result<IndexOutput> {
+        // The partition merger must resolve newer, nonmatching versions before
+        // discarding any candidate, including a local winner's runner-up.
+        if self.raw {
+            let n = rows.len() as u64;
+            return Ok(self.emit_page(rows, false, n, stats));
+        }
+        rows.sort_by(|a,b| compare_sort_tuples(&a.sort_values, &a.id, &b.sort_values, &b.id, &self.spec.sort));
+        let n = crate::query::exec::distinct_winners(&mut rows, &self.spec, &self.limits)?;
+        if matches!(self.mode, Mode::Count) {
+            self.counts.rows_matched = n;
+            return Ok(IndexOutput::Count(n));
+        }
+        let offset = self.spec.offset.unwrap_or_default();
+        let limit = self.spec.limit.unwrap_or(usize::MAX);
+        let more = rows.len().saturating_sub(offset) > limit;
+        Ok(self.emit_page(rows.into_iter().skip(offset).take(limit).collect(), more, n, stats))
+    }
+
     fn finish(&mut self) -> Result<IndexOutput> {
         let ev = self.evaluated.as_ref().expect("evaluated");
         let sel = self.selection.as_ref().expect("selected");
         let model = self.spec.model.as_str();
+
+        if self.spec.distinct_by.is_some() {
+            let mut rows = Vec::new();
+            for d in sel.window.iter() {
+                if let Some(Some(row)) = self.checked_row(d, ev.sure.contains(d))? {
+                    let id = self.id_of(d).expect("resolved");
+                    let score = self.doc_score_value(d);
+                    let row = row.to_row();
+                    let sort_values = extract_sort_values(&self.spec.sort, id, &row, score);
+                    rows.push(ScoredRow { id: id.to_owned(), row, score, sort_values });
+                }
+            }
+            return self.finish_distinct(rows, self.sorts_by_score().then(|| ev.stats.clone()));
+        }
 
         match &self.mode {
             Mode::Count | Mode::ScanCount(_) => {

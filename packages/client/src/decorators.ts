@@ -1,5 +1,5 @@
 import { type CrdtCodec, engineCrdtCodecName } from "./crdt.ts";
-import type { FieldType, IndexSchema, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
+import type { FieldType, IndexSchema, LoadStrategy, ModelSchema, ModelSource, SchemaDescriptor } from "./types.ts";
 
 // Polyfill Symbol.metadata for browsers (Chrome/Safari/Firefox) that haven't shipped it natively yet,
 // so TypeScript's emitted Stage 3 decorator helper always allocates a shared metadata object per class.
@@ -87,7 +87,7 @@ export interface CrdtFieldMeta {
   lazy: boolean;
 }
 
-export interface ModelMeta {
+export interface ModelMeta extends ModelSource {
   name: string;
   ctor: ModelClass;
   loadStrategy: LoadStrategy;
@@ -209,16 +209,54 @@ export function buildSchemaDescriptor(models: ModelClass[]): SchemaDescriptor {
 
     descriptor.models[meta.name] = {
       name: meta.name,
-      loadStrategy: meta.loadStrategy,
+      ...modelSource(meta),
       fields,
       indexes: meta.indexes.map((idx) => ({ name: idx.name, fields: [...idx.fields] })),
       allowedSyncGroupPrefixes: meta.allowedSyncGroupPrefixes,
     };
   }
+  return validateModelSources(descriptor);
+}
+
+export function parseScopeKey(key: string): { kind: string; id: string } {
+  const i = key.indexOf(":");
+  const kind = key.slice(0, i), id = key.slice(i + 1);
+  if (i < 1 || !/^[a-z][a-z0-9_-]{0,31}$/.test(kind) || !id || id.length > 256 || /[\x00-\x1f/\\]/.test(id)) {
+    throw new Error("invalid scope key");
+  }
+  return { kind, id };
+}
+
+export function modelSource({ scope, syncMode, loadStrategy }: { scope?: ModelSource["scope"]; syncMode?: string; loadStrategy?: LoadStrategy }): ModelSource & { loadStrategy: LoadStrategy } {
+  if (syncMode !== undefined && syncMode !== "query-only" && syncMode !== "sync") throw new Error("invalid syncMode");
+  if (scope && syncMode === "query-only") throw new Error("scoped model cannot be query-only");
+  if ((scope || syncMode === "query-only") && loadStrategy === "instant") throw new Error("scoped and query-only models cannot be instant");
+  return {
+    loadStrategy: loadStrategy ?? (scope ? "partial" : syncMode === "query-only" ? "explicit" : "instant"),
+    ...(scope && { scope: { kind: scope.kind, parent: scope.parent, foreignKey: scope.foreignKey } }),
+    ...(syncMode && { syncMode }),
+  };
+}
+
+export function validateModelSources(descriptor: SchemaDescriptor): SchemaDescriptor {
+  const parents = new Map<string, string>();
+  for (const model of Object.values(descriptor.models)) {
+    if (!model.scope) continue;
+    const { kind, parent, foreignKey } = model.scope;
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(kind)) throw new Error(`invalid scope kind: ${kind}`);
+    const p = descriptor.models[parent];
+    if (!p || p.scope || p.syncMode === "query-only" || (parents.has(kind) && parents.get(kind) !== parent)) {
+      throw new Error(`scope ${kind} requires one workspace parent`);
+    }
+    parents.set(kind, parent);
+    if (!model.fields.some(f => f.name === foreignKey && f.indexed && f.fieldType === "string")) {
+      throw new Error(`${model.name}.${foreignKey} scope foreignKey must be an indexed string`);
+    }
+  }
   return descriptor;
 }
 
-export interface ModelOptions<T = any> {
+export interface ModelOptions<T = any> extends ModelSource {
   name?: string;
   /** When the model's rows are loaded (default `"instant"`: all of them, with the bootstrap). */
   loadStrategy?: LoadStrategy;
@@ -233,6 +271,7 @@ export interface ModelOptions<T = any> {
  * Stage 3 class decorator registering a `Model` subclass with runtime schema metadata.
  */
 export function model<T = any>(options: ModelOptions<T> = {}) {
+  const source = modelSource(options);
   return function <Ctor extends ModelClass<T>>(
     target: Ctor,
     context: ClassDecoratorContext<Ctor>,
@@ -244,7 +283,7 @@ export function model<T = any>(options: ModelOptions<T> = {}) {
     const modelMeta: ModelMeta = {
       name,
       ctor: target,
-      loadStrategy: options.loadStrategy ?? "instant",
+      ...source,
       fields: new Map(pending.fields),
       belongsTo: new Map(pending.belongsTo),
       hasMany: new Map(pending.hasMany),

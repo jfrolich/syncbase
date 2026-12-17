@@ -1,4 +1,5 @@
 export * from "./types.ts";
+export type { ScopeSyncStatus } from "./scope-sources.ts";
 export * from "./query-types.ts";
 export * from "./wire.ts";
 export * from "./migration.ts";

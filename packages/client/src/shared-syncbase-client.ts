@@ -16,6 +16,7 @@ import type { ModelClass } from "./decorators.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type SchemaLockfileLike, hostCompatKey, resolveSchema } from "./schema.ts";
 import type { HostSyncStatus } from "./host-sync.ts";
+type StreamMessage = Extract<SharedHostMessage, { type: "streamRelay" | "clearStream" }>;
 import type {
   BroadcastChannelLike,
   HostEngineRequest,
@@ -70,6 +71,8 @@ export class SharedPortClient {
   private readonly _connListeners = new Set<(s: ConnectionState) => void>();
   private readonly _upgradeListeners = new Set<(i: UpgradeRequiredInfo) => void>();
   private readonly _syncStatusListeners = new Set<(s: HostSyncStatus) => void>();
+  private readonly _streams = new Set<(message: StreamMessage) => void>();
+  onStream(listener: (message: StreamMessage) => void) { return listen(this._streams, listener); }
   private readonly _onMessage: (ev: { data: unknown }) => void;
 
   /**
@@ -259,6 +262,10 @@ export class SharedPortClient {
         break;
       case "syncStatus":
         for (const l of this._syncStatusListeners) l(msg.status);
+        break;
+      case "streamRelay":
+      case "clearStream":
+        for (const l of this._streams) l(msg);
         break;
       case "hostReplaced":
         for (const l of this._hostReplacedListeners) l();

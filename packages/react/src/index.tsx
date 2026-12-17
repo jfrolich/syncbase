@@ -63,6 +63,17 @@ export function useSyncbase(): SyncedStore {
   return store;
 }
 
+export function useScope(modelOrKind: ModelClass | string, id: string) {
+  const store = useSyncbase();
+  const model = typeof modelOrKind === "string" ? undefined : getModelMeta(modelOrKind).name;
+  const kind = typeof modelOrKind === "string" ? modelOrKind : store.schema.models[model!]?.scope?.kind ??
+    Object.values(store.schema.models).find(m => m.scope?.parent === model)?.scope?.kind;
+  if (!kind) throw new Error(`No scope for ${model}`);
+  const key = `${kind}:${id}`;
+  useEffect(() => store.attachScope(key), [store, key]);
+  return useTrackedRender(() => store.scopeStatus(key), false);
+}
+
 function createReactiveTracker(
   scheduleUpdate: (priority: UpdatePriority) => void,
 ): ReactiveTracker {

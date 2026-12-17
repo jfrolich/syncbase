@@ -241,7 +241,7 @@ impl<'t> PartitionedExecution<'t> {
         if self.phase != Phase::Start {
             return Err(Error::Validation("partition added after the first step".into()));
         }
-        let wants_matched = match self.kind {
+        let wants_matched = self.spec.distinct_by.is_none() && match self.kind {
             PartitionedKind::Count => true,
             PartitionedKind::Query => self.spec.include_total,
             PartitionedKind::Aggregate => false,
@@ -304,7 +304,7 @@ impl<'t> PartitionedExecution<'t> {
     fn part_spec(&self, id: &str) -> QuerySpec {
         let mut s = self.spec.clone();
         let offset = s.offset.take().unwrap_or(0);
-        s.limit = s.limit.map(|l| l.saturating_add(offset));
+        s.limit = if s.distinct_by.is_some() { None } else { s.limit.map(|l| l.saturating_add(offset)) };
         s.select = None;
         if let Some(c) = s.after.as_mut() {
             let mine = c.partition_score_stats.remove(id);
@@ -436,7 +436,7 @@ impl<'t> PartitionedExecution<'t> {
         per_part: &mut HashMap<usize, Vec<(BlockRequest, Vec<u8>)>>,
     ) -> Result<Vec<BlockRequest>> {
         let mut need: BTreeSet<BlockRequest> = BTreeSet::new();
-        let count_rows = self.kind == PartitionedKind::Count && self.parts.len() > 1;
+        let count_rows = self.kind == PartitionedKind::Count && self.parts.len() > 1 && self.spec.distinct_by.is_none();
         for (i, part) in self.parts.iter_mut().enumerate() {
             let supplied = per_part.remove(&i).unwrap_or_default();
             let main_open = match self.phase {
@@ -588,6 +588,9 @@ impl<'t> PartitionedExecution<'t> {
         }
         match self.kind {
             PartitionedKind::Count => {
+                if self.spec.distinct_by.is_some() {
+                    self.merge_pages()?;
+                }
                 let n = match self.matched_total {
                     Some(n) => n,
                     None => self.parts[0].out.take().expect("finished").into_count()?,
@@ -721,6 +724,12 @@ impl<'t> PartitionedExecution<'t> {
         rows.sort_by(|a, b| {
             compare_sort_tuples(&a.sort_values, &a.id, &b.sort_values, &b.id, &sort)
         });
+        if self.spec.distinct_by.is_some() {
+            self.matched_total = Some(crate::query::exec::distinct_winners(&mut rows, &self.spec, &self.limits)?);
+            if self.kind == PartitionedKind::Count {
+                rows.clear();
+            }
+        }
         // Every partition returned its first `offset + limit` hits; hits
         // past the bound may be missing from a partition that had more.
         if let Some((v, id)) = &bound {

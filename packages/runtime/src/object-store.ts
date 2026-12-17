@@ -11,6 +11,7 @@
  */
 
 import type { R2BucketLike, R2GetOptionsLike, R2ObjectBodyLike } from "./bindings.ts";
+import { parseScopeKey } from "@syncbase/client";
 
 export type ObjectStoreRange = NonNullable<R2GetOptionsLike["range"]>;
 export type ObjectStoreBytes = ArrayBuffer | ArrayBufferView | string;
@@ -1190,4 +1191,14 @@ export function workspaceStoragePrefix(
   if (keyPrefixMode !== "hashed") return plain;
   const hex = (fnv1a32(workspaceId) & 0xff).toString(16).padStart(2, "0");
   return `${hex}/${plain}`;
+}
+
+export function scopeStoragePrefix(workspaceId: string, scopeKey: string, mode?: KeyPrefixMode): string {
+  const { kind, id } = parseScopeKey(scopeKey);
+  return `${workspaceStoragePrefix(workspaceId, undefined, mode)}/scopes/${kind}/${encodeURIComponent(id)}`;
+}
+
+export function scopeTombstoneKey(workspaceId: string, scopeKey: string, mode?: KeyPrefixMode): string {
+  parseScopeKey(scopeKey);
+  return `${workspaceStoragePrefix(workspaceId, undefined, mode)}/scope-tombstones/${encodeURIComponent(scopeKey)}.json`;
 }

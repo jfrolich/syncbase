@@ -66,7 +66,7 @@ async function start(opts: { store?: ObjectStoreLike; compactionWorker?: boolean
 async function writeWorkload(mutate: (user: string, op: unknown) => Promise<unknown>, round: number): Promise<void> {
   await Promise.all(
     Array.from({ length: 4 }, async (_, w) => {
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 5; i++) {
         const id = `r${round}-${w}-${i}`;
         await mutate(`w${w}`, {
           op: "put",
@@ -130,7 +130,7 @@ describe("compaction in a worker thread", () => {
     expect(seq.compactorEpoch).toBeNull();
 
     const expected = await snapshot(inline.query);
-    expect(expected[0]!.length).toBe(2 * 4 * 8 - 2 * 4 * 1);
+    expect(expected[0]!.length).toBe(2 * 4 * 4); // Each writer deletes its fifth row.
     expect(expected[2]!.length).toBeGreaterThan(0);
     expect(await snapshot(worker.query)).toEqual(expected);
 

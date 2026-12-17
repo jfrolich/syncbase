@@ -24,10 +24,13 @@ if (extraArgs.length > 0) {
 }
 
 const WEIGHT_MS: Record<string, number> = {
-  "packages/node/test/cluster.test.ts": 1350,
-  "packages/node/test/cluster-epoch.test.ts": 1200,
-  "packages/node/test/cluster-s3.test.ts": 900,
-  "packages/node/test/compaction-worker.test.ts": 800,
+  "packages/node/test/cluster.test.ts": 2350,
+  "packages/node/test/cluster-epoch.test.ts": 1500,
+  "packages/node/test/cluster-s3.test.ts": 1000,
+  "packages/node/test/cluster-scopes.test.ts": 130,
+  "packages/node/test/compaction-worker.test.ts": 1000,
+  "packages/runtime/test/search-projection.test.ts": 220,
+  "packages/client/test/scoped-host-sync.test.ts": 120,
   "packages/cli/test/serve.test.ts": 950,
   "packages/runtime/test/leveled-compaction.test.ts": 950,
   "packages/runtime/test/query-engine-e2e.test.ts": 600,

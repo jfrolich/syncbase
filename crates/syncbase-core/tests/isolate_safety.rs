@@ -188,6 +188,7 @@ fn deep_sbw1_and_filter_nesting_are_rejected() {
     }
     let spec = QuerySpec {
         model: "Task".into(),
+        distinct_by: None,
         filter: Some(expr),
         sort: vec![],
         limit: Some(10),
@@ -330,6 +331,7 @@ proptest! {
         let run = |f: FilterExpr| -> (BTreeSet<String>, u64) {
             let spec = QuerySpec {
                 model: "Task".into(),
+                distinct_by: None,
                 filter: Some(f),
                 sort: vec![SortField {
                     field: "votes".into(),
@@ -364,6 +366,7 @@ proptest! {
         // Cursor pagination equivalence: page size 3 must reproduce full sorted order without duplicates or gaps.
         let full_spec = QuerySpec {
             model: "Task".into(),
+            distinct_by: None,
             filter: Some(p.clone()),
             sort: vec![SortField {
                 field: "votes".into(),

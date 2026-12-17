@@ -246,6 +246,7 @@ export class WasmEngine {
      * expand through `apply`, and pending ones re-expand on every rebase.
      */
     registerCommand(name: string, apply: Function): void;
+    replaceScopeConfirmed(models_json: string, scope_id: string, rows: Uint8Array | number[]): string;
     /**
      * Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
      */
@@ -822,6 +823,7 @@ export interface InitOutput {
     readonly wasmengine_queryInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_reclaimStep: (a: number, b: number) => number;
     readonly wasmengine_registerCommand: (a: number, b: number, c: number, d: any) => void;
+    readonly wasmengine_replaceScopeConfirmed: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly wasmengine_resetConfirmedState: (a: number) => [number, number, number, number];
     readonly wasmengine_scanIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_scanIndexInOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];

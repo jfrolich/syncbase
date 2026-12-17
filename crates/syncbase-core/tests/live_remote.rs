@@ -351,6 +351,21 @@ proptest! {
 }
 
 #[test]
+fn changing_only_the_group_field_promotes_a_hidden_runner_up() {
+    let mut w = World::new(&[(true, 1), (true, 2)], SubMode::Rows);
+    w.go_local();
+    w.live.unsubscribe(0, 1);
+    let mut grouped = request(SubMode::Rows);
+    grouped.spec.distinct_by = Some("title".into());
+    w.live.subscribe(0, grouped, &schema()).unwrap();
+    assert!(w.take());
+    assert_eq!(w.shown().len(), 1);
+    w.commit(put(1, "eng", 2, "other"), true);
+    assert!(w.take());
+    assert_eq!(w.shown().len(), 2);
+}
+
+#[test]
 fn going_local_with_nothing_changed_sends_no_change() {
     let seed: Vec<(bool, i64)> = (0..IDS).map(|i| (i % 3 != 0, (i % 4) as i64)).collect();
     run(seed, vec![], vec![], SubMode::Rows).unwrap();

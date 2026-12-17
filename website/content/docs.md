@@ -286,9 +286,32 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 | `lifecycle` | `"new" \| "persisted" \| "deleted"`. |
 | `syncGroups: string[]` | Groups this row belongs to. |
 
+### On-demand scopes
+
+Keep the list of sessions in the workspace. Give each session its own sync source for the messages that readers open together:
+
+```ts
+@model({ name: "Message", scope: { kind: "session", parent: "Session", foreignKey: "sessionId" } })
+class Message extends Model {
+  @field({ indexed: true }) accessor sessionId = "";
+  @field() accessor text = "";
+}
+
+const release = store.attachScope(`session:${session.id}`);
+const messages = await store.where(Message, "sessionId", session.id).load();
+// When the screen closes:
+release();
+```
+
+Register the workspace `Session` model too. All models of one kind must share a single workspace parent and use an indexed string foreign key. The kind matches `[a-z][a-z0-9_-]{0,31}`. Parent IDs are immutable, never reused, and 1–256 characters without control characters or slashes in either direction. Use globally unique row IDs across scopes, such as the default `generateId()`. Do not change the foreign key or mix sources in a batch. Scoped models default to `partial`; query-only models default to `explicit`. Neither supports `instant`, and the two declarations are mutually exclusive. Changing a model's source breaks schema compatibility.
+
+`store.scopeStatus(key)` reports `state` and `error`. States are `detached`, `bootstrapping`, `catchingUp`, `live`, `error`, `evicting` and `revoked`. React's `useScope(Message, id)` or `useScope("session", id)` holds a lease until unmount and returns the status. Watching a collection on the scope foreign key holds a lease automatically. A one-shot `.load()` releases its lease after loading. The host shares one socket per scope across tabs. `scopeDetachMs` defaults to 15,000; `maxCachedScopes` defaults to 32. Eviction skips open scopes, pending writes and drafts. Revocation also purges detached data and discards edits for that scope.
+
+A live scope has the full authorized session. A local query without a session constraint sees only cached scopes. Use a query-only projection for organization-wide search.
+
 ## Store
 
-A `SyncedStore` is what the app reads and writes: models, queries and the cache of rows it shows. The engine behind it, with the saved local copy, the commands and the one connection to the server, runs in an **engine host**: a worker in a browser, the same process elsewhere.
+A `SyncedStore` is what the app reads and writes: models, queries and the cache of rows it shows. The engine behind it, with the saved local copy, the commands and the connections to the server, runs in an **engine host**: a worker in a browser, the same process elsewhere.
 
 ### `createBrowserSyncbase(options)`
 
@@ -401,6 +424,19 @@ Anyone with the URL can read that one file until the link expires or the file is
 The Cloudflare template and `syncbase serve` use the configured JWT secret to sign file links. For custom servers, provide `getFileSigningSecret: (env) => env.FILE_SIGNING_SECRET` on the Worker or `fileSigningSecret` on the Bun server. Use the same secret on all replicas. Without a signing secret, authenticated transfers still work, but signed links are disabled.
 
 ## Queries
+
+### One winner per group
+
+`QuerySpec.distinctBy` and `.distinctBy("sessionId")` return the first row per group in query order, with row ID as the final tie-breaker. The engine resolves newer versions across partitions before picking winners and applies the cursor, offset and limit afterwards. `.count()` and `includeTotal` count groups before paging. Changing `distinctBy` invalidates the cursor. Missing values and null form one group. Integer and float keys have separate tags in the engine.
+
+Use a non-CRDT field or `_id`. `_score`, aggregates and JavaScript `.filter(fn)` predicates cannot be combined with `distinctBy`. Exact grouping reads all candidates and allows up to 100,000 groups by default. Use reactive grouped queries on complete local sources (instant models or live scopes). For example, to search all sessions remotely, declare a `SessionSearchEntry` model with `syncMode: "query-only"`, a `sessionId` field and a full-text field:
+
+```ts
+const results = await store.query(SessionSearchEntry).search("checkout")
+  .orderBy("_score", "desc").distinctBy("sessionId").limit(20).remotePage();
+```
+
+### Filtering, sorting and paging
 
 ```ts
 const urgent = store
@@ -876,6 +912,20 @@ const beforeWrite = createPolicyBeforeWriteHook({
 ```
 
 Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and returns `true` to allow, or `false` / a string reason to reject. Rules: `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`.
+
+### Serving scopes and search
+
+`authorizeScope(auth, scopeKey, env)` must check that the parent still exists and the caller can open it. Return `{ allowed: true, acl: { aclSeq, syncGroups }, readOnly?, cold? }` or `{ allowed: false }`. Increment `aclSeq` for every access change and send `updateScopeAcl` to the owner. Empty groups **deny everyone** unless `public: true`. The owner checks the current ACL instead of the groups stored on historical rows. Set `cold: true` only when the hot log has flushed: bootstrap, partial and query reads then use object storage alone.
+
+`createSyncbaseWorker` takes `getScopeRoom` and `upgradeToScope` for a `ScopedSyncRoom` per workspace and key. Forward WebSocket events and alarms to the room. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate` and `/explain`. `WebSocketSyncTransport` accepts it as `syncPathPrefix`. Host protocol 2 keeps scope cursors separate from workspace and partition cursors. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
+
+For streamed text, set `streamCoalescing: { fields: ["Message.text"] }`. Send scalar string patches without `syncGroups`. Peers see `streamRelay` immediately; this preview never enters OPFS. The owner combines patches by row and writer for up to 250 ms or 50 patches (`flushIntervalMs`, `maxBufferedPatches`). A non-streaming write flushes earlier patches first. The committed event acknowledges the original `coalescedClientEventIds`.
+
+For search, supply `searchProjection.projector` to turn changed rows into `{ upserts, deletes }`, with stable unique document IDs, and `searchProjection.sink.emit` to durably enqueue events. The default debounce is 2 seconds. Route a scope consistently to one search partition and deliver events to `SearchProjectionIngestor.applyBatch`. Configure `projectionTargets` as a map from kind to `{ model, scopeIdField }[]` on Node. The cluster's `ingestSearchProjection(workspaceId, partition, events)` routes to the partition owner. Standalone servers take `(partition, events)`. Set `resolveQueryOnlyPartitions` to the authorized partition IDs, such as `["_search"]`, for workspace query, aggregate and explain requests. An empty array returns no results; omitting the resolver returns HTTP 400. Never include search partitions in ordinary workspace sync.
+
+Use one `SearchProjectionIngestor` per partition owner. Node resumes unfinished work when it opens the partition. In a Durable Object, use `DoSqliteProjectionStateStore` with the sequencer's SQLite storage and await `ingestor.resume()` on wake and alarm before serving reads. Acknowledge queue deliveries only after `applyBatch` resolves.
+
+**Search is eventually consistent**, including ACL changes and deletions. Check the current parent ACL again when opening a result. The projection consumer handles retries, out-of-order documents and interrupted ACL rewrites. Do not put content requiring immediate revocation into an asynchronous projection.
 
 ## Server (Cloudflare)
 

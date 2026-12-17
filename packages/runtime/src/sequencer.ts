@@ -3,6 +3,7 @@ import {
   type CommittedEvent,
   type DeclarativeMigration,
   type MigrationRegistry,
+  type PendingMutation,
   type RowKey,
   type RowState,
   type SchemaDescriptor,
@@ -153,6 +154,12 @@ export interface WorkspaceMigrationStatus {
 }
 
 export interface WorkspaceSequencerOptions {
+  storagePrefix?: string;
+  onDurableEvents?(events: CommittedEvent[]): void;
+  scopeKey?: string;
+  scopeAcl?: () => NonNullable<CommitPipelineContext["scopeAcl"]>;
+  isFenced?: () => boolean;
+  onCommittedInSqlTx?: (sql: SqlStorageLike, events: CommittedEvent[]) => void;
   workspaceId: string;
   /** Optional partition ID when sharding a workspace across multiple Sequencer DOs. */
   partitionId?: string;
@@ -488,7 +495,7 @@ export class WorkspaceSequencer {
   private _alarm: "unscheduled" | "scheduled" = "unscheduled";
   private _fanoutQueue: Promise<void> = Promise.resolve();
 
-  constructor(options: WorkspaceSequencerOptions) {
+  constructor(private readonly options: WorkspaceSequencerOptions) {
     this.workspaceId = options.workspaceId;
     this.partitionId = options.partitionId;
     this.schema = options.schema;
@@ -573,6 +580,9 @@ export class WorkspaceSequencer {
     };
 
     this._commitCtx = {
+      authMode: options.scopeKey ? "scope" : "row",
+      scopeKey: options.scopeKey,
+      get scopeAcl() { return options.scopeAcl?.(); },
       workspaceId: this.workspaceId,
       partitionId: this.partitionId,
       schema: this.schema,
@@ -1078,6 +1088,7 @@ export class WorkspaceSequencer {
       const current = toManifestV2(this._root!);
       const next = await update(current);
       if (!next) return;
+      if (this.options.isFenced?.()) throw new Error("scope_deleted");
       const res = await store.swap(this._rootEtag, next);
       if (res !== "conflict") {
         await this.adoptRoot(next, res.etag);
@@ -1407,49 +1418,54 @@ export class WorkspaceSequencer {
    *   inline or ordered background fan-out delivery.
    */
   async commitMultiUserBatch(entries: CommitBatchEntry[]): Promise<ServerBatch> {
+    return this.commitEntries(entries, this._commitCtx);
+  }
+
+  async commitSystemMutations(mutations: PendingMutation[], inTransaction?: () => void): Promise<ServerBatch> {
+    if (mutations.length > 400 || mutations.some(m => this.schema.models[m.op.model]?.syncMode !== "query-only" || !["put", "patch", "delete"].includes(m.op.op))) {
+      throw new Error("invalid projection chunk");
+    }
+    return this.commitEntries([{ userId: "_search", syncGroups: [], mutations }], {
+      ...this._commitCtx, allowQueryOnlyWrites: true, beforeWrite: undefined, rateLimitPerSec: 0, maxMutationsPerBatch: 400,
+    }, inTransaction);
+  }
+
+  private async commitEntries(entries: CommitBatchEntry[], ctx: CommitPipelineContext, inTransaction?: () => void): Promise<ServerBatch> {
     const startMs = Date.now();
     await this.ensureInitialized();
-    if (this._extWal) return this.commitToExternalWal(this._extWal, entries, startMs);
+    if (this._extWal) return this.commitToExternalWal(this._extWal, entries, startMs, ctx);
 
     const unlock = await this.lockCommits();
     let plan: Awaited<ReturnType<typeof planCommit>>;
+    let committedHeadSeq: number;
     try {
+      if (this.options.isFenced?.()) throw new Error("scope_deleted");
       this._commitsInFlight++;
       try {
-        plan = await planCommit(this._commitCtx, entries);
+        plan = await planCommit(ctx, entries);
       } finally {
         this._commitsInFlight--;
       }
-      if (plan.events.length > 0 && this._sql) {
-        this.persistBatchToSql(plan.events);
+      committedHeadSeq = this._manifest.headSeq;
+      if ((plan.events.length > 0 || inTransaction) && this._sql) {
+        this.persistBatchToSql(plan.events, plan.rejected.length ? undefined : inTransaction);
       }
     } finally {
       unlock();
     }
     const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
 
-    // Flush hot WAL into an immutable R2 L0 segment when threshold reached.
-    if (this.shouldFlush()) {
-      if (this._flushMode === "inline") {
-        await this.flushL0ToR2();
-      } else if (this._flushMode === "background") {
-        this.scheduleBackgroundFlush();
-      } else if (this._flushMode === "alarm") {
-        await this.scheduleAlarmFlush();
-      }
-    }
-
     const partitionFields = this.partitionId
       ? {
           partitionId: this.partitionId,
-          partitionSeqs: { [this.partitionId]: this._manifest.headSeq },
+          partitionSeqs: { [this.partitionId]: committedHeadSeq },
         }
       : {};
 
     const result: ServerBatch = {
       events: committed,
       rejected,
-      headSeq: this._manifest.headSeq,
+      headSeq: committedHeadSeq,
       ...(ackedClientEventIds.length > 0 ? { ackedClientEventIds } : {}),
       ...partitionFields,
     };
@@ -1459,7 +1475,7 @@ export class WorkspaceSequencer {
       const broadcastBatch: ServerBatch = {
         events: committed,
         rejected: [],
-        headSeq: this._manifest.headSeq,
+        headSeq: committedHeadSeq,
         ...partitionFields,
       };
       const hasEvictions = Object.keys(evictionsBySeq).length > 0;
@@ -1470,7 +1486,7 @@ export class WorkspaceSequencer {
           hasEvictions ? evictionsBySeq : undefined,
         );
       } else {
-        await Promise.all(
+        const send = this._fanoutQueue.then(() => Promise.all(
           this._fanoutTargets.map((t) =>
             t.broadcastDelta(
               broadcastBatch,
@@ -1478,8 +1494,16 @@ export class WorkspaceSequencer {
               hasEvictions ? evictionsBySeq : undefined,
             ),
           ),
-        );
+        )).then(() => {});
+        this._fanoutQueue = send.catch(() => {});
+        await send;
       }
+    }
+
+    if (this.shouldFlush()) {
+      if (this._flushMode === "inline") await this.flushL0ToR2();
+      else if (this._flushMode === "background") this.scheduleBackgroundFlush();
+      else await this.scheduleAlarmFlush();
     }
 
     if (committed.length > 0) {
@@ -1552,7 +1576,7 @@ export class WorkspaceSequencer {
   }
 
   /** Resolves with the unlock function once every earlier holder has released. */
-  private lockCommits(): Promise<() => void> {
+  lockCommits(): Promise<() => void> {
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;
@@ -1566,14 +1590,13 @@ export class WorkspaceSequencer {
    * Run `fn` at a moment when everything in memory is durable: commits are
    * held back and every WAL append in flight has resolved. Hosts read hot rows
    * and the head through this, so a bootstrap never shows a write that a crash
-   * could still take back. Without `walStore` it just runs `fn`.
+   * could still take back. SQLite snapshots also exclude an in-progress plan.
    */
   async withDurableSnapshot<T>(fn: () => T | Promise<T>): Promise<T> {
     await this.ensureInitialized();
-    if (!this._extWal) return fn();
     const unlock = await this.lockCommits();
     try {
-      await this._gate.idle();
+      if (this._extWal) await this._gate.idle();
       this.assertWalHealthy();
       return await fn();
     } finally {
@@ -1585,6 +1608,7 @@ export class WorkspaceSequencer {
     wal: WalStore,
     entries: CommitBatchEntry[],
     startMs: number,
+    ctx: CommitPipelineContext,
   ): Promise<ServerBatch> {
     this.assertWalHealthy();
     const unlock = await this.lockCommits();
@@ -1592,12 +1616,13 @@ export class WorkspaceSequencer {
     let committedCount = 0;
     let acked = false;
     try {
+      if (this.options.isFenced?.()) throw new Error("scope_deleted");
       this.assertWalHealthy();
       this._commitsInFlight++;
       let plan: Awaited<ReturnType<typeof planCommit>>;
       const headBefore = this._manifest.headSeq;
       try {
-        plan = await planCommit(this._commitCtx, entries);
+        plan = await planCommit(ctx, entries);
       } catch (err) {
         // Events planned before the failure are in memory but not in the WAL.
         if (this._manifest.headSeq !== headBefore) this.failWal(err);
@@ -1662,6 +1687,7 @@ export class WorkspaceSequencer {
         () => {
           if (lastSeq > this._durableSeq) {
             this._durableSeq = lastSeq;
+            this.options.onDurableEvents?.(committed);
             for (const [key, pre] of this._preImages) {
               while (pre.length > 0 && pre[0]!.seq <= lastSeq) pre.shift();
               if (pre.length === 0) this._preImages.delete(key);
@@ -1717,6 +1743,7 @@ export class WorkspaceSequencer {
       this.publishToBus({
         workspaceKey: this.r2Prefix(),
         batch: walBatch,
+        ...(this.options.scopeAcl && { scopeAcl: this.options.scopeAcl() }),
         ...(broadcastBatch.durableSeq !== undefined ? { durableSeq: broadcastBatch.durableSeq } : {}),
       });
     }
@@ -1869,11 +1896,13 @@ export class WorkspaceSequencer {
    * Persist WAL rows, dedup entries, and updated manifest in one synchronous SQLite
    * transaction using multi-row INSERTs chunked to Cloudflare's 100-param limit.
    */
-  private persistBatchToSql(events: CommittedEvent[]): void {
+  private persistBatchToSql(events: CommittedEvent[], inTransaction?: () => void): void {
     const wal = this._walStore;
     if (!wal) return;
     wal.transaction(() => {
       wal.insertEvents(events);
+      this.options.onCommittedInSqlTx?.(this._sql!, events);
+      inTransaction?.();
       this.persistManifestToSql();
     });
   }
@@ -2295,7 +2324,7 @@ export class WorkspaceSequencer {
    */
   async readDelta(
     afterSeq: number,
-    syncGroups: string[],
+    syncGroups: string[] | undefined,
     options?: { limit?: number },
   ): Promise<ServerBatch> {
     await this.ensureInitialized();
@@ -2317,7 +2346,7 @@ export class WorkspaceSequencer {
             flushedSeq,
             syncGroups,
             walBytes: this._flushThresholdBytes > 0 ? this._walBytes : this.sumWalBytes(),
-            visibleSegmentBytes: visibleSegmentBytes(this._manifest.segments, syncGroups),
+            visibleSegmentBytes: syncGroups ? visibleSegmentBytes(this._manifest.segments, syncGroups) : Infinity,
             factor: this._catchUpFactor,
             cache: this._blockCache,
           })
@@ -2349,12 +2378,13 @@ export class WorkspaceSequencer {
     const limit = options?.limit ?? 0;
     const hasMore = limit > 0 && matching.length > limit;
     const events = hasMore ? matching.slice(0, limit) : matching;
+    const covered = hasMore ? events.at(-1)?.seq ?? afterSeq : visibleHead;
     return {
       events,
       rejected: [],
-      headSeq: visibleHead,
+      headSeq: covered,
       ...(this.partitionId
-        ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: visibleHead } }
+        ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: covered } }
         : {}),
       rebootstrapRequired: false,
       hasMore,
@@ -2369,13 +2399,13 @@ export class WorkspaceSequencer {
    * `syncGroups` so `EdgeSegmentReader` never resurrects deleted or revoked rows
    * from older R2 segments.
    */
-  readHotRows(syncGroups: string[], model?: string): Array<{ key: RowKey; row: RowState }> {
+  readHotRows(syncGroups: string[] | undefined, model?: string): Array<{ key: RowKey; row: RowState }> {
     const allowed = new Set(syncGroups);
     const out: Array<{ key: RowKey; row: RowState }> = [];
     const seen = new Set<string>();
 
     // First include all dirty unflushed keys (including tombstones and moved-out shadows).
-    for (const compound of this._dirtyKeys) {
+    for (const compound of this._flushingKeys ? new Set([...this._dirtyKeys, ...this._flushingKeys]) : this._dirtyKeys) {
       const [m, id] = compound.split("\x1f") as [string, string];
       if (model && m !== model) continue;
       const raw = this._engine.getRawConfirmed
@@ -2384,7 +2414,7 @@ export class WorkspaceSequencer {
       if (!raw) continue;
       seen.add(compound);
       const isAllowed =
-        raw.syncGroups.length === 0 || raw.syncGroups.some((g) => allowed.has(g));
+        !syncGroups || raw.syncGroups.length === 0 || raw.syncGroups.some((g) => allowed.has(g));
       if (isAllowed) {
         out.push({ key: { model: m, id }, row: raw });
       } else {
@@ -2410,7 +2440,7 @@ export class WorkspaceSequencer {
         const compound = `${item.key.model}\x1f${item.key.id}`;
         if (seen.has(compound)) continue;
         if (
-          item.row.syncGroups.length === 0 ||
+          !syncGroups || item.row.syncGroups.length === 0 ||
           item.row.syncGroups.some((g) => allowed.has(g))
         ) {
           out.push(item);
@@ -2631,7 +2661,11 @@ export class WorkspaceSequencer {
   }
 
   r2Prefix(): string {
-    return workspaceStoragePrefix(this.workspaceId, this.partitionId, this._keyPrefixMode);
+    return this.options.storagePrefix ?? workspaceStoragePrefix(this.workspaceId, this.partitionId, this._keyPrefixMode);
+  }
+
+  hasDirtyOrFlushingRows(): boolean {
+    return this._dirtyKeys.size > 0 || this._flushingKeys !== null;
   }
 
   segmentR2Key(segId: string): string {

@@ -7,7 +7,8 @@ import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./share
 import type { HostAddress } from "./opfs-worker.ts";
 import { DEFAULT_PAGE_SIZE, type CollectionOptions, ReactiveCollection } from "./collection.ts";
 import type { CommandDefinition } from "./command.ts";
-import { type ModelClass, getModelMeta } from "./decorators.ts";
+import { type ModelClass, getModelMeta, parseScopeKey } from "./decorators.ts";
+import type { ScopeSyncStatus } from "./scope-sources.ts";
 import { type SchemaLockfileLike, resolveSchema } from "./schema.ts";
 import { Model, unwrapModel } from "./model.ts";
 import { SyncbaseQuery } from "./query.ts";
@@ -250,6 +251,7 @@ export class SyncedStore {
     this._unsubPort.push(
       this._port.onHostReplaced(() => this._rebindHost()),
       this._port.onSyncStatus((st) => this.applySyncStatus(st)),
+      this._port.onStream(m => m.type === "streamRelay" ? this._cache.streamRelay(m.frame) : this._cache.clearStream(m.scopeKey, m.rows, m.seq)),
     );
     if (this._upstream) this.attachUpstreamListeners();
   }
@@ -651,10 +653,12 @@ export class SyncedStore {
     if (cmd.preview) {
       const current = this._cache.row(undefined, cmd.model, id) ?? null;
       const preview = cmd.preview({ model: cmd.model, id, current, payload });
-      await this._cache.write(op, { clientEventId, preview });
+      const scopeKey = this.sourceOf(op);
+      if (preview.some(p => this.sourceOf(p) !== scopeKey)) throw new Error("Command mixes sync sources");
+      await this._cache.write(op, { clientEventId, preview, scopeKey });
       return;
     }
-    await this._cache.write(op, { clientEventId });
+    await this._cache.write(op, { clientEventId, scopeKey: this.sourceOf(op) });
   }
 
   /**
@@ -683,7 +687,7 @@ export class SyncedStore {
 
   /** Apply a mutation into a named overlay without affecting the live reactive view. */
   async applyLocalToOverlay(name: string, op: MutationOp): Promise<void> {
-    await this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, overlay: name });
+    await this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, overlay: name, scopeKey: this.sourceOf(op, name) });
   }
 
   /**
@@ -813,7 +817,7 @@ export class SyncedStore {
       model: modelName,
       id: live.id,
       fields,
-      syncGroups: live.syncGroups.length > 0 ? live.syncGroups : undefined,
+      syncGroups: !this.schema.models[modelName]?.scope && live.syncGroups.length > 0 ? live.syncGroups : undefined,
     });
   }
 
@@ -853,11 +857,31 @@ export class SyncedStore {
    * Shown at once from the patch layer; resolves once the host processed it. The host saves it
    * and sends it upstream.
    */
-  private async commitLocalOp(op: MutationOp): Promise<void> {
-    await this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}` });
+  private commitLocalOp(op: MutationOp): Promise<void> {
+    return this._cache.write(op, { clientEventId: `${this.clientId}:${generateId()}`, scopeKey: this.sourceOf(op) });
+  }
+
+  private sourceOf(op: MutationOp, view?: string): string | undefined {
+    if (op.op === "batch") {
+      const sources = new Set(op.ops.map(child => this.sourceOf(child, view)));
+      if (sources.size !== 1) throw new Error("Batch must target one sync source");
+      return sources.values().next().value;
+    }
+    const model = this.schema.models[op.model];
+    if (model?.syncMode === "query-only") throw new Error("Cannot write a query-only model");
+    if (!model?.scope) return;
+    const { kind, foreignKey } = model.scope;
+    const before = (this._cache.row(view, op.model, op.id) ?? this._cache.row(undefined, op.model, op.id))?.fields[foreignKey]?.value;
+    const id = "fields" in op && Object.hasOwn(op.fields, foreignKey) ? op.fields[foreignKey] : before;
+    if (typeof id !== "string" || (before !== undefined && before !== id)) throw new Error(`Missing or changed scope field ${foreignKey}`);
+    const key = `${kind}:${id}`;
+    parseScopeKey(key);
+    if (this.scopeStatus(key).state === "revoked") throw new Error("scope_revoked");
+    return key;
   }
 
   private loadPartialSlice(modelName: string, indexName: string, keyValue: string): Promise<void> {
+    if (this.schema.models[modelName]?.scope || this.schema.models[modelName]?.syncMode === "query-only") return Promise.resolve();
     if (!this._upstream) {
       this.markSlice(modelName, indexName, keyValue);
       return Promise.resolve();
@@ -976,13 +1000,51 @@ export class SyncedStore {
   private applySyncStatus(st: HostSyncStatus): void {
     if (st.databaseHandedOver && !this._hostSync?.databaseHandedOver) this._onDatabaseHandedOver?.(st.databaseHandedOver.to);
     this._hostSync = st;
-    if (st.headSeq > this._hostHead || st.headSeq === 0) this._hostHead = st.headSeq;
+    for (const check of this.scopeWaiters) check();
+    this._hostHead = st.headSeq;
     runInTransition(() => {
       if (st.upgradeRequired && !this._upgradeRequired.peek()) {
         this._upgradeRequired.set(st.upgradeRequired);
         this._onUpgradeRequired?.(st.upgradeRequired);
       }
       this._hostSyncVersion.bump();
+    });
+  }
+
+  private readonly leases = new Map<string, number>();
+  private readonly scopeWaiters = new Set<() => void>();
+
+  scopeStatus(key: string): ScopeSyncStatus {
+    return this.hostSyncStatus?.scopes?.[key] ?? { state: "detached", error: null };
+  }
+
+  attachScope(scopeKey: string): () => void {
+    const { kind } = parseScopeKey(scopeKey);
+    if (!Object.values(this.schema.models).some(m => m.scope?.kind === kind)) throw new Error(`Unknown scope kind ${kind}`);
+    this.leases.set(scopeKey, (this.leases.get(scopeKey) ?? 0) + 1);
+    const attached = this.hostInit().then(() => this.hostSync({ kind: "attachScope", scopeKey }));
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const n = this.leases.get(scopeKey)! - 1;
+      if (n) this.leases.set(scopeKey, n);
+      else this.leases.delete(scopeKey);
+      void attached.then(() => this.hostSync({ kind: "detachScope", scopeKey })).catch(() => {});
+    };
+  }
+
+  private waitForScope(key: string) {
+    return new Promise<void>((resolve, reject) => {
+      const check = () => {
+        const { state, error } = this.scopeStatus(key);
+        if (state !== "live" && state !== "revoked" && state !== "error") return;
+        this.scopeWaiters.delete(check);
+        if (state === "live") resolve();
+        else reject(new Error(error ?? state));
+      };
+      this.scopeWaiters.add(check);
+      check();
     });
   }
 
@@ -1046,7 +1108,7 @@ export class SyncedStore {
    */
   _sliceOf(ModelCtor: ModelClass, indexName?: string, keyValue?: string): SliceKey | null {
     const meta = getModelMeta(ModelCtor);
-    if (!this._upstream || meta.loadStrategy !== "partial") return null;
+    if (!this._upstream || meta.loadStrategy !== "partial" || this.schema.models[meta.name]?.scope) return null;
     return indexName === undefined || keyValue === undefined ? modelSlice(meta.name) : { model: meta.name, indexName, keyValue };
   }
 
@@ -1114,6 +1176,7 @@ export class SyncedStore {
 
   /** A row of a model that is not loaded whole, which the server was not asked for yet: its fetch. */
   private pointSlice(meta: ReturnType<typeof getModelMeta>, id: string): Promise<void> | null {
+    if (this.schema.models[meta.name]?.scope || this.schema.models[meta.name]?.syncMode === "query-only") return null;
     if (!this._upstream || meta.loadStrategy === "instant" || meta.loadStrategy === "local") return null;
     if (this.isSliceLoaded(meta.name, "id", id)) return null;
     const loadKey = `id:${meta.name}:${id}`;
@@ -1213,6 +1276,7 @@ export class SyncedStore {
       }
       await this.hostInit().catch(() => {});
       const connected = this.hostConnect();
+      for (const [scopeKey, count] of this.leases) for (let i = 0; i < count; i++) void this.hostSync({ kind: "attachScope", scopeKey });
       cache.client.rebind(port);
       if (slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
       await connected;
@@ -1279,7 +1343,13 @@ export class SyncedStore {
       release?.();
       release = watched ? cache.hold(entryOf(limit)) : null;
     };
-    const partial = () => this._upstream && meta.loadStrategy === "partial";
+    const scope = this.schema.models[meta.name]?.scope;
+    const scopeKey = this._upstream && scope?.foreignKey === indexName ? `${scope.kind}:${keyValue}` : undefined;
+    let lease: (() => void) | undefined;
+    let loading = false;
+    const acquire = () => { if (scopeKey) lease ??= this.attachScope(scopeKey); };
+    const releaseIfIdle = () => { if (!watched && !loading) { lease?.(); lease = undefined; } };
+    const partial = () => !scope && this._upstream && meta.loadStrategy === "partial";
     const col = new ReactiveCollection<T>({
       modelName: meta.name,
       indexName,
@@ -1291,16 +1361,25 @@ export class SyncedStore {
       },
       hydrator: {
         isHydrated: () => {
+          if (scopeKey && this.scopeStatus(scopeKey).state !== "live") return false;
           const e = loaded();
           return e !== undefined && e.status !== "pending";
         },
         ensureHydrated: async () => {
+          acquire();
+          loading = true;
           const e = page();
           const held = cache.hold(e);
           try {
+            if (scopeKey) {
+              await this.waitForScope(scopeKey);
+              await cache.client.sync();
+            }
             await e.ready();
           } finally {
             held();
+            loading = false;
+            releaseIfIdle();
           }
         },
         hasMore: () => loaded()?.result?.hasNext ?? false,
@@ -1327,7 +1406,9 @@ export class SyncedStore {
         },
         onWatched: () => {
           watched = true;
+          acquire();
           hold();
+          if (scope) return;
           const pendingTimer = this._dehydrateTimers.get(colKey);
           if (pendingTimer) {
             clearTimeout(pendingTimer);
@@ -1340,6 +1421,8 @@ export class SyncedStore {
         onUnwatched: () => {
           watched = false;
           hold();
+          releaseIfIdle();
+          if (scope) return;
           const prev = this._activeSubscriptions.get(subHash) ?? 0;
           if (prev <= 1) {
             this._activeSubscriptions.delete(subHash);

@@ -23,6 +23,9 @@ import {
 } from "@syncbase/client";
 import {
   type AuthenticatedUser,
+  type ScopeAuthorization, type ScopeAcl, type SearchProjectionOptions, type StreamCoalescingOptions,
+  type ProjectionTargets, type SearchProjectionEvent,
+  ScopedSyncRoom, createSyncbaseWorker, SearchProjectionIngestor, DoSqliteProjectionStateStore,
   type BeforeWriteHook,
   type CrdtMergeFn,
   type DurableObjectStateLike,
@@ -42,7 +45,6 @@ import {
   type R2GetOptionsLike,
   type SqlStorageLike,
   type SyncbaseMetricEvent,
-  answerDeclarativeRead,
   WorkspaceFanout,
   WorkspaceSequencer,
   compactWorkspaceR2,
@@ -316,6 +318,11 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
 }
 
 export interface StandaloneServerOptions {
+  authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
+  searchProjection?: SearchProjectionOptions;
+  projectionTargets?: ProjectionTargets;
+  streamCoalescing?: StreamCoalescingOptions;
+  resolveQueryOnlyPartitions?(auth: AuthenticatedUser, model: string): string[] | Promise<string[]>;
   workspaceId: string;
   /** The `@model` classes of the app. Give this or `schema`. */
   models?: ModelClass[];
@@ -342,6 +349,8 @@ export interface StandaloneServerOptions {
 }
 
 export interface StandaloneWsData {
+  room?: ScopedSyncRoom;
+  readOnly?: boolean;
   adapter?: HibernatableWebSocket;
   userId: string;
   syncGroups: string[];
@@ -384,6 +393,67 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   });
   fanout = new WorkspaceFanout(doState, sequencer);
   await sequencer.ensureInitialized();
+
+  const rooms = new Map<string, ScopedSyncRoom>();
+  const databases = new Map<string, ReturnType<typeof openDiskSqlite>>();
+  const searches = new Map<string, SearchProjectionIngestor>();
+  function sourceDb(key: string) {
+    let db = databases.get(key);
+    if (!db) {
+      db = openDiskSqlite(path.join(options.dataDir, `${new Bun.CryptoHasher("sha256").update(key).digest("hex")}.sqlite`));
+      databases.set(key, db);
+    }
+    return db.sql;
+  }
+  const common = { schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents };
+  function scopeRoom(scopeKey: string, acl: ScopeAcl) {
+    let room = rooms.get(scopeKey);
+    if (!room) {
+      room = new ScopedSyncRoom({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
+        beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
+        searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing });
+      rooms.set(scopeKey, room);
+    }
+    return room;
+  }
+  const searchOwners = new Map<string, Promise<WorkspaceSequencer>>();
+  async function openSearchOwner(partitionId: string) {
+    const sql = sourceDb(`partition:${partitionId}`);
+    const owner = new WorkspaceSequencer({ ...common, sql, partitionId });
+    await owner.ensureInitialized();
+    if (options.projectionTargets) {
+      const ingestor = new SearchProjectionIngestor({
+        sequencer: owner, targets: options.projectionTargets, stateStore: new DoSqliteProjectionStateStore(sql),
+      });
+      await ingestor.resume();
+      searches.set(partitionId, ingestor);
+    }
+    return owner;
+  }
+  function searchOwner(partitionId: string) {
+    const existing = searchOwners.get(partitionId);
+    if (existing) return existing;
+    const opening = openSearchOwner(partitionId).catch(err => {
+      searchOwners.delete(partitionId);
+      throw err;
+    });
+    searchOwners.set(partitionId, opening);
+    return opening;
+  }
+  const worker = createSyncbaseWorker<{ auth: AuthenticatedUser; upgrade(data: StandaloneWsData): boolean; upgraded: boolean }>({
+    schema, segmentCodec: codec, authenticate: async (_, env) => env.auth,
+    getR2: () => r2, getSequencer: () => sequencer,
+    authorizeScope: options.authorizeScope,
+    getScopeRoom: (_, _ws, key) => scopeRoom(key, { aclSeq: -1, syncGroups: [] }),
+    resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
+    readQueryOnlyTail: async (model, ids) => Object.assign({}, ...await Promise.all(ids.map(async id => (await searchOwner(id)).readDurableTail(model)))),
+    upgradeToFanout: async () => new Response(null, { status: 400 }),
+    upgradeToScope: async (req, env, auth, key, acl, readOnly) => {
+      const clientId = new URL(req.url).searchParams.get("clientId") ?? crypto.randomUUID();
+      env.upgraded = env.upgrade({ room: scopeRoom(key, acl), readOnly, userId: auth.userId, syncGroups: auth.syncGroups, clientId });
+      return new Response(null, { status: env.upgraded ? 200 : 400 });
+    },
+  });
 
   const instantModels = new Set(
     Object.values(schema.models)
@@ -431,6 +501,12 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         }
         if (!auth) return new Response("Unauthorized", { status: 401 });
 
+        if (url.pathname.startsWith("/sync/scopes/") || ["/sync/partial", "/sync/partial-batch", "/sync/query", "/sync/aggregate", "/sync/explain"].includes(url.pathname)) {
+          const env = { auth: { ...auth, workspaceId: options.workspaceId }, upgrade: (data: StandaloneWsData) => srv.upgrade(req, { data }), upgraded: false };
+          const result = await worker.fetch(req, env);
+          return env.upgraded ? undefined : result;
+        }
+
         if (url.pathname === "/sync/ws") {
           const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
           if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups: auth.syncGroups, clientId } })) {
@@ -454,62 +530,6 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
               },
             }),
           );
-        }
-
-        if (url.pathname === "/sync/partial") {
-          const model = url.searchParams.get("model") ?? "";
-          const indexName = url.searchParams.get("index") ?? "";
-          const keyValue = url.searchParams.get("value") ?? "";
-          return respond(
-            req,
-            await reader.readPartial({
-              workspaceId: options.workspaceId,
-              model,
-              indexName,
-              keyValue,
-              syncGroups: auth.syncGroups,
-              schema,
-              tail: (m) => sequencer.readTail(m),
-            }),
-          );
-        }
-
-        if (url.pathname === "/sync/partial-batch" && req.method === "POST") {
-          const ct = req.headers.get("content-type") ?? "";
-          const body = ct.includes(SYNCBASE_BINARY_MIME)
-            ? decodeWire<{
-                requests: Array<{ model: string; indexName: string; keyValue: string }>;
-              }>(new Uint8Array(await req.arrayBuffer()))
-            : ((await req.json()) as {
-                requests?: Array<{ model: string; indexName: string; keyValue: string }>;
-              });
-          const reqs = Array.isArray(body?.requests) ? body.requests : [];
-          const results = await Promise.all(
-            reqs.map((r) =>
-              reader.readPartial({
-                workspaceId: options.workspaceId,
-                model: r.model,
-                indexName: r.indexName,
-                keyValue: r.keyValue,
-                syncGroups: auth.syncGroups,
-                schema,
-                tail: (m) => sequencer.readTail(m),
-              }),
-            ),
-          );
-          return respond(req, { results });
-        }
-
-        if ((url.pathname === "/sync/query" || url.pathname === "/sync/aggregate") && req.method === "POST") {
-          // What a client's views of partial models are answered with (RFC 0004 section 6.8).
-          const r = await answerDeclarativeRead(req, {
-            reader,
-            workspaceId: options.workspaceId,
-            schema,
-            syncGroups: auth.syncGroups,
-            tail: (m) => sequencer.readTail(m),
-          });
-          return respond(req, r.payload, r.status);
         }
 
         if (url.pathname === "/sync/delta") {
@@ -568,7 +588,8 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           deserializeAttachment: () => att,
         };
         ws.data.adapter = adapter;
-        fanout.acceptClient(adapter, {
+        (ws.data.room?.fanout ?? fanout).acceptClient(adapter, {
+          scopeAuthorized: !!ws.data.room, readOnly: ws.data.readOnly,
           clientId: ws.data.clientId,
           userId: ws.data.userId,
           syncGroups: ws.data.syncGroups,
@@ -578,11 +599,11 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       async message(ws, msg) {
         if (ws.data.adapter) {
           const frame = typeof msg === "string" ? msg : new Uint8Array(msg);
-          await fanout.onWebSocketMessage(ws.data.adapter, frame);
+          await (ws.data.room ?? fanout).onWebSocketMessage(ws.data.adapter, frame);
         }
       },
       close(ws) {
-        if (ws.data.adapter) fanout.onWebSocketClose(ws.data.adapter);
+        if (ws.data.adapter) (ws.data.room ?? fanout).onWebSocketClose(ws.data.adapter);
       },
     },
   });
@@ -594,8 +615,17 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     sequencer,
     fanout,
     reader,
+    scopeRoom,
+    async ingestSearchProjection(partition: string, events: SearchProjectionEvent[]) {
+      await searchOwner(partition);
+      const ingestor = searches.get(partition);
+      if (!ingestor) throw new Error("projectionTargets required");
+      await ingestor.applyBatch(events);
+    },
     close() {
       server.stop(true);
+      for (const room of rooms.values()) room.dispose();
+      for (const db of databases.values()) db.close();
       seqDb.close();
       fanoutDb.close();
     },

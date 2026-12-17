@@ -9,6 +9,7 @@ import {
   type RustWasmModule,
   type SchemaDescriptor,
   type ServerBatch,
+  type StreamRelayFrame,
   decodeWire,
   encodeWire,
   isSyncbaseBinary,
@@ -24,8 +25,11 @@ import {
 } from "./crdt-coalescer.ts";
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
 import { eventForGroups } from "./pack.ts";
+import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
 export interface SocketAttachment {
+  readOnly?: boolean;
+  scopeAuthorized?: boolean;
   clientId: string;
   userId: string;
   syncGroups: string[];
@@ -58,7 +62,15 @@ export interface FanoutCrdtCoalescingOptions extends CrdtCoalescerOptions {
   relayPeersImmediately?: boolean;
 }
 
+export interface StreamCoalescingOptions {
+  fields: string[];
+  flushIntervalMs?: number;
+  maxBufferedPatches?: number;
+}
+
 export interface WorkspaceFanoutOptions {
+  scope?: { key: string; acl(): ScopeAcl; head(): number; relay?(frame: StreamRelayFrame): void; updateAcl?(acl: ScopeAcl): void };
+  streamCoalescing?: StreamCoalescingOptions;
   /**
    * Optional adaptive linger window (ms) under sustained load:
    * - When idle, the first write still flushes immediately (0 ms added latency).
@@ -100,6 +112,7 @@ interface HttpWaiter {
 }
 
 interface BufferedWrite {
+  streamWaiters?: HttpWaiter[];
   socket?: HibernatableWebSocket;
   ownersByEventId?: Map<string, HibernatableWebSocket>;
   httpWaiter?: HttpWaiter;
@@ -107,6 +120,68 @@ interface BufferedWrite {
   syncGroups: string[];
   mutations: PendingMutation[];
   clientSchemaVersion?: number;
+}
+
+class StreamPatchCoalescer {
+  private readonly buckets = new Map<string, { write: BufferedWrite; timer: ReturnType<typeof setTimeout> }>();
+  private seq = 0;
+
+  constructor(private options: StreamCoalescingOptions, private scope: NonNullable<WorkspaceFanoutOptions["scope"]>,
+    private emit: (write: BufferedWrite) => void, private relay: (frame: StreamRelayFrame, sender?: HibernatableWebSocket) => void) {}
+
+  enqueue(write: BufferedWrite, clientId: string): void {
+    const mutation = write.mutations[0]!;
+    const op = mutation.op;
+    if (op.op !== "patch" || op.syncGroups !== undefined || !Object.keys(op.fields).length ||
+        !Object.entries(op.fields).every(([k, v]) => typeof v === "string" && this.options.fields.includes(`${op.model}.${k}`))) {
+      // A command can touch any row. Put the entire preceding burst in the FIFO first.
+      this.flush();
+      this.emit(write);
+      return;
+    }
+    const key = JSON.stringify([op.model, op.id, write.userId]);
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        timer: setTimeout(() => this.drain(key), this.options.flushIntervalMs ?? 250),
+        write: { ...write, httpWaiter: undefined, streamWaiters: [], ownersByEventId: new Map(),
+          mutations: [{ ...mutation, op: { ...op, fields: {} }, coalescedClientEventIds: [] }] },
+      };
+      this.buckets.set(key, bucket);
+    }
+    const merged = bucket.write.mutations[0]!;
+    if (merged.op.op !== "patch") throw new Error("invalid stream bucket");
+    Object.assign(merged.op.fields, op.fields);
+    for (const id of new Set([mutation.clientEventId, ...mutation.coalescedClientEventIds ?? []])) {
+      merged.coalescedClientEventIds!.push(id);
+      if (write.socket) bucket.write.ownersByEventId!.set(id, write.socket);
+    }
+    if (write.httpWaiter) bucket.write.streamWaiters!.push(write.httpWaiter);
+    this.relay({ scopeKey: this.scope.key, model: op.model, id: op.id, userId: write.userId, clientId,
+      fields: { ...merged.op.fields } as Record<string, string>, timestampMs: Date.now(), baseSeq: this.scope.head(), relaySeq: ++this.seq }, write.socket);
+    if (merged.coalescedClientEventIds!.length >= (this.options.maxBufferedPatches ?? 50)) this.drain(key);
+  }
+
+  private drain(key: string): void {
+    const bucket = this.buckets.get(key)!;
+    this.buckets.delete(key);
+    clearTimeout(bucket.timer);
+    this.emit(bucket.write);
+  }
+
+  flush(socket?: HibernatableWebSocket): void {
+    for (const [key, b] of this.buckets) {
+      if (!socket || [...b.write.ownersByEventId!.values()].includes(socket)) this.drain(key);
+    }
+  }
+
+  dispose(): void {
+    for (const b of this.buckets.values()) {
+      clearTimeout(b.timer);
+      for (const w of b.write.streamWaiters!) w.reject(new Error("scope_deleted"));
+    }
+    this.buckets.clear();
+  }
 }
 
 interface HotTailStream {
@@ -131,7 +206,10 @@ interface HotTailStream {
  *    the Sequencer DO.
  */
 export class WorkspaceFanout implements FanoutTarget {
-  private readonly _ctx: DurableObjectStateLike;
+  private readonly stream?: StreamPatchCoalescer;
+  private readonly scope?: WorkspaceFanoutOptions["scope"];
+  private pumping?: Promise<void>;
+  private readonly _ctx: Partial<DurableObjectStateLike>;
   private readonly _sequencer: SequencerRpcClient;
   private readonly _sockets = new Set<HibernatableWebSocket>();
   private readonly _adaptiveLingerMs: number;
@@ -181,11 +259,21 @@ export class WorkspaceFanout implements FanoutTarget {
   public coalescedMutationCount = 0;
 
   constructor(
-    ctx: DurableObjectStateLike,
+    ctx: Partial<DurableObjectStateLike>,
     sequencer: SequencerRpcClient,
     options?: WorkspaceFanoutOptions,
   ) {
     this._ctx = ctx;
+    this.scope = options?.scope;
+    if (options?.streamCoalescing && this.scope) {
+      this.stream = new StreamPatchCoalescer(options.streamCoalescing, this.scope, write => {
+        this.enqueueWrite(write);
+        void this.schedulePump();
+      }, (frame, sender) => {
+        this.broadcastStreamRelay(frame, sender);
+        this.scope?.relay?.(frame);
+      });
+    }
     this._sequencer = sequencer;
     this._adaptiveLingerMs = Math.max(0, options?.adaptiveLingerMs ?? 0);
     this._maxBatchMutations = Math.max(1, options?.maxBatchMutations ?? 500);
@@ -227,6 +315,7 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   onWebSocketClose(ws: HibernatableWebSocket): void {
+    this.stream?.flush(ws);
     this._sockets.delete(ws);
     const att = this.readAttachment(ws);
     this.deleteAttachmentOverflow(ws);
@@ -257,6 +346,12 @@ export class WorkspaceFanout implements FanoutTarget {
    * cross-user coalescing write queue so HTTP writes benefit from batching too.
    */
   submitMutations(params: CommitBatchEntry): Promise<ServerBatch> {
+    if (this.stream && params.mutations.length > 1) {
+      return Promise.all(params.mutations.map(m => this.submitMutations({ ...params, mutations: [m] }))).then(parts => ({
+        ...parts.at(-1)!, events: [...new Map(parts.flatMap(p => p.events).map(e => [e.seq, e])).values()],
+        rejected: parts.flatMap(p => p.rejected), ackedClientEventIds: parts.flatMap(p => p.ackedClientEventIds ?? []),
+      }));
+    }
     if (params.mutations.length === 0) {
       return Promise.resolve({ events: [], rejected: [], headSeq: this.currentHeadSeq() });
     }
@@ -268,13 +363,15 @@ export class WorkspaceFanout implements FanoutTarget {
           for (const cid of m.coalescedClientEventIds) eventIds.add(cid);
         }
       }
-      this.enqueueWrite({
+      const write = {
         httpWaiter: { eventIds, resolve, reject },
         userId: params.userId,
         syncGroups: params.syncGroups,
         mutations: params.mutations,
         clientSchemaVersion: params.clientSchemaVersion,
-      });
+      };
+      if (this.stream) return this.stream.enqueue(write, "http");
+      this.enqueueWrite(write);
       void this.schedulePump();
     });
   }
@@ -402,6 +499,12 @@ export class WorkspaceFanout implements FanoutTarget {
           typeof m.op.op === "string",
       );
       if (valid.length === 0) return;
+      if (att.readOnly) {
+        const rejected = valid.flatMap(m => [...new Set([m.clientEventId, ...m.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason: "forbidden: read-only scope" })));
+        const reply = { type: "delta", batch: { headSeq: 0, events: [], rejected } };
+        ws.send(att.binary ? encodeWire(reply) : JSON.stringify(reply));
+        return;
+      }
       const normalized = valid.map((m) => {
         if (m.op?.op === "crdtUpdate" && !(m.op.update instanceof Uint8Array)) {
           return { ...m, op: { ...m.op, update: new Uint8Array(Array.isArray(m.op.update) ? m.op.update : []) } };
@@ -411,6 +514,10 @@ export class WorkspaceFanout implements FanoutTarget {
 
       const directMutations: PendingMutation[] = [];
       for (const mut of normalized) {
+        if (this.stream) {
+          this.stream.enqueue({ socket: ws, userId: att.userId, syncGroups: att.syncGroups, mutations: [mut], clientSchemaVersion: att.schemaVersion }, att.clientId);
+          continue;
+        }
         if (
           this._crdtCoalescer &&
           mut.op.op === "crdtUpdate" &&
@@ -463,6 +570,7 @@ export class WorkspaceFanout implements FanoutTarget {
 
   /** Cancel timers (adaptive linger & CRDT flush timers) cleanly. */
   dispose(): void {
+    this.stream?.dispose();
     // Cut a linger short so its queued writes still commit and HTTP waiters settle.
     if (this._pump.status === "lingering") this._pump.wake();
     this._crdtCoalescer?.dispose();
@@ -512,6 +620,13 @@ export class WorkspaceFanout implements FanoutTarget {
       // go only where those rows are visible (`eventForGroups`, RFC 0004 section 10.9).
       const matching: CommittedEvent[] = [];
       for (const ev of batch.events) {
+        if (att.scopeAuthorized && this.scope) {
+          const acl = this.scope.acl();
+          if (!scopeAclAllows(acl, att.syncGroups)) continue;
+          const syncGroups = acl.public ? [] : acl.syncGroups;
+          matching.push({ ...ev, syncGroups, op: stampScopeOp(ev.op, syncGroups) });
+          continue;
+        }
         const shown = eventForGroups(ev, allowedGroups);
         if (!shown) continue;
         if (subSet.size > 0) {
@@ -534,7 +649,7 @@ export class WorkspaceFanout implements FanoutTarget {
             for (const pid of Object.keys(batch.partitionSeqs)) touchedPids.add(pid);
           }
           for (const pid of touchedPids) {
-            prevPartitionSeqs[pid] = prevMap[pid] ?? 0;
+            prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, batch.prevPartitionSeqs?.[pid] ?? 0);
             const nextSeq = batch.partitionSeqs?.[pid] ?? batch.headSeq;
             nextMap[pid] = Math.max(nextMap[pid] ?? 0, nextSeq);
           }
@@ -646,6 +761,16 @@ export class WorkspaceFanout implements FanoutTarget {
     /** Last seq received over the bus (`null` before the first batch). */
     let lastSeq: number | null = null;
     return bus.subscribe(workspaceKey, (message) => {
+      if (this.scope && message.scopeAcl) {
+        this.scope.updateAcl?.(message.scopeAcl);
+        this.kickUnauthorizedSockets(this.scope.acl());
+      }
+      if (this.scope && message.scopeDeleted) {
+        this.kickAllSockets(4410, "scope_deleted", { type: "scope_revoked", scopeKey: this.scope.key, reason: "scope_deleted" });
+        return;
+      }
+      if (message.streamRelay) return this.broadcastStreamRelay(message.streamRelay);
+      if (message.scopeAcl && !message.batch.events.length) return;
       const { batch } = message;
       const partitionId = batch.events[0]?.partitionId;
       // The first batch, or one that does not follow the previous one (a push
@@ -660,6 +785,7 @@ export class WorkspaceFanout implements FanoutTarget {
             rejected: [],
             headSeq: batch.lastSeq,
             ...(skipped && !partitionId ? { prevSeq: batch.firstSeq - 1 } : {}),
+            ...(skipped && partitionId ? { prevPartitionSeqs: { [partitionId]: batch.firstSeq - 1 } } : {}),
             ...(partitionId ? { partitionId, partitionSeqs: { [partitionId]: batch.lastSeq } } : {}),
             ...(message.durableSeq !== undefined ? { durableSeq: message.durableSeq } : {}),
           },
@@ -695,6 +821,37 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     }
     return nudged;
+  }
+
+  async flushStreamBuffers(): Promise<void> {
+    this.stream?.flush();
+    await this.pumping;
+  }
+
+  broadcastStreamRelay(frame: StreamRelayFrame, sender?: HibernatableWebSocket): void {
+    const msg = { type: "streamRelay", frame };
+    for (const ws of this.allSockets()) {
+      const att = this.readAttachment(ws);
+      if (ws !== sender && att.scopeAuthorized && this.scope && scopeAclAllows(this.scope.acl(), att.syncGroups)) {
+        try { ws.send(att.binary ? encodeWire(msg) : JSON.stringify(msg)); } catch { /* disconnected */ }
+      }
+    }
+  }
+
+  kickUnauthorizedSockets(acl: ScopeAcl): number {
+    return this.kickAllSockets(4403, "access_revoked", { type: "scope_revoked", scopeKey: this.scope?.key, reason: "access_revoked" }, acl);
+  }
+
+  kickAllSockets(code: number, reason: string, frame?: unknown, keep?: ScopeAcl): number {
+    let count = 0;
+    for (const ws of this.allSockets()) {
+      const att = this.readAttachment(ws);
+      if (keep && scopeAclAllows(keep, att.syncGroups)) continue;
+      if (frame) try { ws.send(att.binary ? encodeWire(frame) : JSON.stringify(frame)); } catch { /* disconnected */ }
+      try { ws.close(code, reason); count++; } catch { /* disconnected */ }
+      this._sockets.delete(ws);
+    }
+    return count;
   }
 
   /** Close every socket held here, so clients reconnect and resync (e.g. after the owner changed). */
@@ -755,6 +912,11 @@ export class WorkspaceFanout implements FanoutTarget {
 
       const limit = options.limit ?? 0;
       const hasMore = limit > 0 && mergedEvents.length > limit;
+      if (hasMore) {
+        Object.assign(outPartitionSeqs, options.partitionSeqs);
+        for (const ev of mergedEvents.slice(0, limit)) outPartitionSeqs[ev.partitionId!] = ev.seq;
+        maxHead = Math.max(...Object.values(outPartitionSeqs));
+      }
       return {
         hit: true,
         batch: {
@@ -775,8 +937,11 @@ export class WorkspaceFanout implements FanoutTarget {
 
     const matching: CommittedEvent[] = [];
     const evictedMap = new Map<string, RowKey>();
+    const limit = options?.limit ?? 0;
+    let hasMore = false;
     for (const ev of stream.events) {
       if (ev.seq <= afterSeq) continue;
+      if (limit > 0 && matching.length === limit) { hasMore = true; break; }
       const groups = eventEffectiveGroups(ev);
       const k = `${ev.op.model}\x1f${ev.op.id}`;
       const shown = eventForGroups(ev, allowed);
@@ -789,14 +954,12 @@ export class WorkspaceFanout implements FanoutTarget {
     }
     const evictedKeys = Array.from(evictedMap.values());
 
-    const limit = options?.limit ?? 0;
-    const hasMore = limit > 0 && matching.length > limit;
     return {
       hit: true,
       batch: {
-        events: hasMore ? matching.slice(0, limit) : matching,
+        events: matching,
         rejected: [],
-        headSeq: stream.headSeq,
+        headSeq: hasMore ? matching.at(-1)!.seq : stream.headSeq,
         rebootstrapRequired: false,
         hasMore,
         ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
@@ -989,7 +1152,8 @@ export class WorkspaceFanout implements FanoutTarget {
   private async schedulePump(): Promise<void> {
     switch (this._pump.status) {
       case "idle":
-        await this.pumpWriteQueue();
+        this.pumping = this.pumpWriteQueue();
+        await this.pumping;
         return;
       case "committing":
         // The running loop picks the new writes up after its current RPC.
@@ -1045,8 +1209,10 @@ export class WorkspaceFanout implements FanoutTarget {
 
         for (const item of pending) {
           if (item.httpWaiter) waiters.push(item.httpWaiter);
+          if (item.streamWaiters) waiters.push(...item.streamWaiters);
           const groupKey = `${item.userId}\x1f${item.clientSchemaVersion ?? ""}\x1f${[...item.syncGroups].sort().join(",")}`;
-          let group = byUser.get(groupKey);
+          // Preserve cross-user barriers in scope rooms.
+          let group = this.scope ? undefined : byUser.get(groupKey);
           if (!group) {
             group = {
               userId: item.userId,
@@ -1056,7 +1222,7 @@ export class WorkspaceFanout implements FanoutTarget {
                 ? { clientSchemaVersion: item.clientSchemaVersion }
                 : {}),
             };
-            byUser.set(groupKey, group);
+            byUser.set(this.scope ? String(byUser.size) : groupKey, group);
           }
           for (const m of item.mutations) {
             group.mutations.push(m);
@@ -1182,6 +1348,7 @@ export class WorkspaceFanout implements FanoutTarget {
       w.resolve({
         events: matchedEvents,
         rejected: matchedRejected,
+        ...(res.ackedClientEventIds && { ackedClientEventIds: res.ackedClientEventIds.filter(id => w.eventIds.has(id)) }),
         headSeq: res.headSeq,
         ...(res.partitionId ? { partitionId: res.partitionId } : {}),
         ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),

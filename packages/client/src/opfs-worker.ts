@@ -5,6 +5,18 @@ import type { PartitionCursorMap, PendingMutation } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
 import { schemaFingerprint } from "./schema.ts";
+import { parseScopeKey } from "./decorators.ts";
+import type { SchemaDescriptor } from "./types.ts";
+
+interface SourceProgress {
+  workspaceCursor: number;
+  scopeSeqs: Record<string, number>;
+  scopeMeta: Record<string, { lastDetachedAtMs: number }>;
+}
+
+function emptyProgress(): SourceProgress {
+  return { workspaceCursor: 0, scopeSeqs: {}, scopeMeta: {} };
+}
 import { commandApply, opToRustJson, rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import type { BroadcastChannelLike, WebLocksLike } from "./shared-syncbase-host.ts";
 
@@ -336,6 +348,45 @@ export class OpfsWorkerHost {
   }
 
   private _schemaJson: string | null = null;
+  private progress = emptyProgress();
+  private savedProgress = emptyProgress();
+  readonly drafts = new Map<string, Map<string, { scopeKey: string; op: PendingMutation["op"] }>>();
+
+  get workspaceCursor() { return this.progress.workspaceCursor; }
+  get scopeSeqs() { return this.progress.scopeSeqs; }
+  get scopeMeta() { return this.progress.scopeMeta; }
+
+  advanceSource(cursor: number, key?: string) {
+    if (key) this.scopeSeqs[key] = cursor;
+    else this.progress.workspaceCursor = cursor;
+    this.scheduleIdleFlush(this.requireReady());
+  }
+
+  markDetached(key: string) {
+    this.scopeMeta[key] = { lastDetachedAtMs: Date.now() };
+    this.scheduleIdleFlush(this.requireReady());
+  }
+
+  async forgetScope(key: string) {
+    delete this.scopeSeqs[key];
+    delete this.scopeMeta[key];
+    await this.flushL0();
+  }
+
+  scopeModels(key: string) {
+    const { kind } = parseScopeKey(key);
+    const schema = JSON.parse(this.schemaJson!) as SchemaDescriptor;
+    return Object.values(schema.models).filter(m => m.scope?.kind === kind);
+  }
+
+  replaceScopeConfirmed(key: string, rows: Uint8Array) {
+    const ready = this.requireReady();
+    const models = this.scopeModels(key).map(m => [m.name, m.scope!.foreignKey]);
+    return this.serialized(async () => {
+      ready.engine.replaceScopeConfirmed!(JSON.stringify(models), parseScopeKey(key).id, rows);
+      this.afterWrite(ready);
+    });
+  }
   /** `schemaFingerprint` of `_schemaJson`: saved with the replica, which is indexed for that schema. */
   private _schemaHash = "";
 
@@ -498,8 +549,10 @@ export class OpfsWorkerHost {
     if (!keepPending) ready.livePending.clear();
     ready.slicesJson = "[]";
     ready.partitionSeqs = {};
+    this.progress = emptyProgress();
     ready.engine.resetConfirmedState?.();
     await this.serialized(async () => {
+      this.savedProgress = emptyProgress();
       ready.persistedSlicesJson = "[]";
       ready.persistedHeadSeq = 0;
       ready.persistedPartitionSeqs = {};
@@ -547,6 +600,7 @@ export class OpfsWorkerHost {
       let pendingBytes: Uint8Array | null = null;
       let slicesJson = "[]";
       let partitionSeqs: PartitionCursorMap = {};
+      this.progress = emptyProgress();
       let syncGroups: string[] | null = null;
       let synced = false;
       const objectsOnDisk = new Map<string, string>();
@@ -568,6 +622,7 @@ export class OpfsWorkerHost {
           engine = restored.engine;
           slicesJson = restored.slicesJson;
           partitionSeqs = restored.partitionSeqs;
+          this.progress = restored.progress ?? emptyProgress();
           syncGroups = restored.syncGroups;
           synced = restored.synced;
           if (restored.schemaVersion !== null) savedVersion = restored.schemaVersion;
@@ -617,6 +672,7 @@ export class OpfsWorkerHost {
           } else {
             slicesJson = "[]";
             partitionSeqs = {};
+            this.progress = emptyProgress();
             syncGroups = null;
             synced = false;
           }
@@ -650,7 +706,7 @@ export class OpfsWorkerHost {
         for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
           try {
             engine.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
-            livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: p.op });
+            livePending.set(p.clientEventId, p);
           } catch {
             // Refused now (an unknown command): dropped, as a reject would.
           }
@@ -658,6 +714,7 @@ export class OpfsWorkerHost {
       }
       // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
       engine.setDeferJobs(true);
+      this.savedProgress = structuredClone(this.progress);
       this._state = {
         status: "ready",
         dbName,
@@ -711,13 +768,16 @@ export class OpfsWorkerHost {
       const headSeq = Number(ready.engine.headSeq());
       const slicesJson = ready.slicesJson;
       const partitionSeqs = { ...ready.partitionSeqs };
+      const progress = structuredClone(this.progress);
       const done = await this.runJob(ready, "flush");
       const changed =
+        JSON.stringify(this.savedProgress) !== JSON.stringify(progress) ||
         ready.persistedSlicesJson !== slicesJson ||
         ready.persistedHeadSeq !== headSeq ||
         JSON.stringify(ready.persistedPartitionSeqs) !== JSON.stringify(partitionSeqs);
       ready.persistedSlicesJson = slicesJson;
       ready.persistedPartitionSeqs = partitionSeqs;
+      this.savedProgress = progress;
       ready.persistedHeadSeq = headSeq;
       // The pending file first: a manifest whose state settled a write never sits next to a
       // file that still lists it (a reopen would send it again). Then the new objects, the
@@ -924,12 +984,13 @@ export class OpfsWorkerHost {
    * Track writes an overlay promote moved into the default view's queue (`pending`: as
    * `promoteOverlay` reports them); resolves once `pending.sbw1` holds them.
    */
-  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }>): Promise<void> {
+  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }>, overlay?: string): Promise<void> {
     const ready = this.requireReady();
     let added = false;
     for (const p of pending) {
       if (ready.livePending.has(p.clientEventId)) continue;
-      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: rustJsonToOp(p.op) });
+      const scopeKey = overlay && this.drafts.get(overlay)?.get(p.clientEventId)?.scopeKey;
+      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: rustJsonToOp(p.op), ...(scopeKey && { scopeKey }) });
       added = true;
     }
     return added || this.settleLiveWrites(ready) ? this.savePendingFile(ready) : this._pendingWrite;
@@ -1210,6 +1271,7 @@ export class OpfsWorkerHost {
     objectsOnDisk: Map<string, string>,
   ): Promise<{
     engine: RustWasmEngineInstance | null;
+    progress?: SourceProgress;
     slicesJson: string;
     partitionSeqs: PartitionCursorMap;
     syncGroups: string[] | null;
@@ -1231,6 +1293,9 @@ export class OpfsWorkerHost {
         files?: Record<string, string>;
         loadedSlices?: unknown[];
         partitionSeqs?: PartitionCursorMap;
+        workspaceCursor?: number;
+        scopeSeqs?: SourceProgress["scopeSeqs"];
+        scopeMeta?: SourceProgress["scopeMeta"];
         syncGroups?: string[];
         synced?: boolean;
         schemaVersion?: number;
@@ -1273,6 +1338,7 @@ export class OpfsWorkerHost {
         engine,
         slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
         partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
+        progress: { workspaceCursor: manifest.workspaceCursor ?? Number(engine.headSeq()), scopeSeqs: manifest.scopeSeqs ?? {}, scopeMeta: manifest.scopeMeta ?? {} },
         syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
         synced: manifest.synced === true,
         // A replica saved before versions were recorded is version 1.
@@ -1338,6 +1404,7 @@ export class OpfsWorkerHost {
     }
     const manifest: Record<string, unknown> = {
       format: OPFS_FORMAT,
+      ...this.savedProgress,
       engine: stored,
       files: Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!])),
       loadedSlices: JSON.parse(ready.persistedSlicesJson) as unknown[],

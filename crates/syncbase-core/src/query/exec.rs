@@ -63,6 +63,7 @@ pub struct AggregateResult {
 pub fn query_binding_hash(spec: &QuerySpec) -> String {
     let filter_json = serde_json::to_string(&spec.filter).unwrap_or_default();
     let sort_json = serde_json::to_string(&spec.sort).unwrap_or_default();
+    let distinct = spec.distinct_by.as_ref().map(|f| format!("|distinct:{f}")).unwrap_or_default();
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in spec
         .model
@@ -72,6 +73,7 @@ pub fn query_binding_hash(spec: &QuerySpec) -> String {
         .chain(filter_json.as_bytes())
         .chain(b"|")
         .chain(sort_json.as_bytes())
+        .chain(distinct.as_bytes())
     {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
@@ -84,6 +86,24 @@ pub(crate) struct ScoredRow {
     pub(crate) row: RowState,
     pub(crate) score: Option<f64>,
     pub(crate) sort_values: Vec<Value>,
+}
+
+/// Rows are already in global rank order. Apply the cursor only after
+/// choosing winners, or a previous page's runner-up can win again.
+pub(crate) fn distinct_winners(rows: &mut Vec<ScoredRow>, spec: &QuerySpec, limits: &QueryLimits) -> Result<u64> {
+    let field = spec.distinct_by.as_deref().expect("distinct query");
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|r| {
+        let value = get_row_field(field, &r.id, &r.row).unwrap_or(Value::Null);
+        seen.len() <= limits.max_distinct_groups && seen.insert(encode_canonical_value(&value))
+    });
+    if seen.len() > limits.max_distinct_groups {
+        return Err(Error::QueryLimitExceeded("distinctBy exceeds max_distinct_groups".into()));
+    }
+    if let Some(c) = &spec.after {
+        rows.retain(|r| compare_sort_tuples(&r.sort_values, &r.id, &c.sort_values, &c.last_id, &spec.sort).is_gt());
+    }
+    Ok(seen.len() as u64)
 }
 
 pub(crate) fn materialize_hit(item: ScoredRow, select: Option<&[String]>) -> QueryHit {

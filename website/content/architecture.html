@@ -428,6 +428,11 @@
         <p>Partial queries send a declarative <code>QuerySpec</code> to <code>/sync/query</code>, or <code>/sync/aggregate</code> for grouped totals. The edge runs the same Rust query engine as the client over indexed segments in object storage and unflushed rows. It can filter, search with BM25 ranking, sort, project fields, page with cursors and group aggregates without downloading the model to the device. Each query reads one model; there are no joins or SQL interface.</p>
         <p>Ordinary row queries react locally while the server fills missing rows. Counts and totals start from the server's answer and adjust for changes the client sees. Grouped aggregates and pages ranked by <code>_score</code> keep the server's result until refreshed. The host re-fetches an answer when a server batch can change its membership or order; aggregate answers refresh for any change to their model. These are not incrementally maintained server views. Named drafts and queries with their own sync filter read only local rows; <code>filter(fn)</code> also runs only on the client and sees one page on partial models. See <a class="inline" href="/docs#queries">Queries</a> for the API and loading details.</p>
       </div>
+      <div class="ag-sub">
+        <h3>Open a session without syncing every message</h3>
+        <p>The workspace syncs session headers. Opening a session attaches its own ordered stream. The host buffers live changes while loading the snapshot and tracks each source's cursor separately. A busy session cannot advance the workspace cursor. All tabs share the same local rows and pending edits.</p>
+        <p>Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. The owner checks the current parent ACL and relays text previews before committing a combined patch. A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. <code>distinctBy</code> selects one winning hit per session before paging.</p>
+      </div>
     </div>
   </section>
 

@@ -20,6 +20,8 @@
  */
 
 import { encodeRows, decodeRow, decodeRows } from "./row-codec.ts";
+import { ScopeSources, type ScopeSyncStatus } from "./scope-sources.ts";
+import type { StreamRelayFrame } from "./types.ts";
 import type { HostAddress, OpfsWorkerHost } from "./opfs-worker.ts";
 import { yieldMacrotask } from "./opfs-worker.ts";
 import {
@@ -47,6 +49,7 @@ import type { HostTrace } from "./host-trace.ts";
 
 /** What the host pushes to its tabs (`syncStatus`), from which a store serves its sync observables. */
 export interface HostSyncStatus {
+  scopes: Record<string, ScopeSyncStatus>;
   connection: ConnectionState;
   /** The replica holds the server's state once: a bootstrap or catch-up finished, or a replica was restored. */
   bootstrapped: boolean;
@@ -111,6 +114,11 @@ export function isModelSlice(slice: SliceKey): boolean {
 
 /** What `SharedSyncbaseHost` gives the loop. */
 export interface HostSyncDeps {
+  scopeTransport?(key: string): SyncTransport;
+  relay?(frame: StreamRelayFrame): void;
+  clearStream?(key: string, rows?: RowKey[], seq?: number): void;
+  maxCachedScopes?: number;
+  scopeDetachMs?: number;
   transport(): SyncTransport | null;
   /** The engine host, open (the engine initialized with the app's schema). */
   ready(): Promise<OpfsWorkerHost>;
@@ -188,6 +196,20 @@ export class HostSync {
   /** Server batches, catch-up, partial loads and resets, in order. */
   private _chain: Promise<unknown> = Promise.resolve();
   private _chainDepth = 0;
+  readonly scopes = new ScopeSources({
+    ready: () => this._deps.ready(),
+    transport: key => this._deps.scopeTransport!(key),
+    params: () => this.defaultParams(),
+    online: () => !this._disposed && this.wantsOnline(),
+    publish: fn => this.enqueue(fn),
+    apply: (host, batch, key) => this.applyBatch(host, batch, key),
+    status: () => this.pushStatus(),
+    flush: () => this._deps.flushLive(),
+    relay: frame => this._deps.relay?.(frame),
+    clear: (key, rows, seq) => this._deps.clearStream?.(key, rows, seq),
+    limit: () => this._deps.maxCachedScopes ?? 32,
+    grace: () => this._deps.scopeDetachMs ?? 15000,
+  });
   private _upstream: UpstreamState = { status: "idle" };
   private _bootstrapped = false;
   /** The tabs' groups grew and the rows of the new ones are not in yet (a rebootstrap is due). */
@@ -318,6 +340,7 @@ export class HostSync {
     await this.applyGroups();
     try {
       await this.goOnline();
+      this.scopes.resume(host);
     } catch (err) {
       // An upgrade block is final; any other error leaves the host usable offline from a restored
       // replica (a retry follows), so only a host with nothing to show reports it to the tab.
@@ -329,12 +352,15 @@ export class HostSync {
   offline(tabId: string): void {
     const tab = this._tabs.get(tabId);
     if (tab) tab.online = false;
+    if (!this.wantsOnline()) this.scopes.stop();
     this.maybeGoIdle();
   }
 
   /** A tab went away: its sync groups and slices leave the union. */
   detach(tabId: string): void {
+    this.scopes.releaseTab(tabId);
     if (!this._tabs.delete(tabId)) return;
+    if (!this.wantsOnline()) this.scopes.stop();
     for (const s of this._slices.values()) s.tabs.delete(tabId);
     this.maybeGoIdle();
   }
@@ -472,7 +498,7 @@ export class HostSync {
       if (counts !== undefined) await this.fetchPendingBases(host, counts);
       const partitioned = Object.keys(host.partitionSeqs).length > 0;
       const synced = (this._bootstrapped || this.replicaRestored(host)) && Boolean(this._deps.transport()?.fetchDelta);
-      const head = Number(host.engine!.headSeq());
+      const head = host.workspaceCursor;
       const newest = rows.reduce((n, r) => Math.max(n, r.row.updatedSeq ?? 0), 0);
       const behind = synced && (partitioned ? rows.length > 0 : newest > head || (headSeq > head && host.liveWrites().length > 0));
       if (!behind && rows.length === 0) return;
@@ -519,7 +545,7 @@ export class HostSync {
       }
     };
     for (const m of pending) {
-      if (this._basesAsked.has(m.clientEventId)) continue;
+      if (m.scopeKey || this._basesAsked.has(m.clientEventId)) continue;
       this._basesAsked.add(m.clientEventId);
       visit(m.op);
     }
@@ -661,6 +687,7 @@ export class HostSync {
     void this.enqueue(async () => {
       const host = await this._deps.ready();
       await this.evict(host, keys, seq);
+      this.scopes.parentsChanged(host, keys);
     }).catch((err: unknown) => this.fail(err));
   }
 
@@ -671,8 +698,9 @@ export class HostSync {
 
   /** Every write the server settled or that arrived meanwhile is accounted for: status follows the engine. */
   status(host: OpfsWorkerHost | null): HostSyncStatus {
-    const head = host?.engine ? Number(host.engine.headSeq()) : 0;
+    const head = host?.workspaceCursor ?? 0;
     return {
+      scopes: this.scopes.status(),
       connection: this._connection,
       bootstrapped: this._bootstrapped,
       syncing: this._syncing,
@@ -698,6 +726,7 @@ export class HostSync {
 
   dispose(): void {
     this._disposed = true;
+    this.scopes.stop();
     if (this._retry) clearTimeout(this._retry);
     this._retry = null;
     if (this._resyncRetry) clearTimeout(this._resyncRetry);
@@ -769,7 +798,7 @@ export class HostSync {
   /** The host opened a replica with a cursor (decided once, before any slice of this session moves the head). */
   private replicaRestored(host: OpfsWorkerHost): boolean {
     if (this._replicaRestored === null) {
-      this._replicaRestored = host.synced && (Number(host.engine!.headSeq()) > 0 || Object.keys(host.partitionSeqs).length > 0);
+      this._replicaRestored = host.synced && (host.workspaceCursor > 0 || Object.keys(host.partitionSeqs).length > 0);
       this._replicaGroups = host.syncGroups;
     }
     return this._replicaRestored;
@@ -859,6 +888,7 @@ export class HostSync {
     if (shrank) {
       purged = await this.enqueue(async () => {
         const n = host.purge(next);
+        if (prev) this.scopes.parentsChanged(host);
         this._deps.flushLive();
         return n;
       });
@@ -940,7 +970,7 @@ export class HostSync {
       clientId: p.clientId,
       userId: p.userId,
       syncGroups: groups,
-      lastSeq: Number(host.engine!.headSeq()),
+      lastSeq: host.workspaceCursor,
       ...(Object.keys(pSeqs).length > 0 ? { partitionSeqs: { ...pSeqs } } : {}),
       subscriptions: this.subscriptionsForConnect(host),
       schemaVersion: p.schemaVersion,
@@ -984,7 +1014,7 @@ export class HostSync {
     // Slices loaded before the first bootstrap (offline, or while it failed) hold their rows as
     // of their fetch: the snapshot's cursor would skip every event of them in between, so their
     // rows are fetched again with it (`sync loop, regression seed 1981513777`).
-    else if (!hasCursor && (this._slices.size > 0 || Number(host.engine!.headSeq()) > 0)) await this.rebootstrap();
+    else if (!hasCursor && (this._slices.size > 0 || host.workspaceCursor > 0)) await this.rebootstrap();
     else if (!hasCursor) await this.bootstrap(host);
     this._bootstrapped = true;
     host.markSynced();
@@ -1058,9 +1088,12 @@ export class HostSync {
         if (seq > (next[pid] ?? 0)) next[pid] = seq;
         head = Math.max(head, seq);
       }
+      if (head > Number(host.engine!.headSeq())) await this.write(() => host.hydrateRows(encodeRows([]), head));
       host.setPartitionSeqs(next);
+    } else {
+      if (head > Number(host.engine!.headSeq())) await this.write(() => host.hydrateRows(encodeRows([]), head));
+      host.advanceSource(head);
     }
-    if (head > Number(host.engine!.headSeq())) await this.write(() => host.hydrateRows(encodeRows([]), head));
     this._deps.flushLive();
   }
 
@@ -1084,7 +1117,7 @@ export class HostSync {
     this.pushStatus();
     try {
       for (let page = 0; page < 50; page++) {
-        const cursor = Number(host.engine!.headSeq());
+        const cursor = host.workspaceCursor;
         const pSeqs = { ...host.partitionSeqs };
         const hasPartitions = Object.keys(pSeqs).length > 0;
         const delta = await transport.fetchDelta(cursor, this.groups(host), {
@@ -1138,6 +1171,7 @@ export class HostSync {
       this._basesAsked.clear();
       host.beginReplace();
       try {
+        this.scopes.stop();
         await this.write(() => host.clearOpfs(true));
         this._slices.clear();
         this._windows.clear();
@@ -1148,6 +1182,7 @@ export class HostSync {
           true,
         );
         await this.ingestBootstrap(host, boot, false);
+        this.scopes.resume(host);
       } finally {
         host.endReplace();
         this._deps.flushLive();
@@ -1182,7 +1217,7 @@ export class HostSync {
       for (const [pid, prev] of Object.entries(b.prevPartitionSeqs)) if (prev > (local[pid] ?? 0)) return true;
       return false;
     }
-    return !b.partitionId && !b.partitionSeqs && b.prevSeq !== undefined && b.prevSeq > Number(host.engine!.headSeq());
+    return !b.partitionId && !b.partitionSeqs && b.prevSeq !== undefined && b.prevSeq > host.workspaceCursor;
   }
 
   /**
@@ -1190,10 +1225,10 @@ export class HostSync {
    * engine's one cursor, its partition cursors kept here), the speculative relay's watermark,
    * evictions it carries.
    */
-  private async applyBatch(host: OpfsWorkerHost, b: ServerBatch): Promise<void> {
-    const tracks = b.durableSeq !== undefined && !b.partitionId && !b.partitionSeqs;
+  private async applyBatch(host: OpfsWorkerHost, b: ServerBatch, scope?: string): Promise<void> {
+    const tracks = !scope && b.durableSeq !== undefined && !b.partitionId && !b.partitionSeqs;
     if (tracks) this.retainProvisional(host, b, b.durableSeq!);
-    const batchJson = this.engineBatch(host, b);
+    const { batchJson, advance } = this.engineBatch(host, b, scope);
     // A batch is one change for the tabs: its evictions (rows it moved out of the groups) land
     // in the same live update as its events.
     const evicts = b.evictedKeys && b.evictedKeys.length > 0;
@@ -1201,7 +1236,7 @@ export class HostSync {
     // change too: tabs get no update between its steps (`sync loop, regression seed 639910363`).
     // Patches of partial-model rows the replica lacks may need a fetch to complete them
     // (`completeEnteredRows`): the batch and the fetched rows reach the tabs as one change.
-    const completing = batchJson ? this.completionCandidates(host, b) : [];
+    const completing = !scope && batchJson ? this.completionCandidates(host, b) : [];
     const held = Boolean(batchJson) && (evicts || completing.length > 0 || host.ingestsInSteps(batchJson!.length));
     if (held) host.beginReplace();
     try {
@@ -1224,6 +1259,9 @@ export class HostSync {
         this._deps.flushLive();
       }
     }
+    advance();
+    if (scope) return;
+    this.scopes.parentsChanged(host, [...b.events.flatMap(({ op }) => op.op === "batch" ? op.ops : [op]), ...b.evictedKeys ?? []]);
     if (tracks) this.advanceDurable(b.durableSeq!);
     else if (this._durableSeq !== null && !b.partitionId && !b.partitionSeqs && b.headSeq > 0) this.advanceDurable(b.headSeq);
     this._deps.batchApplied?.(b);
@@ -1296,13 +1334,14 @@ export class HostSync {
   }
 
   /** The engine's batch JSON for `b` (null: nothing for the engine). */
-  private engineBatch(host: OpfsWorkerHost, b: ServerBatch): string | null {
+  private engineBatch(host: OpfsWorkerHost, b: ServerBatch, scope?: string) {
     const engine = host.engine!;
     // Writes the server answered as already committed, or folded into another event, leave the
     // pending queue like rejected ones.
     const rejected = [...b.rejected];
     for (const cid of b.ackedClientEventIds ?? []) rejected.push({ clientEventId: cid, reason: "already_committed" });
     const head = Number(engine.headSeq());
+    let cursor = scope ? host.scopeSeqs[scope] ?? 0 : host.workspaceCursor;
     let next = head + 1;
     let max = head;
     const pSeqs = { ...host.partitionSeqs };
@@ -1318,7 +1357,7 @@ export class HostSync {
       for (const cid of ev.coalescedClientEventIds ?? []) {
         if (cid !== ev.clientEventId) rejected.push({ clientEventId: cid, reason: "coalesced" });
       }
-      const pid = ev.partitionId ?? b.partitionId;
+      const pid = scope ? undefined : ev.partitionId ?? b.partitionId;
       let seq = ev.seq;
       if (pid) {
         // Per partition, events arrive in order: one at or below the cursor was applied.
@@ -1333,12 +1372,11 @@ export class HostSync {
         // put and skips a delete from another partition while the row is live (RFC 0004 10.9),
         // so the event goes to it with its partition. Partition seqs map onto the engine's one
         // cursor, in arrival order.
-        seq = Math.max(next, ev.seq);
-        next = seq + 1;
-      } else if (ev.seq <= head) {
+      } else if (ev.seq <= cursor) {
         held(ev);
         continue;
-      }
+      } else cursor = ev.seq;
+      seq = next++;
       if (seq > max) max = seq;
       // A put without groups keeps the row's (the engine's rule), so on a replica without the
       // row it would make an ungrouped one: the event's effective groups say what the row has.
@@ -1358,26 +1396,31 @@ export class HostSync {
         ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
       });
     }
-    if (b.partitionSeqs) {
+    if (!scope && !b.hasMore && b.partitionSeqs) {
       for (const [pid, seq] of Object.entries(b.partitionSeqs)) {
         if (seq > (pSeqs[pid] ?? 0)) {
           pSeqs[pid] = seq;
           pChanged = true;
         }
       }
-    } else if (b.partitionId && b.headSeq > (pSeqs[b.partitionId] ?? 0)) {
+    } else if (!scope && !b.hasMore && b.partitionId && b.headSeq > (pSeqs[b.partitionId] ?? 0)) {
       pSeqs[b.partitionId] = b.headSeq;
       pChanged = true;
     }
-    if (pChanged) host.setPartitionSeqs(pSeqs);
-    const partitioned = Boolean(b.partitionId || b.partitionSeqs || b.events.some((e) => e.partitionId));
-    const headSeq = partitioned ? max : Math.max(b.headSeq, max);
-    if (events.length === 0 && rejected.length === 0 && headSeq <= head) return null;
-    return JSON.stringify({ events, rejected, headSeq });
+    const partitioned = !scope && Boolean(b.partitionId || b.partitionSeqs || b.events.some((e) => e.partitionId));
+    if (!b.hasMore && !partitioned) cursor = Math.max(cursor, b.headSeq);
+    const headSeq = partitioned || scope ? max : Math.max(cursor, max);
+    const batchJson = events.length || rejected.length || headSeq > head ? JSON.stringify({ events, rejected, headSeq }) : null;
+    return { batchJson, advance: () => {
+      if (pChanged) host.setPartitionSeqs(pSeqs);
+      if (!partitioned && cursor > 0) host.advanceSource(cursor, scope);
+    } };
   }
 
   private async evict(host: OpfsWorkerHost, keys: RowKey[], atSeq?: number): Promise<void> {
-    await this.write(() => host.evictRows(keys, atSeq));
+    // A scope can move local row versions far ahead of the workspace clock.
+    // A current workspace eviction covers every row already ingested.
+    await this.write(() => host.evictRows(keys, atSeq !== undefined && atSeq < host.workspaceCursor ? atSeq : undefined));
   }
 
   /** After a reconnect: roll back provisional events when there are any, else catch up. */
@@ -1505,7 +1548,7 @@ export class HostSync {
     if (!(this._bootstrapped || this.replicaRestored(host)) || !this._deps.transport()?.fetchDelta) return false;
     return r.partitionSeqs
       ? Object.entries(r.partitionSeqs).some(([p, seq]) => seq > (host.partitionSeqs[p] ?? 0))
-      : r.firstSeq > Number(host.engine!.headSeq());
+      : r.firstSeq > host.workspaceCursor;
   }
 
   // -- speculative relay ------------------------------------------------------------

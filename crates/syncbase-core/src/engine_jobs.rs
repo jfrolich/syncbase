@@ -456,6 +456,7 @@ pub(super) enum EvictPhase {
 
 pub(super) struct EvictJob {
     keys: BTreeSet<RowKey>,
+    replacement: Option<Vec<(RowKey, RowState)>>,
     allowed_groups: Option<BTreeSet<String>>,
     phase: EvictPhase,
     /// Segments still to scan (key range and Bloom filter admit a key).
@@ -1481,6 +1482,37 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     // -- eviction -------------------------------------------------------------
 
+    /// Publish removals and snapshot rows with one manifest swap. The keys
+    /// come from confirmed layers, even when an overlay hides a deleted row.
+    pub fn replace_scope_confirmed(
+        &mut self,
+        models_and_fks: &[(String, String)],
+        scope_id: &str,
+        rows_frame: &[u8],
+    ) -> Result<Vec<AffectedRow>> {
+        let rows = decode_rows(rows_frame)?;
+        let parent = crate::value::Value::String(scope_id.to_owned());
+        let belongs = |(k, row): &(RowKey, RowState)| {
+            models_and_fks.iter().any(|(m, fk)| m == &k.model && row.scalar_field(fk) == Some(&parent))
+        };
+        if !rows.iter().all(belongs) {
+            return Err(Error::Validation("snapshot row outside scope".into()));
+        }
+        self.finish_jobs()?;
+        let keys = self.export_confirmed_rows(true)?.into_iter().filter(belongs)
+            .map(|(k, _)| k).chain(rows.iter().map(|(k, _)| k.clone())).collect();
+        let Some(Job::Evict(mut job)) = self.start_evict(keys, None)? else {
+            return Ok(Vec::new());
+        };
+        job.replacement = Some(rows);
+        self.job = Some(Job::Evict(job));
+        loop {
+            if let JobStep::Done(done) = self.step_job(&mut StepBudget::unlimited())? {
+                return Ok(done.affected);
+            }
+        }
+    }
+
     fn start_evict(
         &mut self,
         keys: BTreeSet<RowKey>,
@@ -1506,6 +1538,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         todo.reverse();
         Ok(Some(Job::Evict(EvictJob {
             keys,
+            replacement: None,
             allowed_groups,
             phase: EvictPhase::Scan,
             todo,
@@ -1723,7 +1756,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let remove_ids: Vec<String> = j.rewritten.iter().map(|(id, _)| id.clone()).collect();
         let mut new_footers = Vec::new();
         let mut publish_deleted = None;
-        if !remove_ids.is_empty() || !in_memtable.is_empty() {
+        if !remove_ids.is_empty() || !in_memtable.is_empty() || j.replacement.is_some() {
             let mut next = self.manifest.clone();
             if remove_ids.is_empty() {
                 next.generation += 1;
@@ -1763,6 +1796,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     count: in_memtable.len() as u64,
                 });
             }
+            if let Some(rows) = &j.replacement {
+                if !self.unlogged && !rows.is_empty() {
+                    let object = self.replay_object_id(next.generation);
+                    j.written.push(object.clone());
+                    self.objects.put(&object, encode_rows(rows.iter().map(|(k, r)| (k, r))))?;
+                    next.replay.push(ReplayRecord {
+                        seq: next.head_seq, kind: ReplayKind::Rows, object, count: rows.len() as u64,
+                    });
+                }
+                for (_, row) in rows {
+                    next.head_seq = next.head_seq.max(row.updated_seq);
+                }
+            }
             self.wal.save_manifest(&next)?;
             j.written.clear();
             self.manifest = next;
@@ -1780,6 +1826,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.replay_logged += in_memtable.len();
         }
         self.remove_from_memtable(&in_memtable);
+        let replacing = j.replacement.is_some();
+        if let Some(rows) = j.replacement.take() {
+            if !self.unlogged {
+                self.replay_logged += rows.len();
+            }
+            for (key, row) in rows {
+                touched.insert(key.clone());
+                self.flushed_bases.insert(&self.schema, key.clone(), None);
+                self.mem_upsert(key, row);
+            }
+        }
 
         // Overlays: drop pending writes on evicted rows (and, for a purge,
         // those assigning groups outside the allowed ones).
@@ -1796,7 +1853,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let drop_pending = |p: &PendingMutation| {
             op_any(&p.op, &mut |o| evict.contains(&o.row_key())) || assigns_unauthorized(&p.op)
         };
-        let mut rebase = false;
+        let mut rebase = replacing;
         for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
             for k in evict {
                 if ov.layer().contains_key(k) {
@@ -1804,7 +1861,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     rebase = true;
                 }
             }
-            rebase |= ov.drop_pending_where(drop_pending) > 0;
+            if !replacing {
+                rebase |= ov.drop_pending_where(drop_pending) > 0;
+            }
             rebase |= ov.pending().iter().any(|p| {
                 op_any(&p.op, &mut |o| matches!(o, MutationOp::Command { .. }))
             });

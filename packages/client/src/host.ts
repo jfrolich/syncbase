@@ -147,7 +147,7 @@ export type LiveTabMessage =
   | { kind: "subscribe"; req: LiveSubscribeRequest }
   | { kind: "unsubscribe"; subId: number }
   | { kind: "read"; reqId: number; keys: RowKey[]; view?: string }
-  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string }
+  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string }
   /** `reqId`: answered as a `read` once the host processed the release (rows of updates taken before it are dropped). */
   | { kind: "release"; keys: RowKey[]; view?: string; reqId?: number }
   | { kind: "overlay"; action: "create" | "discard" | "promote"; name: string; fromOptimistic?: boolean };
@@ -413,10 +413,10 @@ export class LiveHostClient {
   }
 
   /** Optimistic write; returns its `localSeq`. */
-  mutate(op: MutationOp, opts: { clientEventId?: string; overlay?: string } = {}): number {
+  mutate(op: MutationOp, opts: { clientEventId?: string; overlay?: string; scopeKey?: string } = {}): number {
     const localSeq = ++this._localSeq;
     const clientEventId = opts.clientEventId ?? `live-${Date.now().toString(36)}-${localSeq}-${Math.random().toString(36).slice(2, 8)}`;
-    const w = { localSeq, clientEventId, op, ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
+    const w = { localSeq, clientEventId, op, ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
     this._unacked.push(w);
     this.send({ kind: "mutate", ...w });
     return localSeq;

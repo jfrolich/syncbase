@@ -10,6 +10,8 @@
  */
 
 import type { AwarenessFrame, CrdtRelayFrame, MutationOp, PendingMutation, RowKey, RowState, SchemaDescriptor, ServerBatch } from "./types.ts";
+import type { StreamRelayFrame } from "./types.ts";
+import type { WebSocketSyncTransportOptions } from "./transport.ts";
 import {
   type ConnectionState,
   type SyncTransport,
@@ -32,6 +34,7 @@ import { HostSync, type HostSyncStatus, type HostSyncTabParams, type SliceKey, t
  * messages, never rows.
  */
 export type HostSyncRequest =
+  | { kind: "attachScope" | "detachScope"; scopeKey: string }
   | { kind: "connect"; params: HostSyncTabParams }
   | { kind: "setSyncGroups"; syncGroups: string[] }
   | { kind: "loadPartial"; slices: SliceKey[] }
@@ -67,7 +70,7 @@ export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
  * of the build before could not take: a message removed or renamed, a field whose meaning
  * changed, a new message the other side must answer.
  */
-export const HOST_PROTOCOL = 1;
+export const HOST_PROTOCOL = 2;
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
@@ -140,6 +143,8 @@ export type SharedHostMessage =
   | { type: "connectionState"; state: ConnectionState }
   /** The host's sync loop status (connection, bootstrap, cursors, pending writes), pushed on change. */
   | { type: "syncStatus"; status: HostSyncStatus }
+  | { type: "streamRelay"; frame: StreamRelayFrame }
+  | { type: "clearStream"; scopeKey: string; rows?: RowKey[]; seq?: number }
   /** Local to a tab: the host it talks to was replaced by a new one (leader failover). */
   | { type: "hostReplaced" }
   | { type: "upgradeRequired"; info: UpgradeRequiredInfo };
@@ -151,6 +156,9 @@ export interface SharedSyncbaseHostOptions {
   opfsOptions?: OpfsWorkerHostOptions;
   /** Optional pre-created upstream transport (for tests or LeaderElected fallback). */
   transport?: SyncTransport;
+  createScopeTransport?(config: WebSocketSyncTransportOptions, scopeKey: string): SyncTransport;
+  scopeDetachMs?: number;
+  maxCachedScopes?: number;
   /** Factory creating the single upstream transport once configured by the first tab. */
   createTransport?: (config: {
     baseUrl: string;
@@ -346,6 +354,8 @@ export class SharedSyncbaseHost {
   /** Phases of loads (benchmarks, `host-trace.ts`). */
   readonly trace = new HostTrace();
 
+  private config: WebSocketSyncTransportOptions = { baseUrl: "" };
+
   constructor(options: SharedSyncbaseHostOptions) {
     this._loadWasm = options.loadWasm;
     this._opfsOptions = options.opfsOptions;
@@ -366,6 +376,14 @@ export class SharedSyncbaseHost {
     this._windowRetryMs = Math.max(1, options.retryBaseDelayMs ?? WINDOW_RETRY_MS);
     this._transport = options.transport ?? null;
     this._sync = new HostSync({
+      scopeTransport: key => {
+        const config = { ...this.config, autoReconnect: false, syncPathPrefix: `/sync/scopes/${encodeURIComponent(key)}` };
+        return options.createScopeTransport?.(config, key) ?? new WebSocketSyncTransport(config);
+      },
+      scopeDetachMs: options.scopeDetachMs,
+      maxCachedScopes: options.maxCachedScopes,
+      relay: frame => this.broadcast({ type: "streamRelay", frame }),
+      clearStream: (scopeKey, rows, seq) => this.broadcast({ type: "clearStream", scopeKey, rows, seq }),
       transport: () => this._transport,
       ready: async () => {
         await this.liveEngine();
@@ -719,6 +737,7 @@ export class SharedSyncbaseHost {
 
     if (msg.type === "configure") {
       try {
+        this.config = { baseUrl: msg.baseUrl, token: msg.token, userId: msg.userId, binary: msg.binary };
         if (!this._transport) {
           this._transport = this._createTransport({
             baseUrl: msg.baseUrl,
@@ -848,9 +867,13 @@ export class SharedSyncbaseHost {
         // per connection, as the tab wrote it.
         if (pendingJson && msg.overlay === undefined) {
           const { localSeq } = JSON.parse(pendingJson) as { localSeq: number };
-          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: msg.op });
+          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: msg.op, ...(msg.scopeKey && { scopeKey: msg.scopeKey }) });
           // Not awaited: the queue would wait for the network (queries behind it).
           void this.sendLiveWrites();
+        } else if (msg.overlay && msg.scopeKey) {
+          const drafts = this._opfsHost!.drafts;
+          if (!drafts.has(msg.overlay)) drafts.set(msg.overlay, new Map());
+          drafts.get(msg.overlay)!.set(msg.clientEventId, { scopeKey: msg.scopeKey, op: msg.op });
         }
         return;
       }
@@ -860,9 +883,10 @@ export class SharedSyncbaseHost {
         else {
           const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
-          void this._opfsHost!.adoptLiveWrites(promoted.pending ?? []);
+          void this._opfsHost!.adoptLiveWrites(promoted.pending ?? [], msg.name);
           void this.sendLiveWrites();
         }
+        this._opfsHost!.drafts.delete(msg.name);
         return;
     }
   }
@@ -965,6 +989,7 @@ export class SharedSyncbaseHost {
     const host = this._opfsHost;
     const req = w.req;
     if (!transport || !host || w.catchUp) return;
+    if (this._schema?.models[req.spec.model]?.scope) return;
     if (this._sync.sliceLoaded(host, w.slice)) return;
     if (!this.wantsOnline()) {
       w.due = true;
@@ -1183,6 +1208,12 @@ export class SharedSyncbaseHost {
   /** A tab's request to the sync loop. */
   private async handleSync(tab: TabSession, req: HostSyncRequest): Promise<HostSyncStatus | number | null> {
     switch (req.kind) {
+      case "attachScope":
+        await this._sync.scopes.attach(tab.id, req.scopeKey);
+        return null;
+      case "detachScope":
+        this._sync.scopes.detach(tab.id, req.scopeKey);
+        return null;
       case "connect":
         await this._sync.connect(tab.id, req.params);
         return this.withDatabaseState(this._sync.status(this._opfsHost));
@@ -1252,13 +1283,15 @@ export class SharedSyncbaseHost {
   private async sendLiveWrites(): Promise<void> {
     const transport = this._transport;
     const host = this._opfsHost;
-    if (!transport || !host || this._connectionState !== "connected") return;
-    const todo = host.liveWrites().filter((p) => !this._sentLive.has(p.clientEventId));
+    if (!host) return;
+    this._sync.scopes.sendPending(host);
+    if (!transport || this._connectionState !== "connected") return;
+    const todo = host.liveWrites().filter((p) => !p.scopeKey && !this._sentLive.has(p.clientEventId));
     if (todo.length === 0) return;
     for (const p of todo) this._sentLive.add(p.clientEventId);
-    await transport.sendMutations(todo).catch(() => {
+    if (await transport.sendMutations(todo).catch(() => false) === false) {
       for (const p of todo) this._sentLive.delete(p.clientEventId);
-    });
+    }
   }
 
   /**
@@ -1350,7 +1383,7 @@ export class SharedSyncbaseHost {
               // Nothing else runs between the take and this check: what is left belongs to this update.
               const more = e.liveHasUpdate?.(tab.liveTab) ?? false;
               if (more) split = true;
-              const status = { headSeq: Number(e.headSeq()), pending: host?.livePendingCount ?? 0 };
+              const status = { headSeq: this._sync.active && host ? host.workspaceCursor : Number(e.headSeq()), pending: host?.livePendingCount ?? 0 };
               // Only a last part carries the acknowledgement (`appliedLocalSeq`): a write is never
               // acknowledged (`liveAck`) before the update that shows its effect is complete, or the
               // tab drops its patch and shows the row without the write in between.
@@ -1622,7 +1655,7 @@ async function remoteAnswer(
   // No row follows and the query filters by the slice alone: these are all rows of the slice.
   const f = spec.filter;
   const whole =
-    !r.hasNext && !asked.after && !spec.offset && req.slice !== undefined && f?.type === "eq" && f.field === req.slice.indexName && String(f.value) === req.slice.keyValue;
+    !spec.distinctBy && !r.hasNext && !asked.after && !spec.offset && req.slice !== undefined && f?.type === "eq" && f.field === req.slice.indexName && String(f.value) === req.slice.keyValue;
   const page = r.hasNext && r.nextCursor ? { next: r.nextCursor, rows: (base?.rows ?? 0) + r.hits.length } : undefined;
   if (!byScore(req)) return { facts, ...(page ? { page } : {}), rows, headSeq: r.headSeq, whole };
   const scores = r.hits.map((h) => h.score ?? null);

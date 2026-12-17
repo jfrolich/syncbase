@@ -3,7 +3,7 @@
  * from the TypeScript types of the `@model` classes), or built from the classes' decorators.
  */
 import { engineCrdtCodecName } from "./crdt.ts";
-import { type ModelClass, buildSchemaDescriptor } from "./decorators.ts";
+import { type ModelClass, buildSchemaDescriptor, modelSource, validateModelSources } from "./decorators.ts";
 import type { FieldSchema, FieldType, LoadStrategy, ModelSchema, SchemaDescriptor } from "./types.ts";
 
 /**
@@ -14,6 +14,8 @@ export interface SchemaIRLike {
   readonly models: ReadonlyArray<{
     readonly name: string;
     readonly loadStrategy: string;
+    readonly scope?: ModelSchema["scope"];
+    readonly syncMode?: string;
     readonly allowedSyncGroupPrefixes?: readonly string[];
     readonly fields: ReadonlyArray<{
       readonly name: string;
@@ -81,13 +83,13 @@ export function schemaDescriptorOfIR(ir: SchemaIRLike): SchemaDescriptor {
     }
     models[model.name] = {
       name: model.name,
-      loadStrategy: model.loadStrategy as LoadStrategy,
+      ...modelSource({ ...model, loadStrategy: model.loadStrategy as LoadStrategy }),
       fields,
       indexes: (model.indexes ?? []).map((i) => ({ name: i.name, fields: [...i.fields] })),
       allowedSyncGroupPrefixes: [...(model.allowedSyncGroupPrefixes ?? [])],
     };
   }
-  return { models };
+  return validateModelSources({ models });
 }
 
 /** A short hash of a schema's JSON (FNV-1a): names a host, and the schema a replica was saved under. */
@@ -123,6 +125,7 @@ export function hostCompatKey(params: {
  */
 function modelMismatch(declared: ModelSchema, locked: ModelSchema | undefined): string | null {
   if (!locked) return "the lockfile has no such model";
+  if (JSON.stringify(declared.scope) !== JSON.stringify(locked.scope) || declared.syncMode !== locked.syncMode) return "scope or syncMode differs from the lockfile";
   if (declared.loadStrategy !== locked.loadStrategy) {
     return `its loadStrategy is '${declared.loadStrategy}', the lockfile's '${locked.loadStrategy}'`;
   }

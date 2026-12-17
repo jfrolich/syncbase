@@ -20,6 +20,7 @@ import {
   type SchemaDescriptor,
   isRowDeleted,
   modelSubscriptionHash,
+  parseScopeKey,
   subscriptionHash,
 } from "@syncbase/client";
 import { isSystemModel } from "./row-source.ts";
@@ -91,7 +92,47 @@ export interface CommitView {
   recordCommitted(ev: CommittedEvent, clientEventIds: string[]): void;
 }
 
+export interface ScopeAcl {
+  aclSeq: number;
+  syncGroups: string[];
+  public?: boolean;
+}
+
+export function scopeAclAllows(acl: ScopeAcl, groups: readonly string[]): boolean {
+  return acl.public === true || groups.some(g => acl.syncGroups.includes(g));
+}
+
+export function stampScopeOp(op: MutationOp, syncGroups: string[]): MutationOp {
+  return op.op === "batch"
+    ? { ...op, syncGroups, ops: op.ops.map(inner => stampScopeOp(inner, syncGroups)) }
+    : { ...op, syncGroups };
+}
+
+function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false): string | undefined {
+  const model = ctx.schema.models[op.model];
+  if (isSystemModel(op.model)) return "forbidden: reserved system model";
+  if (model?.syncMode === "query-only" && !ctx.allowQueryOnlyWrites) return "forbidden: query-only model";
+  if (ctx.authMode === "scope") {
+    const { kind, id } = parseScopeKey(ctx.scopeKey!);
+    if (model?.scope?.kind !== kind) return "forbidden: model outside scope";
+    const fk = model.scope.foreignKey;
+    if (op.op === "put" && op.fields[fk] !== id) return "scope foreign key mismatch";
+    if (op.op === "patch" && fk in op.fields && op.fields[fk] !== id) return "scope foreign key is immutable";
+  } else if (model?.scope) return "forbidden: scoped model must be written to its scope room";
+  if (inner && (op.op === "batch" || op.op === "command")) return "expected primitive batch operation";
+  if (op.op === "batch") {
+    for (const child of op.ops) {
+      const error = sourceError(ctx, child, true);
+      if (error) return error;
+    }
+  }
+}
+
 export interface CommitPipelineContext {
+  authMode?: "row" | "scope";
+  scopeKey?: string;
+  scopeAcl?: ScopeAcl;
+  allowQueryOnlyWrites?: boolean;
   workspaceId: string;
   partitionId?: string;
   schema: SchemaDescriptor;
@@ -150,6 +191,8 @@ export async function planCommit(
   entries: CommitBatchEntry[],
 ): Promise<CommitPlan> {
   const view = ctx.view;
+  const scoped = ctx.authMode === "scope";
+  const rowAuth = !scoped && !ctx.allowQueryOnlyWrites;
   const committed: CommittedEvent[] = [];
   const rejected: RejectedEvent[] = [];
   const ackedClientEventIds: string[] = [];
@@ -177,6 +220,13 @@ export async function planCommit(
   const finishEvent = ({ ev, allEventIds, prevRawRow, currentRow }: PendingEvent) => {
     let opToApply = ev.op;
     const seq = ev.seq;
+    if (scoped) {
+      ev.syncGroups = [...(ev.op.syncGroups ?? [])];
+      view.recordCommitted(ev, allEventIds);
+      committed.push(ev);
+      subHashesBySeq[seq] = [];
+      return;
+    }
 
     // An expanded command's ops on other rows carry those rows' groups after the event, so the
     // fan-out and the catch-up send each connection the ops on rows it may see and no others
@@ -302,11 +352,13 @@ export async function planCommit(
         : [mut.clientEventId];
 
       // `__sb_*` models are engine-internal (e.g. `__sb_dedup`): no client may write them.
-      if (mutationOpRowKeys(mut.op).some((key) => isSystemModel(key.model))) {
+      const denied = scoped && (!ctx.scopeAcl || !scopeAclAllows(ctx.scopeAcl, entry.syncGroups));
+      const initialError = denied ? "forbidden: caller does not have access to scope" : sourceError(ctx, mut.op);
+      if (initialError) {
         for (const cid of allEventIds) {
           rejected.push({
             clientEventId: cid,
-            reason: "forbidden: reserved system model",
+            reason: initialError,
           });
         }
         continue;
@@ -409,7 +461,7 @@ export async function planCommit(
 
       // Default authorization check #1: if the existing row has syncGroups, user must intersect them.
       if (
-        currentRow &&
+        rowAuth && currentRow &&
         currentRow.syncGroups.length > 0 &&
         !currentRow.syncGroups.some((g) => allowedGroups.has(g))
       ) {
@@ -426,7 +478,7 @@ export async function planCommit(
       // syncGroups they do not belong to (unless explicitly rewritten by a beforeWrite hook).
       const requestedTargetGroups = extractOpSyncGroups(opToApply);
       if (
-        requestedTargetGroups.length > 0 &&
+        rowAuth && requestedTargetGroups.length > 0 &&
         !requestedTargetGroups.every((g) => allowedGroups.has(g))
       ) {
         for (const cid of allEventIds) {
@@ -441,7 +493,7 @@ export async function planCommit(
       // Default authorization check #3: enforce the model's `allowedSyncGroupPrefixes` when declared.
       const allowedPrefixes = ctx.schema.models[opToApply.model]?.allowedSyncGroupPrefixes;
       if (
-        allowedPrefixes &&
+        rowAuth && allowedPrefixes &&
         allowedPrefixes.length > 0 &&
         requestedTargetGroups.length > 0 &&
         !requestedTargetGroups.every((g) => allowedPrefixes.some((p) => g.startsWith(p)))
@@ -537,6 +589,19 @@ export async function planCommit(
             ...(cmdGroups && cmdGroups.length > 0 ? { syncGroups: cmdGroups } : {}),
           };
         }
+      }
+
+      const error = sourceError(ctx, opToApply);
+      if (error) {
+        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: error });
+        continue;
+      }
+      if (scoped) opToApply = stampScopeOp(opToApply, ctx.scopeAcl!.public ? [] : [...ctx.scopeAcl!.syncGroups]);
+      // An empty put preserves the old groups. A public projection needs an
+      // explicit group assignment even when updating a previously private doc.
+      if (ctx.allowQueryOnlyWrites && opToApply.op === "put" && !opToApply.syncGroups.length && prevRawRow?.syncGroups.length) {
+        const { model, id } = opToApply;
+        opToApply = { op: "batch", model, id, ops: [opToApply, { op: "patch", model, id, fields: {}, syncGroups: [] }] };
       }
 
       // Decision 1A guard: Patch and CrdtUpdate never revive a deleted row.

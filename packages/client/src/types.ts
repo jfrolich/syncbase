@@ -29,7 +29,20 @@ export interface IndexSchema {
   fields: string[];
 }
 
-export interface ModelSchema {
+export interface ModelScopeSchema {
+  kind: string;
+  parent: string;
+  foreignKey: string;
+}
+
+export type ModelSyncMode = "sync" | "query-only";
+
+export interface ModelSource {
+  scope?: ModelScopeSchema;
+  syncMode?: ModelSyncMode;
+}
+
+export interface ModelSchema extends ModelSource {
   name: string;
   loadStrategy: LoadStrategy;
   fields: FieldSchema[];
@@ -162,7 +175,18 @@ export interface CommittedEvent {
   coalescedClientEventIds?: string[];
 }
 
+export interface StreamRelayFrame extends RowKey {
+  scopeKey: string;
+  fields: Record<string, string>;
+  relaySeq: number;
+  baseSeq: number;
+  userId: string;
+  clientId: string;
+  timestampMs: number;
+}
+
 export interface PendingMutation {
+  scopeKey?: string;
   localSeq: number;
   clientEventId: string;
   op: MutationOp;

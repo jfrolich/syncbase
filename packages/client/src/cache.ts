@@ -36,6 +36,7 @@ import { viewKey } from "./host.ts";
 import type { Model, RowSource } from "./model.ts";
 import type { QuerySpec } from "./query-types.ts";
 import { type MutationOp, type RowKey, type RowState, isRowDeleted } from "./types.ts";
+import type { StreamRelayFrame } from "./types.ts";
 
 export type LiveEntryStatus = "pending" | "ready" | "error";
 
@@ -558,10 +559,47 @@ export class HostCache implements RowSource {
     return pool;
   }
 
+  private readonly _streamOverlay = new Map<string, Map<string, StreamRelayFrame>>();
+
+  streamRelay(frame: StreamRelayFrame) {
+    const key = viewKey(undefined, frame.model, frame.id);
+    let fields = this._streamOverlay.get(key);
+    if (!fields) this._streamOverlay.set(key, fields = new Map());
+    let changed = false;
+    for (const name of Object.keys(frame.fields)) {
+      if ((fields.get(name)?.relaySeq ?? -1) >= frame.relaySeq) continue;
+      fields.set(name, frame);
+      changed = true;
+    }
+    if (changed) this.rehydrate(undefined, frame.model, frame.id, true);
+  }
+
+  clearStream(scopeKey: string, rows?: RowKey[], seq = Infinity) {
+    for (const [key, fields] of this._streamOverlay) {
+      let changed: RowKey | undefined;
+      for (const [name, f] of fields) {
+        if (scopeKey !== f.scopeKey || seq <= f.baseSeq || (rows && !rows.some(r => r.model === f.model && r.id === f.id))) continue;
+        fields.delete(name);
+        changed = f;
+      }
+      if (!fields.size) this._streamOverlay.delete(key);
+      if (changed) this.rehydrate(undefined, changed.model, changed.id, true);
+    }
+  }
+
   /** The row the tab shows: the host's with this tab's unprocessed writes applied. */
   row(view: string | undefined, model: string, id: string): RowState | undefined {
-    const base = this.client.row(model, id, view);
-    const ps = this._patchByKey.get(viewKey(view, model, id));
+    let base = this.client.row(model, id, view);
+    const key = viewKey(view, model, id);
+    const stream = this._streamOverlay.get(key);
+    if (base && stream) {
+      base = { ...base, fields: { ...base.fields } };
+      for (const [name, f] of stream) {
+        const local = [...this._sent.values()].some(({ op, overlay }) => !overlay && op.model === model && op.id === id && "fields" in op && Object.hasOwn(op.fields, name));
+        if (!local) base.fields[name] = { kind: "scalar", value: f.fields[name]!, seq: f.baseSeq };
+      }
+    }
+    const ps = this._patchByKey.get(key);
     if (!ps) return base;
     let r = base;
     for (const p of ps) for (const o of p.shows) if (o.model === model && o.id === id) r = applyPatch(r, o);
@@ -579,7 +617,7 @@ export class HostCache implements RowSource {
    * Send a write: it shows at once on the rows it overwrites (urgent), and the Promise
    * resolves once the host processed it (rejects when the host refused it).
    */
-  write(op: MutationOp, opts: { clientEventId: string; overlay?: string; preview?: MutationOp[] }): Promise<void> {
+  write(op: MutationOp, opts: { clientEventId: string; overlay?: string; preview?: MutationOp[]; scopeKey?: string }): Promise<void> {
     const view = opts.overlay;
     const localSeq = this.client.mutate(op, opts);
     this._sent.set(localSeq, { op, ...(view !== undefined ? { overlay: view } : {}) });

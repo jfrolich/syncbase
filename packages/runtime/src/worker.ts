@@ -15,9 +15,13 @@ import {
   decodeWire,
   encodeWire,
   fromWireCursor,
+  parseScopeKey,
 } from "@syncbase/client";
 import { type R2BucketLike, type SegmentCodec, createEdgeCachedR2 } from "./bindings.ts";
-import { EdgeSegmentReader, type TailSource, responseJson } from "./compactor.ts";
+import { EdgeSegmentReader, type TailSource, readDeltaFromPacksAt, responseJson } from "./compactor.ts";
+import { scopeAclAllows, type ScopeAcl } from "./commit-pipeline.ts";
+import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from "./scoped-room.ts";
+import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
 import { handleFileRequest, isFileRequest, syncPreflight } from "./files.ts";
@@ -85,6 +89,11 @@ export interface FanoutWorkerClient {
 export type HotReadSource = "sequencer" | "fanout-preferred" | "r2-only";
 
 export interface SyncbaseWorkerConfig<TEnv> {
+  authorizeScope?(auth: AuthenticatedUser, scopeKey: string, env: TEnv): Promise<ScopeAuthorization> | ScopeAuthorization;
+  getScopeRoom?(env: TEnv, workspaceId: string, scopeKey: string): ScopedRoomClient;
+  upgradeToScope?(request: Request, env: TEnv, auth: AuthenticatedUser, scopeKey: string, acl: ScopeAcl, readOnly: boolean): Promise<Response>;
+  resolveQueryOnlyPartitions?(auth: AuthenticatedUser, model: string, env: TEnv): Promise<string[]> | string[];
+  readQueryOnlyTail?(model: string, partitions: string[], fresh: boolean | undefined, workspaceId: string): ReturnType<TailSource>;
   schema: SchemaDescriptor;
   authenticate(request: Request, env: TEnv): Promise<AuthenticatedUser | null>;
   getR2(env: TEnv): R2BucketLike;
@@ -212,7 +221,19 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         1,
         Math.min(serverSchemaVersion, config.minClientSchemaVersion ?? 1),
       );
+      const match = /^\/sync\/scopes\/([^/]+)\/(ws|bootstrap|delta|mutate|partial|partial-batch|query|aggregate|explain)$/.exec(url.pathname);
+      let scopeKey: string | undefined;
+      let scopeKind: string | undefined;
+      if (match) {
+        try {
+          scopeKey = decodeURIComponent(match[1]!);
+          scopeKind = parseScopeKey(scopeKey).kind;
+        } catch { return new Response("Invalid scope key", { status: 400 }); }
+        if (!config.getScopeRoom || !config.authorizeScope) return new Response("Not Found", { status: 404 });
+        url.pathname = `/sync/${match[2]}`;
+      }
       const reader = new EdgeSegmentReader(r2, config.segmentCodec, {
+        storagePrefix: scopeKey && scopeStoragePrefix(auth.workspaceId, scopeKey, config.keyPrefixMode),
         schemaVersion: serverSchemaVersion,
         migrations: config.migrations,
         keyPrefixMode: config.keyPrefixMode,
@@ -255,6 +276,49 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           426,
         );
       }
+
+      let room: ScopedRoomClient | undefined;
+      let scopeGroups: string[] | undefined;
+      if (scopeKey) {
+        const access = await config.authorizeScope!(auth, scopeKey, env);
+        if (!access.allowed) return new Response("Forbidden", { status: 403 });
+        if (!access.acl) return new Response("Missing scope ACL", { status: 500 });
+        let acl = access.acl;
+        if (!scopeAclAllows(acl, auth.syncGroups)) return new Response("Forbidden", { status: 403 });
+        const gone = () => wireOrJsonResponse({ error: "scope_deleted" }, wantsBinary, 410);
+        if (await rawR2.get(scopeTombstoneKey(auth.workspaceId, scopeKey, config.keyPrefixMode))) return gone();
+        const cold = access.cold && !["/sync/ws", "/sync/mutate", "/sync/delta"].includes(url.pathname);
+        if (!cold) {
+          room = config.getScopeRoom!(env, auth.workspaceId, scopeKey);
+          if (await room.isDeleted()) return gone();
+          acl = await room.updateScopeAcl(acl);
+          if (!scopeAclAllows(acl, auth.syncGroups)) return new Response("Forbidden", { status: 403 });
+        }
+        scopeGroups = acl.public ? [] : acl.syncGroups;
+        if (url.pathname === "/sync/ws") {
+          return config.upgradeToScope?.(request, env, auth, scopeKey, acl, !!access.readOnly) ?? new Response("Scope upgrade unavailable", { status: 404 });
+        }
+        if (url.pathname === "/sync/mutate" && access.readOnly) return new Response("Forbidden", { status: 403 });
+        if (url.pathname === "/sync/bootstrap" && request.method === "GET") {
+          const hot = room ? await room.readScopeHotRows() : [];
+          const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
+          return wireOrJsonResponse({ ...result, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq } }, wantsBinary);
+        }
+        if (url.pathname === "/sync/delta" && request.method === "GET") {
+          const after = Number(url.searchParams.get("lastSeq") ?? 0);
+          const limit = Number(url.searchParams.get("limit") ?? 0);
+          let delta = await room!.readScopeDelta(after, { limit });
+          if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false) {
+            delta = await readDeltaFromPacksAt({ r2, packStore, prefix: reader.prefix(auth.workspaceId), levelsCache }, after, undefined,
+              { limit, hotTail: n => room!.readScopeDelta(n) });
+          }
+          return wireOrJsonResponse(stampScopeDelta(delta, scopeKey, acl), wantsBinary);
+        }
+      }
+      const validModel = (name: string, query = false) => {
+        const m = config.schema.models[name];
+        return Object.hasOwn(config.schema.models, name) && m?.scope?.kind === scopeKind && (query || m?.syncMode !== "query-only");
+      };
 
       if (url.pathname === "/sync/migration-status" && request.method === "GET") {
         const seq = config.getSequencer(env, auth.workspaceId);
@@ -299,6 +363,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       // the reader asks for a fresher one.
       const tails = new Map<string, Promise<Record<string, TailSnapshot>>>();
       const tail: TailSource = (model, partitionIds, fresh) => {
+        if (scopeKey) return room ? room.readScopeTail(model).then(snapshot => ({ "": snapshot })) : {};
         if (hotReadSource === "r2-only") return {};
         const key = `${model}\x1f${partitionIds.join("\x1f")}`;
         let snapshot = fresh ? undefined : tails.get(key);
@@ -311,7 +376,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       };
       // The owner's root, when it runs in this process (queries of a workspace without partitions).
       const heldRoot = (): { manifest?: () => ResolvedManifest | null } => {
-        if (hotReadSource === "r2-only") return {};
+        if (scopeKey || hotReadSource === "r2-only") return {};
         const seq = config.getSequencer(env, auth.workspaceId);
         return seq.currentResolvedManifest ? { manifest: () => seq.currentResolvedManifest!() } : {};
       };
@@ -323,6 +388,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         limit?: number;
         cursor?: QueryCursor;
       }) => {
+        if (scopeKey) return reader.readPartial({ ...r, workspaceId: auth.workspaceId, schema: config.schema, syncGroups: undefined, tail }).then(result => {
+          for (const item of result.rows) item.row.syncGroups = scopeGroups!;
+          return result;
+        });
         const partitions = config.resolvePartitions?.(auth);
         const base = { ...r, schema: config.schema, syncGroups: auth.syncGroups, tail };
         return partitions && partitions.length > 0
@@ -369,7 +438,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         if (!model || !indexName || keyValue === null) {
           return new Response("Missing model, index, or value query param", { status: 400 });
         }
-        if (!Object.hasOwn(config.schema.models, model)) {
+        if (!validModel(model)) {
           return wireOrJsonResponse({ error: `unknown model: ${model}` }, wantsBinary, 400);
         }
         const limitRaw = url.searchParams.get("limit");
@@ -399,7 +468,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return wireOrJsonResponse({ results: [] }, wantsBinary);
         }
         for (const r of reqs) {
-          if (!Object.hasOwn(config.schema.models, r.model)) {
+          if (!validModel(r.model)) {
             return wireOrJsonResponse({ error: `unknown model: ${r.model}` }, wantsBinary, 400);
           }
         }
@@ -422,7 +491,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         }
         const { spec, analyze } = parsed;
         const syncGroups = narrowSyncGroups(auth.syncGroups, parsed.syncGroups);
-        if (!Object.hasOwn(config.schema.models, spec.model)) {
+        if (!validModel(spec.model, true)) {
           return wireOrJsonResponse({ error: `unknown model: ${spec.model}` }, wantsBinary, 400);
         }
         if (url.pathname === "/sync/aggregate" && !spec.aggregate) {
@@ -432,15 +501,21 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             400,
           );
         }
+        const queryOnly = config.schema.models[spec.model]?.syncMode === "query-only";
+        if (queryOnly && !config.resolveQueryOnlyPartitions) {
+          return wireOrJsonResponse({ error: "query-only model requires resolveQueryOnlyPartitions" }, wantsBinary, 400);
+        }
         return await queryResponse(wantsBinary, async () => {
           const base = {
             workspaceId: auth.workspaceId,
             schema: config.schema,
             spec,
-            syncGroups,
-            tail,
+            syncGroups: scopeKey ? undefined : syncGroups,
+            tail: queryOnly && config.readQueryOnlyTail ? ((model, ids, fresh) => config.readQueryOnlyTail!(model, ids, fresh, auth.workspaceId)) satisfies TailSource : tail,
           };
-          const partitions = config.resolvePartitions?.(auth);
+          const partitions = queryOnly ? await config.resolveQueryOnlyPartitions!(auth, spec.model, env) : scopeKey ? undefined : config.resolvePartitions?.(auth);
+          if (queryOnly && !partitions?.length) return spec.aggregate ? { groups: [], totalGroups: 0, hasNext: false, headSeq: 0 }
+            : { hits: [], hasNext: false, headSeq: 0, ...(spec.includeTotal && { total: 0 }) };
           if (partitions && partitions.length > 0) {
             // One execution over every partition, merged in Rust.
             const partBase = { ...base, partitionIds: partitions };
@@ -451,6 +526,11 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
                 : await partReader.readDeclarativeExplain({ ...partBase, analyze });
           }
           const own = { ...base, ...heldRoot() };
+          if (scopeKey && url.pathname === "/sync/query") {
+            const result = await reader.readDeclarativeQuery(own);
+            for (const hit of result.hits) if (hit.row) hit.row.syncGroups = scopeGroups!;
+            return result;
+          }
           // The engine writes the response body itself: `SBW1` bytes or JSON text.
           if (url.pathname === "/sync/query") {
             return wantsBinary
@@ -579,6 +659,13 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             : {}),
         };
 
+        if (room) {
+          try { return wireOrJsonResponse(await room.submitMutations(commitEntry), wantsBinary); }
+          catch (err) {
+            if (errorMessage(err) === "scope_deleted") return wireOrJsonResponse({ error: "scope_deleted" }, wantsBinary, 410);
+            throw err;
+          }
+        }
         // Route HTTP mutations through Fan-out batcher when configured so they coalesce with WS writes.
         if (config.getFanout) {
           const fanout = config.getFanout(env, auth.workspaceId, shardKey);

@@ -151,6 +151,9 @@ export type { SegmentMeta };
 
 export interface FanoutMessage {
   workspaceKey: string;
+  scopeAcl?: import("./commit-pipeline.ts").ScopeAcl;
+  streamRelay?: import("@syncbase/client").StreamRelayFrame;
+  scopeDeleted?: boolean;
   /** A committed batch, or an empty one (`events: []`) carrying only a `durableSeq` advance. */
   batch: WalBatch;
   /**

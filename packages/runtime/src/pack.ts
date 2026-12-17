@@ -310,7 +310,10 @@ export class DeltaFold {
   private readonly _evicted = new Map<string, RowKey>();
   private _lastSeq: number;
 
-  constructor(syncGroups: Iterable<string>, afterSeq = 0) {
+  private readonly _unfiltered: boolean;
+
+  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0) {
+    this._unfiltered = syncGroups === undefined;
     this._allowed = new Set(syncGroups);
     this._lastSeq = afterSeq;
   }
@@ -328,6 +331,10 @@ export class DeltaFold {
   push(ev: CommittedEvent): boolean {
     if (ev.seq <= this._lastSeq) return false;
     this._lastSeq = ev.seq;
+    if (this._unfiltered) {
+      this.events.push(ev);
+      return true;
+    }
     const groups = eventSyncGroups(ev);
     const k = `${ev.op.model}\x1f${ev.op.id}`;
     const shown = eventForGroups(ev, this._allowed);
@@ -421,7 +428,7 @@ export async function foldPackEvents(
   store: ObjectStoreLike,
   key: string,
   fold: DeltaFold,
-  syncGroups: readonly string[],
+  syncGroups: readonly string[] | undefined,
   options: { cache?: SegmentBlockCache; upToSeq?: number } = {},
 ): Promise<void> {
   const footer = await readPackFooter(store, key, options.cache);
@@ -432,7 +439,7 @@ export async function foldPackEvents(
     (b) =>
       b.lastSeq > afterSeq &&
       b.firstSeq <= upToSeq &&
-      (b.syncGroups.length === 0 || b.syncGroups.some((g) => allowed.has(g))),
+      (!syncGroups || b.syncGroups.length === 0 || b.syncGroups.some((g) => allowed.has(g))),
   );
   if (wanted.length === 0) return;
   for (const events of await readPackBlocks(store, key, wanted, options.cache)) {
@@ -587,7 +594,7 @@ export async function catchUpFromPacks(
   params: {
     afterSeq: number;
     flushedSeq: number;
-    syncGroups: readonly string[];
+    syncGroups: readonly string[] | undefined;
     walBytes?: number;
     visibleSegmentBytes: number;
     factor?: number;

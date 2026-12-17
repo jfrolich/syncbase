@@ -14,6 +14,7 @@ import type {
   RowKey,
   RowState,
   ServerBatch,
+  StreamRelayFrame,
 } from "./types.ts";
 import {
   SYNCBASE_BINARY_MIME,
@@ -165,7 +166,9 @@ export interface SyncTransport {
     schemaVersion?: number;
   }): Promise<void>;
   disconnect(): void;
-  sendMutations(mutations: PendingMutation[]): Promise<void>;
+  sendMutations(mutations: PendingMutation[]): Promise<boolean | void>;
+  onStreamRelay?(listener: (frame: StreamRelayFrame) => void): () => void;
+  onScopeRevoked?(listener: (scopeKey: string, reason: string) => void): () => void;
   /**
    * Replace the connection's subscription set (the complete set: RFC 0004 section 8.9). Resolves
    * once the server filters by it, or once the connection is gone (the next `connect` carries it).
@@ -242,6 +245,21 @@ type SocketState =
  * - Compact `SBW1` binary wire framing on WebSockets & HTTP (with transparent JSON fallback)
  * - Automatic exponential-backoff reconnect + browser `online` event recovery
  */
+export interface WebSocketSyncTransportOptions {
+  baseUrl: string;
+  syncPathPrefix?: string;
+  token?: string;
+  userId?: string;
+  schemaVersion?: number;
+  binary?: boolean;
+  autoReconnect?: boolean;
+  reconnectBaseDelayMs?: number;
+}
+
+export class SyncHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 export class WebSocketSyncTransport implements SyncTransport {
   readonly files: SyncbaseFiles;
   private readonly _baseUrl: string;
@@ -270,20 +288,30 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _evictListeners = new Set<(keys: RowKey[], seq?: number) => void>();
   private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
-  constructor(options: {
-    baseUrl: string;
-    token?: string;
-    userId?: string;
-    schemaVersion?: number;
-    /** Prefer compact `SBW1` binary frames on WS & HTTP (default: true). */
-    binary?: boolean;
-    /** Automatically reconnect WebSocket with exponential backoff (default: true). */
-    autoReconnect?: boolean;
-    /** Initial exponential-backoff reconnect delay in ms (default: 250). */
-    reconnectBaseDelayMs?: number;
-  }) {
+  private readonly streams = new Set<(frame: StreamRelayFrame) => void>();
+  private readonly revoked = new Set<(key: string, reason: string) => void>();
+  private readonly scopeKey: string;
+
+  onStreamRelay(listener: (frame: StreamRelayFrame) => void) {
+    this.streams.add(listener);
+    return () => this.streams.delete(listener);
+  }
+
+  onScopeRevoked(listener: (key: string, reason: string) => void) {
+    this.revoked.add(listener);
+    return () => this.revoked.delete(listener);
+  }
+
+  private endScope(key: string, reason: string) {
+    this.disconnect();
+    for (const listener of this.revoked) listener(key, reason);
+  }
+
+  constructor(options: WebSocketSyncTransportOptions) {
     this.files = new SyncbaseFiles(options);
-    this._baseUrl = options.baseUrl.replace(/\/+$/, "");
+    const prefix = options.syncPathPrefix ?? "/sync";
+    this._baseUrl = options.baseUrl.replace(/\/+$/, "") + prefix;
+    this.scopeKey = decodeURIComponent(prefix.split("/").pop()!);
     this._token = options.token;
     this._userId = options.userId;
     this._schemaVersion = options.schemaVersion ?? 1;
@@ -327,7 +355,7 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   private openSocket(params: ConnectParams, attempt: number): Promise<void> {
     this.emitConn("connecting");
-    const wsUrl = this._baseUrl.replace(/^http/, "ws") + "/sync/ws";
+    const wsUrl = this._baseUrl.replace(/^http/, "ws") + "/ws";
     const url = new URL(wsUrl);
     const schemaVer = params.schemaVersion ?? this._schemaVersion;
     url.searchParams.set("clientId", params.clientId);
@@ -400,6 +428,10 @@ export class WebSocketSyncTransport implements SyncTransport {
         settle(new Error(`WebSocket closed (${ev.code})`));
         if (!isCurrent()) return;
         this.settleSubAcks();
+        if (ev.code === 4403 || ev.code === 4410) {
+          this.endScope(this.scopeKey, ev.code === 4410 ? "scope_deleted" : "scope_revoked");
+          return;
+        }
         if (ev.code === 4426) {
           this.blockForUpgrade();
           return;
@@ -416,6 +448,8 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   private handleMessage(ev: MessageEvent): void {
     let msg:
+      | { type: "scope_revoked"; scopeKey: string; reason: string }
+      | { type: "streamRelay"; frame: StreamRelayFrame }
       | { type: "delta"; batch: ServerBatch }
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
       | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
@@ -436,6 +470,11 @@ export class WebSocketSyncTransport implements SyncTransport {
       msg = JSON.parse(String(ev.data), reviveBytes);
     }
 
+    if (msg.type === "scope_revoked") return this.endScope(msg.scopeKey, msg.reason);
+    if (msg.type === "streamRelay") {
+      for (const listener of this.streams) listener(msg.frame);
+      return;
+    }
     if (msg.type === "subscribed") {
       const done = this._subAcks.get(msg.ackId);
       this._subAcks.delete(msg.ackId);
@@ -566,14 +605,15 @@ export class WebSocketSyncTransport implements SyncTransport {
     if (wasLive) this.emitConn("disconnected");
   }
 
-  async sendMutations(mutations: PendingMutation[]): Promise<void> {
+  async sendMutations(mutations: PendingMutation[]): Promise<boolean> {
     const ws = this.openWs();
-    if (!ws) return;
+    if (!ws) return false;
     if (this._useBinary) {
       ws.send(encodeWire({ type: "mutate", mutations }));
     } else {
       ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(mutations) }));
     }
+    return true;
   }
 
   async updateSubscriptions(subscriptions: number[]): Promise<void> {
@@ -592,7 +632,7 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   async fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult> {
     const res = await fetch(
-      `${this._baseUrl}/sync/bootstrap?syncGroups=${encodeURIComponent(syncGroups.join(","))}`,
+      `${this._baseUrl}/bootstrap?syncGroups=${encodeURIComponent(syncGroups.join(","))}`,
       { headers: this.authHeaders(schemaVersion) },
     );
     await this.checkHttpOk(res, "Bootstrap");
@@ -606,7 +646,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       value: params.keyValue,
       syncGroups: params.syncGroups.join(","),
     });
-    const res = await fetch(`${this._baseUrl}/sync/partial?${qs.toString()}`, {
+    const res = await fetch(`${this._baseUrl}/partial?${qs.toString()}`, {
       headers: this.authHeaders(params.schemaVersion),
     });
     await this.checkHttpOk(res, "Partial load");
@@ -628,7 +668,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       ...this.authHeaders(schemaVersion),
       "content-type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json",
     };
-    const res = await fetch(`${this._baseUrl}/sync/partial-batch`, {
+    const res = await fetch(`${this._baseUrl}/partial-batch`, {
       method: "POST",
       headers,
       body: this._useBinary ? encodeWire(payload) : JSON.stringify(payload),
@@ -655,7 +695,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     if (options?.partitionSeqs && Object.keys(options.partitionSeqs).length > 0) {
       qs.set("partitionSeqs", JSON.stringify(options.partitionSeqs));
     }
-    const res = await fetch(`${this._baseUrl}/sync/delta?${qs.toString()}`, {
+    const res = await fetch(`${this._baseUrl}/delta?${qs.toString()}`, {
       headers: this.authHeaders(options?.schemaVersion),
     });
     await this.checkHttpOk(res, "Delta catchup");
@@ -672,7 +712,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     opts?: { syncGroups?: string[] },
   ): Promise<QueryResult & { headSeq: number }> {
     const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
-    return this.postDeclarative("/sync/query", body, "Remote query", schemaVersion);
+    return this.postDeclarative("/query", body, "Remote query", schemaVersion);
   }
 
   async remoteAggregate(
@@ -681,7 +721,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     opts?: { syncGroups?: string[] },
   ): Promise<AggregateResult & { headSeq: number }> {
     const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
-    return this.postDeclarative("/sync/aggregate", body, "Remote aggregate", schemaVersion);
+    return this.postDeclarative("/aggregate", body, "Remote aggregate", schemaVersion);
   }
 
   async remoteExplain(
@@ -689,7 +729,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     opts?: { analyze?: boolean; schemaVersion?: number },
   ): Promise<ExplainReport & { headSeq: number }> {
     return this.postDeclarative(
-      "/sync/explain",
+      "/explain",
       { spec, analyze: opts?.analyze ?? false },
       "Remote explain",
       opts?.schemaVersion,
@@ -798,7 +838,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       for (const l of this._upgradeListeners) l(info);
       throw new UpgradeRequiredError(info);
     }
-    throw new Error(`${label} failed (${res.status})`);
+    throw new SyncHttpError(res.status, `${label} failed (${res.status})`);
   }
 
   private async decodeResponse<T>(res: Response): Promise<T> {

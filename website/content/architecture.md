@@ -223,6 +223,12 @@ Partial queries send a declarative `QuerySpec` to `/sync/query`, or `/sync/aggre
 
 Ordinary row queries react locally while the server fills missing rows. Counts and totals start from the server's answer and adjust for changes the client sees. Grouped aggregates and pages ranked by `_score` keep the server's result until refreshed. The host re-fetches an answer when a server batch can change its membership or order; aggregate answers refresh for any change to their model. These are not incrementally maintained server views. Named drafts and queries with their own sync filter read only local rows; `filter(fn)` also runs only on the client and sees one page on partial models. See [Queries]({{origin}}/docs#queries) for the API and loading details.
 
+### Open a session without syncing every message
+
+The workspace syncs session headers. Opening a session attaches its own ordered stream. The host buffers live changes while loading the snapshot and tracks each source's cursor separately. A busy session cannot advance the workspace cursor. All tabs share the same local rows and pending edits.
+
+Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. The owner checks the current parent ACL and relays text previews before committing a combined patch. A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. `distinctBy` selects one winning hit per session before paging.
+
 ## 06 — AI agents
 
 An AI agent is one more device. It can also propose changes instead of making them.

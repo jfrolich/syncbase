@@ -21,6 +21,7 @@ export interface RustWasmEngineInstance {
   applyServerBatch(batchJson: string): string;
   /** `rows`: rows frame (`encodeRows`); returns affected rows JSON. */
   hydrateRows(rows: Uint8Array, headSeq?: bigint | null): string;
+  replaceScopeConfirmed?(modelsJson: string, id: string, rows: Uint8Array): string;
   flushL0(): string | undefined;
   /**
    * Resumable jobs (RFC 0004 section 10.3): `kind` is `flush`, `checkpoint`,
@@ -412,4 +413,3 @@ export function opToRustJson(op: MutationOp): Record<string, unknown> {
       };
   }
 }
-

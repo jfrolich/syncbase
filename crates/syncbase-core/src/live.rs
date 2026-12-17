@@ -547,6 +547,11 @@ impl Sub {
         let Some(old) = old else { return true };
         let mo = self.matches(id, old, schema);
         let mn = self.matches(id, new, schema);
+        if self.req.spec.distinct_by.as_ref().is_some_and(|field| {
+            old.and_then(|r| r.scalar_field(field)) != new.and_then(|r| r.scalar_field(field))
+        }) {
+            return true;
+        }
         match self.req.mode {
             SubMode::Get | SubMode::Count => mo != mn,
             SubMode::Aggregate => mo || mn,

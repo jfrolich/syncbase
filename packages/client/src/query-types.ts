@@ -227,6 +227,7 @@ export interface AggregateSpec {
 
 export interface QuerySpec {
   model: string;
+  distinctBy?: string;
   filter?: FilterExpr | null;
   sort?: readonly SortField[];
   limit?: number | null;
@@ -379,6 +380,7 @@ export interface WireAggregateSpec {
 
 export interface WireQuerySpec {
   model: string;
+  distinctBy?: string;
   filter: WireFilterExpr | null;
   sort: WireSortField[];
   limit: number | null;
@@ -550,6 +552,7 @@ export function toWireAggregateSpec(agg: AggregateSpec): WireAggregateSpec {
 export function toWireQuerySpec(spec: QuerySpec): WireQuerySpec {
   return {
     model: spec.model,
+    ...(spec.distinctBy !== undefined && { distinctBy: spec.distinctBy }),
     filter: spec.filter ? toWireFilter(spec.filter) : null,
     sort: (spec.sort ?? []).map(toWireSortField),
     limit: spec.limit ?? null,
@@ -730,7 +733,8 @@ export function encodeCompositeIndexKey(parts: readonly (string | number | boole
 export function queryBindingHash(spec: WireQuerySpec): string {
   const filterJson = spec.filter ? serdeFilterJson(spec.filter) : "null";
   const sortJson = `[${spec.sort.map(serdeSortJson).join(",")}]`;
-  const bytes = utf8.encode(`${spec.model}|${filterJson}|${sortJson}`);
+  const suffix = spec.distinctBy === undefined ? "" : `|distinct:${spec.distinctBy}`;
+  const bytes = utf8.encode(`${spec.model}|${filterJson}|${sortJson}${suffix}`);
   const MASK = 0xffffffffffffffffn;
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < bytes.length; i++) {

@@ -73,7 +73,7 @@ export interface DeclarativeReadOptions {
   schema: SchemaDescriptor;
   spec: QuerySpec;
   /** Caller's authorized sync groups, always enforced by the Rust executor. */
-  syncGroups: string[];
+  syncGroups: readonly string[] | undefined;
   /** The owner's unflushed rows (`WorkspaceSequencer.readTail`); none: the answer is as of the manifest. */
   tail?: TailSource;
   /** The owner's root in memory (`WorkspaceSequencer.currentResolvedManifest`), read instead of `manifest.json`. */
@@ -89,7 +89,7 @@ export interface PartialReadOptions {
   /** A field, a declared index, or `"id"`. */
   indexName: string;
   keyValue: string;
-  syncGroups: string[];
+  syncGroups: readonly string[] | undefined;
   tail?: TailSource;
   manifest?: () => ResolvedManifest | null;
   /** Server schema: types the index value and runs the query. */
@@ -362,6 +362,7 @@ export function headSeqWithHotRows(
 }
 
 export interface EdgeSegmentReaderOptions {
+  storagePrefix?: string;
   /** Authoritative server schema version; older R2 segments are migrated on read. */
   schemaVersion?: number;
   /** Forward schema migrations applied on read for outdated segments prior to compaction. */
@@ -416,7 +417,7 @@ export interface PackDeltaContext {
 export async function readDeltaFromPacksAt(
   ctx: PackDeltaContext,
   afterSeq: number,
-  syncGroups: string[],
+  syncGroups: string[] | undefined,
   options: PackDeltaOptions = {},
 ): Promise<ServerBatch> {
   const resolved = await readResolvedManifest(ctx.r2, ctx.prefix, { cache: ctx.levelsCache });
@@ -437,7 +438,7 @@ export async function readDeltaFromPacksAt(
       flushedSeq,
       syncGroups,
       walBytes: options.walBytes ?? 0,
-      visibleSegmentBytes: visibleSegmentBytes(resolved.segments.all, syncGroups),
+      visibleSegmentBytes: syncGroups ? visibleSegmentBytes(resolved.segments.all, syncGroups) : Infinity,
       factor: options.factor,
       cache: ctx.blockCache,
     });
@@ -464,6 +465,7 @@ export async function readDeltaFromPacksAt(
   }
   const limit = options.limit ?? 0;
   const sliced = limit > 0 && events.length > limit;
+  if (sliced || tailHasMore) headSeq = events[sliced ? limit - 1 : events.length - 1]?.seq ?? afterSeq;
   const evictedKeys = Array.from(evicted.values());
   return {
     events: sliced ? events.slice(0, limit) : events,
@@ -500,7 +502,7 @@ export class EdgeSegmentReader {
   constructor(
     r2: R2BucketLike,
     codec?: SegmentCodec,
-    options?: EdgeSegmentReaderOptions,
+    private readonly options?: EdgeSegmentReaderOptions,
   ) {
     this._r2 = r2;
     this._codec = codec;
@@ -518,7 +520,7 @@ export class EdgeSegmentReader {
 
   /** Object key prefix of a workspace. */
   prefix(workspaceId: string): string {
-    return workspaceStoragePrefix(workspaceId, undefined, this._keyPrefixMode);
+    return this.options?.storagePrefix ?? workspaceStoragePrefix(workspaceId, undefined, this._keyPrefixMode);
   }
 
   private segmentKey(workspaceId: string, segmentId: string): string {
@@ -732,11 +734,20 @@ export class EdgeSegmentReader {
     );
   }
 
+  async readScopeBootstrap(workspaceId: string, hotRows: Array<{ key: RowKey; row: RowState }>, groups: string[]) {
+    return this.withManifest(workspaceId, async (manifest, r2) => {
+      const result = await this.readBootstrapWith(manifest, r2, workspaceId, undefined, hotRows);
+      for (const { row } of hotRows) result.headSeq = Math.max(result.headSeq, row.updatedSeq);
+      for (const r of result.rows) r.row = { ...r.row, syncGroups: groups };
+      return result;
+    });
+  }
+
   private async readBootstrapWith(
     manifest: WorkspaceManifest | null,
     r2: R2BucketLike,
     workspaceId: string,
-    syncGroups: string[],
+    syncGroups: string[] | undefined,
     hotRows: Array<{ key: RowKey; row: RowState }>,
   ): Promise<{ rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; schemaVersion: number }> {
     const codec = await this.getCodec();
@@ -759,7 +770,7 @@ export class EdgeSegmentReader {
         // once `merged` is non-empty, newer segments may tombstone or remove a row
         // from `allowed` syncGroups, so they must be merged before auth filtering.
         if (
-          merged.size === 0 &&
+          syncGroups && merged.size === 0 &&
           !mayRecomputeGroups &&
           seg.syncGroups.length > 0 &&
           !seg.syncGroups.some((g) => allowed.has(g))
@@ -777,7 +788,7 @@ export class EdgeSegmentReader {
           const k = `${item.key.model}\x1f${item.key.id}`;
           const prev = merged.get(k);
           const itemAllowed =
-            item.row.syncGroups.length === 0 ||
+            !syncGroups || item.row.syncGroups.length === 0 ||
             item.row.syncGroups.some((g) => allowed.has(g));
           if (!prev && !itemAllowed) continue;
           merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
@@ -789,7 +800,7 @@ export class EdgeSegmentReader {
       const k = `${item.key.model}\x1f${item.key.id}`;
       const prev = merged.get(k);
       const itemAllowed =
-        item.row.syncGroups.length === 0 ||
+        !syncGroups || item.row.syncGroups.length === 0 ||
         item.row.syncGroups.some((g) => allowed.has(g));
       if (!prev && !itemAllowed) continue;
       merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
@@ -799,7 +810,7 @@ export class EdgeSegmentReader {
       (r) =>
         !isRowDeleted(r.row) &&
         !isSystemModel(r.key.model) &&
-        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
+        (!syncGroups || r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
     );
     return { rows, headSeq: manifest?.headSeq ?? 0, schemaVersion: this._schemaVersion };
   }

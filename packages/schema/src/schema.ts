@@ -11,6 +11,8 @@ import {
   type CommandDefinition,
   type LoadStrategy,
   type ModelClass,
+  type ModelSource,
+  modelSource,
   type SchemaDescriptor,
   engineCrdtCodecName,
   getModelMeta,
@@ -57,7 +59,7 @@ export interface HasManyDef {
   readonly load?: HasManyLoad;
 }
 
-export interface ModelDef {
+export interface ModelDef extends ModelSource {
   readonly loadStrategy: LoadStrategy;
   readonly syncGroups: readonly string[];
   readonly allowedSyncGroupPrefixes?: readonly string[];
@@ -172,7 +174,7 @@ export const f = {
 };
 
 export const m = {
-  model: (def: {
+  model: (def: ModelSource & {
     loadStrategy?: LoadStrategy;
     syncGroups?: readonly string[];
     allowedSyncGroupPrefixes?: readonly string[];
@@ -181,7 +183,7 @@ export const m = {
     hasMany?: Record<string, HasManyDef>;
     crdt?: Record<string, CrdtDef>;
   }): ModelDef => ({
-    loadStrategy: def.loadStrategy ?? "instant",
+    ...modelSource(def),
     syncGroups: def.syncGroups ?? [],
     allowedSyncGroupPrefixes: def.allowedSyncGroupPrefixes,
     fields: def.fields,
@@ -322,7 +324,7 @@ export interface HasManyIR {
   load: HasManyLoad;
 }
 
-export interface ModelIR {
+export interface ModelIR extends ModelSource {
   name: string;
   loadStrategy: LoadStrategy;
   syncGroups: string[];
@@ -451,7 +453,7 @@ export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
 
     models.push({
       name: modelName,
-      loadStrategy: mDef.loadStrategy,
+      ...modelSource(mDef),
       syncGroups: [...mDef.syncGroups],
       ...(mDef.allowedSyncGroupPrefixes && mDef.allowedSyncGroupPrefixes.length > 0
         ? { allowedSyncGroupPrefixes: [...mDef.allowedSyncGroupPrefixes] }
@@ -463,6 +465,7 @@ export function compileSchemaToIR(def: SchemaDefinition): SchemaIR {
     });
   }
 
+  schemaDescriptorOfIR({ models });
   // Validate hasMany relations across models
   const modelMap = new Map(models.map((x) => [x.name, x]));
   for (const model of models) {
@@ -595,6 +598,9 @@ export function diffSchemaIR(prev: SchemaIR, next: SchemaIR): SchemaDiffResult {
       continue;
     }
 
+    if (JSON.stringify(pm.scope) !== JSON.stringify(nm.scope) || pm.syncMode !== nm.syncMode) {
+      breaking.push(`Changed scope or syncMode on '${pm.name}'`);
+    }
     // Check syncGroups routing templates
     const prevGroups = [...pm.syncGroups].sort();
     const nextGroups = [...nm.syncGroups].sort();
@@ -805,7 +811,7 @@ export function extractSchemaIRFromModels(
 
     modelIRs.push({
       name: meta.name,
-      loadStrategy: meta.loadStrategy,
+      ...modelSource(meta),
       syncGroups: [...meta.syncGroupTemplates],
       ...(meta.allowedSyncGroupPrefixes.length > 0
         ? { allowedSyncGroupPrefixes: [...meta.allowedSyncGroupPrefixes] }
@@ -817,6 +823,7 @@ export function extractSchemaIRFromModels(
     });
   }
 
+  schemaDescriptorOfIR({ models: modelIRs });
   const commands: CommandIR[] = (options.commands ?? []).map((c) => ({
     name: c.name,
     model: c.model,

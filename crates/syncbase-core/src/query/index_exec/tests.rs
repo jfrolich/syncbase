@@ -312,6 +312,105 @@ fn seed_row(seq: u64, fields: &Fields, groups: &[String]) -> RowState {
     row
 }
 
+fn distinct_row(id: &str, seq: u64, rank: i64, group: Value, done: bool) -> TailRow {
+    let fields = [("rank".into(), Value::I64(rank)), ("weight".into(), group), ("done".into(), Value::Bool(done))].into();
+    TailRow {
+        key: RowKey { model: MODEL.into(), id: id.into() },
+        row: seed_row(seq, &fields, &[]),
+        flushed_doc_id: None,
+        flushed_lens: BTreeMap::new(),
+    }
+}
+
+fn distinct_query(parts: &[Vec<TailRow>], spec: QuerySpec) -> QueryResult {
+    let e = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let execute = |kind| {
+        let mut job = PartitionedExecution::new(kind, e.schema(), spec.clone(), None, &QueryLimits::default()).unwrap();
+        for (i, rows) in parts.iter().enumerate() {
+            job.add_partition(&i.to_string(), e.manifest(), rows.clone(), &FooterCache::default()).unwrap();
+        }
+        let Step::Done(out) = job.step(Vec::new()).unwrap() else { panic!("tail-only query requested a segment") };
+        out
+    };
+    let PartitionedOutput::Query(page) = execute(PartitionedKind::Query) else { unreachable!() };
+    let PartitionedOutput::Count(n) = execute(PartitionedKind::Count) else { unreachable!() };
+    assert_eq!(page.total, Some(n as usize));
+    page
+}
+
+fn grouped_spec() -> QuerySpec {
+    QuerySpec {
+        distinct_by: Some("weight".into()),
+        include_total: true,
+        ..QuerySpec::new(MODEL).with_filter(FilterExpr::eq("done", Value::Bool(true)))
+            .with_sort(vec![SortField::desc("rank")]).with_limit(QueryLimits::default().max_limit)
+    }
+}
+
+#[test]
+fn distinct_by_resolves_versions_before_grouping_and_pages_after_grouping() {
+    let parts = [vec![
+        distinct_row("x", 10, 100, Value::I64(1), true),
+        distinct_row("y", 11, 90, Value::I64(1), true),
+        distinct_row("z", 12, 60, Value::Null, true),
+    ], vec![
+        distinct_row("x", 20, 100, Value::I64(1), false),
+        distinct_row("runner", 19, 85, Value::I64(1), true),
+        distinct_row("r", 21, 80, Value::F64(1.0), true),
+        distinct_row("q", 22, 50, Value::Null, true),
+    ]];
+    let spec = grouped_spec();
+    // The aggregate codec keeps integer and float tags distinct.
+    assert_eq!(ids_of(&distinct_query(&parts, spec.clone())), ["y", "r", "z"]);
+    let first = distinct_query(&parts, spec.clone().with_limit(1));
+    assert_eq!(first.total, Some(3));
+    let cursor = first.next_cursor.unwrap();
+    assert_ne!(cursor.binding_hash, query_binding_hash(&QuerySpec { distinct_by: None, ..spec.clone() }));
+    let second = distinct_query(&parts, spec.with_after(cursor));
+    assert_eq!(ids_of(&second), ["r", "z"]);
+    assert!(!second.has_next);
+}
+
+proptest! {
+    #![proptest_config(cfg(64))]
+    #[test]
+    #[ignore = "distinctBy partition differential"]
+    fn distinct_by_matches_latest_per_id_oracle(
+        data in prop::collection::vec((0u8..20, 0u8..7, 0i64..100, any::<bool>()), 1..80),
+        ascending in any::<bool>(), wanted in any::<bool>(), limit in 1usize..6, offset in 0usize..3,
+    ) {
+        for count in [1, 4] {
+            let mut parts = vec![BTreeMap::new(); count];
+            let mut latest = BTreeMap::new();
+            for (n, &(id, group, rank, done)) in data.iter().enumerate() {
+                let id = id.to_string();
+                parts[n % count].insert(id.clone(), distinct_row(&id, n as u64 + 1, rank, Value::I64(group.into()), done));
+                latest.insert(id, (rank, group, done));
+            }
+            let mut sorted: Vec<_> = latest.into_iter().filter(|(_, (_, _, done))| *done == wanted).collect();
+            sorted.sort_by_key(|(_, (rank, _, _))| if ascending { *rank } else { -rank });
+            let mut groups = BTreeSet::new();
+            let expected: Vec<_> = sorted.into_iter().filter(|(_, (_, g, _))| groups.insert(*g))
+                .skip(offset).map(|(id, _)| id).collect();
+            let tails: Vec<_> = parts.into_iter().map(|p| p.into_values().collect()).collect();
+            let sort = if ascending { SortField::asc("rank") } else { SortField::desc("rank") };
+            let spec = grouped_spec().with_filter(FilterExpr::eq("done", Value::Bool(wanted)))
+                .with_sort(vec![sort]).with_limit(limit);
+            let mut page = distinct_query(&tails, spec.clone().with_offset(offset));
+            let mut hits = ids_of(&page);
+            prop_assert_eq!(page.total, Some(groups.len()));
+            while page.has_next {
+                prop_assert!(hits.len() < expected.len());
+                page = distinct_query(&tails, spec.clone().with_after(page.next_cursor.unwrap()));
+                prop_assert_eq!(page.total, Some(groups.len()));
+                prop_assert!(!page.hits.is_empty());
+                hits.extend(ids_of(&page));
+            }
+            prop_assert_eq!(hits, expected);
+        }
+    }
+}
+
 impl World {
     fn new() -> Self {
         let mut engine = SyncbaseEngine::open(
@@ -599,6 +698,7 @@ fn arb_compound_spec() -> impl Strategy<Value = QuerySpec> {
             }
             QuerySpec {
                 model: MODEL.into(),
+                distinct_by: None,
                 filter: Some(FilterExpr::and(clauses)),
                 sort,
                 limit,
@@ -659,6 +759,7 @@ fn arb_spec() -> impl Strategy<Value = QuerySpec> {
     )
         .prop_map(|(filter, sort, limit, offset, total)| QuerySpec {
             model: MODEL.into(),
+            distinct_by: None,
             filter,
             sort,
             limit,
@@ -726,6 +827,7 @@ fn arb_ranked_spec() -> impl Strategy<Value = QuerySpec> {
             sort.extend(rest.into_iter().flatten());
             QuerySpec {
                 model: MODEL.into(),
+                distinct_by: None,
                 filter: Some(filter),
                 sort,
                 limit,
@@ -3057,6 +3159,7 @@ fn compound_index_answers_filter_and_order_with_a_range_read() {
     }
     let spec = QuerySpec {
         model: MODEL.into(),
+        distinct_by: None,
         filter: Some(FilterExpr::and(vec![
             FilterExpr::eq("team", Value::String("eng".into())),
             FilterExpr::eq("status", Value::String("doing".into())),

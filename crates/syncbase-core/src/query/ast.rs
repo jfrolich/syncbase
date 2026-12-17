@@ -13,6 +13,7 @@ pub struct QueryLimits {
     pub max_membership_values: usize,
     pub max_sort_fields: usize,
     pub max_limit: usize,
+    pub max_distinct_groups: usize,
     pub max_aggregate_keys: usize,
     pub max_aggregate_measures: usize,
     pub max_aggregate_groups: usize,
@@ -29,6 +30,7 @@ impl Default for QueryLimits {
             max_membership_values: 1024,
             max_sort_fields: 16,
             max_limit: 100_000,
+            max_distinct_groups: 100_000,
             max_aggregate_keys: 8,
             max_aggregate_measures: 16,
             max_aggregate_groups: 100_000,
@@ -44,6 +46,8 @@ impl Default for QueryLimits {
 #[serde(rename_all = "camelCase")]
 pub struct QuerySpec {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_by: Option<String>,
     #[serde(default)]
     pub filter: Option<FilterExpr>,
     #[serde(default)]
@@ -72,6 +76,7 @@ impl QuerySpec {
             sort: Vec::new(),
             limit: None,
             offset: None,
+            distinct_by: None,
             after: None,
             include_total: false,
             select: None,
@@ -121,6 +126,9 @@ impl QuerySpec {
 
     /// Validate structural constraints against `limits`.
     pub fn validate(&self, limits: &QueryLimits) -> Result<()> {
+        if self.distinct_by.as_ref().is_some_and(|f| f.is_empty() || f == "_score" || self.aggregate.is_some()) {
+            return Err(Error::InvalidQuery("distinctBy requires a field and cannot be combined with aggregation".into()));
+        }
         if self.model.is_empty() {
             return Err(Error::InvalidQuery("model name must not be empty".into()));
         }

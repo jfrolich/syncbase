@@ -12,6 +12,7 @@
 
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
+import { modelSource, schemaDescriptorOfIR } from "@syncbase/client";
 import {
   type AutoAccessorPropertyDeclaration,
   type CallExpression,
@@ -365,6 +366,7 @@ async function extractSchemaFromProgram(
     }
   }
 
+  schemaDescriptorOfIR({ models });
   const version = options.version ?? discoveredVersion ?? 1;
   const minClientVersion = options.minClientVersion ?? discoveredMinClientVersion ?? 1;
   const migrations: MigrationIR[] = (options.migrations ?? discoveredMigrations ?? [])
@@ -407,7 +409,14 @@ async function extractModelIR(
   const className = cls.name?.text ?? "AnonymousModel";
   const modelName = (optsObj ? getStringProp(optsObj, "name") : undefined) ?? className;
   const rawStrategy = optsObj ? getStringProp(optsObj, "loadStrategy") : undefined;
-  const loadStrategy = LOAD_STRATEGIES.find((s) => s === rawStrategy) ?? "instant";
+  const loadStrategy = LOAD_STRATEGIES.find((s) => s === rawStrategy);
+  const scopeExpr = optsObj && getObjectProp(optsObj, "scope");
+  if (scopeExpr && !isObjectLiteralExpression(scopeExpr)) throw new Error("scope must be a literal object");
+  const scope = scopeExpr ? {
+    kind: getStringProp(scopeExpr, "kind") ?? "",
+    parent: getStringProp(scopeExpr, "parent") ?? "",
+    foreignKey: getStringProp(scopeExpr, "foreignKey") ?? "",
+  } : undefined;
   const allowedSyncGroupPrefixes =
     (optsObj ? getStringArrayProp(optsObj, "allowedSyncGroupPrefixes") : undefined) ?? [];
 
@@ -586,7 +595,7 @@ async function extractModelIR(
 
   return {
     name: modelName,
-    loadStrategy,
+    ...modelSource({ loadStrategy, scope, syncMode: optsObj ? getStringProp(optsObj, "syncMode") : undefined }),
     syncGroups,
     ...(allowedSyncGroupPrefixes.length > 0 ? { allowedSyncGroupPrefixes } : {}),
     fields,

@@ -498,6 +498,15 @@ impl WasmEngine {
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
+    #[wasm_bindgen(js_name = replaceScopeConfirmed)]
+    pub fn replace_scope_confirmed(&mut self, models_json: &str, scope_id: &str, rows: &[u8]) -> Result<String, JsValue> {
+        let models: Vec<(String, String)> = serde_json::from_str(models_json).map_err(to_js_err)?;
+        let affected = self.live.apply_unpredicted(&mut self.inner, |e| {
+            e.replace_scope_confirmed(&models, scope_id, rows)
+        }).map_err(to_js_err)?;
+        serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = commitAuthoritative)]
     pub fn commit_authoritative(
         &mut self,
