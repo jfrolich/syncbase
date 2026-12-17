@@ -338,7 +338,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       // Owner -> fan-out replica: pushed over the HttpFanoutBus.
       await write(onOwner, "m1", "from the owner's socket");
       await until(() => onShard.get(Memo, "m1") !== undefined, "the pushed delta on the fan-out replica");
-      expect(owner.fanoutBus.stats.delivered).toBeGreaterThan(0);
+      await until(() => owner.fanoutBus.stats.delivered > 0, "the fan-out bus push to record delivery");
 
       // Fan-out replica -> owner: the write is forwarded and sequenced there.
       await write(onShard, "m2", "from the fan-out replica's socket");
