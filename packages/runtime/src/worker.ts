@@ -36,6 +36,29 @@ import type { TailSnapshot } from "./search-index.ts";
 import { DeclarativeQueryError } from "./wasm-codec.ts";
 import type { CommitBatchEntry, WorkspaceMigrationStatus } from "./sequencer.ts";
 
+/** The WAL's historical audiences and materialized rows stay on the server. */
+export function mutationResponse(batch: ServerBatch): ServerBatch {
+  return { ...batch, events: batch.events.map(({ routes: _, ...event }) => event) };
+}
+
+export function deltaOptions(url: URL): import("@syncbase/client").DeltaOptions | null {
+  const p = url.searchParams;
+  const parse = (name: string) => p.has(name) ? JSON.parse(p.get(name)!) : undefined;
+  const valid = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
+  const vector = (v: unknown) => v === undefined || (v !== null && typeof v === "object" && !Array.isArray(v) && Object.values(v).every(valid));
+  try {
+    const limit = Number(p.get("limit"));
+    const partitionSeqs = parse("partitionSeqs");
+    const through = parse("through");
+    const raw = p.get("subscriptions");
+    const subscriptions = raw ? raw.startsWith("[") ? parse("subscriptions") : raw.split(",").map(Number) : undefined;
+    if (!valid(limit) || !valid(Number(p.get("lastSeq"))) || !vector(partitionSeqs) ||
+        (through !== undefined && (!valid(through.headSeq) || !vector(through.partitionSeqs))) ||
+        (subscriptions !== undefined && (!Array.isArray(subscriptions) || !subscriptions.every(valid)))) return null;
+    return { limit, partitionSeqs, subscriptions, through };
+  } catch { return null; }
+}
+
 export interface AuthenticatedUser {
   workspaceId: string;
   userId: string;
@@ -48,7 +71,7 @@ export interface SequencerWorkerClient {
   readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options?: import("@syncbase/client").DeltaOptions,
   ): Promise<ServerBatch>;
   readHotRows(
     syncGroups: string[],
@@ -78,7 +101,7 @@ export interface FanoutWorkerClient {
   readDelta?(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options?: import("@syncbase/client").DeltaOptions,
   ): FanoutDeltaLookupResult | Promise<FanoutDeltaLookupResult>;
   readHotRows?(
     syncGroups: string[],
@@ -306,11 +329,13 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         }
         if (url.pathname === "/sync/delta" && request.method === "GET") {
           const after = Number(url.searchParams.get("lastSeq") ?? 0);
-          const limit = Number(url.searchParams.get("limit") ?? 0);
-          let delta = await room!.readScopeDelta(after, { limit });
+          const options = deltaOptions(url);
+          if (!options) return new Response("Invalid delta options", { status: 400 });
+          const { limit, through } = options;
+          let delta = await room!.readScopeDelta(after, { limit, through });
           if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false) {
             delta = await readDeltaFromPacksAt({ r2, packStore, prefix: reader.prefix(auth.workspaceId), levelsCache }, after, undefined,
-              { limit, hotTail: n => room!.readScopeDelta(n) });
+              { limit, through, hotTail: (n, remaining) => room!.readScopeDelta(n, { limit: remaining, through }) });
           }
           return wireOrJsonResponse(stampScopeDelta(delta, scopeKey, acl), wantsBinary);
         }
@@ -548,37 +573,17 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       if (url.pathname === "/sync/delta" && request.method === "GET") {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
-        const limitParam = url.searchParams.get("limit");
-        const limit = limitParam ? Number(limitParam) : undefined;
-        const partitionSeqsParam = url.searchParams.get("partitionSeqs");
-        let partitionSeqs: PartitionCursorMap | undefined;
-        if (partitionSeqsParam) {
-          try {
-            partitionSeqs = JSON.parse(partitionSeqsParam) as PartitionCursorMap;
-          } catch {
-            return new Response("Invalid partitionSeqs JSON", { status: 400 });
-          }
-        }
-
-        // Try Fan-out DO hot-tail mirror first to avoid spending Sequencer DO req/s on reads.
-        if (config.getFanout) {
+        const options = deltaOptions(url);
+        if (!options) return new Response("Invalid delta options", { status: 400 });
+        const { limit, partitionSeqs, subscriptions, through } = options;
+        // An owner certifies the handshake cut and the set of authorized partitions.
+        if (!through && !partitionSeqs && !config.resolvePartitions && config.getFanout) {
           const fanout = config.getFanout(env, auth.workspaceId, shardKey);
-          if (fanout.readDelta) {
-            const mirror = await fanout.readDelta(afterSeq, auth.syncGroups, {
-              limit,
-              partitionSeqs,
-            });
-            if (mirror.hit && mirror.batch) {
-              return wireOrJsonResponse(mirror.batch, wantsBinary);
-            }
-          }
+          const mirror = await fanout.readDelta?.(afterSeq, auth.syncGroups, options);
+          if (mirror?.hit && mirror.batch) return wireOrJsonResponse(mirror.batch, wantsBinary);
         }
-
         const seq = config.getSequencer(env, auth.workspaceId);
-        const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups, {
-          limit,
-          partitionSeqs,
-        });
+        const delta = await seq.readDelta(afterSeq, auth.syncGroups, options);
         // Behind the hot WAL: catch up from delta packs when that is cheaper
         // than a bootstrap, with the sequencer supplying only the hot tail.
         const partitioned = partitionSeqs !== undefined || (config.resolvePartitions?.(auth).length ?? 0) > 0;
@@ -586,24 +591,30 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           const packed = await reader.readDeltaFromPacks(auth.workspaceId, afterSeq, auth.syncGroups, {
             factor: config.catchUpFactor,
             limit,
-            hotTail: (flushedSeq) => seq.readDelta(flushedSeq, auth.syncGroups),
+            subscriptions, through,
+            hotTail: (flushedSeq, remaining) => seq.readDelta(flushedSeq, auth.syncGroups, { subscriptions, through, limit: remaining }),
           });
           if (!packed.rebootstrapRequired) return wireOrJsonResponse(packed, wantsBinary);
         }
         const behind = delta.rebootstrapPartitions ?? [];
+        // Cross-partition tails have already folded their evictions. Only concatenate whole pages.
+        if (partitioned && (limit || through)) return wireOrJsonResponse(delta, wantsBinary);
         if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false && partitioned && behind.length > 0) {
           // Partitioned: catch each partition that fell behind up from its own
           // packs, and keep what the other partitions answered. One partition
           // that cannot be caught up sends the client to a bootstrap, as before.
           const packed = await Promise.all(
             behind.map(async (pid) => {
-              const cursor = partitionSeqs?.[pid] ?? afterSeq;
+              const cursor = partitionSeqs ? partitionSeqs[pid] ?? 0 : afterSeq;
               const batch = await partReader.readDeltaFromPacks(auth.workspaceId, pid, cursor, auth.syncGroups, {
+                subscriptions,
                 factor: config.catchUpFactor,
                 hotTail: async (flushedSeq) => {
                   const tail = await seq.readDelta(flushedSeq, auth.syncGroups, {
                     partitionSeqs: { [pid]: flushedSeq },
+                    subscriptions,
                   });
+                  if (tail.evictedKeys?.length) return { events: [], rejected: [], headSeq: flushedSeq, rebootstrapRequired: true };
                   const stillBehind = tail.rebootstrapPartitions
                     ? tail.rebootstrapPartitions.includes(pid)
                     : tail.rebootstrapRequired === true;
@@ -677,7 +688,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
         const seq = config.getSequencer(env, auth.workspaceId);
         const batch = await seq.commitBatch(commitEntry);
-        return wireOrJsonResponse(batch, wantsBinary);
+        return wireOrJsonResponse(mutationResponse(batch), wantsBinary);
       }
 
       return new Response("Not Found", { status: 404 });

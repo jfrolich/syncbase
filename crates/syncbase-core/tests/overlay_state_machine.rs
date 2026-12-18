@@ -475,7 +475,7 @@ impl Harness {
                         rejected.push(RejectedEvent { client_event_id: id, reason: "no".into() });
                     }
                 }
-                let batch = ServerBatch { events, rejected, head_seq: seq };
+                let batch = ServerBatch { events, rejected, head_seq: seq, ..Default::default() };
                 let res = self.engine.apply_server_batch(&batch);
                 let reference = self.confirmed.apply_server_batch(&batch);
                 prop_assert_eq!(res.is_ok(), reference.is_ok(), "engine and reference disagree on {:?}", batch);
@@ -567,6 +567,7 @@ fn stale_pending_command_is_skipped_not_fatal() {
         )],
         rejected: vec![],
         head_seq: 1,
+        ..Default::default()
     };
     e.apply_server_batch(&batch).unwrap();
     assert_eq!(e.head_seq(), 1);
@@ -600,14 +601,14 @@ fn promoting_a_fork_of_the_optimistic_view_applies_each_write_once() {
         Some(Value::I64(v)) => *v,
         other => panic!("votes {other:?}"),
     };
-    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put("a", 0))], rejected: vec![], head_seq: 1 })
+    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put("a", 0))], rejected: vec![], head_seq: 1, ..Default::default() })
         .unwrap();
     e.apply_local("v1", vote("a")).unwrap();
     e.apply_local("v2", vote("a")).unwrap();
     assert_eq!(votes(&e), 2);
     e.create_overlay("draft", true).unwrap();
     // The server commits v1 after the fork.
-    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, Some("v1".into()), vote("a"))], rejected: vec![], head_seq: 2 })
+    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, Some("v1".into()), vote("a"))], rejected: vec![], head_seq: 2, ..Default::default() })
         .unwrap();
     assert_eq!(e.overlay_pending_mutations("draft").unwrap().iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["v2"]);
     e.apply_local_to_overlay("draft", "d1", vote("a")).unwrap();

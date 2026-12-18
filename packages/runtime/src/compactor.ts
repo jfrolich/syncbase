@@ -391,7 +391,9 @@ export interface PackDeltaOptions {
    * The owner's hot delta after `flushedSeq` (its `readDelta(flushedSeq, syncGroups)`),
    * appended to the pack events. Without it the result ends at `flushedSeq`.
    */
-  hotTail?: (flushedSeq: number) => Promise<ServerBatch> | ServerBatch;
+  hotTail?: (flushedSeq: number, remaining?: number) => Promise<ServerBatch> | ServerBatch;
+  subscriptions?: number[];
+  through?: import("@syncbase/client").SyncHead;
   /** Hot WAL bytes, counted against the catch-up cutoff (default 0). */
   walBytes?: number;
   /** Catch-up cutoff factor (default 1.0, see `shouldCatchUpFromPacks`). */
@@ -421,7 +423,7 @@ export async function readDeltaFromPacksAt(
   options: PackDeltaOptions = {},
 ): Promise<ServerBatch> {
   const resolved = await readResolvedManifest(ctx.r2, ctx.prefix, { cache: ctx.levelsCache });
-  const flushedSeq = resolved?.manifest.flushedSeq ?? 0;
+  const flushedSeq = Math.min(resolved?.manifest.flushedSeq ?? 0, options.through?.headSeq ?? Infinity);
   const rebootstrap = (headSeq: number): ServerBatch => ({
     events: [],
     rejected: [],
@@ -430,10 +432,11 @@ export async function readDeltaFromPacksAt(
     hasMore: false,
   });
 
-  let fold = new DeltaFold(syncGroups, afterSeq);
+  let fold = new DeltaFold(syncGroups, afterSeq, options);
   if (afterSeq < flushedSeq) {
     if (!ctx.packStore || !resolved) return rebootstrap(flushedSeq);
     const caughtUp = await catchUpFromPacks(ctx.packStore, ctx.prefix, {
+      limit: options.limit, subscriptions: options.subscriptions,
       afterSeq,
       flushedSeq,
       syncGroups,
@@ -446,33 +449,44 @@ export async function readDeltaFromPacksAt(
     fold = caughtUp.fold;
   }
 
+  if (fold.legacy) return rebootstrap(flushedSeq);
   let headSeq = Math.max(flushedSeq, fold.lastSeq);
   const events: CommittedEvent[] = fold.events;
   const evicted = new Map(fold.evictedKeys.map((k) => [`${k.model}\x1f${k.id}`, k]));
-  let tailHasMore = false;
-  if (options.hotTail) {
-    const tail = await options.hotTail(Math.max(flushedSeq, afterSeq));
-    if (tail.rebootstrapRequired) return rebootstrap(Math.max(headSeq, tail.headSeq));
-    for (const ev of tail.events) {
-      if (ev.seq <= fold.lastSeq) continue;
-      events.push(ev);
-      // Visible again after a pack event evicted it.
-      evicted.delete(`${ev.op.model}\x1f${ev.op.id}`);
+  let hasMore = fold.full && fold.lastSeq < headSeq;
+  if (hasMore) headSeq = fold.lastSeq;
+  if (!hasMore && options.hotTail && headSeq < (options.through?.headSeq ?? Infinity)) {
+    const remaining = options.limit ? options.limit - events.length : undefined;
+    const tail = await options.hotTail(headSeq, remaining === 0 ? 1 : remaining);
+    if (tail.rebootstrapRequired) return rebootstrap(tail.headSeq);
+    // Older callbacks may ignore the budget. Never slice an already-folded eviction set.
+    if (remaining === 0) {
+      hasMore = tail.headSeq > headSeq;
+    } else if (remaining !== undefined && tail.events.length > remaining && tail.evictedKeys?.length) {
+      if (!events.length) return rebootstrap(tail.headSeq);
+      hasMore = true;
+    } else {
+      for (const ev of tail.events) {
+        if (ev.seq <= headSeq) continue;
+        if (fold.full) { hasMore = true; break; }
+        events.push(ev);
+        headSeq = ev.seq;
+        for (const op of ev.op.op === "batch" ? ev.op.ops : [ev.op]) evicted.delete(`${op.model}\x1f${op.id}`);
+      }
+      if (!hasMore) {
+        for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
+        headSeq = Math.max(headSeq, tail.headSeq);
+        hasMore = !!tail.hasMore;
+      }
     }
-    for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
-    headSeq = Math.max(headSeq, tail.headSeq);
-    tailHasMore = tail.hasMore === true;
   }
-  const limit = options.limit ?? 0;
-  const sliced = limit > 0 && events.length > limit;
-  if (sliced || tailHasMore) headSeq = events[sliced ? limit - 1 : events.length - 1]?.seq ?? afterSeq;
   const evictedKeys = Array.from(evicted.values());
   return {
-    events: sliced ? events.slice(0, limit) : events,
+    events,
     rejected: [],
     headSeq,
     rebootstrapRequired: false,
-    hasMore: sliced || tailHasMore,
+    hasMore,
     ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
   };
 }

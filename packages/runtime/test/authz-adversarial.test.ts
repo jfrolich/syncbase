@@ -323,8 +323,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
     expect(JSON.stringify(betaFrames)).not.toContain("TOP SECRET ALPHA ONLY");
     const sawEvict = betaFrames.some(
       (f) =>
-        (f.type === "evict" && f.keys?.some((k: any) => k.id === "doc-shared")) ||
-        (f.type === "delta" && f.batch?.evictions?.some((k: any) => k.id === "doc-shared")),
+        (f.type === "delta" && f.batch?.evictedKeys?.some((k: any) => k.id === "doc-shared")),
     );
     expect(sawEvict).toBe(true);
 

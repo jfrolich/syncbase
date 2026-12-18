@@ -80,6 +80,7 @@ export interface RowKey {
 }
 
 export interface RowState {
+  fieldStreamFence?: Record<string, { streamId: number; state: "open" | "closed" }>;
   fields: Record<string, FieldEntry>;
   deletedAt: number | null;
   /** Highest `Put` sequence number; only a `Put` newer than `deletedAt` resurrects a tombstone. */
@@ -161,7 +162,29 @@ export type MutationOp =
 /** Per-partition sequence cursor map (vector clock) for sharded workspace sequencers. */
 export type PartitionCursorMap = Record<string, number>;
 
+export interface SyncHead {
+  headSeq: number;
+  partitionSeqs?: PartitionCursorMap;
+}
+
+export interface DeltaOptions {
+  limit?: number;
+  partitionSeqs?: PartitionCursorMap;
+  subscriptions?: number[];
+  /** Finite durable repair cut sampled at hello. */
+  through?: SyncHead;
+}
+
+/** Server-side history. Removed before a delta crosses the client boundary. */
+export interface RowRoute extends RowKey {
+  full?: MutationOp;
+  before: { groups: string[]; hashes: number[] } | null;
+  after: { groups: string[]; hashes: number[] };
+}
+
 export interface CommittedEvent {
+  fieldStreamFence?: RowState["fieldStreamFence"];
+  routes?: RowRoute[];
   seq: number;
   clientEventId: string | null;
   op: MutationOp;
@@ -175,11 +198,13 @@ export interface CommittedEvent {
   coalescedClientEventIds?: string[];
 }
 
-export interface StreamRelayFrame extends RowKey {
+export type StreamRelayFrame = StreamRelayFrameV2;
+export interface StreamRelayFrameV2 extends RowKey {
   scopeKey: string;
-  fields: Record<string, string>;
-  relaySeq: number;
-  baseSeq: number;
+  field: string;
+  value: string;
+  streamId: number;
+  streamSeq: number;
   userId: string;
   clientId: string;
   timestampMs: number;

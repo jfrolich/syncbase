@@ -407,6 +407,11 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     let dir = TempDir::new("delta");
     let (server, addr) = serve(&dir.0, Options::default()).await;
     let mut conn = TcpStream::connect(addr).await.unwrap();
+    let (_, result) = call(&mut conn, "POST", "/sync/mutate", "admin", "a,b", json!({"mutations": [
+        {"clientEventId": "cmd", "op": {"op": "command", "model": "Issue", "id": "i1", "name": "close"}},
+    ]})).await;
+    assert_eq!(s(arr(result.get("rejected"))[0].get("reason")), "unsupported_command_host");
+    assert_eq!(num(result.get("headSeq")), 0.0);
     let (status, _) = call(&mut conn, "POST", "/sync/mutate", "admin", "a,b", json!({"mutations": [
         put("c1", "Issue", "i1", json!({"title": "first", "teamId": "a", "status": "open", "priority": 1}), &["a"]),
         put("c2", "Issue", "i2", json!({"title": "second", "teamId": "b", "status": "open", "priority": 2}), &["b"]),
@@ -429,6 +434,12 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     ]})).await;
     assert_eq!(status, 200, "{res:?}");
 
+    let hash = subscription_hash("Issue", "teamId", "a");
+    let path = format!("/sync/delta?lastSeq=0&subscriptions={hash}&through=%7B%22headSeq%22%3A3%7D");
+    let (_, cut) = call(&mut conn, "GET", &path, "ua", "a", json!(null)).await;
+    assert_eq!(num(cut.get("headSeq")), 3.0);
+    assert_eq!(event_ids(&cut), vec!["i1"]);
+    assert!(cut.get("evictedKeys").is_none());
     // a loses it; b gets all of it.
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=3", "ua", "a", json!(null)).await;
     assert_eq!(event_ids(&d), Vec::<String>::new());
@@ -439,7 +450,7 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     assert_eq!(s(op.get("op")), "put");
     assert_eq!(s(op.get("fields").and_then(|f| f.get("title"))), "first");
     assert_eq!(s(op.get("fields").and_then(|f| f.get("status"))), "moved");
-    assert_eq!(to_json(ev.get("removedSyncGroups").unwrap()), br#"["a"]"#.to_vec());
+    assert!(ev.get("removedSyncGroups").is_none());
     assert!(d.get("evictedKeys").is_none());
     // From the start, a sees i1 arrive and leave.
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0", "ua", "a", json!(null)).await;
@@ -457,6 +468,7 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0&limit=2", "admin", "a,b", json!(null)).await;
     assert_eq!(event_ids(&d), vec!["i1", "i2"]);
     assert_eq!(d.get("hasMore"), Some(&WireValue::Bool(true)));
+    assert_eq!(num(d.get("headSeq")), 2.0);
     let (_, posted) = call(&mut conn, "POST", "/sync/delta", "admin", "a,b", json!({"lastSeq": 0, "limit": 2})).await;
     assert_eq!(to_json(&posted), to_json(&d));
     let (_, bin) = request(
@@ -500,6 +512,55 @@ fn evicted(d: &syncbase_server::workspace::Delta) -> Vec<String> {
     d.evicted.iter().map(|k| k.id.clone()).collect()
 }
 
+// Same seven-event history and page boundaries as manifest-and-packs.test.ts.
+#[tokio::test]
+async fn subscription_prefixes_match_the_mirror_and_packs_after_restart() {
+    let dir = TempDir::new("prefixes");
+    let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
+    let mut third = issue("three", "a");
+    third["fields"]["teamId"] = json!("other");
+    let result = ws.commit(commit_req(&["a", "b"], vec![
+        ("1", issue("one", "a")),
+        ("2", issue("two", "a")),
+        ("3", third),
+        ("4", json!({"op":"batch", "model":"Issue", "id":"one", "ops":[
+            {"op":"patch", "model":"Issue", "id":"one", "fields":{"title":"updated"}},
+            {"op":"patch", "model":"Issue", "id":"two", "fields":{"title":"secret"}, "syncGroups":["b"]},
+            {"op":"patch", "model":"Issue", "id":"three", "fields":{"title":"outside"}}
+        ]})),
+        ("5", json!({"op":"patch", "model":"Issue", "id":"one", "fields":{"teamId":"other"}})),
+        ("6", json!({"op":"patch", "model":"Issue", "id":"three", "fields":{"teamId":"a"}})),
+        ("7", json!({"op":"patch", "model":"Issue", "id":"one", "fields":{"teamId":"a"}})),
+    ])).await.unwrap();
+    assert!(result.rejected.is_empty());
+    ws.close();
+    let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
+    let subscriptions = [subscription_hash("Issue", "teamId", "a")].into();
+    for (cursor, limit, head, events, lost) in [
+        (0, 2, 2, vec![1, 2], vec![]),
+        (2, 1, 4, vec![4], vec!["two"]),
+        (4, 1, 6, vec![6], vec!["one"]),
+        (4, 2, 7, vec![6, 7], vec![]),
+    ] {
+        let page = ws
+            .delta_for(cursor, &["a".into()], limit, &subscriptions, u64::MAX)
+            .unwrap();
+        assert_eq!(
+            (page.head_seq, page.has_more, seqs(&page)),
+            (head, head < 7, events)
+        );
+        assert_eq!(evicted(&page), lost);
+        if head == 4 {
+            let syncbase_core::MutationOp::Batch { ops, .. } = &page.events[0].event.op else {
+                panic!()
+            };
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].row_key().id, "one");
+        }
+    }
+    ws.close();
+}
+
 #[tokio::test]
 async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
@@ -527,6 +588,14 @@ async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
     assert!(!d.rebootstrap_required);
     assert_eq!((seqs(&d), evicted(&d)), (vec![2, 3, 4, 5], vec!["r1".to_string()]));
 
+    let page = ws.delta(1, &a, 2).unwrap();
+    assert!(page.has_more && page.evicted.is_empty());
+    assert_eq!((page.head_seq, seqs(&page)), (3, vec![2, 3]));
+    let second = ws.delta(page.head_seq, &a, 2).unwrap();
+    assert_eq!((second.head_seq, seqs(&second)), (5, vec![4, 5]));
+    assert!(second.evicted.is_empty());
+    let last = ws.delta(second.head_seq, &a, 2).unwrap();
+    assert_eq!((last.head_seq, evicted(&last)), (6, vec!["r1".to_string()]));
     // The groups survive a restart (the WAL records them).
     ws.close();
     let ws = Workspace::open(&dir.0, schema(), opts.clone()).unwrap();
@@ -693,6 +762,12 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     let (mut b, _) = connect_async(url("user=ub&groups=a&clientId=cb&lastSeq=0")).await.unwrap();
     send_bin(&mut a, json!({"type": "hello", "clientId": "ca", "userId": "ua", "syncGroups": ["a", "b"], "lastSeq": 0, "subscriptions": [], "schemaVersion": 1})).await;
     send_json(&mut b, json!({"type": "hello", "clientId": "cb", "userId": "ub", "syncGroups": ["a"], "lastSeq": 0, "subscriptions": [], "schemaVersion": 1})).await;
+    for socket in [&mut a, &mut b] {
+        let hello = next(socket).await;
+        assert_eq!(s(hello.get("type")), "hello_ack");
+        assert_eq!(num(hello.get("headSeq")), 0.0);
+        assert!(arr(hello.get("capabilities")).contains(&WireValue::String("unsupported_command_host".into())));
+    }
     send_json(&mut b, json!({"type": "ping"})).await;
     assert_eq!(s(next(&mut b).await.get("type")), "pong");
 
@@ -725,9 +800,19 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
         {"clientEventId": "m3", "op": {"op": "patch", "model": "Issue", "id": "x1", "fields": {}, "syncGroups": ["b"]}},
     ]})).await;
     let evict = next(&mut b).await;
-    assert_eq!(s(evict.get("type")), "evict");
-    assert_eq!(keys(evict.get("keys")), vec!["x1"]);
-    assert_eq!(num(evict.get("seq")), 4.0);
+    assert_eq!(s(evict.get("type")), "delta");
+    let lost = evict.get("batch").unwrap();
+    assert_eq!(keys(lost.get("evictedKeys")), vec!["x1"]);
+    assert_eq!(num(lost.get("headSeq")), 4.0);
+    // Disconnect at the first cursor-bearing frame. No second frame may be required.
+    b.close(None).await.unwrap();
+    let (_, fresh) = call(&mut conn, "GET", "/sync/bootstrap", "ub", "a", json!(null)).await;
+    assert!(arr(fresh.get("rows")).is_empty());
+    let (_, repaired) = call(&mut conn, "GET", "/sync/delta?lastSeq=4", "ub", "a", json!(null)).await;
+    assert!(event_ids(&repaired).is_empty());
+    (b, _) = connect_async(url("user=ub&groups=a&clientId=cb&lastSeq=4")).await.unwrap();
+    send_json(&mut b, json!({"type": "hello", "lastSeq": 4})).await;
+    assert_eq!(num(next(&mut b).await.get("headSeq")), 4.0);
     let op = next(&mut a).await;
     let op = arr(op.get("batch").and_then(|b| b.get("events")))[0].get("op").cloned().unwrap();
     assert_eq!((s(op.get("op")), s(op.get("fields").and_then(|f| f.get("title")))), ("put".into(), "visible".into()));
@@ -764,7 +849,7 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     send_json(&mut b, json!({"type": "delta", "lastSeq": 0})).await;
     let d = next(&mut b).await;
     assert_eq!(s(d.get("type")), "delta");
-    assert_eq!(keys(d.get("batch").and_then(|b| b.get("evictedKeys"))), vec!["x1"]);
+    assert!(d.get("batch").unwrap().get("evictedKeys").is_none());
     send_json(&mut b, json!({"type": "mutate", "id": "w1", "mutations": [put("m8", "Issue", "z1", json!({"title": "z", "teamId": "t-a"}), &["a"])]})).await;
     let mut frames = [next(&mut b).await, next(&mut b).await];
     frames.sort_by_key(|f| s(f.get("type")));
@@ -804,6 +889,7 @@ async fn awareness_is_relayed_stamped_and_gone_on_disconnect() {
     let (mut c, _) = connect_async(url("user=uc&groups=other&clientId=cc")).await.unwrap();
     for ws in [&mut a, &mut b, &mut c] {
         send_json(ws, json!({"type": "hello", "schemaVersion": 2, "subscriptions": []})).await;
+        assert_eq!(s(next(ws).await.get("type")), "hello_ack");
         send_json(ws, json!({"type": "ping"})).await;
         assert_eq!(s(next(ws).await.get("type")), "pong");
     }

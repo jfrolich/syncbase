@@ -161,7 +161,7 @@ export class ScopeSources {
     this.set(s, cursor() ? "catchingUp" : "bootstrapping");
     const transport = s.transport = this.deps.transport(key);
     const params = this.deps.params();
-    const inbox: ServerBatch[] = [];
+    const inbox: (ServerBatch | StreamRelayFrame)[] = [];
     const snapshot = async () => {
       const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion);
       if (!current()) return;
@@ -184,16 +184,19 @@ export class ScopeSources {
       for (const r of batch.rejected) s.sent.delete(r.clientEventId);
       this.deps.status();
     });
-    const catchUp = async () => {
+    const catchUp = async (target?: number) => {
       if (!transport.fetchDelta) return snapshot();
-      while (current()) {
+      while (current() && (target === undefined || cursor() < target)) {
         const from = cursor();
-        const page = await transport.fetchDelta(from, params.syncGroups, { schemaVersion: host.schemaVersion });
+        const page = await transport.fetchDelta(from, params.syncGroups, { schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
         if (!current()) return;
         if (page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) return snapshot();
         await apply(page);
-        if (!page.hasMore) return;
-        if (cursor() <= from) throw new Error("scope delta made no progress");
+        if (page.hasMore && cursor() <= from) throw new Error("scope delta made no progress");
+        if (!page.hasMore) {
+          if (target !== undefined && cursor() < target) throw new Error("scope delta behind hello");
+          return;
+        }
       }
     };
     let draining = false;
@@ -202,8 +205,12 @@ export class ScopeSources {
       draining = true;
       while (current() && inbox.length) {
         const b = inbox.shift()!;
+        if ("streamId" in b) {
+          this.deps.relay(b);
+          continue;
+        }
         const prev = Math.max(b.prevSeq ?? 0, b.prevPartitionSeqs?.[`$scope:${key}`] ?? 0);
-        if (prev > cursor()) await catchUp();
+        if (prev > cursor()) await catchUp(prev);
         if (!current()) return;
         if (prev > cursor()) throw new Error("gap in scope stream");
         await apply(b);
@@ -214,12 +221,14 @@ export class ScopeSources {
       this.set(s, "live");
       this.send(s);
     };
-    s.unsub.push(transport.onServerBatch(b => {
+    // A preview can arrive while the opening fence is still being published.
+    const enqueue = (b: ServerBatch | StreamRelayFrame) => {
       inbox.push(b);
       if (s.state === "live") void drain().catch(err => this.fail(s, gen, err));
-    }));
+    };
+    s.unsub.push(transport.onServerBatch(enqueue));
     if (transport.onStreamRelay) s.unsub.push(transport.onStreamRelay(frame => {
-      if (current() && frame.scopeKey === key) this.deps.relay(frame);
+      if (current() && frame.scopeKey === key) enqueue(frame);
     }));
     if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (current()) this.remove(s, true); }));
     let connected = false;
@@ -228,7 +237,12 @@ export class ScopeSources {
       if (connected && state === "disconnected") queueMicrotask(() => this.fail(s, gen, state));
     }));
     try {
-      await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [] });
+      await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],
+        repair: async target => {
+          if (!cursor()) await snapshot();
+          else await catchUp(target?.headSeq);
+        },
+      });
     } catch (err) {
       // Browsers hide the HTTP status of a failed WebSocket upgrade. A
       // one-event delta distinguishes revoked access from an outage.
@@ -238,8 +252,10 @@ export class ScopeSources {
       throw err;
     }
     if (!current()) return;
-    if (cursor()) await catchUp();
-    else await snapshot();
+    if (!transport.repairsOnConnect) {
+      if (cursor()) await catchUp();
+      else await snapshot();
+    }
     await drain();
   }
 

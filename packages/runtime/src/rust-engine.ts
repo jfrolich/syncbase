@@ -193,6 +193,7 @@ export class RustEngine {
               ? `${ev.clientEventId}#${i}`
               : ev.clientEventId,
           op: opToRustJson(expanded[i]!),
+          ...(ev.fieldStreamFence ? { fieldStreamFence: ev.fieldStreamFence } : {}),
           ...(ev.syncGroups ? { syncGroups: ev.syncGroups } : {}),
           ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
           ...(partitionId ? { partitionId } : {}),

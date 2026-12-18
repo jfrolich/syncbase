@@ -1132,8 +1132,9 @@ mod tests {
         let groups = crate::wal::EventGroups {
             after: vec!["t:2".into()],
             removed: vec!["t:1".into()],
+            routes: vec![],
         };
-        let r = Record::new(ev, groups, Vec::new());
+        let r = Record::new(ev, groups);
         let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"],"coalescedClientEventIds":["c1","c0"],"removedSyncGroups":["t:1"]}"#;
         let mut json = Json::default();
         record(&mut json, &r);

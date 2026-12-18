@@ -196,6 +196,7 @@ public final class SyncbaseClient {
     public let clientId: String
     public private(set) var connectionState: SyncbaseConnectionState = .disconnected
     public private(set) var headSeq: UInt64 = 0
+    public private(set) var partitionSeqs: [String: UInt64] = [:]
     /// Bumped whenever the replica changes.
     public private(set) var revision: UInt64 = 0
     /// Local writes the server has not confirmed yet.
@@ -254,6 +255,7 @@ public final class SyncbaseClient {
         }
         try engine.setSchemaVersion(version: config.schemaVersion)
         headSeq = engine.headSeq()
+        partitionSeqs = try parseJSON(engine.partitionSeqs()) as? [String: UInt64] ?? [:]
         pendingCount = (try? pendingMutations().count) ?? 0
     }
 
@@ -266,11 +268,15 @@ public final class SyncbaseClient {
         connectionState = .connecting
         do {
             try await serial { [self] in
-                if engine.headSeq() == 0 { try await bootstrap() } else { try await catchUp() }
+                if engine.headSeq() == 0 { try await bootstrap() }
             }
             try await openSocket()
             lastError = nil
         } catch {
+            if let task = socket, !isDisposed {
+                Task { await self.socketClosed(task, error: error) }
+                return
+            }
             connectionState = .disconnected
             lastError = String(describing: error)
             throw error
@@ -335,7 +341,9 @@ public final class SyncbaseClient {
             let head = (obj["headSeq"] as? NSNumber)?.uint64Value
             let rows = obj[rowsKey] ?? []
             let engineRows = try engineRowsFromServer(rowsJson: try jsonString(rows))
-            let affected = try box.engine.hydrateRows(rowsJson: engineRows, headSeq: setHead ? head : nil)
+            let affected = setHead
+                ? try box.engine.replaceReplica(rowsJson: engineRows, headSeq: head ?? 0, partitionsJson: jsonString(obj["partitionSeqs"] ?? [:]))
+                : try box.engine.hydrateRows(rowsJson: engineRows, headSeq: nil)
             return (Self.affectedModels(affected), head)
         }.value
         changed(models, loaded: true)
@@ -351,6 +359,7 @@ public final class SyncbaseClient {
     /// replica loaded or dropped copies of server rows, which writes did not change.
     private func changed(_ models: Set<String>, loaded: Bool = false) {
         headSeq = engine.headSeq()
+        partitionSeqs = (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
         pendingCount = (try? pendingMutations().count) ?? pendingCount
         revision &+= 1
         liveQueries.removeAll { $0.query == nil }
@@ -361,24 +370,47 @@ public final class SyncbaseClient {
 
     private func bootstrap() async throws {
         let body = try await fetch("sync/bootstrap", query: [groupsParam])
+        // Bootstrap carries instant models only. Fetch subscribed slices before
+        // replacing the replica so a failed read leaves the old cursor intact.
+        var partials: [Data] = []
+        for slice in slices { partials.append(try await fetchSlice(slice)) }
         _ = try await hydrate(body: body, setHead: true)
+        for partial in partials { _ = try await hydrate(body: partial, setHead: false) }
     }
 
-    /// Fetch the changes since the replica's head, page by page.
-    private func catchUp() async throws {
-        while true {
-            let body = try await fetch("sync/delta", query: [
-                URLQueryItem(name: "lastSeq", value: String(engine.headSeq())),
-                groupsParam,
-                URLQueryItem(name: "limit", value: "250"),
-            ])
+    private func catchUp(head: UInt64? = nil, vector: [String: UInt64]? = nil) async throws {
+        func covered() -> Bool {
+            if let vector { return vector.allSatisfy { partitionSeqs[$0.key, default: 0] >= $0.value } }
+            return head.map { engine.headSeq() >= $0 } ?? false
+        }
+        while !covered() {
+            let old = partitionSeqs
+            let from = engine.headSeq()
+            var items = [groupsParam, URLQueryItem(name: "lastSeq", value: String(from)),
+                         URLQueryItem(name: "subscriptions", value: subscriptions().map(String.init).joined(separator: ",")),
+                         URLQueryItem(name: "limit", value: "250")]
+            if vector != nil || !old.isEmpty {
+                items.append(URLQueryItem(name: "partitionSeqs", value: try jsonString(old)))
+            }
+            if let head {
+                var through: [String: Any] = ["headSeq": head]
+                through["partitionSeqs"] = vector
+                items.append(URLQueryItem(name: "through", value: try jsonString(through)))
+            }
+            let body = try await fetch("sync/delta", query: items)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
-            if obj["rebootstrapRequired"] as? Bool == true {
+            if obj["rebootstrapRequired"] as? Bool == true || !(obj["rebootstrapPartitions"] as? [String] ?? []).isEmpty {
                 try await bootstrap()
+                guard head == nil || covered() else { throw URLError(.badServerResponse) }
                 return
             }
             try applyBatch(obj)
-            if obj["hasMore"] as? Bool != true { return }
+            if obj["hasMore"] as? Bool != true {
+                guard head == nil || covered() else { throw URLError(.badServerResponse) }
+                return
+            }
+            let progress = partitionSeqs.isEmpty ? engine.headSeq() > from : partitionSeqs.contains { $0.value > old[$0.key, default: 0] }
+            guard progress else { throw SyncbaseError.invalidArgument("delta made no cursor progress") }
         }
     }
 
@@ -387,9 +419,6 @@ public final class SyncbaseClient {
         var models: Set<String> = []
         if let json = try engineBatchFromServer(batchJson: try jsonString(batch), headSeq: engine.headSeq()) {
             models = Self.affectedModels(try engine.applyServerBatch(batchJson: json))
-        }
-        if let keys = batch["evictedKeys"] as? [Any], !keys.isEmpty {
-            models.formUnion(Self.affectedModels(try engine.evictRows(keysJson: try jsonString(keys))))
         }
         for r in batch["rejected"] as? [[String: Any]] ?? [] {
             if let cid = r["clientEventId"] as? String {
@@ -427,25 +456,72 @@ public final class SyncbaseClient {
             "userId": config.userId,
             "syncGroups": config.syncGroups,
             "lastSeq": engine.headSeq(),
+            "partitionSeqs": partitionSeqs,
             "subscriptions": subscriptions(),
             "schemaVersion": config.schemaVersion,
         ]
         try await task.send(.data(try encodeWireJson(json: try jsonString(hello))))
+        let probe: [String: Any] = ["type": "subscribe", "subscriptions": subscriptions(), "ackId": 0]
+        try await task.send(.data(try encodeWireJson(json: try jsonString(probe))))
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel() }
+        var pending: [URLSessionWebSocketTask.Message] = []
+        var bytes = 0
+        func buffer(_ message: URLSessionWebSocketTask.Message) throws {
+            switch message {
+            case let .data(data): bytes += data.count
+            case let .string(text): bytes += text.utf8.count
+            @unknown default: throw URLError(.cannotDecodeContentData)
+            }
+            guard bytes <= 1 << 20 else { throw URLError(.dataLengthExceedsMaximum) }
+            pending.append(message)
+        }
+        var target: UInt64?
+        var partitions: [String: UInt64]?
+        while true {
+            let message = try await task.receive()
+            let msg = try decodeMessage(message)
+            if msg["type"] as? String == "hello_ack" {
+                target = msg["headSeq"] as? UInt64
+                partitions = msg["partitionSeqs"] as? [String: UInt64]
+                break
+            }
+            if msg["type"] as? String == "subscribed", msg["ackId"] as? Int == 0,
+               !(msg["capabilities"] as? [String] ?? []).contains("hello_ack") { break }
+            try buffer(message)
+        }
+        timeout.cancel()
+        receiveTask = Task { [weak self] in
+            do {
+                while !Task.isCancelled {
+                    let message = try await task.receive()
+                    guard let self, self.socket === task else { return }
+                    if self.connectionState == .connected { await self.receive(message) }
+                    else { try buffer(message) }
+                }
+            } catch {
+                // Closing the socket cancels receiveTask. Keep the retry delay on a separate task.
+                Task { await self?.socketClosed(task, error: error) }
+            }
+        }
+        try await serial { [self, target, partitions] in
+            if let partitions, !Set(partitionSeqs.keys).isSubset(of: partitions.keys) {
+                try await bootstrap()
+            } else {
+                try await catchUp(head: target, vector: partitions)
+            }
+        }
+        while !pending.isEmpty, socket === task {
+            let frames = pending
+            pending.removeAll()
+            for message in frames { await receive(message) }
+        }
         guard socket === task else { return }
         connectionState = .connected
         reconnectAttempt = 0
-        receiveTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let message: URLSessionWebSocketTask.Message
-                do {
-                    message = try await task.receive()
-                } catch {
-                    await self?.socketClosed(task, error: error)
-                    return
-                }
-                await self?.receive(message)
-            }
-        }
         await sendPending()
         announceAwareness()
     }
@@ -475,11 +551,11 @@ public final class SyncbaseClient {
             try? await Task.sleep(nanoseconds: UInt64(250 << reconnectAttempt) * 1_000_000)
             guard !isDisposed else { return }
             do {
-                try await serial { [self] in try await catchUp() }
                 try await openSocket()
                 lastError = nil
                 return
             } catch {
+                closeSocket()
                 lastError = String(describing: error)
             }
         }
@@ -494,22 +570,36 @@ public final class SyncbaseClient {
         try? await socket.send(.data(frame))
     }
 
-    private func receive(_ message: URLSessionWebSocketTask.Message) async {
+    private func decodeMessage(_ message: URLSessionWebSocketTask.Message) throws -> [String: Any] {
         let text: String
         switch message {
         case let .data(bytes): text = (try? decodeWireJson(bytes: bytes)) ?? String(decoding: bytes, as: UTF8.self)
         case let .string(s): text = s
-        @unknown default: return
+        @unknown default: throw URLError(.cannotDecodeContentData)
         }
-        guard let msg = (try? parseJSON(text)) as? [String: Any], let type = msg["type"] as? String else { return }
+        return try parseJSON(text) as? [String: Any] ?? [:]
+    }
+
+    private func receive(_ message: URLSessionWebSocketTask.Message) async {
+        guard let msg = try? decodeMessage(message), let type = msg["type"] as? String else { return }
         do {
             switch type {
             case "delta":
                 guard let batch = msg["batch"] as? [String: Any] else { return }
                 try await serial { [self] in
-                    // The stream skipped events (`prevSeq` past our head): fetch them first.
-                    if let prev = (batch["prevSeq"] as? NSNumber)?.uint64Value, prev > engine.headSeq() {
-                        try await catchUp()
+                    if let durable = batch["durableSeq"] as? UInt64, durable > engine.headSeq() {
+                        try await catchUp(head: durable)
+                    }
+                    let prev = (batch["prevSeq"] as? NSNumber)?.uint64Value ?? (batch["prevPartitionSeqs"] as? [String: UInt64])?.values.max() ?? 0
+                    let vector = batch["prevPartitionSeqs"] as? [String: UInt64]
+                    if let durable = batch["durableSeq"] as? UInt64, durable < (batch["headSeq"] as? UInt64 ?? 0) {
+                        // A speculative frame cannot certify durable coverage.
+                        return
+                    }
+                    if let vector, vector.contains(where: { partitionSeqs[$0.key, default: 0] < $0.value }) {
+                        try await catchUp(head: prev, vector: vector)
+                    } else if prev > engine.headSeq() {
+                        try await catchUp(head: prev)
                     }
                     try applyBatch(batch)
                 }
@@ -534,6 +624,7 @@ public final class SyncbaseClient {
             }
         } catch {
             lastError = String(describing: error)
+            socket?.cancel(with: .goingAway, reason: nil)
         }
     }
 
@@ -559,6 +650,15 @@ public final class SyncbaseClient {
         }
     }
 
+    private func fetchSlice(_ slice: SyncbaseSlice) async throws -> Data {
+        try await fetch("sync/partial", query: [
+            URLQueryItem(name: "model", value: slice.model),
+            URLQueryItem(name: "index", value: slice.field),
+            URLQueryItem(name: "value", value: slice.value),
+            groupsParam,
+        ])
+    }
+
     /// Load a partial model's slice (`/sync/partial`): every row of `model`
     /// whose indexed `field` is `value`, kept current from then on.
     public func loadSlice(_ slice: SyncbaseSlice) async throws {
@@ -567,12 +667,7 @@ public final class SyncbaseClient {
         // Subscribed first: an event committed after the rows were read arrives live.
         await syncSubscriptions()
         do {
-            let body = try await fetch("sync/partial", query: [
-                URLQueryItem(name: "model", value: slice.model),
-                URLQueryItem(name: "index", value: slice.field),
-                URLQueryItem(name: "value", value: slice.value),
-                groupsParam,
-            ])
+            let body = try await fetchSlice(slice)
             _ = try await serial { [self] in try await hydrate(body: body, setHead: false) }
         } catch {
             slices.remove(slice)

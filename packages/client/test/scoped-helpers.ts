@@ -18,20 +18,20 @@ const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
 export const key = "session:a";
 export const row = { model: "Message", id: "m" };
 
-export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1) {
+export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer) {
   const workspace = new ScriptedServer(wasm, schema);
   workspace.seq = 9;
   workspace.commit([{ op: { op: "put", model: "Session", id: "a", fields: { title: "ten" }, syncGroups: [] } }]);
-  const scope = new ScriptedServer(wasm, schema);
-  scope.seq = 899;
-  scope.commit([{ op: { op: "put", ...row, fields: { sessionId: "a", text: "initial" }, syncGroups: [] } }]);
+  const scope = existingScope ?? new ScriptedServer(wasm, schema);
+  if (!existingScope) scope.seq = 899;
+  if (!existingScope) scope.commit([{ fieldStreamFence: { text: { streamId: 1, state: "open" } }, op: { op: "put", ...row, fields: { sessionId: "a", text: "initial" }, syncGroups: [] } }]);
   const socket = scope.transport();
   const transport = workspace.transport();
   const offline = new ScriptedServer(wasm, schema);
   offline.down = true;
   let relay: ((frame: StreamRelayFrame) => void) | undefined;
-  const stream = (relaySeq: number, text: string) => relay?.({ ...row, scopeKey: key, fields: { text }, baseSeq: scope.seq,
-    relaySeq, userId: "u", clientId: "c", timestampMs: 1 });
+  const stream = (streamSeq: number, value: string, streamId = 1) => relay?.({ ...row, scopeKey: key, field: "text", value, streamId,
+    streamSeq, userId: "u", clientId: "c", timestampMs: 1 });
   const scoped = Object.assign(socket, { onStreamRelay(listener: typeof relay) { relay = listener; return () => { relay = undefined; }; } });
   socket.fetchBootstrap = async groups => {
     socket.calls.bootstrap++;

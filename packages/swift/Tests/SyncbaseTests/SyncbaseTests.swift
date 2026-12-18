@@ -345,6 +345,34 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
+    func testPartitionRestartAndEviction() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let config = try SyncbaseClientConfig(baseURL: URL(string: "http://127.0.0.1:1/")!,
+            lockfile: Data(contentsOf: file), userId: "me", storageDirectory: root)
+        do {
+            let client = try SyncbaseClient(config: config)
+            let boot: [String: Any] = ["rows": [serverNode("b", y: 100, seq: 5), serverNode("lost", y: 200, seq: 4)],
+                                       "headSeq": 1000, "partitionSeqs": ["A": 1000, "B": 5]]
+            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: boot), setHead: true)
+        }
+        do {
+            let client = try SyncbaseClient(config: config)
+            XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 5])
+            try client.applyBatch(["events": [["seq": 6, "partitionId": "B", "op":
+                ["op": "patch", "model": "CanvasNode", "id": "b", "fields": ["y": 123]]]],
+                "headSeq": 1000, "partitionSeqs": ["A": 1000, "B": 6],
+                "evictedKeys": [["model": "CanvasNode", "id": "lost"]]])
+        }
+        let client = try SyncbaseClient(config: config)
+        XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 6])
+        XCTAssertEqual(client.get(Node.self, id: "b")?.y, 123)
+        XCTAssertNil(client.row("CanvasNode", "lost"))
+    }
+
+    @MainActor
     func testLiveQueriesFollowServerBatchesWritesAndRejections() async throws {
         let lockfile = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

@@ -440,6 +440,7 @@ impl World {
             events,
             rejected,
             head_seq: self.seq,
+            ..Default::default()
         };
         self.live.apply_server_batch(&mut self.e, &batch).unwrap();
     }

@@ -390,6 +390,7 @@ pub fn executor_manifest(
     let runs = resolve_runs(index, levels)?;
     Ok(Manifest {
         generation: 0,
+        partition_seqs: Default::default(),
         head_seq: flushed_seq,
         flushed_seq,
         tombstone_watermark: 0,

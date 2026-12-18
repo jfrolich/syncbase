@@ -62,6 +62,10 @@ pub struct RejectedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ServerBatch {
     pub events: Vec<CommittedEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_seqs: Option<std::collections::BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_keys: Vec<RowKey>,
     #[serde(default)]
     pub rejected: Vec<RejectedEvent>,
     /// Authoritative head sequence number covered by this batch.

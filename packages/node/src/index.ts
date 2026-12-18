@@ -31,6 +31,8 @@ import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
   readInstantBootstrap,
+  deltaOptions,
+  mutationResponse,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -533,9 +535,9 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         }
 
         if (url.pathname === "/sync/delta") {
-          const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
-          const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
-          return respond(req, await sequencer.readDelta(afterSeq, auth.syncGroups, { limit }));
+          const options = deltaOptions(url);
+          if (!options) return new Response("Invalid delta options", { status: 400 });
+          return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), auth.syncGroups, options));
         }
 
         if (url.pathname === "/sync/mutate" && req.method === "POST") {
@@ -548,7 +550,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
             syncGroups: auth.syncGroups,
             mutations: body.mutations,
           });
-          return respond(req, res);
+          return respond(req, mutationResponse(res));
         }
 
         if (url.pathname === "/api/compact" && req.method === "POST") {

@@ -846,6 +846,8 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      */
     func listOverlays() throws  -> [String]
     
+    func partitionSeqs() throws  -> String
+
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
@@ -875,6 +877,8 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      */
     func queryJson(specJson: String, filterJson: String?) throws  -> String
     
+    func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String) throws  -> String
+
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
      */
@@ -1211,6 +1215,13 @@ open func listOverlays()throws  -> [String] {
 })
 }
     
+open func partitionSeqs()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(self.uniffiClonePointer(),$0
+    )
+})
+}
+
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
@@ -1272,6 +1283,16 @@ open func queryJson(specJson: String, filterJson: String?)throws  -> String {
 })
 }
     
+open func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(self.uniffiClonePointer(),
+        FfiConverterString.lower(rowsJson),
+        FfiConverterUInt64.lower(headSeq),
+        FfiConverterString.lower(partitionsJson),$0
+    )
+})
+}
+
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
      */
@@ -2469,6 +2490,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs() != 2839) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json() != 33901) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2482,6 +2506,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json() != 33095) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica() != 18756) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index() != 29904) {

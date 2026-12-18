@@ -348,6 +348,20 @@ export class OpfsWorkerHost {
   }
 
   private _schemaJson: string | null = null;
+  // A speculative prefix may disappear on failover. Keep its original writes in
+  // pending.sbw1 and the last durable manifest and its objects intact until then.
+  private provisional = false;
+  private heldWrites: PendingMutation[] = [];
+
+  setProvisional(active: boolean, held: PendingMutation[]) {
+    const ready = this.requireReady();
+    const released = this.heldWrites.length > held.length;
+    this.heldWrites = held;
+    if (released) void this.savePendingFile(ready);
+    if (this.provisional && !active) this.scheduleIdleFlush(ready);
+    this.provisional = active;
+  }
+
   private progress = emptyProgress();
   private savedProgress = emptyProgress();
   readonly drafts = new Map<string, Map<string, { scopeKey: string; op: PendingMutation["op"] }>>();
@@ -755,6 +769,7 @@ export class OpfsWorkerHost {
 
   private flushL0Internal(ready: ReadyHost): Promise<{ id: string } | null> {
     return this.serialized(async () => {
+      if (this.provisional) return null;
       if (this._idleTimer) {
         clearTimeout(this._idleTimer);
         this._idleTimer = null;
@@ -1074,7 +1089,9 @@ export class OpfsWorkerHost {
 
   private async writePendingNow(ready: ReadyHost): Promise<void> {
     if (!ready.dirs) return;
-    const bytes = encodeWire([...ready.livePending.values()]);
+    const pending = new Map(ready.livePending);
+    for (const m of this.heldWrites) pending.set(m.clientEventId, m);
+    const bytes = encodeWire([...pending.values()].sort((a, b) => a.localSeq - b.localSeq));
     try {
       await this.writeCrashSafeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
     } catch {}
@@ -1161,7 +1178,7 @@ export class OpfsWorkerHost {
 
   /** Delete the files of objects the engine no longer names (after the manifest that drops them). */
   private async removeReplacedObjects(ready: ReadyHost): Promise<void> {
-    if (!ready.dirs) return;
+    if (this.provisional || !ready.dirs) return;
     const live = new Set(this.storedKeys(ready));
     for (const [key, file] of Array.from(ready.objectsOnDisk)) {
       if (live.has(key)) continue;
@@ -1390,7 +1407,7 @@ export class OpfsWorkerHost {
    */
   private async persistManifest(ready: ReadyHost, force = true): Promise<boolean> {
     const { engine, dirs, persistedPartitionSeqs, syncGroups, objectsOnDisk } = ready;
-    if (!dirs) return false;
+    if (this.provisional || !dirs) return false;
     const stored = JSON.parse(engine.storedManifestJson!()) as unknown;
     const keys = this.storedKeys(ready);
     const missing = keys.filter((k) => !objectsOnDisk.has(k)).map((k) => [k, engine.exportObject!(k)] as const);

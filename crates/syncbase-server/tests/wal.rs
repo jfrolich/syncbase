@@ -111,6 +111,7 @@ fn binary_records_round_trip_every_op_and_their_groups() {
             EventGroups {
                 after: vec!["b".into()],
                 removed: vec!["a".into()],
+            routes: vec![],
             },
         )]);
         wal.append(&events[..3]).unwrap();
@@ -127,6 +128,7 @@ fn binary_records_round_trip_every_op_and_their_groups() {
         Some(EventGroups {
             after: vec!["b".into()],
             removed: vec!["a".into()],
+            routes: vec![],
         })
     );
     assert_eq!(history[0].1, Some(EventGroups::default()));

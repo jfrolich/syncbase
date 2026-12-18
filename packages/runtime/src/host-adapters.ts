@@ -331,10 +331,14 @@ export function serializeWalPayload(
   op: MutationOp,
   syncGroups?: string[],
   removedSyncGroups?: string[],
+  routes?: CommittedEvent["routes"],
+  fieldStreamFence?: CommittedEvent["fieldStreamFence"],
 ): string {
-  if (syncGroups?.length || removedSyncGroups) {
+  if (fieldStreamFence || routes || syncGroups?.length || removedSyncGroups) {
     return JSON.stringify({
       __sbEv: 1,
+      fieldStreamFence,
+      routes: routes?.map(r => r.full ? { ...r, full: serializeOpValue(r.full) } : r),
       op: serializeOpValue(op),
       ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
       removedSyncGroups,
@@ -345,15 +349,19 @@ export function serializeWalPayload(
 
 export function deserializeWalPayload(json: string): {
   op: MutationOp;
+  routes?: CommittedEvent["routes"];
+  fieldStreamFence?: CommittedEvent["fieldStreamFence"];
   syncGroups?: string[];
   removedSyncGroups?: string[];
 } {
   const raw = JSON.parse(json) as
-    | { __sbEv: 1; op: RawOp; syncGroups?: string[]; removedSyncGroups?: string[] }
+    | { __sbEv: 1; fieldStreamFence?: CommittedEvent["fieldStreamFence"]; op: RawOp; routes?: CommittedEvent["routes"]; syncGroups?: string[]; removedSyncGroups?: string[] }
     | RawOp;
   if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
     return {
       op: deserializeOpValue(raw.op),
+      ...(raw.fieldStreamFence ? { fieldStreamFence: raw.fieldStreamFence } : {}),
+      ...(raw.routes ? { routes: raw.routes.map(r => r.full ? { ...r, full: deserializeOpValue(r.full as RawOp) } : r) } : {}),
       ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
         ? { syncGroups: raw.syncGroups }
         : {}),
@@ -432,9 +440,7 @@ export class DoSqliteWalStore implements WalStore {
       return {
         seq: w.seq,
         clientEventId: w.client_event_id,
-        op: parsed.op,
-        ...(parsed.syncGroups ? { syncGroups: parsed.syncGroups } : {}),
-        ...(parsed.removedSyncGroups ? { removedSyncGroups: parsed.removedSyncGroups } : {}),
+        ...parsed,
         ...(this._partitionId ? { partitionId: this._partitionId } : {}),
       };
     });
@@ -465,7 +471,7 @@ export class DoSqliteWalStore implements WalStore {
         params.push(
           ev.seq,
           ev.clientEventId,
-          serializeWalPayload(ev.op, ev.syncGroups, ev.removedSyncGroups),
+          serializeWalPayload(ev.op, ev.syncGroups, ev.removedSyncGroups, ev.routes, ev.fieldStreamFence),
         );
       }
       sql.exec(

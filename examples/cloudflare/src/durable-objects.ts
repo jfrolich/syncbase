@@ -478,13 +478,10 @@ export class RoomSequencerDO {
     if (url.pathname === "/tail") {
       return wireResponse(await sequencer.readTail(url.searchParams.get("model") ?? ""));
     }
+    if (url.pathname === "/head") return wireResponse(await sequencer.getHeadSeq());
     if (url.pathname === "/delta") {
-      const limit = Number(url.searchParams.get("limit") ?? "0");
-      return wireResponse(
-        await sequencer.readDelta(Number(url.searchParams.get("lastSeq") ?? "0"), groupsParam(url), {
-          ...(limit > 0 ? { limit } : {}),
-        }),
-      );
+      const { afterSeq, syncGroups, options } = await readWire<{ afterSeq: number; syncGroups: string[]; options?: import("@syncbase/client").DeltaOptions }>(request);
+      return wireResponse(await sequencer.readDelta(afterSeq, syncGroups, options));
     }
     if (url.pathname === "/row") {
       const row = await sequencer.getAuthoritativeRow(
@@ -544,10 +541,11 @@ export function sequencerClient(env: Env, identity: string) {
     async commitMultiUserBatch(entries: CommitBatchEntry[]): Promise<ServerBatch> {
       return readWire<ServerBatch>(await post("/commit-multi", entries));
     },
-    async readDelta(afterSeq: number, syncGroups: string[], options?: { limit?: number }): Promise<ServerBatch> {
-      const qs = new URLSearchParams({ lastSeq: String(afterSeq), syncGroups: syncGroups.join(",") });
-      if (options?.limit) qs.set("limit", String(options.limit));
-      return readWire<ServerBatch>(await call(`/delta?${qs}`));
+    async getHeadSeq() {
+      return readWire<import("@syncbase/client").SyncHead>(await call("/head"));
+    },
+    async readDelta(afterSeq: number, syncGroups: string[], options?: import("@syncbase/client").DeltaOptions): Promise<ServerBatch> {
+      return readWire<ServerBatch>(await post("/delta", { afterSeq, syncGroups, options }));
     },
     async readHotRows(syncGroups: string[], model?: string): Promise<Array<{ key: RowKey; row: RowState }>> {
       const qs = new URLSearchParams({ syncGroups: syncGroups.join(",") });
@@ -590,10 +588,7 @@ export class RoomFanoutDO {
     const id = this.identity.get(request);
     if (!id) return null;
     const sequencer = sequencerClient(this.env, roomIdentity(id.app, id.room));
-    this.fanout = new WorkspaceFanout(this.ctx, {
-      commitBatch: (entry) => sequencer.commitBatch(entry),
-      commitMultiUserBatch: (entries) => sequencer.commitMultiUserBatch(entries),
-    });
+    this.fanout = new WorkspaceFanout(this.ctx, sequencer);
     return this.fanout;
   }
 

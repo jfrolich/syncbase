@@ -94,7 +94,7 @@ fn row(r: &RowState) -> WireValue {
             ("value".into(), v),
         ])
     });
-    WireValue::Object(vec![
+    let mut out = vec![
         ("fields".into(), fields),
         (
             "deletedAt".into(),
@@ -119,7 +119,11 @@ fn row(r: &RowState) -> WireValue {
             ),
         ),
         ("updatedSeq".into(), WireValue::number(r.updated_seq as f64)),
-    ])
+    ];
+    if !r.field_stream_fence.is_empty() {
+        out.push(("fieldStreamFence".into(), reparsed(&r.field_stream_fence)));
+    }
+    WireValue::Object(out)
 }
 
 fn crdt(c: &CrdtFieldState) -> WireValue {

@@ -347,6 +347,16 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.apply_server_batch(&batch)?)
     }
 
+    pub fn partition_seqs(&self) -> FfiResult<String> {
+        to_json(&self.lock()?.manifest().partition_seqs)
+    }
+
+    pub fn replace_replica(&self, rows_json: String, head_seq: u64, partitions_json: String) -> FfiResult<String> {
+        let rows = serde_json::from_str(&rows_json)?;
+        let partitions = serde_json::from_str(&partitions_json)?;
+        to_json(&self.lock()?.replace_replica(rows, head_seq, partitions)?)
+    }
+
     /// Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
     /// Returns `AffectedRow[]`.
     pub fn hydrate_rows(&self, rows_json: String, head_seq: Option<u64>) -> FfiResult<String> {

@@ -286,6 +286,7 @@ fn run(e: &mut Engine, step: Step) -> Result<()> {
                 ],
                 rejected: vec![],
                 head_seq: head + 2,
+                ..Default::default()
             };
             e.apply_server_batch(&batch).map(drop)
         }

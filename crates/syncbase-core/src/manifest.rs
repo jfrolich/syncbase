@@ -86,6 +86,8 @@ impl IndexManifest {
 pub struct Manifest {
     pub generation: u64,
     pub head_seq: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub partition_seqs: BTreeMap<String, u64>,
     pub flushed_seq: u64,
     pub tombstone_watermark: u64,
     #[serde(default = "default_schema_version")]
@@ -148,6 +150,7 @@ impl Default for Manifest {
         Self {
             generation: 0,
             head_seq: 0,
+            partition_seqs: BTreeMap::new(),
             flushed_seq: 0,
             tombstone_watermark: 0,
             schema_version: 1,

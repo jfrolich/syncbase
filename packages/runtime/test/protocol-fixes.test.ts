@@ -86,6 +86,54 @@ function makeMockSocket() {
 }
 
 describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () => {
+  test("hello samples the owner after installing subscriptions, without rewinding a concurrent broadcast", async () => {
+    const head = Promise.withResolvers<{ headSeq: number }>();
+    const fanout = new WorkspaceFanout({}, {
+      getHeadSeq: async () => head.promise,
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    });
+    const { sent, ws } = makeMockSocket();
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+    const handshake = fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 2, subscriptions: [3] }));
+    const push = (seq: number) => fanout.broadcastDelta({ headSeq: seq, rejected: [], events: [{ seq,
+      clientEventId: null, op: { op: "put", model: "Issue", id: "i", fields: {}, syncGroups: [] },
+    }] }, { [seq]: [3] });
+    await push(5);
+    head.resolve({ headSeq: 4 });
+    await handshake;
+    await push(6);
+    expect(sent.map(m => m.type)).toEqual(["delta", "hello_ack", "delta"]);
+    expect(sent[0].batch.prevSeq).toBe(2);
+    expect(sent[1].headSeq).toBe(4);
+    expect(sent[2].batch.prevSeq).toBe(5);
+  });
+
+  test("a filtered shard push still signals a missed prefix with the mirror disabled", async () => {
+    const fanout = new WorkspaceFanout({}, {
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    }, { hotTailMaxEvents: 0 });
+    const { sent, ws } = makeMockSocket();
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: ["team:a"], subscriptions: [] });
+    await fanout.broadcastDelta({ headSeq: 3, prevSeq: 2, rejected: [], events: [{
+      seq: 3, clientEventId: null, op: { op: "put", model: "Issue", id: "i", fields: {}, syncGroups: ["team:b"] },
+    }] }, {});
+    expect(sent).toEqual([{ type: "delta", batch: { prevSeq: 2, headSeq: 3, events: [], rejected: [] } }]);
+  });
+
+  test("an unreachable owner closes hello with 1012 instead of acknowledging zero", async () => {
+    const fanout = new WorkspaceFanout({}, {
+      getHeadSeq: async () => { throw new Error("owner unavailable"); },
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    });
+    const { sent, ws } = makeMockSocket();
+    let closed: number | undefined;
+    ws.close = code => { closed = code; };
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+    await fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 3 }));
+    expect(sent).toBeEmpty();
+    expect(closed).toBe(1012);
+  });
+
   test("New Bug A + Bug 1 (1A): tombstones flush to R2, Patch does not resurrect, Put resurrects cleanly", async () => {
     const sql = bunSqlite();
     const r2 = new MemoryR2Bucket();
@@ -393,7 +441,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     expect(aliceDelta.events).toHaveLength(0);
 
     // 3. Bug 7b: Admin creates a shared row in [team:eng, team:secret], then moves it to [team:secret] only.
-    //    Alice (team:eng) MUST receive an `evict` frame for that row!
+    //    Alice (team:eng) MUST receive an eviction in the delta for that row!
     await seq.commitBatch({
       userId: "admin",
       syncGroups: ["team:eng", "team:secret"],
@@ -431,9 +479,8 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         },
       ],
     });
-    const evictMsg = engSock.sent.find((m) => m.type === "evict");
-    expect(evictMsg).toBeDefined();
-    expect(evictMsg.keys).toEqual([{ model: "Issue", id: "shared-1" }]);
+    expect(engSock.sent.some(m => m.type === "evict")).toBe(false);
+    expect(engSock.sent.at(-1)?.batch.evictedKeys).toEqual([{ model: "Issue", id: "shared-1" }]);
   });
 
   test("Bug 6: Fan-out prevSeq detects dropped frames without false positives on filtered events", async () => {
@@ -511,9 +558,11 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       updateSubscriptions: async () => {},
       fetchBootstrap: async () => ({ rows: [], headSeq: 0 }),
       fetchPartial: async () => ({ rows: [], firstSeq: 0 }),
-      fetchDelta: async (lastSeq, groups) => {
+      fetchDelta: async (lastSeq, groups, options) => {
         fetchDeltaCalls++;
-        return seq.readDelta(lastSeq, groups);
+        // A filtered page may cover only the missing other team's event.
+        if (lastSeq === 1) return { events: [], rejected: [], headSeq: 2, hasMore: true };
+        return seq.readDelta(lastSeq, groups, options);
       },
       sendAwareness: () => {},
       onServerBatch: (l) => {
@@ -548,7 +597,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     // DROP frame 1 (seq 3, prevSeq=1) and deliver frame 2 (seq 4, prevSeq=3) directly!
     // The host MUST detect prevSeq(3) > headSeq(1), fetchDelta(1), recover i3 AND apply i4!
     await deliver(sock.sent[2].batch);
-    expect(fetchDeltaCalls).toBe(1);
+    expect(fetchDeltaCalls).toBe(2);
     expect(sync().headSeq).toBe(4);
     expect(store.headSeq).toBe(4);
     expect(await title("i1")).toBe("One");

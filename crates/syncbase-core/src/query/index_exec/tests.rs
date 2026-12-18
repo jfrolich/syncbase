@@ -486,6 +486,7 @@ impl World {
                         events,
                         rejected: vec![],
                         head_seq: head,
+                        ..Default::default()
                     })
                     .unwrap();
             }
@@ -578,6 +579,7 @@ impl World {
                         events,
                         rejected: vec![],
                         head_seq: head,
+                        ..Default::default()
                     })
                     .unwrap();
             }

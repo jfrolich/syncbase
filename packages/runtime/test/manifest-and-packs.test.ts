@@ -1,6 +1,8 @@
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
 import type { CommittedEvent, RowKey, ServerBatch } from "@syncbase/client";
+import { subscriptionHash } from "@syncbase/client";
+import { WorkspaceFanout, PartitionedWorkspaceSequencer, syncGroupPartitionResolver } from "../src/index.ts";
 import {
   DeltaFold,
   EdgeSegmentReader,
@@ -587,6 +589,128 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 // Consolidation, catch-up cutoff, end to end
 // =============================================================================
 
+describe("authorized page prefixes", () => {
+  const groups = ["team:a"];
+  test("live disconnect, SQLite restart, mirror, partition and pack pages agree on secondary evictions", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    const seq = v2Sequencer(store, sql);
+    const mirror = new WorkspaceFanout({}, seq);
+    const seen: any[] = [];
+    let attachment: unknown;
+    const socket = { send: (data: unknown) => seen.push(JSON.parse(String(data))), close() {},
+      serializeAttachment(a: unknown) { attachment = a; }, deserializeAttachment: () => attachment };
+    const subscriptions = [subscriptionHash("Issue", "teamId", "eng")];
+    mirror.acceptClient(socket, { clientId: "reader", userId: "u", syncGroups: groups, subscriptions });
+    const seed = await seq.commitBatch(entry("seed", [put("one", { title: "one", teamId: "eng" }, groups),
+      put("two", { title: "two", teamId: "eng" }, groups), put("three", { title: "three", teamId: "other" }, groups)]));
+    await mirror.broadcastDelta(seed, {});
+    const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: "one", ops: [
+      patch("one", { title: "updated" }), patch("two", { title: "secret" }, ["team:b"]), patch("three", { title: "outside" }),
+    ] }]));
+    expect(moved.rejected).toEqual([]);
+    await mirror.broadcastDelta(moved, {});
+    mirror.onWebSocketClose(socket);
+    expect(seen.map(f => f.type)).toEqual(["delta", "delta"]);
+    const last = seen.at(-1).batch;
+    expect(last.evictedKeys).toEqual([{ model: "Issue", id: "two" }]);
+    expect(last.events[0].op.ops.map((o: RowKey) => o.id)).toEqual(["one"]);
+    const edge = new EdgeSegmentReader(store, codec);
+    const fresh = await edge.readBootstrap("ws", groups, seq.readHotRows(groups));
+    expect(fresh.rows.filter(r => r.row.fields.teamId?.value === "eng").map(r => r.key.id)).toEqual(["one"]);
+    expect((await seq.readDelta(last.headSeq, groups, { subscriptions })).events).toEqual([]);
+    const changes = await seq.commitBatch(entry("slice", [patch("one", { teamId: "other" }), patch("three", { teamId: "eng" }), patch("one", { teamId: "eng" })]));
+    await mirror.broadcastDelta(changes, {});
+    const reopened = v2Sequencer(store, sql, { catchUpFactor: Infinity });
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => reopened });
+    const check = async (read: (cursor: number, limit: number) => Promise<ServerBatch>) => {
+      for (const [cursor, limit, head, seqs, lost] of [
+        [0, 2, 2, [1, 2], []], [2, 1, 4, [4], ["two"]], [4, 1, 6, [6], ["one"]], [4, 2, 7, [6, 7], []],
+      ] as const) {
+        const page = await read(cursor, limit);
+        expect([page.headSeq, page.hasMore, page.events.map(e => e.seq), (page.evictedKeys ?? []).map(k => k.id)])
+          .toEqual([head, head < 7, [...seqs], [...lost]]);
+        if (cursor === 4) expect(page.events[0]?.op).toMatchObject({ op: "put", fields: { title: "outside" } });
+        expect(JSON.stringify(page)).not.toContain("secret");
+      }
+    };
+    await check((n, limit) => reopened.readDelta(n, groups, { subscriptions, limit }));
+    await check(async (n, limit) => mirror.readDelta(n, groups, { subscriptions, limit }).batch!);
+    await check((n, limit) => router.readDelta(1000, groups, { partitionSeqs: { "team:a": n }, subscriptions, limit }));
+    await reopened.flushL0ToR2();
+    await check((n, limit) => edge.readDeltaFromPacks("ws", n, groups, { subscriptions, limit, factor: Infinity }));
+    const worker = createSyncbaseWorker<object>({ schema, getR2: () => store, getSequencer: () => reopened,
+      authenticate: async () => ({ workspaceId: "ws", userId: "u", syncGroups: groups }),
+      upgradeToFanout: async () => new Response(null, { status: 500 }), segmentCodec: codec });
+    await check(async (n, limit) => await (await worker.fetch(new Request(`https://x/sync/delta?lastSeq=${n}&subscriptions=${subscriptions}&limit=${limit}`), {})).json() as ServerBatch);
+    // The last visible event fills the page at the pack boundary. Even an
+    // eviction-only hot tail belongs to the next page.
+    await reopened.commitBatch(entry("leave", [patch("one", { teamId: "other" })]));
+    const read = (n: number) => edge.readDeltaFromPacks("ws", n, groups, {
+      subscriptions, limit: 1, factor: Infinity,
+      hotTail: (cursor, limit) => reopened.readDelta(cursor, groups, { subscriptions, limit }),
+    });
+    const first = await read(6);
+    expect([first.headSeq, first.hasMore, first.evictedKeys]).toEqual([7, true, undefined]);
+    expect(await read(7)).toMatchObject({ events: [], headSeq: 8, hasMore: false, evictedKeys: [{ model: "Issue", id: "one" }] });
+  });
+
+  test("a secondary row's previous group alone keeps a pack block readable", async () => {
+    const store = new MemoryObjectStore();
+    const seq = v2Sequencer(store, bunSqlite());
+    const other = ["team:b"];
+    await seq.commitBatch(entry("seed", [put("primary", {}, other), put("secondary", {}, groups)]));
+    const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: "primary", ops: [
+      patch("primary", { title: "hidden" }), patch("secondary", {}, other),
+    ] }]));
+    const key = packObjectKey("workspaces/ws", 3, 3);
+    await store.put(key, encodeDeltaPack(moved.events));
+    const page = await readPackEventsRange(store, key, 2, groups);
+    expect(page.events).toEqual([]);
+    expect(page.evictedKeys).toEqual([{ model: "Issue", id: "secondary" }]);
+  });
+
+  test("legacy WAL and packs cannot certify a filtered cursor", async () => {
+    const store = new MemoryObjectStore();
+    const sql = bunSqlite();
+    await v2Sequencer(store, sql).commitBatch(entry("old", [put("legacy", { title: "unknown" }, groups)]));
+    sql.exec("UPDATE sb_wal SET op_json = json_remove(op_json, '$.routes')");
+    const reopened = v2Sequencer(store, sql, { catchUpFactor: Infinity });
+    const options = { subscriptions: [subscriptionHash("Issue", "teamId", "eng")] };
+    expect(await reopened.readDelta(0, groups, options)).toMatchObject({ rebootstrapRequired: true, events: [] });
+    await reopened.flushL0ToR2();
+    const page = await new EdgeSegmentReader(store, codec).readDeltaFromPacks("ws", 0, groups, { ...options, factor: Infinity });
+    expect(page).toMatchObject({ rebootstrapRequired: true, events: [] });
+  });
+
+  test("250,252,251 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {
+    const store = new MemoryObjectStore();
+    const seq = v2Sequencer(store, bunSqlite());
+    await seq.ensureSeqFloor(249);
+    const all = await seq.commitBatch(entry("gap", ["a", "b", "c"].map(id => put(id, { title: id }, groups))));
+    const mirror = new WorkspaceFanout({}, seq);
+    for (const i of [0, 2, 1]) {
+      const e = all.events[i]!;
+      await mirror.broadcastDelta({ events: [e], headSeq: e.seq, rejected: [] }, {});
+    }
+    expect(mirror.readDelta(250, groups).hit).toBeFalse();
+    const worker = createSyncbaseWorker<object>({ schema, getR2: () => store, getSequencer: () => seq, getFanout: () => mirror,
+      authenticate: async () => ({ workspaceId: "ws", userId: "u", syncGroups: groups }),
+      upgradeToFanout: async () => new Response(null, { status: 500 }), segmentCodec: codec });
+    const delta = await (await worker.fetch(new Request("https://x/sync/delta?lastSeq=250"), {})).json() as ServerBatch;
+    expect(delta.events.map(e => e.seq)).toEqual([251, 252]);
+  });
+
+  test("unknown B starts at zero even with A at 1000, and an untouched partition retains its cursor", async () => {
+    const b = v2Sequencer(new MemoryObjectStore(), bunSqlite());
+    await b.commitBatch(entry("B", Array.from({ length: 12 }, (_, i) => put(String(i), { title: "B" }, ["team:b"]))));
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => b });
+    const page = await router.readDelta(1000, ["team:b", "team:a"], { partitionSeqs: { "team:a": 1000 }, limit: 5 });
+    expect(page.partitionSeqs).toEqual({ "team:a": 1000, "team:b": 5 });
+    expect(page.events.map(e => e.seq)).toEqual([1, 2, 3, 4, 5]);
+  });
+});
+
 describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served from them", () => {
   test("size-triggered consolidation writes the pack before the manifest swap and the WAL trim", async () => {
     const store = new MemoryObjectStore();
@@ -784,10 +908,12 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     expect(direct.events.map((e) => e.seq)).toEqual(Array.from({ length: 15 }, (_, i) => 121 + i));
     expect(direct.headSeq).toBe(135);
 
-    // A second client was offline through heavy churn: more delta bytes than the workspace itself.
-    for (let round = 0; round < 10; round++) {
+    // Repeated overwrites of five rows put more bytes in packs than in the compacted workspace.
+    // Use longer edits instead of hundreds of commits to exercise the byte cutoff.
+    const churn = (round: number, i: number) => `churn ${round}-${i} ${"z".repeat(1024)}`;
+    for (let round = 0; round < 3; round++) {
       await seq.commitBatch(
-        entry(uniqueTag("churn"), Array.from({ length: 60 }, (_, i) => patch(`i-${pad(i % 5)}`, { title: `churn ${round}-${i} ${"z".repeat(40)}` }))),
+        entry(uniqueTag("churn"), Array.from({ length: 20 }, (_, i) => patch(`i-${pad(i % 5)}`, { title: churn(round, i) }))),
       );
       await seq.flushL0ToR2();
     }
@@ -811,7 +937,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     // The re-bootstrap gives the stale client the current state.
     const reboot = await reader.readBootstrap("ws", ["team:a"], seq.readHotRows(["team:a"]));
     expect(reboot.rows).toHaveLength(120);
-    expect(reboot.rows.find((r) => r.key.id === "i-0004")!.row.fields.title).toMatchObject({ value: `churn 9-59 ${"z".repeat(40)}` });
+    expect(reboot.rows.find((r) => r.key.id === "i-0004")!.row.fields.title).toMatchObject({ value: churn(2, 19) });
   });
 
   test("a workspace consolidated before packs existed re-bootstraps clients behind its first pack", async () => {

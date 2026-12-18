@@ -25,6 +25,10 @@ import {
 } from "@syncbase/client";
 import { isSystemModel } from "./row-source.ts";
 
+// Only the local scope owner can attach this marker, never a wire mutation.
+export const streamChange = Symbol("streamChange");
+export type StreamMutation = PendingMutation & { [streamChange]?: { fields: string[]; streamId?: number } };
+
 export interface WriteHookContext {
   workspaceId: string;
   userId: string;
@@ -217,118 +221,52 @@ export async function planCommit(
     pendingKeys.clear();
     pendingIds.clear();
   };
-  // After the event is applied: effective sync groups, group transitions, record, hashes.
-  const finishEvent = ({ ev, allEventIds, prevRawRow, currentRow }: PendingEvent) => {
-    let opToApply = ev.op;
-    const seq = ev.seq;
-    if (scoped) {
-      ev.syncGroups = [...(ev.op.syncGroups ?? [])];
-      view.recordCommitted(ev, allEventIds);
-      committed.push(ev);
-      subHashesBySeq[seq] = [];
-      return;
-    }
-
-    // An expanded command's ops on other rows carry those rows' groups after the event, so the
-    // fan-out and the catch-up send each connection the ops on rows it may see and no others
-    // (RFC 0004 section 10.9; `eventForGroups`). The rows' groups do not change by it.
-    if (opToApply.op === "batch") {
-      const primary = opToApply;
-      let stamped = false;
-      const ops = primary.ops.map((o) => {
-        if ((o.model === primary.model && o.id === primary.id) || extractOpSyncGroups(o).length > 0) return o;
-        const groups = view.getRawRow(o.model, o.id)?.syncGroups ?? [];
-        if (groups.length === 0) return o;
-        stamped = true;
-        return withOpSyncGroups(o, groups);
-      });
-      if (stamped) {
-        opToApply = { ...primary, ops };
-        ev.op = opToApply;
-      }
-    }
-
-    // Attach the row's effective syncGroups onto the committed event so Fan-out and
-    // /sync/delta never leak Patch/Delete/CrdtUpdate ops that omitted syncGroups.
-    const updatedRaw = view.getRawRow(opToApply.model, opToApply.id);
-    const effectiveGroups =
-      updatedRaw && (updatedRaw.syncGroups.length > 0 || !isRowDeleted(updatedRaw))
-        ? [...updatedRaw.syncGroups]
-        : prevRawRow && prevRawRow.syncGroups.length > 0
-          ? [...prevRawRow.syncGroups]
-          : extractOpSyncGroups(opToApply);
-    if (effectiveGroups.length > 0) {
-      ev.syncGroups = effectiveGroups;
-    }
-
-    // Detect row sync-group transitions:
-    // (1) Removal: record removedSyncGroups so Fan-out and /sync/delta evict stale copies.
-    // (2) Addition: when an existing row becomes visible to new syncGroups, materialize
-    //     its full live scalar + CRDT state on ev.op so newly-authorized online clients
-    //     receive prior fields (like CRDT counters/docs) instead of a partial delta.
-    const prevGroups = prevRawRow?.syncGroups ?? [];
-    if (prevGroups.length > 0 || (currentRow && effectiveGroups.length > 0)) {
-      const nextGroupSet = new Set(effectiveGroups);
-      const removedFromGroups = prevGroups.filter((g) => !nextGroupSet.has(g));
-      if (removedFromGroups.length > 0 || !prevGroups.length) {
-        ev.removedSyncGroups = removedFromGroups;
-        evictionsBySeq[seq] = [
-          {
-            key: { model: opToApply.model, id: opToApply.id },
-            removedFromGroups,
-            keptGroups: effectiveGroups,
-          },
-        ];
-      }
-    }
-    if (
-      prevRawRow &&
-      updatedRaw &&
-      !isRowDeleted(updatedRaw) &&
-      (isRowDeleted(prevRawRow) ||
-        (prevGroups.length > 0 &&
-          (effectiveGroups.length === 0 ||
-            effectiveGroups.some((g) => !prevGroups.includes(g)))))
-    ) {
-      const materialized = buildFullRowSyncOp(
-        opToApply.model,
-        opToApply.id,
-        updatedRaw,
-        effectiveGroups,
-        // A put: a replica that never held the row keeps a patch of it incomplete and hidden
-        // (RFC 0004 section 10.9), so a row a command or patch moved into its groups never showed.
-        "put",
-      );
-      if (materialized) {
-        // A command's ops on other rows stay in the event next to the row's full state
-        // (they were dropped from the event and the log when the command moved its own row).
-        const own = opToApply;
-        const others = own.op === "batch" ? own.ops.filter((o) => !(o.model === own.model && o.id === own.id)) : [];
-        // A put with no groups preserves the old groups on replicas that already held the row.
-        if (prevGroups.length && !effectiveGroups.length) {
-          others.push({ op: "patch", model: own.model, id: own.id, fields: {}, syncGroups: [] });
+  // One transition per distinct row, even if several primitives touched it.
+  const finishEvent = ({ ev, allEventIds, rows }: PendingEvent) => {
+    const primary = ev.op;
+    const ops: MutationOp[] = [];
+    const hashes = new Set<number>();
+    ev.routes = [];
+    for (const { model, id, prev, primitives } of rows.values()) {
+      const raw = view.getRawRow(model, id);
+      const live = raw && !isRowDeleted(raw) ? raw : null;
+      const before = prev && !isRowDeleted(prev)
+        ? { groups: prev.syncGroups, hashes: computeRowSubHashes(ctx.schema, model, id, prev) } : null;
+      // A delete goes to the last live audience, even if the tombstone has no fields.
+      const groups = live?.syncGroups ?? before?.groups ?? raw?.syncGroups ?? extractOpSyncGroups(primitives[0]!);
+      const after = { groups, hashes: computeRowSubHashes(ctx.schema, model, id, live ?? prev) };
+      ev.routes.push({ model, id, before, after });
+      for (const h of before?.hashes ?? []) hashes.add(h);
+      for (const h of after.hashes) hashes.add(h);
+      const own = model === primary.model && id === primary.id;
+      if (own && groups.length) ev.syncGroups = groups;
+      if (before && groups.length) {
+        const removed = before.groups.filter(g => !groups.includes(g));
+        if (removed.length || !before.groups.length) {
+          if (own) ev.removedSyncGroups = removed;
+          (evictionsBySeq[ev.seq] ??= []).push({ key: { model, id }, removedFromGroups: removed, keptGroups: groups });
         }
-        opToApply =
-          others.length === 0
-            ? materialized
-            : {
-                op: "batch",
-                model: own.model,
-                id: own.id,
-                ops: [...(materialized.op === "batch" ? materialized.ops : [materialized]), ...others],
-                ...(effectiveGroups.length > 0 ? { syncGroups: [...effectiveGroups] } : {}),
-              };
-        ev.op = opToApply;
+      }
+      const gainedHash = before && after.hashes.some(h => !before.hashes.includes(h));
+      const gained = prev && (!before || (before.groups.length && (!groups.length || groups.some(g => !before.groups.includes(g)))));
+      if (!scoped && live && gainedHash && !gained) {
+        ev.routes.at(-1)!.full = buildFullRowSyncOp(model, id, live, groups, "put")!;
+      }
+      if (!scoped && live && gained) {
+        const full = buildFullRowSyncOp(model, id, live, groups, "put")!;
+        ops.push(...(full.op === "batch" ? full.ops : [full]));
+        // An empty group list on a put preserves the old groups.
+        if (!groups.length && prev.syncGroups.length) ops.push({ op: "patch", model, id, fields: {}, syncGroups: [] });
+      } else {
+        for (const op of primitives) ops.push(!own && groups.length && op.syncGroups === undefined ? withOpSyncGroups(op, groups) : op);
       }
     }
-
-    // The view advances its head, WAL, dedup map and dirty keys in one synchronous step.
+    if (!scoped) ev.op = primary.op !== "batch" && ops.length === 1 ? ops[0]! : {
+      op: "batch", model: primary.model, id: primary.id, ops, ...(ev.syncGroups ? { syncGroups: ev.syncGroups } : {}),
+    };
     view.recordCommitted(ev, allEventIds);
     committed.push(ev);
-
-    // Compute FNV-1a subscription hashes for Fan-out DO filtering (the live row: `getRow`'s).
-    const updatedRow = updatedRaw && !isRowDeleted(updatedRaw) ? updatedRaw : null;
-    subHashesBySeq[seq] = computeRowSubHashes(ctx.schema, opToApply.model, opToApply.id, updatedRow ?? currentRow, currentRow);
+    subHashesBySeq[ev.seq] = scoped ? [] : [...hashes];
   };
 
   for (const entry of entries) {
@@ -460,7 +398,8 @@ export async function planCommit(
         const loading = view.prefetchRows(mutationOpRowKeys(opToApply));
         if (loading) await loading;
       }
-      const prevRawRow = view.getRawRow(opToApply.model, opToApply.id);
+      const original = opToApply;
+      const prevRawRow = view.getRawRow(original.model, original.id);
       // The live row (`getRow`'s), from the one read.
       const currentRow = prevRawRow && !isRowDeleted(prevRawRow) ? prevRawRow : null;
 
@@ -644,7 +583,24 @@ export async function planCommit(
           : {}),
       };
 
-      pending.push({ ev, allEventIds, prevRawRow, currentRow });
+      const stream = (mut as StreamMutation)[streamChange];
+      if (scoped && stream) {
+        ev.fieldStreamFence = Object.fromEntries(stream.fields.map(field => [field,
+          { streamId: stream.streamId ?? seq, state: stream.streamId === undefined ? "open" : "closed" },
+        ]));
+      }
+      const rows: PendingEvent["rows"] = new Map();
+      for (const op of opToApply.op === "batch" ? opToApply.ops : [opToApply]) {
+        const { model, id } = op;
+        const k = JSON.stringify([model, id]);
+        const existing = rows.get(k);
+        if (existing) existing.primitives.push(op);
+        else {
+          const prev = model === original.model && id === original.id ? prevRawRow : view.getRawRow(model, id);
+          rows.set(k, { model, id, prev, primitives: [op] });
+        }
+      }
+      pending.push({ ev, allEventIds, rows });
       for (const k of mutationOpRowKeys(opToApply)) pendingKeys.add(`${k.model}\x1f${k.id}`);
       for (const cid of allEventIds) pendingIds.add(cid);
       // A batch reads other rows once applied; without `applyEvents` nothing waits.
@@ -660,8 +616,7 @@ export async function planCommit(
 interface PendingEvent {
   ev: CommittedEvent;
   allEventIds: string[];
-  prevRawRow: RowState | null;
-  currentRow: RowState | null;
+  rows: Map<string, RowKey & { prev: RowState | null; primitives: MutationOp[] }>;
 }
 
 /**

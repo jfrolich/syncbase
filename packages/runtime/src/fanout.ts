@@ -24,10 +24,11 @@ import {
   DocumentCrdtCoalescer,
 } from "./crdt-coalescer.ts";
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
-import { DeltaFold, eventForGroups } from "./pack.ts";
-import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
+import { DeltaFold } from "./pack.ts";
+import { streamChange, type StreamMutation, scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
 export interface SocketAttachment {
+  streamV2?: boolean;
   readOnly?: boolean;
   scopeAuthorized?: boolean;
   clientId: string;
@@ -47,6 +48,7 @@ export interface SocketAttachment {
 }
 
 export interface SequencerRpcClient {
+  getHeadSeq?(groups: string[]): Promise<import("@syncbase/client").SyncHead>;
   commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
   /**
    * Optional multi-user coalesced commit RPC. When implemented (e.g. by
@@ -135,7 +137,7 @@ interface BufferedWrite {
 class StreamPatchCoalescer {
   private admission = Promise.resolve();
   private disposed?: Error;
-  private readonly buckets = new Map<string, { write: BufferedWrite; timer: ReturnType<typeof setTimeout> }>();
+  private readonly buckets = new Map<string, { streamId: number; write: BufferedWrite; timer: ReturnType<typeof setTimeout> }>();
   private seq = 0;
 
   constructor(private options: StreamCoalescingOptions, private scope: NonNullable<WorkspaceFanoutOptions["scope"]>,
@@ -169,13 +171,26 @@ class StreamPatchCoalescer {
       this.emit(write);
       return;
     }
-    const key = JSON.stringify([op.model, op.id, write.userId]);
+    const key = JSON.stringify([op.model, op.id, write.userId, Object.keys(op.fields).sort()]);
     let bucket = this.buckets.get(key);
     if (!bucket) {
+      // Reserve the incarnation with a durable metadata patch in the same FIFO as the final write.
+      const fields = Object.keys(op.fields).sort();
+      const clientEventId = crypto.randomUUID();
+      const opening: StreamMutation = { ...mutation, clientEventId, coalescedClientEventIds: [],
+        op: { ...op, fields: {} }, [streamChange]: { fields } };
+      const result = await new Promise<ServerBatch>((resolve, reject) => this.emit({ ...write,
+        socket: undefined, mutations: [opening], httpWaiter: { eventIds: new Set([clientEventId]), resolve, reject } }));
+      if (this.disposed) throw this.disposed;
+      const streamId = result.events[0]?.seq;
+      if (!streamId) { this.emit(write); return; }
+      const closing: StreamMutation = { ...mutation, op: { ...op, fields: {} }, coalescedClientEventIds: [],
+        [streamChange]: { fields, streamId } };
       bucket = {
+        streamId,
         timer: setTimeout(() => this.drain(key), this.options.flushIntervalMs ?? 250),
         write: { ...write, httpWaiter: undefined, streamWaiters: [], ownersByEventId: new Map(),
-          mutations: [{ ...mutation, op: { ...op, fields: {} }, coalescedClientEventIds: [] }] },
+          mutations: [closing] },
       };
       this.buckets.set(key, bucket);
     }
@@ -187,8 +202,10 @@ class StreamPatchCoalescer {
       if (write.socket) bucket.write.ownersByEventId!.set(id, write.socket);
     }
     if (write.httpWaiter) bucket.write.streamWaiters!.push(write.httpWaiter);
-    this.relay({ scopeKey: this.scope.key, model: op.model, id: op.id, userId: write.userId, clientId,
-      fields: { ...merged.op.fields } as Record<string, string>, timestampMs: Date.now(), baseSeq: this.scope.head(), relaySeq: ++this.seq }, write.socket);
+    for (const [field, value] of Object.entries(op.fields)) {
+      this.relay({ scopeKey: this.scope.key, model: op.model, id: op.id, userId: write.userId, clientId,
+        field, value: value as string, timestampMs: Date.now(), streamId: bucket.streamId, streamSeq: ++this.seq }, write.socket);
+    }
     if (merged.coalescedClientEventIds!.length >= (this.options.maxBufferedPatches ?? 50)) this.drain(key);
   }
 
@@ -221,6 +238,8 @@ class StreamPatchCoalescer {
 
 interface HotTailStream {
   coveredFromSeq: number;
+  /** Last missing sequence. A live socket behind it must repair even if the next event is filtered. */
+  repairThrough?: number;
   headSeq: number;
   events: CommittedEvent[];
 }
@@ -423,6 +442,8 @@ export class WorkspaceFanout implements FanoutTarget {
     let msg:
       | {
           type: "hello";
+          capabilities?: string[];
+          ackId?: number;
           subscriptions?: number[];
           schemaVersion?: number;
           lastSeq?: number;
@@ -470,6 +491,7 @@ export class WorkspaceFanout implements FanoutTarget {
         att.subscriptions = clean;
       }
       if (msg.type === "hello") {
+        att.streamV2 = msg.capabilities?.includes("stream_v2");
         if (typeof msg.lastSeq === "number" && Number.isFinite(msg.lastSeq)) {
           att.lastSentSeq = msg.lastSeq;
         }
@@ -497,10 +519,27 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
       this.writeAttachment(ws, att);
+      if (msg.type === "hello" && (this._sequencer.getHeadSeq || this.scope)) {
+        try {
+          const head = this._sequencer.getHeadSeq ? await this._sequencer.getHeadSeq(att.syncGroups) : { headSeq: this.scope!.head() };
+          // A broadcast or subscribe can run while the owner RPC is outstanding.
+          const current = this.readAttachment(ws);
+          current.lastSentSeq = Math.max(current.lastSentSeq ?? 0, head.headSeq);
+          for (const [pid, n] of Object.entries(head.partitionSeqs ?? {})) {
+            const seqs = current.lastSentPartitionSeqs ??= {};
+            seqs[pid] = Math.max(seqs[pid] ?? 0, n);
+          }
+          this.writeAttachment(ws, current);
+          const payload = { type: "hello_ack", ...head, ackId: msg.ackId, capabilities: ["stream_v2"] };
+          ws.send(current.binary ? encodeWire(payload) : JSON.stringify(payload));
+        } catch {
+          ws.close(1012, "owner unavailable");
+        }
+      }
       // The set is in force for every event fanned out from now on: a client that fetches a
       // slice after this answer misses none of its events (RFC 0004 section 8.9).
       if (msg.type === "subscribe" && typeof msg.ackId === "number" && Number.isFinite(msg.ackId)) {
-        const payload = { type: "subscribed", ackId: msg.ackId };
+        const payload = { type: "subscribed", ackId: msg.ackId, capabilities: this._sequencer.getHeadSeq || this.scope ? ["hello_ack"] : [] };
         ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
       }
       return;
@@ -665,30 +704,38 @@ export class WorkspaceFanout implements FanoutTarget {
 
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
-      const allowedGroups = new Set(att.syncGroups);
-      const subSet = new Set(att.subscriptions);
-
-      // Each event as this connection may see it: a command's ops on rows of other groups
-      // go only where those rows are visible (`eventForGroups`, RFC 0004 section 10.9).
       const matching: CommittedEvent[] = [];
+      const evictedKeys: RowKey[] = [];
+      const folds = new Map<string, DeltaFold>();
       for (const ev of batch.events) {
         if (att.scopeAuthorized && this.scope) {
           const acl = this.scope.acl();
           if (!scopeAclAllows(acl, att.syncGroups)) continue;
           const syncGroups = acl.public ? [] : acl.syncGroups;
-          matching.push({ ...ev, syncGroups, op: stampScopeOp(ev.op, syncGroups) });
+          const { routes: _, ...event } = ev;
+          matching.push({ ...event, syncGroups, op: stampScopeOp(ev.op, syncGroups) });
           continue;
         }
-        const shown = att.allSyncGroups ? ev : eventForGroups(ev, allowedGroups);
-        if (!shown) continue;
-        if (subSet.size > 0) {
+        const pid = ev.partitionId ?? batch.partitionId ?? "";
+        let fold = folds.get(pid);
+        if (!fold) folds.set(pid, fold = new DeltaFold(att.allSyncGroups ? undefined : att.syncGroups, 0, att));
+        if (!ev.routes) {
+          const eviction = evictionsBySeq?.[ev.seq]?.[0];
           const hashes = eventSubHashes[ev.seq];
-          if (hashes && hashes.length > 0 && !hashes.some((h) => subSet.has(h))) continue;
-        }
-        matching.push(shown);
+          if (!eviction && att.subscriptions.length && hashes?.length && !hashes.some(h => att.subscriptions.includes(h))) continue;
+          fold.push(eviction ? { ...ev, removedSyncGroups: eviction.removedFromGroups } : ev);
+        } else fold.push(ev);
       }
-
-      if (matching.length > 0) {
+      for (const fold of folds.values()) {
+        matching.push(...fold.events);
+        evictedKeys.push(...fold.evictedKeys);
+      }
+      // A shard may miss a visible commit and then receive only filtered events.
+      // Deliver the gap on the first one: the bus won't repeat its prevSeq.
+      const missing = (batch.prevSeq ?? 0) > (att.lastSentSeq ?? 0) ||
+        (batch.prevPartitionSeqs && Object.entries(batch.prevPartitionSeqs).some(
+          ([pid, prev]) => prev > (att.lastSentPartitionSeqs?.[pid] ?? 0)));
+      if (matching.length || evictedKeys.length || missing) {
         const isPartitioned = Boolean(batch.partitionId || batch.partitionSeqs);
         let prevPartitionSeqs: PartitionCursorMap | undefined;
         if (isPartitioned) {
@@ -701,7 +748,8 @@ export class WorkspaceFanout implements FanoutTarget {
             for (const pid of Object.keys(batch.partitionSeqs)) touchedPids.add(pid);
           }
           for (const pid of touchedPids) {
-            prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, batch.prevPartitionSeqs?.[pid] ?? 0);
+            prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, batch.prevPartitionSeqs?.[pid] ?? 0,
+              this._hotStreams.get(pid)?.repairThrough ?? 0);
             const nextSeq = batch.partitionSeqs?.[pid] ?? batch.headSeq;
             nextMap[pid] = Math.max(nextMap[pid] ?? 0, nextSeq);
           }
@@ -709,12 +757,13 @@ export class WorkspaceFanout implements FanoutTarget {
         }
 
         // `batch.prevSeq`: the sender knows the stream skipped events before this batch.
-        const prevSeq = Math.max(att.lastSentSeq ?? 0, isPartitioned ? 0 : (batch.prevSeq ?? 0));
+        const prevSeq = Math.max(att.lastSentSeq ?? 0, batch.prevSeq ?? 0, this._hotStreams.get("")?.repairThrough ?? 0);
         att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
         this.writeAttachment(ws, att);
 
         const outBatch: ServerBatch = {
           events: matching,
+          ...(evictedKeys.length ? { evictedKeys } : {}),
           rejected: [],
           headSeq: batch.headSeq,
           ...(!isPartitioned ? { prevSeq } : {}),
@@ -741,39 +790,6 @@ export class WorkspaceFanout implements FanoutTarget {
           // A socket closing at the same moment must not stop the others hearing; it resyncs
           // when it reconnects.
           continue;
-        }
-      }
-
-      // Emit eviction frames for rows that moved out of this client's sync groups.
-      if (evictionsBySeq && !att.allSyncGroups) {
-        const evictedKeys: RowKey[] = [];
-        let maxEvictSeq = 0;
-        for (const ev of batch.events) {
-          const evictions = evictionsBySeq[ev.seq];
-          if (!evictions) continue;
-          for (const item of evictions) {
-            const hadAccess = !item.removedFromGroups.length || item.removedFromGroups.some((g) => allowedGroups.has(g));
-            const stillHasAccess =
-              item.keptGroups.length === 0 ||
-              item.keptGroups.some((g) => allowedGroups.has(g));
-            if (hadAccess && !stillHasAccess) {
-              evictedKeys.push(item.key);
-              if (ev.seq > maxEvictSeq) maxEvictSeq = ev.seq;
-            }
-          }
-        }
-        if (evictedKeys.length > 0) {
-          const payload = {
-            type: "evict",
-            keys: evictedKeys,
-            seq: maxEvictSeq || batch.headSeq,
-            headSeq: batch.headSeq,
-          };
-          try {
-            ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
-          } catch {
-            // Closing: it resyncs when it reconnects.
-          }
         }
       }
     }
@@ -884,7 +900,7 @@ export class WorkspaceFanout implements FanoutTarget {
     const msg = { type: "streamRelay", frame };
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
-      if (ws !== sender && att.scopeAuthorized && this.scope && scopeAclAllows(this.scope.acl(), att.syncGroups)) {
+      if (ws !== sender && att.streamV2 && att.scopeAuthorized && this.scope && scopeAclAllows(this.scope.acl(), att.syncGroups)) {
         try { ws.send(att.binary ? encodeWire(msg) : JSON.stringify(msg)); } catch { /* disconnected */ }
       }
     }
@@ -935,50 +951,35 @@ export class WorkspaceFanout implements FanoutTarget {
   readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options: import("@syncbase/client").DeltaOptions = {},
   ): FanoutDeltaLookupResult {
-    if (this._hotTailMaxEvents === 0 || this._hotStreams.size === 0) {
+    if (options.through || this._hotTailMaxEvents === 0 || this._hotStreams.size === 0) {
       return { hit: false };
     }
 
-    // Use the same visibility and eviction rules as catch-up from the WAL and packs.
-    const cursors = Object.entries(options?.partitionSeqs ?? {});
-    const partitionSeqs: PartitionCursorMap | undefined = cursors.length ? {} : undefined;
-    if (!cursors.length) cursors.push(["", afterSeq]);
-    const matching: CommittedEvent[] = [];
+    const partitionSeqs = options.partitionSeqs && { ...options.partitionSeqs };
+    const events: CommittedEvent[] = [];
     const evictedKeys: RowKey[] = [];
-    let headSeq = 0;
-    const limit = options?.limit ?? 0;
+    let headSeq = afterSeq;
     let hasMore = false;
-    for (const [pid, cursor] of cursors) {
+    for (const [pid, cursor] of Object.entries(partitionSeqs ?? { "": afterSeq })) {
       const stream = this._hotStreams.get(pid);
-      if (!stream || cursor < stream.coveredFromSeq) return { hit: false };
-      if (partitionSeqs) partitionSeqs[pid] = stream.headSeq;
-      headSeq = Math.max(headSeq, stream.headSeq);
-      const fold = new DeltaFold(syncGroups, cursor);
+      if (!stream || cursor < stream.coveredFromSeq || cursor > stream.headSeq) return { hit: false };
+      if (options.limit && events.length >= options.limit) { hasMore = true; break; }
+      const fold = new DeltaFold(syncGroups, cursor, { subscriptions: options.subscriptions,
+        limit: options.limit ? options.limit - events.length : undefined });
       for (const ev of stream.events) {
-        if (ev.seq <= cursor) continue;
-        if (!partitionSeqs && limit > 0 && fold.events.length === limit) {
-          hasMore = true;
-          break;
-        }
+        if (fold.full) break;
         fold.push(ev);
       }
-      for (const ev of fold.events) matching.push(ev);
-      for (const key of fold.evictedKeys) evictedKeys.push(key);
+      if (fold.legacy) return { hit: false };
+      events.push(...fold.events);
+      evictedKeys.push(...fold.evictedKeys);
+      headSeq = fold.lastSeq;
+      if (partitionSeqs) partitionSeqs[pid] = headSeq;
+      if (headSeq < stream.headSeq) { hasMore = true; break; }
     }
-
-    let events = matching;
-    if (partitionSeqs && limit > 0 && matching.length > limit) {
-      hasMore = true;
-      events = matching.slice(0, limit);
-      Object.assign(partitionSeqs, options!.partitionSeqs);
-      for (const ev of events) partitionSeqs[ev.partitionId!] = ev.seq;
-      headSeq = Math.max(...Object.values(partitionSeqs));
-    } else if (!partitionSeqs && hasMore && events.length > 0) {
-      headSeq = events.at(-1)!.seq;
-    }
-
+    if (partitionSeqs) headSeq = Math.max(0, ...Object.values(partitionSeqs));
     return {
       hit: true,
       batch: {
@@ -1043,6 +1044,12 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   private async recordHotTail(batch: ServerBatch): Promise<void> {
+    // A mirror cannot confirm a speculative prefix. Repair from the owner instead.
+    if (batch.durableSeq !== undefined && batch.durableSeq < batch.headSeq) {
+      this._hotStreams.clear();
+      this._hotRowMirrorWarm = false;
+      return;
+    }
     if (this._hotTailMaxEvents > 0) {
       const grouped = new Map<string, CommittedEvent[]>();
       for (const ev of batch.events) {
@@ -1072,6 +1079,11 @@ export class WorkspaceFanout implements FanoutTarget {
           this._hotStreams.set(pid, stream);
         }
         for (const ev of events) {
+          if (ev.seq > stream.headSeq + 1) {
+            stream.events.length = 0;
+            stream.coveredFromSeq = ev.seq - 1;
+            stream.repairThrough = ev.seq - 1;
+          }
           if (ev.seq > stream.headSeq) {
             stream.events.push(ev);
             stream.headSeq = ev.seq;
@@ -1080,6 +1092,9 @@ export class WorkspaceFanout implements FanoutTarget {
         const batchHead =
           (pid && batch.partitionSeqs?.[pid]) || (pid === (batch.partitionId ?? "") ? batch.headSeq : 0);
         if (batchHead > stream.headSeq) {
+          stream.events.length = 0;
+          stream.coveredFromSeq = batchHead;
+          stream.repairThrough = batchHead;
           stream.headSeq = batchHead;
         }
         if (stream.events.length > this._hotTailMaxEvents) {
@@ -1096,7 +1111,7 @@ export class WorkspaceFanout implements FanoutTarget {
     if (this._hotRowSchema && batch.events.length > 0) {
       const engine = await (this._hotRowEngine ??= this.openHotRowEngine(this._hotRowSchema));
       await engine.applyServerBatch(batch);
-      this._hotRowMirrorWarm = true;
+      this._hotRowMirrorWarm = !Array.from(this._hotStreams.values()).some(s => s.repairThrough !== undefined);
     }
   }
 
@@ -1372,7 +1387,7 @@ export class WorkspaceFanout implements FanoutTarget {
       );
       const matchedRejected = res.rejected.filter((r) => w.eventIds.has(r.clientEventId));
       w.resolve({
-        events: matchedEvents,
+        events: matchedEvents.map(({ routes: _, ...ev }) => ev),
         rejected: matchedRejected,
         ...(res.ackedClientEventIds && { ackedClientEventIds: res.ackedClientEventIds.filter(id => w.eventIds.has(id)) }),
         headSeq: res.headSeq,

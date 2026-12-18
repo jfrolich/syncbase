@@ -124,6 +124,10 @@ fn write_row(out: &mut String, row: &RowState) {
     }
     out.push_str("],\"updatedSeq\":");
     write_number(out, row.updated_seq as f64);
+    if !row.field_stream_fence.is_empty() {
+        out.push_str(",\"fieldStreamFence\":");
+        write_wire(out, &row.field_stream_fence);
+    }
     out.push('}');
 }
 

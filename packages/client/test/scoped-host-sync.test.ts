@@ -98,6 +98,36 @@ test("a watched collection settles empty without suspending again after revocati
   host.host.dispose();
 });
 
+test("a durable close before any relay survives restart and a delayed close cannot retire a newer stream", async () => {
+  const root = memoryOpfs();
+  const first = await setup(root);
+  first.store.attachScope(key);
+  await first.wait("live");
+  const m = (await first.store.load(Message, "m"))!;
+  const fence = (streamId: number, state: "open" | "closed") => ({ text: { streamId, state } });
+  first.scope.commit([{ fieldStreamFence: fence(1, "closed"), op: { op: "patch", ...row, fields: { text: "final" } } }]);
+  await first.settle();
+  first.stream(99, "late");
+  await first.settle();
+  expect(m.text).toBe("final");
+  first.host.host.dispose();
+  const next = await setup(root, 2, 1, first.scope);
+  next.store.attachScope(key);
+  await next.wait("live");
+  const reopened = (await next.store.load(Message, "m"))!;
+  next.stream(100, "still late");
+  await next.settle();
+  expect(reopened.text).toBe("final");
+  next.scope.commit([{ fieldStreamFence: fence(2, "open"), op: { op: "patch", ...row, fields: {} } }]);
+  next.stream(1, "new", 2);
+  await next.settle();
+  expect(reopened.text).toBe("new");
+  next.scope.commit([{ fieldStreamFence: fence(1, "closed"), op: { op: "patch", ...row, fields: { text: "old" } } }]);
+  await next.settle();
+  expect(reopened.text).toBe("new");
+  next.host.host.dispose();
+});
+
 test("stream values ignore stale frames, yield to optimistic edits and clear on confirmation or detach", async () => {
   const { store, scope, stream, host, wait, settle } = await setup();
   const detach = store.attachScope(key);
@@ -106,7 +136,7 @@ test("stream values ignore stale frames, yield to optimistic edits and clear on 
   stream(2, "two"); stream(1, "one");
   await settle();
   expect(message.text).toBe("two");
-  scope.commit([{ op: { op: "patch", ...row, fields: { text: "durable" } } }]);
+  scope.commit([{ fieldStreamFence: { text: { streamId: 1, state: "closed" } }, op: { op: "patch", ...row, fields: { text: "durable" } } }]);
   await settle();
   expect(message.text).toBe("durable");
   stream(3, "discard");

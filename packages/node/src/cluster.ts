@@ -1090,7 +1090,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     };
     entry.fanout = new WorkspaceFanout(
       { storage: { sql: { exec: () => ({ toArray: () => [] }) } } },
-      { commitBatch: (p) => commit(entry, [p]), commitMultiUserBatch: (entries) => commit(entry, entries) },
+      { getHeadSeq: async () => {
+        const headSeq = await attach(entry);
+        if (headSeq === undefined) throw new Error("owner unavailable");
+        return { headSeq };
+      }, commitBatch: (p) => commit(entry, [p]), commitMultiUserBatch: (entries) => commit(entry, entries) },
       {
         // The mirror would serve events the owner may still take back.
         hotTailMaxEvents: 0,
@@ -1456,7 +1460,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   }
 
   /** Make sure this replica either owns `local` or is on its owner's fan-out bus. */
-  async function attach(local: LocalWorkspace): Promise<void> {
+  async function attach(local: LocalWorkspace): Promise<number | undefined> {
     let followHint = false;
     let hintUsed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -1473,8 +1477,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         try {
           const owned = await activate(local, target.epoch);
           // Events committed between a client's bootstrap and its socket being accepted.
-          local.fanout.announceHead(owned.sequencer.visibleHeadSeq);
-          return;
+          local.fanout.announceHead(owned.sequencer.durableSeq);
+          return owned.sequencer.durableSeq;
         } catch {
           continue;
         }
@@ -1495,7 +1499,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           hintOwner(local.workspaceKey, target.ownerUrl);
           // Whatever the owner committed before this replica was on its bus was never pushed here.
           local.fanout.announceHead(body.headSeq);
-          return;
+          return body.headSeq;
         }
         const hinted =
           res.status === 409 && !hintUsed ? usableHint(await res.text().catch(() => ""), target.ownerUrl) : null;
@@ -1906,7 +1910,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       const existing = owned.shards.get(shardUrl);
       if (existing) existing.at = Date.now();
       else owned.shards.set(shardUrl, { at: Date.now(), remove: bus.registerShard(body.workspaceKey, shardUrl) });
-      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, headSeq: owned.sequencer.visibleHeadSeq, acl: owned.room?.acl });
+      return json({ ok: true, owner: `${nodeId}#${owned.epoch}`, headSeq: owned.sequencer.durableSeq, acl: owned.room?.acl });
     }
     return json({ error: "not-found" }, 404);
   }

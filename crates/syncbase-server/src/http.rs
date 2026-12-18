@@ -437,7 +437,24 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             };
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
             let limit = num("limit").unwrap_or(0.0);
-            delta(&ws, after, limit, &user.sync_groups)
+            let subscriptions = param(&query, "subscriptions")
+                .unwrap_or("")
+                .trim_matches(['[', ']'])
+                .split(',')
+                .filter(|h| !h.is_empty())
+                .map(|h| h.trim().parse::<u32>())
+                .collect::<Result<_, _>>();
+            let through = param(&query, "through")
+                .map(|text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .and_then(|v| v.get("headSeq")?.as_u64())
+                        .ok_or_else(|| bad("invalid through"))
+                })
+                .unwrap_or(Ok(u64::MAX));
+            subscriptions
+                .map_err(|_| bad("invalid subscriptions"))
+                .and_then(|subs| delta_for(&ws, after, limit, &user.sync_groups, &subs, through?))
                 .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
         }
         "/sync/bootstrap" if get || post => {
@@ -652,11 +669,28 @@ pub fn read(
 }
 
 pub fn delta(ws: &Workspace, after: f64, limit: f64, groups: &[String]) -> Result<Delta, Failure> {
+    delta_for(ws, after, limit, groups, &Default::default(), u64::MAX)
+}
+
+pub(crate) fn delta_for(
+    ws: &Workspace,
+    after: f64,
+    limit: f64,
+    groups: &[String],
+    subscriptions: &std::collections::HashSet<u32>,
+    through: u64,
+) -> Result<Delta, Failure> {
     if !after.is_finite() || after < 0.0 {
         return Err(bad("lastSeq must be a non-negative number"));
     }
-    ws.delta(after as u64, groups, limit.max(0.0) as usize)
-        .map_err(failure)
+    ws.delta_for(
+        after as u64,
+        groups,
+        limit.max(0.0) as usize,
+        subscriptions,
+        through,
+    )
+    .map_err(failure)
 }
 
 /// The rows of `models` (else of the instant models) the caller sees.

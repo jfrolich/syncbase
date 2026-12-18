@@ -561,24 +561,28 @@ export class HostCache implements RowSource {
 
   private readonly _streamOverlay = new Map<string, Map<string, StreamRelayFrame>>();
 
+  private streamOpen(frame: StreamRelayFrame) {
+    const row = this.client.row(frame.model, frame.id, "__confirmed") ?? this.client.row(frame.model, frame.id);
+    const fence = row?.fieldStreamFence?.[frame.field];
+    return fence?.state === "open" && fence.streamId === frame.streamId;
+  }
+
   streamRelay(frame: StreamRelayFrame) {
+    if (!this.streamOpen(frame)) return;
     const key = viewKey(undefined, frame.model, frame.id);
     let fields = this._streamOverlay.get(key);
     if (!fields) this._streamOverlay.set(key, fields = new Map());
-    let changed = false;
-    for (const name of Object.keys(frame.fields)) {
-      if ((fields.get(name)?.relaySeq ?? -1) >= frame.relaySeq) continue;
-      fields.set(name, frame);
-      changed = true;
-    }
-    if (changed) this.rehydrate(undefined, frame.model, frame.id, true);
+    const prior = fields.get(frame.field);
+    if (prior?.streamId === frame.streamId && prior.streamSeq >= frame.streamSeq) return;
+    fields.set(frame.field, frame);
+    this.rehydrate(undefined, frame.model, frame.id, true);
   }
 
   clearStream(scopeKey: string, rows?: RowKey[], seq = Infinity) {
     for (const [key, fields] of this._streamOverlay) {
       let changed: RowKey | undefined;
       for (const [name, f] of fields) {
-        if (scopeKey !== f.scopeKey || seq <= f.baseSeq || (rows && !rows.some(r => r.model === f.model && r.id === f.id))) continue;
+        if (scopeKey !== f.scopeKey || (rows && (!rows.some(r => r.model === f.model && r.id === f.id) || this.streamOpen(f)))) continue;
         fields.delete(name);
         changed = f;
       }
@@ -596,7 +600,7 @@ export class HostCache implements RowSource {
       base = { ...base, fields: { ...base.fields } };
       for (const [name, f] of stream) {
         const local = [...this._sent.values()].some(({ op, overlay }) => !overlay && op.model === model && op.id === id && "fields" in op && Object.hasOwn(op.fields, name));
-        if (!local) base.fields[name] = { kind: "scalar", value: f.fields[name]!, seq: f.baseSeq };
+        if (!local && this.streamOpen(f)) base.fields[name] = { kind: "scalar", value: f.value, seq: base.updatedSeq };
       }
     }
     const ps = this._patchByKey.get(key);

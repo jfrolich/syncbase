@@ -182,13 +182,14 @@ export function modelPartitionResolver(
  * `WorkspaceSequencer` or an RPC client stub talking to a remote Partition Sequencer DO).
  */
 export interface PartitionSequencerTarget {
+  getHeadSeq?(): Promise<{ headSeq: number }>;
   readonly partitionId?: string;
   commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
   commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
   readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number },
+    options?: import("@syncbase/client").DeltaOptions,
   ): Promise<ServerBatch>;
   readHotRows(
     syncGroups: string[],
@@ -340,69 +341,47 @@ export class PartitionedWorkspaceSequencer {
     };
   }
 
-  /**
-   * Fan out delta catchup across all partitions visible to the user in parallel,
-   * using each partition's individual cursor from `options.partitionSeqs`.
-   */
+  async getHeadSeq(groups: string[]) {
+    const partitionSeqs = Object.fromEntries(await Promise.all(this.resolver.partitionsForUser(groups).map(async pid => {
+      const target = this.getPartition(pid);
+      if (!target.getHeadSeq) throw new Error("owner unavailable");
+      return [pid, (await target.getHeadSeq()).headSeq] as const;
+    })));
+    return { headSeq: Math.max(0, ...Object.values(partitionSeqs)), partitionSeqs };
+  }
+
+  // Give each reader only the remaining budget. A filtered page cannot be sliced a second
+  // time: it no longer says at which sequence each eviction happened.
   async readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options: import("@syncbase/client").DeltaOptions = {},
   ): Promise<ServerBatch> {
-    const partitionSet = new Set<string>(this.resolver.partitionsForUser(syncGroups));
-    if (options?.partitionSeqs) {
-      for (const pid of Object.keys(options.partitionSeqs)) {
-        partitionSet.add(pid);
-      }
-    }
-    const partitions = Array.from(partitionSet);
-
-    const perPartition = await Promise.all(
-      partitions.map(async (pid) => {
-        const target = this.getPartition(pid);
-        const cursor = options?.partitionSeqs?.[pid] ?? afterSeq;
-        const batch = await target.readDelta(cursor, syncGroups, { limit: options?.limit });
-        return { pid, batch };
-      }),
-    );
-
+    const partitions = [...new Set(this.resolver.partitionsForUser(syncGroups))];
+    const partitionSeqs = Object.fromEntries(partitions.map(pid => [pid, options.partitionSeqs ? options.partitionSeqs[pid] ?? 0 : afterSeq]));
     const events: CommittedEvent[] = [];
-    const partitionSeqs: PartitionCursorMap = {};
-    const rebootstrapPartitions: string[] = [];
     const evictedKeys: RowKey[] = [];
-    let maxHeadSeq = 0;
+    const behind: string[] = [];
     let hasMore = false;
-
-    for (const { pid, batch } of perPartition) {
-      const pHead = batch.partitionSeqs?.[pid] ?? batch.headSeq;
-      partitionSeqs[pid] = pHead;
-      if (pHead > maxHeadSeq) maxHeadSeq = pHead;
-      if (batch.rebootstrapRequired) {
-        rebootstrapPartitions.push(pid);
-      }
-      if (batch.hasMore) hasMore = true;
-      for (const key of batch.evictedKeys ?? []) evictedKeys.push(key);
-      for (const ev of batch.events) {
-        events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
-      }
+    for (const pid of partitions) {
+      const cursor = partitionSeqs[pid]!;
+      const end = options.through?.partitionSeqs?.[pid];
+      if (options.through?.partitionSeqs && end === undefined) continue;
+      if (end !== undefined && end <= cursor) continue;
+      if (options.limit && events.length >= options.limit) { hasMore = true; break; }
+      const batch = await this.getPartition(pid).readDelta(cursor, syncGroups, {
+        limit: options.limit ? options.limit - events.length : undefined,
+        subscriptions: options.subscriptions, through: end === undefined ? undefined : { headSeq: end },
+      });
+      if (batch.rebootstrapRequired) { behind.push(pid); continue; }
+      partitionSeqs[pid] = batch.partitionSeqs?.[pid] ?? batch.headSeq;
+      for (const ev of batch.events) events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
+      evictedKeys.push(...batch.evictedKeys ?? []);
+      if (batch.hasMore) { hasMore = true; break; }
     }
-
-    const limit = options?.limit ?? 0;
-    if (limit > 0 && events.length > limit) {
-      hasMore = true;
-      events.length = limit;
-    }
-
-    return {
-      events,
-      rejected: [],
-      headSeq: maxHeadSeq,
-      partitionSeqs,
-      rebootstrapRequired: rebootstrapPartitions.length > 0,
-      ...(rebootstrapPartitions.length > 0 ? { rebootstrapPartitions } : {}),
-      ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
-      hasMore,
-    };
+    return { events, rejected: [], partitionSeqs, headSeq: Math.max(0, ...Object.values(partitionSeqs)), hasMore,
+      rebootstrapRequired: !!behind.length, ...(behind.length ? { rebootstrapPartitions: behind } : {}),
+      ...(evictedKeys.length ? { evictedKeys } : {}) };
   }
 
   /**

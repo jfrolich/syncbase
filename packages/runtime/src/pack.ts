@@ -58,6 +58,7 @@ function packCrc32(bytes: Uint8Array): number {
 }
 
 export interface PackBlockIndexEntry {
+  routed?: boolean;
   firstSeq: number;
   lastSeq: number;
   offset: number;
@@ -212,6 +213,11 @@ export function encodeDeltaPack(
     const groups = new Set<string>();
     let unskippable = false;
     for (const ev of current) {
+      for (const { before, after } of ev.routes ?? []) {
+        if (before?.groups.length === 0 || !after.groups.length) unskippable = true;
+        for (const g of before?.groups ?? []) groups.add(g);
+        for (const g of after.groups) groups.add(g);
+      }
       // A command's ops on other rows are visible by those rows' groups (`eventForGroups`).
       const op = ev.op;
       const others = op.op === "batch" ? op.ops.filter((o) => o.model !== op.model || o.id !== op.id).map(extractOpSyncGroups) : [];
@@ -224,6 +230,7 @@ export function encodeDeltaPack(
       for (const g of ev.removedSyncGroups ?? []) groups.add(g);
     }
     blocks.push({
+      routed: current.every(e => e.routes !== undefined),
       firstSeq: current[0]!.seq,
       lastSeq: current[current.length - 1]!.seq,
       offset,
@@ -306,6 +313,9 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
  * Seqs at or below the last one pushed are skipped, which dedups overlapping packs.
  */
 export class DeltaFold {
+  legacy = false;
+  private readonly subscriptions: Set<number>;
+  private readonly limit: number;
   readonly events: CommittedEvent[] = [];
   private readonly _allowed: Set<string>;
   private readonly _evicted = new Map<string, RowKey>();
@@ -313,7 +323,9 @@ export class DeltaFold {
 
   private readonly _unfiltered: boolean;
 
-  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0) {
+  constructor(syncGroups: Iterable<string> | undefined, afterSeq = 0, options?: { limit?: number; subscriptions?: number[] }) {
+    this.subscriptions = new Set(options?.subscriptions);
+    this.limit = options?.limit ?? 0;
     this._unfiltered = syncGroups === undefined;
     this._allowed = new Set(syncGroups);
     this._lastSeq = afterSeq;
@@ -328,10 +340,51 @@ export class DeltaFold {
     return Array.from(this._evicted.values());
   }
 
+  get full(): boolean {
+    return this.limit > 0 && this.events.length >= this.limit;
+  }
+
+  private sees(route: { groups: string[]; hashes: number[] }): boolean {
+    return (this._unfiltered || !route.groups.length || route.groups.some(g => this._allowed.has(g))) &&
+      (!this.subscriptions.size || route.hashes.some(h => this.subscriptions.has(h)));
+  }
+
   /** Returns false when the event was skipped as already seen. */
   push(ev: CommittedEvent): boolean {
-    if (ev.seq <= this._lastSeq) return false;
+    if (ev.seq <= this._lastSeq || this.full) return false;
     this._lastSeq = ev.seq;
+    if (ev.routes) {
+      const { routes, removedSyncGroups: _, syncGroups, op, ...rest } = ev;
+      const visible = new Set<string>();
+      const gains = new Map<string, CommittedEvent["op"]>();
+      const primaryVisibleKey = JSON.stringify([op.model, op.id]);
+      for (const { model, id, before, after, full } of routes) {
+        const key = JSON.stringify([model, id]);
+        if (this.sees(after)) {
+          visible.add(key);
+          if (full && (!before || !this.sees(before))) gains.set(key, full);
+          this._evicted.delete(key);
+        } else if (before && this.sees(before)) this._evicted.set(key, { model, id });
+      }
+      const primaryVisible = visible.has(primaryVisibleKey);
+      const shown = (k: RowKey) => visible.has(JSON.stringify([k.model, k.id]));
+      const ops = (op.op === "batch" ? op.ops : [op]).flatMap(inner => {
+        if (!shown(inner)) return [];
+        const key = JSON.stringify([inner.model, inner.id]);
+        const full = gains.get(key);
+        if (!full) return [inner];
+        visible.delete(key);
+        return full.op === "batch" ? full.ops : [full];
+      });
+      if (ops.length) {
+        const groups = primaryVisible && syncGroups ? { syncGroups } : {};
+        const filtered = op.op !== "batch" && ops.length === 1 ? ops[0]! :
+          { op: "batch" as const, model: op.model, id: op.id, ops, ...groups };
+        this.events.push({ ...rest, ...groups, op: filtered });
+      }
+      return true;
+    }
+    this.legacy = true;
     if (this._unfiltered) {
       this.events.push(ev);
       return true;
@@ -435,6 +488,8 @@ export async function foldPackEvents(
   const footer = await readPackFooter(store, key, options.cache);
   const allowed = new Set(syncGroups);
   const afterSeq = fold.lastSeq;
+  // Old block indexes may omit a secondary row's removed groups, even if we skip the block.
+  if (footer.blocks.some(b => b.lastSeq > afterSeq && !b.routed)) fold.legacy = true;
   const upToSeq = options.upToSeq ?? Number.MAX_SAFE_INTEGER;
   const wanted = footer.blocks.filter(
     (b) =>
@@ -596,6 +651,8 @@ export async function catchUpFromPacks(
     afterSeq: number;
     flushedSeq: number;
     syncGroups: readonly string[] | undefined;
+    subscriptions?: number[];
+    limit?: number;
     walBytes?: number;
     visibleSegmentBytes: number;
     factor?: number;
@@ -625,9 +682,10 @@ export async function catchUpFromPacks(
     ) {
       return { status: "rebootstrap", reason: "cutoff", packBytes: selectedBytes };
     }
-    const fold = new DeltaFold(params.syncGroups, params.afterSeq);
+    const fold = new DeltaFold(params.syncGroups, params.afterSeq, params);
     try {
       for (const pack of selected) {
+        if (fold.full) break;
         if (pack.lastSeq <= fold.lastSeq) continue;
         await foldPackEvents(store, pack.key, fold, params.syncGroups, {
           cache: params.cache,

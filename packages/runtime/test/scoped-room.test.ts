@@ -126,10 +126,12 @@ test("stream relays immediately; a scalar barrier flushes one FIFO event with ev
   const ws = { send: (msg: unknown) => { messages.push(String(msg)); }, close() {},
     serializeAttachment(a: unknown) { att = a; }, deserializeAttachment: () => att };
   await room.acceptClient(ws, { clientId: "observer", userId: "b", syncGroups: acl.syncGroups, subscriptions: [] });
+  await room.onWebSocketMessage(ws, JSON.stringify({ type: "hello", capabilities: ["stream_v2"], subscriptions: [], lastSeq: 0 }));
   const burst = Array.from({ length: 50 }, (_, i) => patch(id, { title: String(i) }));
   const batch = await room.submitMutations(entry("burst", [create, ...burst, patch(id, { votes: 1 })]));
   expect(messages.filter(m => m.includes("streamRelay"))).toHaveLength(50);
-  expect(batch.events.map(e => e.seq)).toEqual([1, 2, 3]);
+  expect(batch.events.map(e => e.seq)).toEqual([1, 3, 4]);
+  expect(batch.events[1]?.fieldStreamFence).toEqual({ title: { streamId: 2, state: "closed" } });
   expect(batch.events[1]?.op).toMatchObject({ fields: { title: "49" } });
   expect(new Set(batch.events[1]?.coalescedClientEventIds).size).toBe(50);
   // A retry of an earlier token gets an ack, never a preview over the newer confirmed text.
@@ -137,6 +139,8 @@ test("stream relays immediately; a scalar barrier flushes one FIFO event with ev
   retry.mutations.shift();
   for (const cold of [false, true]) {
     if (cold) await room.flushL0ToR2();
+    const row = await room.sequencer.getAuthoritativeRow("Issue", id);
+    expect(row?.fieldStreamFence).toEqual({ title: { streamId: 2, state: "closed" } });
     expect(await room.submitMutations(retry)).toMatchObject({ events: [], ackedClientEventIds: ["burst-1"] });
     expect(messages.filter(m => m.includes("streamRelay"))).toHaveLength(50);
   }

@@ -61,6 +61,7 @@ fn row(i: usize) -> (RowKey, RowState) {
         sync_groups_seq: 1,
         incomplete: false,
         partition: None,
+        field_stream_fence: Default::default(),
     };
     (RowKey::new("Issue", format!("i{i:05}")), state)
 }

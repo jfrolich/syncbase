@@ -17,9 +17,9 @@
 //!   (`{ spec, syncGroups?, analyze? }`) are answered `result { id, result }`
 //!   (what the HTTP endpoint answers) or `error { id, error, status }`
 //!
-//! Server to client: `delta { batch }` for every commit group with events
-//! the connection sees (its sync groups, and its subscription hashes when it
-//! has any), `evict { keys, seq, headSeq }` for rows that left its groups,
+//! Server to client: `hello_ack { headSeq, capabilities }` after installing
+//! subscriptions, `delta { batch }` with visible events and `evictedKeys`
+//! together for each commit group that changes the connection's view,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
 //! closes), `upgrade_required` (then close 4426). A connection that falls
 //! behind the live stream gets an empty batch whose `prevSeq` is the head:
@@ -37,7 +37,7 @@ use hyper::header::HeaderValue;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use syncbase_core::{decode_wire, is_syncbase_binary, RowKey, WireValue};
+use syncbase_core::{decode_wire, is_syncbase_binary, WireValue};
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -49,7 +49,7 @@ use crate::auth::User;
 use crate::emit::{self, Emit};
 use crate::http::{self, respond};
 use crate::value::{self, Batch};
-use crate::workspace::{has, sees, Published, Workspace};
+use crate::workspace::{filter_prefix, has, Published, Workspace};
 
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
@@ -400,6 +400,21 @@ fn on_message(
                         "upgrade_required",
                     );
                 }
+                let head = ws.durable_head();
+                c.last_sent = c.last_sent.max(head);
+                let mut fields = vec![
+                    ("headSeq".into(), WireValue::number(head as f64)),
+                    (
+                        "capabilities".into(),
+                        WireValue::Array(vec![WireValue::String(
+                            "unsupported_command_host".into(),
+                        )]),
+                    ),
+                ];
+                if let Some(id) = msg.get("ackId") {
+                    fields.push(("ackId".into(), id.clone()));
+                }
+                return sent(message(binary, "hello_ack", fields));
             }
             Step::Send(ack(c))
         }
@@ -511,7 +526,14 @@ fn on_message(
         "delta" => {
             let num = |k: &str| msg.get(k).and_then(WireValue::as_f64);
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
-            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups);
+            let result = http::delta_for(
+                ws,
+                after,
+                num("limit").unwrap_or(0.0),
+                groups,
+                &c.subscriptions,
+                u64::MAX,
+            );
             sent(match (result, id) {
                 (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
                 (Ok(d), None) => frame(binary, |e| {
@@ -551,60 +573,25 @@ impl Conn {
                 },
             )];
         }
-        let groups = &self.user.sync_groups;
-        let matching: Vec<_> = p
-            .records
-            .iter()
-            .filter(|r| {
-                sees(groups, r.visible_groups())
-                    && (self.subscriptions.is_empty()
-                        || r.sub_hashes.is_empty()
-                        || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h)))
-            })
-            .cloned()
-            .collect();
-        let mut out = Vec::new();
-        if !matching.is_empty() {
-            let prev = self.last_sent;
-            self.last_sent = prev.max(p.head_seq);
-            out.push(batch_frame(
-                self.binary,
-                &Batch {
-                    prev_seq: Some(prev),
-                    ..Batch::new(&matching, p.head_seq)
-                },
-            ));
+        let delta = filter_prefix(
+            &p.records,
+            p.head_seq,
+            &self.user.sync_groups,
+            &self.subscriptions,
+            0,
+        );
+        if delta.events.is_empty() && delta.evicted.is_empty() {
+            return vec![];
         }
-        // Rows that moved out of this connection's groups.
-        let mut evicted: Vec<RowKey> = Vec::new();
-        let mut seq = 0;
-        for r in &p.records {
-            let had = r.groups.removed.iter().any(|g| has(groups, g));
-            if had && !sees(groups, &r.groups.after) {
-                evicted.push(r.event.op.row_key());
-                seq = seq.max(r.event.seq);
-            }
-        }
-        if !evicted.is_empty() {
-            let keys = evicted
-                .into_iter()
-                .map(|k| {
-                    WireValue::Object(vec![
-                        ("model".into(), WireValue::String(k.model)),
-                        ("id".into(), WireValue::String(k.id)),
-                    ])
-                })
-                .collect();
-            out.push(message(
-                self.binary,
-                "evict",
-                vec![
-                    ("keys".into(), WireValue::Array(keys)),
-                    ("seq".into(), WireValue::number(seq as f64)),
-                    ("headSeq".into(), WireValue::number(p.head_seq as f64)),
-                ],
-            ));
-        }
-        out
+        let prev = self.last_sent;
+        self.last_sent = prev.max(p.head_seq);
+        vec![batch_frame(
+            self.binary,
+            &Batch {
+                prev_seq: Some(prev),
+                evicted: &delta.evicted,
+                ..Batch::new(&delta.events, p.head_seq)
+            },
+        )]
     }
 }

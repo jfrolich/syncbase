@@ -457,6 +457,8 @@ pub(super) enum EvictPhase {
 pub(super) struct EvictJob {
     keys: BTreeSet<RowKey>,
     replacement: Option<Vec<(RowKey, RowState)>>,
+    cursors: Option<(u64, BTreeMap<String, u64>)>,
+    retained: BTreeSet<RowKey>,
     allowed_groups: Option<BTreeSet<String>>,
     phase: EvictPhase,
     /// Segments still to scan (key range and Bloom filter admit a key).
@@ -1501,9 +1503,22 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.finish_jobs()?;
         let keys = self.export_confirmed_rows(true)?.into_iter().filter(belongs)
             .map(|(k, _)| k).chain(rows.iter().map(|(k, _)| k.clone())).collect();
+        self.publish_rows(keys, rows, None)
+    }
+
+    pub fn replace_replica(&mut self, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>) -> Result<Vec<AffectedRow>> {
+        self.finish_jobs()?;
+        let keys = self.export_confirmed_rows(true)?.into_iter().map(|(key, _)| key).collect();
+        self.publish_rows(keys, rows, Some((head, partitions)))
+    }
+
+    pub(super) fn publish_rows(&mut self, mut keys: BTreeSet<RowKey>, rows: Vec<(RowKey, RowState)>, cursors: Option<(u64, BTreeMap<String, u64>)>) -> Result<Vec<AffectedRow>> {
+        keys.extend(rows.iter().map(|(k, _)| k.clone()));
         let Some(Job::Evict(mut job)) = self.start_evict(keys, None)? else {
             return Ok(Vec::new());
         };
+        job.cursors = cursors;
+        job.retained.extend(rows.iter().map(|(key, _)| key.clone()));
         job.replacement = Some(rows);
         self.job = Some(Job::Evict(job));
         loop {
@@ -1518,9 +1533,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         keys: BTreeSet<RowKey>,
         allowed_groups: Option<BTreeSet<String>>,
     ) -> Result<Option<Job>> {
-        if keys.is_empty() {
-            return Ok(None);
-        }
         let mut todo = Vec::new();
         for seg in &self.manifest.segments {
             let in_range = |k: &RowKey| match (&seg.min_key, &seg.max_key) {
@@ -1539,6 +1551,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(Some(Job::Evict(EvictJob {
             keys,
             replacement: None,
+            cursors: None,
+            retained: BTreeSet::new(),
             allowed_groups,
             phase: EvictPhase::Scan,
             todo,
@@ -1756,8 +1770,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let remove_ids: Vec<String> = j.rewritten.iter().map(|(id, _)| id.clone()).collect();
         let mut new_footers = Vec::new();
         let mut publish_deleted = None;
-        if !remove_ids.is_empty() || !in_memtable.is_empty() || j.replacement.is_some() {
+        // A group revocation doesn't name its partitions. Invalidate the vector
+        // in the same publication, even when the revoked slice held no rows.
+        let revoke = j.allowed_groups.is_some() && !self.manifest.partition_seqs.is_empty();
+        if !remove_ids.is_empty() || !in_memtable.is_empty() || j.replacement.is_some() || revoke {
             let mut next = self.manifest.clone();
+            if revoke {
+                next.partition_seqs.clear();
+            }
             if remove_ids.is_empty() {
                 next.generation += 1;
             } else {
@@ -1809,6 +1829,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     next.head_seq = next.head_seq.max(row.updated_seq);
                 }
             }
+            if let Some((head, partitions)) = &j.cursors {
+                next.head_seq = next.head_seq.max(*head);
+                next.partition_seqs = partitions.clone();
+            }
             self.wal.save_manifest(&next)?;
             j.written.clear();
             self.manifest = next;
@@ -1851,7 +1875,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             })
         };
         let drop_pending = |p: &PendingMutation| {
-            op_any(&p.op, &mut |o| evict.contains(&o.row_key())) || assigns_unauthorized(&p.op)
+            op_any(&p.op, &mut |o| evict.contains(&o.row_key()) && !j.retained.contains(&o.row_key())) || assigns_unauthorized(&p.op)
         };
         let mut rebase = replacing;
         for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
@@ -1861,7 +1885,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     rebase = true;
                 }
             }
-            if !replacing {
+            if !replacing || j.cursors.is_some() {
                 rebase |= ov.drop_pending_where(drop_pending) > 0;
             }
             rebase |= ov.pending().iter().any(|p| {

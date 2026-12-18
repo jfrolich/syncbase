@@ -625,6 +625,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             done_client_ids.insert(rej.client_event_id.clone());
         }
 
+        let atomic = batch.partition_seqs.is_some() || !batch.evicted_keys.is_empty();
+        if atomic { self.finish_jobs()?; }
+        let mut partitions = self.manifest.partition_seqs.clone();
         // Staged rows act as a copy-on-write layer over the memtable: nothing in
         // memtable, WAL, manifest, or overlays changes until every event applied.
         let mut staged = StagedRows::new();
@@ -633,7 +636,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut new_events = Vec::new();
         for ev in &batch.events {
             done_client_ids.extend(ev.confirmed_client_ids().cloned());
-            if ev.seq <= head {
+            let mut ev = ev.clone();
+            if let Some(vector) = &batch.partition_seqs {
+                let pid = ev.partition_id.as_ref().ok_or_else(|| Error::Validation("missing event partition".into()))?;
+                if vector.get(pid).is_none_or(|seq| *seq < ev.seq) {
+                    return Err(Error::Validation("event outside covered prefix".into()));
+                }
+                let cursor = partitions.entry(pid.clone()).or_default();
+                if ev.seq <= *cursor { continue; }
+                *cursor = ev.seq;
+                ev.seq = head + 1;
+            } else if ev.seq <= head {
                 continue;
             }
             stage_event(
@@ -644,27 +657,48 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.manifest,
                 &self.footer_cache,
                 &self.commands,
-                ev,
+                &ev,
                 self.manifest.replica,
             )?;
             head = ev.seq;
-            new_events.push(ev.clone());
+            new_events.push(ev);
         }
 
-        if !new_events.is_empty() && !self.unlogged {
-            self.wal.append(&new_events)?;
-            self.replay_logged += new_events.len();
+        if atomic {
+            let mut keys = BTreeSet::new();
+            let mut advances = batch.head_seq > self.manifest.head_seq;
+            if let Some(vector) = &batch.partition_seqs {
+                advances = false;
+                for (pid, seq) in vector {
+                    let old = self.manifest.partition_seqs.get(pid).copied().unwrap_or(0);
+                    advances |= *seq > old;
+                    partitions.insert(pid.clone(), old.max(*seq));
+                }
+            }
+            if advances {
+                for key in &batch.evicted_keys {
+                    keys.insert(key.clone());
+                    staged.remove(key);
+                }
+            }
+            let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)))?;
+            touched.extend(affected.into_iter().map(|r| r.key));
+        } else {
+            if !new_events.is_empty() && !self.unlogged {
+                self.wal.append(&new_events)?;
+                self.replay_logged += new_events.len();
+            }
+            // The next manifest differs in its head only: saved in place (no
+            // copy of the manifest per commit), and put back if the save fails.
+            let prev_head = self.manifest.head_seq;
+            self.manifest.head_seq = head.max(batch.head_seq);
+            if let Err(e) = self.wal.save_manifest(&self.manifest) {
+                self.manifest.head_seq = prev_head;
+                return Err(e);
+            }
+            touched.extend(self.commit_staged(staged));
+            self.flushed_bases.commit(&self.schema, bases);
         }
-        // The next manifest differs in its head only: saved in place (no
-        // copy of the manifest per commit), and put back if the save fails.
-        let prev_head = self.manifest.head_seq;
-        self.manifest.head_seq = head.max(batch.head_seq);
-        if let Err(e) = self.wal.save_manifest(&self.manifest) {
-            self.manifest.head_seq = prev_head;
-            return Err(e);
-        }
-        touched.extend(self.commit_staged(staged));
-        self.flushed_bases.commit(&self.schema, bases);
 
         if self.overlay.pending_len() > 0 || !self.overlay.layer().is_empty() {
             touched.extend(self.rebase_default_overlay(&done_client_ids)?);
@@ -2050,6 +2084,9 @@ fn stage_event<O: ObjectStore>(
             row.partition = Some(pid.clone());
         }
     }
+    if let Some(row) = local.get_mut(&primary) {
+        row.merge_fences(&ev.field_stream_fence);
+    }
     if let Some(groups) = &ev.sync_groups {
         if let Some(row) = local.get_mut(&primary) {
             assign_sync_groups(row, ev.seq, groups);
@@ -2334,6 +2371,7 @@ mod tests {
                     sync_groups: None,
                     coalesced_client_event_ids: None,
                     partition_id: None,
+                    field_stream_fence: Default::default(),
                     op: MutationOp::Put {
                         model: "Todo".into(),
                         id: "t1".into(),
@@ -2341,6 +2379,7 @@ mod tests {
                         sync_groups: vec!["team:eng".into()],
                     },
                 }],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2409,6 +2448,7 @@ mod tests {
                         sync_groups: None,
                         coalesced_client_event_ids: None,
                         partition_id: None,
+                        field_stream_fence: Default::default(),
                         op: MutationOp::Command {
                             name: "incrementVotes".into(),
                             model: "Todo".into(),
@@ -2423,6 +2463,7 @@ mod tests {
                         sync_groups: None,
                         coalesced_client_event_ids: None,
                         partition_id: None,
+                        field_stream_fence: Default::default(),
                         op: MutationOp::CrdtUpdate {
                             model: "Todo".into(),
                             id: "t1".into(),
@@ -2432,6 +2473,7 @@ mod tests {
                         },
                     },
                 ],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2466,6 +2508,7 @@ mod tests {
                     sync_groups: None,
                     coalesced_client_event_ids: None,
                     partition_id: None,
+                    field_stream_fence: Default::default(),
                     op: MutationOp::CrdtUpdate {
                         model: "Todo".into(),
                         id: "t1".into(),
@@ -2474,6 +2517,7 @@ mod tests {
                         sync_groups: None,
                     },
                 }],
+                ..Default::default()
             })
             .unwrap();
         engine.flush_l0().unwrap();
@@ -2670,6 +2714,7 @@ mod tests {
                     },
                 ],
                 events: vec![],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2787,6 +2832,7 @@ mod tests {
                     sync_groups: None,
                     coalesced_client_event_ids: None,
                     partition_id: None,
+                    field_stream_fence: Default::default(),
                     op: MutationOp::Command {
                         name: "incrementVotes".into(),
                         model: "Todo".into(),
@@ -2795,6 +2841,7 @@ mod tests {
                         sync_groups: None,
                     },
                 }],
+                ..Default::default()
             })
             .unwrap();
 
@@ -3035,6 +3082,7 @@ mod tests {
             events,
             rejected: vec![],
             head_seq,
+            ..Default::default()
         }
     }
 

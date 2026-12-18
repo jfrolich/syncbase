@@ -20,7 +20,7 @@ export * from "./auth.ts";
 export * from "./files.ts";
 export * from "./sharding.ts";
 export * from "./sequencer.ts";
-export { parseScopeKey, type StreamRelayFrame } from "@syncbase/client";
+export { parseScopeKey, type StreamRelayFrame, type StreamRelayFrameV2 } from "@syncbase/client";
 export * from "./scoped-room.ts";
 export * from "./scope-state.ts";
 export * from "./search-projection.ts";

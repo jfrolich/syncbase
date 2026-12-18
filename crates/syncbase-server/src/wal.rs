@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use syncbase_core::codec::{BinReader, BinWriter};
-use syncbase_core::{CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore};
+use syncbase_core::{CommittedEvent, Error, Manifest, MutationOp, Result, RowKey, Value, WalStore};
 
 /// A WAL file is closed and a new one started once it holds this many bytes.
 const ROTATE_BYTES: u64 = 16 << 20;
@@ -38,15 +38,39 @@ const ROTATE_BYTES: u64 = 16 << 20;
 pub const PREALLOC_BYTES: u64 = 4 << 20;
 const HEADER: usize = 8;
 /// First bytes of a binary event list (a JSON array starts with `[`).
-pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x01";
+pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x02";
 
 /// What the server knows of a committed event beyond the event: the row's
 /// sync groups after it and the groups it lost. Kept in the WAL record, so
 /// `/sync/delta` read back from the WAL still filters and evicts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventGroups {
     pub after: Vec<String>,
     pub removed: Vec<String>,
+    pub routes: Vec<Route>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub key: RowKey,
+    pub before: Option<Audience>,
+    pub after: Audience,
+    pub full: Option<MutationOp>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Audience {
+    pub groups: Vec<String>,
+    pub hashes: Vec<u32>,
+}
+
+fn read_audience(r: &mut BinReader<'_>) -> Result<Audience> {
+    let groups = read_strs(r)?;
+    let mut hashes = Vec::new();
+    for _ in 0..r.read_varint()? {
+        hashes.push(r.read_u32()?);
+    }
+    Ok(Audience { groups, hashes })
 }
 
 #[derive(Clone)]
@@ -250,9 +274,12 @@ fn read_file(
 
 /// One record's events: binary, or a JSON array of a WAL written before it.
 pub fn decode_payload(payload: &[u8]) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
-    if payload.starts_with(EVENTS_MAGIC) {
-        return decode_events(&payload[EVENTS_MAGIC.len()..])
-            .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());
+    if payload.starts_with(EVENTS_MAGIC) || payload.starts_with(b"SBE\x01") {
+        return decode_events(
+            &payload[EVENTS_MAGIC.len()..],
+            payload.starts_with(EVENTS_MAGIC),
+        )
+        .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());
     }
     let batch: Vec<CommittedEvent> =
         serde_json::from_slice(payload).map_err(|e| Error::Serialization(e.to_string()))?;
@@ -284,10 +311,27 @@ pub fn encode_events(
         let g = groups(ev.seq).unwrap_or_default();
         strs(w, &g.after);
         strs(w, &g.removed);
+        w.write_varint(g.routes.len() as u64);
+        for route in &g.routes {
+            w.write_str(&route.key.model);
+            w.write_str(&route.key.id);
+            w.write_bool(route.before.is_some());
+            for a in route.before.iter().chain([&route.after]) {
+                strs(w, &a.groups);
+                w.write_varint(a.hashes.len() as u64);
+                for &h in &a.hashes {
+                    w.write_u32(h);
+                }
+            }
+            w.write_bool(route.full.is_some());
+            if let Some(full) = &route.full {
+                op(w, full);
+            }
+        }
     }
 }
 
-fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
+fn decode_events(bytes: &[u8], routed: bool) -> Result<Vec<(CommittedEvent, EventGroups)>> {
     let mut r = BinReader::new(bytes);
     let n = r.read_varint()? as usize;
     let mut out = Vec::with_capacity(n.min(r.remaining()));
@@ -301,7 +345,32 @@ fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
         ev.partition_id = read_opt_str(&mut r)?;
         let after = read_strs(&mut r)?;
         let removed = read_strs(&mut r)?;
-        out.push((ev, EventGroups { after, removed }));
+        let routes = if routed {
+            let mut routes = Vec::new();
+            for _ in 0..r.read_varint()? {
+                let key = RowKey::new(r.read_str()?, r.read_str()?);
+                let before = r.read_bool()?.then(|| read_audience(&mut r)).transpose()?;
+                let after = read_audience(&mut r)?;
+                let full = r.read_bool()?.then(|| read_op(&mut r)).transpose()?;
+                routes.push(Route {
+                    key,
+                    before,
+                    after,
+                    full,
+                });
+            }
+            routes
+        } else {
+            Vec::new()
+        };
+        out.push((
+            ev,
+            EventGroups {
+                after,
+                removed,
+                routes,
+            },
+        ));
     }
     if r.remaining() != 0 {
         return Err(Error::CorruptSegment(

@@ -1530,6 +1530,18 @@ export class WorkspaceSequencer {
     return this._extWal ? this._durableSeq : this._manifest.headSeq;
   }
 
+  async getHeadSeq() {
+    await this.ensureInitialized();
+    const unlock = await this.lockCommits();
+    try {
+      this.assertWalHealthy();
+      const headSeq = this.durableSeq;
+      return { headSeq, ...(this.partitionId ? { partitionSeqs: { [this.partitionId]: headSeq } } : {}) };
+    } finally {
+      unlock();
+    }
+  }
+
   /**
    * Highest seq a reader may be shown: `headSeq`, except with a multi-node
    * WAL and no speculative relay, where events still waiting for their append
@@ -2327,7 +2339,7 @@ export class WorkspaceSequencer {
   async readDelta(
     afterSeq: number,
     syncGroups: string[] | undefined,
-    options?: { limit?: number },
+    options?: import("@syncbase/client").DeltaOptions,
   ): Promise<ServerBatch> {
     await this.ensureInitialized();
     const partitionFields = this.partitionId
@@ -2337,13 +2349,19 @@ export class WorkspaceSequencer {
         }
       : {};
 
-    let fold = new DeltaFold(syncGroups, afterSeq);
+    const target = options?.through?.headSeq ?? Infinity;
+    // A flush can replace the WAL while pack reads await storage. Pair the
+    // original tail with its head so no page jumps over the newly flushed range.
+    const wal = this._wal;
+    const visibleHead = Math.min(target, options?.through ? this.durableSeq : this.visibleHeadSeq);
+    let fold = new DeltaFold(syncGroups, afterSeq, options);
     if (afterSeq < this._manifest.flushedSeq && this._manifest.headSeq > afterSeq) {
       // Behind the hot WAL: catch up from delta packs when that reads fewer
       // bytes than a bootstrap would, and packs reach back to the cursor.
-      const flushedSeq = this._manifest.flushedSeq;
+      const flushedSeq = Math.min(this._manifest.flushedSeq, target);
       const caughtUp = this._deltaPacks
         ? await catchUpFromPacks(this._objectStore!, this.r2Prefix(), {
+            limit: options?.limit, subscriptions: options?.subscriptions,
             afterSeq,
             flushedSeq,
             syncGroups,
@@ -2370,19 +2388,19 @@ export class WorkspaceSequencer {
     // The hot tail. `fold` skips whatever a pack already delivered. With a
     // multi-node WAL and no speculative relay, events still waiting for their
     // append are not visible yet.
-    const visibleHead = this.visibleHeadSeq;
-    for (const ev of this._wal) {
+    for (const ev of wal) {
+      if (fold.full) break;
       if (ev.seq <= visibleHead) fold.push(ev);
     }
-    const matching = fold.events;
+    if (fold.legacy) return {
+      events: [], rejected: [], headSeq: afterSeq, rebootstrapRequired: true, hasMore: false,
+      ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
+    };
     const evictedKeys = fold.evictedKeys;
-
-    const limit = options?.limit ?? 0;
-    const hasMore = limit > 0 && matching.length > limit;
-    const events = hasMore ? matching.slice(0, limit) : matching;
-    const covered = hasMore ? events.at(-1)?.seq ?? afterSeq : visibleHead;
+    const hasMore = fold.full && fold.lastSeq < visibleHead;
+    const covered = hasMore ? fold.lastSeq : visibleHead;
     return {
-      events,
+      events: fold.events,
       rejected: [],
       headSeq: covered,
       ...(this.partitionId

@@ -192,6 +192,51 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
     }
   }
 
+  test("hello repairs a fixed vector while writes keep coming, then drains in order before opening", () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false });
+      const gate = Promise.withResolvers<void>();
+      const seen: number[] = [];
+      t.onServerBatch(b => seen.push(b.headSeq));
+      const connecting = t.connect({ ...params, repair: async target => {
+        expect(target?.partitionSeqs).toEqual({ A: 1000, B: 6 });
+        await gate.promise;
+      }, drained: async () => { seen.push(-1); } });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.open();
+      const live = (headSeq: number) => ws.onmessage!({ data: JSON.stringify({ type: "delta", batch: { events: [], rejected: [], headSeq } }) });
+      live(6);
+      ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", headSeq: 1000, partitionSeqs: { A: 1000, B: 6 } }) });
+      live(7); live(8);
+      expect(seen).toEqual([]);
+      gate.resolve();
+      await connecting;
+      live(9);
+      expect(seen).toEqual([6, 7, 8, -1, 9]);
+      t.disconnect();
+    }));
+
+  test("a stalled hello cannot buffer unbounded live data; legacy subscribe ack falls back to HTTP", () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, maxHandshakeBytes: 100 });
+      const connecting = t.connect({ ...params, repair: async () => {} });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.open();
+      const data = JSON.stringify({ type: "delta", batch: { events: [], rejected: [], headSeq: 1 } });
+      ws.onmessage!({ data });
+      ws.onmessage!({ data });
+      await expect(connecting).rejects.toThrow("overflow");
+      expect(ws.readyState).toBe(3);
+      let legacy = false;
+      const retry = t.connect({ ...params, repair: async target => { legacy = target === undefined; } });
+      const next = FakeWebSocket.instances[1]!;
+      next.open();
+      next.onmessage!({ data: JSON.stringify({ type: "subscribed", ackId: 0 }) });
+      await retry;
+      expect(legacy).toBeTrue();
+      t.disconnect();
+    }));
+
   test("a superseded socket's close does not reconnect or report disconnected", () =>
     withFakeSockets(async () => {
       const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 15 });

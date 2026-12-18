@@ -904,7 +904,7 @@ impl Harness {
                 let part = format!("p{p}");
                 let mut ev = CommittedEvent::new(seq, None, op.to_op_at(seq));
                 ev.partition_id = Some(part.clone());
-                let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: seq };
+                let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: seq, ..Default::default() };
                 self.engine.apply_server_batch(&batch).unwrap();
                 self.diff.apply_server_batch(&batch).unwrap();
                 prop_assert_eq!(self.engine.head_seq(), seq);

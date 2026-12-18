@@ -269,6 +269,8 @@ client  write ──▶ local overlay ──▶ render (0 ms)
 client  drop overlay · apply seq n · replay pending
 ```
 
+On reconnect, TypeScript and Swift clients catch up to a fixed durable cursor per partition before replaying pending writes. Each HTTP page or live batch carries its own row evictions. The standalone Rust `syncbase-server` supports sync but rejects command mutations with `unsupported_command_host`.
+
 For an illustrated walkthrough of the local engine, segment storage, sync groups, CRDTs, and failover, read the **[Architecture guide](https://syncbase.org/architecture)**.
 
 ---

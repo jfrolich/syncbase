@@ -171,6 +171,9 @@ pub fn row_to_engine(row: &Value) -> Result<Value> {
     if row.get("incomplete").and_then(Value::as_bool) == Some(true) {
         out["incomplete"] = json!(true);
     }
+    if let Some(fences) = row.get("fieldStreamFence") {
+        out["field_stream_fence"] = fences.clone();
+    }
     if let Some(p) = row.get("partition").filter(|p| p.is_string()) {
         out["partition"] = p.clone();
     }
@@ -439,6 +442,7 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
     }
     let mut events = Vec::new();
     let mut max = head;
+    let partition = batch.get("partitionId").and_then(Value::as_str);
     for ev in batch
         .get("events")
         .and_then(Value::as_array)
@@ -460,7 +464,7 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
             .get("seq")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("event without seq"))?;
-        if seq <= head {
+        if seq <= head && partition.is_none() && batch.get("partitionSeqs").is_none() {
             settle(&mut rejected, &primary, "already_committed");
             continue;
         }
@@ -486,6 +490,12 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
             }
         }
         let mut out = json!({ "seq": seq, "clientEventId": primary, "op": op_to_engine(&op)? });
+        if let Some(pid) = ev.get("partitionId").or_else(|| batch.get("partitionId")) {
+            out["partitionId"] = pid.clone();
+        }
+        if let Some(fences) = ev.get("fieldStreamFence") {
+            out["fieldStreamFence"] = fences.clone();
+        }
         if let Some(c) = ev.get("coalescedClientEventIds").filter(|c| c.is_array()) {
             out["coalescedClientEventIds"] = c.clone();
         }
@@ -496,12 +506,19 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .max(max);
-    if events.is_empty() && rejected.is_empty() && head_seq <= head {
+    let mut out = json!({ "events": events, "rejected": rejected, "headSeq": head_seq });
+    for field in ["partitionSeqs", "evictedKeys"] {
+        if let Some(value) = batch.get(field) {
+            out[field] = value.clone();
+        }
+    }
+    if let Some(pid) = partition.filter(|_| out.get("partitionSeqs").is_none()) {
+        out["partitionSeqs"] = json!({ (pid): batch["headSeq"] });
+    }
+    if events.is_empty() && rejected.is_empty() && head_seq <= head && out.get("partitionSeqs").is_none() {
         return Ok(None);
     }
-    Ok(Some(
-        json!({ "events": events, "rejected": rejected, "headSeq": head_seq }),
-    ))
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------

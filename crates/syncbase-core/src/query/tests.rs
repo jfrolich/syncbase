@@ -204,6 +204,7 @@ fn seed_engine() -> SyncbaseEngine<MemoryObjectStore, MemoryWalStore> {
         ],
         rejected: vec![],
         head_seq: 4,
+        ..Default::default()
     };
     engine.apply_server_batch(&batch1).unwrap();
     engine.flush_l0().unwrap();
@@ -242,6 +243,7 @@ fn seed_engine() -> SyncbaseEngine<MemoryObjectStore, MemoryWalStore> {
         ],
         rejected: vec![],
         head_seq: 6,
+        ..Default::default()
     };
     engine.apply_server_batch(&batch2).unwrap();
     engine

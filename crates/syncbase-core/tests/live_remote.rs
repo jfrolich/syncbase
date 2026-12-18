@@ -163,6 +163,7 @@ impl World {
             events: vec![CommittedEvent::new(self.seq, None, op)],
             rejected: vec![],
             head_seq: self.seq,
+            ..Default::default()
         };
         self.server.apply_server_batch(&batch).unwrap();
         if delivered {
@@ -691,7 +692,7 @@ fn a_windows_count_and_total_follow_writes_to_rows_the_replica_holds() {
             w.seq += 1;
             let mut ev = CommittedEvent::new(w.seq, None, op);
             ev.client_event_id = Some(cid.to_string());
-            let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: w.seq };
+            let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: w.seq, ..Default::default() };
             w.server.apply_server_batch(&batch).unwrap();
             w.live.apply_server_batch(&mut w.host, &batch).unwrap();
             w.take();

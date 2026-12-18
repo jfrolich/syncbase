@@ -17,7 +17,7 @@ export function pendingScopeDeletionPrefix(mode: KeyPrefixMode = "plain") {
 
 export interface ScopeReadTarget {
   readScopeHotRows(model?: string): Promise<Array<{ key: RowKey; row: RowState }>>;
-  readScopeDelta(afterSeq: number, options?: { limit?: number }): Promise<ServerBatch>;
+  readScopeDelta(afterSeq: number, options?: import("@syncbase/client").DeltaOptions): Promise<ServerBatch>;
   readScopeTail(model: string): Promise<TailSnapshot>;
 }
 export interface ScopedRoomClient extends ScopeReadTarget {
@@ -195,7 +195,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     await this.active();
     return this.sequencer.withDurableSnapshot(() => this.sequencer.readHotRows(undefined, model));
   }
-  async readScopeDelta(after: number, options?: { limit?: number }) {
+  async readScopeDelta(after: number, options?: import("@syncbase/client").DeltaOptions) {
     await this.active();
     return stampScopeDelta(await this.sequencer.readDelta(after, undefined, options), this.opts.scopeKey, this.acl);
   }

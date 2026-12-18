@@ -57,7 +57,7 @@ test("scope lease, remote relays, cold snapshots and takeover use the scope pref
     const observer = b === owner ? 1 : 0;
     const writer = sockets[1 - observer]!;
     const tokens: string[] = [], seqs: number[] = [];
-    sockets[observer]!.onStreamRelay(f => tokens.push(f.fields.title!));
+    sockets[observer]!.onStreamRelay(f => tokens.push(f.value));
     sockets[observer]!.onServerBatch(batch => seqs.push(...batch.events.map(e => e.seq)));
     const row = { model: "Issue", id: "m" };
     await writer.sendMutations([{ localSeq: 1, clientEventId: "a", op: { ...row, op: "put", syncGroups: GROUPS, fields: { teamId: "eng", title: "first" } } }]);
@@ -66,15 +66,15 @@ test("scope lease, remote relays, cold snapshots and takeover use the scope pref
     await until(() => tokens.includes("token"), "remote relay", 1500);
     await writer.sendMutations([{ localSeq: 3, clientEventId: "c", op: { ...row, op: "patch", fields: { title: "token 2" } } }]);
     await writer.sendMutations([{ localSeq: 4, clientEventId: "d", op: { ...row, op: "patch", fields: { votes: 1 } } }]);
-    await until(() => seqs.includes(3), "remote barrier before the stream timer", 1500);
+    await until(() => seqs.includes(4), "remote barrier before the stream timer", 1500);
     expect(tokens).toEqual(["token", "token 2"]);
     expect((await owner.scopeRoom("org", key)!.readScopeDelta(1)).events).toMatchObject([
-      { seq: 2, coalescedClientEventIds: ["b", "c"] }, { seq: 3, op: { fields: { votes: 1 } } },
+      { seq: 2, fieldStreamFence: { title: { state: "open" } } }, { seq: 3, coalescedClientEventIds: ["b", "c"] }, { seq: 4, op: { fields: { votes: 1 } } },
     ]);
     await writer.sendMutations([{ localSeq: 5, clientEventId: "e", op: { ...row, op: "patch", fields: { title: "last token" } } }]);
     await until(() => tokens.includes("last token"), "last preview", 1500);
     writer.disconnect();
-    await until(() => seqs.includes(4), "disconnect flush", 1500);
+    await until(() => seqs.includes(6), "disconnect flush", 1500);
     await owner.updateScopeAcl("org", key, { ...acl, aclSeq: 2 });
     expect(await c.store.get(`${prefix}/scope-meta.json`)).toBeTruthy();
     await c.crash(owner);

@@ -141,11 +141,7 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
       const moved = await bob.store.load(Issue, "i-t1-1");
       moved!.teamId = "t9";
       await moved!.save();
-      const teamOf = () => {
-        const f = a.confirmed("Issue", "i-t1-1")?.fields.teamId;
-        return f?.kind === "scalar" ? f.value : undefined;
-      };
-      await until(() => teamOf() === "t9", "the row to leave the slice");
+      await until(() => a.confirmed("Issue", "i-t1-1") === null, "the row to leave the slice");
 
       // (b) A slice loaded after the connect gets its live updates.
       await a.store.where(Issue, "teamId", "t2").load();
@@ -281,10 +277,8 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
         const events: CommittedEvent[] = [];
         const wire: string[] = [];
         const evicted: string[] = [];
-        transport.onEvict((keys) => {
-          for (const k of keys) evicted.push(`${k.model}/${k.id}`);
-        });
         transport.onServerBatch((b: ServerBatch) => {
+          for (const k of b.evictedKeys ?? []) evicted.push(`${k.model}/${k.id}`);
           for (const ev of b.events) {
             seen.push(ev.op.op === "batch" ? ev.op.ops.map((o) => `${o.op}:${o.id}`) : [`${ev.op.op}:${ev.op.id}`]);
             events.push(ev);

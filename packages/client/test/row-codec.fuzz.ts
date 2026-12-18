@@ -50,6 +50,9 @@ const row: fc.Arbitrary<RowState> = fc
     syncGroupsSeq: seq,
     syncGroups: fc.uniqueArray(fc.string({ maxLength: 6 }), { maxLength: 3 }).map((g) => [...g].sort()),
     updatedSeq: seq,
+    fieldStreamFence: fc.dictionary(fc.string({ maxLength: 6 }), fc.record({
+      streamId: seq, state: fc.constantFrom("open" as const, "closed" as const),
+    }), { minKeys: 1, maxKeys: 3 }),
     incomplete: fc.boolean(),
     partition: fc.option(fc.string({ unit: "grapheme", maxLength: 4 }), { nil: undefined }),
   })
