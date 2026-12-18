@@ -78,10 +78,11 @@ export function decodeWalBatch(bytes: Uint8Array | string): WalBatch {
 }
 
 export function validateWalBatch(b: WalBatch): void {
-  if (b.formatVersion === undefined && b.commitPosition === undefined && !b.receipts) return;
+  if (b.formatVersion === undefined && b.commitPosition === undefined && !b.receipts && !b.outboxOps) return;
   if (b.formatVersion !== 4 || !Number.isSafeInteger(b.commitPosition) || b.commitPosition! < 1 ||
       !Array.isArray(b.events) || (b.events[0]?.seq ?? 0) !== b.firstSeq || (b.events.at(-1)?.seq ?? 0) !== b.lastSeq ||
       b.events.some((e, i) => e.seq !== b.firstSeq + i || e.seq < 1) ||
+      b.outboxOps?.some(op => "job" in op ? !op.job.id || op.job.commitPosition > b.commitPosition! : !op.prune || !Array.isArray(op.receiptKeys)) ||
       b.receipts?.some(r => r.commitPosition !== b.commitPosition)) throw new Error("invalid v4 WAL batch");
 }
 

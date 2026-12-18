@@ -58,8 +58,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   private drain?: Promise<void>;
   private requested = false;
   private timer?: ReturnType<typeof setTimeout>;
-  private alarmAt = Infinity;
-  private readonly scheduleAlarm?: (at: number) => Promise<void>;
+  private readonly scheduleAlarm?: WorkspaceSequencerOptions["scheduleAlarm"];
   private retryMs = 1000;
   private stopped = false;
   private deletion?: Promise<{ closedSockets: number; finalSeq: number }>;
@@ -70,18 +69,13 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     this.marker = scopeTombstoneKey(workspaceId, scopeKey, keyPrefixMode);
     this.store = opts.objectStore ?? wrapR2Bucket(opts.r2!);
     const storage = ctx?.storage;
-    const setAlarm = opts.scheduleAlarm ?? storage?.setAlarm?.bind(storage);
-    // The DO has one alarm. Every wake services both the sequencer and the room.
-    if (setAlarm) this.scheduleAlarm = async at => {
-      if (this.alarmAt <= at) return;
-      this.alarmAt = at;
-      try {
-        await setAlarm(at);
-      } catch (err) {
-        if (this.alarmAt === at) this.alarmAt = Infinity;
-        throw err;
-      }
-    };
+    this.scheduleAlarm = opts.scheduleAlarm;
+    if (!this.scheduleAlarm && storage?.setAlarm) {
+      let queue = Promise.resolve();
+      this.scheduleAlarm = at => queue = queue.then(async () => {
+        if ((await storage.getAlarm?.() ?? Infinity) > at) await storage.setAlarm!(at);
+      });
+    }
     const sql = opts.sql ?? (storage?.transactionSync ? {
       exec: storage.sql.exec.bind(storage.sql), transactionSync: storage.transactionSync.bind(storage),
     } : storage?.sql);
@@ -97,6 +91,10 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     });
     const options: WorkspaceSequencerOptions = {
       ...opts, sql, partitionId: `$scope:${scopeKey}`, storagePrefix, scopeAcl: () => this.meta.acl,
+      outboxHost: { ...opts.outboxHost, relay: frame => {
+        this.fanout.broadcastStreamRelay(frame);
+        opts.onStreamRelay?.(frame);
+      } },
       waitUntil: opts.waitUntil ?? ctx?.waitUntil?.bind(ctx),
       scheduleAlarm: this.scheduleAlarm,
       speculativeRelay: false, isFenced: () => this.stopped || this.meta.state !== "active",
@@ -105,6 +103,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
       onDurableEvents: events => { if (searchProjection) this.state.record(events); },
       onMetric: ev => {
         opts.onMetric?.(ev);
+        if (searchProjection && ev.type === "commit") this.schedule(searchProjection.projectionDebounceMs ?? 2000);
         if (ev.type === "flush_l0" && searchProjection) this.schedule(0);
       },
     };
@@ -112,10 +111,10 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   }
 
   get acl() { return this.meta.acl; }
+  get outboxRunner() { return this.sequencer.outboxRunner; }
   get deletionPending() { return this.meta.state !== "active" && !this.meta.sweepComplete; }
   ensureInitialized() { return this.ready ??= this.initialize(); }
   private async initialize() {
-    this.alarmAt = await this.opts.ctx?.storage.getAlarm?.() ?? Infinity;
     const marker = await this.store.get(this.marker);
     const saved = await this.state.load();
     if (saved) this.meta = { ...saved, epoch: this.meta.epoch };
@@ -126,6 +125,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
       if (!saved) this.meta.sweepComplete = true;
     }
     if (this.meta.state !== "active") {
+      this.outboxRunner.stop();
       if (!this.meta.sweepComplete) {
         await this.state.save(this.meta);
         this.schedule(0);
@@ -185,11 +185,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   commitBatch(entry: CommitBatchEntry) { return this.commitMultiUserBatch([entry]); }
   async commitMultiUserBatch(entries: CommitBatchEntry[]) {
     await this.active();
-    const result = await this.sequencer.commitMultiUserBatch(entries);
-    if (this.opts.searchProjection && result.events.length) {
-      this.schedule(this.opts.searchProjection.projectionDebounceMs ?? 2000);
-    }
-    return result;
+    return this.sequencer.commitMultiUserBatch(entries);
   }
   async readScopeHotRows(model?: string) {
     await this.active();
@@ -211,20 +207,20 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     const at = Date.now() + ms;
     if (this.scheduleAlarm) {
       const scheduled = this.scheduleAlarm(at);
-      this.opts.ctx?.waitUntil?.(scheduled);
+      if (scheduled) this.opts.ctx?.waitUntil?.(scheduled);
     } else {
       this.timer = setTimeout(() => void this.onAlarm().catch(() => this.schedule(this.retryMs)), ms);
       this.timer.unref?.();
     }
   }
   async onAlarm() {
-    this.alarmAt = Infinity;
     if (await this.isDeleted()) {
       await this.destroyScope();
       return this.finishDeletion();
     }
-    await this.sequencer.onAlarm();
-    await this.flushSearchProjection();
+    // A host that owns activation (e.g. cluster takeover) starts its runner only after fencing.
+    await Promise.all([this.sequencer.onAlarm(), this.flushSearchProjection(),
+      this.opts.outboxHost?.manualStart ? undefined : this.outboxRunner.wake()]);
   }
   async flushSearchProjection(): Promise<void> {
     await this.active();
@@ -268,6 +264,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     } finally { release(); }
   }
   async destroyScope(gracePeriodMs = 900_000) {
+    this.outboxRunner.stop();
     await this.ensureInitialized();
     return this.deletion ??= this.destroy(gracePeriodMs).catch(err => { this.deletion = undefined; throw err; });
   }
@@ -321,7 +318,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     this.meta.sweepComplete = true;
     if (this.state instanceof DoSqliteScopeStateStore) await this.state.save(this.meta);
   }
-  dispose() { this.stopped = true; clearTimeout(this.timer); this.fanout.dispose(); }
+  dispose() { this.stopped = true; this.outboxRunner.stop(); clearTimeout(this.timer); this.fanout.dispose(); }
 }
 
 export interface DeleteScopeParams {

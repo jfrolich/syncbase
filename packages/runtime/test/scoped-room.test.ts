@@ -150,7 +150,7 @@ test("stream relays immediately; a scalar barrier flushes one FIFO event with ev
 test("scope projection and consolidation share the earliest DO alarm", async () => {
   const alarms: number[] = [];
   const room = new ScopedSyncRoom({ ...common, acl, scopeKey: source.scopeKey, objectStore: new MemoryObjectStore(),
-    ctx: { storage: { sql: bunSqlite(), async setAlarm(at) { alarms.push(at); } } },
+    ctx: { storage: { sql: bunSqlite(), async getAlarm() { return alarms.at(-1) ?? null; }, async setAlarm(at) { alarms.push(at); } } },
     flushMode: "alarm", flushThresholdEvents: 1, alarmFlushDelayMs: 100,
     searchProjection: { projectionDebounceMs: 60000, projector: () => ({ upserts: [], deletes: [] }), sink: { async emit() {} } },
   });

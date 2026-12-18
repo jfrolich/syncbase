@@ -27,6 +27,7 @@ import {
   writeSync,
 } from "node:fs";
 import path from "node:path";
+import { WorkMarker, workPrefix, type WorkRecord } from "./work-marker.ts";
 import {
   type CommandDefinition,
   type DeclarativeMigration,
@@ -234,6 +235,7 @@ export const CLUSTER_OWNER_HEADER = "x-syncbase-owner";
 export type ClusterWalMode = "follower" | "epoch";
 
 export interface ClusterServerOptions {
+  outbox?: import("@syncbase/runtime").OutboxOptions;
   authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
   searchProjection?: SearchProjectionOptions;
   projectionTargets?: ProjectionTargets;
@@ -438,6 +440,7 @@ export interface ClusterGcRunOptions {
 
 interface ScopeRoute { scopeKey: string; acl: ScopeAcl }
 type SourceAction = { workspaceId: string } & (
+  | { kind: "summary"; scopeKey: string; command: import("@syncbase/runtime").WorkspaceCommand }
   | { scope: ScopeRoute; kind: "acl" | "delete" | "flush"; grace?: number }
   | { partition: string; kind: "project"; events: SearchProjectionEvent[] }
   | { partition: string; kind: "tail"; model: string }
@@ -455,6 +458,7 @@ export interface ClusterWsData {
 }
 
 interface OwnedWorkspace {
+  marker?: WorkMarker;
   room?: ScopedSyncRoom;
   ingestor?: SearchProjectionIngestor;
   epoch: number;
@@ -578,7 +582,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const peerRefreshMs = Math.max(20, options.peerRefreshMs ?? 1_000);
   const gcPolicies = resolveGcPolicies(options.gc, { intervalMs: options.gcIntervalMs, minAgeMs: options.gcGraceMs });
   const speculativeRelay = options.speculativeRelay === true;
-  if (speculativeRelay && (options.serverCommands?.length || options.durableReceipts)) {
+  const discoverWork = !!(options.outbox || options.serverCommands?.length);
+  if (speculativeRelay && (discoverWork || options.durableReceipts)) {
     throw new Error("speculativeRelay is incompatible with durable commands");
   }
   const idleEvictMs = options.idleEvictMs ?? 60_000;
@@ -1133,6 +1138,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     local.activating ??= (async () => {
       if (local.releasing) await local.releasing.catch(() => {});
       const walStore = await createWal(local.workspaceId, local.workspaceKey, epoch);
+      const marker = discoverWork && !local.partition ? new WorkMarker(store, local.workspaceKey,
+        { workspaceId: local.workspaceId, scopeKey: local.scope?.scopeKey, epoch }, () => {
+          if (local.owned?.epoch === epoch) dropOwned(local);
+        }) : undefined;
       const config: WorkspaceSequencerOptions = {
         workspaceId: local.workspaceId,
         partitionId: local.partition,
@@ -1148,6 +1157,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         segmentCodec: codec,
         commands: options.commands,
         serverCommands: options.serverCommands,
+        outbox: options.outbox,
+        outboxHost: marker && { manualStart: true, beforeAppend: marker.beforeAppend, admit: marker.admit,
+          workspaceCommand: async (scopeKey, command) => (await sourceAction({ kind: "summary", workspaceId: local.workspaceId, scopeKey, command })).batch! },
         policies: options.policies,
         durableReceipts: options.durableReceipts,
         beforeWrite: options.beforeWrite,
@@ -1225,7 +1237,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         migrations: options.migrations,
       });
       const owned: OwnedWorkspace = {
-        room, ingestor,
+        room, ingestor, marker,
         epoch,
         sequencer,
         walStore,
@@ -1237,12 +1249,14 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         compactionPaused: false,
       };
       if (sequencer instanceof OwnerSequencer) sequencer.backgroundCompaction = () => owned.compaction;
+      await marker?.open(sequencer);
       // Lost while waking up (lease lost, fenced, or the server stopped)?
       if (coordinator.takeoverInfo(local.workspaceKey)?.epoch !== epoch || state === "stopped") {
         room?.dispose();
         throw new NotOwnerError();
       }
       local.owned = owned;
+      if (marker) sequencer.outboxRunner.changed();
       noteOwner(local, `${nodeId}#${epoch}`);
       // A takeover may start with a backlog the previous owner never compacted.
       requestCompaction(local);
@@ -1328,6 +1342,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   function dropOwned(local: LocalWorkspace): void {
     const owned = local.owned;
     if (!owned) return;
+    owned.marker?.stop();
+    owned.sequencer.outboxRunner.stop();
     owned.room?.dispose();
     local.owned = null;
     for (const shard of owned.shards.values()) shard.remove();
@@ -1347,6 +1363,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     local.releasing = (async () => {
       // Requests that already reached the sequencer finish first; new ones wait for `releasing`.
       while (owned.active > 0) await new Promise<void>((r) => setTimeout(r, 1));
+      await owned.sequencer.outboxRunner.drain();
       if (!owned.room || !(await owned.room.isDeleted())) {
         if (owned.room) {
           await owned.room.flushStreamBuffers();
@@ -1361,6 +1378,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       }
       // Only a successful handoff may enable cold reads. On failure the caller abandons ownership.
       if (local.owned !== owned) return;
+      owned.marker?.stop();
       owned.room?.dispose();
       compactionWorker?.forget(local.workspaceKey);
       local.owned = null;
@@ -1562,6 +1580,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       }
       const idle =
         local.inFlight === 0 &&
+        (!owned?.marker || owned.marker.canEvict(now)) &&
         !owned?.room?.deletionPending &&
         !local.activating &&
         !local.releasing &&
@@ -1795,12 +1814,13 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   }
 
   async function sourceAction(action: SourceAction, forwarded = false): Promise<{
-    acl?: ScopeAcl; tail?: Record<string, TailSnapshot>; finalSeq?: number;
+    acl?: ScopeAcl; tail?: Record<string, TailSnapshot>; finalSeq?: number; batch?: ServerBatch;
   }> {
     const { workspaceId } = action;
     const scope = "scope" in action ? action.scope : undefined;
     const partition = "partition" in action ? action.partition : undefined;
-    if (!scope && !partition) throw new Error("missing search partition");
+    if (action.kind === "summary" && forwarded && !options.clusterSecret) throw new Error("remote projection requires clusterSecret");
+    if (!scope && !partition && action.kind !== "summary") throw new Error("missing search partition");
     const key = scope ? scopeStoragePrefix(workspaceId, scope.scopeKey, keyPrefixMode) : workspaceStoragePrefix(workspaceId, partition, keyPrefixMode);
     if (action.kind === "tail" && await coordinator.peekOwnership(key) === "unowned") return { tail: {} };
     if (scope) {
@@ -1838,6 +1858,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       local.lastActiveMs = Date.now();
       const owned = await activate(local, target.epoch);
       const result = await withOwned(local, owned, async () => {
+        if (action.kind === "summary") return { batch: await owned.sequencer.commitProjection(action.scopeKey, action.command) };
         if (action.kind === "tail") return { tail: await owned.sequencer.readDurableTail(action.model) };
         if (action.kind === "project") {
           if (!owned.ingestor) throw new Error("projectionTargets required");
@@ -1847,6 +1868,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         const room = owned.room!;
         if (action.kind === "delete") {
           const { finalSeq } = await room.destroyScope(action.grace);
+          await owned.marker?.refresh();
           await signalScope(local, owned.epoch, { scopeDeleted: true });
           await room.finishDeletion();
           return { finalSeq };
@@ -2114,13 +2136,18 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
    */
   async function stop(opts: { release?: boolean } = {}): Promise<void> {
     if (state === "stopped") return;
+    clearInterval(workTimer);
     clearInterval(shardTimer);
     clearInterval(peerTimer);
     if (evictTimer) clearInterval(evictTimer);
     for (const timer of gcTimers) clearInterval(timer);
     if (!opts.release) {
       state = "stopped";
-      for (const local of workspaces.values()) local.owned?.room?.dispose();
+      for (const local of workspaces.values()) {
+        local.owned?.marker?.stop();
+        local.owned?.sequencer.outboxRunner.stop();
+        local.owned?.room?.dispose();
+      }
       for (const handle of bundleTimers) clearTimeout(handle);
       bundleTimers.clear();
       server.stop(true);
@@ -2153,6 +2180,52 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     server.stop(true);
     workspaces.clear();
   }
+
+  async function scanWork() {
+    let startAfter: string | undefined;
+    do {
+      const page = await store.list({ prefix: workPrefix, startAfter, limit: 256 });
+      for (const { key } of page.objects) {
+        if (state !== "running" || leaseLost) return;
+        try {
+          const obj = await store.get(key);
+          if (!obj || obj === "not-modified") continue;
+          const record: WorkRecord = JSON.parse(await obj.text());
+          const { workspaceId, scopeKey } = record;
+          const prefix = scopeKey ? scopeStoragePrefix(workspaceId, scopeKey, keyPrefixMode) : workspaceStoragePrefix(workspaceId, undefined, keyPrefixMode);
+          if (key !== workPrefix + prefix) throw new Error("invalid work marker identity");
+          if (record.idle) {
+            if (Date.now() - record.updatedAt <= 60000) continue;
+            const owner = await loadOwnership(prefix);
+            if (!owner?.nodeId || !(await liveNodes()).some(n => n.nodeId === owner.nodeId)) {
+              await store.deleteIfMatch?.(key, obj.etag);
+            }
+            continue;
+          }
+          if (record.nextWakeAt! > Date.now()) continue;
+          if (scopeKey && await store.get(scopeTombstoneKey(workspaceId, scopeKey, keyPrefixMode))) {
+            await store.deleteIfMatch?.(key, obj.etag);
+            continue;
+          }
+          const target = await route(prefix, true);
+          if (!target.local) continue;
+          const scope = scopeKey ? { scopeKey, acl: { aclSeq: -1, syncGroups: [] } } : undefined;
+          const local = localWorkspace(workspaceId, prefix, scope);
+          const owned = await activate(local, target.epoch);
+          await withOwned(local, owned, async () => {
+            await owned.sequencer.outboxRunner.wake();
+            await owned.marker?.refresh();
+          });
+        } catch (err) { options.outbox?.onReport?.(err); }
+      }
+      startAfter = page.truncated ? page.nextCursor ?? page.objects.at(-1)?.key : undefined;
+    } while (startAfter);
+  }
+  let scanning: Promise<void> | undefined;
+  function reconcileWork() { return scanning ??= scanWork().finally(() => { scanning = undefined; }); }
+  const workTimer = discoverWork ? setInterval(() => void reconcileWork().catch(err => options.outbox?.onReport?.(err)), 30000) : undefined;
+  workTimer?.unref?.();
+  if (discoverWork) await reconcileWork();
 
   // Start without blocking service on a downstream search sink. Manifest GC retries failures.
   if (options.authorizeScope) gcRunning = resumeDeletions(() => {}).catch(() => {});
@@ -2199,6 +2272,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       return workspaces.get(workspaceStoragePrefix(workspaceId, undefined, keyPrefixMode))?.fanout.socketCount ?? 0;
     },
     refreshPeers,
+    reconcileWork,
     /** Release idle workspaces now (the timer does this every `idleEvictMs / 2`). `idleMs` overrides the threshold. */
     evictIdle,
     /**

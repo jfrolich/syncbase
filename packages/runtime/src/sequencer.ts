@@ -14,6 +14,10 @@ import {
   toMigrationRegistry,
 } from "@syncbase/client";
 import { RustEngine } from "./rust-engine.ts";
+import { EdgeSegmentReader } from "./compactor.ts";
+import { OutboxRunner, type OutboxHost, type OutboxTransaction } from "./outbox-runner.ts";
+import { encodeTuple, fingerprint, LeaseLostError, OutboxStage, type OutboxOptions, type OutboxWalOp,
+  type StoredJob, type WorkspaceCommand } from "./outbox.ts";
 import { fullTextLength } from "./row-merge.ts";
 import {
   type R2BucketLike,
@@ -249,6 +253,8 @@ export interface WorkspaceSequencerOptions {
   engine?: RustEngine;
   commands?: CommandDefinition<any>[];
   serverCommands?: ServerCommandDefinition<any>[];
+  outbox?: OutboxOptions;
+  outboxHost?: OutboxHost;
   durableReceipts?: boolean;
   policies?: CommitPipelineContext["policies"];
   resolvePartition?: CommitPipelineContext["resolvePartition"];
@@ -444,12 +450,17 @@ export class WorkspaceSequencer {
   private _nextBatchNum = 1;
   private _commitPosition = 0;
   private readonly _receipts = new Map<string, CommandReceipt>();
+  private readonly _jobs = new Map<string, StoredJob>();
+  readonly outboxRunner: OutboxRunner;
+  private _outboxDirtyGen = 0;
+  private _flushedOutboxGen = 0;
+  private get privateDirty() { return this.receiptsDirty || this._outboxDirtyGen !== this._flushedOutboxGen; }
   private _receiptGen = 0;
   private _flushedReceiptGen = 0;
   private get receiptsDirty() { return this._receiptGen !== this._flushedReceiptGen; }
   get commitPosition() { return this._commitPosition; }
   private get usesReceipts() {
-    return !!(this.options.serverCommands?.length || this.options.durableReceipts || this._root?.formatVersion === 4);
+    return !!(this.options.outbox || this.options.serverCommands?.length || this.options.durableReceipts || this._root?.formatVersion === 4);
   }
   /** Set once an append failed or was fenced: memory is ahead of the WAL and nothing more is accepted. */
   private _walBroken: unknown = null;
@@ -539,6 +550,16 @@ export class WorkspaceSequencer {
     this._objectStore = objectStore;
     const r2 = options.r2 ?? objectStoreAsR2Bucket(objectStore);
     this._r2 = r2;
+    let reader: EdgeSegmentReader | undefined;
+    this.outboxRunner = new OutboxRunner({ workspaceId: this.workspaceId, scopeKey: options.scopeKey, jobs: this._jobs,
+      transact: tx => this.commitOutbox(tx), snapshot: fn => this.withDurableSnapshot(fn), waitUntil: options.waitUntil,
+      getRow: (model, id) => this.getAuthoritativeRow(model, id),
+      query: spec => {
+        reader ??= new EdgeSegmentReader(r2, this._codec, { storagePrefix: this.r2Prefix(), schemaVersion: this.schemaVersion });
+        return reader.readDeclarativeQuery({ workspaceId: this.workspaceId, schema: this.schema, spec, syncGroups: undefined,
+          tail: async model => ({ "": (await this.readDurableTail(model))[this.partitionId ?? ""]! }) });
+      },
+    }, options.outbox, options.outboxHost);
     this._keyPrefixMode = options.keyPrefixMode ?? "plain";
     this._catchUpFactor = options.catchUpFactor ?? 1.0;
     this._flushThresholdBytes = Math.max(0, options.flushThresholdBytes ?? 256 * 1024);
@@ -840,6 +861,7 @@ export class WorkspaceSequencer {
     const promise = this.restoreFromStorage().then(
       () => {
         this._init = { status: "ready" };
+        if (this._jobs.size && !this.options.outboxHost?.manualStart) this.outboxRunner.changed();
       },
       (err: unknown) => {
         this._init = { status: "uninitialized" };
@@ -908,6 +930,7 @@ export class WorkspaceSequencer {
       await this.restoreRootFromStore();
       this._commitPosition = this._walStore.openSource(this.workspaceId, this.options.scopeKey, this._manifest.headSeq);
       for (const receipt of this._walStore.readReceipts()) this._receipts.set(receipt.key, receipt);
+      for (const job of this._walStore.readOutbox()) this._jobs.set(job.id, job);
 
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
@@ -957,6 +980,8 @@ export class WorkspaceSequencer {
     if (this.usesReceipts && this._speculativeRelay) throw new Error("speculativeRelay is incompatible with v4");
     this._commitPosition = root.flushedCommitPosition ?? flushedSeq;
     this._receipts.clear();
+    this._jobs.clear();
+    this._flushedOutboxGen = this._outboxDirtyGen;
     this._flushedReceiptGen = this._receiptGen;
     if (root.txStateSnapshotKey) {
       const obj = await this._objectStore!.get(root.txStateSnapshotKey);
@@ -964,6 +989,7 @@ export class WorkspaceSequencer {
       const state: TransactionSnapshot = JSON.parse(await obj.text());
       if (state.commitPosition !== this._commitPosition) throw new Error("transaction snapshot cut mismatch");
       for (const receipt of state.receipts) this._receipts.set(receipt.key, receipt);
+      for (const job of state.outbox ?? []) this._jobs.set(job.id, job);
     }
     this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushedSeq);
     let batches: WalBatch[];
@@ -988,6 +1014,7 @@ export class WorkspaceSequencer {
         this._receipts.set(receipt.key, receipt);
         this._receiptGen++;
       }
+      if (b.outboxOps) this.applyOutbox(b.outboxOps);
       if (b.epoch === epoch && b.batchNum >= this._nextBatchNum) this._nextBatchNum = b.batchNum + 1;
       for (const ev of b.events) {
         if (ev.seq <= Math.max(flushedSeq, this._wal[this._wal.length - 1]?.seq ?? 0)) continue;
@@ -1017,7 +1044,7 @@ export class WorkspaceSequencer {
 
     const migrate = root.formatVersion === 3 && this.usesReceipts;
     if (epoch > root.epoch || migrate) {
-      if (this._dirtyKeys.size || this.receiptsDirty) await this.performFlushL0ToR2(true);
+      if (this._dirtyKeys.size || this.privateDirty) await this.performFlushL0ToR2(true);
       // The last legacy tail must be consolidated and trimmed under v3 semantics.
       await this.withManifestLock(() => this.swapRoot(current => {
         if (migrate && current.formatVersion === 3) {
@@ -1038,6 +1065,7 @@ export class WorkspaceSequencer {
   private shouldFlush(): boolean {
     return (
       this._wal.length >= this._flushThreshold || this._receiptGen - this._flushedReceiptGen >= this._flushThreshold ||
+      this._outboxDirtyGen - this._flushedOutboxGen >= this._flushThreshold ||
       (this._flushThresholdBytes > 0 && this._walBytes >= this._flushThresholdBytes)
     );
   }
@@ -1476,10 +1504,45 @@ export class WorkspaceSequencer {
     return this.commitEntries([entry], { ...this._commitCtx, trusted: true });
   }
 
-  private async prepare(ctx: CommitPipelineContext, entries: CommitBatchEntry[]) {
+  async commitProjection(scopeKey: string, command: WorkspaceCommand) {
+    if (!command.idempotencyKey || this.options.scopeKey) throw new Error("invalid workspace projection");
+    const { name, id, payload } = structuredClone(command);
+    const key = encodeTuple(["scope-proj", this.workspaceId, scopeKey, command.idempotencyKey]);
+    return this.commitOutbox({ write: { command: { name, id, payload } }, terminal: true,
+      receipt: { key, fingerprint: await fingerprint({ name, id, payload }) } });
+  }
+
+  private async commitOutbox(tx: OutboxTransaction) {
+    const { command, mutations = [] } = tx.write ?? {};
+    if (command && mutations.length) throw new Error("choose command or mutations");
+    if (mutations.some(op => op.op === "batch" || op.op === "command")) throw new Error("expected primitive mutations");
+    const ops = [...mutations];
+    if (command) {
+      const def = this._commitCtx.serverCommands?.get(command.name);
+      ops.push({ ...command, op: "command", model: def?.model ?? "" });
+    }
+    const entry = { userId: "_outbox", syncGroups: [], mutations: ops.map((op, localSeq) => ({ op, localSeq, clientEventId: crypto.randomUUID() })) };
+    return this.commitEntries([entry], { ...this._commitCtx, trusted: true, rateLimitPerSec: 0,
+      streams: tx.streams, terminal: tx.terminal }, undefined, tx);
+  }
+
+  private async prepare(ctx: CommitPipelineContext, entries: CommitBatchEntry[], tx?: OutboxTransaction) {
     const position = this._commitPosition + 1;
+    const receipt = tx?.receipt;
+    const prior = receipt && this._receipts.get(receipt.key);
+    if (prior) {
+      if (prior.fingerprint !== receipt!.fingerprint) throw new Error("receipt_conflict");
+      const replay = await planTransaction(ctx, [], position, this._receipts, false);
+      replay.replayHead = prior.outcome.domainSeq;
+      if (!prior.outcome.accepted) replay.rejected.push({ clientEventId: prior.key, reason: prior.outcome.reason! });
+      return replay;
+    }
+    tx?.verify?.();
+    if (tx?.write?.command && !ctx.serverCommands?.has(tx.write.command.name)) throw new Error("unknown server command");
     // Only explicitly speculative sources publish provisional events.
     if (this._speculativeRelay) return planTransaction(ctx, entries, position, this._receipts, false);
+    const stage = new OutboxStage(this._jobs, position, this.options.outbox);
+    await tx?.stage?.(stage);
     const scratch = new RustEngine(this._engine.wasmModule, this.schema);
     scratch.setRowsOnly(true);
     scratch.setUnlogged(true);
@@ -1490,7 +1553,7 @@ export class WorkspaceSequencer {
       scratch.applyCommitted({ events, headSeq: events.at(-1)!.seq, rejected: [] });
     };
     try {
-      return await planTransaction({ ...ctx, view: {
+      const plan = await planTransaction({ ...ctx, stage, view: {
         headSeq: () => head,
         getRow: (model, id) => scratch.get(model, id),
         getRawRow: (model, id) => scratch.getRawConfirmed(model, id),
@@ -1509,13 +1572,41 @@ export class WorkspaceSequencer {
         hasClientEventIds: ids => this.hasClientEventIds(ids.filter(id => !seen.has(id))),
         applyEvent: ev => apply([ev]), applyEvents: apply,
         recordCommitted: (ev, ids) => { head = ev.seq; for (const id of ids) seen.add(id); },
-      } }, entries, position, this._receipts, this.usesReceipts);
+      } }, entries, position, this._receipts, this.usesReceipts && !tx);
+      if (tx && plan.rejected.length) {
+        plan.events.length = 0;
+        head = this._manifest.headSeq;
+      } else if (stage.abortLanes.size) plan.abort = this.outboxRunner.capture(stage.abortLanes);
+      if (receipt) plan.receipts.push({ ...receipt, commitPosition: position,
+        outcome: { accepted: !plan.rejected.length, reason: plan.rejected[0]?.reason, domainSeq: head } });
+      if (!tx || !plan.rejected.length) plan.outboxOps = stage.finish(this._receipts, plan.receipts);
+      if (this.options.outboxHost?.beforeAppend && plan.outboxOps.length) {
+        let at = Infinity;
+        // A settlement can unblock a previously admitted lane successor without changing its record.
+        for (const job of stage.merged()) {
+          if (job.status === "pending") at = Math.min(at, job.deliverAt);
+          if (job.status === "running") at = Math.min(at, job.leaseExpiresAt);
+        }
+        if (Number.isFinite(at)) await this.options.outboxHost.beforeAppend(at);
+      }
+      return plan;
     } finally {
       scratch.raw.free?.();
     }
   }
 
-  private adopt(events: CommittedEvent[], receipts: CommandReceipt[]): void {
+  private applyOutbox(ops: OutboxWalOp[]) {
+    for (const op of ops) {
+      if ("job" in op) this._jobs.set(op.job.id, op.job);
+      else {
+        this._jobs.delete(op.prune);
+        for (const key of op.receiptKeys) this._receipts.delete(key);
+      }
+    }
+    if (this._extWal && ops.length) this._outboxDirtyGen++;
+  }
+
+  private adopt({ events, receipts, outboxOps, abort }: Awaited<ReturnType<typeof planTransaction>>): void {
     try {
       if (events.length) {
         this._engine.applyCommitted({ events, rejected: [], headSeq: events.at(-1)!.seq });
@@ -1524,7 +1615,10 @@ export class WorkspaceSequencer {
       }
       for (const receipt of receipts) this._receipts.set(receipt.key, receipt);
       if (this._extWal && receipts.length) this._receiptGen++;
+      this.applyOutbox(outboxOps);
       this._commitPosition++;
+      abort?.();
+      if (outboxOps.length) this.outboxRunner.changed();
     } catch (err) {
       this.failWal(err);
       throw err;
@@ -1540,29 +1634,35 @@ export class WorkspaceSequencer {
     }, inTransaction);
   }
 
-  private async commitEntries(entries: CommitBatchEntry[], ctx: CommitPipelineContext, inTransaction?: () => void): Promise<ServerBatch> {
+  private commitEntries(entries: CommitBatchEntry[], ctx: CommitPipelineContext, inTransaction?: () => void, tx?: OutboxTransaction) {
+    const run = () => this.commitAdmitted(entries, ctx, inTransaction, tx);
+    return this.options.outboxHost?.admit?.(run) ?? run();
+  }
+
+  private async commitAdmitted(entries: CommitBatchEntry[], ctx: CommitPipelineContext, inTransaction?: () => void, tx?: OutboxTransaction): Promise<ServerBatch> {
     const startMs = Date.now();
     await this.ensureInitialized();
-    if (this._extWal) return this.commitToExternalWal(this._extWal, entries, startMs, ctx);
+    if (this._extWal) return this.commitToExternalWal(this._extWal, entries, startMs, ctx, tx);
 
     const unlock = await this.lockCommits();
     let plan: Awaited<ReturnType<typeof planTransaction>>;
     let committedHeadSeq: number;
     try {
       this.assertWalHealthy();
-      if (this.options.isFenced?.()) throw new Error("scope_deleted");
+      if (this.options.isFenced?.()) throw tx ? new LeaseLostError() : new Error("scope_deleted");
       this._commitsInFlight++;
       try {
-        plan = await this.prepare(ctx, entries);
+        plan = await this.prepare(ctx, entries, tx);
       } finally {
         this._commitsInFlight--;
       }
-      if (this.options.isFenced?.()) throw new Error("scope_deleted");
-      if (plan.events.length || plan.receipts.length || (inTransaction && !plan.rejected.length)) {
-        this.persistBatchToSql(plan.events, plan.receipts, plan.rejected.length ? undefined : inTransaction);
-        this.adopt(plan.events, plan.receipts);
+      if (plan.replayHead === undefined) tx?.verify?.();
+      if (this.options.isFenced?.()) throw tx ? new LeaseLostError() : new Error("scope_deleted");
+      if (plan.events.length || plan.receipts.length || plan.outboxOps.length || (inTransaction && !plan.rejected.length)) {
+        this.persistBatchToSql(plan.events, plan.receipts, plan.outboxOps, plan.rejected.length ? undefined : inTransaction);
+        this.adopt(plan);
       }
-      committedHeadSeq = this._manifest.headSeq;
+      committedHeadSeq = plan.replayHead ?? this._manifest.headSeq;
     } finally {
       unlock();
     }
@@ -1679,6 +1779,7 @@ export class WorkspaceSequencer {
   }
 
   private failWal(err: unknown): void {
+    this.outboxRunner.stop();
     this._walBroken ??= err;
     if (err instanceof WalFencedError && !this._fencedNotified) {
       this._fencedNotified = true;
@@ -1730,6 +1831,7 @@ export class WorkspaceSequencer {
     entries: CommitBatchEntry[],
     startMs: number,
     ctx: CommitPipelineContext,
+    tx?: OutboxTransaction,
   ): Promise<ServerBatch> {
     this.assertWalHealthy();
     const unlock = await this.lockCommits();
@@ -1739,12 +1841,12 @@ export class WorkspaceSequencer {
     // An earlier flush can finish during append. Pin the base rows until adoption.
     this._commitsInFlight++;
     try {
-      if (this.options.isFenced?.()) throw new Error("scope_deleted");
+      if (this.options.isFenced?.()) throw tx ? new LeaseLostError() : new Error("scope_deleted");
       this.assertWalHealthy();
       let plan: Awaited<ReturnType<typeof planTransaction>>;
       const headBefore = this._manifest.headSeq;
       try {
-        plan = await this.prepare(ctx, entries);
+        plan = await this.prepare(ctx, entries, tx);
       } catch (err) {
         // Events planned before the failure are in memory but not in the WAL.
         if (this._manifest.headSeq !== headBefore) this.failWal(err);
@@ -1753,7 +1855,7 @@ export class WorkspaceSequencer {
       const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
       committedCount = committed.length;
       acked = ackedClientEventIds.length > 0;
-      const headSeq = committed.at(-1)?.seq ?? this._manifest.headSeq;
+      const headSeq = plan.replayHead ?? committed.at(-1)?.seq ?? this._manifest.headSeq;
       const hasEvictions = Object.keys(evictionsBySeq).length > 0;
       const partitionFields = this.partitionId
         ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: headSeq } }
@@ -1761,11 +1863,13 @@ export class WorkspaceSequencer {
 
       let durability: Promise<unknown> = Promise.resolve();
       let walBatch: WalBatch | null = null;
-      if (committed.length || plan.receipts.length) {
-        if (this.options.isFenced?.()) throw new Error("scope_deleted");
+      if (committed.length || plan.receipts.length || plan.outboxOps.length) {
+        tx?.verify?.();
+        if (this.options.isFenced?.()) throw tx ? new LeaseLostError() : new Error("scope_deleted");
         const batchNum = this._nextBatchNum++;
         walBatch = {
           ...(this.usesReceipts && { formatVersion: 4, commitPosition: this._commitPosition + 1, receipts: plan.receipts }),
+          ...(plan.outboxOps.length && { outboxOps: plan.outboxOps }),
           batchId: generateId(),
           epoch: this._ownerEpoch,
           batchNum,
@@ -1781,7 +1885,7 @@ export class WorkspaceSequencer {
         durability.catch((err: unknown) => this.failWal(err));
         if (!this._speculativeRelay) {
           await durability;
-          this.adopt(committed, plan.receipts);
+          this.adopt(plan);
           this._durableSeq = headSeq;
           if (committed.length) this.notifyDurable(committed);
         }
@@ -2031,12 +2135,12 @@ export class WorkspaceSequencer {
    * Persist WAL rows, dedup entries, and updated manifest in one synchronous SQLite
    * transaction using multi-row INSERTs chunked to Cloudflare's 100-param limit.
    */
-  private persistBatchToSql(events: CommittedEvent[], receipts: CommandReceipt[], inTransaction?: () => void): void {
+  private persistBatchToSql(events: CommittedEvent[], receipts: CommandReceipt[], ops: OutboxWalOp[], inTransaction?: () => void): void {
     const wal = this._walStore;
     if (!wal) return;
     wal.transaction(() => {
       wal.insertEvents(events);
-      wal.recordTransaction(this._commitPosition + 1, receipts);
+      wal.recordTransaction(this._commitPosition + 1, receipts, ops);
       this.options.onCommittedInSqlTx?.(this._sql!, events);
       inTransaction?.();
       this.persistManifestToSql(events.at(-1)?.seq);
@@ -2108,14 +2212,16 @@ export class WorkspaceSequencer {
       this.assertWalHealthy();
     }
 
-    if (!this._dirtyKeys.size && !this.receiptsDirty) return null;
+    if (!this._dirtyKeys.size && !this.privateDirty) return null;
     const generation = this._receiptGen;
+    const outboxGeneration = this._outboxDirtyGen;
     const cut = this._commitPosition;
     const snapshot = this._extWal && this._root?.formatVersion === 4 ? {
       flushedCommitPosition: cut,
       txStateSnapshotKey: `${this.r2Prefix()}/txstate/${this._ownerEpoch}/${cut}/${uniqueObjectId()}.json`,
     } : undefined;
-    const state = snapshot && JSON.stringify({ commitPosition: cut, receipts: [...this._receipts.values()] } satisfies TransactionSnapshot);
+    const state = snapshot && JSON.stringify({ commitPosition: cut, receipts: [...this._receipts.values()],
+      outbox: [...this._jobs.values()] } satisfies TransactionSnapshot);
     const uploadState = async () => {
       if (!snapshot || !state) return;
       const put = await this._objectStore!.put(snapshot.txStateSnapshotKey, state, { onlyIf: { absent: true } });
@@ -2126,6 +2232,7 @@ export class WorkspaceSequencer {
       await uploadState();
       await this.withManifestLock(() => this.swapRoot(current => ({ ...current, ...snapshot, epoch: this._ownerEpoch })));
       this._flushedReceiptGen = generation;
+      this._flushedOutboxGen = outboxGeneration;
       await this._extWal!.trim(cut);
       return null;
     }
@@ -2309,6 +2416,7 @@ export class WorkspaceSequencer {
 
     try {
       this._flushedReceiptGen = generation;
+      this._flushedOutboxGen = outboxGeneration;
       await this.afterConsolidationSwap(flushUpToSeq, dedupSnapshot, flushedDocIds, rows);
     } finally {
       endPublishing(true);
@@ -2826,7 +2934,7 @@ export class WorkspaceSequencer {
   }
 
   hasDirtyOrFlushingRows(): boolean {
-    return this._dirtyKeys.size > 0 || this.receiptsDirty || this._flushingKeys !== null;
+    return this._dirtyKeys.size > 0 || this.privateDirty || this._flushingKeys !== null;
   }
 
   segmentR2Key(segId: string): string {

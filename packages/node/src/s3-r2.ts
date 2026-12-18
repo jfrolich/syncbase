@@ -437,6 +437,13 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
     return { etag: normalizeEtag(res.headers.get("etag")) };
   }
 
+  async deleteIfMatch(key: string, etag: string) {
+    const res = await this.send("DELETE", this.objectUrl(key), { "if-match": `"${normalizeEtag(etag)}"` }, undefined, `DELETE ${key}`);
+    if (res.status === 412 || res.status === 404) return false;
+    if (!res.ok) throw new ObjectStoreError(`S3 DELETE failed (${res.status})`, { status: res.status });
+    return true;
+  }
+
   async delete(key: string | string[]): Promise<void> {
     const keys = Array.isArray(key) ? key : [key];
     if (keys.length === 0) return;

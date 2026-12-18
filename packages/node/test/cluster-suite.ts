@@ -33,6 +33,7 @@ import {
   nodeBundleKeyPrefix,
   nodeLeaseKey,
   parseManifestV2,
+  rendezvousPickOwner,
   walJsonParse,
   workspaceStoragePrefix,
 } from "@syncbase/runtime";
@@ -551,7 +552,17 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
 
     test("workspaces are isolated and spread over the replicas; follower mode packs their commits into fewer bucket PUTs", async () => {
       const c = trackCluster(await startCluster(walMode, { bundleFlushIntervalMs: 30 }));
-      const names = Array.from({ length: 6 }, (_, i) => `tenant-${i}`);
+      // Node IDs change on every boot. Choose two tenants on one replica for the mixed
+      // bundle and one on each other replica, rather than relying on a random split.
+      const nodes = c.replicas.map(r => ({ nodeId: r.nodeId, ownerUrl: r.url }));
+      const tenants = new Map(nodes.map(n => [n.nodeId, [] as string[]]));
+      for (let i = 0; i < 100 && [...tenants.values()].some(group => group.length < 2); i++) {
+        const name = `tenant-${i}`;
+        const owner = rendezvousPickOwner(workspaceStoragePrefix(name), nodes)!;
+        tenants.get(owner.nodeId)!.push(name);
+      }
+      const names = [...tenants.values()].flatMap((group, i) => group.slice(0, i === 0 ? 2 : 1));
+      expect(names).toHaveLength(4);
       const clients = new Map<string, SyncedStore>();
       await Promise.all(names.map(async (ws) => {
         const s = c.client(ws, "alice");
@@ -564,7 +575,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       );
       // Each workspace has exactly one owner, and no replica is asked to own them all.
       for (const ws of names) expect(c.replicas.filter((r) => r.ownedWorkspaceIds().includes(ws))).toHaveLength(1);
-      expect(new Set(names.map((ws) => c.ownerOf(ws)!.nodeId)).size).toBeGreaterThan(1);
+      expect(new Set(names.map((ws) => c.ownerOf(ws)!.nodeId)).size).toBe(3);
 
       const rounds = 3;
       for (let round = 0; round < rounds; round++) {

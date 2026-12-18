@@ -4,13 +4,103 @@ import {
   type AuthenticatedUser, type CommitBatchEntry, type DurableObjectStateLike, type FanoutTarget,
   type HibernatableWebSocket, type R2BucketLike, type ScopeAcl, type ScopedRoomClient,
   type SequencerRpcClient, type SequencerWorkerClient, type SocketAttachment, type SyncbaseApp,
-  type SyncbaseServerWasmModule, type SyncbaseWorkerConfig,
+  type SyncbaseServerWasmModule, type SyncbaseWorkerConfig, type WorkspaceCommand, type OutboxFilter,
 } from "@syncbase/runtime";
 
 interface State extends DurableObjectStateLike {
   id: { name?: string };
-  storage: DurableObjectStateLike["storage"] & { transactionSync<T>(fn: () => T): T };
+  storage: DurableObjectStateLike["storage"] & { transactionSync<T>(fn: () => T): T; deleteAlarm?(): Promise<void> };
+  blockConcurrencyWhile?<T>(fn: () => Promise<T>): Promise<T>;
+  abort?(message: string): void;
   waitUntil(task: Promise<unknown>): void;
+}
+
+type Source = WorkspaceSequencer | ScopedSyncRoom;
+type Operations = Pick<WorkspaceSequencer["outboxRunner"], "listOutbox" | "replayDeadLetter" | "purgeDeadLetter"> & { alarm(): Promise<void> };
+
+// Bound the application callbacks inside the room's drain so a timeout releases it for retries.
+async function projectionDeadline<T>(result: T | Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([result, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("search projection timeout")), 10000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** All alarm writes, including idle deletion, join this queue. Only the writer computes the deadline. */
+class SourceAlarm {
+  private queue = Promise.resolve();
+  private maintenance = Infinity;
+  private inFlightAdmissions = 0;
+  private source?: Source;
+  constructor(private ctx: State) {}
+
+  boot(open: () => Source) {
+    if (!this.ctx.blockConcurrencyWhile) { this.source = open(); return; }
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.maintenance = Math.min(await this.ctx.storage.getAlarm?.() ?? Infinity, Date.now() + 60000);
+      await this.arm();
+      this.source = open();
+      await this.source.ensureInitialized();
+      await this.arm();
+    });
+  }
+
+  private arm() {
+    return this.queue = this.queue.then(async () => {
+      const runner = this.source?.outboxRunner;
+      const active = this.inFlightAdmissions > 0 || runner?.hasActiveOrDueWork();
+      const at = Math.min(active ? Date.now() + 60000 : Infinity, runner?.nextWakeAt() ?? Infinity, this.maintenance);
+      try {
+        if (Number.isFinite(at)) await this.ctx.storage.setAlarm?.(at);
+        else await this.ctx.storage.deleteAlarm?.();
+      } catch (error) {
+        console.error("Alarm update failed", error);
+        this.ctx.abort?.("Alarm update failed");
+        throw error;
+      }
+    });
+  }
+
+  schedule = (at: number) => {
+    this.maintenance = Math.min(this.maintenance, at);
+    return this.arm();
+  };
+  admit = async <T>(run: () => Promise<T>) => {
+    this.inFlightAdmissions++;
+    try {
+      await this.arm();
+      return await run();
+    } finally {
+      this.inFlightAdmissions--;
+      await this.arm();
+    }
+  };
+  host = { manualStart: true, admit: this.admit, changed: () => this.ctx.waitUntil(this.arm()) };
+
+  private dispatch(run: () => Promise<unknown>) {
+    this.ctx.waitUntil(this.admit(run).catch(async err => {
+      console.error("Source alarm task failed", err);
+      await this.schedule(Date.now() + 1000);
+    }));
+  }
+
+  async alarm() {
+    const source = this.source!;
+    this.maintenance = Infinity;
+    await this.admit(async () => {
+      await source.ensureInitialized();
+      if (source instanceof ScopedSyncRoom && await source.isDeleted()) {
+        this.dispatch(() => source.onAlarm());
+        return;
+      }
+      const seq = source instanceof ScopedSyncRoom ? source.sequencer : source;
+      this.dispatch(() => source.outboxRunner.wake());
+      this.dispatch(() => seq.onAlarm());
+      if (source instanceof ScopedSyncRoom) this.dispatch(() => source.flushSearchProjection());
+    });
+  }
 }
 
 interface Namespace<T> { getByName(name: string): T }
@@ -26,9 +116,9 @@ export interface CloudflareHost<E> {
 }
 export interface CloudflareBindings {
   SYNCBASE_R2: R2BucketLike;
-  SEQUENCER: Namespace<SequencerWorkerClient & SequencerRpcClient & { compact(): Promise<void> }>;
+  SEQUENCER: Namespace<SequencerWorkerClient & SequencerRpcClient & Operations & Pick<WorkspaceSequencer, "commitProjection"> & { compact(): Promise<void> }>;
   FANOUT: Namespace<Upgrade & FanoutTarget & { submitMutations(entry: CommitBatchEntry): Promise<ServerBatch> }>;
-  SCOPED_ROOM?: Namespace<Upgrade & ScopedRoomClient>;
+  SCOPED_ROOM?: Namespace<Upgrade & ScopedRoomClient & Operations>;
   COMPACT_WORKSPACES?: string;
   SYNCBASE_MAX_FILE_BYTES?: string;
 }
@@ -67,20 +157,30 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
 }): CloudflareHost<Env> {
   const schema = app.schema ?? buildSchemaDescriptor(app.models!);
   const segmentCodec = createWasmSegmentCodec(options.wasm);
-  function source(ctx: State, env: Env, workspaceId: string) {
+  function source(ctx: State, env: Env, workspaceId: string, alarm: SourceAlarm) {
     const { storage } = ctx;
     return { ...app, schema, segmentCodec, workspaceId, r2: env.SYNCBASE_R2,
+      outboxHost: alarm.host, scheduleAlarm: alarm.schedule, flushMode: "alarm" as const,
       sql: { exec: storage.sql.exec.bind(storage.sql), transactionSync: storage.transactionSync.bind(storage) },
       waitUntil: ctx.waitUntil.bind(ctx) };
   }
   class SequencerDO extends options.DurableObject {
-    readonly #seq: WorkspaceSequencer;
+    #seq!: WorkspaceSequencer;
+    readonly #alarm: SourceAlarm;
     constructor(ctx: State, env: Env) {
       super(ctx, env);
-      const id = identity(ctx);
-      this.#seq = new WorkspaceSequencer({ ...source(ctx, env, id), fanoutMode: "background",
-        fanoutTargets: [{ broadcastDelta: (...args) => env.FANOUT.getByName(id).broadcastDelta(...args) }] });
+      this.#alarm = new SourceAlarm(ctx);
+      this.#alarm.boot(() => {
+        const id = identity(ctx);
+        return this.#seq = new WorkspaceSequencer({ ...source(ctx, env, id, this.#alarm), fanoutMode: "background",
+          fanoutTargets: [{ broadcastDelta: (...args) => env.FANOUT.getByName(id).broadcastDelta(...args) }] });
+      });
     }
+    alarm() { return this.#alarm.alarm(); }
+    commitProjection(key: string, command: WorkspaceCommand) { return this.#seq.commitProjection(key, command); }
+    listOutbox(filter: OutboxFilter, principal?: unknown) { return this.#seq.outboxRunner.listOutbox(filter, principal); }
+    replayDeadLetter(...args: Parameters<Operations["replayDeadLetter"]>) { return this.#seq.outboxRunner.replayDeadLetter(...args); }
+    purgeDeadLetter(...args: Parameters<Operations["purgeDeadLetter"]>) { return this.#seq.outboxRunner.purgeDeadLetter(...args); }
     getHeadSeq() { return this.#seq.getHeadSeq(); }
     commitBatch(entry: CommitBatchEntry) { return this.#seq.commitBatch(entry); }
     commitMultiUserBatch(entries: CommitBatchEntry[]) { return this.#seq.commitMultiUserBatch(entries); }
@@ -111,24 +211,39 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     submitMutations(entry: CommitBatchEntry) { return this.#fanout.submitMutations(entry); }
   }
   class ScopedRoomDO extends options.DurableObject {
-    readonly #room: ScopedSyncRoom;
+    #room!: ScopedSyncRoom;
+    readonly #alarm: SourceAlarm;
     constructor(ctx: State, env: Env) {
       super(ctx, env);
-      const [id, scopeKey]: [string, string] = JSON.parse(identity(ctx));
-      this.#room = new ScopedSyncRoom({ ...source(ctx, env, id), ctx, scopeKey, acl: { aclSeq: -1, syncGroups: [] } });
+      this.#alarm = new SourceAlarm(ctx);
+      this.#alarm.boot(() => {
+        const [id, scopeKey]: [string, string] = JSON.parse(identity(ctx));
+        const search = app.searchProjection;
+        return this.#room = new ScopedSyncRoom({ ...source(ctx, env, id, this.#alarm), ctx, scopeKey, acl: { aclSeq: -1, syncGroups: [] },
+          searchProjection: search && { ...search, projector: input => projectionDeadline(search.projector(input)),
+            sink: { emit: event => projectionDeadline(search.sink.emit(event)) } },
+          outboxHost: { ...this.#alarm.host, workspaceCommand: (key, cmd) => env.SEQUENCER.getByName(id).commitProjection(key, cmd) } });
+      });
     }
+    listOutbox(filter: OutboxFilter, principal?: unknown) { return this.#room.outboxRunner.listOutbox(filter, principal); }
+    replayDeadLetter(...args: Parameters<Operations["replayDeadLetter"]>) { return this.#room.outboxRunner.replayDeadLetter(...args); }
+    purgeDeadLetter(...args: Parameters<Operations["purgeDeadLetter"]>) { return this.#room.outboxRunner.purgeDeadLetter(...args); }
     fetch(request: Request) { return accept(request, this.#room); }
     webSocketMessage(ws: HibernatableWebSocket, msg: string | ArrayBuffer) { return this.#room.onWebSocketMessage(ws, msg); }
     webSocketClose(ws: HibernatableWebSocket) { this.#room.onWebSocketClose(ws); }
-    alarm() { return this.#room.onAlarm(); }
+    alarm() { return this.#alarm.alarm(); }
     isDeleted() { return this.#room.isDeleted(); }
-    updateScopeAcl(acl: ScopeAcl) { return this.#room.updateScopeAcl(acl); }
+    updateScopeAcl(acl: ScopeAcl) { return this.#alarm.admit(() => this.#room.updateScopeAcl(acl)); }
     submitMutations(entry: CommitBatchEntry) { return this.#room.submitMutations(entry); }
     readScopeHotRows(model?: string) { return this.#room.readScopeHotRows(model); }
     readScopeDelta(after: number, opts?: DeltaOptions) { return this.#room.readScopeDelta(after, opts); }
     readScopeTail(model: string) { return this.#room.readScopeTail(model); }
-    destroyScope(grace?: number) { return this.#room.destroyScope(grace); }
-    finishDeletion() { return this.#room.finishDeletion(); }
+    destroyScope(grace?: number) { return this.#alarm.admit(async () => {
+      const result = await this.#room.destroyScope(grace);
+      await this.#alarm.schedule(Date.now());
+      return result;
+    }); }
+    finishDeletion() { return this.#alarm.admit(() => this.#room.finishDeletion()); }
   }
   return { SequencerDO, FanoutDO, ScopedRoomDO,
     async fetch(request: Request, env: Env) {

@@ -116,6 +116,8 @@ The server registers the same command. `apply` must be a pure calculation: no cl
 
 For a rule only the server can decide, queue a `serverOnly` command offline. The owner runs `defineServerCommand` in isolation, then commits the changes and a private receipt together. A retry returns the same outcome. The sync cursor counts row events, while `commitPosition` counts every transaction, including a rejection that writes only a receipt. Upgrade all cluster readers before enabling [durable receipts]({{origin}}/docs#durable-receipts-and-upgrades).
 
+A command can queue a [transactional outbox]({{origin}}/docs#transactional-outbox) job in the same commit. The workspace or room runs it after storage succeeds. A lease fences stale writes. External calls can repeat, so use a stable provider request ID or reconcile before retrying.
+
 ### Rule 3. Shared text: every keystroke is kept
 
 A shared text field merges typing from several writers, wherever each one typed. The technical name is a *CRDT* (conflict-free replicated data type): data built so that edits merge the same way on every device, in any order.

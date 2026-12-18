@@ -26,6 +26,10 @@ import {
 import { isSystemModel } from "./row-source.ts";
 import { createPolicyBeforeWriteHook, type ModelWritePolicy } from "./auth.ts";
 import type { CommandReceipt } from "./host-adapters.ts";
+import { encodeTuple, fingerprint, type OutboxEmit, type OutboxStage, type OutboxWalOp } from "./outbox.ts";
+
+type Expansion = { mutations: MutationOp[]; outbox?: OutboxEmit[]; abortLanes?: string[] };
+type ServerCommandResult = MutationOp[] | Expansion;
 
 export interface ServerCommandDefinition<T = unknown> {
   name: string;
@@ -37,7 +41,7 @@ export interface ServerCommandDefinition<T = unknown> {
     model: string; id: string; current: RowState | null; payload: T;
     getRow(model: string, id: string): Promise<RowState | null>;
     reject(reason: string): never;
-  }): { mutations: MutationOp[] } | Promise<{ mutations: MutationOp[] }>;
+  }): ServerCommandResult | Promise<ServerCommandResult>;
 }
 
 export function defineServerCommand<T = unknown>(command: ServerCommandDefinition<T>): ServerCommandDefinition<T> {
@@ -170,6 +174,9 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
 }
 
 export interface CommitPipelineContext {
+  stage?: OutboxStage;
+  streams?: ReadonlyMap<string, number>;
+  terminal?: boolean;
   serverCommands?: ReadonlyMap<string, ServerCommandDefinition<any>>;
   policies?: Record<string, ModelWritePolicy>;
   trusted?: boolean;
@@ -216,16 +223,21 @@ export interface RequestResult {
   partitionId?: string;
 }
 
-async function fingerprint({ op, name, model, id, payload, syncGroups }: Extract<MutationOp, { op: "command" }>): Promise<string> {
-  const json = JSON.stringify({ op, name, model, id, payload, syncGroups }, (_, value) => value && typeof value === "object" && !Array.isArray(value)
-    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
-  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+function commandHash({ op, name, model, id, payload, syncGroups }: Extract<MutationOp, { op: "command" }>) {
+  return fingerprint({ op, name, model, id, payload, syncGroups });
+}
+
+interface TransactionPlan extends CommitPlan {
+  receipts: CommandReceipt[];
+  requestResults: RequestResult[];
+  outboxOps: OutboxWalOp[];
+  abort?: () => void;
+  replayHead?: number;
 }
 
 /** A command's entire expansion is validated before its one event enters the staged view. */
 export async function planTransaction(ctx: CommitPipelineContext, entries: CommitBatchEntry[],
-  position: number, prior: ReadonlyMap<string, CommandReceipt>, durable: boolean) {
+  position: number, prior: ReadonlyMap<string, CommandReceipt>, durable: boolean): Promise<TransactionPlan> {
   const plan: CommitPlan = { events: [], rejected: [], ackedClientEventIds: [], subHashesBySeq: {}, evictionsBySeq: {} };
   const staged = new Map<string, CommandReceipt>();
   const requestResults: RequestResult[] = [];
@@ -242,7 +254,7 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       const id = mut.clientEventId;
       const key = JSON.stringify([[ctx.trusted ? "trusted" : "client", entry.userId], id]);
       const hash = durable && mut.op?.op === "command" && !hasPrivateMetadata(mut) && !hasPrivateMetadata(mut.op)
-        ? await fingerprint(mut.op) : undefined;
+        ? await commandHash(mut.op) : undefined;
       if (hash) {
         const receipt = staged.get(key) ?? prior.get(key);
         if (receipt) {
@@ -272,7 +284,7 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       rejected: plan.rejected.slice(rejected), ackedClientEventIds: plan.ackedClientEventIds.slice(acked),
       seqs: plan.events.slice(start).map(ev => ev.seq) });
   }
-  return { ...plan, receipts: [...staged.values()], requestResults };
+  return { ...plan, receipts: [...staged.values()], requestResults, outboxOps: [] };
 }
 
 /** Row keys an op reads or writes (the op's own row and the rows of a batch's inner ops). */
@@ -595,6 +607,18 @@ export async function planCommit(
       // WAL and broadcast deltas carry deterministic primitive ops (clients with
       // partial/filtered state never re-run commands against incomplete views).
       const server = opToApply.op === "command" ? ctx.serverCommands?.get(opToApply.name) : undefined;
+      let expansion: Expansion | undefined;
+      const stageExpansion = async (domainSeq: number) => {
+        if (!expansion?.outbox && !expansion?.abortLanes) return true;
+        try {
+          if (!ctx.stage) throw new Error("outbox unavailable");
+          await ctx.stage.emit(expansion.outbox ?? [], expansion.abortLanes ?? [], domainSeq);
+          return true;
+        } catch (err) {
+          for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: (err as Error).message });
+          return false;
+        }
+      };
       if (opToApply.op === "command") {
         await flush();
         const def = ctx.commands.get(opToApply.name);
@@ -613,7 +637,7 @@ export async function planCommit(
           const input = { model: opToApply.model, id: opToApply.id, current: currentRow, payload: opToApply.payload };
           if (server?.internalOnly && !ctx.trusted) throw new Error("forbidden: internalOnly");
           if (server && ctx.partitionId && !scoped && !ctx.resolvePartition) throw new Error("partitioned server commands require resolvePartition");
-          expanded = server ? (await server.execute({ ...input, workspaceId: ctx.workspaceId,
+          const result = server ? await server.execute({ ...input, workspaceId: ctx.workspaceId,
             partitionId: ctx.partitionId, scopeKey: ctx.scopeKey, scopeId: ctx.scopeKey && parseScopeKey(ctx.scopeKey).id,
             nowMs: Date.now(), userId: entry.userId, userSyncGroups: allowedGroups, trusted: !!ctx.trusted,
             getRow: async (model, id) => {
@@ -626,7 +650,9 @@ export async function planCommit(
               }
             },
             reject(reason) { throw new Error(reason); },
-          })).mutations : def!.apply(input);
+          }) : def!.apply(input);
+          expansion = Array.isArray(result) ? { mutations: result } : result;
+          expanded = expansion.mutations;
           if (readFailure) throw readFailure;
           if (!Array.isArray(expanded) || expanded.some(op => !op || op.op === "batch" || op.op === "command")) {
             throw new Error("expected primitive command operations");
@@ -643,6 +669,10 @@ export async function planCommit(
           continue;
         }
         if (expanded.length === 0) {
+          if (server && (expansion.outbox?.length || (ctx.trusted && ctx.terminal))) {
+            await stageExpansion(view.headSeq());
+            continue;
+          }
           for (const cid of allEventIds) {
             rejected.push({
               clientEventId: cid,
@@ -707,6 +737,7 @@ export async function planCommit(
         continue;
       }
       const seq = view.headSeq() + 1 + pending.length;
+      if (expansion && !await stageExpansion(seq)) continue;
       const ev: CommittedEvent = {
         seq,
         clientEventId: mut.clientEventId,
@@ -722,6 +753,15 @@ export async function planCommit(
         ev.fieldStreamFence = Object.fromEntries(stream.fields.map(field => [field,
           { streamId: stream.streamId ?? seq, state: stream.streamId === undefined ? "open" : "closed" },
         ]));
+      } else if (scoped && ctx.streams && (opToApply.op === "patch" || opToApply.op === "put")) {
+        for (const [field, value] of Object.entries(opToApply.fields)) {
+          const key = encodeTuple([opToApply.model, opToApply.id, field]);
+          const streamId = ctx.streams.get(key);
+          if (ctx.terminal && streamId !== undefined) (ev.fieldStreamFence ??= {})[field] = { streamId, state: "closed" };
+          else if (!ctx.terminal && !server && opToApply.op === "patch" && typeof value === "string") {
+            (ev.fieldStreamFence ??= {})[field] = { streamId: seq, state: "open" };
+          }
+        }
       }
       const rows: PendingEvent["rows"] = new Map();
       for (const op of opToApply.op === "batch" ? opToApply.ops : [opToApply]) {

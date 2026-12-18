@@ -711,19 +711,79 @@ export default defineSyncbaseApp({
 
 Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on Bun. The default export supplies `models` or `schema`, shared `commands`, `serverCommands`, policies and optional authenticated HTTP routes outside `/sync/`. The same definition works with `createCloudflareSyncbase` below. A server definition takes precedence over a shared command of the same name.
 
-`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return one or more primitive mutations, never nested batches or commands. Set related rows' groups explicitly. A scope room stamps its own ACL on every operation. For sharded workspaces, supply the partition resolver's `resolveOp` as `resolvePartition` on each sequencer.
+`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. A scope room stamps its own ACL on every operation. For sharded workspaces, supply the partition resolver's `resolveOp` as `resolvePartition` on each sequencer.
 
-`ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only `commitTrusted` can run an `internalOnly` command. A wire flag cannot grant trust.
+`ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only trusted server calls, including job-bound commands, can run an `internalOnly` command. A wire flag cannot grant trust.
 
 ### Durable receipts and upgrades
 
-Registering server commands enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover the original outcome. Changing the request yields `receipt_conflict`. The caller receives an explicit acknowledgement even if no event matches its subscription. A receipt with `headSeq: 0` never moves the sync cursor.
+Registering server commands or configuring `outbox` enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover the original outcome. Changing the request yields `receipt_conflict`. The caller receives an explicit acknowledgement even if no event matches its subscription. A receipt with `headSeq: 0` never moves the sync cursor.
 
 Each coalesced group commits once. Commands see earlier accepted changes; a rejected command rolls back only its own changes. Other readers see the previous state until storage succeeds. An ambiguous append or failed publication stops the owner so recovery can replay durable state. `speculativeRelay` is incompatible with server commands and durable receipts. Commits serialize through the durability round trip; fan-out groups concurrent submissions to amortize it.
 
-SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
+SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`), jobs (`sb_outbox`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
 
-**Upgrade all cluster replicas, followers, compactors and garbage collectors before enabling receipts.** Both epoch and follower WALs consolidate v3 history first, then publish a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. V4 envelopes and manifests reject old readers. Do not roll back to v3 binaries after activation. `domainSeq` counts public events; `commitPosition` counts transactions, including receipt-only rejections. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` receipt snapshot together. Only domain events reach replication clients. There is no background job or outbox API in this release.
+**Upgrade all cluster replicas, followers, compactors and garbage collectors before enabling receipts or the outbox.** Both epoch and follower WALs consolidate v3 history first, then publish a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. V4 envelopes and manifests reject old readers. Do not roll back to v3 binaries after activation. `domainSeq` counts public events; `commitPosition` counts transactions, including receipt-only rejections and job transitions. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` snapshot of receipts and jobs together. Only domain events reach replication clients.
+
+### Transactional outbox
+
+Use the outbox when a successful command must trigger an external action. The owner commits the job with the command, then runs its handler outside the transaction. An emit-only command can return `mutations: []` and still receives a durable acknowledgement. An internal command paired with `commitAndAck` can also return no changes.
+
+```ts
+import {
+  defineOutboxHandler, defineServerCommand, defineSyncbaseApp,
+} from "@syncbase/node";
+
+const queueBuild = defineServerCommand({
+  name: "queueBuild", model: "Build",
+  execute({ model, id, current, reject }) {
+    if (current?.fields.state?.value !== "approved") {
+      reject("approval required");
+    }
+    return {
+      mutations: [{ op: "patch", model, id, fields: { state: "queued" } }],
+      outbox: [{ id, topic: "build", payload: { buildId: id } }],
+    };
+  },
+});
+const build = defineOutboxHandler<{ buildId: string }>({
+  topic: "build",
+  async run(job, ctx) {
+    // The application supplies a provider that deduplicates this key.
+    const key = JSON.stringify([ctx.workspaceId, ctx.scopeKey, job.id]);
+    await provider.enqueue(job.payload.buildId, { key, signal: ctx.signal });
+    return { kind: "ack" };
+  },
+});
+export default defineSyncbaseApp({
+  models: [Build], serverCommands: [queueBuild],
+  outbox: { handlers: [build] },
+});
+```
+
+Give each obligation an immutable ID unique within its workspace or room. Repeating the same ID, topic, version (default 1) and JSON payload does nothing. Changing any content under that ID rejects the command with `outbox_id_conflict`. The owner checks `maxOutboxPayloadBytes` (64 KiB) and `maxOutboxSnapshotBytes` (4 MiB of active and dead jobs) before admitting new jobs. It truncates errors to `maxLastErrorBytes` (2 KiB). Completed jobs drop their payloads. The owner prunes completed IDs and their job receipts together on outbox writes, subject to `outboxDoneRetentionMs` (24 hours) and `maxRetainedDoneIds` (10,000). Never reuse an ID after that window.
+
+Set `deliverAt` to an epoch time in milliseconds and `lane` to serialize related work. The runner orders ready jobs by deadline, transaction position and emission order. Delayed retries and missing handlers let other ready jobs proceed. Default concurrency is 4 per workspace and 16 per room. `abortLanes` signals only attempts already running locally when the command commits. Check application generations before applying results, since cancellation is best effort.
+
+### Handler leases and retries
+
+The handler reads its source through `ctx.getRow` and `ctx.query`. Call `ctx.heartbeat()` before the lease expires (default `leaseMs: 60000`). Use `ctx.commit({ operationId, mutations })` for intermediate writes and `ctx.commitAndAck({ command: { name, id, payload } })` to write and settle atomically. Either method takes primitive mutations or a command. In a room, an intermediate string patch opens a stream. Pass the patch sequence as `streamId` and an increasing `streamSeq` to `ctx.stream({ model, id, field, value, streamId, streamSeq })`. Finish with a durable `commitAndAck` patch of the same field.
+
+Keep operation IDs stable across attempts. The terminal default is `terminal`. A matching receipt recovers the original result even after expiry. Changed input yields `receipt_conflict`; a stale attempt without a receipt gets `LeaseLostError`. Rejected writes throw. The first settlement wins. Call `ack`, `nack` or `deadLetter` on the context, or return an `ack`, `nack` or `dead` outcome. Returning nothing without settling retries as `outbox_unsettled`. The optional `onReport` hook receives misuse after settlement. Use `ctx.nack({ deliverAt, countAttempt: false })` for a provider's retry deadline. Defaults are five attempts, exponential backoff from one to 60 seconds, and five expired-lease restarts.
+
+**A lease protects Syncbase writes only.** Default `replay: "safe"` can repeat external calls. Give the provider a stable correlation ID before dispatch. Saving a returned handle alone leaves a crash window. For nonrepeatable calls use `replay: "unsafe"` and reconcile in `onInterrupted`. Expiry, graceful drain or an ambiguous failure sends unsafe work there instead of rerunning it. Without that handler it becomes a dead letter. Deployments can tighten the stored policy but cannot weaken it. `classifyError` returns `retry`, `permanent` or `ambiguous`; unclassified throws default to retry for safe jobs and ambiguous for unsafe jobs.
+
+For detached work, persist the correlation ID before an early webhook can arrive. Model approvals as rows and resume with a command. Scoped handlers can send complete replacement summaries with `ctx.workspace.commitCommand({ idempotencyKey, name, id, payload })`. The key includes the workspace and scope. Have the parent ignore stale positions and closed sessions by returning `[]`. Close the parent first and emit a parent-owned cleanup job carrying the external handle. `destroyScope()` stops local handlers and fences writes; remote cancellation and storage cleanup can finish later.
+
+### Outbox recovery and administration
+
+Cloudflare shares one alarm per source across flushing, search, deletion and work. No fourth Durable Object is needed. Standalone Bun discovers pending jobs and running leases from SQLite on startup. Bun clusters write conditional `_sb_work/` markers before the WAL and reconcile cold work at startup and every 30 seconds. Configure `clusterSecret` for trusted cross-node projections. Missing topic versions stay pending and get another wake within five minutes. The Rust server does not run handlers.
+
+Supply `outbox.authorizeAdmin(principal, { workspaceId, scopeKey })` to allow server-side operator calls. They default to denied and have no client sync route. Use the owning sequencer or room's `outboxRunner` (or the source DO's RPC methods):
+
+- `listOutbox({ status, topic, lane, limit, cursor }, principal)` returns `{ jobs, cursor }` including leases, errors, attempts, restarts and `missingHandler`. All filters are optional.
+- `replayDeadLetter(id, { mode: "reconcile" }, principal)` keeps the ID and routes unsafe work to reconciliation. `mode: "fresh"` creates a new ID and resets the counters. It can repeat external work.
+- `purgeDeadLetter(id, principal)` drops the payload and retains the ID for the deduplication window.
 
 ## CRDT fields
 

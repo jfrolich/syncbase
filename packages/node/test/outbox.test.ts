@@ -1,0 +1,120 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defineServerCommand, MemoryObjectStore, WorkspaceSequencer, ObjectEpochWalStore, type OutboxContext } from "@syncbase/runtime";
+import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
+import { entry, schema } from "../../runtime/test/phase3-helpers.ts";
+import { deferred, PausableStore } from "../../runtime/test/wal-test-helpers.ts";
+import { createStandaloneSyncbaseServer } from "../src/index.ts";
+import { WorkMarker } from "../src/work-marker.ts";
+import { startCluster } from "./cluster-suite.ts";
+
+const serverCommands = [defineServerCommand<number>({ name: "start", model: "Issue", execute: ({ id, payload }) => ({
+  mutations: [], outbox: [{ id, topic: "job", payload: {}, deliverAt: payload }],
+}) })];
+const start = (id: string, payload: number) => entry(id, [{ op: "command", name: "start", model: "Issue", id, payload }]);
+const tomorrow = Date.now() + 86400000;
+
+test("standalone boots a hashed room and schedules its still-live lease without a client", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "sb-standalone-"));
+  const running = deferred(), recovered = deferred<string>();
+  let leaseEnds = 0;
+  const open = () => createStandaloneSyncbaseServer({ workspaceId: "org", dataDir, port: 0, schema: scoped, serverCommands,
+    authenticate: () => null, outbox: { handlers: [{ topic: "job", leaseMs: 80, async run(job, ctx) {
+      if (!job.restarts) { leaseEnds = job.leaseExpiresAt; running.resolve(); await new Promise(() => {}); }
+      await ctx.ack();
+      recovered.resolve(ctx.scopeKey!);
+    } }] } });
+  let server = await open();
+  try {
+    await server.scopeRoom("session:one:two", acl).commitBatch(start("start", 0));
+    await running.promise;
+    server.close();
+    server = await open();
+    expect(Date.now()).toBeLessThan(leaseEnds);
+    expect(await recovered.promise).toBe("session:one:two");
+    expect(Date.now()).toBeGreaterThanOrEqual(leaseEnds);
+  } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+const prefix = "workspaces/org", key = `_sb_work/${prefix}`;
+for (const failure of ["before marker", "after marker", "after WAL"]) test(`admission interruption ${failure} never strands an earlier wake`, async () => {
+  const memory = new MemoryObjectStore();
+  const store = new PausableStore(memory);
+  const marker = new WorkMarker(store, prefix, { workspaceId: "org", epoch: 1 }, () => {});
+  const open = (epoch: number) => new WorkspaceSequencer({ workspaceId: "org", schema, objectStore: store, serverCommands,
+    ownerEpoch: epoch, walStore: new ObjectEpochWalStore(store, prefix), outbox: { handlers: [], authorizeAdmin: () => true },
+    outboxHost: { changed() {}, admit: marker.admit, beforeAppend: marker.beforeAppend } });
+  const seq = open(1);
+  await seq.ensureInitialized();
+  await marker.open(seq);
+  await seq.commitBatch(start("later", tomorrow));
+  const read = async () => JSON.parse(await (await memory.get(key))!.text());
+  expect((await read()).nextWakeAt).toBe(tomorrow);
+  const put = store.put.bind(store);
+  store.put = async (path, data, opts) => {
+    if (path === key && failure === "before marker") throw Error("crash");
+    const result = await put(path, data, opts);
+    if (path === key && failure === "after marker") throw Error("crash");
+    if (path.includes("/wal/") && failure === "after WAL") throw Error("crash");
+    return result;
+  };
+  await expect(seq.commitBatch(start("now", 0))).rejects.toThrow();
+  if (failure === "after WAL") await expect(marker.refresh()).rejects.toThrow();
+  marker.stop();
+  store.put = put;
+  const jobs = (await open(2).outboxRunner.listOutbox()).jobs;
+  expect(jobs.map(j => j.id)).toEqual(failure === "after WAL" ? ["later", "now"] : ["later"]);
+  expect((await read()).nextWakeAt).toBe(failure === "before marker" ? tomorrow : 0);
+});
+
+test("idle refresh cannot overtake admission, conditional GC and a displaced owner cannot erase new work", async () => {
+  const store = new MemoryObjectStore();
+  let lost = false;
+  const marker = new WorkMarker(store, prefix, { workspaceId: "org", epoch: 1 }, () => { lost = true; });
+  const seq = new WorkspaceSequencer({ workspaceId: "org", schema, objectStore: store });
+  await marker.open(seq);
+  await marker.beforeAppend(tomorrow);
+  await marker.admit(async () => {
+    await marker.beforeAppend(1);
+    await marker.refresh();
+    expect(JSON.parse(await (await store.get(key))!.text()).nextWakeAt).toBe(1);
+  });
+  const idle = (await store.get(key))!;
+  expect(JSON.parse(await idle.text()).idle).toBe(true);
+  const replacement = new WorkMarker(store, prefix, { workspaceId: "org", epoch: 2 }, () => {});
+  await replacement.open(seq);
+  await replacement.beforeAppend(10);
+  expect(await store.deleteIfMatch(key, idle.etag)).toBe(false);
+  await expect(marker.beforeAppend(0)).rejects.toThrow();
+  expect(lost).toBe(true);
+  expect(JSON.parse(await (await store.get(key))!.text())).toMatchObject({ epoch: 2, nextWakeAt: 10 });
+});
+
+test("cluster recovers due work past a bad marker and spares a running handler on idle eviction", async () => {
+  const running = deferred<OutboxContext>(), errors: unknown[] = [];
+  const cluster = await startCluster("follower", { schema: scoped, serverCommands, autoCompaction: false,
+    outbox: { handlers: [{ topic: "job", async run(_, ctx) { running.resolve(ctx); await new Promise(() => {}); } }], onReport: e => errors.push(e) } });
+  try {
+    const scopeKey = "session:eng";
+    const first = cluster.replicas[0]!;
+    await first.updateScopeAcl("org", scopeKey, acl);
+    const owner = cluster.replicas.find(r => r.scopeRoom("org", scopeKey))!;
+    const room = owner.scopeRoom("org", scopeKey)!;
+    await room.commitBatch(start("later", tomorrow));
+    expect(await owner.evictIdle({ idleMs: 0 })).toContain("org");
+    await first.updateScopeAcl("org", scopeKey, acl);
+    const active = cluster.replicas.find(r => r.scopeRoom("org", scopeKey))!;
+    await active.scopeRoom("org", scopeKey)!.commitBatch(start("now", 0));
+    const ctx = await running.promise;
+    expect(await active.evictIdle({ idleMs: 0 })).toBeEmpty();
+    await cluster.store.put("_sb_work/!bad", "{");
+    await cluster.gracefulStop(active);
+    const next = cluster.live()[0]!;
+    await next.reconcileWork();
+    expect(errors.length).toBeGreaterThan(0);
+    expect(next.scopeRoom("org", scopeKey)).toBeDefined();
+    expect(ctx.signal.aborted).toBe(true);
+  } finally { await cluster.close(); }
+});

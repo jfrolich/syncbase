@@ -59,7 +59,8 @@ export * from "./s3-r2.ts";
 export * from "./cluster.ts";
 export * from "./disk-block-cache.ts";
 export * from "./local-wal.ts";
-export { defineServerCommand, defineSyncbaseApp } from "@syncbase/runtime";
+export { defineOutboxHandler, defineServerCommand, defineSyncbaseApp, LeaseLostError, type OutboxHandler, type OutboxContext, type OutboxJob,
+  type OutboxEmit, type OutboxOptions, type OutboxRunOutcome, type FailureDisposition } from "@syncbase/runtime";
 
 export function openDiskSqlite(dbPath: string, sqliteSynchronous: "FULL" | "NORMAL" = "FULL"): { sql: SqlStorageLike; close(): void } {
   mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -257,6 +258,15 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
     }
   }
 
+  async deleteIfMatch(key: string, etag: string) {
+    const file = this.resolveKey(key);
+    return this.withKeyLock(file, () => {
+      if (this.statObject(file)?.etag !== etag) return false;
+      unlinkSync(file);
+      return true;
+    });
+  }
+
   async delete(key: string | string[]): Promise<void> {
     for (const k of Array.isArray(key) ? key : [key]) {
       const p = this.resolveKey(k);
@@ -320,6 +330,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
 }
 
 export interface StandaloneServerOptions {
+  outbox?: import("@syncbase/runtime").OutboxOptions;
   http?: import("@syncbase/runtime").SyncbaseApp["http"];
   durableReceipts?: boolean;
   schemaVersion?: number;
@@ -389,6 +400,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     migrations: options.migrations, durableReceipts: options.durableReceipts };
   const sequencer = new WorkspaceSequencer({
     ...versions,
+    outbox: options.outbox,
     workspaceId: options.workspaceId,
     schema,
     sql: seqDb.sql,
@@ -424,12 +436,26 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     let room = rooms.get(scopeKey);
     if (!room) {
       room = new ScopedSyncRoom({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
+        outbox: options.outbox, outboxHost: { workspaceCommand: (key, cmd) => sequencer.commitProjection(key, cmd) },
         serverCommands: options.serverCommands, policies: options.policies,
         beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
         searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing });
       rooms.set(scopeKey, room);
     }
     return room;
+  }
+  // Filenames are opaque. Only open a room when the database itself reports unfinished work.
+  for (const file of readdirSync(options.dataDir)) {
+    if (!/^[a-f0-9]{64}\.sqlite$/.test(file)) continue;
+    const db = new Database(path.join(options.dataDir, file), { readonly: true });
+    try {
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_outbox'").get()) continue;
+      const source = db.query<{ workspaceId: string; scopeKey: string | null }, []>(`SELECT workspaceId, scopeKey FROM sb_meta
+        WHERE EXISTS (SELECT 1 FROM sb_outbox WHERE json_extract(json,'$.status') IN ('pending','running'))`).get();
+      if (source?.workspaceId === options.workspaceId && source.scopeKey) {
+        await scopeRoom(source.scopeKey, { aclSeq: -1, syncGroups: [] }).ensureInitialized();
+      }
+    } finally { db.close(); }
   }
   const searchOwners = new Map<string, Promise<WorkspaceSequencer>>();
   async function openSearchOwner(partitionId: string) {
@@ -629,8 +655,12 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       if (!ingestor) throw new Error("projectionTargets required");
       await ingestor.applyBatch(events);
     },
+    async drain() {
+      await Promise.all([sequencer.outboxRunner.drain(), ...Array.from(rooms.values(), room => room.outboxRunner.drain())]);
+    },
     close() {
       server.stop(true);
+      sequencer.outboxRunner.stop();
       for (const room of rooms.values()) room.dispose();
       for (const db of databases.values()) db.close();
       seqDb.close();

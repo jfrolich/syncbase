@@ -1,6 +1,6 @@
 # RFC 0006: Server Commands and Minimal Transactional Outbox
 
-- **Status:** Approved architecture (v3.1 — locked for phased implementation: Phase 1a Go, Phase 1b & 2 protocols specified).
+- **Status:** Implemented (v3.1).
 - **Date:** 2026-12-18
 - **Packages:** `@syncbase/client`, `@syncbase/runtime`, `@syncbase/cf`, `@syncbase/node`, `@syncbase/cli`, `@syncbase/schema`, Swift (`syncbase-ffi` / `syncbase-core`), and the Rust sync server.
 - **Wire & storage impact:** Acknowledged `hello`, atomic live evictions, contiguous mirror repair, page-prefix cursors, subscription-filtered HTTP delta, negotiated stream incarnations with durable terminal fences, durable command receipts, and `formatVersion: 4` two-clock WAL/manifest substrate.

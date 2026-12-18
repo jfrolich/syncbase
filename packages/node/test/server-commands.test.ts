@@ -15,15 +15,15 @@ test("a statement failure after the domain and receipt inserts rolls back the re
     expect(db.sql.exec("PRAGMA synchronous").toArray()).toEqual([{ synchronous: 2 }]);
     const request = entry("publish", [{ op: "command", model: "Issue", id: "a", name: "publish", payload: {} }]);
     const serverCommands = [defineServerCommand({ name: "publish", model: "Issue",
-      execute: ({ id }) => ({ mutations: [put(id, { title: "new" }, ["team:a"])] }) })];
+      execute: ({ id }) => ({ mutations: [put(id, { title: "new" }, ["team:a"])], outbox: [{ id, topic: "publish", payload: {} }] }) })];
     const options = { workspaceId: "w", schema, objectStore: new MemoryObjectStore(), serverCommands };
     const seq = new WorkspaceSequencer({ ...options, sql: db.sql });
     await seq.ensureInitialized();
     db.sql.exec(`CREATE TRIGGER fail_clock BEFORE UPDATE ON sb_meta
-      WHEN EXISTS (SELECT 1 FROM sb_wal) AND EXISTS (SELECT 1 FROM sb_receipts)
+      WHEN EXISTS (SELECT 1 FROM sb_wal) AND EXISTS (SELECT 1 FROM sb_receipts) AND EXISTS (SELECT 1 FROM sb_outbox)
       BEGIN SELECT RAISE(ABORT, 'failed clock'); END`);
     await expect(seq.commitBatch(request)).rejects.toThrow("failed clock");
-    for (const table of ["sb_wal", "sb_dedup", "sb_receipts"]) expect(db.sql.exec(`SELECT * FROM ${table}`).toArray()).toEqual([]);
+    for (const table of ["sb_wal", "sb_dedup", "sb_receipts", "sb_outbox"]) expect(db.sql.exec(`SELECT * FROM ${table}`).toArray()).toEqual([]);
     expect(seq.readHotRows(undefined)).toEqual([]);
     expect(seq.commitPosition).toBe(0);
     expect(seq.walBroken).toBe(false);

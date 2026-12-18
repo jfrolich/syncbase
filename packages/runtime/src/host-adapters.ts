@@ -8,6 +8,7 @@
 import type { CommittedEvent, MutationOp } from "@syncbase/client";
 import type { SegmentMeta, SqlStorageLike, WorkspaceManifest } from "./bindings.ts";
 import type { RowEviction } from "./commit-pipeline.ts";
+import type { OutboxWalOp, StoredJob } from "./outbox.ts";
 
 // -----------------------------------------------------------------------------
 // WAL
@@ -15,6 +16,7 @@ import type { RowEviction } from "./commit-pipeline.ts";
 
 /** One committed batch of the hot WAL: contiguous `firstSeq..lastSeq`, in seq order. */
 export interface CommandReceipt {
+  jobId?: string;
   key: string;
   fingerprint: string;
   commitPosition: number;
@@ -24,12 +26,14 @@ export interface CommandReceipt {
 export interface TransactionSnapshot {
   commitPosition: number;
   receipts: CommandReceipt[];
+  outbox?: StoredJob[];
 }
 
 export interface WalBatch {
   formatVersion?: 4;
   commitPosition?: number;
   receipts?: CommandReceipt[];
+  outboxOps?: OutboxWalOp[];
   /** Unique per append attempt, so an owner can recognize its own batch after an ambiguous write. */
   batchId: string;
   epoch: number;
@@ -430,6 +434,7 @@ export class DoSqliteWalStore implements WalStore {
       id INTEGER PRIMARY KEY CHECK (id = 1), workspaceId TEXT NOT NULL, scopeKey TEXT,
       commitPosition INTEGER NOT NULL, formatVersion INTEGER NOT NULL)`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS sb_receipts (key TEXT PRIMARY KEY, json TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sb_outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec(`
         CREATE TABLE IF NOT EXISTS sb_wal (
           seq INTEGER PRIMARY KEY,
@@ -459,9 +464,20 @@ export class DoSqliteWalStore implements WalStore {
     return this.sql.exec<{ json: string }>("SELECT json FROM sb_receipts").toArray().map(r => JSON.parse(r.json));
   }
 
-  recordTransaction(position: number, receipts: CommandReceipt[]): void {
+  readOutbox(): StoredJob[] {
+    return this.sql.exec<{ json: string }>("SELECT json FROM sb_outbox").toArray().map(r => JSON.parse(r.json));
+  }
+
+  recordTransaction(position: number, receipts: CommandReceipt[], ops: OutboxWalOp[]): void {
     for (const receipt of receipts) {
       this.sql.exec("INSERT INTO sb_receipts (key, json) VALUES (?, ?)", receipt.key, JSON.stringify(receipt));
+    }
+    for (const op of ops) {
+      if ("job" in op) this.sql.exec("INSERT OR REPLACE INTO sb_outbox VALUES (?, ?)", op.job.id, JSON.stringify(op.job));
+      else {
+        this.sql.exec("DELETE FROM sb_outbox WHERE id = ?", op.prune);
+        for (const key of op.receiptKeys) this.sql.exec("DELETE FROM sb_receipts WHERE key = ?", key);
+      }
     }
     this.sql.exec("UPDATE sb_meta SET commitPosition = ? WHERE id = 1", position);
   }

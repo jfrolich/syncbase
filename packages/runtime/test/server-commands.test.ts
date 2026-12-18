@@ -199,7 +199,8 @@ for (const mode of ["epoch", "follower"]) {
     for (const position of [1, 3]) {
       const store = new MemoryObjectStore();
       const wal = external(mode, store);
-      const batch: WalBatchV4 = { formatVersion: 4, epoch: 1, batchId: "one", batchNum: 1, firstSeq: 0, lastSeq: 0, events: [], commitPosition: 1 };
+      const batch: WalBatchV4 = { formatVersion: 4, epoch: 1, batchId: "one", batchNum: 1, firstSeq: 0, lastSeq: 0,
+        events: [], commitPosition: 1, outboxOps: [{ prune: "expired", receiptKeys: [] }] };
       await wal.append(1, 1, batch);
       await wal.append(1, 2, { ...batch, batchId: "two", commitPosition: position });
       await expect(external(mode, store).recover(2, 1, 0, 0)).rejects.toThrow(position === 1 ? "conflicting" : "gap");
