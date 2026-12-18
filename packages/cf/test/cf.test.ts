@@ -1,5 +1,6 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
   type SchemaDescriptor,
   defineCommand,
@@ -14,6 +15,8 @@ import {
   WorkspaceFanout,
   WorkspaceSequencer,
   compactWorkspaceR2,
+  type CloudflareBindings,
+  createCloudflareSyncbase,
   createSyncbaseWorker,
 } from "../src/index.ts";
 
@@ -21,6 +24,7 @@ import {
 function createBunSqliteStorage(): SqlStorageLike {
   const db = new Database(":memory:");
   return {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
       const isSelect = /^\s*SELECT/i.test(query);
@@ -80,6 +84,30 @@ const incrementVotes = defineCommand<{ delta: number }>({
 });
 
 describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", () => {
+  test("the app factory routes a retry through fan-out after the sequencer wakes", async () => {
+    const host = createCloudflareSyncbase({ schema, serverCommands: [{ name: "claim", model: "Todo",
+      execute: ({ model, id, userId }) => ({ mutations: [{ op: "put", model, id, fields: { title: userId }, syncGroups: [] }] }) }] },
+    { DurableObject: class {}, wasm: await loadSyncbaseWasm(),
+      authenticate: async () => ({ workspaceId: "w", userId: "alice", syncGroups: [] }) });
+    expect(Object.keys(host).sort()).toEqual(["FanoutDO", "ScopedRoomDO", "SequencerDO", "fetch", "scheduled"]);
+    function state() {
+      const sql = createBunSqliteStorage();
+      return { id: { name: "w" }, storage: { sql, transactionSync: sql.transactionSync! }, waitUntil() {} };
+    }
+    const ctx = state();
+    const env: CloudflareBindings = { SYNCBASE_R2: new MemoryR2Bucket(),
+      SEQUENCER: { getByName: () => owner }, FANOUT: { getByName: () => fanout } };
+    let owner = new host.SequencerDO(ctx, env);
+    const fanout = new host.FanoutDO(state(), env);
+    const op = { op: "command", name: "claim", model: "Todo", id: "t", payload: {} };
+    const submit = async () => (await host.fetch(new Request("https://example.org/sync/mutate", { method: "POST",
+      body: JSON.stringify({ mutations: [{ op, localSeq: 1, clientEventId: "x" }] }) }), env)).json();
+    expect(await submit()).toMatchObject({ ackedClientEventIds: ["x"], events: [], headSeq: 0 });
+    owner = new host.SequencerDO({ ...ctx, id: {} }, env);
+    expect(await submit()).toMatchObject({ ackedClientEventIds: ["x"], events: [], headSeq: 0 });
+    expect(await owner.getHeadSeq!([])).toEqual({ headSeq: 1 });
+  });
+
   function fileWorker(r2: MemoryR2Bucket, maxFileBytes?: number, secret?: string) {
     return createSyncbaseWorker({
       schema,
@@ -360,9 +388,10 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     });
 
     const delayedSequencer = {
-      async commitBatch(params: Parameters<WorkspaceSequencer["commitBatch"]>[0]) {
-        await new Promise((r) => setTimeout(r, 15));
-        return seq.commitBatch(params);
+      commitBatch: seq.commitBatch.bind(seq),
+      async commitMultiUserBatch(entries: Parameters<WorkspaceSequencer["commitMultiUserBatch"]>[0]) {
+        await Promise.resolve();
+        return seq.commitMultiUserBatch(entries);
       },
     };
     fanout = new WorkspaceFanout(doState, delayedSequencer);

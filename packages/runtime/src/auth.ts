@@ -173,6 +173,9 @@ export function createJwtAuthenticator<TEnv>(options: {
 }
 
 export interface ModelWritePolicy {
+  serverOnly?: boolean;
+  serverOnlyFields?: readonly string[];
+  beforeWrite?: BeforeWriteHook;
   allowPut?(ctx: WriteHookContext): boolean | string | Promise<boolean | string>;
   allowPatch?(ctx: WriteHookContext): boolean | string | Promise<boolean | string>;
   allowDelete?(ctx: WriteHookContext): boolean | string | Promise<boolean | string>;
@@ -192,6 +195,14 @@ export function createPolicyBeforeWriteHook(
   const enforceGroups = options?.enforceSyncGroups ?? true;
 
   return async (ctx) => {
+    const policy = policies[ctx.op.model];
+    const rewrite = await policy?.beforeWrite?.(ctx);
+    if (rewrite && !rewrite.ok) return rewrite;
+    if (rewrite?.op) {
+      const { op } = rewrite;
+      if (op.model !== ctx.op.model || op.id !== ctx.op.id || op.op !== ctx.op.op) return { ok: false, reason: "invalid hook target" };
+      ctx = { ...ctx, op };
+    }
     const { op, currentRow, userSyncGroups } = ctx;
 
     if (enforceGroups) {
@@ -208,8 +219,12 @@ export function createPolicyBeforeWriteHook(
       }
     }
 
-    const policy = policies[op.model];
     if (!policy) return { ok: true };
+    if (op.op !== "command" && policy.serverOnly) return { ok: false, reason: "forbidden: server-only model" };
+    if (policy.serverOnlyFields?.some(field =>
+      ("fields" in op && Object.hasOwn(op.fields, field)) || ("field" in op && op.field === field))) {
+      return { ok: false, reason: "forbidden: server-only field" };
+    }
 
     let verdict: boolean | string | undefined;
     switch (op.op) {
@@ -237,7 +252,7 @@ export function createPolicyBeforeWriteHook(
     if (typeof verdict === "string") {
       return { ok: false, reason: verdict };
     }
-    return { ok: true };
+    return rewrite ?? { ok: true };
   };
 }
 

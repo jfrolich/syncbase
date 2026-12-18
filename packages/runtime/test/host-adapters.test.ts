@@ -32,6 +32,7 @@ import {
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
   return {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
       if (/^\s*SELECT/i.test(query)) {

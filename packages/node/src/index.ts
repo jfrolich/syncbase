@@ -18,7 +18,6 @@ import {
   SYNCBASE_BINARY_MIME,
   type SchemaDescriptor,
   buildSchemaDescriptor,
-  decodeWire,
   encodeWire,
 } from "@syncbase/client";
 import {
@@ -32,7 +31,6 @@ import {
   EdgeSegmentReader,
   readInstantBootstrap,
   deltaOptions,
-  mutationResponse,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -61,15 +59,17 @@ export * from "./s3-r2.ts";
 export * from "./cluster.ts";
 export * from "./disk-block-cache.ts";
 export * from "./local-wal.ts";
+export { defineServerCommand, defineSyncbaseApp } from "@syncbase/runtime";
 
-export function openDiskSqlite(dbPath: string): { sql: SqlStorageLike; close(): void } {
+export function openDiskSqlite(dbPath: string, sqliteSynchronous: "FULL" | "NORMAL" = "FULL"): { sql: SqlStorageLike; close(): void } {
   mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = ${sqliteSynchronous === "NORMAL" ? "NORMAL" : "FULL"};`);
   const sql: SqlStorageLike = {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
-      if (/^\s*SELECT/i.test(query)) {
+      if (/^\s*(SELECT|PRAGMA)/i.test(query)) {
         return { toArray: () => stmt.all(...(bindings as any[])) as T[] };
       }
       stmt.run(...(bindings as any[]));
@@ -320,6 +320,11 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
 }
 
 export interface StandaloneServerOptions {
+  http?: import("@syncbase/runtime").SyncbaseApp["http"];
+  durableReceipts?: boolean;
+  schemaVersion?: number;
+  minClientSchemaVersion?: number;
+  migrations?: import("@syncbase/runtime").WorkspaceSequencerOptions["migrations"];
   authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
   searchProjection?: SearchProjectionOptions;
   projectionTargets?: ProjectionTargets;
@@ -342,6 +347,9 @@ export interface StandaloneServerOptions {
   fileSigningSecret?: string;
   authenticate(req: Request): Promise<AuthenticatedUser | null> | AuthenticatedUser | null;
   beforeWrite?: BeforeWriteHook;
+  sqliteSynchronous?: "FULL" | "NORMAL";
+  serverCommands?: import("@syncbase/runtime").ServerCommandDefinition<any>[];
+  policies?: Record<string, import("@syncbase/runtime").ModelWritePolicy>;
   crdtCompactors?: Record<string, CrdtMergeFn>;
   flushThresholdEvents?: number;
   rateLimitPerSec?: number;
@@ -371,19 +379,23 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   const wasm = await loadSyncbaseWasm();
   const codec = createWasmSegmentCodec(wasm, { blockSize: 4096 });
   const r2 = options.objectStore ?? new FileSystemObjectStore(path.join(options.dataDir, "segments"));
-  const seqDb = openDiskSqlite(path.join(options.dataDir, "sequencer.sqlite"));
-  const fanoutDb = openDiskSqlite(path.join(options.dataDir, "fanout.sqlite"));
+  const seqDb = openDiskSqlite(path.join(options.dataDir, "sequencer.sqlite"), options.sqliteSynchronous);
+  const fanoutDb = openDiskSqlite(path.join(options.dataDir, "fanout.sqlite"), options.sqliteSynchronous);
   const reader = new EdgeSegmentReader(r2, codec);
   const doState: DurableObjectStateLike = { storage: { sql: fanoutDb.sql } };
 
   let fanout!: WorkspaceFanout;
+  const versions = { schemaVersion: options.schemaVersion, minClientSchemaVersion: options.minClientSchemaVersion,
+    migrations: options.migrations, durableReceipts: options.durableReceipts };
   const sequencer = new WorkspaceSequencer({
+    ...versions,
     workspaceId: options.workspaceId,
     schema,
     sql: seqDb.sql,
     r2,
     segmentCodec: codec,
     commands: options.commands,
+    serverCommands: options.serverCommands, policies: options.policies,
     beforeWrite: options.beforeWrite,
     crdtCompactors: options.crdtCompactors,
     flushThresholdEvents: options.flushThresholdEvents ?? 100,
@@ -393,7 +405,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       { broadcastDelta: (batch, hashes, evictions) => fanout.broadcastDelta(batch, hashes, evictions) },
     ],
   });
-  fanout = new WorkspaceFanout(doState, sequencer);
+  fanout = new WorkspaceFanout(doState, sequencer, versions);
   await sequencer.ensureInitialized();
 
   const rooms = new Map<string, ScopedSyncRoom>();
@@ -402,16 +414,17 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   function sourceDb(key: string) {
     let db = databases.get(key);
     if (!db) {
-      db = openDiskSqlite(path.join(options.dataDir, `${new Bun.CryptoHasher("sha256").update(key).digest("hex")}.sqlite`));
+      db = openDiskSqlite(path.join(options.dataDir, `${new Bun.CryptoHasher("sha256").update(key).digest("hex")}.sqlite`), options.sqliteSynchronous);
       databases.set(key, db);
     }
     return db.sql;
   }
-  const common = { schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents };
+  const common = { ...versions, schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents };
   function scopeRoom(scopeKey: string, acl: ScopeAcl) {
     let room = rooms.get(scopeKey);
     if (!room) {
       room = new ScopedSyncRoom({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
+        serverCommands: options.serverCommands, policies: options.policies,
         beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
         searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing });
       rooms.set(scopeKey, room);
@@ -443,8 +456,9 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     return opening;
   }
   const worker = createSyncbaseWorker<{ auth: AuthenticatedUser; upgrade(data: StandaloneWsData): boolean; upgraded: boolean }>({
-    schema, segmentCodec: codec, authenticate: async (_, env) => env.auth,
+    ...versions, schema, segmentCodec: codec, authenticate: async (_, env) => env.auth,
     getR2: () => r2, getSequencer: () => sequencer,
+    getFanout: () => fanout,
     authorizeScope: options.authorizeScope,
     getScopeRoom: (_, _ws, key) => scopeRoom(key, { aclSeq: -1, syncGroups: [] }),
     resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
@@ -496,6 +510,10 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         return respond(req, { ok: true, workspaceId: options.workspaceId, headSeq: sequencer.manifest.headSeq });
       }
 
+      if (options.http && !url.pathname.startsWith("/sync/") && url.pathname !== "/api/compact") {
+        const auth = await options.authenticate(req);
+        return auth ? options.http(req, auth) : new Response("Unauthorized", { status: 401 });
+      }
       if (url.pathname.startsWith("/sync/") || url.pathname === "/api/compact") {
         const auth = await options.authenticate(req);
         if (isFileRequest(url.pathname)) {
@@ -503,7 +521,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         }
         if (!auth) return new Response("Unauthorized", { status: 401 });
 
-        if (url.pathname.startsWith("/sync/scopes/") || ["/sync/partial", "/sync/partial-batch", "/sync/query", "/sync/aggregate", "/sync/explain"].includes(url.pathname)) {
+        if (url.pathname.startsWith("/sync/scopes/") || ["/sync/mutate", "/sync/partial", "/sync/partial-batch", "/sync/query", "/sync/aggregate", "/sync/explain"].includes(url.pathname)) {
           const env = { auth: { ...auth, workspaceId: options.workspaceId }, upgrade: (data: StandaloneWsData) => srv.upgrade(req, { data }), upgraded: false };
           const result = await worker.fetch(req, env);
           return env.upgraded ? undefined : result;
@@ -538,19 +556,6 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           const options = deltaOptions(url);
           if (!options) return new Response("Invalid delta options", { status: 400 });
           return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), auth.syncGroups, options));
-        }
-
-        if (url.pathname === "/sync/mutate" && req.method === "POST") {
-          const ct = req.headers.get("content-type") ?? "";
-          const body = ct.includes(SYNCBASE_BINARY_MIME)
-            ? decodeWire<{ mutations: any[] }>(new Uint8Array(await req.arrayBuffer()))
-            : ((await req.json()) as { mutations: any[] });
-          const res = await sequencer.commitBatch({
-            userId: auth.userId,
-            syncGroups: auth.syncGroups,
-            mutations: body.mutations,
-          });
-          return respond(req, mutationResponse(res));
         }
 
         if (url.pathname === "/api/compact" && req.method === "POST") {

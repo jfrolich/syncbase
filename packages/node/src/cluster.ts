@@ -244,6 +244,10 @@ export interface ClusterServerOptions {
   /** A ready schema descriptor (e.g. `schemaIRToDescriptor` of a lockfile), for hosts without the model classes. */
   schema?: SchemaDescriptor;
   commands?: CommandDefinition<any>[];
+  serverCommands?: import("@syncbase/runtime").ServerCommandDefinition<any>[];
+  policies?: Record<string, import("@syncbase/runtime").ModelWritePolicy>;
+  durableReceipts?: boolean;
+  http?: import("@syncbase/runtime").SyncbaseApp["http"];
   /** Shared by every replica: needs conditional writes and read-after-write consistency. */
   objectStore: ObjectStoreLike;
   /** Enable `/sync/files` in the object store with a per-upload byte limit. Disabled by default. */
@@ -574,6 +578,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
   const peerRefreshMs = Math.max(20, options.peerRefreshMs ?? 1_000);
   const gcPolicies = resolveGcPolicies(options.gc, { intervalMs: options.gcIntervalMs, minAgeMs: options.gcGraceMs });
   const speculativeRelay = options.speculativeRelay === true;
+  if (speculativeRelay && (options.serverCommands?.length || options.durableReceipts)) {
+    throw new Error("speculativeRelay is incompatible with durable commands");
+  }
   const idleEvictMs = options.idleEvictMs ?? 60_000;
   const shardRefreshMs = Math.max(20, options.shardRefreshMs ?? 1_000);
   const codec =
@@ -1140,6 +1147,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         ...(options.checkpointLifetimeMs !== undefined ? { checkpointLifetimeMs: options.checkpointLifetimeMs } : {}),
         segmentCodec: codec,
         commands: options.commands,
+        serverCommands: options.serverCommands,
+        policies: options.policies,
+        durableReceipts: options.durableReceipts,
         beforeWrite: options.beforeWrite,
         crdtCompactors: options.crdtCompactors,
         flushThresholdEvents: options.flushThresholdEvents ?? 200,
@@ -1370,7 +1380,10 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (!room) return owned.sequencer.commitMultiUserBatch(entries);
     if (!options.streamCoalescing) return room.commitMultiUserBatch(entries);
     const parts = await Promise.all(entries.map(e => room.submitMutations(e)));
+    const replies = parts.flatMap((part, i) => entries[i]?.requestId ? [{ requestId: entries[i]!.requestId,
+      seqs: part.events.map(e => e.seq), rejected: part.rejected, ackedClientEventIds: part.ackedClientEventIds ?? [] }] : []);
     return { ...parts.at(-1)!, events: parts.flatMap(p => p.events), rejected: parts.flatMap(p => p.rejected),
+      ...(replies.length && { requestResults: replies }),
       ackedClientEventIds: parts.flatMap(p => p.ackedClientEventIds ?? []) };
   }
 
@@ -1939,7 +1952,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     if (pathname === "/health") {
       return json({ ok: state === "running" && !leaseLost, nodeId, url, walMode }, state === "running" && !leaseLost ? 200 : 503);
     }
-    if (!pathname.startsWith("/sync/")) return new Response("Not Found", { status: 404 });
+    if (!pathname.startsWith("/sync/") && !options.http) return new Response("Not Found", { status: 404 });
     if (state !== "running" || leaseLost) return json({ error: "unavailable" }, 503);
 
     const auth = await options.authenticate(req);
@@ -1947,6 +1960,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
       return handleFileRequest(req, requestUrl, auth, r2, options);
     }
     if (!auth) return new Response("Unauthorized", { status: 401 });
+    if (!pathname.startsWith("/sync/")) return options.http!(req, auth);
     const match = /^\/sync\/scopes\/([^/]+)\/(ws|bootstrap|delta|partial|partial-batch|mutate|query|aggregate|explain)$/.exec(pathname);
     let scope: ScopeRoute | undefined;
     let access: ScopeAuthorization | undefined;

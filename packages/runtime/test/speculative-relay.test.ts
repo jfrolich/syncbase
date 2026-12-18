@@ -487,10 +487,12 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
   test("readDurableTail answers at once with the rows as of durableSeq while WAL appends are in flight", async () => {
     // Appends of the batches in `held` wait until released, each on its own.
     const held = new Map<number, ReturnType<typeof deferred<void>>>();
+    const started = deferred<void>();
     const bucket = makeBucket();
     const wal = new ObjectEpochWalStore(bucket.store, PREFIX, { retryBaseDelayMs: 1 });
     const append = wal.append.bind(wal);
     wal.append = async (epoch, batchNum, batch) => {
+      if (batchNum === 2) started.resolve();
       await held.get(batchNum)?.promise;
       return append(epoch, batchNum, batch);
     };
@@ -518,16 +520,16 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
       note("c2", { op: "delete", id: "c" }),
     ).then(() => acked++);
     const second = commit(note("a3", { op: "patch", id: "a", fields: { text: "three" } })).then(() => acked++);
-    await until(() => seq.manifest.headSeq === 6, "both commits to be planned");
+    await started.promise;
 
     // Not held up by the appends, and none of their rows show.
     const during = await Promise.race([rows(), tick(50).then(() => "blocked" as const)]);
     expect(during).toEqual(durable);
     expect(await seq.readDurableTail("Note")).toBe(await seq.readDurableTail("Note"));
-    // `readTail` shows what is in memory.
+    // Ordinary tail reads must also stop at the last published commit.
     const live = (await seq.readTail("Note"))[""]!;
-    expect(live.headSeq).toBe(6);
-    expect(live.rows.find((r) => r.key.id === "a")!.row.fields.text?.value).toBe("three");
+    expect(live.headSeq).toBe(2);
+    expect(live.rows.find((r) => r.key.id === "a")!.row.fields.text?.value).toBe("one");
     expect(acked).toBe(0);
 
     // Batch 2 lands: its rows show; batch 3's change of `a` still does not. A reader holding

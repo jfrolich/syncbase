@@ -24,6 +24,25 @@ import {
   subscriptionHash,
 } from "@syncbase/client";
 import { isSystemModel } from "./row-source.ts";
+import { createPolicyBeforeWriteHook, type ModelWritePolicy } from "./auth.ts";
+import type { CommandReceipt } from "./host-adapters.ts";
+
+export interface ServerCommandDefinition<T = unknown> {
+  name: string;
+  model: string;
+  internalOnly?: boolean;
+  execute(ctx: {
+    workspaceId: string; partitionId?: string; scopeKey?: string; scopeId?: string;
+    nowMs: number; userId: string; userSyncGroups: ReadonlySet<string>; trusted: boolean;
+    model: string; id: string; current: RowState | null; payload: T;
+    getRow(model: string, id: string): Promise<RowState | null>;
+    reject(reason: string): never;
+  }): { mutations: MutationOp[] } | Promise<{ mutations: MutationOp[] }>;
+}
+
+export function defineServerCommand<T = unknown>(command: ServerCommandDefinition<T>): ServerCommandDefinition<T> {
+  return command;
+}
 
 // Only the local scope owner can attach this marker, never a wire mutation.
 export const streamChange = Symbol("streamChange");
@@ -49,6 +68,8 @@ export interface RowEviction {
 }
 
 export interface CommitBatchEntry {
+  /** Internal RPC correlation only. Never a client identity or a receipt key. */
+  requestId?: string;
   userId: string;
   syncGroups: string[];
   mutations: PendingMutation[];
@@ -113,7 +134,22 @@ export function stampScopeOp(op: MutationOp, syncGroups: string[]): MutationOp {
     : { ...op, syncGroups };
 }
 
+function hasPrivateMetadata(value: object) {
+  return "fieldStreamFence" in value || "fence" in value || "ack" in value || "acks" in value ||
+    "outboxAck" in value || "leaseToken" in value;
+}
+
 function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false): string | undefined {
+  if (!op || typeof op.id !== "string" || typeof op.model !== "string" ||
+      !["put", "patch", "delete", "crdtUpdate", "crdtCheckpoint", "batch", "command"].includes(op.op)) return "invalid mutation";
+  if (hasPrivateMetadata(op)) return "forbidden: private metadata";
+  if ((op.op === "put" || op.op === "patch") && (!op.fields || typeof op.fields !== "object" || Array.isArray(op.fields))) return "invalid fields";
+  if ((op.op === "put" || op.syncGroups !== undefined) &&
+    (!Array.isArray(op.syncGroups) || op.syncGroups.some(g => typeof g !== "string"))) return "invalid sync groups";
+  if (op.op === "batch" && (!Array.isArray(op.ops) || !op.ops.length)) return "invalid batch";
+  if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && typeof op.field !== "string") return "invalid CRDT field";
+  if (op.op === "crdtUpdate" && !(op.update instanceof Uint8Array)) return "invalid CRDT update";
+  if (op.op === "crdtCheckpoint" && (!(op.checkpoint instanceof Uint8Array) || !Number.isSafeInteger(op.coveredSeq) || op.coveredSeq < 0)) return "invalid CRDT checkpoint";
   const model = ctx.schema.models[op.model];
   if (isSystemModel(op.model)) return "forbidden: reserved system model";
   if (model?.syncMode === "query-only" && !ctx.allowQueryOnlyWrites) return "forbidden: query-only model";
@@ -134,6 +170,10 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
 }
 
 export interface CommitPipelineContext {
+  serverCommands?: ReadonlyMap<string, ServerCommandDefinition<any>>;
+  policies?: Record<string, ModelWritePolicy>;
+  trusted?: boolean;
+  resolvePartition?: (op: MutationOp, groups: readonly string[]) => string;
   authMode?: "row" | "scope";
   scopeKey?: string;
   scopeAcl?: ScopeAcl;
@@ -168,6 +208,73 @@ export interface CommitPlan {
   evictionsBySeq: Record<number, RowEviction[]>;
 }
 
+export interface RequestResult {
+  requestId: string;
+  rejected: RejectedEvent[];
+  ackedClientEventIds: string[];
+  seqs: number[];
+  partitionId?: string;
+}
+
+async function fingerprint({ op, name, model, id, payload, syncGroups }: Extract<MutationOp, { op: "command" }>): Promise<string> {
+  const json = JSON.stringify({ op, name, model, id, payload, syncGroups }, (_, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** A command's entire expansion is validated before its one event enters the staged view. */
+export async function planTransaction(ctx: CommitPipelineContext, entries: CommitBatchEntry[],
+  position: number, prior: ReadonlyMap<string, CommandReceipt>, durable: boolean) {
+  const plan: CommitPlan = { events: [], rejected: [], ackedClientEventIds: [], subHashesBySeq: {}, evictionsBySeq: {} };
+  const staged = new Map<string, CommandReceipt>();
+  const requestResults: RequestResult[] = [];
+  for (const entry of entries) {
+    const start = plan.events.length, rejected = plan.rejected.length, acked = plan.ackedClientEventIds.length;
+    for (let i = 0; i < entry.mutations.length;) {
+      const mut = entry.mutations[i]!;
+      const command = mut.op?.op === "command";
+      let end = i + 1;
+      if (!command) while (end < entry.mutations.length && entry.mutations[end]!.op?.op !== "command") end++;
+      const mutations = entry.mutations.slice(i, end);
+      const maxMutationsPerBatch = ctx.maxMutationsPerBatch - i;
+      i = end;
+      const id = mut.clientEventId;
+      const key = JSON.stringify([[ctx.trusted ? "trusted" : "client", entry.userId], id]);
+      const hash = durable && mut.op?.op === "command" && !hasPrivateMetadata(mut) && !hasPrivateMetadata(mut.op)
+        ? await fingerprint(mut.op) : undefined;
+      if (hash) {
+        const receipt = staged.get(key) ?? prior.get(key);
+        if (receipt) {
+          if (receipt.fingerprint !== hash) plan.rejected.push({ clientEventId: id, reason: "receipt_conflict" });
+          else if (receipt.outcome.accepted) plan.ackedClientEventIds.push(id);
+          else plan.rejected.push({ clientEventId: id, reason: receipt.outcome.reason! });
+          continue;
+        }
+      }
+      // A command's public event must not settle an unrelated client's identically named write.
+      if (hash) mutations[0] = { ...mut, clientEventId: crypto.randomUUID(), coalescedClientEventIds: undefined };
+      const part = await planCommit({ ...ctx, maxMutationsPerBatch }, [{ ...entry, mutations }]);
+      if (hash) {
+        const failure = part.rejected[0];
+        if (failure) failure.clientEventId = id;
+        else plan.ackedClientEventIds.push(id);
+        staged.set(key, { key, fingerprint: hash, commitPosition: position,
+          outcome: { accepted: !failure, reason: failure?.reason, domainSeq: ctx.view.headSeq() } });
+      }
+      plan.events.push(...part.events);
+      plan.rejected.push(...part.rejected);
+      plan.ackedClientEventIds.push(...part.ackedClientEventIds);
+      Object.assign(plan.subHashesBySeq, part.subHashesBySeq);
+      Object.assign(plan.evictionsBySeq, part.evictionsBySeq);
+    }
+    if (entry.requestId) requestResults.push({ requestId: entry.requestId, partitionId: ctx.partitionId,
+      rejected: plan.rejected.slice(rejected), ackedClientEventIds: plan.ackedClientEventIds.slice(acked),
+      seqs: plan.events.slice(start).map(ev => ev.seq) });
+  }
+  return { ...plan, receipts: [...staged.values()], requestResults };
+}
+
 /** Row keys an op reads or writes (the op's own row and the rows of a batch's inner ops). */
 export function mutationOpRowKeys(op: MutationOp): RowKey[] {
   const keys: RowKey[] = [{ model: op.model, id: op.id }];
@@ -197,7 +304,8 @@ export async function planCommit(
 ): Promise<CommitPlan> {
   const view = ctx.view;
   const scoped = ctx.authMode === "scope";
-  const rowAuth = !scoped && !ctx.allowQueryOnlyWrites;
+  const rowAuth = !scoped && !ctx.allowQueryOnlyWrites && !ctx.trusted;
+  const policy = ctx.policies && createPolicyBeforeWriteHook(ctx.policies, { enforceSyncGroups: rowAuth });
   const committed: CommittedEvent[] = [];
   const rejected: RejectedEvent[] = [];
   const ackedClientEventIds: string[] = [];
@@ -295,8 +403,9 @@ export async function planCommit(
         : [mut.clientEventId];
 
       // `__sb_*` models are engine-internal (e.g. `__sb_dedup`): no client may write them.
-      const denied = scoped && (!ctx.scopeAcl || !scopeAclAllows(ctx.scopeAcl, entry.syncGroups));
-      const initialError = denied ? "forbidden: caller does not have access to scope" : sourceError(ctx, mut.op);
+      const denied = scoped && (!ctx.scopeAcl || (!ctx.trusted && !scopeAclAllows(ctx.scopeAcl, entry.syncGroups)));
+      const initialError = denied ? "forbidden: caller does not have access to scope" :
+        hasPrivateMetadata(mut) ? "forbidden: private metadata" : sourceError(ctx, mut.op);
       if (initialError) {
         for (const cid of allEventIds) {
           rejected.push({
@@ -392,6 +501,11 @@ export async function planCommit(
         }
         opToApply = upgraded;
       }
+      const migrationError = sourceError(ctx, opToApply);
+      if (migrationError) {
+        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: migrationError });
+        continue;
+      }
       if (touches(mutationOpRowKeys(opToApply))) await flush();
       // Read-through views load the rows this op touches before they are read.
       if (view.prefetchRows) {
@@ -451,37 +565,40 @@ export async function planCommit(
         continue;
       }
 
-      if (ctx.beforeWrite) {
-        // The hook may read the view: everything planned before is in it.
+      if (!ctx.trusted && !ctx.allowQueryOnlyWrites && (ctx.beforeWrite || policy)) {
         await flush();
-        const verdict = await ctx.beforeWrite({
-          workspaceId: ctx.workspaceId,
-          userId: entry.userId,
-          userSyncGroups: allowedGroups,
-          op: opToApply,
-          currentRow,
-        });
-        if (!verdict.ok) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: verdict.reason,
-            });
+        const checked: MutationOp[] = [];
+        try {
+          for (let op of original.op === "batch" ? original.ops : [original]) {
+            const currentRow = view.getRow(op.model, op.id);
+            for (const hook of [ctx.beforeWrite, policy]) {
+              if (!hook) continue;
+              const verdict = await hook({ workspaceId: ctx.workspaceId, userId: entry.userId,
+                userSyncGroups: allowedGroups, op, currentRow });
+              if (!verdict.ok) throw new Error(verdict.reason);
+              if (verdict.op) {
+                const next = verdict.op;
+                if (next.model !== op.model || next.id !== op.id || next.op !== op.op) throw new Error("invalid hook target");
+                op = next;
+              }
+            }
+            checked.push(op);
           }
+          opToApply = original.op === "batch" ? { ...original, ops: checked } : checked[0]!;
+        } catch (err) {
+          for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: err instanceof Error ? err.message : String(err) });
           continue;
-        }
-        if (verdict.op) {
-          opToApply = verdict.op;
         }
       }
 
       // Bug 5 fix: expand semantic Command ops authoritatively on the Sequencer so
       // WAL and broadcast deltas carry deterministic primitive ops (clients with
       // partial/filtered state never re-run commands against incomplete views).
+      const server = opToApply.op === "command" ? ctx.serverCommands?.get(opToApply.name) : undefined;
       if (opToApply.op === "command") {
         await flush();
         const def = ctx.commands.get(opToApply.name);
-        if (!def) {
+        if ((server ?? def)?.model !== opToApply.model || (!server && def?.serverOnly)) {
           for (const cid of allEventIds) {
             rejected.push({
               clientEventId: cid,
@@ -491,19 +608,36 @@ export async function planCommit(
           continue;
         }
         let expanded: MutationOp[];
+        let readFailure: unknown;
         try {
-          expanded = def.apply({
-            model: opToApply.model,
-            id: opToApply.id,
-            current: currentRow,
-            payload: opToApply.payload,
-          });
+          const input = { model: opToApply.model, id: opToApply.id, current: currentRow, payload: opToApply.payload };
+          if (server?.internalOnly && !ctx.trusted) throw new Error("forbidden: internalOnly");
+          if (server && ctx.partitionId && !scoped && !ctx.resolvePartition) throw new Error("partitioned server commands require resolvePartition");
+          expanded = server ? (await server.execute({ ...input, workspaceId: ctx.workspaceId,
+            partitionId: ctx.partitionId, scopeKey: ctx.scopeKey, scopeId: ctx.scopeKey && parseScopeKey(ctx.scopeKey).id,
+            nowMs: Date.now(), userId: entry.userId, userSyncGroups: allowedGroups, trusted: !!ctx.trusted,
+            getRow: async (model, id) => {
+              try {
+                await view.prefetchRows?.([{ model, id }]);
+                return view.getRow(model, id);
+              } catch (err) {
+                readFailure = err;
+                throw err;
+              }
+            },
+            reject(reason) { throw new Error(reason); },
+          })).mutations : def!.apply(input);
+          if (readFailure) throw readFailure;
+          if (!Array.isArray(expanded) || expanded.some(op => !op || op.op === "batch" || op.op === "command")) {
+            throw new Error("expected primitive command operations");
+          }
         } catch (err) {
+          if (readFailure) throw readFailure;
           const msg = err instanceof Error ? err.message : String(err);
           for (const cid of allEventIds) {
             rejected.push({
               clientEventId: cid,
-              reason: `command '${opToApply.name}' failed: ${msg}`,
+              reason: server ? msg : `command '${opToApply.name}' failed: ${msg}`,
             });
           }
           continue;
@@ -521,7 +655,7 @@ export async function planCommit(
         if (expanded.length === 1) {
           const single = expanded[0]!;
           opToApply =
-            cmdGroups && cmdGroups.length > 0 && extractOpSyncGroups(single).length === 0
+            !server && single.model === opToApply.model && single.id === opToApply.id && cmdGroups?.length && extractOpSyncGroups(single).length === 0
               ? withOpSyncGroups(single, cmdGroups)
               : single;
         } else {
@@ -530,7 +664,6 @@ export async function planCommit(
             model: opToApply.model,
             id: opToApply.id,
             ops: expanded,
-            ...(cmdGroups && cmdGroups.length > 0 ? { syncGroups: cmdGroups } : {}),
           };
         }
       }
@@ -548,29 +681,30 @@ export async function planCommit(
         opToApply = { op: "batch", model, id, ops: [opToApply, { op: "patch", model, id, fields: {}, syncGroups: [] }] };
       }
 
-      // Decision 1A guard: Patch and CrdtUpdate never revive a deleted row.
-      // Rejecting them at the Sequencer prevents broadcasting dead-row patches that
-      // would create ghost partial rows on freshly bootstrapped clients (which do not
-      // hold server-side tombstones).
-      if (
-        prevRawRow &&
-        isRowDeleted(prevRawRow) &&
-        (opToApply.op === "patch" || opToApply.op === "crdtUpdate")
-      ) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: "conflict: cannot patch or update a deleted row",
-          });
-        }
-        continue;
-      }
-
       // A hook or a command may have redirected the op to rows not loaded yet.
       if (touches(mutationOpRowKeys(opToApply))) await flush();
       if (view.prefetchRows) {
         const loading = view.prefetchRows(mutationOpRowKeys(opToApply));
         if (loading) await loading;
+      }
+      let invalid: string | undefined;
+      const deleted = new Map<string, boolean>();
+      for (const op of opToApply.op === "batch" ? opToApply.ops : [opToApply]) {
+        const row = op.model === original.model && op.id === original.id ? prevRawRow : view.getRawRow(op.model, op.id);
+        const key = JSON.stringify([op.model, op.id]);
+        const prefixes = ctx.schema.models[op.model]?.allowedSyncGroupPrefixes;
+        if (server && !Object.hasOwn(ctx.schema.models, op.model)) invalid = "unknown command target model";
+        if (ctx.resolvePartition && ctx.resolvePartition(op, entry.syncGroups) !== ctx.partitionId) invalid = "cross-partition write";
+        if (!scoped && prefixes?.length && op.syncGroups?.some(g => !prefixes.some(p => g.startsWith(p)))) invalid = "forbidden: invalid group prefix";
+        if (rowAuth && !server && ((row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) ||
+          op.syncGroups?.some(g => !allowedGroups.has(g)))) invalid = "forbidden: unauthorized inner row";
+        if (op.op === "delete" || op.op === "put") deleted.set(key, op.op === "delete");
+        else if (deleted.get(key) ?? (row && isRowDeleted(row))) invalid = "conflict: cannot patch or update a deleted row";
+        if (invalid) break;
+      }
+      if (invalid) {
+        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: invalid });
+        continue;
       }
       const seq = view.headSeq() + 1 + pending.length;
       const ev: CommittedEvent = {

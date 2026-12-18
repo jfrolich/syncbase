@@ -14,7 +14,22 @@ import type { RowEviction } from "./commit-pipeline.ts";
 // -----------------------------------------------------------------------------
 
 /** One committed batch of the hot WAL: contiguous `firstSeq..lastSeq`, in seq order. */
+export interface CommandReceipt {
+  key: string;
+  fingerprint: string;
+  commitPosition: number;
+  outcome: { accepted: boolean; reason?: string; domainSeq: number };
+}
+
+export interface TransactionSnapshot {
+  commitPosition: number;
+  receipts: CommandReceipt[];
+}
+
 export interface WalBatch {
+  formatVersion?: 4;
+  commitPosition?: number;
+  receipts?: CommandReceipt[];
   /** Unique per append attempt, so an owner can recognize its own batch after an ambiguous write. */
   batchId: string;
   epoch: number;
@@ -28,10 +43,20 @@ export interface WalBatch {
   createdAtMs?: number;
 }
 
+export interface WalBatchV4 extends WalBatch {
+  formatVersion: 4;
+  commitPosition: number;
+}
+
+export function walPosition(batch: WalBatch): number {
+  return batch.commitPosition ?? batch.lastSeq;
+}
+
 /** Durable hot WAL for committed batches above `manifest.flushedSeq`. */
 export interface WalStore {
+  nextSlot?(epoch: number): number;
   /** Seal any prior epochs (where the host needs it) and load the batches after `flushedSeq`. */
-  recover(epoch: number, manifestEpoch: number, flushedSeq: number): Promise<WalBatch[]>;
+  recover(epoch: number, manifestEpoch: number, flushedSeq: number, flushedCommitPosition?: number): Promise<WalBatch[]>;
   /** Persist one committed batch under `epoch`. `"fenced"` means a newer owner took over. */
   append(epoch: number, batchNum: number, batch: WalBatch): Promise<"ok" | "fenced">;
   /** Remove WAL data covered by `upToSeq` once consolidation has committed to `manifest.json`. */
@@ -394,12 +419,17 @@ export class DoSqliteWalStore implements WalStore {
   private readonly _partitionId?: string;
 
   constructor(sql: SqlStorageLike, options: { partitionId?: string } = {}) {
+    if (!sql.transactionSync) throw new Error("SQLite WAL requires transactionSync");
     this.sql = sql;
     this._partitionId = options.partitionId;
   }
 
   /** Create `sb_wal` and `sb_dedup` (idempotent). */
   ensureSchema(): void {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS sb_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1), workspaceId TEXT NOT NULL, scopeKey TEXT,
+      commitPosition INTEGER NOT NULL, formatVersion INTEGER NOT NULL)`);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sb_receipts (key TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec(`
         CREATE TABLE IF NOT EXISTS sb_wal (
           seq INTEGER PRIMARY KEY,
@@ -415,9 +445,29 @@ export class DoSqliteWalStore implements WalStore {
       `);
   }
 
-  /** Run `fn` in one synchronous SQLite transaction when the host offers one. */
+  openSource(workspaceId: string, scopeKey: string | undefined, initial: number): number {
+    this.sql.exec("INSERT OR IGNORE INTO sb_meta VALUES (1, ?, ?, ?, 4)", workspaceId, scopeKey ?? null, initial);
+    const [meta] = this.sql.exec<{ workspaceId: string; scopeKey: string | null; formatVersion: number; commitPosition: number }>(
+      "SELECT * FROM sb_meta WHERE id = 1").toArray();
+    if (!meta || meta.workspaceId !== workspaceId || meta.scopeKey !== (scopeKey ?? null) || meta.formatVersion !== 4) {
+      throw new Error("SQLite source identity or format mismatch");
+    }
+    return meta.commitPosition;
+  }
+
+  readReceipts(): CommandReceipt[] {
+    return this.sql.exec<{ json: string }>("SELECT json FROM sb_receipts").toArray().map(r => JSON.parse(r.json));
+  }
+
+  recordTransaction(position: number, receipts: CommandReceipt[]): void {
+    for (const receipt of receipts) {
+      this.sql.exec("INSERT INTO sb_receipts (key, json) VALUES (?, ?)", receipt.key, JSON.stringify(receipt));
+    }
+    this.sql.exec("UPDATE sb_meta SET commitPosition = ? WHERE id = 1", position);
+  }
+
   transaction<T>(fn: () => T): T {
-    return this.sql.transactionSync ? this.sql.transactionSync(fn) : fn();
+    return this.sql.transactionSync!(fn);
   }
 
   /** Every event still in `sb_wal`, in seq order. */

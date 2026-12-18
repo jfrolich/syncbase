@@ -283,9 +283,9 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(res.events.length).toBe(90);
 
     const st = db.stats();
-    // 1 single transactionSync; 3 WAL chunks (33+33+24) + 2 dedup chunks (50+40) + 1 manifest = 6 SQL execs!
+    // 3 WAL chunks (33+33+24) + 2 dedup chunks (50+40) + transaction clock + manifest.
     expect(st.txCount).toBe(1);
-    expect(st.execCount).toBe(6);
+    expect(st.execCount).toBe(7);
     expect(st.maxBindings).toBeLessThanOrEqual(100);
 
     // Cold-restart a fresh Sequencer against the same SQLite DB: all 90 rows & dedup restore cleanly.

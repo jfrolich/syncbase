@@ -62,7 +62,7 @@ export class RustEngine {
   private readonly _appliedPartitionSeqs = new Set<string>();
   private _nextLocalSeq = 1;
 
-  constructor(wasmModule: RustWasmModule, schema: SchemaDescriptor) {
+  constructor(readonly wasmModule: RustWasmModule, schema: SchemaDescriptor) {
     this._wasm = new wasmModule.WasmEngine(JSON.stringify(schema));
   }
 
@@ -132,6 +132,11 @@ export class RustEngine {
   }
 
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
+    return this.applyCommitted(batch);
+  }
+
+  /** Synchronous so a sequencer can publish rows and their cursor in one turn. */
+  applyCommitted(batch: ServerBatch): AffectedRow[] {
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
     const rustRejected = [...batch.rejected];
     if (batch.ackedClientEventIds) {

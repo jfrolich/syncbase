@@ -24,6 +24,7 @@ import {
   DocumentCrdtCoalescer,
 } from "./crdt-coalescer.ts";
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
+import type { RequestResult } from "./commit-pipeline.ts";
 import { DeltaFold } from "./pack.ts";
 import { streamChange, type StreamMutation, scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
@@ -1243,87 +1244,47 @@ export class WorkspaceFanout implements FanoutTarget {
         const pending = this._writeQueue.splice(0, this._writeQueue.length);
         this._queuedMutationCount = 0;
 
-        // Group mutations by caller identity while preserving per-event ownership across ALL users.
-        const byUser = new Map<string, CommitBatchEntry>();
-        const ownerByEventId = new Map<string, HibernatableWebSocket>();
-        const waiters: HttpWaiter[] = [];
-
-        for (const item of pending) {
-          if (item.httpWaiter) waiters.push(item.httpWaiter);
-          if (item.streamWaiters) waiters.push(...item.streamWaiters);
-          const groupKey = `${item.userId}\x1f${item.clientSchemaVersion ?? ""}\x1f${[...item.syncGroups].sort().join(",")}`;
-          // Preserve cross-user barriers in scope rooms.
-          let group = this.scope ? undefined : byUser.get(groupKey);
-          if (!group) {
-            group = {
-              userId: item.userId,
-              syncGroups: item.syncGroups,
-              mutations: [],
-              ...(item.clientSchemaVersion !== undefined
-                ? { clientSchemaVersion: item.clientSchemaVersion }
-                : {}),
-            };
-            byUser.set(this.scope ? String(byUser.size) : groupKey, group);
-          }
-          for (const m of item.mutations) {
-            group.mutations.push(m);
-            this.coalescedMutationCount++;
-            const allIds = m.coalescedClientEventIds?.length
-              ? [m.clientEventId, ...m.coalescedClientEventIds]
-              : [m.clientEventId];
-            for (const cid of allIds) {
-              const owner = item.ownersByEventId?.get(cid) ?? item.socket;
-              if (owner) ownerByEventId.set(cid, owner);
-            }
-          }
-        }
-
-        const entries = Array.from(byUser.values());
+        // Keep each caller's identity and reply channel intact inside the group commit.
+        const entries = pending.map(({ userId, syncGroups, mutations, clientSchemaVersion }) => {
+          this.coalescedMutationCount += mutations.length;
+          return { userId, syncGroups, mutations, clientSchemaVersion, requestId: crypto.randomUUID() };
+        });
         batchesSentThisBurst++;
-
         try {
           if (this._sequencer.commitMultiUserBatch) {
-            // Single cross-user RPC for ALL active users on this Fan-out shard!
             this.sequencerRpcCount++;
             const res = await this._sequencer.commitMultiUserBatch(entries);
-            this.routeBatchResults(res, ownerByEventId, waiters);
+            for (const [i, entry] of entries.entries()) this.routeSubmission(pending[i]!, entry.requestId, res);
           } else {
-            // Fallback for legacy single-user sequencer clients.
-            const combinedEvents: CommittedEvent[] = [];
-            const combinedRejected: ServerBatch["rejected"] = [];
-            let headSeq = 0;
-            const partitionSeqs: PartitionCursorMap = {};
-
-            for (const entry of entries) {
+            for (const [i, entry] of entries.entries()) {
               this.sequencerRpcCount++;
-              const res = await this._sequencer.commitBatch(entry);
-              combinedEvents.push(...res.events);
-              combinedRejected.push(...res.rejected);
-              if (res.headSeq > headSeq) headSeq = res.headSeq;
-              if (res.partitionSeqs) {
-                Object.assign(partitionSeqs, res.partitionSeqs);
-              }
+              this.routeSubmission(pending[i]!, entry.requestId, await this._sequencer.commitBatch(entry));
             }
-
-            this.routeBatchResults(
-              {
-                events: combinedEvents,
-                rejected: combinedRejected,
-                headSeq,
-                ...(Object.keys(partitionSeqs).length > 0 ? { partitionSeqs } : {}),
-              },
-              ownerByEventId,
-              waiters,
-            );
           }
         } catch (err) {
-          for (const w of waiters) w.reject(err);
+          for (const item of pending) {
+            item.httpWaiter?.reject(err);
+            for (const waiter of item.streamWaiters ?? []) waiter.reject(err);
+          }
           throw err;
         }
       }
     } finally {
       this._pump = { status: "idle" };
     }
+  }
+
+  private routeSubmission(item: BufferedWrite, requestId: string, res: ServerBatch & { requestResults?: RequestResult[] }) {
+    const results = res.requestResults?.filter(r => r.requestId === requestId);
+    const owners = new Map(item.ownersByEventId);
+    if (item.socket) for (const m of item.mutations) {
+      for (const id of [m.clientEventId, ...m.coalescedClientEventIds ?? []]) owners.set(id, item.socket);
+    }
+    const waiters = item.httpWaiter ? [item.httpWaiter] : item.streamWaiters ?? [];
+    if (!results) return this.routeBatchResults(res, owners, waiters);
+    const events = res.events.filter(e => results.some(r => r.partitionId === e.partitionId && r.seqs.includes(e.seq)));
+    this.routeBatchResults({ ...res, events, rejected: results.flatMap(r => r.rejected),
+      ackedClientEventIds: results.flatMap(r => r.ackedClientEventIds) }, owners, waiters);
   }
 
   private routeBatchResults(
@@ -1346,7 +1307,7 @@ export class WorkspaceFanout implements FanoutTarget {
           headSeq: 0,
         },
       };
-      owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
+      try { owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload)); } catch { /* disconnected */ }
     }
 
     // Route idempotent retry acknowledgements back to originating sockets so
@@ -1374,7 +1335,7 @@ export class WorkspaceFanout implements FanoutTarget {
             headSeq: 0,
           },
         };
-        owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload));
+        try { owner.send(ownerAtt.binary ? encodeWire(payload) : JSON.stringify(payload)); } catch { /* disconnected */ }
       }
     }
 
@@ -1386,10 +1347,15 @@ export class WorkspaceFanout implements FanoutTarget {
           Boolean(ev.coalescedClientEventIds?.some((cid) => w.eventIds.has(cid))),
       );
       const matchedRejected = res.rejected.filter((r) => w.eventIds.has(r.clientEventId));
+      const acked = res.ackedClientEventIds?.filter(id => w.eventIds.has(id));
+      if (!matchedEvents.length && (acked?.length || matchedRejected.length)) {
+        w.resolve({ events: [], rejected: matchedRejected, ...(acked?.length && { ackedClientEventIds: acked }), headSeq: 0 });
+        continue;
+      }
       w.resolve({
         events: matchedEvents.map(({ routes: _, ...ev }) => ev),
         rejected: matchedRejected,
-        ...(res.ackedClientEventIds && { ackedClientEventIds: res.ackedClientEventIds.filter(id => w.eventIds.has(id)) }),
+        ...(acked?.length && { ackedClientEventIds: acked }),
         headSeq: res.headSeq,
         ...(res.partitionId ? { partitionId: res.partitionId } : {}),
         ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),

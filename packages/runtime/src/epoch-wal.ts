@@ -20,7 +20,7 @@
  */
 
 import type { WalBatch, WalStore } from "./host-adapters.ts";
-import { OutputGate } from "./host-adapters.ts";
+import { OutputGate, walPosition } from "./host-adapters.ts";
 import { type ObjectStoreLike, ObjectStoreError } from "./object-store.ts";
 
 // -----------------------------------------------------------------------------
@@ -66,14 +66,46 @@ export function walJsonParse<T = unknown>(text: string): T {
 
 /** Encode one WAL batch. Never empty, so a 0-byte object is always a seal. */
 export function encodeWalBatch(batch: WalBatch): Uint8Array {
-  return new TextEncoder().encode(walJsonStringify({ v: 1, batch }));
+  return new TextEncoder().encode(walJsonStringify({ v: batch.formatVersion ?? 1, batch }));
 }
 
 export function decodeWalBatch(bytes: Uint8Array | string): WalBatch {
   const text = typeof bytes === "string" ? bytes : new TextDecoder().decode(bytes);
   const parsed = walJsonParse<{ v: number; batch: WalBatch }>(text);
-  if (!parsed || parsed.v !== 1 || !parsed.batch) throw new Error("not a syncbase WAL batch");
+  if (!parsed?.batch || (parsed.v !== 1 && parsed.v !== 4) || parsed.v !== (parsed.batch.formatVersion ?? 1)) throw new Error("not a syncbase WAL batch");
+  validateWalBatch(parsed.batch);
   return parsed.batch;
+}
+
+export function validateWalBatch(b: WalBatch): void {
+  if (b.formatVersion === undefined && b.commitPosition === undefined && !b.receipts) return;
+  if (b.formatVersion !== 4 || !Number.isSafeInteger(b.commitPosition) || b.commitPosition! < 1 ||
+      !Array.isArray(b.events) || (b.events[0]?.seq ?? 0) !== b.firstSeq || (b.events.at(-1)?.seq ?? 0) !== b.lastSeq ||
+      b.events.some((e, i) => e.seq !== b.firstSeq + i || e.seq < 1) ||
+      b.receipts?.some(r => r.commitPosition !== b.commitPosition)) throw new Error("invalid v4 WAL batch");
+}
+
+/** A quorum tail can duplicate a durable bundle. Only identical copies count as one commit. */
+export function recoverTransactions(batches: WalBatch[], flushedSeq: number, cut: number): WalBatch[] {
+  const out: WalBatch[] = [];
+  let position = cut;
+  let head = flushedSeq;
+  for (const batch of batches.sort((a, b) => walPosition(a) - walPosition(b))) {
+    validateWalBatch(batch);
+    if (walPosition(batch) <= cut) continue;
+    if (batch.formatVersion !== 4) throw new Error("legacy WAL beyond v4 cut");
+    if (batch.commitPosition === position) {
+      if (walJsonStringify(out.at(-1)) !== walJsonStringify(batch)) throw new Error(`conflicting WAL commitPosition ${position}`);
+      continue;
+    }
+    if (batch.commitPosition !== ++position) throw new Error(`WAL commitPosition gap at ${position}`);
+    if (batch.events.length) {
+      if (batch.firstSeq !== head + 1) throw new Error("noncontiguous WAL domain sequences");
+      head = batch.lastSeq;
+    }
+    out.push(batch);
+  }
+  return out;
 }
 
 // -----------------------------------------------------------------------------
@@ -257,6 +289,7 @@ export interface ObjectEpochWalStoreOptions extends WalRetryOptions {
 interface IndexEntry {
   key: string;
   firstSeq: number;
+  position?: number;
   /** Exact, or an upper bound for batches recovery did not need to read. */
   lastSeq: number;
 }
@@ -326,23 +359,32 @@ export class ObjectEpochWalStore implements WalStore {
       this._fencedEpochs.add(epoch);
       return "fenced";
     }
-    this.epochIndex(epoch).entries.set(batchNum, { key, firstSeq: batch.firstSeq, lastSeq: batch.lastSeq });
+    this.epochIndex(epoch).entries.set(batchNum, { key, firstSeq: batch.firstSeq, lastSeq: batch.lastSeq, position: batch.commitPosition });
     return "ok";
   }
 
-  async recover(epoch: number, manifestEpoch: number, flushedSeq: number): Promise<WalBatch[]> {
+  nextSlot(epoch: number): number {
+    const idx = this.epochIndex(epoch);
+    let n = idx.floor + 1;
+    while (idx.entries.has(n)) n++;
+    return n;
+  }
+
+  async recover(epoch: number, manifestEpoch: number, flushedSeq: number, cut?: number): Promise<WalBatch[]> {
     const out: WalBatch[] = [];
     let lastSeq = flushedSeq;
     for (let e = Math.max(1, manifestEpoch); e <= epoch; e++) {
       // Prior epochs are sealed first; the caller's own epoch is only read.
-      const batches = await this.recoverEpoch(e, flushedSeq, e < epoch);
+      const batches = await this.recoverEpoch(e, cut ?? flushedSeq, e < epoch, cut !== undefined);
       for (const b of batches) {
+        if (cut !== undefined || b.formatVersion === 4) { out.push(b); continue; }
         if (b.lastSeq <= lastSeq) continue;
         out.push(b);
         lastSeq = b.lastSeq;
       }
     }
     this._indexed = true;
+    if (cut !== undefined || out.some(b => b.formatVersion === 4)) return recoverTransactions(out, flushedSeq, cut ?? flushedSeq);
     return out;
   }
 
@@ -354,7 +396,7 @@ export class ObjectEpochWalStore implements WalStore {
       // Only a contiguous prefix: a pipelined batch past a gap is not ours to judge yet.
       for (let n = idx.floor + 1; ; n++) {
         const entry = idx.entries.get(n);
-        if (!entry || entry.lastSeq > upToSeq) break;
+        if (!entry || (entry.position ?? entry.lastSeq) > upToSeq) break;
         doomed.push(entry.key);
         floor = n;
       }
@@ -430,7 +472,7 @@ export class ObjectEpochWalStore implements WalStore {
    * Seal `epoch` at its first gap (when `seal`), then read the contiguous
    * batches before it. Returns the ones with `lastSeq > flushedSeq`.
    */
-  private async recoverEpoch(epoch: number, flushedSeq: number, seal: boolean): Promise<WalBatch[]> {
+  private async recoverEpoch(epoch: number, flushedSeq: number, seal: boolean, strict: boolean): Promise<WalBatch[]> {
     let listing: EpochListing;
     let gap: number;
     for (let round = 0; ; round++) {
@@ -451,6 +493,11 @@ export class ObjectEpochWalStore implements WalStore {
       // gap of a fresh listing counts.
     }
 
+    for (const [n, file] of listing.files) {
+      if (n > gap && file.size && (strict || (await this.readBatch(file.key))?.formatVersion === 4)) {
+        throw new Error(`WAL gap in epoch ${epoch} at ${gap}`);
+      }
+    }
     const idx = this.epochIndex(epoch);
     idx.floor = Math.max(idx.floor, listing.floor);
     idx.floorKey = listing.floor > 0 ? epochWalFloorKey(this.workspacePrefix, epoch, listing.floor) : idx.floorKey;
@@ -476,8 +523,8 @@ export class ObjectEpochWalStore implements WalStore {
           covered = true;
           continue;
         }
-        idx.entries.set(n, { key: listing.files.get(n)!.key, firstSeq: b.firstSeq, lastSeq: b.lastSeq });
-        if (b.lastSeq <= flushedSeq) covered = true;
+        idx.entries.set(n, { key: listing.files.get(n)!.key, firstSeq: b.firstSeq, lastSeq: b.lastSeq, position: b.commitPosition });
+        if (walPosition(b) <= flushedSeq && !strict && !b.formatVersion) covered = true;
         else read.push(b);
       }
       end = start;
@@ -510,7 +557,7 @@ export class ObjectEpochWalStore implements WalStore {
     }
     await mapLimit(data, this._opts.readConcurrency ?? 16, async (d) => {
       const b = await this.readBatch(d.key);
-      if (b) this.epochIndex(d.epoch).entries.set(d.batchNum, { key: d.key, firstSeq: b.firstSeq, lastSeq: b.lastSeq });
+      if (b) this.epochIndex(d.epoch).entries.set(d.batchNum, { key: d.key, firstSeq: b.firstSeq, lastSeq: b.lastSeq, position: b.commitPosition });
     });
     this._indexed = true;
   }

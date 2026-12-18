@@ -688,6 +688,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
         const seq = config.getSequencer(env, auth.workspaceId);
         const batch = await seq.commitBatch(commitEntry);
+        // Server-generated event IDs belong to the replication stream. Returning
+        // expansions here would bypass the caller's row and subscription filters.
+        const submitted = new Set(body.mutations.map(m => m.clientEventId));
+        const events = batch.events.filter(ev => ev.clientEventId && submitted.has(ev.clientEventId));
+        if (events.length !== batch.events.length || (!events.length && batch.ackedClientEventIds?.length)) {
+          return wireOrJsonResponse(mutationResponse({ events, rejected: batch.rejected,
+            ackedClientEventIds: batch.ackedClientEventIds, headSeq: 0 }), wantsBinary);
+        }
         return wireOrJsonResponse(mutationResponse(batch), wantsBinary);
       }
 

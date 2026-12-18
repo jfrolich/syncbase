@@ -271,6 +271,8 @@ client  drop overlay · apply seq n · replay pending
 
 On reconnect, TypeScript and Swift clients catch up to a fixed durable cursor per partition before replaying pending writes. Each HTTP page or live batch carries its own row evictions. The standalone Rust `syncbase-server` supports sync but rejects command mutations with `unsupported_command_host`.
 
+On Bun and Cloudflare, [server commands](website/content/docs.md#server-commands) commit row changes and a private retry receipt together. Export `defineSyncbaseApp` from `server.ts` and use `syncbase serve --server server.ts` with your auth flags, or pass the same app to `createCloudflareSyncbase`. **Upgrade every cluster reader before enabling server commands or durable receipts.** They activate the v4 WAL and manifest, which older binaries cannot read.
+
 For an illustrated walkthrough of the local engine, segment storage, sync groups, CRDTs, and failover, read the **[Architecture guide](https://syncbase.org/architecture)**.
 
 ---

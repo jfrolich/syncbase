@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
-import { memoryOpfs } from "./scripted-server.ts";
+import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
 import {
   type LiveHostClient,
   type MutationOp,
@@ -180,6 +180,34 @@ describe("engine host live queries: protocol", () => {
     await h3.settled();
     expect(pending(h3)).toEqual([]);
     h3.host.dispose();
+  });
+
+  test("server-only commands queue offline and the authoritative reply replaces their preview", async () => {
+    const set = defineCommand<number>({ name: "set", model: "Issue", serverOnly: true,
+      preview: ({ model, id, payload }) => [{ model, id, op: "patch", fields: { prio: payload } }] });
+    const silent = defineCommand({ name: "silent", model: "Issue", serverOnly: true });
+    const server = new ScriptedServer(wasm, schema);
+    const transport = server.transport();
+    const h = createInProcessHost({ schema, wasm, transport, dbName: "server-only", commands: [set, silent], opfsOptions: { getOpfsRoot: async () => null } });
+    const tab = h.connectClient();
+    tab.subscribe({ spec: { model: "Issue" }, mode: "rows" });
+    await h.settled();
+    const engine = h.host.opfsHost!.engine!;
+    const put = (prio: number): MutationOp => ({ op: "put", model: "Issue", id: "i", fields: { prio }, syncGroups: [] });
+    server.commit([{ op: put(1) }]);
+    engine.applyServerBatch(JSON.stringify({ events: [{ seq: 1, op: opToRustJson(put(1)) }], headSeq: 1, rejected: [] }));
+    for (const { name } of [set, silent]) tab.mutate({ op: "command", name, model: "Issue", id: "i", payload: 7 }, { clientEventId: name });
+    await h.settled();
+    expect(defaultPending(engine)).toEqual(["set", "silent"]);
+    expect(prioOf(tab.row("Issue", "i") ?? null)).toBe(7);
+    await h.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    server.commit([{ op: put(4) }]);
+    transport.ack("set");
+    transport.ack("silent");
+    await h.settled();
+    expect(defaultPending(engine)).toEqual([]);
+    expect(prioOf(tab.row("Issue", "i") ?? null)).toBe(4);
+    h.host.dispose();
   });
 
   test("a command the host does not know is rejected at mutate", async () => {

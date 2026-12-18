@@ -267,7 +267,7 @@ export class PartitionedWorkspaceSequencer {
     const byPartition = new Map<string, Map<string, CommitBatchEntry>>();
 
     for (const entry of entries) {
-      const userKey = `${entry.userId}\x1f${entry.clientSchemaVersion ?? ""}\x1f${[...entry.syncGroups].sort().join(",")}`;
+      const userKey = entry.requestId ?? JSON.stringify([entry.userId, entry.clientSchemaVersion, entry.syncGroups]);
       for (const mut of entry.mutations) {
         const pid = this.resolver.resolveOp(mut.op, entry.syncGroups);
         let pUsers = byPartition.get(pid);
@@ -278,6 +278,7 @@ export class PartitionedWorkspaceSequencer {
         let uEntry = pUsers.get(userKey);
         if (!uEntry) {
           uEntry = {
+            requestId: entry.requestId,
             userId: entry.userId,
             syncGroups: entry.syncGroups,
             mutations: [],
@@ -305,14 +306,19 @@ export class PartitionedWorkspaceSequencer {
         } else {
           const events: CommittedEvent[] = [];
           const rejected: RejectedEvent[] = [];
+          const ackedClientEventIds: string[] = [];
+          const requestResults = [];
           let headSeq = 0;
           for (const pe of pEntries) {
             const sub = await target.commitBatch(pe);
             events.push(...sub.events);
             rejected.push(...sub.rejected);
+            ackedClientEventIds.push(...sub.ackedClientEventIds ?? []);
+            if (pe.requestId) requestResults.push({ requestId: pe.requestId, seqs: sub.events.map(e => e.seq),
+              rejected: sub.rejected, ackedClientEventIds: sub.ackedClientEventIds ?? [] });
             if (sub.headSeq > headSeq) headSeq = sub.headSeq;
           }
-          batch = { events, rejected, headSeq };
+          batch = { events, rejected, headSeq, ackedClientEventIds, ...(requestResults.length && { requestResults }) };
         }
         return { pid, batch };
       }),
@@ -333,9 +339,15 @@ export class PartitionedWorkspaceSequencer {
       if (pHead > maxHeadSeq) maxHeadSeq = pHead;
     }
 
+    const acked = results.flatMap(({ batch }) => batch.ackedClientEventIds ?? []);
+    const replies = results.flatMap(({ batch, pid }) =>
+      (batch as ServerBatch & { requestResults?: import("./commit-pipeline.ts").RequestResult[] })
+        .requestResults?.map(r => ({ ...r, partitionId: pid })) ?? []);
     return {
       events,
       rejected,
+      ...(acked.length && { ackedClientEventIds: acked }),
+      ...(replies.length && { requestResults: replies }),
       headSeq: maxHeadSeq,
       partitionSeqs,
     };

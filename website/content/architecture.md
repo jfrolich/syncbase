@@ -114,6 +114,8 @@ await store.runCommand(addVotes, issue, { by: 1 });
 
 The server registers the same command. `apply` must be a pure calculation: no clock, no random numbers, no network.
 
+For a rule only the server can decide, queue a `serverOnly` command offline. The owner runs `defineServerCommand` in isolation, then commits the changes and a private receipt together. A retry returns the same outcome. The sync cursor counts row events, while `commitPosition` counts every transaction, including a rejection that writes only a receipt. Upgrade all cluster readers before enabling [durable receipts]({{origin}}/docs#durable-receipts-and-upgrades).
+
 ### Rule 3. Shared text: every keystroke is kept
 
 A shared text field merges typing from several writers, wherever each one typed. The technical name is a *CRDT* (conflict-free replicated data type): data built so that edits merge the same way on every device, in any order.

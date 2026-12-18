@@ -678,6 +678,53 @@ type MutationOp =
 
 The server must register the same command definitions (see [Server](#server-cloudflare)). For cross-platform apps, declare commands in `@syncbase/schema` instead (`cmd.increment`, `cmd.set`, `cmd.setAdd`, `cmd.setRemove`, `cmd.append`) and generate handlers for every language.
 
+### Server commands
+
+Use `serverOnly: true` when a decision needs a trusted identity or rows outside the client's copy. Register the declaration with the client host. It queues the command offline, optionally shows a pure `preview` and replaces it with the server result. Keep the implementation in a separate server module.
+
+```ts
+// commands.ts
+import { defineCommand } from "@syncbase/client";
+export const claim = defineCommand({ name: "claim", model: "Issue", serverOnly: true });
+```
+
+```ts
+// server.ts
+import { defineServerCommand, defineSyncbaseApp } from "@syncbase/runtime";
+import { Issue } from "./models";
+
+const claim = defineServerCommand({
+  name: "claim", model: "Issue",
+  execute({ current, model, id, userId, reject }) {
+    if (!current) return reject("missing issue");
+    if (current.fields.assignee?.value) return reject("already claimed");
+    return { mutations: [{ op: "patch", model, id, fields: { assignee: userId } }] };
+  },
+});
+
+export default defineSyncbaseApp({
+  models: [Issue], serverCommands: [claim],
+  policies: { Issue: { serverOnlyFields: ["assignee"] } },
+  http: (_request, auth) => new Response(auth.userId),
+});
+```
+
+Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on Bun. The default export supplies `models` or `schema`, shared `commands`, `serverCommands`, policies and optional authenticated HTTP routes outside `/sync/`. The same definition works with `createCloudflareSyncbase` below. A server definition takes precedence over a shared command of the same name.
+
+`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return one or more primitive mutations, never nested batches or commands. Set related rows' groups explicitly. A scope room stamps its own ACL on every operation. For sharded workspaces, supply the partition resolver's `resolveOp` as `resolvePartition` on each sequencer.
+
+`ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only `commitTrusted` can run an `internalOnly` command. A wire flag cannot grant trust.
+
+### Durable receipts and upgrades
+
+Registering server commands enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover the original outcome. Changing the request yields `receipt_conflict`. The caller receives an explicit acknowledgement even if no event matches its subscription. A receipt with `headSeq: 0` never moves the sync cursor.
+
+Each coalesced group commits once. Commands see earlier accepted changes; a rejected command rolls back only its own changes. Other readers see the previous state until storage succeeds. An ambiguous append or failed publication stops the owner so recovery can replay durable state. `speculativeRelay` is incompatible with server commands and durable receipts. Commits serialize through the durability round trip; fan-out groups concurrent submissions to amortize it.
+
+SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
+
+**Upgrade all cluster replicas, followers, compactors and garbage collectors before enabling receipts.** Both epoch and follower WALs consolidate v3 history first, then publish a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. V4 envelopes and manifests reject old readers. Do not roll back to v3 binaries after activation. `domainSeq` counts public events; `commitPosition` counts transactions, including receipt-only rejections. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` receipt snapshot together. Only domain events reach replication clients. There is no background job or outbox API in this release.
+
 ## CRDT fields
 
 LWW is right for most fields and wrong for text that several writers edit at once. A `@crdtField` stores an opaque CRDT document; updates are binary deltas that merge commutatively and are never overwritten.
@@ -955,59 +1002,32 @@ Query-only results include the hot tail in each `partitionSeqs` entry. `headSeq`
 
 ## Server (Cloudflare)
 
-The server is a stateless Worker plus two Durable Object classes and an R2 bucket. There is no external database.
+The server is a stateless Worker, an R2 bucket and three Durable Object classes. The scope room binding is optional for apps without scopes.
 
 | Component | Role |
 | --- | --- |
 | Edge Worker | Authenticates, serves bootstrap, partial loads and declarative queries / aggregates / explain over R2 segments + hot rows through cached range reads, routes sockets. |
 | `WorkspaceFanout` DO | Hibernated WebSockets, sync-group and subscription filtering, presence, CRDT relay, cross-user write batching. |
 | `WorkspaceSequencer` DO | One per workspace. Manifest + hot WAL in DO SQLite, validation, commands, `seq`, flushes L0 segments to R2. |
+| `ScopedRoomDO` | One `ScopedSyncRoom` per scope with an independent owner, log and sockets. |
 | Compactor | Cron. Merges segments, folds CRDT updates, prunes tombstones, atomically swaps the manifest. |
 
 The template in `templates/cloudflare` is complete. Its shape:
 
 ```ts
-import {
-  WorkspaceSequencer, WorkspaceFanout, createSyncbaseWorker,
-  createJwtAuthenticator, createWasmSegmentCodec, compactWorkspaceR2,
-} from "@syncbase/cf";
-import { buildSchemaDescriptor } from "@syncbase/client";
+import { DurableObject } from "cloudflare:workers";
+import { createCloudflareSyncbase, createJwtAuthenticator, type CloudflareBindings } from "@syncbase/cf";
 import { initSyncbaseWasmSync } from "@syncbase/wasm";
 import wasmModule from "@syncbase/wasm/syncbase_wasm_bg.wasm";
-import { MODELS } from "./models";
+import app from "./server";
 
-const SCHEMA = buildSchemaDescriptor(MODELS);
-
-export class WorkspaceSequencerDO {
-  sequencer: WorkspaceSequencer;
-  constructor(ctx: DurableObjectState, env: Env) {
-    const wasm = initSyncbaseWasmSync(wasmModule);
-    this.sequencer = new WorkspaceSequencer({
-      workspaceId: ctx.id.name!, schema: SCHEMA, sql: ctx.storage.sql,
-      r2: env.SYNCBASE_R2, wasm, segmentCodec: createWasmSegmentCodec(wasm),
-      onBroadcast: (batch) => /* POST to the workspace's fan-out DO */,
-    });
-  }
-  // fetch(): /commit, /delta, /hot-rows, /compact …
-}
-
-export class WorkspaceFanoutDO { /* new WorkspaceFanout({ commitMultiUserToSequencer, … }) */ }
-
-export default {
-  fetch(request: Request, env: Env) {
-    const wasm = initSyncbaseWasmSync(wasmModule);
-    return createSyncbaseWorker<Env>({
-      schema: SCHEMA,
-      segmentCodec: createWasmSegmentCodec(wasm),
-      authenticate: createJwtAuthenticator({ getSecret: (e) => e.JWT_SECRET }),
-      getR2: (e) => e.SYNCBASE_R2,
-      getSequencer: (e, workspaceId) => /* stub client */,
-      getFanout: (e, workspaceId, shard) => /* stub client */,
-      upgradeToFanout: (req, e, auth, shard) => /* forward to fan-out DO */,
-    }).fetch(request, env);
-  },
-  scheduled: (_, env) => /* compactWorkspaceR2 for each workspace */,
-};
+interface Env extends CloudflareBindings { JWT_SECRET: string }
+const host = createCloudflareSyncbase<Env>(app, {
+  DurableObject, wasm: initSyncbaseWasmSync(wasmModule),
+  authenticate: createJwtAuthenticator({ getSecret: env => env.JWT_SECRET }),
+});
+export const { SequencerDO, FanoutDO, ScopedRoomDO } = host;
+export default { fetch: host.fetch, scheduled: host.scheduled };
 ```
 
 ```toml
@@ -1023,15 +1043,19 @@ bucket_name = "syncbase-segments"
 
 [[durable_objects.bindings]]
 name = "SEQUENCER"
-class_name = "WorkspaceSequencerDO"
+class_name = "SequencerDO"
 
 [[durable_objects.bindings]]
 name = "FANOUT"
-class_name = "WorkspaceFanoutDO"
+class_name = "FanoutDO"
+
+[[durable_objects.bindings]]
+name = "SCOPED_ROOM"
+class_name = "ScopedRoomDO"
 
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["WorkspaceSequencerDO", "WorkspaceFanoutDO"]
+new_sqlite_classes = ["SequencerDO", "FanoutDO", "ScopedRoomDO"]
 ```
 
 ```bash
@@ -1106,7 +1130,8 @@ syncbase serve --schema src/models.ts --jwt-secret "$SYNCBASE_JWT_SECRET" \
 | Flag | Environment | Meaning |
 | --- | --- | --- |
 | `--mode cluster\|standalone` | — | Cluster replica (default), or a single-workspace server (`--workspace <id>`, default `default`). |
-| `--schema <path>` | — | Required. A file of `@model` classes, a `defineSchema` module, or `syncbase.lock.json`. `defineCommand` handlers exported by a TypeScript module are registered; a lockfile serves no commands. |
+| `--schema <path>` | — | Choose this or `--server`. A file of `@model` classes, a `defineSchema` module, or `syncbase.lock.json`. `defineCommand` handlers exported by a TypeScript module are registered; a lockfile serves no commands. |
+| `--server <path>` | — | Module with a default `defineSyncbaseApp` export. See [Server commands](#server-commands). |
 | `--port`, `--hostname` | `PORT`, `HOST` | Default `8080` on `0.0.0.0`. |
 | `--advertise <url>` | `SYNCBASE_ADVERTISE_URL` | Address the other replicas reach this one at. Default `http://<hostname>:<port>`; required for a multi-host deployment (the CLI warns when it would advertise `0.0.0.0`). |
 | `--data-dir <dir>` | `SYNCBASE_DATA_DIR` | Local scratch space: follower frames and the segment block cache. Default `.syncbase-data`. |

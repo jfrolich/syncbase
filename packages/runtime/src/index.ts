@@ -1,4 +1,5 @@
 export * from "./bindings.ts";
+export * from "./app.ts";
 export * from "./object-store.ts";
 export * from "./host-adapters.ts";
 export * from "./node-lease-coordinator.ts";

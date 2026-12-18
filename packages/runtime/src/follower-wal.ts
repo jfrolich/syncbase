@@ -30,6 +30,7 @@ import {
   nodeBundleKeyPrefix,
   nodeLeaseKey,
   walBundleKey,
+  walPosition,
 } from "./host-adapters.ts";
 import type { NodeLeaseRecord } from "./host-adapters.ts";
 import {
@@ -40,7 +41,9 @@ import {
   createIfAbsent,
   listAllObjects,
   mapWithConcurrency,
+  recoverTransactions,
   retryIdempotent,
+  validateWalBatch,
   walJsonParse,
   walJsonStringify,
   walSealOldEnough,
@@ -65,7 +68,7 @@ export interface NodeWalFrame extends WorkspaceWalFrame {
 }
 
 interface StoredBundle extends WalBundle {
-  v: 1;
+  v: 1 | 4;
   bundleId: string;
   frames: NodeWalFrame[];
   /** True for the follower tail stored by a recovery. */
@@ -87,8 +90,21 @@ function parseBundleSeq(prefix: string, key: string): number | null {
 
 function decodeBundle(text: string): StoredBundle {
   const parsed = walJsonParse<StoredBundle>(text);
-  if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.frames)) throw new Error("not a syncbase WAL bundle");
+  if (!parsed || !Array.isArray(parsed.frames) || parsed.v !== bundleVersion(parsed.frames)) throw new Error("not a syncbase WAL bundle");
+  for (const frame of parsed.frames) validateWalBatch(frame.batch);
   return parsed;
+}
+
+function bundleVersion(frames: NodeWalFrame[]): 1 | 4 {
+  return frames.some(f => f.batch.formatVersion === 4) ? 4 : 1;
+}
+
+/** Retries may duplicate a frame, but must not overwrite an earlier transaction. */
+export function includeWalFrame(frames: Map<string, NodeWalFrame>, frame: NodeWalFrame): void {
+  const key = `${frame.bundleSeq}:${frame.frameSeq}`;
+  const prior = frames.get(key);
+  if (prior && walJsonStringify(prior) !== walJsonStringify(frame)) throw new Error(`conflicting WAL frame ${key}`);
+  frames.set(key, frame);
 }
 
 function randomId(): string {
@@ -155,7 +171,9 @@ export class MemoryFollowerStorage implements FollowerFrameStorage {
       list = [];
       this._frames.set(frame.nodeId, list);
     }
-    if (!list.some((f) => f.bundleSeq === frame.bundleSeq && f.frameSeq === frame.frameSeq)) list.push(frame);
+    const prior = list.find(f => f.bundleSeq === frame.bundleSeq && f.frameSeq === frame.frameSeq);
+    if (!prior) list.push(frame);
+    else if (walJsonStringify(prior) !== walJsonStringify(frame)) throw new Error("conflicting WAL frame");
   }
 
   async tail(nodeId: string, afterBundleSeq: number): Promise<NodeWalFrame[]> {
@@ -231,14 +249,10 @@ export class FileFollowerStorage implements FollowerFrameStorage {
     for (const file of await this.bundleFiles(nodeId)) {
       if (file.bundleSeq <= afterBundleSeq) continue;
       const text = (await this._fs.read(`${this.nodeDir(nodeId)}/${file.name}`)) ?? "";
-      for (const line of text.split("\n")) {
+      // A torn last line was never acknowledged. A corrupt complete record is fatal.
+      for (const line of text.split("\n").slice(0, -1)) {
         if (!line) continue;
-        try {
-          const frame = walJsonParse<NodeWalFrame>(line);
-          frames.set(`${frame.bundleSeq}:${frame.frameSeq}`, frame);
-        } catch {
-          // A torn last line was never acknowledged.
-        }
+        includeWalFrame(frames, walJsonParse<NodeWalFrame>(line));
       }
     }
     return Array.from(frames.values()).sort(frameOrder);
@@ -722,7 +736,7 @@ export class NodeWalBundler implements WalBundleTarget {
       const bundle = this._queue[0]!;
       const key = walBundleKey(this.bundleKeyPrefix, bundle.seq);
       const header = walJsonStringify({
-        v: 1,
+        v: bundleVersion(bundle.frames),
         nodeId: this.nodeId,
         bundleSeq: bundle.seq,
         bundleId: bundle.bundleId,
@@ -760,7 +774,7 @@ export class NodeWalBundler implements WalBundleTarget {
       this.stats.bundlesUploaded++;
       this.stats.framesUploaded += bundle.frames.length;
       const need = new Map<string, number>();
-      for (const f of bundle.frames) need.set(f.workspaceKey, Math.max(need.get(f.workspaceKey) ?? 0, f.batch.lastSeq));
+      for (const f of bundle.frames) need.set(f.workspaceKey, Math.max(need.get(f.workspaceKey) ?? 0, walPosition(f.batch)));
       this._uploaded.push({ seq: bundle.seq, key, need });
       bundle.done.resolve();
       await this.afterUpload(bundle.seq);
@@ -937,7 +951,7 @@ export class FollowerWalStore implements WalStore {
     return "ok";
   }
 
-  async recover(epoch: number, _manifestEpoch: number, flushedSeq: number): Promise<WalBatch[]> {
+  async recover(epoch: number, _manifestEpoch: number, flushedSeq: number, cut?: number): Promise<WalBatch[]> {
     await this._bundler.ready();
     const self = this._bundler.nodeId;
     const sources = new Set(await (this._opts.recoverySources?.() ?? this.discoverSources()));
@@ -959,9 +973,13 @@ export class FollowerWalStore implements WalStore {
 
     const candidates = perNode
       .flat()
-      .filter((f) => f.workspaceKey === this.workspaceKey && f.batch.lastSeq > flushedSeq && f.batch.epoch <= epoch)
+      .filter((f) => f.workspaceKey === this.workspaceKey && f.batch.epoch <= epoch)
       .map((f) => f.batch)
       .sort((a, b) => a.firstSeq - b.firstSeq || a.epoch - b.epoch || a.batchNum - b.batchNum);
+    if (cut !== undefined || candidates.some(b => b.formatVersion === 4)) {
+      this._hot = recoverTransactions(candidates, flushedSeq, cut ?? flushedSeq);
+      return this._hot.slice();
+    }
     const out: WalBatch[] = [];
     let last = flushedSeq;
     for (const b of candidates) {
@@ -976,7 +994,7 @@ export class FollowerWalStore implements WalStore {
   }
 
   async trim(upToSeq: number): Promise<void> {
-    this._hot = this._hot.filter((b) => b.lastSeq > upToSeq);
+    this._hot = this._hot.filter((b) => walPosition(b) > upToSeq);
     this._bundler.markFlushed(this.workspaceKey, upToSeq);
   }
 
@@ -1069,22 +1087,23 @@ export class FollowerWalStore implements WalStore {
       urls.map((url) => this._opts.transport.fetchTail(url, nodeId, sealSeq - 1)),
     );
     const frames = new Map<string, NodeWalFrame>();
+    const include = (frame: NodeWalFrame) => includeWalFrame(frames, frame);
     let answered = 0;
     for (const a of answers) {
       if (a.status !== "fulfilled") continue;
       answered++;
-      for (const f of a.value) frames.set(`${f.bundleSeq}:${f.frameSeq}`, f);
+      for (const f of a.value) include(f);
     }
     if (answered < needed) throw new FollowerTailUnavailableError(nodeId, answered, needed);
     const localWal = this._opts.localWal;
     if (localWal) {
       // Fenced first: the dead node checks the fence after each sync, so it acknowledges nothing this read misses.
       await localWal.fence(nodeId);
-      for (const f of await localWal.tail(nodeId, sealSeq - 1)) frames.set(`${f.bundleSeq}:${f.frameSeq}`, f);
+      for (const f of await localWal.tail(nodeId, sealSeq - 1)) include(f);
     }
 
     const bundle: StoredBundle = {
-      v: 1,
+      v: bundleVersion([...frames.values()]),
       nodeId,
       bundleSeq: sealSeq,
       bundleId: randomId(),
@@ -1238,7 +1257,7 @@ export async function sweepDeadNodeBundles(
     const cached = manifestFlushedCache.get(workspaceKey);
     if (cached !== undefined) return cached;
     const loaded = await new ObjectManifestStore(store, workspaceKey).load();
-    const flushed = loaded ? loaded.manifest.flushedSeq : 0;
+    const flushed = loaded ? loaded.manifest.flushedCommitPosition ?? loaded.manifest.flushedSeq : 0;
     manifestFlushedCache.set(workspaceKey, flushed);
     return flushed;
   };
@@ -1332,7 +1351,7 @@ export async function sweepDeadNodeBundles(
       }
       for (const frame of bundle.frames) {
         const prev = maxSeqByWorkspace.get(frame.workspaceKey) ?? 0;
-        if (frame.batch.lastSeq > prev) maxSeqByWorkspace.set(frame.workspaceKey, frame.batch.lastSeq);
+        if (walPosition(frame.batch) > prev) maxSeqByWorkspace.set(frame.workspaceKey, walPosition(frame.batch));
       }
     }
     if (young) {

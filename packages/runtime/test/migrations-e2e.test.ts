@@ -271,18 +271,10 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
 
     // 3. Deploy v2 Sequencer (waking from existing R2 manifest + SQLite counters) & accept a v1 client patch!
     const persistedManifestJson = JSON.stringify(seqV1.manifest);
-    const mockSql = {
-      manifestJson: persistedManifestJson,
-      exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
-        if (query.startsWith("SELECT json FROM sb_manifest")) {
-          return { toArray: () => [{ json: this.manifestJson }] as T[] };
-        }
-        if (query.startsWith("INSERT OR REPLACE INTO sb_manifest")) {
-          this.manifestJson = String(bindings[0]);
-        }
-        return { toArray: () => [] as T[] };
-      },
-    };
+    const { bunSqlite } = await import("./phase3-helpers.ts");
+    const mockSql = bunSqlite();
+    mockSql.exec("CREATE TABLE sb_manifest (id INTEGER PRIMARY KEY, json TEXT NOT NULL)");
+    mockSql.exec("INSERT INTO sb_manifest VALUES (1, ?)", persistedManifestJson);
     const seqV2 = new WorkspaceSequencer({
       workspaceId: "ws-mig",
       schema: desc2,

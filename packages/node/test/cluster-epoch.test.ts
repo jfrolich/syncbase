@@ -81,7 +81,10 @@ describe("3-replica cluster follow-up edges", () => {
     const owner = c.ownerOf(ws)!;
     await c.crash(owner);
 
-    // Wait for natural lease TTL expiry + survivor takeover.
+    // Expire only the crashed replica's lease, without waiting for reconnect backoff.
+    const key = nodeLeaseKey(owner.nodeId);
+    const lease = JSON.parse(await (await c.store.get(key))!.text());
+    await c.store.put(key, JSON.stringify({ ...lease, expiresAt: Date.now() - 1 }));
     await until(() => c.ownerOf(ws) !== undefined, "TTL expiry takeover", 15_000);
     const next = c.ownerOf(ws)!;
     expect(next).not.toBe(owner);

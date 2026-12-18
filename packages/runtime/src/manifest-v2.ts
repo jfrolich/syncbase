@@ -28,7 +28,9 @@ import {
 export const MANIFEST_FORMAT_VERSION = 3;
 
 export interface ManifestV2 {
-  formatVersion: 3;
+  formatVersion: 3 | 4;
+  flushedCommitPosition?: number;
+  txStateSnapshotKey?: string;
   /** Monotonic owner epoch (0 on Durable Objects unless migrating between hosts). */
   epoch: number;
   /**
@@ -317,11 +319,16 @@ export function emptyManifestV2(options: { schemaVersion?: number; partitionId?:
 export function parseManifestV2(json: string | unknown): ManifestV2 {
   const raw = (typeof json === "string" ? JSON.parse(json) : json) as Partial<ManifestV2> | null;
   if (!raw || typeof raw !== "object") throw new Error("manifest.json is not an object");
-  if (raw.formatVersion !== MANIFEST_FORMAT_VERSION) {
+  if (raw.formatVersion !== MANIFEST_FORMAT_VERSION && raw.formatVersion !== 4) {
     throw new Error(`unsupported manifest formatVersion ${String(raw.formatVersion)}`);
   }
+  if (raw.formatVersion === 4 && (!Number.isSafeInteger(raw.flushedCommitPosition) || raw.flushedCommitPosition! < 0 ||
+    (raw.txStateSnapshotKey !== undefined && typeof raw.txStateSnapshotKey !== "string"))) {
+    throw new Error("invalid v4 transaction cut");
+  }
   return {
-    formatVersion: 3,
+    formatVersion: raw.formatVersion,
+    ...(raw.formatVersion === 4 && { flushedCommitPosition: raw.flushedCommitPosition, txStateSnapshotKey: raw.txStateSnapshotKey }),
     epoch: raw.epoch ?? 0,
     compactorEpoch: raw.compactorEpoch ?? 0,
     flushedSeq: raw.flushedSeq ?? 0,
@@ -339,7 +346,8 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
 /** Normalize the fields written to `manifest.json`. */
 export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
-    formatVersion: 3,
+    formatVersion: manifest.formatVersion,
+    ...(manifest.formatVersion === 4 && { flushedCommitPosition: manifest.flushedCommitPosition, txStateSnapshotKey: manifest.txStateSnapshotKey }),
     epoch: manifest.epoch,
     compactorEpoch: manifest.compactorEpoch,
     flushedSeq: manifest.flushedSeq,
@@ -596,6 +604,7 @@ export async function manifestObjectKeys(
   const segments = await resolveAllSegments(store, prefix, manifest, options.cache ? { cache: options.cache } : {});
   const indexLevels = await resolveIndexLevels(store, manifest.index, options.indexLevelsCache);
   return new Set([
+    ...(manifest.txStateSnapshotKey ? [manifest.txStateSnapshotKey] : []),
     ...segments.all.map((s) => segmentObjectKey(prefix, s.id)),
     ...levelsManifestKeys(manifest.levels),
     ...indexFilesOf(manifest.index, indexLevels).map((f) => indexObjectKey(prefix, f.id)),

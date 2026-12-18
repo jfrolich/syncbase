@@ -3,6 +3,7 @@ import type { MutationOp, RowState } from "./types.ts";
 export interface CommandDefinition<TPayload = unknown> {
   readonly name: string;
   readonly model: string;
+  readonly serverOnly?: boolean;
   /**
    * Deterministic command expansion executed optimistically on clients AND
    * authoritatively on the Sequencer. Returning primitive ops (`put`, `patch`,
@@ -36,7 +37,8 @@ export interface CommandDefinition<TPayload = unknown> {
  * server authoritative execution (e.g. `incrementVotes`, `reorderIssue`).
  */
 export function defineCommand<TPayload = unknown>(
-  def: CommandDefinition<TPayload>,
+  def: CommandDefinition<TPayload> | (Omit<CommandDefinition<TPayload>, "apply"> & { serverOnly: true }),
 ): CommandDefinition<TPayload> {
-  return def;
+  // The engine replays the preview while offline, but queues the original command.
+  return "apply" in def && !def.serverOnly ? def : { ...def, apply: def.preview ?? (() => []) };
 }

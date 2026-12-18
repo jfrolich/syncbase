@@ -250,6 +250,22 @@ describe("syncbase serve: schema loading", () => {
 });
 
 describe("syncbase serve --mode standalone", () => {
+  test("--server loads authenticated routes and server commands ahead of shared handlers", async () => {
+    const app = path.join(import.meta.dir, "fixtures/memo-server.ts");
+    expect(usageError(["--server", app, "--schema", SCHEMA, "--dev-auth"])).toContain("choose either");
+    const { url } = await serve(["--mode", "standalone", "--server", app, "--hostname", "127.0.0.1",
+      "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET]);
+    const headers = { authorization: `Bearer ${await token("alice", "default")}` };
+    expect((await fetch(`${url}/me`)).status).toBe(401);
+    expect(await (await fetch(`${url}/me`, { headers })).text()).toBe("alice");
+    const op = { op: "command", name: "shout", model: "Memo", id: "m", payload: { suffix: "!" } };
+    const body = JSON.stringify({ mutations: [{ localSeq: 1, clientEventId: "one", op }] });
+    const response = await fetch(`${url}/sync/mutate`, { headers, method: "POST", body });
+    expect(await response.json()).toMatchObject({ events: [], headSeq: 0, ackedClientEventIds: ["one"] });
+    const delta = await fetch(`${url}/sync/delta?lastSeq=0`, { headers });
+    expect(await delta.json()).toMatchObject({ events: [{ op: { fields: { text: "alice" } } }] });
+  });
+
   test("files on disk are private by default, including empty files", async () => {
     const { url } = await serve(
       ["--mode", "standalone", "--schema", LOCK_SCHEMA, "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET],

@@ -637,7 +637,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     };
     const onlyLevels = await sweepOrphans(spy, PREFIX, { graceMs: 0, kinds: { segments: false, index: false } });
     expect(onlyLevels.deleted).toEqual([orphanLevels]);
-    expect(listed).toEqual([`${PREFIX}/manifests/`]);
+    expect(listed).toEqual([`${PREFIX}/txstate/`, `${PREFIX}/manifests/`]);
     // The index levels object lives under `manifests/` and is not a levels manifest: it is still there.
     expect(store.keys().sort()).toEqual([...referenced, orphanIndexFile, orphanIndexLevels].sort());
 
