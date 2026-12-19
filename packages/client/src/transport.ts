@@ -159,8 +159,8 @@ export interface SyncTransport {
   readonly files?: SyncbaseFiles;
   connect(params: {
     /** Runs before the transport admits live traffic and writes. Undefined target: legacy peer. */
-    repair?(target?: import("./types.ts").SyncHead): Promise<void>;
-    drained?(): Promise<void>;
+    repair?(target?: import("./types.ts").SyncHead, signal?: AbortSignal): Promise<void>;
+    drained?(signal?: AbortSignal): Promise<void>;
     clientId: string;
     userId: string;
     syncGroups: string[];
@@ -178,17 +178,17 @@ export interface SyncTransport {
    * once the server filters by it, or once the connection is gone (the next `connect` carries it).
    */
   updateSubscriptions(subscriptions: number[]): Promise<void>;
-  fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult>;
-  fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult>;
+  fetchBootstrap(syncGroups: string[], schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult>;
+  fetchPartial(params: PartialLoadRequest, signal?: AbortSignal): Promise<PartialLoadResult>;
   /**
    * Optional per-tick batched partial load (`POST /sync/partial-batch`) collapsing
    * N horizontal Suspense reads in the same microtask into a single round trip.
    */
-  fetchPartialBatch?(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]>;
+  fetchPartialBatch?(requests: PartialLoadRequest[], signal?: AbortSignal): Promise<PartialLoadResult[]>;
   fetchDelta?(
     lastSeq: number,
     syncGroups: string[],
-    options?: import("./types.ts").DeltaOptions & { schemaVersion?: number },
+    options?: import("./types.ts").DeltaOptions & { schemaVersion?: number; signal?: AbortSignal },
   ): Promise<ServerBatch>;
   /**
    * Run a declarative `QuerySpec` on the server (`POST /sync/query`), over the caller's groups
@@ -237,7 +237,7 @@ type ConnectParams = Parameters<SyncTransport["connect"]>[0];
  */
 type SocketState =
   | { status: "idle" }
-  | { status: "connecting"; ws: WebSocket; attempt: number }
+  | { status: "connecting"; ws: WebSocket; attempt: number; cancel(): void }
   | { status: "open"; ws: WebSocket }
   | { status: "backoff"; timer: ReturnType<typeof setTimeout>; attempt: number }
   | { status: "upgradeBlocked" };
@@ -384,11 +384,17 @@ export class WebSocketSyncTransport implements SyncTransport {
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const handshake = new AbortController();
       const settle = (err?: unknown) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timeout);
         if (err === undefined) resolve();
-        else reject(err);
+        else {
+          handshake.abort();
+          reject(err);
+        }
       };
 
       let ws: WebSocket;
@@ -400,36 +406,37 @@ export class WebSocketSyncTransport implements SyncTransport {
         return;
       }
       ws.binaryType = "arraybuffer";
-      this._socket = { status: "connecting", ws, attempt };
+      this._socket = { status: "connecting", ws, attempt, cancel: () => settle(new Error("connection cancelled")) };
       // Events from a socket that `connect()`, `disconnect()` or an upgrade
       // block already replaced must not touch the current state.
       const isCurrent = () =>
         (this._socket.status === "connecting" || this._socket.status === "open") &&
         this._socket.ws === ws;
 
-      let timeout: ReturnType<typeof setTimeout> | undefined;
       let waiting = !!params.repair;
       let repairing = false;
       let bytes = 0;
       const buffer: MessageEvent[] = [];
-      const restart = (reason: string) => {
-        if (!isCurrent()) return;
-        clearTimeout(timeout);
+      const restart = (reason: string, error: unknown = new Error(reason)) => {
+        if (!isCurrent() || settled) return;
         buffer.length = 0;
-        settle(new Error(reason));
+        settle(error);
+        this.settleSubAcks();
+        this.socketGone(attempt);
         ws.close(4000, reason);
       };
       const complete = async (target?: import("./types.ts").SyncHead) => {
         if (repairing || settled) return;
         repairing = true;
-        clearTimeout(timeout);
-        if (params.repair) await params.repair(target);
+        if (params.repair) await params.repair(target, handshake.signal);
+        do {
+          if (!isCurrent() || settled) return;
+          for (const frame of buffer) this.handleMessage(frame);
+          buffer.length = 0;
+          if (params.drained) await params.drained(handshake.signal);
+        } while (buffer.length);
         if (!isCurrent() || settled) return;
         waiting = false;
-        for (const frame of buffer) this.handleMessage(frame);
-        buffer.length = 0;
-        if (params.drained) await params.drained();
-        if (!isCurrent() || settled) return;
         this._socket = { status: "open", ws };
         this.emitConn("connected");
         const isReconnect = this._hasConnectedOnce;
@@ -465,7 +472,6 @@ export class WebSocketSyncTransport implements SyncTransport {
       };
 
       ws.onclose = (ev) => {
-        clearTimeout(timeout);
         settle(new Error(`WebSocket closed (${ev.code})`));
         if (!isCurrent()) return;
         this.settleSubAcks();
@@ -488,7 +494,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (raw.length + bytes > this.maxHandshakeBytes) return restart("hello buffer overflow");
         const msg = isSyncbaseBinary(raw) ? decodeWire<any>(raw) : JSON.parse(new TextDecoder().decode(raw));
         if (msg.type === "hello_ack" || (msg.type === "subscribed" && msg.ackId === 0 && !msg.capabilities?.includes("hello_ack"))) {
-          void complete(msg.type === "hello_ack" ? msg : undefined).catch(() => restart("repair failed"));
+          void complete(msg.type === "hello_ack" ? msg : undefined).catch(err => restart("repair failed", err));
         } else if (["subscribed", "upgrade_required", "scope_revoked"].includes(msg.type)) this.handleMessage(ev);
         else {
           bytes += raw.length;
@@ -630,6 +636,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     const cur = this._socket;
     this._socket = { status: "idle" };
     if (cur.status === "backoff") clearTimeout(cur.timer);
+    if (cur.status === "connecting") cur.cancel();
     if (cur.status === "connecting" || cur.status === "open") cur.ws.close();
   }
 
@@ -682,16 +689,17 @@ export class WebSocketSyncTransport implements SyncTransport {
     await acked;
   }
 
-  async fetchBootstrap(syncGroups: string[], schemaVersion?: number): Promise<BootstrapResult> {
+  async fetchBootstrap(syncGroups: string[], schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
     const res = await fetch(
       `${this._baseUrl}/bootstrap?syncGroups=${encodeURIComponent(syncGroups.join(","))}`,
-      { headers: this.authHeaders(schemaVersion) },
+      { headers: this.authHeaders(schemaVersion), signal },
     );
+    signal?.throwIfAborted();
     await this.checkHttpOk(res, "Bootstrap");
     return this.decodeResponse<BootstrapResult>(res);
   }
 
-  async fetchPartial(params: PartialLoadRequest): Promise<PartialLoadResult> {
+  async fetchPartial(params: PartialLoadRequest, signal?: AbortSignal): Promise<PartialLoadResult> {
     const qs = new URLSearchParams({
       model: params.model,
       index: params.indexName,
@@ -699,15 +707,16 @@ export class WebSocketSyncTransport implements SyncTransport {
       syncGroups: params.syncGroups.join(","),
     });
     const res = await fetch(`${this._baseUrl}/partial?${qs.toString()}`, {
-      headers: this.authHeaders(params.schemaVersion),
+      headers: this.authHeaders(params.schemaVersion), signal,
     });
+    signal?.throwIfAborted();
     await this.checkHttpOk(res, "Partial load");
     return this.decodeResponse<PartialLoadResult>(res);
   }
 
-  async fetchPartialBatch(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]> {
+  async fetchPartialBatch(requests: PartialLoadRequest[], signal?: AbortSignal): Promise<PartialLoadResult[]> {
     if (requests.length === 0) return [];
-    if (requests.length === 1) return [await this.fetchPartial(requests[0]!)];
+    if (requests.length === 1) return [await this.fetchPartial(requests[0]!, signal)];
     const schemaVersion = requests[0]!.schemaVersion;
     const payload = {
       requests: requests.map((r) => ({
@@ -723,11 +732,13 @@ export class WebSocketSyncTransport implements SyncTransport {
     const res = await fetch(`${this._baseUrl}/partial-batch`, {
       method: "POST",
       headers,
+      signal,
       body: this._useBinary ? encodeWire(payload) : JSON.stringify(payload),
     });
+    signal?.throwIfAborted();
     if (res.status === 404) {
       // Backwards-compatible fallback when talking to an older server without /sync/partial-batch.
-      return Promise.all(requests.map((r) => this.fetchPartial(r)));
+      return Promise.all(requests.map((r) => this.fetchPartial(r, signal)));
     }
     await this.checkHttpOk(res, "Partial batch load");
     const body = await this.decodeResponse<{ results: PartialLoadResult[] }>(res);
@@ -737,7 +748,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   async fetchDelta(
     lastSeq: number,
     syncGroups: string[],
-    options?: import("./types.ts").DeltaOptions & { schemaVersion?: number },
+    options?: import("./types.ts").DeltaOptions & { schemaVersion?: number; signal?: AbortSignal },
   ): Promise<ServerBatch> {
     const qs = new URLSearchParams({
       lastSeq: String(lastSeq),
@@ -751,7 +762,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     }
     const res = await fetch(`${this._baseUrl}/delta?${qs.toString()}`, {
       headers: this.authHeaders(options?.schemaVersion),
+      signal: options?.signal,
     });
+    options?.signal?.throwIfAborted();
     await this.checkHttpOk(res, "Delta catchup");
     const batch = await this.decodeResponse<ServerBatch>(res);
     return {

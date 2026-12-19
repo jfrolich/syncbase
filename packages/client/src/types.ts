@@ -184,6 +184,7 @@ export interface RowRoute extends RowKey {
 
 export interface CommittedEvent {
   fieldStreamFence?: RowState["fieldStreamFence"];
+  rowStreamFences?: [RowKey, NonNullable<RowState["fieldStreamFence"]>][];
   routes?: RowRoute[];
   seq: number;
   clientEventId: string | null;

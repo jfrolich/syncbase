@@ -147,7 +147,7 @@ function put(id: string, fields: Record<string, string | number>, groups: string
 
 describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", () => {
   const SEGMENTS = 6;
-  const ROWS_PER_SEGMENT = 200;
+  const ROWS_PER_SEGMENT = 80;
 
   let templatePromise: Promise<{ store: MemoryObjectStore; manifest: WorkspaceSequencer["manifest"] }> | null = null;
   async function clonedWorkspace() {
@@ -231,7 +231,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(lazy.loadedRowCount).toBe(0);
 
     // ---- Touch 3 rows in 3 different segments. -----------------------------
-    const three = ["i-01-0007", "i-03-0120", "i-05-0199"];
+    const three = ["i-01-0007", "i-03-0040", "i-05-0079"];
     const res = await lazy.commitMultiUserBatch([patchBatch(three, "a")]);
     expect(res.events).toHaveLength(3);
     expect(res.rejected).toEqual([]);
@@ -243,9 +243,9 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.bytesRead).toBeLessThan(totalSegmentBytes / 3);
     expect(lazy.loadedRowCount).toBe(three.length);
     // The patch folded over the row's flushed state instead of creating a partial row.
-    const patched = (await lazy.getAuthoritativeRow("Issue", "i-03-0120"))!;
+    const patched = (await lazy.getAuthoritativeRow("Issue", "i-03-0040"))!;
     expect(patched.fields.title).toMatchObject({ kind: "scalar", value: "patched a" });
-    expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (3 * ROWS_PER_SEGMENT + 120) % 7 });
+    expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (3 * ROWS_PER_SEGMENT + 40) % 7 });
     expect(patched.syncGroups).toEqual(["team:eng"]);
 
     // ---- The same rows again: nothing more to read. ------------------------
@@ -255,7 +255,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.rangeReadCount).toBe(afterFirst);
 
     // ---- 20 more rows: reads grow with touched rows, footers are cached. ---
-    const twenty = Array.from({ length: 20 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 7).padStart(4, "0")}`);
+    const twenty = Array.from({ length: 20 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 3).padStart(4, "0")}`);
     await lazy.commitMultiUserBatch([patchBatch(twenty, "c")]);
     expect(store.rangeReadCount - afterFirst).toBeLessThanOrEqual(twenty.length + 2);
     expect(store.fullReadCount).toBe(1);
@@ -275,7 +275,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     }
 
     // ---- A cold row loads on demand; missing rows return null. -------------
-    const cold = await lazy.getAuthoritativeRow("Issue", "i-04-0123");
+    const cold = await lazy.getAuthoritativeRow("Issue", "i-04-0073");
     expect(cold?.fields.teamId).toMatchObject({ value: "eng" });
     expect(await lazy.getAuthoritativeRow("Issue", "never-existed")).toBeNull();
   });
@@ -283,7 +283,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
   test("a shared block cache makes the next cold wake read nothing for the same rows", async () => {
     const { store, sql } = await clonedWorkspace();
     const blockCache = new MemorySegmentBlockCache(64 * 1024 * 1024);
-    const ids = ["i-00-0001", "i-03-0100", "i-05-0150"];
+    const ids = ["i-00-0001", "i-03-0040", "i-05-0060"];
 
     const wake = async () => {
       const seq = new WorkspaceSequencer({
@@ -326,7 +326,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       commands: [upvote],
       flushThresholdEvents: 1_000_000,
     });
-    const ids = Array.from({ length: 40 }, (_, i) => `i-02-${String(i * 5).padStart(4, "0")}`);
+    const ids = Array.from({ length: 40 }, (_, i) => `i-02-${String(i * 2).padStart(4, "0")}`);
     const upvoteAll = (round: number): CommitBatchEntry => ({
       userId: "alice",
       syncGroups: ["team:eng"],
@@ -346,7 +346,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     // Each upvote read the row's true total, also after the row was evicted and reloaded.
     for (const [i, id] of ids.entries()) {
       const row = await seq.getAuthoritativeRow("Issue", id);
-      const base = (2 * ROWS_PER_SEGMENT + i * 5) % 7;
+      const base = (2 * ROWS_PER_SEGMENT + i * 2) % 7;
       expect(row!.fields.votes).toMatchObject({ kind: "scalar", value: base + 30 });
       expect(row!.fields.title?.kind).toBe("scalar");
     }

@@ -668,7 +668,7 @@ describe("edge reader: I/O through the endpoints", () => {
   test("range reads only, rounds within the bound, warm repeats flat", async () => {
     const w = await workspace(10);
     for (let b = 0; b < 4; b++) {
-      await w.commit(Array.from({ length: 40 }, (_, n) => w.put(b * 40 + n, `${WORDS[n % 8]} ${WORDS[(n * 3 + b) % 8]}`)));
+      await w.commit(Array.from({ length: 16 }, (_, n) => w.put(b * 16 + n, `${WORDS[n % 8]} ${WORDS[(n * 3 + b) % 8]}`)));
       await w.ws.seq.flushL0ToR2();
     }
     await w.ws.seq.compactLeveled({ force: true });

@@ -125,7 +125,21 @@ test("a durable close before any relay survives restart and a delayed close cann
   next.scope.commit([{ fieldStreamFence: fence(1, "closed"), op: { op: "patch", ...row, fields: { text: "old" } } }]);
   await next.settle();
   expect(reopened.text).toBe("new");
+  const other = { model: "Message", id: "second" };
+  next.scope.commit([{ rowStreamFences: [[row, fence(2, "closed")]], op: { op: "batch", ...other, ops: [
+    { op: "put", ...other, fields: { sessionId: "a" }, syncGroups: [] }, { op: "patch", ...row, fields: { text: "done" } },
+  ] } }]);
+  await next.settle();
+  expect(reopened.text).toBe("done");
   next.host.host.dispose();
+  const last = await setup(root, 2, 1, next.scope);
+  last.store.attachScope(key);
+  await last.wait("live");
+  const final = (await last.store.load(Message, "m"))!;
+  last.stream(102, "late second", 2);
+  await last.settle();
+  expect(final.text).toBe("done");
+  last.host.host.dispose();
 });
 
 test("stream values ignore stale frames, yield to optimistic edits and clear on confirmation or detach", async () => {

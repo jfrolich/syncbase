@@ -164,10 +164,10 @@ export class ScriptedServer {
   }
 
   /** Commit events (another client's writes, or received ones) and deliver them live. */
-  commit(ops: Array<{ op: MutationOp; fieldStreamFence?: CommittedEvent["fieldStreamFence"]; clientEventId?: string | null }>): ServerBatch[] {
+  commit(ops: Array<Pick<CommittedEvent, "op" | "fieldStreamFence" | "rowStreamFences"> & { clientEventId?: string | null }>): ServerBatch[] {
     const batches: ServerBatch[] = [];
     const events: LogEvent[] = [];
-    for (const { op: written, clientEventId, fieldStreamFence } of ops) {
+    for (const { op: written, clientEventId, fieldStreamFence, rowStreamFences } of ops) {
       const op = this.expand(written);
       if (!op) continue;
       const key = { model: op.model, id: op.id };
@@ -176,12 +176,13 @@ export class ScriptedServer {
       const seq = pid ? ++this.partitionSeqs[pid]! : ++this.seq;
       const engineSeq = ++this.engineSeq;
       this.engine.applyServerBatch(
-        JSON.stringify({ events: [{ seq: engineSeq, fieldStreamFence, clientEventId: clientEventId ?? null, op: opToRustJson(op) }], rejected: [], headSeq: engineSeq }),
+        JSON.stringify({ events: [{ seq: engineSeq, fieldStreamFence, rowStreamFences, clientEventId: clientEventId ?? null, op: opToRustJson(op) }], rejected: [], headSeq: engineSeq }),
       );
       const after = this.row(key);
       const ev: LogEvent = {
         seq,
         fieldStreamFence,
+        rowStreamFences,
         clientEventId: clientEventId ?? null,
         op: this.stamp(op),
         groups: after?.syncGroups ?? [],
@@ -404,6 +405,7 @@ function strip(ev: LogEvent): CommittedEvent {
   return {
     seq: ev.seq,
     fieldStreamFence: ev.fieldStreamFence,
+    rowStreamFences: ev.rowStreamFences,
     clientEventId: ev.clientEventId,
     op: ev.op,
     ...(ev.groups.length > 0 ? { syncGroups: [...ev.groups] } : {}),

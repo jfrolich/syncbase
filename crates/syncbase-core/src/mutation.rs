@@ -117,6 +117,9 @@ pub struct CommittedEvent {
     pub partition_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_stream_fence: BTreeMap<String, crate::value::StreamFence>,
+    /// A command's batch can finalize fields on several distinct rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_stream_fences: Vec<(RowKey, BTreeMap<String, crate::value::StreamFence>)>,
 }
 
 impl CommittedEvent {
@@ -130,6 +133,7 @@ impl CommittedEvent {
             coalesced_client_event_ids: None,
             partition_id: None,
             field_stream_fence: Default::default(),
+            row_stream_fences: Vec::new(),
         }
     }
 

@@ -50,7 +50,11 @@ export function defineServerCommand<T = unknown>(command: ServerCommandDefinitio
 
 // Only the local scope owner can attach this marker, never a wire mutation.
 export const streamChange = Symbol("streamChange");
-export type StreamMutation = PendingMutation & { [streamChange]?: { fields: string[]; streamId?: number } };
+export type StreamMutation = PendingMutation & { [streamChange]?: {
+  fields: string[];
+  streamId?: number;
+  preview?(streamId: number, fields: Record<string, ScalarValue>): void;
+} };
 
 export interface WriteHookContext {
   workspaceId: string;
@@ -139,7 +143,7 @@ export function stampScopeOp(op: MutationOp, syncGroups: string[]): MutationOp {
 }
 
 function hasPrivateMetadata(value: object) {
-  return "fieldStreamFence" in value || "fence" in value || "ack" in value || "acks" in value ||
+  return "fieldStreamFence" in value || "rowStreamFences" in value || "fence" in value || "ack" in value || "acks" in value ||
     "outboxAck" in value || "leaseToken" in value;
 }
 
@@ -267,6 +271,18 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       // A command's public event must not settle an unrelated client's identically named write.
       if (hash) mutations[0] = { ...mut, clientEventId: crypto.randomUUID(), coalescedClientEventIds: undefined };
       const part = await planCommit({ ...ctx, maxMutationsPerBatch }, [{ ...entry, mutations }]);
+      const stream = (mut as StreamMutation)[streamChange];
+      if (stream?.streamId !== undefined && !stream.preview && !part.events.length) {
+        // A refused or already-settled final write still retires its preview. Only the
+        // owner's empty metadata patch is trusted, never the submitted fields or IDs.
+        const close: StreamMutation = { localSeq: 0, clientEventId: crypto.randomUUID(), [streamChange]: stream,
+          op: { op: "patch", model: mut.op.model, id: mut.op.id, fields: {} } };
+        const cleanup = await planCommit({ ...ctx, trusted: true, rateLimitPerSec: 0, maxMutationBytes: Infinity },
+          [{ userId: entry.userId, syncGroups: [], mutations: [close] }]);
+        if (!cleanup.events.length) throw new Error("stream cleanup failed");
+        part.events.push(...cleanup.events);
+        Object.assign(part.subHashesBySeq, cleanup.subHashesBySeq);
+      }
       if (hash) {
         const failure = part.rejected[0];
         if (failure) failure.clientEventId = id;
@@ -410,7 +426,8 @@ export async function planCommit(
 
     for (let idx = 0; idx < entry.mutations.length; idx++) {
       const mut = entry.mutations[idx]!;
-      const allEventIds = mut.coalescedClientEventIds?.length
+      const stream = (mut as StreamMutation)[streamChange];
+      let allEventIds = mut.coalescedClientEventIds?.length
         ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
         : [mut.clientEventId];
 
@@ -448,7 +465,8 @@ export async function planCommit(
         continue;
       }
 
-      if (ctx.rateLimitPerSec > 0 && !ctx.consumeRateToken(entry.userId)) {
+      // Stream previews already consumed a token for each original patch.
+      if ((!stream || stream.preview) && ctx.rateLimitPerSec > 0 && !ctx.consumeRateToken(entry.userId)) {
         for (const cid of allEventIds) {
           rejected.push({
             clientEventId: cid,
@@ -729,7 +747,7 @@ export async function planCommit(
         if (rowAuth && !server && ((row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) ||
           op.syncGroups?.some(g => !allowedGroups.has(g)))) invalid = "forbidden: unauthorized inner row";
         if (op.op === "delete" || op.op === "put") deleted.set(key, op.op === "delete");
-        else if (deleted.get(key) ?? (row && isRowDeleted(row))) invalid = "conflict: cannot patch or update a deleted row";
+        else if (!(ctx.trusted && stream) && (deleted.get(key) ?? (row && isRowDeleted(row)))) invalid = "conflict: cannot patch or update a deleted row";
         if (invalid) break;
       }
       if (invalid) {
@@ -738,30 +756,31 @@ export async function planCommit(
       }
       const seq = view.headSeq() + 1 + pending.length;
       if (expansion && !await stageExpansion(seq)) continue;
+      if (scoped && stream?.preview) {
+        if (opToApply.op !== "patch" || opToApply.id !== mut.op.id || opToApply.model !== mut.op.model) {
+          for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: "invalid stream target" });
+          continue;
+        }
+        stream.preview(stream.streamId ?? seq, opToApply.fields);
+        if (stream.streamId !== undefined) continue;
+        // Only the opening fence is durable here. Client IDs settle with the final value.
+        allEventIds = [crypto.randomUUID()];
+        opToApply = { ...opToApply, fields: {} };
+      }
       const ev: CommittedEvent = {
         seq,
-        clientEventId: mut.clientEventId,
+        clientEventId: allEventIds[0]!,
         op: opToApply,
         ...(ctx.partitionId ? { partitionId: ctx.partitionId } : {}),
-        ...(mut.coalescedClientEventIds?.length
+        ...(!stream?.preview && mut.coalescedClientEventIds?.length
           ? { coalescedClientEventIds: [...allEventIds] }
           : {}),
       };
 
-      const stream = (mut as StreamMutation)[streamChange];
       if (scoped && stream) {
         ev.fieldStreamFence = Object.fromEntries(stream.fields.map(field => [field,
           { streamId: stream.streamId ?? seq, state: stream.streamId === undefined ? "open" : "closed" },
         ]));
-      } else if (scoped && ctx.streams && (opToApply.op === "patch" || opToApply.op === "put")) {
-        for (const [field, value] of Object.entries(opToApply.fields)) {
-          const key = encodeTuple([opToApply.model, opToApply.id, field]);
-          const streamId = ctx.streams.get(key);
-          if (ctx.terminal && streamId !== undefined) (ev.fieldStreamFence ??= {})[field] = { streamId, state: "closed" };
-          else if (!ctx.terminal && !server && opToApply.op === "patch" && typeof value === "string") {
-            (ev.fieldStreamFence ??= {})[field] = { streamId: seq, state: "open" };
-          }
-        }
       }
       const rows: PendingEvent["rows"] = new Map();
       for (const op of opToApply.op === "batch" ? opToApply.ops : [opToApply]) {
@@ -772,6 +791,24 @@ export async function planCommit(
         else {
           const prev = model === original.model && id === original.id ? prevRawRow : view.getRawRow(model, id);
           rows.set(k, { model, id, prev, primitives: [op] });
+        }
+      }
+      if (scoped && ctx.streams) {
+        for (const { model, id, primitives } of rows.values()) {
+          const fences: NonNullable<RowState["fieldStreamFence"]> = Object.create(null);
+          for (const op of primitives) {
+            if (op.op !== "patch" && op.op !== "put") continue;
+            for (const [field, value] of Object.entries(op.fields)) {
+              const streamId = ctx.streams.get(encodeTuple([model, id, field]));
+              if (ctx.terminal && streamId !== undefined) fences[field] = { streamId, state: "closed" };
+              else if (!ctx.terminal && !server && op.op === "patch" && typeof value === "string") {
+                fences[field] = { streamId: seq, state: "open" };
+              }
+            }
+          }
+          if (!Object.keys(fences).length) continue;
+          if (opToApply.op === "batch") (ev.rowStreamFences ??= []).push([{ model, id }, fences]);
+          else ev.fieldStreamFence = fences;
         }
       }
       pending.push({ ev, allEventIds, rows });

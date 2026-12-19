@@ -51,7 +51,7 @@ async function until(cond: () => boolean | Promise<boolean>, what: string, timeo
   const start = Date.now();
   while (!(await cond())) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(3);
+    await Bun.sleep(1);
   }
 }
 
@@ -145,7 +145,7 @@ async function startS3Cluster(walMode: ClusterWalMode, overrides: Partial<Cluste
     client(workspaceId, userId, replica) {
       const s = transportStore({
         models: [Memo],
-        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 40 }),
+        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 8 }),
         userId,
         syncGroups: GROUPS,
       });

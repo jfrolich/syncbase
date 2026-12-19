@@ -81,6 +81,49 @@ final class SyncbaseTests: XCTestCase {
         return url
     }
 
+    func testBatchFencesReachSecondaryRowsThroughFFI() throws {
+        let engine = try SyncbaseNativeEngine.open(schemaJson: Self.schemaJSON, storageDir: nil)
+        let batch = """
+        {"headSeq":7,"events":[{"seq":7,"op":{"op":"batch","model":"Issue","id":"a","ops":[
+          {"op":"put","model":"Issue","id":"a","fields":{"title":"first"},"syncGroups":[]},
+          {"op":"put","model":"Issue","id":"b","fields":{"title":"last"},"syncGroups":[]}]},
+          "rowStreamFences":[[{"model":"Issue","id":"b"},{"title":{"streamId":5,"state":"closed"}}]]}]}
+        """
+        let converted = try XCTUnwrap(engineBatchFromServer(batchJson: batch, headSeq: 0))
+        _ = try engine.applyServerBatch(batchJson: converted)
+        let row = try jsonObject(XCTUnwrap(engine.get(model: "Issue", id: "b")))
+        let fences = try XCTUnwrap(row["field_stream_fence"] as? [String: [String: Any]])
+        XCTAssertEqual(fences["title"]?["streamId"] as? Int, 5)
+        XCTAssertEqual(fences["title"]?["state"] as? String, "closed")
+    }
+
+    @MainActor
+    func testHandshakeDeadlineCoversRepairAndBufferedGap() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        session.timeoutIntervalForRequest = 2
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        let ack = #"{"type":"hello_ack","headSeq":0}"#
+        let gap = #"{"type":"delta","batch":{"prevSeq":2,"headSeq":3,"events":[]}}"#
+        for messages in [[#"{"type":"hello_ack","headSeq":1}"#], [gap, ack]] {
+            StubServer.requests = []
+            do {
+                try await client.openSocket(ScriptedSocket(messages), deadline: .milliseconds(80))
+                XCTFail("accepted a stalled handshake")
+            } catch {
+                XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled)
+            }
+            XCTAssertEqual(StubServer.requests.count, 1)
+            XCTAssertNotEqual(client.connectionState, .connected)
+            XCTAssertEqual(client.headSeq, 0)
+            client.disconnect()
+        }
+        try await client.openSocket(ScriptedSocket([ack]))
+        XCTAssertEqual(client.connectionState, .connected)
+        client.disconnect()
+    }
+
     func testNativeEngineQueriesCostModelAuthAndOverlays() throws {
         let dir = try makeTempDir()
         let engine = try SyncbaseNativeEngine.open(
@@ -665,6 +708,17 @@ final class SyncbaseTests: XCTestCase {
     }
 }
 
+private actor ScriptedSocket: SyncSocket {
+    var messages: [String]
+    init(_ messages: [String]) { self.messages = messages }
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {}
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        if messages.isEmpty { try await Task.sleep(for: .seconds(5)); throw URLError(.timedOut) }
+        return .string(messages.removeFirst())
+    }
+    nonisolated func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+}
+
 /// `/sync/query` for the partial-paging test: team eng has 40 todo issues `i1`…`i40`;
 /// each answer holds `limit` of them after the request's cursor, and a cursor after its last.
 private final class StubServer: URLProtocol {
@@ -674,6 +728,10 @@ private final class StubServer: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if request.url?.path == "/sync/delta" {
+            StubServer.requests.append([:])
+            return // Hold the HTTP repair until the handshake cancels it.
+        }
         var body = request.httpBody ?? Data()
         if body.isEmpty, let stream = request.httpBodyStream {
             stream.open()

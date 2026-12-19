@@ -493,8 +493,10 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         if let Some(pid) = ev.get("partitionId").or_else(|| batch.get("partitionId")) {
             out["partitionId"] = pid.clone();
         }
-        if let Some(fences) = ev.get("fieldStreamFence") {
-            out["fieldStreamFence"] = fences.clone();
+        for key in ["fieldStreamFence", "rowStreamFences"] {
+            if let Some(fences) = ev.get(key) {
+                out[key] = fences.clone();
+            }
         }
         if let Some(c) = ev.get("coalescedClientEventIds").filter(|c| c.is_array()) {
             out["coalescedClientEventIds"] = c.clone();

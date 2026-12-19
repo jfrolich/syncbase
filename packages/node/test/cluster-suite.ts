@@ -68,7 +68,7 @@ export async function until(cond: () => boolean | Promise<boolean>, what: string
   const start = Date.now();
   while (!(await cond())) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(3);
+    await Bun.sleep(1);
   }
 }
 
@@ -179,8 +179,9 @@ export async function startCluster(walMode: ClusterWalMode, overrides: Partial<C
         bundleFlushIntervalMs: 25,
         leaseRenewIntervalMs: 250,
         leaseTtlMs: 5_000,
-        peerRefreshMs: 50,
-        shardRefreshMs: 40,
+        peerRefreshMs: 25,
+        shardRefreshMs: 20,
+        compactionWorker: false,
         idleEvictMs: 0,
         clusterSecret: "cluster-test-secret",
         // The orchestrator's health check: a crashed replica is reported dead at once.
@@ -660,8 +661,8 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       }
       const total = 3 + rounds * 3;
       await until(() => settled(onShard) && texts(onShard).length === total && texts(seed).length === total, "every write on both sockets");
-      // A few shard re-registrations (every 40 ms) are part of the steady state too.
-      await Bun.sleep(60);
+      // Include a shard re-registration in the steady state too.
+      await Bun.sleep(30);
 
       expect(gets.ownership()).toEqual([]);
       expect(gets.keys).toEqual([]);

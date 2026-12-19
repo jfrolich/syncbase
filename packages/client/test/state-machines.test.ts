@@ -201,7 +201,10 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       const connecting = t.connect({ ...params, repair: async target => {
         expect(target?.partitionSeqs).toEqual({ A: 1000, B: 6 });
         await gate.promise;
-      }, drained: async () => { seen.push(-1); } });
+      }, drained: async () => {
+        seen.push(-1);
+        if (seen.length === 4) live(9);
+      } });
       const ws = FakeWebSocket.instances[0]!;
       ws.open();
       const live = (headSeq: number) => ws.onmessage!({ data: JSON.stringify({ type: "delta", batch: { events: [], rejected: [], headSeq } }) });
@@ -211,8 +214,48 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       expect(seen).toEqual([]);
       gate.resolve();
       await connecting;
-      live(9);
-      expect(seen).toEqual([6, 7, 8, -1, 9]);
+      live(10);
+      expect(seen).toEqual([6, 7, 8, -1, 9, -1, 10]);
+      t.disconnect();
+    }));
+
+  for (const phase of ["repair", "drain"]) test(`hello deadline cancels stalled ${phase} and retries without waiting for close`, () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, handshakeTimeoutMs: 8, reconnectBaseDelayMs: 1 });
+      const stalled = Promise.withResolvers<void>();
+      const retried = Promise.withResolvers<void>();
+      const ready = Promise.withResolvers<void>();
+      let expired: AbortSignal | undefined;
+      let opens = 0;
+      t.onConnectionState(state => {
+        if (state === "connecting" && expired) retried.resolve();
+        if (state === "connected") { opens++; ready.resolve(); }
+      });
+      const connecting = t.connect({ ...params,
+        repair: async (_, signal) => {
+          if (!expired && phase === "repair") { expired = signal; await stalled.promise; }
+        },
+        drained: async signal => {
+          if (!expired && phase === "drain") { expired = signal; await stalled.promise; }
+        },
+      });
+      const hello = (ws: FakeWebSocket) => {
+        ws.open();
+        ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", headSeq: 7 }) });
+      };
+      const old = FakeWebSocket.instances[0]!;
+      hello(old);
+      await expect(connecting).rejects.toThrow("timeout");
+      expect(expired?.aborted).toBeTrue();
+      expect(old.readyState).toBe(3);
+      await retried.promise;
+      hello(FakeWebSocket.instances[1]!);
+      await ready.promise;
+      stalled.resolve();
+      await stalled.promise;
+      old.serverClose();
+      expect(opens).toBe(1);
+      expect(t.socketStatus).toBe("open");
       t.disconnect();
     }));
 
@@ -239,7 +282,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
 
   test("a superseded socket's close does not reconnect or report disconnected", () =>
     withFakeSockets(async () => {
-      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 15 });
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 2 });
       const states: string[] = [];
       t.onConnectionState((s) => states.push(s));
 
@@ -254,7 +297,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       // The first socket closing late must not schedule a second, parallel reconnect.
       FakeWebSocket.instances[0]!.serverClose();
       expect(states.at(-1)).toBe("connected");
-      await new Promise((r) => setTimeout(r, 40));
+      await Bun.sleep(8);
       expect(FakeWebSocket.instances).toHaveLength(2);
       expect(t.socketStatus).toBe("open");
       t.disconnect();
@@ -264,20 +307,20 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
 
   test("close code 4426 blocks reconnects until connect() is called again", () =>
     withFakeSockets(async () => {
-      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 15 });
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 2 });
       const c1 = t.connect(params);
       FakeWebSocket.instances[0]!.open();
       await c1;
       FakeWebSocket.instances[0]!.serverClose(4426);
       expect(t.socketStatus).toBe("upgradeBlocked");
-      await new Promise((r) => setTimeout(r, 40));
+      await Bun.sleep(8);
       expect(FakeWebSocket.instances).toHaveLength(1);
       t.disconnect();
     }));
 
   test("an unexpected close backs off, then reconnects and reports it", () =>
     withFakeSockets(async () => {
-      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 15 });
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 2 });
       let reconnects = 0;
       t.onReconnect(() => reconnects++);
       const c1 = t.connect(params);
@@ -285,7 +328,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       await c1;
       FakeWebSocket.instances[0]!.serverClose();
       expect(t.socketStatus).toBe("backoff");
-      await new Promise((r) => setTimeout(r, 40));
+      await Bun.sleep(8);
       expect(t.socketStatus).toBe("connecting");
       FakeWebSocket.instances[1]!.open();
       expect(t.socketStatus).toBe("open");

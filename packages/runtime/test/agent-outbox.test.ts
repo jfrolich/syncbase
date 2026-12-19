@@ -18,6 +18,47 @@ const schema: SchemaDescriptor = { models: {
 const patch = (title: string): MutationOp => ({ op: "patch", model: "AgentStep", id: "step", fields: { title } });
 const command = (name: string, payload: unknown = null) => entry(name, [{ op: "command", model: "AgentStep", id: "step", name, payload }]);
 
+test("one terminal command closes both rows' latest generations in the job's durable transaction", async () => {
+  const model = "AgentStep";
+  const ids = ["step", "other"];
+  const tasks: Promise<unknown>[] = [];
+  const frames: StreamRelayFrameV2[] = [];
+  const options = { ...common, schema, acl, scopeKey: "session:eng", sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+    waitUntil: (task: Promise<unknown>) => tasks.push(task), onStreamRelay: (f: StreamRelayFrameV2) => frames.push(f),
+    outboxHost: { changed() {} }, serverCommands: [
+      defineServerCommand({ name: "start", model, execute: () => ({
+        mutations: ids.map(id => ({ op: "put" as const, model, id, fields: { teamId: "eng", title: "" }, syncGroups: [] })),
+        outbox: [{ topic: "model", id: "drafts", payload: {} }],
+      }) }),
+      defineServerCommand({ name: "finish", model, internalOnly: true, execute: () => [
+        { op: "put", model, id: "other", fields: { teamId: "eng", title: "final:other" }, syncGroups: [] }, patch("final:step"),
+      ] }),
+    ], outbox: { authorizeAdmin: () => true, handlers: [defineOutboxHandler({ topic: "model", async run(_, ctx) {
+      for (const id of ["step", "other", "step"]) {
+        const { headSeq } = await ctx.commit({ operationId: `draft:${frames.length}`, mutations: [{ ...patch("draft"), id }] });
+        await ctx.stream({ model, id, field: "title", value: "partial", streamId: headSeq, streamSeq: 1 });
+      }
+      await ctx.commitAndAck({ command: { name: "finish", id: "step", payload: null } });
+    } })] } };
+  const room = new ScopedSyncRoom(options);
+  await room.commitBatch(command("start"));
+  await room.outboxRunner.wake();
+  while (tasks.length) await Promise.all(tasks.splice(0));
+  expect(frames.map(f => f.streamId)).toEqual([2, 3, 4]);
+  room.dispose();
+  const restarted = new ScopedSyncRoom(options);
+  const delta = await restarted.readScopeDelta(4);
+  expect(delta.events).toHaveLength(1);
+  expect(delta.events[0]?.rowStreamFences).toHaveLength(2);
+  expect((await restarted.outboxRunner.listOutbox()).jobs[0]?.status).toBe("done");
+  for (const [id, streamId] of [["step", 4], ["other", 3]] as const) {
+    const row = await restarted.sequencer.getAuthoritativeRow(model, id);
+    expect(row?.fields.title?.value).toBe(`final:${id}`);
+    expect(row?.fieldStreamFence?.title).toEqual({ streamId, state: "closed" });
+  }
+  restarted.dispose();
+});
+
 test("a detached tool completes before dispatch returns; equal job IDs project independently and parent closure wins", async () => {
   const frames: StreamRelayFrameV2[] = [], cancelled: string[] = [], reports: unknown[] = [];
   const env: ExecutionEnv = {

@@ -58,6 +58,7 @@ const WEIGHT_MS: Record<string, number> = {
 function affinityGroup(file: string): string {
   if (file.startsWith("packages/cli/") || file.startsWith("packages/schema/")) return "cli-schema";
   if (file.startsWith("packages/react/") || file.startsWith("packages/react-native/")) return "react";
+  if (file.endsWith("/cluster-epoch.test.ts") || file.endsWith("/cluster-s3.test.ts")) return "cluster-io";
   if (file.startsWith("packages/node/")) return "node";
   if (file.startsWith("packages/cf/")) return "cf";
   if (file.startsWith("packages/client/")) return "client";
@@ -79,7 +80,8 @@ for (const file of files) {
   groups.set(key, g);
 }
 
-const workers = Math.max(1, Math.min(os.availableParallelism(), 4, groups.size));
+// Overlap the cluster harness's network and filesystem waits with CPU-bound suites.
+const workers = Math.min(os.availableParallelism() + 1, 4, groups.size);
 const buckets: Array<{ load: number; files: string[] }> = Array.from({ length: workers }, () => ({ load: 0, files: [] }));
 const orderedGroups = [...groups.values()].sort((a, b) => b.load - a.load);
 for (const g of orderedGroups) {
@@ -93,6 +95,8 @@ const results = await Promise.all(
   buckets.map(async (bucket) => {
     const t0 = performance.now();
     const proc = Bun.spawn([process.execPath, "test", ...bucket.files], {
+      // Short-lived workers spend more time compiling optimizing JS and Wasm tiers than running them.
+      env: { BUN_JSC_useDFGJIT: "0", BUN_JSC_useOMGJIT: "0", ...process.env },
       stdout: "pipe",
       stderr: "pipe",
     });

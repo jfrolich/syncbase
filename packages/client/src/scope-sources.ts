@@ -156,14 +156,15 @@ export class ScopeSources {
 
   private async open(s: Slot, gen: number) {
     const { host, key } = s;
-    const current = () => gen === s.generation;
+    let signal: AbortSignal | undefined;
+    const current = () => gen === s.generation && !signal?.aborted;
     const cursor = () => host.scopeSeqs[key] ?? 0;
     this.set(s, cursor() ? "catchingUp" : "bootstrapping");
     const transport = s.transport = this.deps.transport(key);
     const params = this.deps.params();
     const inbox: (ServerBatch | StreamRelayFrame)[] = [];
     const snapshot = async () => {
-      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion);
+      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, signal);
       if (!current()) return;
       await this.deps.publish(async () => {
         if (!current()) return;
@@ -188,7 +189,7 @@ export class ScopeSources {
       if (!transport.fetchDelta) return snapshot();
       while (current() && (target === undefined || cursor() < target)) {
         const from = cursor();
-        const page = await transport.fetchDelta(from, params.syncGroups, { schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
+        const page = await transport.fetchDelta(from, params.syncGroups, { signal, schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
         if (!current()) return;
         if (page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) return snapshot();
         await apply(page);
@@ -200,7 +201,7 @@ export class ScopeSources {
       }
     };
     let draining = false;
-    const drain = async () => {
+    const drain = async (handshake = false) => {
       if (draining) return;
       draining = true;
       while (current() && inbox.length) {
@@ -216,7 +217,7 @@ export class ScopeSources {
         await apply(b);
       }
       draining = false;
-      if (!current()) return;
+      if (!current() || handshake) return;
       s.attempt = 0;
       this.set(s, "live");
       this.send(s);
@@ -230,7 +231,7 @@ export class ScopeSources {
     if (transport.onStreamRelay) s.unsub.push(transport.onStreamRelay(frame => {
       if (current() && frame.scopeKey === key) enqueue(frame);
     }));
-    if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (current()) this.remove(s, true); }));
+    if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (gen === s.generation) this.remove(s, true); }));
     let connected = false;
     if (transport.onConnectionState) s.unsub.push(transport.onConnectionState(state => {
       if (state === "connected") connected = true;
@@ -238,10 +239,12 @@ export class ScopeSources {
     }));
     try {
       await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],
-        repair: async target => {
+        repair: async (target, attempt) => {
+          signal = attempt;
           if (!cursor()) await snapshot();
           else await catchUp(target?.headSeq);
         },
+        drained: () => drain(true),
       });
     } catch (err) {
       // Browsers hide the HTTP status of a failed WebSocket upgrade. A

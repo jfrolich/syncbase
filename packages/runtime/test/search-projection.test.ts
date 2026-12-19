@@ -87,7 +87,9 @@ test("replaying an interrupted multi-chunk ACL rewrite finishes all docs, includ
   await next.resume();
   expect(sequencer.readHotRows(["team:2"], "Doc").filter(r => r.row.fields.title)).toHaveLength(401);
   await next.emit({ ...source, kind: "upsert", sourceSeq: 4, aclSeq: 2, scopeSyncGroups: ["team:2"], upserts: [], deletes: [{ model: "Doc", id: "eng-401" }] });
-  await next.emit(docs(3, 402));
+  const late = docs(3);
+  late.upserts[0]!.id = "eng-401";
+  await next.emit(late);
   expect(await sequencer.getAuthoritativeRow("Doc", "eng-401")).toBeNull();
 });
 

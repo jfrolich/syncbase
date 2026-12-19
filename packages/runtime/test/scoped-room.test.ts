@@ -147,6 +147,35 @@ test("stream relays immediately; a scalar barrier flushes one FIFO event with ev
   room.dispose();
 });
 
+test("peers only see approved, rewritten stream values and a refused finalization retires the preview", async () => {
+  const previews: string[] = [];
+  const room = new ScopedSyncRoom({ ...common, acl, objectStore: new MemoryObjectStore(), scopeKey: source.scopeKey, sql: bunSqlite(),
+    streamCoalescing: { fields: ["Issue.title", "Issue.secret"], flushIntervalMs: 10000 },
+    policies: { Issue: { serverOnlyFields: ["secret"] } },
+    async beforeWrite({ op }) {
+      if (op.op !== "patch" || typeof op.fields.title !== "string") return { ok: true };
+      if (op.fields.title === "blocked" || previews.includes("safe:expire")) return { ok: false, reason: "denied" };
+      return { ok: true, op: { ...op, fields: { ...op.fields, title: `safe:${op.fields.title}` } } };
+    },
+  });
+  let att: unknown;
+  const peer = { send(raw: unknown) {
+    const msg = JSON.parse(String(raw));
+    if (msg.type === "streamRelay") previews.push(msg.frame.value);
+  }, close() {}, serializeAttachment(a: unknown) { att = a; }, deserializeAttachment: () => att };
+  await room.acceptClient(peer, { clientId: "observer", userId: "b", syncGroups: acl.syncGroups, subscriptions: [] });
+  await room.onWebSocketMessage(peer, JSON.stringify({ type: "hello", capabilities: ["stream_v2"], subscriptions: [], lastSeq: 0 }));
+  const result = await room.submitMutations(entry("stream", [create, patch(id, { secret: "private" }),
+    patch(id, { title: "first" }), patch(id, { title: "blocked" }), patch(id, { title: "last" }), patch(id, { votes: 1 }),
+    patch(id, { title: "expire" }), patch(id, { votes: 2 })]));
+  expect(result.rejected.map(r => r.clientEventId)).toEqual(["stream-1", "stream-3", "stream-6"]);
+  expect(previews).toEqual(["safe:first", "safe:last", "safe:expire"]);
+  const row = await room.sequencer.getAuthoritativeRow("Issue", id);
+  expect(row?.fields.title?.value).toBe("safe:last");
+  expect(row?.fieldStreamFence).toEqual({ title: { streamId: 5, state: "closed" } });
+  room.dispose();
+});
+
 test("scope projection and consolidation share the earliest DO alarm", async () => {
   const alarms: number[] = [];
   const room = new ScopedSyncRoom({ ...common, acl, scopeKey: source.scopeKey, objectStore: new MemoryObjectStore(),

@@ -78,7 +78,6 @@ export interface WorkspaceFanoutOptions {
     key: string;
     acl(): ScopeAcl;
     head(): number;
-    hasClientEventIds?(ids: string[]): boolean | Promise<boolean>;
     forwardStream?(entry: CommitBatchEntry): Promise<ServerBatch>;
     relay?(frame: StreamRelayFrame): void;
     updateAcl?(acl: ScopeAcl): void;
@@ -145,8 +144,7 @@ class StreamPatchCoalescer {
     private emit: (write: BufferedWrite) => void, private relay: (frame: StreamRelayFrame, sender?: HibernatableWebSocket) => void) {}
 
   enqueue(write: BufferedWrite, clientId: string): Promise<void> {
-    // A cold dedup lookup can read a segment. Keep barriers behind the lookup,
-    // but never behind the durable commit of a still-open bucket.
+    // Keep barriers and timers behind any in-flight authorization.
     const admitted = this.admission.then(() => this.admit(write, clientId));
     this.admission = admitted.catch(() => {});
     return admitted;
@@ -164,48 +162,51 @@ class StreamPatchCoalescer {
       return;
     }
     const ids = [...new Set([mutation.clientEventId, ...mutation.coalescedClientEventIds ?? []])];
-    const seen = this.scope.hasClientEventIds?.(ids);
-    const replay = typeof seen === "boolean" ? seen : await seen;
+    const fields = Object.keys(op.fields).sort();
+    const key = JSON.stringify([op.model, op.id, write.userId, write.syncGroups, write.clientSchemaVersion, fields]);
+    let bucket = this.buckets.get(key);
+    let streamId: number | undefined;
+    const approved = new Map<string, string>();
+    const probe: StreamMutation = { ...mutation, op: { ...op, fields: { ...op.fields } },
+      [streamChange]: { fields, streamId: bucket?.streamId, preview(id, values) {
+        streamId = id;
+        for (const field of fields) {
+          const value = values[field];
+          if (typeof value === "string") approved.set(field, value);
+        }
+      } } };
+    const result = await new Promise<ServerBatch>((resolve, reject) => this.emit({ ...write, mutations: [probe],
+      httpWaiter: { eventIds: new Set(ids), resolve, reject } }));
     if (this.disposed) throw this.disposed;
-    if (replay) {
-      // Keep retries out of fresh buckets. The normal commit path checks access and acks them.
-      this.emit(write);
+    if (streamId === undefined) {
+      // Rejections and retries went directly to the originating socket.
+      write.httpWaiter?.resolve(result);
       return;
     }
-    const key = JSON.stringify([op.model, op.id, write.userId, Object.keys(op.fields).sort()]);
-    let bucket = this.buckets.get(key);
     if (!bucket) {
-      // Reserve the incarnation with a durable metadata patch in the same FIFO as the final write.
-      const fields = Object.keys(op.fields).sort();
-      const clientEventId = crypto.randomUUID();
-      const opening: StreamMutation = { ...mutation, clientEventId, coalescedClientEventIds: [],
-        op: { ...op, fields: {} }, [streamChange]: { fields } };
-      const result = await new Promise<ServerBatch>((resolve, reject) => this.emit({ ...write,
-        socket: undefined, mutations: [opening], httpWaiter: { eventIds: new Set([clientEventId]), resolve, reject } }));
-      if (this.disposed) throw this.disposed;
-      const streamId = result.events[0]?.seq;
-      if (!streamId) { this.emit(write); return; }
-      const closing: StreamMutation = { ...mutation, op: { ...op, fields: {} }, coalescedClientEventIds: [],
+      const closing: StreamMutation = { ...mutation, coalescedClientEventIds: [],
         [streamChange]: { fields, streamId } };
       bucket = {
         streamId,
-        timer: setTimeout(() => this.drain(key), this.options.flushIntervalMs ?? 250),
-        write: { ...write, httpWaiter: undefined, streamWaiters: [], ownersByEventId: new Map(),
+        timer: setTimeout(() => {
+          this.admission = this.admission.then(() => { if (this.buckets.get(key) === bucket) this.drain(key); });
+        }, this.options.flushIntervalMs ?? 250),
+        write: { ...write, socket: undefined, httpWaiter: undefined, streamWaiters: [], ownersByEventId: new Map(),
           mutations: [closing] },
       };
       this.buckets.set(key, bucket);
     }
     const merged = bucket.write.mutations[0]!;
-    if (merged.op.op !== "patch") throw new Error("invalid stream bucket");
-    Object.assign(merged.op.fields, op.fields);
+    // Revalidate the last original patch at commit; never feed a rewrite through the hook twice.
+    merged.op = op;
     for (const id of ids) {
       merged.coalescedClientEventIds!.push(id);
       if (write.socket) bucket.write.ownersByEventId!.set(id, write.socket);
     }
     if (write.httpWaiter) bucket.write.streamWaiters!.push(write.httpWaiter);
-    for (const [field, value] of Object.entries(op.fields)) {
+    for (const [field, value] of approved) {
       this.relay({ scopeKey: this.scope.key, model: op.model, id: op.id, userId: write.userId, clientId,
-        field, value: value as string, timestampMs: Date.now(), streamId: bucket.streamId, streamSeq: ++this.seq }, write.socket);
+        field, value, timestampMs: Date.now(), streamId: bucket.streamId, streamSeq: ++this.seq }, write.socket);
     }
     if (merged.coalescedClientEventIds!.length >= (this.options.maxBufferedPatches ?? 50)) this.drain(key);
   }

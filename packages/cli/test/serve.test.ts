@@ -497,16 +497,16 @@ describe("syncbase serve: garbage collection of WAL seals", () => {
   }, 20_000);
 
   test("a dry run logs the seals it found once and keeps them; --gc-wal-seals delete removes them", async () => {
-    const dry = await replica(["--gc-interval-ms", "40", "--gc-wal-seals-min-age-ms", "0"]);
-    expect(dry.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: true });
+    const dry = await replica(["--gc-interval-ms", "8", "--gc-wal-seals-min-age-ms", "0"]);
+    expect(dry.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 8, dryRun: true });
     const found = () => dry.lines.filter((l) => l.includes("gc found 1 WAL seal(s) older than 0 ms and deleted none (dry run)"));
     await until(() => found().length > 0, "the dry run to be logged");
-    await Bun.sleep(90); // several more passes
+    await Bun.sleep(25); // several more passes
     expect(found()).toHaveLength(1);
     expect(await dry.objects.get(SEAL)).not.toBeNull();
 
-    const real = await replica(["--gc-interval-ms", "40", "--gc-wal-seals", "delete", "--gc-wal-seals-min-age-ms", "0"]);
-    expect(real.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: false });
+    const real = await replica(["--gc-interval-ms", "8", "--gc-wal-seals", "delete", "--gc-wal-seals-min-age-ms", "0"]);
+    expect(real.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 8, dryRun: false });
     await until(() => real.lines.some((l) => l.includes("gc deleted 1 old WAL seal(s)")), "the seal to be deleted");
     expect(await real.objects.get(SEAL)).toBeNull();
   }, 20_000);
