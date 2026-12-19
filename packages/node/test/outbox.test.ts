@@ -1,20 +1,61 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineServerCommand, MemoryObjectStore, WorkspaceSequencer, ObjectEpochWalStore, type OutboxContext } from "@syncbase/runtime";
 import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
-import { entry, schema } from "../../runtime/test/phase3-helpers.ts";
+import { entry, failAdoption, put, schema } from "../../runtime/test/phase3-helpers.ts";
 import { deferred, PausableStore } from "../../runtime/test/wal-test-helpers.ts";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 import { WorkMarker } from "../src/work-marker.ts";
-import { startCluster } from "./cluster-suite.ts";
+import { startCluster, until } from "./cluster-suite.ts";
 
 const serverCommands = [defineServerCommand<number>({ name: "start", model: "Issue", execute: ({ id, payload }) => ({
   mutations: [], outbox: [{ id, topic: "job", payload: {}, deliverAt: payload }],
 }) })];
 const start = (id: string, payload: number) => entry(id, [{ op: "command", name: "start", model: "Issue", id, payload }]);
 const tomorrow = Date.now() + 86400000;
+
+test("standalone recreates a failed SQLite owner and runs its durable job without a client", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "sb-adoption-"));
+  const done = deferred();
+  const server = await createStandaloneSyncbaseServer({ workspaceId: "org", schema, dataDir, authenticate: () => null,
+    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put("a", { title: "saved" }, [])],
+      outbox: [{ id: "job", topic: "job", payload: {} }] }) }],
+    outbox: { handlers: [{ topic: "job", async run(_, ctx) { await ctx.ack(); done.resolve(); } }] } });
+  try {
+    const owner = server.sequencer;
+    await expect(failAdoption(() => owner.commitBatch(start("a", 0)))).rejects.toThrow("adoption failed");
+    await done.promise;
+    expect(server.sequencer).not.toBe(owner);
+    expect(server.sequencer.durableSeq).toBe(1);
+  } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+for (const outbox of ["empty", "absent"]) test(`standalone resumes a pending scope sweep when the outbox is ${outbox}`, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "sb-sweep-"));
+  const objectStore = new MemoryObjectStore();
+  const open = () => createStandaloneSyncbaseServer({ workspaceId: "org", schema: scoped, dataDir, objectStore, authenticate: () => null });
+  let server = await open();
+  try {
+    const room = server.scopeRoom("session:eng", acl);
+    await room.commitBatch(entry("a", [put("a", { teamId: "eng" }, [])]));
+    const segment = await room.flushL0ToR2();
+    const key = (await objectStore.list({ prefix: "" })).objects.find(o => o.key.includes(segment!.id))!.key;
+    await room.destroyScope(20);
+    await room.finishDeletion();
+    server.close();
+    if (outbox === "absent") {
+      const hash = new Bun.CryptoHasher("sha256").update("scope:session:eng").digest("hex");
+      const db = new Database(join(dataDir, `${hash}.sqlite`));
+      try { db.run("DROP TABLE sb_outbox"); } finally { db.close(); }
+    }
+    expect(await objectStore.get(key)).not.toBeNull();
+    server = await open();
+    await until(async () => !await objectStore.get(key), "startup sweep");
+  } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
+});
 
 test("standalone boots a hashed room and schedules its still-live lease without a client", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "sb-standalone-"));

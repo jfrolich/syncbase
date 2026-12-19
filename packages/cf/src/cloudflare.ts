@@ -50,8 +50,12 @@ class SourceAlarm {
   private arm() {
     return this.queue = this.queue.then(async () => {
       const runner = this.source?.outboxRunner;
+      const owner = this.source instanceof ScopedSyncRoom ? this.source.sequencer : this.source;
       const active = this.inFlightAdmissions > 0 || runner?.hasActiveOrDueWork();
-      const at = Math.min(active ? Date.now() + 60000 : Infinity, runner?.nextWakeAt() ?? Infinity, this.maintenance);
+      // SQLite may already contain work the failed owner never adopted. Keep
+      // a wake for its replacement even when the stopped runner looks idle.
+      const at = Math.min(owner?.walBroken ? Date.now() + 1000 : Infinity,
+        active ? Date.now() + 60000 : Infinity, runner?.nextWakeAt() ?? Infinity, this.maintenance);
       try {
         if (Number.isFinite(at)) await this.ctx.storage.setAlarm?.(at);
         else await this.ctx.storage.deleteAlarm?.();
@@ -60,6 +64,7 @@ class SourceAlarm {
         this.ctx.abort?.("Alarm update failed");
         throw error;
       }
+      if (owner?.walBroken) this.ctx.abort?.("Reload committed SQLite state");
     });
   }
 

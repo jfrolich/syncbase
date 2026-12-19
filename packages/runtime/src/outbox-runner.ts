@@ -7,7 +7,6 @@ export interface OutboxTransaction {
   write?: OutboxWrite;
   receipt?: { key: string; fingerprint: string; jobId?: string };
   terminal?: boolean;
-  streams?: ReadonlyMap<string, number>;
   verify?(): void;
   stage?(stage: OutboxStage): void | Promise<void>;
 }
@@ -34,7 +33,7 @@ function order(a: StoredJob, b: StoredJob) {
 }
 
 function done(job: StoredJob, donePosition: number): StoredJob {
-  return { ...job, status: "done", payload: null, lastError: undefined, donePosition, updatedAt: Date.now(),
+  return { ...job, status: "done", payload: null, streams: undefined, lastError: undefined, donePosition, updatedAt: Date.now(),
     leaseToken: "", leaseExpiresAt: 0, interrupted: false };
 }
 
@@ -184,7 +183,6 @@ export class OutboxRunner {
       return current;
     };
     let settled = false;
-    const streams = new Map<string, number>();
     const watermarks = new Map<string, number>();
     const misuse = () => this.report(new Error("outbox_already_settled"), job.id);
     const finish = async (outcome: OutboxRunOutcome, ambiguous = false) => {
@@ -211,21 +209,10 @@ export class OutboxRunner {
       const key = encodeTuple(["outbox", job.id, operationId]);
       const copy = structuredClone(write);
       const hash = await fingerprint({ terminal, mutations: copy.mutations, command: copy.command });
-      const result = accepted(await this.source.transact({ write: copy, terminal, streams, verify: lease,
+      const result = accepted(await this.source.transact({ write: copy, terminal, verify: lease,
         receipt: { key, fingerprint: hash, jobId: job.id },
         stage: stage => { if (terminal) stage.changes.set(job.id, done(lease(), stage.position)); } }));
       if (terminal) settled = true;
-      else if (scopeKey && copy.mutations) {
-        // A receipt replay returns the original head but no events. Each primitive has one sequence.
-        let seq = result.headSeq - copy.mutations.length;
-        for (const op of copy.mutations) {
-          seq++;
-          if (op.op !== "patch") continue;
-          for (const [field, value] of Object.entries(op.fields)) {
-            if (typeof value === "string") streams.set(encodeTuple([op.model, op.id, field]), seq);
-          }
-        }
-      }
       return result;
     };
     const ctx: OutboxContext = {
@@ -237,8 +224,7 @@ export class OutboxRunner {
         const { model, id, field, streamId, streamSeq } = frame;
         const key = encodeTuple([model, id, field]);
         const fence = (await this.source.getRow(model, id))?.fieldStreamFence?.[field];
-        lease();
-        if (streams.get(key) !== streamId || fence?.streamId !== streamId || fence?.state !== "open") throw new Error("stream_closed");
+        if (lease().streams?.[key] !== streamId || fence?.streamId !== streamId || fence?.state !== "open") throw new Error("stream_closed");
         const incarnation = encodeTuple([key, String(streamId)]);
         if (!Number.isSafeInteger(streamSeq) || streamSeq <= (watermarks.get(incarnation) ?? -1)) throw new Error("invalid streamSeq");
         watermarks.set(incarnation, streamSeq);

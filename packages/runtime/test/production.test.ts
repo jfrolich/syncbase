@@ -198,6 +198,8 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
 
     await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 }, {});
     expect(registry.activeShardKeys()).toEqual(["ws-1:shard-0"]);
+    // An empty cold broadcast cannot certify sequence 1. Repair before advancing.
+    expect(decodeWire(received.shift() as Uint8Array)).toMatchObject({ type: "delta", batch: { prevSeq: 1, headSeq: 1 } });
 
     await registry.revokeSyncGroups("alice", ["team:secret"]);
     expect(received.length).toBe(1);

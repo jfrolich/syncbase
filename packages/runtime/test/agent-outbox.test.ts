@@ -33,12 +33,17 @@ test("one terminal command closes both rows' latest generations in the job's dur
       defineServerCommand({ name: "finish", model, internalOnly: true, execute: () => [
         { op: "put", model, id: "other", fields: { teamId: "eng", title: "final:other" }, syncGroups: [] }, patch("final:step"),
       ] }),
-    ], outbox: { authorizeAdmin: () => true, handlers: [defineOutboxHandler({ topic: "model", async run(_, ctx) {
+    ], outbox: { authorizeAdmin: () => true, handlers: [defineOutboxHandler({ topic: "model", async run(job, ctx) {
+      if (job.attempts) {
+        await ctx.commit({ operationId: "draft:0", mutations: [patch("draft")] });
+        await ctx.commitAndAck({ command: { name: "finish", id: "step", payload: null } });
+        return;
+      }
       for (const id of ["step", "other", "step"]) {
         const { headSeq } = await ctx.commit({ operationId: `draft:${frames.length}`, mutations: [{ ...patch("draft"), id }] });
         await ctx.stream({ model, id, field: "title", value: "partial", streamId: headSeq, streamSeq: 1 });
       }
-      await ctx.commitAndAck({ command: { name: "finish", id: "step", payload: null } });
+      await ctx.nack({ deliverAt: 0 });
     } })] } };
   const room = new ScopedSyncRoom(options);
   await room.commitBatch(command("start"));
@@ -46,6 +51,11 @@ test("one terminal command closes both rows' latest generations in the job's dur
   while (tasks.length) await Promise.all(tasks.splice(0));
   expect(frames.map(f => f.streamId)).toEqual([2, 3, 4]);
   room.dispose();
+  const retry = new ScopedSyncRoom(options);
+  await retry.ensureInitialized();
+  await retry.outboxRunner.wake();
+  while (tasks.length) await Promise.all(tasks.splice(0));
+  retry.dispose();
   const restarted = new ScopedSyncRoom(options);
   const delta = await restarted.readScopeDelta(4);
   expect(delta.events).toHaveLength(1);

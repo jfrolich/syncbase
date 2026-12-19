@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { createCloudflareSyncbase, MemoryR2Bucket, type CloudflareBindings } from "../src/index.ts";
 import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
-import { bunSqlite, entry, put } from "../../runtime/test/phase3-helpers.ts";
+import { bunSqlite, entry, failAdoption, put } from "../../runtime/test/phase3-helpers.ts";
 import { deferred } from "../../runtime/test/wal-test-helpers.ts";
 
 const env: CloudflareBindings = { SYNCBASE_R2: new MemoryR2Bucket(),
@@ -44,6 +44,31 @@ test("a commit racing an idle alarm deletion waits for a fresh heartbeat before 
   await ctx.idle();
   expect(await ctx.storage.getAlarm()).toBeLessThanOrEqual(Date.now() + 300000);
   expect(ctx.writes.at(-1)).not.toBeNull();
+});
+
+test("a failed SQLite adoption preserves a wake and aborts the owner before recreation", async () => {
+  let aborted = false;
+  const ctx = { ...state(JSON.stringify(["w", "session:eng"])), abort() { aborted = true; } };
+  const host = createCloudflareSyncbase({ schema: scoped,
+    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put("a", { teamId: "eng" }, [])],
+      outbox: [{ id: "job", topic: "mail", payload: {} }] }) }],
+    outbox: { handlers: [{ topic: "mail", async run(_, ctx) { await ctx.ack(); } }] } }, options);
+  const room = new host.ScopedRoomDO(ctx, env);
+  await ctx.idle();
+  await room.updateScopeAcl(acl);
+  await room.alarm();
+  await ctx.idle();
+  await expect(failAdoption(() => room.submitMutations(entry("x", [
+    { op: "command", model: "Issue", id: "a", name: "start", payload: {} },
+  ])))).rejects.toThrow("adoption failed");
+  await ctx.idle();
+  expect(aborted).toBeTrue();
+  expect(await ctx.storage.getAlarm()).not.toBeNull();
+  const next = new host.ScopedRoomDO(ctx, env);
+  await ctx.idle();
+  await next.alarm();
+  await ctx.idle();
+  expect(ctx.storage.sql.exec("SELECT json_extract(json,'$.status') AS status FROM sb_outbox").toArray()).toEqual([{ status: "done" }]);
 });
 
 test("a blocked search sink cannot starve the scoped runner; hibernation boot does not run handlers", async () => {

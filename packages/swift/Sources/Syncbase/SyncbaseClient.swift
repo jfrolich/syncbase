@@ -220,6 +220,8 @@ public final class SyncbaseClient {
     private var engine: SyncbaseNativeEngine { engineBox.engine }
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private var socket: (any SyncSocket)?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var initialLoad: Task<Void, Error>?
     @ObservationIgnored private var handshake: Task<Void, Error>?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectAttempt = 0
@@ -273,15 +275,26 @@ public final class SyncbaseClient {
     /// Load the server's state (a bootstrap, or the changes since the saved
     /// replica's head), then stay connected over the WebSocket.
     public func connect() async throws {
+        disconnect()
+        let attempt = generation
         isDisposed = false
         connectionState = .connecting
-        do {
+        let load = Task {
             try await serial { [self] in
                 if engine.headSeq() == 0 { try await bootstrap() }
             }
+        }
+        initialLoad = load
+        defer { if generation == attempt { initialLoad = nil } }
+        do {
+            try await withTaskCancellationHandler { try await load.value } onCancel: { load.cancel() }
+            guard generation == attempt else { return }
+            try Task.checkCancellation()
             try await openSocket()
+            guard generation == attempt else { return }
             lastError = nil
         } catch {
+            guard generation == attempt else { return }
             if let task = socket, !isDisposed {
                 Task { await self.socketClosed(task, error: error) }
                 return
@@ -293,6 +306,9 @@ public final class SyncbaseClient {
     }
 
     public func disconnect() {
+        generation += 1
+        initialLoad?.cancel()
+        initialLoad = nil
         isDisposed = true
         closeSocket()
         connectionState = .disconnected
@@ -529,7 +545,7 @@ public final class SyncbaseClient {
                 while !Task.isCancelled {
                     let message = try await task.receive()
                     guard let self, self.socket === task else { return }
-                    if self.handshake == nil { await self.receive(message) }
+                    if self.handshake == nil { try await self.receive(message) }
                     else { try buffer(message) }
                 }
             } catch {
@@ -554,7 +570,7 @@ public final class SyncbaseClient {
             pending.removeAll()
             for message in frames {
                 try Task.checkCancellation()
-                await receive(message)
+                try await receive(message)
             }
         }
         try Task.checkCancellation()
@@ -582,6 +598,7 @@ public final class SyncbaseClient {
 
     private func socketClosed(_ task: any SyncSocket, error: any Error) async {
         guard socket === task, !isDisposed else { return }
+        let attempt = generation
         closeSocket()
         awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
         connectionState = .reconnecting
@@ -589,12 +606,14 @@ public final class SyncbaseClient {
         while !isDisposed {
             reconnectAttempt = min(reconnectAttempt + 1, 6)
             try? await Task.sleep(nanoseconds: UInt64(250 << reconnectAttempt) * 1_000_000)
-            guard !isDisposed, socket == nil else { return }
+            guard generation == attempt, !isDisposed, socket == nil else { return }
             do {
                 try await openSocket()
+                guard generation == attempt else { return }
                 lastError = nil
                 return
             } catch {
+                guard generation == attempt else { return }
                 closeSocket()
                 lastError = String(describing: error)
             }
@@ -620,7 +639,7 @@ public final class SyncbaseClient {
         return try parseJSON(text) as? [String: Any] ?? [:]
     }
 
-    private func receive(_ message: URLSessionWebSocketTask.Message) async {
+    private func receive(_ message: URLSessionWebSocketTask.Message) async throws {
         guard let msg = try? decodeMessage(message), let type = msg["type"] as? String else { return }
         do {
             switch type {
@@ -663,10 +682,6 @@ public final class SyncbaseClient {
             default:
                 break
             }
-        } catch {
-            guard !Task.isCancelled else { return }
-            lastError = String(describing: error)
-            socket?.cancel(with: .goingAway, reason: nil)
         }
     }
 

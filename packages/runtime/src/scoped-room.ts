@@ -86,6 +86,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
       searchDeleteAcked: false, sweepAfterMs: null, sweepComplete: false };
     this.fanout = new WorkspaceFanout(ctx ?? {}, this, {
       scope: { key: scopeKey, acl: () => this.meta.acl, head: () => this.sequencer.durableSeq, relay: opts.onStreamRelay },
+      maxMutationsPerBatch: opts.maxMutationsPerBatch,
       streamCoalescing: opts.streamCoalescing, schemaVersion: opts.schemaVersion, minClientSchemaVersion: opts.minClientSchemaVersion,
     });
     const options: WorkspaceSequencerOptions = {

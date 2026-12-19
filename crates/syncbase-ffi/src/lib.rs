@@ -361,7 +361,11 @@ impl SyncbaseNativeEngine {
     /// Returns `AffectedRow[]`.
     pub fn hydrate_rows(&self, rows_json: String, head_seq: Option<u64>) -> FfiResult<String> {
         let rows: Vec<(RowKey, RowState)> = serde_json::from_str(&rows_json)?;
-        to_json(&self.lock()?.hydrate_rows(&rows, head_seq)?)
+        let mut engine = self.lock()?;
+        to_json(&match head_seq {
+            Some(_) => engine.hydrate_rows(&rows, head_seq)?,
+            None => engine.hydrate_partial_rows(rows)?,
+        })
     }
 
     /// Live `RowState` JSON, or `None` if absent or deleted.

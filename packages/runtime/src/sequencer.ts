@@ -358,6 +358,13 @@ interface TailMemo {
   byKey: Map<string, IndexTailRow>;
 }
 
+class RecoveryRootChanged extends Error {}
+
+function recoveryChanged(a: ManifestV2, b: ManifestV2) {
+  return a.formatVersion !== b.formatVersion || a.epoch !== b.epoch || a.flushedSeq !== b.flushedSeq ||
+    a.flushedCommitPosition !== b.flushedCommitPosition || a.txStateSnapshotKey !== b.txStateSnapshotKey;
+}
+
 /**
  * Authoritative single-writer Sequencer Durable Object logic for one workspace
  * (or one workspace partition when `partitionId` is set).
@@ -888,6 +895,24 @@ export class WorkspaceSequencer {
   }
 
   private async restoreFromStorage(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.restoreOnce();
+      } catch (error) {
+        if (!(error instanceof RecoveryRootChanged) || attempt >= 15) throw error;
+        // A predecessor flushed while we sealed its WAL. Neither the staged
+        // tail nor its cached row bases belong to the next recovery cut.
+        const wasm = this._engine.wasmModule;
+        this._engine.raw.free?.();
+        this.useEngine(new RustEngine(wasm, this.schema));
+        this._loadedKeys.clear();
+        this._dedup.clear();
+        this._manifest.headSeq = this._manifest.flushedSeq = this._durableSeq = 0;
+      }
+    }
+  }
+
+  private async restoreOnce(): Promise<void> {
     if (!this._engine || !this._codec) {
       const wasm = await loadDefaultWasmModule();
       if (!this._engine) this.useEngine(new RustEngine(wasm, this.schema));
@@ -903,7 +928,10 @@ export class WorkspaceSequencer {
       maxCachedRows: this._rowCacheSize,
       schemaVersion: this.schemaVersion,
       // A compaction outside this process may have replaced the segment list.
-      onSegmentMissing: () => this.refreshManifest(),
+      onSegmentMissing: () => {
+        if (this._extWal && this._init.status === "initializing") throw new RecoveryRootChanged();
+        return this.refreshManifest();
+      },
       migrateRows: (rows, fromVersion) =>
         this.migrations.canMigrate(fromVersion, this.schemaVersion)
           ? this.migrations.migrateRows(rows, fromVersion, this.schemaVersion)
@@ -998,6 +1026,11 @@ export class WorkspaceSequencer {
       if (root.formatVersion === 3 && batches.some(b => b.formatVersion === 4)) throw new Error("v4 WAL without v4 manifest");
     } catch (err) {
       if (err instanceof WalFencedError) this.failWal(err);
+      else {
+        // A trim can also look like a gap before we reach the takeover CAS.
+        const latest = await this._manifestStore.load();
+        if (latest && recoveryChanged(root, latest.manifest)) throw new RecoveryRootChanged();
+      }
       throw err;
     }
     // A retry of this wake starts from a clean hot tail.
@@ -1186,6 +1219,9 @@ export class WorkspaceSequencer {
           throw this._walBroken;
         }
         throw new Error(message);
+      }
+      if (this._extWal && this._init.status === "initializing" && recoveryChanged(current, latest.manifest)) {
+        throw new RecoveryRootChanged();
       }
       await this.adoptRoot(latest.manifest, latest.etag);
     }
@@ -1523,7 +1559,7 @@ export class WorkspaceSequencer {
     }
     const entry = { userId: "_outbox", syncGroups: [], mutations: ops.map((op, localSeq) => ({ op, localSeq, clientEventId: crypto.randomUUID() })) };
     return this.commitEntries([entry], { ...this._commitCtx, trusted: true, rateLimitPerSec: 0,
-      streams: tx.streams, terminal: tx.terminal }, undefined, tx);
+      terminal: tx.terminal }, undefined, tx);
   }
 
   private async prepare(ctx: CommitPipelineContext, entries: CommitBatchEntry[], tx?: OutboxTransaction) {
@@ -1542,6 +1578,7 @@ export class WorkspaceSequencer {
     // Only explicitly speculative sources publish provisional events.
     if (this._speculativeRelay) return planTransaction(ctx, entries, position, this._receipts, false);
     const stage = new OutboxStage(this._jobs, position, this.options.outbox);
+    const job = receipt?.jobId ? this._jobs.get(receipt.jobId) : undefined;
     await tx?.stage?.(stage);
     const scratch = new RustEngine(this._engine.wasmModule, this.schema);
     scratch.setRowsOnly(true);
@@ -1553,7 +1590,7 @@ export class WorkspaceSequencer {
       scratch.applyCommitted({ events, headSeq: events.at(-1)!.seq, rejected: [] });
     };
     try {
-      const plan = await planTransaction({ ...ctx, stage, view: {
+      const plan = await planTransaction({ ...ctx, stage, streams: job && (job.streams ?? {}), view: {
         headSeq: () => head,
         getRow: (model, id) => scratch.get(model, id),
         getRawRow: (model, id) => scratch.getRawConfirmed(model, id),
@@ -1577,6 +1614,16 @@ export class WorkspaceSequencer {
         plan.events.length = 0;
         head = this._manifest.headSeq;
       } else if (stage.abortLanes.size) plan.abort = this.outboxRunner.capture(stage.abortLanes);
+      if (job && !tx?.terminal) {
+        // The receipt and the generations it opened must survive the same crash.
+        const streams = { ...job.streams };
+        for (const event of plan.events) {
+          for (const [field, fence] of Object.entries(event.fieldStreamFence ?? {})) {
+            if (fence.state === "open") streams[encodeTuple([event.op.model, event.op.id, field])] = fence.streamId;
+          }
+        }
+        if (Object.keys(streams).length) stage.changes.set(job.id, { ...job, streams });
+      }
       if (receipt) plan.receipts.push({ ...receipt, commitPosition: position,
         outcome: { accepted: !plan.rejected.length, reason: plan.rejected[0]?.reason, domainSeq: head } });
       if (!tx || !plan.rejected.length) plan.outboxOps = stage.finish(this._receipts, plan.receipts);

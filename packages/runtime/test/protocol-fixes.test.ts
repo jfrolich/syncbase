@@ -103,9 +103,40 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     await handshake;
     await push(6);
     expect(sent.map(m => m.type)).toEqual(["delta", "hello_ack", "delta"]);
-    expect(sent[0].batch.prevSeq).toBe(2);
+    expect(sent[0].batch.prevSeq).toBe(4);
     expect(sent[1].headSeq).toBe(4);
     expect(sent[2].batch.prevSeq).toBe(5);
+  });
+
+  test("cold direct fanout signals a missed first event even on a filtered push", async () => {
+    for (const visible of [true, false]) {
+      const fanout = new WorkspaceFanout({}, { getHeadSeq: async () => ({ headSeq: 0 }),
+        commitBatch: async () => { throw new Error("unexpected"); } }, { hotTailMaxEvents: visible ? 100 : 0 });
+      const { sent, ws } = makeMockSocket();
+      fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+      await fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 0, subscriptions: [3] }));
+      await fanout.broadcastDelta({ headSeq: 2, rejected: [], events: [{ seq: 2, clientEventId: null,
+        op: { op: "put", model: "Issue", id: "i", fields: {}, syncGroups: [] } }] }, { 2: [visible ? 3 : 4] });
+      expect(sent[1].batch.prevSeq).toBe(1);
+      expect(sent[1].batch.events).toHaveLength(visible ? 1 : 0);
+      await fanout.broadcastDelta({ headSeq: 2, partitionId: "B", partitionSeqs: { B: 2 }, rejected: [],
+        events: [{ seq: 2, clientEventId: null, op: { op: "put", model: "Issue", id: "b", fields: {}, syncGroups: [] } }],
+      }, { 2: [4] });
+      expect(sent[2].batch).toMatchObject({ prevPartitionSeqs: { B: 1 }, events: [] });
+    }
+  });
+
+  test("a failed fanout RPC rejects its caller and pumps the next queued submission", async () => {
+    const first = Promise.withResolvers<ServerBatch>();
+    let calls = 0;
+    const fanout = new WorkspaceFanout({}, { commitBatch: async () => ++calls === 1 ? first.promise :
+      { headSeq: 0, rejected: [], events: [], ackedClientEventIds: ["b"] } });
+    const submit = (clientEventId: string) => fanout.submitMutations({ userId: "u", syncGroups: [],
+      mutations: [{ localSeq: 1, clientEventId, op: { op: "patch", model: "Issue", id: "i", fields: {} } }] });
+    const a = submit("a"), b = submit("b");
+    first.reject(new Error("offline"));
+    await expect(a).rejects.toThrow("offline");
+    expect((await b).ackedClientEventIds).toEqual(["b"]);
   });
 
   test("a filtered shard push still signals a missed prefix with the mirror disabled", async () => {

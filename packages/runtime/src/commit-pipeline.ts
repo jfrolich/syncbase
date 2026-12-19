@@ -179,7 +179,7 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
 
 export interface CommitPipelineContext {
   stage?: OutboxStage;
-  streams?: ReadonlyMap<string, number>;
+  streams?: Readonly<Record<string, number>>;
   terminal?: boolean;
   serverCommands?: ReadonlyMap<string, ServerCommandDefinition<any>>;
   policies?: Record<string, ModelWritePolicy>;
@@ -273,15 +273,18 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       const part = await planCommit({ ...ctx, maxMutationsPerBatch }, [{ ...entry, mutations }]);
       const stream = (mut as StreamMutation)[streamChange];
       if (stream?.streamId !== undefined && !stream.preview && !part.events.length) {
-        // A refused or already-settled final write still retires its preview. Only the
-        // owner's empty metadata patch is trusted, never the submitted fields or IDs.
-        const close: StreamMutation = { localSeq: 0, clientEventId: crypto.randomUUID(), [streamChange]: stream,
-          op: { op: "patch", model: mut.op.model, id: mut.op.id, fields: {} } };
-        const cleanup = await planCommit({ ...ctx, trusted: true, rateLimitPerSec: 0, maxMutationBytes: Infinity },
-          [{ userId: entry.userId, syncGroups: [], mutations: [close] }]);
-        if (!cleanup.events.length) throw new Error("stream cleanup failed");
-        part.events.push(...cleanup.events);
-        Object.assign(part.subHashesBySeq, cleanup.subHashesBySeq);
+        const fences = ctx.view.getRawRow(mut.op.model, mut.op.id)?.fieldStreamFence;
+        const fields = stream.fields.filter(f => fences?.[f]?.state === "open" && fences[f].streamId === stream.streamId);
+        if (fields.length) {
+          // A refused final write still retires its own preview. Trust only the empty patch.
+          const close: StreamMutation = { localSeq: 0, clientEventId: crypto.randomUUID(), [streamChange]: { ...stream, fields },
+            op: { op: "patch", model: mut.op.model, id: mut.op.id, fields: {} } };
+          const cleanup = await planCommit({ ...ctx, trusted: true, rateLimitPerSec: 0, maxMutationBytes: Infinity },
+            [{ userId: entry.userId, syncGroups: [], mutations: [close] }]);
+          if (!cleanup.events.length) throw new Error("stream cleanup failed");
+          part.events.push(...cleanup.events);
+          Object.assign(part.subHashesBySeq, cleanup.subHashesBySeq);
+        }
       }
       if (hash) {
         const failure = part.rejected[0];
@@ -546,6 +549,13 @@ export async function planCommit(
       const prevRawRow = view.getRawRow(original.model, original.id);
       // The live row (`getRow`'s), from the one read.
       const currentRow = prevRawRow && !isRowDeleted(prevRawRow) ? prevRawRow : null;
+      if (stream?.streamId !== undefined && stream.fields.some(field => {
+        const fence = prevRawRow?.fieldStreamFence?.[field];
+        return fence?.state !== "open" || fence.streamId !== stream.streamId;
+      })) {
+        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: "superseded stream" });
+        continue;
+      }
 
       // Default authorization check #1: if the existing row has syncGroups, user must intersect them.
       if (
@@ -799,8 +809,11 @@ export async function planCommit(
           for (const op of primitives) {
             if (op.op !== "patch" && op.op !== "put") continue;
             for (const [field, value] of Object.entries(op.fields)) {
-              const streamId = ctx.streams.get(encodeTuple([model, id, field]));
-              if (ctx.terminal && streamId !== undefined) fences[field] = { streamId, state: "closed" };
+              const streamId = ctx.streams[encodeTuple([model, id, field])];
+              if (ctx.terminal && streamId !== undefined) {
+                const active = view.getRawRow(model, id)?.fieldStreamFence?.[field];
+                if (active?.state === "open" && active.streamId === streamId) fences[field] = { streamId, state: "closed" };
+              }
               else if (!ctx.terminal && !server && op.op === "patch" && typeof value === "string") {
                 fences[field] = { streamId: seq, state: "open" };
               }

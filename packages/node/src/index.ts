@@ -398,9 +398,38 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   let fanout!: WorkspaceFanout;
   const versions = { schemaVersion: options.schemaVersion, minClientSchemaVersion: options.minClientSchemaVersion,
     migrations: options.migrations, durableReceipts: options.durableReceipts };
-  const sequencer = new WorkspaceSequencer({
+  let closed = false;
+  // Adoption can fail after SQLite commits. Retire the failed owner and its
+  // sockets, then restore from the same database without waiting for traffic.
+  function admission(scopeKey?: string) {
+    return async <T>(run: () => Promise<T>) => {
+      const room = scopeKey ? rooms.get(scopeKey) : undefined;
+      const owner = room?.sequencer ?? sequencer;
+      try {
+        return await run();
+      } finally {
+        if (owner.walBroken && !closed) {
+          await owner.waitForBackgroundWork();
+          if (!closed && scopeKey && room && rooms.get(scopeKey) === room) {
+            room.fanout.closeAllSockets();
+            room.dispose();
+            rooms.delete(scopeKey);
+            await scopeRoom(scopeKey, room.acl).ensureInitialized();
+          } else if (!closed && !scopeKey && sequencer === owner) {
+            fanout.closeAllSockets();
+            fanout.dispose();
+            sequencer = openWorkspace();
+            fanout = new WorkspaceFanout(doState, sequencer, versions);
+            await sequencer.ensureInitialized();
+          }
+        }
+      }
+    };
+  }
+  const openWorkspace = (): WorkspaceSequencer => new WorkspaceSequencer({
     ...versions,
     outbox: options.outbox,
+    outboxHost: { admit: admission() },
     workspaceId: options.workspaceId,
     schema,
     sql: seqDb.sql,
@@ -417,6 +446,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       { broadcastDelta: (batch, hashes, evictions) => fanout.broadcastDelta(batch, hashes, evictions) },
     ],
   });
+  let sequencer = openWorkspace();
   fanout = new WorkspaceFanout(doState, sequencer, versions);
   await sequencer.ensureInitialized();
 
@@ -436,7 +466,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     let room = rooms.get(scopeKey);
     if (!room) {
       room = new ScopedSyncRoom({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
-        outbox: options.outbox, outboxHost: { workspaceCommand: (key, cmd) => sequencer.commitProjection(key, cmd) },
+        outbox: options.outbox, outboxHost: { admit: admission(scopeKey), workspaceCommand: (key, cmd) => sequencer.commitProjection(key, cmd) },
         serverCommands: options.serverCommands, policies: options.policies,
         beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
         searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing });
@@ -449,10 +479,14 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     if (!/^[a-f0-9]{64}\.sqlite$/.test(file)) continue;
     const db = new Database(path.join(options.dataDir, file), { readonly: true });
     try {
-      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sb_outbox'").get()) continue;
-      const source = db.query<{ workspaceId: string; scopeKey: string | null }, []>(`SELECT workspaceId, scopeKey FROM sb_meta
-        WHERE EXISTS (SELECT 1 FROM sb_outbox WHERE json_extract(json,'$.status') IN ('pending','running'))`).get();
-      if (source?.workspaceId === options.workspaceId && source.scopeKey) {
+      const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map(t => t.name));
+      if (!tables.has("sb_meta")) continue;
+      const source = db.query<{ workspaceId: string; scopeKey: string | null }, []>("SELECT workspaceId, scopeKey FROM sb_meta").get();
+      if (source?.workspaceId !== options.workspaceId || !source.scopeKey) continue;
+      const hasWork = tables.has("sb_outbox") && db.query("SELECT 1 FROM sb_outbox WHERE json_extract(json,'$.status') IN ('pending','running') LIMIT 1").get();
+      const deleting = tables.has("sb_scope_meta") && db.query(`SELECT 1 FROM sb_scope_meta WHERE key='meta' AND json_extract(value,'$.state') != 'active'
+        AND NOT coalesce(json_extract(value,'$.sweepComplete'), 0)`).get();
+      if (hasWork || deleting) {
         await scopeRoom(source.scopeKey, { aclSeq: -1, syncGroups: [] }).ensureInitialized();
       }
     } finally { db.close(); }
@@ -645,8 +679,8 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     server,
     port: server.port,
     url: `http://${server.hostname}:${server.port}`,
-    sequencer,
-    fanout,
+    get sequencer() { return sequencer; },
+    get fanout() { return fanout; },
     reader,
     scopeRoom,
     async ingestSearchProjection(partition: string, events: SearchProjectionEvent[]) {
@@ -659,6 +693,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       await Promise.all([sequencer.outboxRunner.drain(), ...Array.from(rooms.values(), room => room.outboxRunner.drain())]);
     },
     close() {
+      closed = true;
       server.stop(true);
       sequencer.outboxRunner.stop();
       for (const room of rooms.values()) room.dispose();

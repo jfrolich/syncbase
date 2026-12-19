@@ -16,6 +16,7 @@ import {
   type MutationOp,
   type RustWasmModule,
   type SharedPortLike,
+  type SyncTransport,
   type StoreReject,
   type CrdtCodec,
   type CrdtFieldController,
@@ -79,6 +80,68 @@ function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreRej
 }
 
 describe("host sync loop (RFC 0004 Phase 2b)", () => {
+  test("group shrink retains authorized cursors and replaces the replica when a partition leaves", async () => {
+    const { host, transport } = setup();
+    const upstream: SyncTransport = transport;
+    Object.assign(upstream, { repairsOnConnect: true });
+    let boots = 0;
+    const vector = (groups: string[]): Record<string, number> => groups.includes("b") ? { A: 8, B: 4 } : { A: 8 };
+    upstream.fetchBootstrap = async groups => {
+      boots++;
+      return { headSeq: 8, partitionSeqs: vector(groups), rows: [] };
+    };
+    upstream.connect = async params => {
+      await params.repair!({ headSeq: 8, partitionSeqs: vector(params.syncGroups) });
+      await params.drained!();
+    };
+    await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: ["a", "b", "c"], schemaVersion: 1 });
+    await host.host.sync.setSyncGroups("tab", ["a", "b"]);
+    expect(host.host.opfsHost!.partitionSeqs).toEqual({ A: 8, B: 4 });
+    expect(boots).toBe(1);
+    await host.host.sync.setSyncGroups("tab", ["a"]);
+    expect(host.host.opfsHost!.partitionSeqs).toEqual({ A: 8 });
+    expect(boots).toBe(2);
+    host.host.dispose();
+  });
+
+  test("buffered gap failure rejects this handshake without poisoning the next attempt", async () => {
+    const { host, transport } = setup({ rows: 1 });
+    const upstream: SyncTransport = transport;
+    upstream.connect = async params => {
+      const signal = new AbortController().signal;
+      await params.repair!({ headSeq: 1 }, signal);
+      transport.fetchDelta = async () => { throw new Error("repair failed"); };
+      host.host.sync.onServerBatch({ events: [], rejected: [], prevSeq: 2, headSeq: 3 });
+      await expect(params.drained!(signal)).rejects.toThrow("repair failed");
+      await params.repair!({ headSeq: 1 }, new AbortController().signal);
+      await params.drained!();
+    };
+    await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    host.host.dispose();
+  });
+
+  test("a cancelled provisional rollback releases the queue for the next handshake", async () => {
+    const { host, transport } = setup({ rows: 1 });
+    const upstream: SyncTransport = transport;
+    upstream.connect = async params => {
+      const controller = new AbortController();
+      host.host.sync.onServerBatch({ events: [], rejected: [], headSeq: 2, durableSeq: 1 });
+      await params.drained!();
+      const bootstrap = upstream.fetchBootstrap.bind(upstream);
+      upstream.fetchBootstrap = async (_, __, signal) => {
+        expect(signal).toBe(controller.signal);
+        controller.abort(new Error("timeout"));
+        signal!.throwIfAborted();
+        throw new Error("missing cancellation");
+      };
+      await expect(params.repair!({ headSeq: 1 }, controller.signal)).rejects.toThrow("timeout");
+      upstream.fetchBootstrap = bootstrap;
+      await params.repair!({ headSeq: 1 }, new AbortController().signal);
+    };
+    await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    host.host.dispose();
+  });
+
   test("disposing a host during bootstrap never opens a late upstream socket", async () => {
     const { host, transport, srv } = setup();
     const started = Promise.withResolvers<void>();

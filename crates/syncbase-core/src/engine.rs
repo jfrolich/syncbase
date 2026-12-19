@@ -728,7 +728,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<Vec<AffectedRow>> {
         if self.unlogged {
             // No replay object to keep: the rows need no encoding.
-            return self.hydrate_decoded(rows.to_vec(), None, head_seq);
+            return self.hydrate_decoded(rows.to_vec(), None, head_seq, true);
         }
         self.hydrate_rows_frame(encode_rows(rows.iter().map(|(k, r)| (k, r))), head_seq)
     }
@@ -743,7 +743,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
         let rows = decode_rows(&frame)?;
-        self.hydrate_decoded(rows, Some(frame), head_seq)
+        self.hydrate_decoded(rows, Some(frame), head_seq, true)
+    }
+
+    /// A slice can contain rows newer than the last replicated prefix. Keep
+    /// their field clocks without certifying coverage of unrelated events.
+    pub fn hydrate_partial_rows(&mut self, rows: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
+        self.hydrate_decoded(rows, None, None, false)
     }
 
     /// Hydrate decoded `rows`; `frame` is their encoding, kept as the replay
@@ -753,11 +759,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         rows: Vec<(RowKey, RowState)>,
         frame: Option<Vec<u8>>,
         head_seq: Option<u64>,
+        advance_from_rows: bool,
     ) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
         for (key, row) in &rows {
-            max_seq = max_seq.max(row.updated_seq);
+            if advance_from_rows {
+                max_seq = max_seq.max(row.updated_seq);
+            }
             touched.insert(key.clone());
         }
         // Every fallible read and write happens before memory changes.
@@ -3344,6 +3353,21 @@ mod tests {
         let row = e.get("Todo", "t1").unwrap().unwrap();
         assert_eq!(row.scalar_field("votes"), Some(&Value::I64(10)));
         assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+    }
+
+    #[test]
+    fn partial_hydration_preserves_the_replicated_prefix_on_reopen() {
+        let mut e = new_engine();
+        e.hydrate_rows(&[], Some(5)).unwrap();
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, 7, &put("slice", "future", &[])).unwrap();
+        e.hydrate_partial_rows(vec![(RowKey::new("Todo", "slice"), row)]).unwrap();
+        let mut e = reopen(e);
+        assert_eq!(e.head_seq(), 5);
+        let event = CommittedEvent::new(6, None, put("other", "six", &[]));
+        e.apply_server_batch(&batch_of(6, vec![event])).unwrap();
+        assert!(e.get("Todo", "other").unwrap().is_some());
+        assert_eq!(e.get("Todo", "slice").unwrap().unwrap().updated_seq, 7);
     }
 
     #[test]

@@ -128,6 +128,34 @@ impl Record {
     }
 }
 
+// A trim can run after first_seq(). Check the actual read against the
+// captured head before any subscription or page filtering.
+fn read_prefix(
+    records: &[Arc<Record>],
+    after: u64,
+    head: u64,
+    groups: &[String],
+    subscriptions: &HashSet<u32>,
+    limit: usize,
+) -> Delta {
+    if records.iter().map(|r| r.event.seq).ne(after + 1..=head) {
+        return Delta {
+            head_seq: head,
+            rebootstrap_required: true,
+            ..Delta::default()
+        };
+    }
+    filter_prefix(records, head, groups, subscriptions, limit)
+}
+
+#[test]
+fn trim_after_history_probe_cannot_certify_a_missing_prefix() {
+    // The earlier probe saw sequence 6; the read after trim sees nothing.
+    let delta = read_prefix(&[], 5, 6, &[], &HashSet::new(), 1);
+    assert!(delta.rebootstrap_required);
+    assert!(delta.events.is_empty());
+}
+
 /// The same prefix fold supplies both live frames and HTTP pages.
 pub(crate) fn filter_prefix(
     records: &[Arc<Record>],
@@ -511,7 +539,7 @@ impl Workspace {
                 })
             }
         };
-        Ok(filter_prefix(&records, head, groups, subscriptions, limit))
+        Ok(read_prefix(&records, after_seq, head, groups, subscriptions, limit))
     }
 
     /// Commit groups as they become durable, for live connections.

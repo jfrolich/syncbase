@@ -108,8 +108,17 @@ export async function fingerprint(input: unknown): Promise<string> {
 }
 
 // Terminal records retain the logical fingerprint instead of the provider payload.
-export interface StoredJob extends OutboxJob { digest: string; donePosition?: number }
+export interface StoredJob extends OutboxJob { digest: string; donePosition?: number; streams?: Record<string, number> }
 export type OutboxWalOp = { job: StoredJob } | { prune: string; receiptKeys: string[] };
+
+// Reserve the longest lifecycle representation so claiming or retrying a job
+// never needs additional capacity. Diagnostics use only the remaining bytes.
+function reservedBytes(job: StoredJob) {
+  if (job.status === "done") return 0;
+  const max = Number.MAX_SAFE_INTEGER;
+  return 1 + utf8.encode(JSON.stringify({ ...job, status: "running", replay: "unsafe", interrupted: false,
+    leaseToken: "0".repeat(36), leaseExpiresAt: max, attempts: max, restarts: max, deliverAt: -max, updatedAt: max })).length;
+}
 
 /** Private changes in a prepared transaction. A command adds its entire expansion or nothing. */
 export class OutboxStage {
@@ -132,8 +141,7 @@ export class OutboxStage {
     const limit = this.options?.maxOutboxSnapshotBytes ?? 4194304;
     let size = 1; // opening bracket, then a comma or closing bracket per record
     const account = (job: StoredJob) => {
-      if (job.status === "done") return;
-      size += utf8.encode(JSON.stringify(job)).length + 1;
+      size += reservedBytes(job);
       if (size > limit) throw new Error("outbox_snapshot_too_large");
     };
     for (const { id, topic, version = 1, payload, lane, deliverAt = now } of emits) {
@@ -171,6 +179,26 @@ export class OutboxStage {
 
   finish(receipts: ReadonlyMap<string, CommandReceipt>, staged: CommandReceipt[]): OutboxWalOp[] {
     if (!this.changes.size) return [];
+    let remaining = (this.options?.maxOutboxSnapshotBytes ?? 4194304) - 1;
+    for (const job of this.merged()) remaining -= reservedBytes(job);
+    if (remaining < 0) {
+      for (const [id, job] of this.changes) {
+        if (job.lastError === undefined) continue;
+        remaining += reservedBytes(job);
+        const chars = Array.from(job.lastError);
+        let lo = 0, hi = chars.length;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          if (reservedBytes({ ...job, lastError: chars.slice(0, mid).join("") }) <= remaining) lo = mid;
+          else hi = mid - 1;
+        }
+        const bounded = { ...job, lastError: chars.slice(0, lo).join("") || undefined };
+        this.changes.set(id, bounded);
+        remaining -= reservedBytes(bounded);
+        if (remaining >= 0) break;
+      }
+      if (remaining < 0) throw new Error("outbox_snapshot_too_large");
+    }
     const ops: OutboxWalOp[] = Array.from(this.changes.values(), job => ({ job }));
     const done = [...this.merged()].filter(j => j.status === "done").sort((a,b) => b.donePosition! - a.donePosition!);
     const cutoff = Date.now() - (this.options?.outboxDoneRetentionMs ?? 86400000);

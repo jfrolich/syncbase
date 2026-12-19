@@ -119,9 +119,36 @@ final class SyncbaseTests: XCTestCase {
             XCTAssertEqual(client.headSeq, 0)
             client.disconnect()
         }
+        StubServer.failDelta = true
+        defer { StubServer.failDelta = false }
+        do {
+            try await client.openSocket(ScriptedSocket([gap, ack]))
+            XCTFail("accepted a failed gap repair")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .cannotConnectToHost)
+        }
+        XCTAssertNotEqual(client.connectionState, .connected)
+        client.disconnect()
         try await client.openSocket(ScriptedSocket([ack]))
         XCTAssertEqual(client.connectionState, .connected)
         client.disconnect()
+    }
+
+    @MainActor
+    func testDisconnectCancelsInitialLoad() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        let started = expectation(description: "bootstrap started")
+        StubServer.bootstrapStarted = started
+        defer { StubServer.bootstrapStarted = nil }
+        let connecting = Task { try await client.connect() }
+        await XCTWaiter.fulfillment(of: [started], timeout: 2)
+        client.disconnect()
+        try await connecting.value
+        XCTAssertEqual(client.connectionState, .disconnected)
+        XCTAssertNil(client.lastError)
     }
 
     func testNativeEngineQueriesCostModelAuthAndOverlays() throws {
@@ -413,6 +440,22 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 6])
         XCTAssertEqual(client.get(Node.self, id: "b")?.y, 123)
         XCTAssertNil(client.row("CanvasNode", "lost"))
+    }
+
+    @MainActor
+    func testPartialLoadDoesNotCertifyAnUnrelatedEvent() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        for (id, seq) in [("a", 5), ("b", 7)] {
+            let page: [String: Any] = ["rows": [serverNode(id, y: 100, seq: seq)], "headSeq": seq]
+            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: page), setHead: seq == 5)
+        }
+        XCTAssertEqual(client.headSeq, 5)
+        try client.applyBatch(["events": [["seq": 6, "op": ["op": "patch", "model": "CanvasNode",
+            "id": "a", "fields": ["y": 200]]]], "headSeq": 6])
+        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 200)
     }
 
     @MainActor
@@ -722,14 +765,21 @@ private actor ScriptedSocket: SyncSocket {
 /// `/sync/query` for the partial-paging test: team eng has 40 todo issues `i1`…`i40`;
 /// each answer holds `limit` of them after the request's cursor, and a cursor after its last.
 private final class StubServer: URLProtocol {
+    nonisolated(unsafe) static var failDelta = false
+    nonisolated(unsafe) static var bootstrapStarted: XCTestExpectation?
     nonisolated(unsafe) static var requests: [[String: Any]] = []
 
     override class func canInit(with _: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if request.url?.path == "/sync/bootstrap", let started = StubServer.bootstrapStarted {
+            started.fulfill()
+            return
+        }
         if request.url?.path == "/sync/delta" {
             StubServer.requests.append([:])
+            if StubServer.failDelta { client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost)) }
             return // Hold the HTTP repair until the handshake cancels it.
         }
         var body = request.httpBody ?? Data()

@@ -250,7 +250,14 @@ export class ScopeSources {
       // Browsers hide the HTTP status of a failed WebSocket upgrade. A
       // one-event delta distinguishes revoked access from an outage.
       if (current() && !(err instanceof SyncHttpError)) {
-        await transport.fetchDelta?.(cursor(), params.syncGroups, { schemaVersion: host.schemaVersion, limit: 1 });
+        const diagnostic = new AbortController();
+        const timeout = setTimeout(() => diagnostic.abort(), 1000);
+        s.unsub.push(() => diagnostic.abort());
+        try {
+          await transport.fetchDelta?.(cursor(), params.syncGroups, {
+            schemaVersion: host.schemaVersion, limit: 1, signal: diagnostic.signal,
+          });
+        } finally { clearTimeout(timeout); }
       }
       throw err;
     }

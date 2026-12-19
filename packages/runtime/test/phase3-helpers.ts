@@ -1,6 +1,18 @@
 import { Database } from "bun:sqlite";
 import type { MutationOp, PendingMutation, RowKey, SchemaDescriptor } from "@syncbase/client";
 import type { CommitBatchEntry, SqlStorageLike } from "../src/index.ts";
+import { RustEngine } from "../src/rust-engine.ts";
+
+/** Allow the scratch apply, then fail the owner's apply after the SQLite commit. */
+export async function failAdoption(commit: () => Promise<unknown>) {
+  const apply = RustEngine.prototype.applyCommitted;
+  let calls = 0;
+  RustEngine.prototype.applyCommitted = function (batch) {
+    if (++calls === 2) throw new Error("adoption failed");
+    return apply.call(this, batch);
+  };
+  try { await commit(); } finally { RustEngine.prototype.applyCommitted = apply; }
+}
 
 export function bunSqlite(): SqlStorageLike & { count(table: string): number } {
   const db = new Database(":memory:");

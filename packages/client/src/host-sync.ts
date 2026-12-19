@@ -196,7 +196,7 @@ export class HostSync {
   /** Server batches, catch-up, partial loads and resets, in order. */
   private _chain: Promise<unknown> = Promise.resolve();
   private _chainDepth = 0;
-  private _repairSignal?: AbortSignal;
+  private _repair?: { signal?: AbortSignal; error?: unknown };
   readonly scopes = new ScopeSources({
     ready: () => this._deps.ready(),
     transport: key => this._deps.scopeTransport!(key),
@@ -632,10 +632,11 @@ export class HostSync {
   // -- transport events (wired by `SharedSyncbaseHost`) ---------------------------
 
   onServerBatch(batch: ServerBatch): void {
-    const signal = this._repairSignal;
+    const repair = this._repair;
+    const signal = repair?.signal;
     void this.enqueue(async () => {
       const host = await this._deps.ready();
-      if (signal?.aborted) return;
+      if (signal?.aborted || (repair && "error" in repair)) return;
       // A batch behind a gap and the catch-up that fills it reach the tabs as one change: the
       // catch-up applied the missed events and then the batch its own, and a view showed both
       // steps (`sync loop, regression seed 1745688979`).
@@ -652,12 +653,16 @@ export class HostSync {
         host.endReplace();
         this._deps.flushLive();
       }
-    }).catch((err: unknown) => { if (!signal?.aborted) this.fail(err); });
+    }).catch((err: unknown) => {
+      if (signal?.aborted) return;
+      if (repair) repair.error = err;
+      this.fail(err);
+    });
   }
 
   onConnectionState(state: ConnectionState): void {
     this._connection = state;
-    if (state === "connected") this._repairSignal = undefined;
+    if (state === "connected") this._repair = undefined;
     if (state !== "connected" && this._upstream.status === "online" && !this.wantsOnline()) this._upstream = { status: "idle" };
     this.pushStatus();
   }
@@ -895,7 +900,6 @@ export class HostSync {
     if (shrank) {
       purged = await this.enqueue(async () => {
         const n = host.purge(next);
-        if (Object.keys(host.partitionSeqs).length) host.setPartitionSeqs({});
         if (prev) this.scopes.parentsChanged(host);
         this._deps.flushLive();
         return n;
@@ -914,6 +918,11 @@ export class HostSync {
       host.setSyncGroups(this._groupsHeld);
       await this.enqueue(() => this.rebootstrap());
       if (this._upstream.status === "online") await this.reconnectUpstream();
+    } else if (shrank && Object.keys(host.partitionSeqs).length && this._upstream.status === "online" && this._deps.transport()?.repairsOnConnect) {
+      // Only the owner knows which partitions the remaining groups authorize.
+      // The new hello replaces the replica if a partition disappeared. Resetting
+      // every cursor here would replay old evictions over retained rows.
+      await this.reconnectUpstream();
     }
     this.pushStatus();
     return purged;
@@ -978,17 +987,25 @@ export class HostSync {
     this._connectedGroups = groups.join(",");
     await transport.connect({
       repair: async (target, signal) => {
-        this._repairSignal = signal;
-        if (this.hasProvisionalState()) await this.rollbackProvisional();
+        this._repair = { signal };
         await this.enqueue(async () => {
           signal?.throwIfAborted();
-          if (target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!))) {
+          if (this.hasProvisionalState()) {
+            // The transport owns retries and cancellation for this attempt.
+            await this.rebootstrap(signal);
+            await this.replayProvisional(host);
+          } else if (target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!))) {
             await this.rebootstrap(signal);
           }
           await this.catchUp(host, target, signal);
         });
       },
-      drained: async () => { await this._chain; },
+      drained: async signal => {
+        const repair = this._repair;
+        await this._chain;
+        signal?.throwIfAborted();
+        if (repair && "error" in repair) throw repair.error;
+      },
       clientId: p.clientId,
       userId: p.userId,
       syncGroups: groups,
@@ -1153,7 +1170,9 @@ export class HostSync {
           schemaVersion: p.schemaVersion,
         });
         signal?.throwIfAborted();
-        if (delta.rebootstrapRequired || (delta.rebootstrapPartitions?.length ?? 0) > 0 || (!hasPartitions && delta.headSeq < cursor)) {
+        // Legacy peers report the full authorized vector on HTTP catch-up.
+        const lostPartition = !through && delta.partitionSeqs && Object.keys(pSeqs).some(pid => !(pid in delta.partitionSeqs!));
+        if (lostPartition || delta.rebootstrapRequired || (delta.rebootstrapPartitions?.length ?? 0) > 0 || (!hasPartitions && delta.headSeq < cursor)) {
           await this.rebootstrap(signal);
           // The server's log is shorter than what was applied here: provisional events went with
           // it, so this host's writes in them are sent again.

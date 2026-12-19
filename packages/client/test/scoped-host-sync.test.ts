@@ -3,6 +3,23 @@ import { autorun } from "@syncbase/reactive";
 import { setup, Session, Message, key, row } from "./scoped-helpers.ts";
 import { memoryOpfs } from "./scripted-server.ts";
 import { encodeRows } from "../src/row-codec.ts";
+import type { SyncTransport } from "../src/transport.ts";
+
+test("detaching cancels the diagnostic HTTP probe after a failed scope upgrade", async () => {
+  const { socket, store, host } = await setup();
+  const upstream: SyncTransport = socket;
+  const started = Promise.withResolvers<AbortSignal>();
+  upstream.connect = async () => { throw new Error("upgrade failed"); };
+  upstream.fetchDelta = async (_, __, options) => {
+    const signal = options!.signal!;
+    started.resolve(signal);
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  };
+  store.attachScope(key);
+  const signal = await started.promise;
+  host.host.dispose();
+  expect(signal.aborted).toBeTrue();
+});
 
 test("crash after cursor removal reopens cold and replaces still-present rows", async () => {
   const root = memoryOpfs();

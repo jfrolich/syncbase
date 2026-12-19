@@ -83,6 +83,7 @@ export interface WorkspaceFanoutOptions {
     updateAcl?(acl: ScopeAcl): void;
   };
   streamCoalescing?: StreamCoalescingOptions;
+  maxMutationsPerBatch?: number;
   /**
    * Optional adaptive linger window (ms) under sustained load:
    * - When idle, the first write still flushes immediately (0 ms added latency).
@@ -164,6 +165,11 @@ class StreamPatchCoalescer {
     const ids = [...new Set([mutation.clientEventId, ...mutation.coalescedClientEventIds ?? []])];
     const fields = Object.keys(op.fields).sort();
     const key = JSON.stringify([op.model, op.id, write.userId, write.syncGroups, write.clientSchemaVersion, fields]);
+    for (const [other, pending] of this.buckets) {
+      const prior = pending.write.mutations[0]!.op;
+      if (other !== key && prior.op === "patch" && prior.model === op.model && prior.id === op.id &&
+          fields.some(field => Object.hasOwn(prior.fields, field))) this.drain(other);
+    }
     let bucket = this.buckets.get(key);
     let streamId: number | undefined;
     const approved = new Map<string, string>();
@@ -270,6 +276,7 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _sockets = new Set<HibernatableWebSocket>();
   private readonly _adaptiveLingerMs: number;
   private readonly _maxBatchMutations: number;
+  private readonly streamBatchLimit: number;
   private readonly _hotTailMaxEvents: number;
   private readonly _relayCrdtImmediately: boolean;
   private readonly _schemaVersion: number;
@@ -333,6 +340,7 @@ export class WorkspaceFanout implements FanoutTarget {
     this._sequencer = sequencer;
     this._adaptiveLingerMs = Math.max(0, options?.adaptiveLingerMs ?? 0);
     this._maxBatchMutations = Math.max(1, options?.maxBatchMutations ?? 500);
+    this.streamBatchLimit = Math.max(0, options?.maxMutationsPerBatch ?? 500);
     this._hotTailMaxEvents = Math.max(0, options?.hotTailMaxEvents ?? 2000);
     this._relayCrdtImmediately = options?.crdtCoalescing?.relayPeersImmediately ?? true;
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
@@ -397,11 +405,22 @@ export class WorkspaceFanout implements FanoutTarget {
     });
   }
 
+  private streamOverflow(mutations: PendingMutation[]) {
+    return mutations.slice(this.streamBatchLimit).flatMap(m =>
+      [...new Set([m.clientEventId, ...m.coalescedClientEventIds ?? []])].map(clientEventId =>
+        ({ clientEventId, reason: `batch limit exceeded (max ${this.streamBatchLimit})` })));
+  }
+
   /**
    * Submit mutations from an HTTP endpoint (`/sync/mutate`) through this Fan-out DO's
    * cross-user coalescing write queue so HTTP writes benefit from batching too.
    */
   submitMutations(params: CommitBatchEntry): Promise<ServerBatch> {
+    if (this.stream && params.mutations.length > this.streamBatchLimit) {
+      const rejected = this.streamOverflow(params.mutations);
+      return this.submitMutations({ ...params, mutations: params.mutations.slice(0, this.streamBatchLimit) })
+        .then(batch => ({ ...batch, rejected: [...batch.rejected, ...rejected] }));
+    }
     if (this.stream && params.mutations.length > 1) {
       return Promise.all(params.mutations.map(m => this.submitMutations({ ...params, mutations: [m] }))).then(parts => ({
         ...parts.at(-1)!, events: [...new Map(parts.flatMap(p => p.events).map(e => [e.seq, e])).values()],
@@ -593,7 +612,12 @@ export class WorkspaceFanout implements FanoutTarget {
 
       const stream = this.stream;
       if (stream) {
-        await Promise.all(normalized.map(mut => stream.enqueue({ socket: ws, userId: att.userId,
+        const rejected = this.streamOverflow(normalized);
+        if (rejected.length) {
+          const reply = { type: "delta", batch: { headSeq: 0, events: [], rejected } };
+          ws.send(att.binary ? encodeWire(reply) : JSON.stringify(reply));
+        }
+        await Promise.all(normalized.slice(0, this.streamBatchLimit).map(mut => stream.enqueue({ socket: ws, userId: att.userId,
           syncGroups: att.syncGroups, mutations: [mut], clientSchemaVersion: att.schemaVersion }, att.clientId)));
         return;
       }
@@ -703,6 +727,12 @@ export class WorkspaceFanout implements FanoutTarget {
       return;
     }
     await this.recordHotTail(batch);
+    const touchedPids = new Set(Object.keys(batch.partitionSeqs ?? {}));
+    if (batch.partitionId) touchedPids.add(batch.partitionId);
+    const isPartitioned = Boolean(batch.partitionId || batch.partitionSeqs);
+    const boundary = Math.max(batch.prevSeq ?? 0, this._hotStreams.get("")?.repairThrough ?? 0);
+    const boundaries = [...touchedPids].map(pid => [pid,
+      Math.max(batch.prevPartitionSeqs?.[pid] ?? 0, this._hotStreams.get(pid)?.repairThrough ?? 0)] as const);
 
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
@@ -734,24 +764,17 @@ export class WorkspaceFanout implements FanoutTarget {
       }
       // A shard may miss a visible commit and then receive only filtered events.
       // Deliver the gap on the first one: the bus won't repeat its prevSeq.
-      const missing = (batch.prevSeq ?? 0) > (att.lastSentSeq ?? 0) ||
-        (batch.prevPartitionSeqs && Object.entries(batch.prevPartitionSeqs).some(
-          ([pid, prev]) => prev > (att.lastSentPartitionSeqs?.[pid] ?? 0)));
+      const missing = isPartitioned
+        ? boundaries.some(([pid, prev]) => prev > (att.lastSentPartitionSeqs?.[pid] ?? 0))
+        : boundary > (att.lastSentSeq ?? 0);
       if (matching.length || evictedKeys.length || missing) {
-        const isPartitioned = Boolean(batch.partitionId || batch.partitionSeqs);
         let prevPartitionSeqs: PartitionCursorMap | undefined;
         if (isPartitioned) {
           const prevMap = att.lastSentPartitionSeqs ?? {};
           const nextMap = { ...prevMap };
           prevPartitionSeqs = {};
-          const touchedPids = new Set<string>();
-          if (batch.partitionId) touchedPids.add(batch.partitionId);
-          if (batch.partitionSeqs) {
-            for (const pid of Object.keys(batch.partitionSeqs)) touchedPids.add(pid);
-          }
-          for (const pid of touchedPids) {
-            prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, batch.prevPartitionSeqs?.[pid] ?? 0,
-              this._hotStreams.get(pid)?.repairThrough ?? 0);
+          for (const [pid, prev] of boundaries) {
+            prevPartitionSeqs[pid] = Math.max(prevMap[pid] ?? 0, prev);
             const nextSeq = batch.partitionSeqs?.[pid] ?? batch.headSeq;
             nextMap[pid] = Math.max(nextMap[pid] ?? 0, nextSeq);
           }
@@ -759,7 +782,7 @@ export class WorkspaceFanout implements FanoutTarget {
         }
 
         // `batch.prevSeq`: the sender knows the stream skipped events before this batch.
-        const prevSeq = Math.max(att.lastSentSeq ?? 0, batch.prevSeq ?? 0, this._hotStreams.get("")?.repairThrough ?? 0);
+        const prevSeq = Math.max(att.lastSentSeq ?? 0, boundary);
         att.lastSentSeq = Math.max(prevSeq, batch.headSeq);
         this.writeAttachment(ws, att);
 
@@ -1052,7 +1075,8 @@ export class WorkspaceFanout implements FanoutTarget {
       this._hotRowMirrorWarm = false;
       return;
     }
-    if (this._hotTailMaxEvents > 0) {
+    // Even a disabled mirror needs a contiguous live boundary for gap detection.
+    {
       const grouped = new Map<string, CommittedEvent[]>();
       for (const ev of batch.events) {
         const pid = ev.partitionId ?? batch.partitionId ?? "";
@@ -1064,6 +1088,9 @@ export class WorkspaceFanout implements FanoutTarget {
         list.push(ev);
       }
 
+      for (const pid of Object.keys(batch.partitionSeqs ?? {})) {
+        if (!grouped.has(pid)) grouped.set(pid, []);
+      }
       if (grouped.size === 0 && batch.headSeq > 0) {
         const pid = batch.partitionId ?? "";
         grouped.set(pid, []);
@@ -1072,10 +1099,11 @@ export class WorkspaceFanout implements FanoutTarget {
       for (const [pid, events] of grouped) {
         let stream = this._hotStreams.get(pid);
         if (!stream) {
-          const minEvSeq = events.length > 0 ? events[0]!.seq : batch.headSeq;
+          const start = Math.max(0, (events[0]?.seq ?? 1) - 1);
           stream = {
-            coveredFromSeq: Math.max(0, minEvSeq - 1),
-            headSeq: Math.max(0, minEvSeq - 1),
+            coveredFromSeq: start,
+            headSeq: start,
+            repairThrough: start || undefined,
             events: [],
           };
           this._hotStreams.set(pid, stream);
@@ -1263,11 +1291,16 @@ export class WorkspaceFanout implements FanoutTarget {
             }
           }
         } catch (err) {
+          const failed = new Set<HibernatableWebSocket>();
           for (const item of pending) {
             item.httpWaiter?.reject(err);
             for (const waiter of item.streamWaiters ?? []) waiter.reject(err);
+            if (item.socket) failed.add(item.socket);
+            for (const socket of item.ownersByEventId?.values() ?? []) failed.add(socket);
           }
-          throw err;
+          for (const socket of failed) {
+            try { socket.close(1012, "commit failed"); } catch { /* disconnected */ }
+          }
         }
       }
     } finally {

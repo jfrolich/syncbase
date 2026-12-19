@@ -54,6 +54,19 @@ test("emit-only commands acknowledge with no cursor, and conflicts and byte limi
   expect(upgraded.durableSeq).toBe(0);
 });
 
+test("claim and dead-letter diagnostics stay inside the serialized snapshot cap", async () => {
+  const sql = bunSqlite();
+  const { handler, contexts } = hold();
+  const seq = local([handler], { maxOutboxSnapshotBytes: 510 }, sql);
+  const size = () => sql.exec<{ bytes: number }>("SELECT length(CAST(json AS BLOB)) + 2 AS bytes FROM sb_outbox").toArray()[0]!.bytes;
+  expect((await seq.commitBatch(send("start", [emit("1")]))).rejected).toBeEmpty();
+  await seq.outboxRunner.wake();
+  expect(size()).toBeLessThanOrEqual(510);
+  await contexts[0]!.deadLetter('"\n🦆'.repeat(200));
+  expect((await list(seq))[0]?.status).toBe("dead");
+  expect(size()).toBeLessThanOrEqual(510);
+});
+
 test("lost terminal response replays before lease checks; trimming removes exactly that job's receipts", async () => {
   const sql = bunSqlite();
   const { contexts, handler } = hold();
@@ -221,6 +234,31 @@ for (const mode of ["epoch", "follower"]) test(`${mode}: each private transition
     expect(published).toHaveLength(1);
     expect(published[0]).not.toHaveProperty("outboxOps");
   } finally { setSystemTime(); }
+});
+
+for (const mode of ["epoch", "follower"]) test(`${mode}: takeover reloads a private cut flushed and trimmed after reading the root`, async () => {
+  const store = new MemoryObjectStore(), prefix = "workspaces/ws";
+  const owner = (ownerEpoch: number, beforeRecover?: () => Promise<unknown>) => {
+    const walStore = mode === "epoch" ? new ObjectEpochWalStore(store, prefix) : new FollowerWalStore({ store, workspaceKey: prefix,
+      bundler: new NodeWalBundler({ store, nodeId: "owner", flushIntervalMs: null }), transport: new InMemoryFollowerTransport(), followerUrls: [] });
+    const recover = walStore.recover.bind(walStore);
+    walStore.recover = async (epoch, manifestEpoch, seq, cut) => {
+      if (beforeRecover && cut === 0) await beforeRecover();
+      return recover(epoch, manifestEpoch, seq, cut);
+    };
+    return new WorkspaceSequencer({ ...base, ownerEpoch, objectStore: store, walStore, outbox: { handlers: [], authorizeAdmin: admin } });
+  };
+  const first = owner(1);
+  await first.commitBatch(send("first", [emit("1")]));
+  const next = owner(2, () => first.flushL0ToR2());
+  await next.ensureInitialized();
+  expect(first.manifestV2?.flushedCommitPosition).toBe(1);
+  expect(next.commitPosition).toBe(1);
+  expect((await list(next)).map(j => j.id)).toEqual(["1"]);
+  await next.commitBatch(send("second", [emit("2")]));
+  expect(next.commitPosition).toBe(2);
+  await next.flushL0ToR2();
+  expect((await list(owner(3))).map(j => j.id).sort()).toEqual(["1", "2"]);
 });
 
 test("an interrupted private snapshot and a displaced upload never cover a newer heartbeat", async () => {
