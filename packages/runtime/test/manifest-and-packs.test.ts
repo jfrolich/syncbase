@@ -2,7 +2,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
 import type { CommittedEvent, RowKey, ServerBatch } from "@syncbase/client";
 import { subscriptionHash } from "@syncbase/client";
-import { WorkspaceFanout, PartitionedWorkspaceSequencer, syncGroupPartitionResolver } from "../src/index.ts";
+import { RustEngine, WorkspaceFanout, PartitionedWorkspaceSequencer, PartitionedEdgeSegmentReader, syncGroupPartitionResolver } from "../src/index.ts";
 import {
   DeltaFold,
   EdgeSegmentReader,
@@ -591,6 +591,55 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 
 describe("authorized page prefixes", () => {
   const groups = ["team:a"];
+  test("a SQLite handoff survives both partition orders across one-event pages", async () => {
+    const store = new MemoryObjectStore();
+    const a = v2Sequencer(store, bunSqlite(), { partitionId: "team:a" });
+    const b = v2Sequencer(store, bunSqlite(), { partitionId: "team:b" });
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a : b });
+    await b.commitBatch(entry("source", [put("x", { title: "old" }, ["team:b"])]));
+    await router.moveRowPartition({ userId: "u", syncGroups: ALL_GROUPS, model: "Issue", id: "x", fromPartition: "team:b", toPartition: "team:a", newSyncGroups: groups });
+    await a.commitBatch(entry("edit", [patch("x", { title: "new" })]));
+    for (const order of [ALL_GROUPS, [...ALL_GROUPS].reverse()]) {
+      const client = new RustEngine(await loadSyncbaseWasm(), schema);
+      const seen: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const page = await router.readDelta(0, order, { partitionSeqs: client.partitionSeqs(), limit: 1 });
+        seen.push(page.events[0]!.seq);
+        await client.applyServerBatch(page);
+      }
+      expect(seen).toEqual(order[0] === "team:a" ? [3, 4, 1, 2] : [1, 2, 3, 4]);
+      expect(client.get("Issue", "x")).toMatchObject({ partition: "team:a", fields: { title: { value: "new", seq: 4 } }, deletedAt: null });
+    }
+  });
+
+  test("partitioned evictions keep the leaving event's position through fanout, SQLite and packs", async () => {
+    const store = new MemoryObjectStore();
+    const partitionId = "team:a";
+    const seq = v2Sequencer(store, bunSqlite(), { partitionId });
+    const mirror = new WorkspaceFanout({}, seq);
+    const frames: Array<{ batch: ServerBatch }> = [];
+    let attachment: unknown;
+    const socket = { send: (data: unknown) => frames.push(JSON.parse(String(data))), close() {},
+      serializeAttachment(a: unknown) { attachment = a; }, deserializeAttachment: () => attachment };
+    mirror.acceptClient(socket, { clientId: "c", userId: "u", syncGroups: ALL_GROUPS, subscriptions: [] });
+    await mirror.onWebSocketMessage(socket, JSON.stringify({ type: "hello", syncGroups: groups }));
+    const batch = await seq.commitBatch(entry("history", [put("x", {}, groups), patch("x", { title: "hidden" }, ["team:b"]), put("y", {}, groups)]));
+    await mirror.broadcastDelta(batch, {});
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => seq });
+    const options = { partitionSeqs: { [partitionId]: 0 } };
+    const pages = [frames.at(-1)!.batch, mirror.readDelta(0, groups, options).batch!, await router.readDelta(0, groups, options)];
+    await seq.flushL0ToR2();
+    pages.push(await new PartitionedEdgeSegmentReader(store, codec).readDeltaFromPacks("ws", partitionId, 0, groups, { factor: Infinity }));
+    for (const page of pages) {
+      expect(page.headSeq).toBe(3);
+      expect(page.evictedKeys).toEqual([{ model: "Issue", id: "x", partitionId, seq: 2 }]);
+      const replica = new RustEngine(await loadSyncbaseWasm(), schema);
+      await replica.applyServerBatch(page);
+      expect(replica.get("Issue", "x")).toBeNull();
+      expect(replica.get("Issue", "y")).not.toBeNull();
+    }
+  });
+
   test("live disconnect, SQLite restart, mirror, partition and pack pages agree on secondary evictions", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();

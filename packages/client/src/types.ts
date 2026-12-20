@@ -237,8 +237,8 @@ export interface ServerBatch {
   rebootstrapRequired?: boolean;
   /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
   hasMore?: boolean;
-  /** Row keys that moved out of the caller's syncGroups during this delta range and must be evicted locally. */
-  evictedKeys?: RowKey[];
+  /** A partitioned eviction carries its own source and event clock, independent of the page head. */
+  evictedKeys?: Array<RowKey & { partitionId?: string; seq?: number }>;
   /** Already-committed clientEventIds acknowledged on idempotent retry so clients can drain pending queues. */
   ackedClientEventIds?: string[];
   /**

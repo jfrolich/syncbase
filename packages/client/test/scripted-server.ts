@@ -233,6 +233,7 @@ export class ScriptedServer {
     // Engine state: the row ends up live (as the destination put leaves it).
     const delEv = this.commitIn(from, del, false);
     this.rowPartition.set(k, to);
+    this.partitionSeqs[to] = Math.max(this.partitionSeqs[to]!, delEv.seq);
     const putEv = this.commitIn(to, put, true);
     const order = destFirst ? [putEv, delEv] : [delEv, putEv];
     // The two partitions' streams are independent: two batches, in either order.
@@ -309,7 +310,7 @@ export class ScriptedServer {
       const behind = this.partitions.filter((p) => (cursors[p] ?? 0) < this.trimmedBelow && (cursors[p] ?? 0) < this.partitionSeqs[p]!);
       if (behind.length > 0) return { events: [], rejected: [], headSeq: 0, rebootstrapRequired: true, rebootstrapPartitions: behind };
       const events: CommittedEvent[] = [];
-      const evicted: RowKey[] = [];
+      const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
       const next: PartitionCursorMap = { ...cursors };
       for (const ev of this.log) {
         if (!ev.partitionId || ev.seq <= (cursors[ev.partitionId] ?? 0)) continue;
@@ -317,7 +318,7 @@ export class ScriptedServer {
         next[ev.partitionId] = ev.seq;
         const shown = shownTo(ev, allowed);
         if (shown) events.push(shown);
-        if (!visibleTo(ev.groups, allowed) && visibleTo(ev.before, allowed)) evicted.push(ev.key);
+        if (!visibleTo(ev.groups, allowed) && visibleTo(ev.before, allowed)) evicted.push({ ...ev.key, partitionId: ev.partitionId, seq: ev.seq });
       }
       const more = this.log.some((ev) => ev.partitionId && ev.seq > (next[ev.partitionId] ?? 0));
       for (const p of this.partitions) if (!more) next[p] = this.partitionSeqs[p]!;
@@ -585,7 +586,7 @@ export class ScriptedTransport implements SyncTransport {
     if (!this.connected) return null;
     const allowed = new Set(this.groups);
     const events: CommittedEvent[] = [];
-    const evicted: RowKey[] = [];
+    const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
     const touched = new Set<string>();
     let last = 0;
     for (const ev of evs) {
@@ -596,7 +597,7 @@ export class ScriptedTransport implements SyncTransport {
       if (!shown && !wasVisible) continue;
       if (ev.partitionId) touched.add(ev.partitionId);
       last = Math.max(last, ev.seq);
-      if (!visible && wasVisible) evicted.push(ev.key);
+      if (!visible && wasVisible) evicted.push(ev.partitionId ? { ...ev.key, partitionId: ev.partitionId, seq: ev.seq } : ev.key);
       if (shown) events.push(shown);
     }
     if (events.length === 0 && evicted.length === 0) return null;

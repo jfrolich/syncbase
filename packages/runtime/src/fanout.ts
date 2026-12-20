@@ -26,6 +26,7 @@ import {
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
 import type { RequestResult } from "./commit-pipeline.ts";
 import { DeltaFold } from "./pack.ts";
+import { resolveEffectiveGroups } from "./sync-groups.ts";
 import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
 export interface SocketAttachment {
@@ -308,6 +309,7 @@ export class WorkspaceFanout implements FanoutTarget {
     let msg:
       | {
           type: "hello";
+          syncGroups?: string[];
           capabilities?: string[];
           ackId?: number;
           subscriptions?: number[];
@@ -357,6 +359,14 @@ export class WorkspaceFanout implements FanoutTarget {
         att.subscriptions = clean;
       }
       if (msg.type === "hello") {
+        if (msg.syncGroups !== undefined) {
+          if (!Array.isArray(msg.syncGroups) || msg.syncGroups.some(g => typeof g !== "string")) {
+            ws.close(1008, "invalid sync groups");
+            return;
+          }
+          att.syncGroups = resolveEffectiveGroups(att.allSyncGroups ? msg.syncGroups : att.syncGroups, msg.syncGroups);
+          att.allSyncGroups = false;
+        }
         att.streamRelay = msg.capabilities?.includes("stream_relay");
         if (typeof msg.lastSeq === "number" && Number.isFinite(msg.lastSeq)) {
           att.lastSentSeq = msg.lastSeq;
@@ -584,9 +594,9 @@ export class WorkspaceFanout implements FanoutTarget {
           fold.push(eviction ? { ...ev, removedSyncGroups: eviction.removedFromGroups } : ev);
         } else fold.push(ev);
       }
-      for (const fold of folds.values()) {
+      for (const [pid, fold] of folds) {
         matching.push(...fold.events);
-        evictedKeys.push(...fold.evictedKeys);
+        evictedKeys.push(...fold.evictions(pid));
       }
       // A shard may miss a visible commit and then receive only filtered events.
       // Deliver the gap on the first one: the bus won't repeat its prevSeq.
@@ -820,7 +830,7 @@ export class WorkspaceFanout implements FanoutTarget {
       }
       if (fold.legacy) return { hit: false };
       events.push(...fold.events);
-      evictedKeys.push(...fold.evictedKeys);
+      evictedKeys.push(...fold.evictions(pid));
       headSeq = fold.lastSeq;
       if (partitionSeqs) partitionSeqs[pid] = headSeq;
       if (headSeq < stream.headSeq) { hasMore = true; break; }

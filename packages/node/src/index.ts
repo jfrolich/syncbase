@@ -31,6 +31,8 @@ import {
   EdgeSegmentReader,
   readInstantBootstrap,
   deltaOptions,
+  requestedSyncGroups,
+  resolveEffectiveGroups,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -588,9 +590,10 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           return env.upgraded ? undefined : result;
         }
 
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, requestedSyncGroups(url));
         if (url.pathname === "/sync/ws") {
           const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
-          if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups: auth.syncGroups, clientId } })) {
+          if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups, clientId } })) {
             return undefined;
           }
           return new Response("Upgrade failed", { status: 400 });
@@ -603,10 +606,10 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
               reader,
               workspaceId: options.workspaceId,
               schema,
-              syncGroups: auth.syncGroups,
+              syncGroups,
               tail: (m) => sequencer.readTail(m),
               fallback: async () => {
-                const boot = await reader.readBootstrap(options.workspaceId, auth.syncGroups, sequencer.readHotRows(auth.syncGroups));
+                const boot = await reader.readBootstrap(options.workspaceId, syncGroups, sequencer.readHotRows(syncGroups));
                 return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
               },
             }),
@@ -616,7 +619,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         if (url.pathname === "/sync/delta") {
           const options = deltaOptions(url);
           if (!options) return new Response("Invalid delta options", { status: 400 });
-          return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), auth.syncGroups, options));
+          return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), syncGroups, options));
         }
 
         if (url.pathname === "/api/compact" && req.method === "POST") {

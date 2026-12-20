@@ -228,8 +228,10 @@ export class HostSync {
   private _syncing: HostSyncStatus["syncing"] = null;
   private _error: string | null = null;
   private _upgradeRequired: UpgradeRequiredInfo | null = null;
-  /** Slices loaded, by key: the tabs that keep them (a restored slice has none until a tab loads it). */
-  private readonly _slices = new Map<string, { slice: SliceKey; tabs: Set<string> }>();
+  /** Tab intent survives a failed replacement. Only loaded slices go to disk. */
+  private readonly _desiredSlices = new Map<string, { slice: SliceKey; tabs: Set<string> }>();
+  private readonly _slices = new Map<string, SliceKey>();
+  private _readEpoch = 0;
   /**
    * Slices the replica holds only a part of (RFC 0004 section 6.8, "windows"): the rows the
    * server's answers to queries of them named. Subscribed like a loaded slice, so the rows the
@@ -320,7 +322,8 @@ export class HostSync {
     return this._connection;
   }
 
-  get authEpoch(): number { return this._authEpoch; }
+  private get authEpoch(): number { return this._authEpoch; }
+  get readEpoch(): number { return this._readEpoch; }
 
   /** HTTP requests can also run offline. When live, a socket loss must release the queue. */
   fetchSignal(parent = this._socketSignal?.aborted ? undefined : this._socketSignal): AbortSignal {
@@ -373,7 +376,10 @@ export class HostSync {
     this.scopes.releaseTab(tabId);
     if (!this._tabs.delete(tabId)) return;
     if (!this.wantsOnline()) this.scopes.stop();
-    for (const s of this._slices.values()) s.tabs.delete(tabId);
+    for (const [key, s] of this._desiredSlices) {
+      s.tabs.delete(tabId);
+      if (!s.tabs.size) this._desiredSlices.delete(key);
+    }
     this.maybeGoIdle();
   }
 
@@ -408,20 +414,19 @@ export class HostSync {
     const todo: SliceKey[] = [];
     for (const s of slices) {
       const key = sliceKey(s);
-      const loaded = this._slices.get(key);
-      if (loaded) {
-        loaded.tabs.add(tabId);
-        continue;
-      }
+      const desired = this._desiredSlices.get(key);
+      if (desired) desired.tabs.add(tabId);
+      else this._desiredSlices.set(key, { slice: s, tabs: new Set([tabId]) });
+      if (this._slices.has(key)) continue;
       const inFlight = this._partialLoads.get(key);
       if (inFlight) {
-        waits.push(inFlight.then(() => void this._slices.get(key)?.tabs.add(tabId)));
+        waits.push(inFlight);
         continue;
       }
       todo.push(s);
     }
     if (todo.length > 0) {
-      const p = this.fetchSlices(todo, new Set([tabId]));
+      const p = this.fetchSlices(host, todo);
       for (const s of todo) {
         const key = sliceKey(s);
         const tracked = p.finally(() => this._partialLoads.delete(key));
@@ -440,10 +445,11 @@ export class HostSync {
     let changed = false;
     const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
     for (const s of slices) {
-      const e = this._slices.get(sliceKey(s));
+      const e = this._desiredSlices.get(sliceKey(s));
       const window = this._windows.has(sliceKey(s));
-      if (!e && !window) continue;
       e?.tabs.delete(tabId);
+      if (!e?.tabs.size) this._desiredSlices.delete(sliceKey(s));
+      if (!this._slices.has(sliceKey(s)) && !window) continue;
       // A slice a tab's live query binds stays: no mounted view loses its rows (section 6.8).
       if ((e?.tabs.size ?? 0) === 0 && !this._deps.sliceBound?.(s)) {
         this._slices.delete(sliceKey(s));
@@ -506,9 +512,9 @@ export class HostSync {
   async hydrateAnswer(epoch: number, rows: Array<{ key: RowKey; row: RowState }>, headSeq: number, counts?: string): Promise<void> {
     const host = await this._deps.ready();
     await this.enqueue(async () => {
-      if (epoch !== this.authEpoch) return;
+      if (epoch !== this.readEpoch) return;
       if (counts !== undefined) await this.fetchPendingBases(host, counts);
-      if (epoch !== this.authEpoch) return;
+      if (epoch !== this.readEpoch) return;
       const partitioned = Object.keys(host.partitionSeqs).length > 0;
       const synced = (this._bootstrapped || this.replicaRestored(host)) && Boolean(this._deps.transport()?.fetchDelta);
       const head = host.workspaceCursor;
@@ -518,7 +524,7 @@ export class HostSync {
       if (behind) host.beginReplace();
       try {
         if (behind) await this.catchUp(host);
-        if (epoch !== this.authEpoch) return;
+        if (epoch !== this.readEpoch) return;
         // In parts of a bootstrap chunk, as a slice (one ingest).
         const bytes: Uint8Array[] = [];
         for (let i = 0; i < rows.length; i += this._chunk) bytes.push(encodeRows(rows.slice(i, i + this._chunk)));
@@ -588,7 +594,7 @@ export class HostSync {
   windowIsWhole(host: OpfsWorkerHost, slice: SliceKey): void {
     const key = sliceKey(slice);
     if (!this._windows.delete(key) || this._slices.has(key)) return;
-    this._slices.set(key, { slice: { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue }, tabs: new Set() });
+    this._slices.set(key, { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue });
     this.saveSlices(host);
   }
 
@@ -636,7 +642,7 @@ export class HostSync {
 
   /** Slices loaded (any tab's, and restored ones). */
   slices(): SliceKey[] {
-    return [...this._slices.values()].map((s) => s.slice);
+    return [...this._slices.values()];
   }
 
   /** Replace the confirmed state with a fresh bootstrap (`store.performRebootstrap()`). */
@@ -848,7 +854,7 @@ export class HostSync {
     for (const s of JSON.parse(host.slicesJson || "[]") as SavedSlice[]) {
       const slice = { model: s.model, indexName: s.indexName, keyValue: s.keyValue };
       if (s.window) this._windows.set(sliceKey(s), { slice, facts: new Map(Object.entries(s.facts ?? {})) });
-      else this._slices.set(sliceKey(s), { slice, tabs: new Set() });
+      else this._slices.set(sliceKey(s), slice);
     }
   }
 
@@ -866,7 +872,7 @@ export class HostSync {
   private sliceHashes(host: OpfsWorkerHost): number[] {
     const hashes = new Set<number>(this._deps.subscriptions());
     for (const m of this.instantModels(host)) hashes.add(modelSubscriptionHash(m));
-    for (const s of this._slices.values()) hashes.add(subscriptionHash(s.slice.model, s.slice.indexName, s.slice.keyValue));
+    for (const s of this._slices.values()) hashes.add(subscriptionHash(s.model, s.indexName, s.keyValue));
     for (const s of this._fetching.values()) hashes.add(subscriptionHash(s.slice.model, s.slice.indexName, s.slice.keyValue));
     for (const { slice } of this._windows.values()) hashes.add(subscriptionHash(slice.model, slice.indexName, slice.keyValue));
     return [...hashes].sort((a, b) => a - b);
@@ -911,6 +917,7 @@ export class HostSync {
     // Invalidate reads before yielding. Even a superseded transition must run
     // its purge: the successor only knows which groups it removed itself.
     const epoch = ++this._authEpoch;
+    this._readEpoch++;
     this._auth.abort();
     this._auth = new AbortController();
     if (this._requestedGroups) {
@@ -921,7 +928,7 @@ export class HostSync {
     const purged = await this.enqueue(async () => {
       const host = await this._deps.ready();
       const held = this._heldGroups ?? (this.replicaRestored(host) ? host.syncGroups : null);
-      this._heldGroups = held ? held.filter(g => next.includes(g)) : next;
+      this._heldGroups = held?.filter(g => next.includes(g)) ?? [];
       host.setSyncGroups(this._heldGroups);
       this._basesAsked.clear();
       if (!revoking || (prev && prev.every(g => next.includes(g)))) return 0;
@@ -931,6 +938,11 @@ export class HostSync {
       for (const w of this._windows.values()) w.facts.clear();
       this.saveSlices(host);
       this._deps.batchApplied?.(null);
+      if (this.hasProvisionalState()) {
+        await this.rebootstrap(this._auth.signal);
+        await this.replayProvisional(host);
+      }
+      await host.flushL0(true);
       return n;
     });
     if (epoch !== this.authEpoch) return purged;
@@ -1028,6 +1040,7 @@ export class HostSync {
           } else if (target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!))) {
             await this.rebootstrap(signal);
           }
+          await this.reconcileSlices(host, signal);
           await this.catchUp(host, target, signal);
         });
       },
@@ -1080,6 +1093,7 @@ export class HostSync {
     // rows are fetched again with it (`sync loop, regression seed 1981513777`).
     else if (!hasCursor && (this._slices.size > 0 || host.workspaceCursor > 0 || Object.keys(host.partitionSeqs).length)) await this.rebootstrap(signal);
     else if (!hasCursor) await this.bootstrap(host, signal);
+    await this.reconcileSlices(host, signal);
     signal.throwIfAborted();
     this._bootstrapped = true;
     host.markSynced();
@@ -1181,7 +1195,7 @@ export class HostSync {
    */
   private async catchUp(host: OpfsWorkerHost, through?: import("./types.ts").SyncHead, signal?: AbortSignal): Promise<void> {
     const transport = this._deps.transport();
-    if (!transport?.fetchDelta) return;
+    if (!transport?.fetchDelta && !through) return;
     const p = this.defaultParams();
     const authorization = this._auth.signal;
     const prev = this._syncing;
@@ -1191,9 +1205,11 @@ export class HostSync {
       const reached = () => through && (through.partitionSeqs
         ? Object.entries(through.partitionSeqs).every(([pid, seq]) => (host.partitionSeqs[pid] ?? 0) >= seq)
         : host.workspaceCursor >= through.headSeq);
+      let replaced = false;
       while (!reached()) {
         signal?.throwIfAborted();
         authorization.throwIfAborted();
+        if (!transport?.fetchDelta) throw new Error("cannot repair hello target without delta reads");
         const cursor = host.workspaceCursor;
         const pSeqs = { ...host.partitionSeqs };
         const hasPartitions = !!through?.partitionSeqs || Object.keys(pSeqs).length > 0;
@@ -1208,22 +1224,27 @@ export class HostSync {
         // Legacy peers report the full authorized vector on HTTP catch-up.
         const lostPartition = !through && delta.partitionSeqs && Object.keys(pSeqs).some(pid => !(pid in delta.partitionSeqs!));
         if (lostPartition || delta.rebootstrapRequired || (delta.rebootstrapPartitions?.length ?? 0) > 0 || (!hasPartitions && delta.headSeq < cursor)) {
+          if (replaced) throw new Error("repeated snapshot behind hello target");
+          replaced = true;
           await this.rebootstrap(signal);
           // The server's log is shorter than what was applied here: provisional events went with
           // it, so this host's writes in them are sent again.
           await this.replayProvisional(host);
-          return;
+          if (!through) return;
+        } else {
+          const progress = delta.partitionSeqs
+            ? Object.entries(delta.partitionSeqs).some(([pid, n]) => n > (pSeqs[pid] ?? 0))
+            : delta.headSeq > cursor;
+          if (progress || delta.events.length || delta.evictedKeys?.length || delta.rejected.length) await this.applyBatch(host, delta, undefined, signal);
+          if (this._syncing) this._syncing = { ...this._syncing, rows: this._syncing.rows + delta.events.length };
+          if (!through && !delta.hasMore) return;
         }
-        const progress = delta.partitionSeqs
-          ? Object.entries(delta.partitionSeqs).some(([pid, n]) => n > (pSeqs[pid] ?? 0))
-          : delta.headSeq > cursor;
-        if (delta.hasMore && !progress) throw new Error("delta made no cursor progress");
-        if (progress || delta.events.length || delta.evictedKeys?.length || delta.rejected.length) await this.applyBatch(host, delta, undefined, signal);
-        if (this._syncing) this._syncing = { ...this._syncing, rows: this._syncing.rows + delta.events.length };
-        if (!delta.hasMore) {
-          if (through && !reached()) throw new Error("delta did not cover hello target");
-          break;
-        }
+        // A page, like a snapshot, must advance a cursor still below its target.
+        const advanced = hasPartitions || delta.partitionSeqs
+          ? Object.entries(through?.partitionSeqs ?? host.partitionSeqs).some(([pid, end]) =>
+              Math.min(end, host.partitionSeqs[pid] ?? 0) > (pSeqs[pid] ?? 0))
+          : host.workspaceCursor > cursor;
+        if (!advanced) throw new Error("delta made no cursor progress");
       }
     } finally {
       this._syncing = prev;
@@ -1250,12 +1271,11 @@ export class HostSync {
       const request = this.fetchSignal(signal);
       const boot = await transport.fetchBootstrap(groups, p.schemaVersion, request);
       request.throwIfAborted();
-      const slices = [...this._slices.values()];
+      const slices = this.slices();
       // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
       // with the clear: they are not loaded any more). Live queries of every cleared slice are
       // held with what they show until their slice is back, so the update that ends the
       // replace does not show them without it.
-      const keep = slices.filter((s) => s.tabs.size > 0);
       // The rows of windows went as well: queries of them are held, and asked of the server again.
       const windows = [...this._windows.values()].map((w) => w.slice);
       this._basesAsked.clear();
@@ -1263,12 +1283,12 @@ export class HostSync {
       try {
         this.scopes.stop();
         await this.write(() => host.clearOpfs(true));
+        this._readEpoch++;
         this._slices.clear();
         this._windows.clear();
-        const kept = new Set(keep.map((s) => sliceKey(s.slice)));
         this._deps.slicesDropped?.(
-          [...slices.map((s) => s.slice), ...windows],
-          new Set([...slices.map((s) => sliceKey(s.slice)).filter((k) => !kept.has(k)), ...windows.map(sliceKey)]),
+          [...slices, ...windows],
+          new Set([...slices.map(sliceKey).filter(k => !this._desiredSlices.has(k)), ...windows.map(sliceKey)]),
           true,
         );
         await this.ingestBootstrap(host, boot, false);
@@ -1277,17 +1297,7 @@ export class HostSync {
         host.endReplace();
         this._deps.flushLive();
       }
-      if (keep.length > 0) {
-        const byTabs = new Map<string, { tabs: Set<string>; slices: SliceKey[] }>();
-        for (const s of keep) {
-          const k = [...s.tabs].sort().join(",");
-          let g = byTabs.get(k);
-          if (!g) byTabs.set(k, (g = { tabs: s.tabs, slices: [] }));
-          g.slices.push(s.slice);
-        }
-        for (const g of byTabs.values()) await this.fetchSlicesNow(host, g.slices, g.tabs, true, signal);
-        this._deps.slicesReady?.(keep.map((s) => s.slice));
-      }
+      await this.reconcileSlices(host, signal);
       this.saveSlices(host);
       // Restored slices no tab keeps went with the clear.
       await this.syncSubscriptions();
@@ -1320,25 +1330,18 @@ export class HostSync {
     const { batchJson, advance } = this.engineBatch(host, b, scope);
     // A batch is one change for the tabs: its evictions (rows it moved out of the groups) land
     // in the same live update as its events.
-    const covered = b.partitionSeqs ? Object.entries(b.partitionSeqs).every(([pid, n]) => n <= (host.partitionSeqs[pid] ?? 0))
-      : b.partitionId ? b.headSeq <= (host.partitionSeqs[b.partitionId] ?? 0) : b.headSeq <= host.workspaceCursor;
-    const evicts = !covered && b.evictedKeys && b.evictedKeys.length > 0;
+    const evictions = this.newEvictions(host, b);
     // A batch the engine ingests in steps (a large one, or one behind another ingest) is one
     // change too: tabs get no update between its steps (`sync loop, regression seed 639910363`).
     // Patches of partial-model rows the replica lacks may need a fetch to complete them
     // (`completeEnteredRows`): the batch and the fetched rows reach the tabs as one change.
     const completing = !scope && batchJson ? this.completionCandidates(host, b) : [];
-    const held = Boolean(batchJson) && (evicts || completing.length > 0 || host.ingestsInSteps(batchJson!.length));
+    const held = Boolean(batchJson) && (evictions.length > 0 || completing.length > 0 || host.ingestsInSteps(batchJson!.length));
     if (held) host.beginReplace();
     try {
       if (batchJson) await this.write(() => host.applyServerBatch(batchJson));
       if (completing.length > 0) await this.completeEnteredRows(host, completing, signal);
-      if (evicts) {
-        // A source eviction must not remove a row already put in the destination.
-        const partitioned = b.partitionId !== undefined || b.partitionSeqs !== undefined;
-        if (partitioned) await this.write(() => host.evictRows(b.evictedKeys!, b.partitionId ? b.headSeq : undefined, b.partitionId));
-        else await this.evict(host, b.evictedKeys!, b.headSeq > 0 ? b.headSeq : undefined);
-      }
+      if (evictions.length) await this.evict(host, evictions);
     } finally {
       if (held) {
         host.endReplace();
@@ -1364,7 +1367,7 @@ export class HostSync {
   private completionCandidates(host: OpfsWorkerHost, b: ServerBatch): RowKey[] {
     if (!this._deps.transport() || this._slices.size === 0) return [];
     const sliceFields = new Map<string, string[]>();
-    for (const { slice } of this._slices.values()) {
+    for (const slice of this._slices.values()) {
       const fields = sliceFields.get(slice.model) ?? [];
       if (!fields.includes(slice.indexName)) fields.push(slice.indexName);
       sliceFields.set(slice.model, fields);
@@ -1387,14 +1390,13 @@ export class HostSync {
    * A patch that moves a row into a slice this host holds (a comment moved to a loaded issue)
    * reaches it as a patch of a row it lacks: the engine keeps such a row incomplete and shows it
    * to no read (RFC 0004 10.9). The host fetches it whole (a point load by id) and hydrates it,
-   * which completes it. Offline, or when the fetch fails, it stays hidden until its slice loads
-   * again.
+   * which completes it. Failure leaves the source cursor behind so repair retries the read.
    */
   private async completeEnteredRows(host: OpfsWorkerHost, keys: RowKey[], signal?: AbortSignal): Promise<void> {
     const transport = this._deps.transport();
     if (!transport) return;
     const engine = host.engine!;
-    const slices = [...this._slices.values()].map((e) => e.slice);
+    const slices = this.slices();
     const reqs: PartialLoadRequest[] = [];
     const p = this.defaultParams();
     for (const k of keys) {
@@ -1410,16 +1412,11 @@ export class HostSync {
       if (inSlice) reqs.push({ model: k.model, indexName: "id", keyValue: k.id, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion });
     }
     if (reqs.length === 0) return;
-    let results: PartialLoadResult[];
     const request = this.fetchSignal(signal);
-    try {
-      results = reqs.length === 1 || !transport.fetchPartialBatch
-        ? await Promise.all(reqs.map((r) => transport.fetchPartial(r, request)))
-        : await transport.fetchPartialBatch(reqs, request);
-    } catch {
-      return;
-    }
-    if (request.aborted) return;
+    const results = reqs.length === 1 || !transport.fetchPartialBatch
+      ? await Promise.all(reqs.map((r) => transport.fetchPartial(r, request)))
+      : await transport.fetchPartialBatch(reqs, request);
+    request.throwIfAborted();
     const rows = results.flatMap((r) => r.rows);
     if (rows.length > 0) await this.write(() => host.hydrateRows([encodeRows(rows)]));
   }
@@ -1502,7 +1499,26 @@ export class HostSync {
     } };
   }
 
-  private async evict(host: OpfsWorkerHost, keys: RowKey[], atSeq?: number): Promise<void> {
+  private newEvictions(host: OpfsWorkerHost, b: ServerBatch) {
+    if (!b.evictedKeys?.length) return [];
+    const vector = b.partitionSeqs ?? (b.partitionId ? { [b.partitionId]: b.headSeq } : undefined);
+    if (!vector) return b.headSeq <= host.workspaceCursor ? [] : b.evictedKeys.map(k => ({ ...k, seq: b.headSeq }));
+    const local = host.partitionSeqs;
+    const advanced = Object.keys(vector).filter(pid => vector[pid]! > (local[pid] ?? 0));
+    if (!advanced.length) return [];
+    return b.evictedKeys.flatMap(k => {
+      const partitionId = k.partitionId ?? b.partitionId ?? (advanced.length === 1 ? advanced[0] : undefined);
+      if (!partitionId || vector[partitionId] === undefined) throw new Error("missing eviction partition");
+      const seq = k.seq ?? vector[partitionId];
+      if (seq > vector[partitionId]) throw new Error("eviction outside covered prefix");
+      return seq > (local[partitionId] ?? 0) ? [{ ...k, partitionId, seq }] : [];
+    });
+  }
+
+  private async evict(host: OpfsWorkerHost, keys: NonNullable<ServerBatch["evictedKeys"]>, atSeq?: number): Promise<void> {
+    // The row may only exist in an outstanding HTTP answer. Even a no-op
+    // eviction must fence that answer before it can enter the replica.
+    this._readEpoch++;
     await this.write(() => host.evictRows(keys, atSeq));
   }
 
@@ -1516,33 +1532,39 @@ export class HostSync {
     }
     else if (this.groupsBehind && this._bootstrapped) await this.enqueue(() => this.rebootstrap());
     else await this.enqueue(() => this.catchUp(host));
+    await this.enqueue(() => this.reconcileSlices(host));
     // The pending writes again, on the new connection (the server acknowledges committed ones).
     await this._deps.sendLiveWrites();
   }
 
-  private async fetchSlices(slices: SliceKey[], tabs: Set<string>): Promise<void> {
-    const host = await this._deps.ready();
+  private async reconcileSlices(host: OpfsWorkerHost, signal?: AbortSignal): Promise<void> {
+    const missing = [...this._desiredSlices.values()].map(s => s.slice)
+      .filter(s => !this._slices.has(sliceKey(s)) && !this._fetching.has(sliceKey(s)));
+    if (!missing.length) return;
+    await this.fetchSlices(host, missing, true, signal);
+    this._deps.slicesReady?.(missing);
+  }
+
+  private async fetchSlices(host: OpfsWorkerHost, slices: SliceKey[], inChain = false, signal?: AbortSignal): Promise<void> {
     for (;;) {
-      const epoch = this.authEpoch;
-      const socket = this._socketSignal?.aborted ? undefined : this._socketSignal;
+      const epoch = this.readEpoch;
+      const socket = inChain ? signal : this._socketSignal?.aborted ? undefined : this._socketSignal;
       try {
-        return await this.fetchSlicesNow(host, slices, tabs, false, socket);
+        return await this.fetchSlicesNow(host, slices, inChain, socket);
       } catch (err) {
         // A shared load outlives the socket and its authorization.
-        if (this._disposed || (epoch === this.authEpoch && !socket?.aborted)) throw err;
+        if (this._disposed || (inChain && socket?.aborted) || (epoch === this.readEpoch && !socket?.aborted)) throw err;
       }
     }
   }
 
   /** Fetch slices from the server (one batch round trip), hydrate them in order with server batches, mark them loaded. */
-  private async fetchSlicesNow(host: OpfsWorkerHost, slices: SliceKey[], tabs: Set<string>, inChain: boolean, signal?: AbortSignal): Promise<void> {
+  private async fetchSlicesNow(host: OpfsWorkerHost, slices: SliceKey[], inChain: boolean, signal?: AbortSignal): Promise<void> {
     const transport = this._deps.transport();
     const mark = () => {
       for (const s of slices) {
         this._windows.delete(sliceKey(s));
-        const e = this._slices.get(sliceKey(s));
-        if (e) for (const t of tabs) e.tabs.add(t);
-        else this._slices.set(sliceKey(s), { slice: s, tabs: new Set(tabs) });
+        this._slices.set(sliceKey(s), s);
       }
       this.saveSlices(host);
     };
@@ -1558,7 +1580,7 @@ export class HostSync {
       if (e) e.n++;
       else this._fetching.set(sliceKey(s), { slice: s, n: 1 });
     }
-    const epoch = this.authEpoch;
+    const epoch = this.readEpoch;
     const trace = this._deps.trace;
     try {
       let t = trace?.now() ?? 0;
@@ -1571,7 +1593,7 @@ export class HostSync {
       trace?.add("slice.awaitRemote", t);
       t = trace?.now() ?? 0;
       signal?.throwIfAborted();
-      if (epoch !== this.authEpoch) throw new Error("authorization changed");
+      if (epoch !== this.readEpoch) throw new Error("slice invalidated");
       const request = this.fetchSignal(signal);
       const p = this.defaultParams();
       const reqs: PartialLoadRequest[] = slices.map((s) => ({ ...s, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
@@ -1581,8 +1603,8 @@ export class HostSync {
       trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
       const apply = async () => {
         request.throwIfAborted();
-        await this.hydrateResults(host, results, request);
-        if (epoch !== this.authEpoch) throw new Error("authorization changed");
+        await this.hydrateResults(host, results, epoch, request);
+        if (epoch !== this.readEpoch) throw new Error("slice invalidated");
         mark();
       };
       if (inChain) await apply();
@@ -1602,16 +1624,18 @@ export class HostSync {
    * that slice only). A load that first catches up (the replica missed events) reaches the tabs
    * as one change.
    */
-  private async hydrateResults(host: OpfsWorkerHost, results: PartialLoadResult[], signal?: AbortSignal): Promise<void> {
+  private async hydrateResults(host: OpfsWorkerHost, results: PartialLoadResult[], epoch: number, signal?: AbortSignal): Promise<void> {
     const trace = this._deps.trace;
     let replacing = false;
     try {
       for (const r of results) {
+        if (epoch !== this.readEpoch) return;
         if (r.rows.length === 0) continue;
         if (this.behind(host, r)) {
           if (!replacing) host.beginReplace();
           replacing = true;
           await this.catchUp(host, undefined, signal);
+          if (epoch !== this.readEpoch) return;
         }
         signal?.throwIfAborted();
         let t = trace?.now() ?? 0;

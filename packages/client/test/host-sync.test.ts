@@ -25,7 +25,7 @@ import {
   crdtField,
 } from "../src/index.ts";
 import { decodeWire, isSyncbaseBinary } from "../src/wire.ts";
-import { decodeRow } from "../src/row-codec.ts";
+import { decodeRow, encodeRows } from "../src/row-codec.ts";
 
 @model({ name: "Issue", loadStrategy: "instant" })
 class Issue extends Model {
@@ -81,6 +81,47 @@ function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreRej
 }
 
 describe("host sync loop (RFC 0004 Phase 2b)", () => {
+  test("hello repair continues past a replacement snapshot below its target", async () => {
+    const { host, transport } = setup();
+    const upstream: SyncTransport = transport;
+    let boots = 0;
+    upstream.fetchBootstrap = async () => ({ headSeq: ++boots, rows: [] });
+    const cursors: number[] = [];
+    upstream.fetchDelta = async after => {
+      cursors.push(after);
+      return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
+    };
+    upstream.connect = async params => {
+      await params.repair!({ headSeq: 3 });
+      expect(host.host.opfsHost!.workspaceCursor).toBe(3);
+    };
+    await host.host.sync.connect("tab", { clientId: "c", userId: "u", syncGroups: [], schemaVersion: 1 });
+    expect(cursors).toEqual([1, 2]);
+    host.host.dispose();
+  });
+
+  test("one vector page checks every eviction against the owning partition and hydrated clock", async () => {
+    const { host, transport, srv } = setup();
+    transport.fetchBootstrap = async () => ({ headSeq: 1000, partitionSeqs: { A: 5, B: 1000 }, rows: [] });
+    const sync = host.host.sync;
+    await sync.connect("tab", { clientId: "c", userId: "u", syncGroups: [], schemaVersion: 1 });
+    const replica = host.host.opfsHost!;
+    const key = { model: "Issue", id: "x" };
+    srv.seq = 69;
+    transport.holding = true;
+    srv.commit([{ op: { ...key, op: "put", fields: { title: "new" }, syncGroups: [] } }]);
+    await replica.hydrateRows([encodeRows([{ key, row: { ...srv.row(key)!, partition: "A" } }])]);
+    const evict = (partitionId: string, seq: number) => ({ ...key, partitionId, seq });
+    sync.onServerBatch({ events: [], rejected: [], headSeq: 1001, partitionSeqs: { A: 70, B: 1001 },
+      evictedKeys: [evict("A", 6), evict("B", 1001)] });
+    await sync.idle();
+    expect(replica.engine!.get("Issue", "x")).toBeDefined();
+    sync.onServerBatch({ events: [], rejected: [], headSeq: 1001, partitionSeqs: { A: 71, B: 1001 }, evictedKeys: [evict("A", 71)] });
+    await sync.idle();
+    expect(replica.engine!.get("Issue", "x")).toBeUndefined();
+    host.host.dispose();
+  });
+
   test("group shrink retains authorized cursors and replaces the replica when a partition leaves", async () => {
     const { host, transport } = setup();
     const upstream: SyncTransport = transport;
@@ -445,6 +486,25 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     }
   };
   const pending = (host: ReturnType<typeof open>) => (JSON.parse(host.host.opfsHost!.engine!.pendingMutations!()) as Array<{ op: { id: string; fields?: Record<string, unknown> } }>).map((p) => p.op);
+
+  test.each([false, true])("a shrink survives immediate termination (removed row: %s)", async removed => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "A"), ...(removed ? [put("y", "B")] : [])]);
+    const root = memoryOpfs();
+    const first = open(srv, root);
+    await first.host.sync.connect("tab", { clientId: "c", userId: "u", syncGroups: ["A", "B"], schemaVersion: 1 });
+    await first.host.opfsHost!.flushL0();
+    await first.host.sync.setSyncGroups("tab", ["A"]);
+    first.host.dispose();
+    const second = open(srv, root);
+    await second.host.withEngine(async h => {
+      await h.init(JSON.stringify(schema), "reopen");
+      expect(h.syncGroups).toEqual(["A"]);
+      expect(h.engine!.get("Issue", "x")).toBeDefined();
+      expect(h.engine!.get("Issue", "y")).toBeUndefined();
+    });
+    second.host.dispose();
+  });
 
   test("after a reload, the first tab to connect does not purge the other tabs' groups (nor their pending writes)", async () => {
     const srv = new ScriptedServer(wasm, schema);

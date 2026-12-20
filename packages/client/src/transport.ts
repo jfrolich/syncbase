@@ -378,6 +378,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     const url = new URL(wsUrl);
     const schemaVer = params.schemaVersion ?? this._schemaVersion;
     url.searchParams.set("clientId", params.clientId);
+    url.searchParams.set("syncGroups", params.syncGroups.join(","));
     url.searchParams.set("lastSeq", String(params.lastSeq));
     url.searchParams.set("schemaVersion", String(schemaVer));
     if (params.partitionSeqs && Object.keys(params.partitionSeqs).length > 0) {
@@ -737,6 +738,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         model: r.model,
         indexName: r.indexName,
         keyValue: r.keyValue,
+        syncGroups: r.syncGroups,
       })),
     };
     const headers: Record<string, string> = {

@@ -189,20 +189,24 @@ export class ScopeSources {
       this.deps.status();
     });
     const catchUp = async (target?: number) => {
-      if (!transport.fetchDelta) return snapshot();
+      let replaced = false;
       while (current() && (target === undefined || cursor() < target)) {
         const from = cursor();
         const request = syncFetchSignal(signal);
-        const page = await transport.fetchDelta(from, params.syncGroups, { signal: request, schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
+        const page = await transport.fetchDelta?.(from, params.syncGroups, { signal: request, schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
         request.throwIfAborted();
         if (!current()) return;
-        if (page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) return snapshot();
-        await apply(page);
-        if (page.hasMore && cursor() <= from) throw new Error("scope delta made no progress");
-        if (!page.hasMore) {
-          if (target !== undefined && cursor() < target) throw new Error("scope delta behind hello");
-          return;
+        if (!page || page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) {
+          if (replaced) throw new Error("repeated scope snapshot behind hello");
+          replaced = true;
+          await snapshot();
+          if (target === undefined || !current()) return;
+          if (cursor() <= from) throw new Error("scope snapshot made no progress");
+          continue;
         }
+        await apply(page);
+        if (!page.hasMore && target === undefined) return;
+        if (cursor() <= from) throw new Error("scope delta made no progress");
       }
     };
     let draining = false;
@@ -246,8 +250,11 @@ export class ScopeSources {
       await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],
         repair: async (target, attempt) => {
           signal = attempt;
-          if (!cursor()) await snapshot();
-          else await catchUp(target?.headSeq);
+          if (!cursor()) {
+            await snapshot();
+            if (!target) return;
+          }
+          await catchUp(target?.headSeq);
         },
         drained: () => drain(true),
       });

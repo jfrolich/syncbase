@@ -2635,7 +2635,7 @@ export class WorkspaceSequencer {
   async readDelta(
     afterSeq: number,
     syncGroups: string[] | undefined,
-    options?: import("@syncbase/client").DeltaOptions,
+    options?: import("@syncbase/client").DeltaOptions & { evictionPartition?: string },
   ): Promise<ServerBatch> {
     await this.ensureInitialized();
     const partitionFields = this.partitionId
@@ -2692,7 +2692,7 @@ export class WorkspaceSequencer {
       events: [], rejected: [], headSeq: afterSeq, rebootstrapRequired: true, hasMore: false,
       ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
     };
-    const evictedKeys = fold.evictedKeys;
+    const evictedKeys = fold.evictions(this.partitionId ?? options?.evictionPartition);
     const hasMore = fold.full && fold.lastSeq < visibleHead;
     const covered = hasMore ? fold.lastSeq : visibleHead;
     return {

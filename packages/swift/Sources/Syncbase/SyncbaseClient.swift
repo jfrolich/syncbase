@@ -410,6 +410,7 @@ public final class SyncbaseClient {
             if let vector { return vector.allSatisfy { partitionSeqs[$0.key, default: 0] >= $0.value } }
             return head.map { engine.headSeq() >= $0 } ?? false
         }
+        var replaced = false
         while !covered() {
             let old = partitionSeqs
             let from = engine.headSeq()
@@ -427,15 +428,15 @@ public final class SyncbaseClient {
             let body = try await fetch("sync/delta", query: items)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
             if obj["rebootstrapRequired"] as? Bool == true || !(obj["rebootstrapPartitions"] as? [String] ?? []).isEmpty {
+                guard !replaced else { throw URLError(.badServerResponse) }
+                replaced = true
                 try await bootstrap()
-                guard head == nil || covered() else { throw URLError(.badServerResponse) }
-                return
+                if head == nil && vector == nil { return }
+            } else {
+                try applyBatch(obj)
+                if obj["hasMore"] as? Bool != true && head == nil && vector == nil { return }
             }
-            try applyBatch(obj)
-            if obj["hasMore"] as? Bool != true {
-                guard head == nil || covered() else { throw URLError(.badServerResponse) }
-                return
-            }
+            if covered() { return }
             let progress = partitionSeqs.isEmpty ? engine.headSeq() > from : partitionSeqs.contains { $0.value > old[$0.key, default: 0] }
             guard progress else { throw SyncbaseError.invalidArgument("delta made no cursor progress") }
         }
@@ -463,6 +464,7 @@ public final class SyncbaseClient {
         var components = URLComponents(url: config.baseURL.appendingPathComponent("sync/ws"), resolvingAgainstBaseURL: false)!
         components.scheme = components.scheme == "https" ? "wss" : "ws"
         var items = [
+            groupsParam,
             URLQueryItem(name: "clientId", value: clientId),
             URLQueryItem(name: "lastSeq", value: String(engine.headSeq())),
             URLQueryItem(name: "schemaVersion", value: String(config.schemaVersion)),
@@ -561,9 +563,8 @@ public final class SyncbaseClient {
         try await serial { [self, target, partitions] in
             if let partitions, !Set(partitionSeqs.keys).isSubset(of: partitions.keys) {
                 try await bootstrap()
-            } else {
-                try await catchUp(head: target, vector: partitions)
             }
+            try await catchUp(head: target, vector: partitions)
         }
         while !pending.isEmpty, socket === task {
             let frames = pending

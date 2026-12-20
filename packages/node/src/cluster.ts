@@ -85,6 +85,8 @@ import {
   WorkspaceFanout,
   WorkspaceSequencer,
   createSyncbaseWorker,
+  requestedSyncGroups,
+  resolveEffectiveGroups,
   createWasmSegmentCodec,
   emptyGcReport,
   forwardHttpRequest,
@@ -1981,7 +1983,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         workspaceId: auth.workspaceId,
         workspaceKey,
         userId: auth.userId,
-        syncGroups: auth.syncGroups,
+        syncGroups: resolveEffectiveGroups(auth.syncGroups, requestedSyncGroups(requestUrl)),
         clientId,
       };
       if (srv.upgrade(req, { data })) return undefined;

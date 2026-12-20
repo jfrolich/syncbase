@@ -189,7 +189,7 @@ export interface PartitionSequencerTarget {
   readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: import("@syncbase/client").DeltaOptions,
+    options?: import("@syncbase/client").DeltaOptions & { evictionPartition?: string },
   ): Promise<ServerBatch>;
   readHotRows(
     syncGroups: string[],
@@ -198,7 +198,7 @@ export interface PartitionSequencerTarget {
   getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
   /** Unflushed rows of `model` with their flushed document ids (`WorkspaceSequencer.readTail`). */
   readTail?(model: string): Record<string, TailSnapshot> | Promise<Record<string, TailSnapshot>>;
-  /** Optional Lamport clock floor bump so cross-shard moves get destSeq > srcDeleteSeq. */
+  /** Required for moves: the destination put must carry a newer ownership generation. */
   ensureSeqFloor?(minSeq: number): void | Promise<void>;
   /** Optional current manifest snapshot (used to read source headSeq before move). */
   readonly manifest?: WorkspaceManifest;
@@ -362,8 +362,8 @@ export class PartitionedWorkspaceSequencer {
     return { headSeq: Math.max(0, ...Object.values(partitionSeqs)), partitionSeqs };
   }
 
-  // Give each reader only the remaining budget. A filtered page cannot be sliced a second
-  // time: it no longer says at which sequence each eviction happened.
+  // Give each reader only the remaining budget. Slicing a folded page could
+  // lose an eviction cancelled by a later re-entry beyond the cut.
   async readDelta(
     afterSeq: number,
     syncGroups: string[],
@@ -372,7 +372,7 @@ export class PartitionedWorkspaceSequencer {
     const partitions = [...new Set(this.resolver.partitionsForUser(syncGroups))];
     const partitionSeqs = Object.fromEntries(partitions.map(pid => [pid, options.partitionSeqs ? options.partitionSeqs[pid] ?? 0 : afterSeq]));
     const events: CommittedEvent[] = [];
-    const evictedKeys: RowKey[] = [];
+    const evictedKeys: NonNullable<ServerBatch["evictedKeys"]> = [];
     const behind: string[] = [];
     let hasMore = false;
     for (const pid of partitions) {
@@ -382,13 +382,14 @@ export class PartitionedWorkspaceSequencer {
       if (end !== undefined && end <= cursor) continue;
       if (options.limit && events.length >= options.limit) { hasMore = true; break; }
       const batch = await this.getPartition(pid).readDelta(cursor, syncGroups, {
+        evictionPartition: pid,
         limit: options.limit ? options.limit - events.length : undefined,
         subscriptions: options.subscriptions, through: end === undefined ? undefined : { headSeq: end },
       });
-      if (batch.rebootstrapRequired) { behind.push(pid); continue; }
+      if (batch.rebootstrapRequired || batch.evictedKeys?.some(k => k.seq === undefined)) { behind.push(pid); continue; }
       partitionSeqs[pid] = batch.partitionSeqs?.[pid] ?? batch.headSeq;
       for (const ev of batch.events) events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
-      evictedKeys.push(...batch.evictedKeys ?? []);
+      for (const key of batch.evictedKeys ?? []) evictedKeys.push({ ...key, partitionId: pid });
       if (batch.hasMore) { hasMore = true; break; }
     }
     return { events, rejected: [], partitionSeqs, headSeq: Math.max(0, ...Object.values(partitionSeqs)), hasMore,
@@ -518,9 +519,8 @@ export class PartitionedWorkspaceSequencer {
     // higher seq than the source partition's upcoming Delete tombstone so clients and
     // multi-partition readers converge to the live row regardless of shard delivery order.
     const srcHeadSeq = source.manifest?.headSeq ?? row.updatedSeq;
-    if (dest.ensureSeqFloor) {
-      await dest.ensureSeqFloor(srcHeadSeq + 1);
-    }
+    if (!dest.ensureSeqFloor) throw new Error("Partition move requires a destination sequence floor");
+    await dest.ensureSeqFloor(srcHeadSeq + 1);
 
     const putBatch = await dest.commitBatch({
       userId: params.userId,
@@ -668,6 +668,7 @@ export class PartitionedEdgeSegmentReader {
       {
         r2: this._r2,
         packStore: this._packStore,
+        partitionId,
         prefix: this.partitionPrefix(workspaceId, partitionId),
         levelsCache: this._levelsCache,
         blockCache: this._blockCache,

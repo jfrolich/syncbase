@@ -404,6 +404,7 @@ export interface PackDeltaOptions {
 /** Where `readDeltaFromPacksAt` reads one workspace partition's manifest and packs. */
 export interface PackDeltaContext {
   r2: R2BucketLike;
+  partitionId?: string;
   /** `null`: the bucket cannot list, so nothing can be served from packs. */
   packStore: ObjectStoreLike | null;
   /** Storage prefix of the workspace or workspace partition. */
@@ -452,7 +453,7 @@ export async function readDeltaFromPacksAt(
   if (fold.legacy) return rebootstrap(flushedSeq);
   let headSeq = Math.max(flushedSeq, fold.lastSeq);
   const events: CommittedEvent[] = fold.events;
-  const evicted = new Map(fold.evictedKeys.map((k) => [`${k.model}\x1f${k.id}`, k]));
+  const evicted = new Map(fold.evictions(ctx.partitionId).map((k) => [`${k.model}\x1f${k.id}`, k]));
   let hasMore = fold.full && fold.lastSeq < headSeq;
   if (hasMore) headSeq = fold.lastSeq;
   if (!hasMore && options.hotTail && headSeq < (options.through?.headSeq ?? Infinity)) {

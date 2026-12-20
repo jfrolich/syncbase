@@ -501,10 +501,18 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         .unwrap_or(0)
         .max(max);
     let mut out = json!({ "events": events, "rejected": rejected, "headSeq": head_seq });
-    for field in ["partitionSeqs", "evictedKeys"] {
-        if let Some(value) = batch.get(field) {
-            out[field] = value.clone();
+    if let Some(vector) = batch.get("partitionSeqs") {
+        out["partitionSeqs"] = vector.clone();
+    }
+    if let Some(mut keys) = batch.get("evictedKeys").cloned() {
+        if let (Some(pid), Some(entries)) = (partition, keys.as_array_mut()) {
+            for entry in entries {
+                if entry.get("partitionId").is_none() {
+                    entry["partitionId"] = json!(pid);
+                }
+            }
         }
+        out["evictedKeys"] = keys;
     }
     if let Some(pid) = partition.filter(|_| out.get("partitionSeqs").is_none()) {
         out["partitionSeqs"] = json!({ (pid): batch["headSeq"] });

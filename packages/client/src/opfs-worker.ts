@@ -1,7 +1,7 @@
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, setMigrationWasm, toMigrationRegistry } from "./migration.ts";
-import type { PartitionCursorMap, PendingMutation } from "./types.ts";
+import type { PartitionCursorMap, PendingMutation, ServerBatch } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
 import { schemaFingerprint } from "./schema.ts";
@@ -462,8 +462,8 @@ export class OpfsWorkerHost {
   }
 
   /** Flush the memtable into a segment and save it (a stepped job). */
-  flushL0(): Promise<{ id: string } | null> {
-    return this.flushL0Internal(this.requireReady());
+  flushL0(forceManifest = false): Promise<{ id: string } | null> {
+    return this.flushL0Internal(this.requireReady(), forceManifest);
   }
 
   /** Compact every segment into one (a stepped job) and save the replica. */
@@ -495,19 +495,17 @@ export class OpfsWorkerHost {
    * (a partitioned batch's eviction), a row whose last put came from another partition (a move)
    * stays: it is that partition's to remove.
    */
-  async evictRows(keys: Array<{ model: string; id: string }>, atSeq?: number, partition?: string): Promise<number> {
+  async evictRows(keys: NonNullable<ServerBatch["evictedKeys"]>, atSeq?: number): Promise<number> {
     const ready = this.requireReady();
-    const kept =
-      atSeq === undefined && partition === undefined
-        ? keys
-        : keys.filter((k) => {
-            const bytes = ready.engine.getRawConfirmed?.(k.model, k.id);
-            if (!bytes) return true;
-            const row = decodeRow(bytes);
-            return (atSeq === undefined || row.updatedSeq <= atSeq) && (partition === undefined || row.partition === undefined || row.partition === partition);
-          });
-    if (kept.length === 0) return 0;
     return this.serialized(async () => {
+      const kept = keys.filter(({ model, id, seq = atSeq, partitionId }) => {
+        if (seq === undefined && partitionId === undefined) return true;
+        const bytes = ready.engine.getRawConfirmed?.(model, id);
+        if (!bytes) return true;
+        const row = decodeRow(bytes);
+        return (seq === undefined || row.updatedSeq <= seq) && (!partitionId || !row.partition || row.partition === partitionId);
+      });
+      if (!kept.length) return 0;
       const done = await this.runJob(ready, "evict", undefined, JSON.stringify(kept));
       await this.runDueJobs(ready);
       if (done) {
@@ -767,7 +765,7 @@ export class OpfsWorkerHost {
     }
   }
 
-  private flushL0Internal(ready: ReadyHost): Promise<{ id: string } | null> {
+  private flushL0Internal(ready: ReadyHost, forceManifest = false): Promise<{ id: string } | null> {
     return this.serialized(async () => {
       if (this.provisional) return null;
       if (this._idleTimer) {
@@ -798,7 +796,7 @@ export class OpfsWorkerHost {
       // file that still lists it (a reopen would send it again). Then the new objects, the
       // manifest last: a crash at any await leaves the previous manifest naming complete files.
       if (this.settleLiveWrites(ready)) await this.savePendingFile(ready);
-      await this.persistManifest(ready, changed);
+      await this.persistManifest(ready, forceManifest || changed);
       this._trace?.add("flush", tFlush, { n: rowsBefore });
       await this.runDueJobs(ready);
       await this.compactIfNeeded(ready);

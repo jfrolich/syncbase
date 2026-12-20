@@ -57,6 +57,19 @@ pub struct RejectedEvent {
     pub reason: String,
 }
 
+/// A row left the reader's audience at this source position. Scalar and
+/// single-source legacy pages can supply the position on the batch instead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eviction {
+    #[serde(flatten)]
+    pub key: RowKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
 /// Authoritative batch pushed from the server (or fetched via `/sync/delta`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +81,7 @@ pub struct ServerBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_seqs: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evicted_keys: Vec<RowKey>,
+    pub evicted_keys: Vec<Eviction>,
     #[serde(default)]
     pub rejected: Vec<RejectedEvent>,
     /// Authoritative head sequence number covered by this batch.

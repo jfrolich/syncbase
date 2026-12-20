@@ -138,6 +138,12 @@ export class RustEngine {
 
   /** Synchronous so a sequencer can publish rows and their cursor in one turn. */
   applyCommitted(batch: ServerBatch): AffectedRow[] {
+    // The mirror owns its vector outside WASM, so check the prefix before
+    // recording this page. Rust checks the final owner and row clock.
+    const evictedKeys = batch.evictedKeys?.filter(key => {
+      const pid = key.partitionId ?? batch.partitionId;
+      return !pid || (key.seq ?? batch.partitionSeqs?.[pid] ?? batch.headSeq) > (this._partitionSeqs.get(pid) ?? 0);
+    });
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
     const rustRejected = [...batch.rejected];
     if (batch.ackedClientEventIds) {
@@ -211,11 +217,12 @@ export class RustEngine {
         JSON.stringify({
           events: rustEvents,
           rejected: rustRejected,
+          evictedKeys,
           headSeq: batch.headSeq,
           // Mirrors filter partition events above. A logged engine owns its
           // vector; neither path may rewrite source clocks before hydration.
           sourceFiltered: partitioned && this._unlogged,
-          partitionSeqs: partitioned && !this._unlogged ? this.partitionSeqs() : undefined,
+          partitionSeqs: partitioned && (!this._unlogged || evictedKeys?.length) ? this.partitionSeqs() : undefined,
         }),
       ),
     ) as AffectedRow[];

@@ -5,6 +5,25 @@ import { memoryOpfs } from "./scripted-server.ts";
 import { decodeRow, encodeRows } from "../src/row-codec.ts";
 import type { SyncTransport } from "../src/transport.ts";
 
+test("a cold room repairs after both its first snapshot and a trimmed delta", async () => {
+  const { socket, store, host, wait } = await setup();
+  const upstream: SyncTransport = socket;
+  Object.assign(upstream, { repairsOnConnect: true });
+  let boots = 0;
+  const cursors: number[] = [];
+  upstream.fetchBootstrap = async () => ({ headSeq: ++boots, rows: [] });
+  upstream.fetchDelta = async after => {
+    cursors.push(after);
+    return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
+  };
+  upstream.connect = async params => { await params.repair!({ headSeq: 3 }); };
+  store.attachScope(key);
+  await wait("live");
+  expect(cursors).toEqual([1, 2]);
+  expect(host.host.opfsHost!.scopeSeqs[key]).toBe(3);
+  host.host.dispose();
+});
+
 test("detaching cancels the diagnostic HTTP probe after a failed scope upgrade", async () => {
   const { socket, store, host } = await setup();
   const upstream: SyncTransport = socket;

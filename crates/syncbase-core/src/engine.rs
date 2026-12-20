@@ -669,20 +669,44 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if atomic || moved {
             if !atomic { self.finish_jobs()?; }
             let mut keys = BTreeSet::new();
-            let mut advances = batch.head_seq > self.manifest.head_seq;
+            let mut advanced = Vec::new();
             if let Some(vector) = &batch.partition_seqs {
-                advances = false;
                 for (pid, seq) in vector {
                     let old = self.manifest.partition_seqs.get(pid).copied().unwrap_or(0);
-                    advances |= *seq > old;
+                    if *seq > old { advanced.push(pid); }
                     partitions.insert(pid.clone(), old.max(*seq));
                 }
             }
-            if advances {
-                for key in &batch.evicted_keys {
-                    keys.insert(key.clone());
-                    staged.remove(key);
+            for eviction in &batch.evicted_keys {
+                let key = &eviction.key;
+                let (owner, after, through) = if let Some(vector) = &batch.partition_seqs {
+                    let pid = match (&eviction.partition_id, advanced.as_slice()) {
+                        (Some(pid), _) => pid,
+                        (None, []) => continue,
+                        (None, [pid]) => *pid,
+                        _ => return Err(Error::Validation("ambiguous eviction partition".into())),
+                    };
+                    let through = vector.get(pid).ok_or_else(|| Error::Validation("missing eviction partition".into()))?;
+                    (Some(pid), self.manifest.partition_seqs.get(pid).copied().unwrap_or(0), *through)
+                } else {
+                    (None, self.manifest.head_seq, batch.head_seq)
+                };
+                let seq = eviction.seq.unwrap_or(through);
+                if seq > through { return Err(Error::Validation("eviction outside covered prefix".into())); }
+                if seq <= after { continue; }
+                let existing;
+                let row = match staged.get(key) {
+                    Some(row) => Some(row),
+                    None => {
+                        existing = self.get_raw_confirmed(&key.model, &key.id)?;
+                        existing.as_ref()
+                    }
+                };
+                if row.is_some_and(|row| row.updated_seq > seq || owner.zip(row.partition.as_ref()).is_some_and(|(p, q)| p != q)) {
+                    continue;
                 }
+                keys.insert(key.clone());
+                staged.remove(key);
             }
             let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)))?;
             touched.extend(affected.into_iter().map(|r| r.key));
@@ -2084,9 +2108,14 @@ fn stage_event<O: ObjectStore>(
         if let Some(pid) = &ev.partition_id {
             let other = row.partition.as_ref().is_some_and(|own| own != pid);
             if independent_clocks && other {
-                // Only the destination put transfers ownership. Its clock is
-                // incomparable with the source, including any flushed base.
-                if !matches!(prim, MutationOp::Put { .. }) { continue; }
+                // Only puts carry ownership. The mover raises the destination
+                // floor before the put, so its (seq, partition) supersedes the
+                // prior put even when the old log arrives on a later page.
+                if !matches!(prim, MutationOp::Put { .. })
+                    || (ev.seq, Some(pid)) <= (row.recreated_seq, row.partition.as_ref())
+                {
+                    continue;
+                }
                 *row = RowState::default();
                 tied.remove(&key);
                 moved = true;
@@ -3359,7 +3388,8 @@ mod tests {
                 batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
                 batch
             };
-            e.apply_server_batch(&batch("B", 1000, put("x", "old", &["b"]))).unwrap();
+            e.apply_server_batch(&batch("B", 1, put("x", "first", &["b"]))).unwrap();
+            e.apply_server_batch(&batch("B", 1000, patch("x", "old"))).unwrap();
             e.flush_l0().unwrap();
             let remove = batch("B", 1001, del("x"));
             let insert = batch("A", 6, put("x", "new", &["a"]));
@@ -3370,6 +3400,43 @@ mod tests {
             assert_eq!(row.partition.as_deref(), Some("A"));
             assert_eq!(row.updated_seq, 6);
             assert_eq!(row.scalar_field("title"), Some(&Value::String("new".into())));
+        }
+    }
+
+    #[test]
+    fn ownership_survives_reverse_history_and_evictions_are_source_local() {
+        let batch = |pid: &str, seq, op| {
+            let mut event = CommittedEvent::new(seq, None, op);
+            event.partition_id = Some(pid.into());
+            let mut batch = batch_of(seq, vec![event]);
+            batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
+            batch
+        };
+        for destination_first in [false, true] {
+            let mut e = replica_engine();
+            let source = [batch("B", 1, put("x", "old", &[])), batch("B", 2, del("x"))];
+            let dest = [batch("A", 3, put("x", "copy", &[])), batch("A", 4, patch("x", "new"))];
+            for page in if destination_first { [dest, source] } else { [source, dest] } {
+                for event in page { e.apply_server_batch(&event).unwrap(); }
+                e = reopen(e);
+            }
+            let key = RowKey::new("Todo", "x");
+            let mut row = e.get("Todo", "x").unwrap().unwrap();
+            assert_eq!(row.partition.as_deref(), Some("A"));
+            assert_eq!(row.scalar_field("title"), Some(&Value::String("new".into())));
+            apply_primitive_op(&mut row, 70, &patch("x", "partial")).unwrap();
+            e.hydrate_partial_rows(vec![(key.clone(), row.clone())]).unwrap();
+            let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq: Some(seq) };
+            let mut page = batch_of(1001, vec![]);
+            page.partition_seqs = Some(BTreeMap::from([("A".into(), 69), ("B".into(), 1001)]));
+            page.evicted_keys = vec![eviction("A", 6), eviction("B", 1001)];
+            e.apply_server_batch(&page).unwrap();
+            let mut e = reopen(e);
+            assert_eq!(e.get("Todo", "x").unwrap(), Some(row));
+            page.partition_seqs.as_mut().unwrap().insert("A".into(), 71);
+            page.evicted_keys = vec![eviction("A", 71)];
+            e.apply_server_batch(&page).unwrap();
+            assert!(reopen(e).get("Todo", "x").unwrap().is_none());
         }
     }
 

@@ -318,7 +318,7 @@ export class DeltaFold {
   private readonly limit: number;
   readonly events: CommittedEvent[] = [];
   private readonly _allowed: Set<string>;
-  private readonly _evicted = new Map<string, RowKey>();
+  private readonly _evicted = new Map<string, RowKey & { seq: number }>();
   private _lastSeq: number;
 
   private readonly _unfiltered: boolean;
@@ -337,7 +337,11 @@ export class DeltaFold {
   }
 
   get evictedKeys(): RowKey[] {
-    return Array.from(this._evicted.values());
+    return Array.from(this._evicted.values(), ({ model, id }) => ({ model, id }));
+  }
+
+  evictions(partitionId?: string) {
+    return partitionId ? Array.from(this._evicted.values(), key => ({ ...key, partitionId })) : this.evictedKeys;
   }
 
   get full(): boolean {
@@ -364,7 +368,7 @@ export class DeltaFold {
           visible.add(key);
           if (full && (!before || !this.sees(before))) gains.set(key, full);
           this._evicted.delete(key);
-        } else if (before && this.sees(before)) this._evicted.set(key, { model, id });
+        } else if (before && this.sees(before)) this._evicted.set(key, { model, id, seq: ev.seq });
       }
       const primaryVisible = visible.has(primaryVisibleKey);
       const shown = (k: RowKey) => visible.has(JSON.stringify([k.model, k.id]));
@@ -396,7 +400,7 @@ export class DeltaFold {
     if (groups.length === 0 || groups.some((g) => this._allowed.has(g))) {
       this._evicted.delete(k);
     } else if (ev.removedSyncGroups?.length === 0 || ev.removedSyncGroups?.some((g) => this._allowed.has(g))) {
-      this._evicted.set(k, { model: ev.op.model, id: ev.op.id });
+      this._evicted.set(k, { model: ev.op.model, id: ev.op.id, seq: ev.seq });
     }
     return true;
   }

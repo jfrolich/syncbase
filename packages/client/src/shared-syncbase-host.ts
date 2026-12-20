@@ -1005,7 +1005,7 @@ export class SharedSyncbaseHost {
     w.due = false;
     const t0 = this.trace.now();
     const current = () => tab.remoteSubs.get(req.subId) === w && tab.liveTab !== undefined;
-    const epoch = this._sync.authEpoch;
+    const epoch = this._sync.readEpoch;
     w.asking = (async () => {
       // Subscribed to the slice first: a change committed after the server read is delivered.
       await this._sync.trackWindow(w.slice);
@@ -1013,7 +1013,7 @@ export class SharedSyncbaseHost {
       let answer: Awaited<ReturnType<typeof remoteAnswer>>;
       try {
         // Unsubscribed while it waited its turn (a search box's earlier keystrokes): not asked.
-        if (!current() || epoch !== this._sync.authEpoch) return;
+        if (!current() || epoch !== this._sync.readEpoch) return;
         const signal = this._sync.fetchSignal();
         const ask = (base: PageEnd | null) =>
           remoteAnswer(transport, req, host.schemaVersion, this._sync.sliceGroups(), signal, pendingRows(host.liveWrites(), req.spec.model), base ?? undefined);
@@ -1031,7 +1031,7 @@ export class SharedSyncbaseHost {
       await this._sync.hydrateAnswer(epoch, answer.rows, answer.headSeq, counts ? req.spec.model : undefined);
       await this._queue.run(0, async () => {
         const engine = host.engine;
-        if (!current() || epoch !== this._sync.authEpoch || !engine || this._sync.sliceLoaded(host, w.slice)) return;
+        if (!current() || epoch !== this._sync.readEpoch || !engine || this._sync.sliceLoaded(host, w.slice)) return;
         // A change applied here that the answer has not seen (it was asked again for it): the
         // answer would take the view back. The first answer is shown all the same.
         if (w.again && w.answered && answer.headSeq < Number(engine.headSeq())) return;
@@ -1057,7 +1057,7 @@ export class SharedSyncbaseHost {
       .then(
         () => this.scheduleLiveFlush(),
         (err) => {
-          if (epoch !== this._sync.authEpoch) return;
+          if (epoch !== this._sync.readEpoch) return;
           w.due = true;
           if (err instanceof RemoteQueryError) return;
           const delay = Math.min(WINDOW_RETRY_MAX_MS, this._windowRetryMs * 2 ** (w.failures ?? 0));
@@ -1071,7 +1071,7 @@ export class SharedSyncbaseHost {
       .finally(() => {
         this._asks.delete(asking);
         w.asking = null;
-        if ((w.again || epoch !== this._sync.authEpoch) && current()) this.askWindow(tab, w);
+        if ((w.again || epoch !== this._sync.readEpoch) && current()) this.askWindow(tab, w);
       });
     const asking = w.asking;
     this._asks.add(asking);

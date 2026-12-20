@@ -226,7 +226,18 @@ for (const reason of ["expiry", "drain", "error"]) test(`unsafe ${reason} can on
   expect(runs).toBe(0);
   expect((await list(next))[0]).toMatchObject({ replay: "unsafe", status: "running", leaseEpoch: 2, attempts: 0, restarts: reason === "expiry" ? 1 : 0 });
   await recovery.contexts[0]!.nack();
-  expect((await list(next))[0]).toMatchObject({ status: "pending", leaseEpoch: 2, attempts: 1 });
+  const pending = (await list(next))[0]!;
+  expect(pending).toMatchObject({ status: "pending", leaseEpoch: 2, attempts: 1 });
+  try {
+    setSystemTime(new Date(pending.deliverAt));
+    await next.outboxRunner.wake();
+    await recovery.contexts[1]!.ack();
+  } finally { setSystemTime(); }
+  next.outboxRunner.stop();
+  expect(runs).toBe(0);
+  const reopened = local([], {}, sql);
+  await reopened.ensureInitialized();
+  expect(await list(reopened)).toMatchObject([{ status: "done", leaseEpoch: 3, attempts: 1 }]);
 });
 
 test("unsettled, ambiguous and permanent failures; authorized dead letter replay and purge retain IDs", async () => {

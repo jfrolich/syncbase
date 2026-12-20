@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -67,9 +67,13 @@ for (const outbox of ["empty", "absent"]) test(`standalone resumes a pending sco
     await room.commitBatch(entry("a", [put("a", { teamId: "eng" }, [])]));
     const segment = await room.flushL0ToR2();
     const key = (await objectStore.list({ prefix: "" })).objects.find(o => o.key.includes(segment!.id))!.key;
-    await room.destroyScope(20);
-    await room.finishDeletion();
-    server.close();
+    // Keep the sweep pending through shutdown, then reopen past its deadline.
+    setSystemTime(new Date(Date.now() - 60_000));
+    try {
+      await room.destroyScope(30_000);
+      await room.finishDeletion();
+      server.close();
+    } finally { setSystemTime(); }
     if (outbox === "absent") {
       const hash = new Bun.CryptoHasher("sha256").update("scope:session:eng").digest("hex");
       const db = new Database(join(dataDir, `${hash}.sqlite`));

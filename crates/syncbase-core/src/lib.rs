@@ -51,7 +51,7 @@ pub use mutation::{
 };
 pub use overlay::OptimisticOverlay;
 pub use protocol::{
-    subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
+    subscription_hash, AffectedRow, AwarenessFrame, Eviction, RejectedEvent, ServerBatch, SyncFilter,
 };
 pub use query::{
     AggregateResult, AggregateRow, AggregateSpec, DocSet, FilterExpr, GroupForm, GroupKey,

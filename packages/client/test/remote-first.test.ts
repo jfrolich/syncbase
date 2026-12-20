@@ -20,6 +20,7 @@ import {
   modelSubscriptionHash,
   subscriptionHash,
   type MutationOp,
+  type SyncTransport,
   type RustWasmModule,
 } from "../src/index.ts";
 
@@ -119,6 +120,76 @@ const serverEng = (srv: ScriptedServer, limit = 10) =>
 const shown = (view: { values: unknown[] }) => view.values.filter((v) => v !== "pending") as string[][];
 
 describe("views of partial models never download their slice (RFC 0004 section 6.8)", () => {
+  const slice = { model: "Issue", indexName: "teamId", keyValue: "eng" };
+  const params = { clientId: "c", userId: "u", schemaVersion: 1, syncGroups: ["g:1"] };
+
+  test.each([false, true])("an eviction fences an outstanding partial read (during catch-up: %s)", async duringCatchUp => {
+    const { srv, host, transport, held, close } = setup(0);
+    const sync = host.host.sync;
+    if (duringCatchUp) await sync.connect("tab", params);
+    transport.holding = duringCatchUp;
+    srv.commit([put("x", "eng", 1)]);
+    if (!duringCatchUp) await sync.connect("tab", params);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async req => {
+      const result = await fetch(req);
+      started.resolve();
+      await release.promise;
+      return result;
+    };
+    const load = sync.loadPartial("tab", [slice]);
+    await started.promise;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: {}, syncGroups: ["other"] } }]);
+    await sync.idle();
+    release.resolve();
+    await load;
+    expect(transport.calls.partial).toBe(2);
+    expect(held()).toEqual([]);
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
+    close();
+  });
+
+  test("a failed replacement keeps the tab's slice until reconnect reloads it", async () => {
+    const { host, transport, held, close } = setup(3);
+    const sync = host.host.sync;
+    await sync.connect("tab", params);
+    await sync.loadPartial("tab", [slice]);
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async () => { throw Error("interrupted"); };
+    await expect(sync.rebootstrapNow()).rejects.toThrow("interrupted");
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeFalse();
+    sync.offline("tab");
+    transport.fetchPartial = fetch;
+    await sync.connect("tab", params);
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
+    expect(held().sort()).toEqual(["i001", "i002"]);
+    close();
+  });
+
+  test("a failed point read leaves the cursor behind and repair completes the entering row", async () => {
+    const { srv, host, transport, close } = setup(0);
+    srv.commit([put("x", "des", 1)]);
+    const sync = host.host.sync;
+    const upstream: SyncTransport = transport;
+    let repair!: NonNullable<Parameters<SyncTransport["connect"]>[0]["repair"]>;
+    upstream.connect = async p => { repair = p.repair!; };
+    await sync.connect("tab", params);
+    await sync.loadPartial("tab", [slice]);
+    const before = srv.seq;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: { teamId: "eng" } } }]);
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async () => { throw Error("offline"); };
+    await expect(repair({ headSeq: srv.seq })).rejects.toThrow("offline");
+    const replica = host.host.opfsHost!;
+    expect(replica.workspaceCursor).toBe(before);
+    transport.fetchPartial = fetch;
+    await repair({ headSeq: srv.seq });
+    expect(replica.workspaceCursor).toBe(srv.seq);
+    expect(replica.engine!.get("Issue", "x")).toBeDefined();
+    close();
+  });
+
   test("a partial response from before a shrink is refetched before the slice is marked loaded", async () => {
     const { srv, host, transport, held, close } = setup(0);
     srv.commit([{ op: { op: "put", model: "Issue", id: "b", fields: { teamId: "eng" }, syncGroups: ["B"] } }]);
@@ -146,8 +217,8 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
-  test("a stale window answer cannot rehydrate a revoked row or publish its page", async () => {
-    const { transport, store, held, quiet, close } = setup(3);
+  test.each(["shrink", "eviction"])("a stale window answer cannot rehydrate a revoked row or publish its page after %s", async reason => {
+    const { transport, store, held, quiet, close, srv, host } = setup(3);
     await store.connect();
     const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const query = transport.remoteQuery.bind(transport);
@@ -159,7 +230,11 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     };
     const view = watch(engView(store));
     await started.promise;
-    await store.setSyncGroups(["other"]);
+    if (reason === "shrink") await store.setSyncGroups(["other"]);
+    else {
+      srv.commit(srv.rowIds("Issue").map(id => ({ op: { op: "patch", model: "Issue", id, fields: {}, syncGroups: ["other"] } })));
+      await host.host.sync.idle();
+    }
     release.resolve();
     await quiet();
     expect(transport.calls.query).toBeGreaterThan(1);
