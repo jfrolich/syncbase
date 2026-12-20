@@ -368,7 +368,6 @@ export class DeltaFold {
       }
       const primaryVisible = visible.has(primaryVisibleKey);
       const shown = (k: RowKey) => visible.has(JSON.stringify([k.model, k.id]));
-      if (rest.rowStreamFences) rest.rowStreamFences = rest.rowStreamFences.filter(([key]) => shown(key));
       const ops = (op.op === "batch" ? op.ops : [op]).flatMap(inner => {
         if (!shown(inner)) return [];
         const key = JSON.stringify([inner.model, inner.id]);

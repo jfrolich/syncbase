@@ -270,8 +270,6 @@ impl FieldEntry {
 /// optimistic overlay starts a row it lacks as a complete one, as before.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RowState {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub field_stream_fence: BTreeMap<String, StreamFence>,
     pub fields: BTreeMap<String, FieldEntry>,
     pub deleted_at: Option<u64>,
     pub sync_groups: BTreeSet<String>,
@@ -292,25 +290,7 @@ pub struct RowState {
     pub partition: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StreamState { Open, Closed }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamFence {
-    pub stream_id: u64,
-    pub state: StreamState,
-}
-
 impl RowState {
-    pub fn merge_fences(&mut self, fences: &BTreeMap<String, StreamFence>) {
-        for (field, fence) in fences {
-            let current = self.field_stream_fence.entry(field.clone()).or_insert(*fence);
-            *current = (*current).max(*fence);
-        }
-    }
-
     /// The state ops start from for a row the engine does not hold:
     /// incomplete until a `Put` or a complete row's merge.
     pub fn absent() -> Self {
@@ -349,7 +329,6 @@ impl RowState {
     /// LWW for scalars with a deterministic tie-break, commutative merge for
     /// CRDT fields, max for sequence watermarks and tombstones.
     pub fn merge_from(&mut self, other: &RowState) {
-        self.merge_fences(&other.field_stream_fence);
         self.updated_seq = self.updated_seq.max(other.updated_seq);
         // The partition follows the newest put (ties: the larger name, so the merge commutes).
         if (other.recreated_seq, &other.partition) > (self.recreated_seq, &self.partition) {
@@ -396,8 +375,7 @@ impl RowState {
         // a partition name follows.
         let flags = u8::from(self.deleted_at.is_some())
             | (u8::from(self.incomplete) << 1)
-            | (u8::from(self.partition.is_some()) << 2)
-            | (u8::from(!self.field_stream_fence.is_empty()) << 3);
+            | (u8::from(self.partition.is_some()) << 2);
         w.write_u8(flags);
         if let Some(seq) = self.deleted_at {
             w.write_u64(seq);
@@ -415,14 +393,6 @@ impl RowState {
         for (k, v) in &self.fields {
             w.write_str(k);
             v.encode(w);
-        }
-        if flags & 8 != 0 {
-            w.write_u32(self.field_stream_fence.len() as u32);
-            for (field, fence) in &self.field_stream_fence {
-                w.write_str(field);
-                w.write_u64(fence.stream_id);
-                w.write_bool(fence.state == StreamState::Closed);
-            }
         }
     }
 
@@ -462,17 +432,15 @@ impl RowState {
             let v = FieldEntry::decode(r)?;
             fields.insert(k, v);
         }
-        let mut field_stream_fence = BTreeMap::new();
         if flags & 8 != 0 {
             for _ in 0..r.read_count(13, "RowState.fences")?.0 {
-                let field = r.read_str()?;
-                let stream_id = r.read_u64()?;
-                let state = if r.read_bool()? { StreamState::Closed } else { StreamState::Open };
-                field_stream_fence.insert(field, StreamFence { stream_id, state });
+                // Consume the retired optional row extension from older replicas.
+                r.read_str()?;
+                r.read_u64()?;
+                r.read_bool()?;
             }
         }
         Ok(Self {
-            field_stream_fence,
             fields,
             deleted_at,
             sync_groups,

@@ -361,14 +361,10 @@ export function serializeWalPayload(
   syncGroups?: string[],
   removedSyncGroups?: string[],
   routes?: CommittedEvent["routes"],
-  fieldStreamFence?: CommittedEvent["fieldStreamFence"],
-  rowStreamFences?: CommittedEvent["rowStreamFences"],
 ): string {
-  if (fieldStreamFence || rowStreamFences || routes || syncGroups?.length || removedSyncGroups) {
+  if (routes || syncGroups?.length || removedSyncGroups) {
     return JSON.stringify({
       __sbEv: 1,
-      fieldStreamFence,
-      rowStreamFences,
       routes: routes?.map(r => r.full ? { ...r, full: serializeOpValue(r.full) } : r),
       op: serializeOpValue(op),
       ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
@@ -381,19 +377,15 @@ export function serializeWalPayload(
 export function deserializeWalPayload(json: string): {
   op: MutationOp;
   routes?: CommittedEvent["routes"];
-  fieldStreamFence?: CommittedEvent["fieldStreamFence"];
-  rowStreamFences?: CommittedEvent["rowStreamFences"];
   syncGroups?: string[];
   removedSyncGroups?: string[];
 } {
   const raw = JSON.parse(json) as
-    | ({ __sbEv: 1; op: RawOp } & Pick<CommittedEvent, "fieldStreamFence" | "rowStreamFences" | "routes" | "syncGroups" | "removedSyncGroups">)
+    | ({ __sbEv: 1; op: RawOp } & Pick<CommittedEvent, "routes" | "syncGroups" | "removedSyncGroups">)
     | RawOp;
   if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
     return {
       op: deserializeOpValue(raw.op),
-      ...(raw.fieldStreamFence ? { fieldStreamFence: raw.fieldStreamFence } : {}),
-      ...(raw.rowStreamFences ? { rowStreamFences: raw.rowStreamFences } : {}),
       ...(raw.routes ? { routes: raw.routes.map(r => r.full ? { ...r, full: deserializeOpValue(r.full as RawOp) } : r) } : {}),
       ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
         ? { syncGroups: raw.syncGroups }
@@ -541,7 +533,7 @@ export class DoSqliteWalStore implements WalStore {
         params.push(
           ev.seq,
           ev.clientEventId,
-          serializeWalPayload(ev.op, ev.syncGroups, ev.removedSyncGroups, ev.routes, ev.fieldStreamFence, ev.rowStreamFences),
+          serializeWalPayload(ev.op, ev.syncGroups, ev.removedSyncGroups, ev.routes),
         );
       }
       sql.exec(

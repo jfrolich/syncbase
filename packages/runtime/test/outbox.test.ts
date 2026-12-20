@@ -54,6 +54,34 @@ test("emit-only commands acknowledge with no cursor, and conflicts and byte limi
   expect(upgraded.durableSeq).toBe(0);
 });
 
+test("lowering the cap below an existing reservation blocks new jobs but allows draining", async () => {
+  const sql = bunSqlite();
+  await local([], {}, sql).commitBatch(send("start", [emit("1", { payload: {} })]));
+  expect(sql.exec<{ bytes: number }>("SELECT length(CAST(json AS BLOB)) + 2 AS bytes FROM sb_outbox").toArray()[0]!.bytes).toBe(371);
+  const { handler, contexts } = hold();
+  const reopened = local([handler], { maxOutboxSnapshotBytes: 440 }, sql);
+  await reopened.ensureInitialized();
+  expect((await reopened.commitBatch(send("more", [emit("2")]))).rejected[0]?.reason).toBe("outbox_snapshot_too_large");
+  await reopened.outboxRunner.wake();
+  await contexts[0]!.ack();
+  expect(await list(reopened)).toMatchObject([{ id: "1", status: "done" }]);
+  expect(reopened.outboxRunner.nextWakeAt()).toBeUndefined();
+});
+
+test("failed claim backs off instead of immediately waking on the same pending job", async () => {
+  const sql = bunSqlite();
+  await local([], {}, sql).commitBatch(send("start", [emit("1")]));
+  let calls = 0;
+  const seq = new WorkspaceSequencer({ ...base, sql, objectStore: new MemoryObjectStore(), outbox: { handlers: [hold().handler] },
+    outboxHost: { changed() {}, async admit() { calls++; throw Error("unavailable"); } } });
+  await seq.ensureInitialized();
+  const now = Date.now();
+  await expect(seq.outboxRunner.wake()).rejects.toThrow("unavailable");
+  expect(seq.outboxRunner.nextWakeAt()!).toBeGreaterThanOrEqual(now + 1000);
+  await seq.outboxRunner.wake();
+  expect(calls).toBe(1);
+});
+
 test("claim and dead-letter diagnostics stay inside the serialized snapshot cap", async () => {
   const sql = bunSqlite();
   const { handler, contexts } = hold();
@@ -150,7 +178,7 @@ test("earliest-due lanes yield to ready work; only the preexisting attempt sees 
   const jobs = await list(seq);
   expect(order).toEqual(["z", "a", "new"]);
   expect(jobs.find(j => j.id === "new")?.status).toBe("done");
-  expect(jobs.find(j => j.id === "z")).toMatchObject({ attempts: 0, lastError: "☁".repeat(682) });
+  expect(jobs.find(j => j.id === "z")).toMatchObject({ attempts: 1, lastError: "☁".repeat(682) });
   expect(reports.map(String)).toEqual(["Error: outbox_already_settled", "Error: outbox_already_settled"]);
 });
 
@@ -173,7 +201,7 @@ for (const reason of ["expiry", "drain", "error"]) test(`unsafe ${reason} can on
   await next.outboxRunner.wake();
   await invoked.promise;
   expect(runs).toBe(0);
-  expect((await list(next))[0]).toMatchObject({ replay: "unsafe", status: "done", restarts: reason === "expiry" ? 1 : 0 });
+  expect((await list(next))[0]).toMatchObject({ replay: "unsafe", status: "done", attempts: 2, restarts: reason === "expiry" ? 1 : 0 });
 });
 
 test("unsettled, ambiguous and permanent failures; authorized dead letter replay and purge retain IDs", async () => {

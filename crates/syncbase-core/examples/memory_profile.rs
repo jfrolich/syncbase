@@ -127,7 +127,6 @@ fn rows(n: usize) -> Vec<(RowKey, RowState)> {
                 sync_groups_seq: 1,
                 incomplete: false,
                 partition: None,
-                field_stream_fence: Default::default(),
             };
             (RowKey::new("Issue", format!("bulk-{team}-{i}")), row)
         })

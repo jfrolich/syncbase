@@ -645,8 +645,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 let cursor = partitions.entry(pid.clone()).or_default();
                 if ev.seq <= *cursor { continue; }
                 *cursor = ev.seq;
-                ev.seq = head + 1;
-            } else if ev.seq <= head {
+                // A partial load may already have field clocks ahead of our cursor.
+                ev.seq = (head + 1).max(ev.seq);
+            } else if ev.seq <= head && !(batch.scoped && self.unlogged) {
+                // The unlogged host filters room events by source, preserving
+                // the same row clock for snapshots, live updates and previews.
                 continue;
             }
             stage_event(
@@ -660,7 +663,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &ev,
                 self.manifest.replica,
             )?;
-            head = ev.seq;
+            head = head.max(ev.seq);
             new_events.push(ev);
         }
 
@@ -2093,14 +2096,6 @@ fn stage_event<O: ObjectStore>(
             row.partition = Some(pid.clone());
         }
     }
-    if let Some(row) = local.get_mut(&primary) {
-        row.merge_fences(&ev.field_stream_fence);
-    }
-    for (key, fences) in &ev.row_stream_fences {
-        if let Some(row) = local.get_mut(key) {
-            row.merge_fences(fences);
-        }
-    }
     if let Some(groups) = &ev.sync_groups {
         if let Some(row) = local.get_mut(&primary) {
             assign_sync_groups(row, ev.seq, groups);
@@ -2385,8 +2380,6 @@ mod tests {
                     sync_groups: None,
                     coalesced_client_event_ids: None,
                     partition_id: None,
-                    field_stream_fence: Default::default(),
-                    row_stream_fences: Vec::new(),
                     op: MutationOp::Put {
                         model: "Todo".into(),
                         id: "t1".into(),
@@ -2463,8 +2456,6 @@ mod tests {
                         sync_groups: None,
                         coalesced_client_event_ids: None,
                         partition_id: None,
-                        field_stream_fence: Default::default(),
-                        row_stream_fences: Vec::new(),
                         op: MutationOp::Command {
                             name: "incrementVotes".into(),
                             model: "Todo".into(),
@@ -2479,8 +2470,6 @@ mod tests {
                         sync_groups: None,
                         coalesced_client_event_ids: None,
                         partition_id: None,
-                        field_stream_fence: Default::default(),
-                        row_stream_fences: Vec::new(),
                         op: MutationOp::CrdtUpdate {
                             model: "Todo".into(),
                             id: "t1".into(),
@@ -2525,8 +2514,6 @@ mod tests {
                     sync_groups: None,
                     coalesced_client_event_ids: None,
                     partition_id: None,
-                    field_stream_fence: Default::default(),
-                    row_stream_fences: Vec::new(),
                     op: MutationOp::CrdtUpdate {
                         model: "Todo".into(),
                         id: "t1".into(),
@@ -2850,8 +2837,6 @@ mod tests {
                     sync_groups: None,
                     coalesced_client_event_ids: None,
                     partition_id: None,
-                    field_stream_fence: Default::default(),
-                    row_stream_fences: Vec::new(),
                     op: MutationOp::Command {
                         name: "incrementVotes".into(),
                         model: "Todo".into(),
@@ -3057,32 +3042,6 @@ mod tests {
     fn reopen(engine: MemEngine) -> MemEngine {
         let (o, w) = engine.into_stores();
         SyncbaseEngine::open(test_schema(), o, w).unwrap()
-    }
-
-    #[test]
-    fn batch_fences_follow_each_row_and_survive_replay() {
-        use crate::value::{StreamFence, StreamState::{Closed, Open}};
-        let mut engine = new_engine();
-        let fences = |stream_id, state| BTreeMap::from([("title".into(), StreamFence { stream_id, state })]);
-        let mut events = Vec::new();
-        for (seq, id) in [(1, "a"), (2, "b"), (3, "a")] {
-            let mut ev = CommittedEvent::new(seq, None, put(id, "draft", &[]));
-            ev.field_stream_fence = fences(seq, Open);
-            events.push(ev);
-        }
-        let mut batch = CommittedEvent::new(4, None, MutationOp::Batch {
-            model: "Todo".into(), id: "a".into(), sync_groups: None,
-            ops: vec![put("b", "final", &[]), put("a", "next", &[])],
-        });
-        batch.row_stream_fences = vec![
-            (RowKey::new("Todo", "a"), fences(1, Closed)),
-            (RowKey::new("Todo", "b"), fences(2, Closed)),
-        ];
-        events.push(batch);
-        engine.apply_server_batch(&ServerBatch { events, head_seq: 4, ..Default::default() }).unwrap();
-        let engine = reopen(engine);
-        assert_eq!(engine.get("Todo", "a").unwrap().unwrap().field_stream_fence, fences(3, Open));
-        assert_eq!(engine.get("Todo", "b").unwrap().unwrap().field_stream_fence, fences(2, Closed));
     }
 
     /// A client host's engine (RFC 0004 section 10.9).
@@ -3353,6 +3312,23 @@ mod tests {
         let row = e.get("Todo", "t1").unwrap().unwrap();
         assert_eq!(row.scalar_field("votes"), Some(&Value::I64(10)));
         assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+    }
+
+    #[test]
+    fn partition_patch_beats_a_partial_row_ahead_of_the_cursor() {
+        let mut e = new_engine();
+        e.replace_replica(vec![], 5, BTreeMap::from([("A".into(), 5)])).unwrap();
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, 70, &put("slice", "partial", &[])).unwrap();
+        e.hydrate_partial_rows(vec![(RowKey::new("Todo", "slice"), row)]).unwrap();
+        assert_eq!(e.head_seq(), 5);
+        let mut event = CommittedEvent::new(71, None, patch("slice", "newer"));
+        event.partition_id = Some("A".into());
+        let mut batch = batch_of(71, vec![event]);
+        batch.partition_seqs = Some(BTreeMap::from([("A".into(), 71)]));
+        e.apply_server_batch(&batch).unwrap();
+        let row = reopen(e).get("Todo", "slice").unwrap().unwrap();
+        assert_eq!(row.scalar_field("title"), Some(&Value::String("newer".into())));
     }
 
     #[test]

@@ -715,7 +715,7 @@ export class WorkspaceSequencer {
     return this._rowSource;
   }
 
-  /** Shared by stream admission and commit. Flushed ids live in `__sb_dedup` segment rows. */
+  /** Flushed ids live in `__sb_dedup` segment rows. */
   hasClientEventIds(ids: string[]): boolean | Promise<boolean> {
     if (ids.every(id => this._dedup.has(id))) return true;
     if (!this._rowSource || !this._manifest.flushedSeq) return false;
@@ -947,12 +947,17 @@ export class WorkspaceSequencer {
       `);
       this._walStore.ensureSchema();
 
-      const mRows = this._sql
-        .exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1")
-        .toArray();
-      if (mRows[0]) {
-        this._manifest = JSON.parse(mRows[0].json) as WorkspaceManifest;
+      const [saved] = this._sql.exec<{ json: string | null; walHead: number }>(
+        "SELECT (SELECT json FROM sb_manifest WHERE id = 1) AS json, COALESCE(MAX(seq), 0) AS walHead FROM sb_wal",
+      ).toArray();
+      if (saved?.json) {
+        this._manifest = JSON.parse(saved.json) as WorkspaceManifest;
         this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
+      }
+      // Older owners could publish stale maintenance counters after a durable commit.
+      if (saved && saved.walHead > this._manifest.headSeq) {
+        this._manifest.headSeq = saved.walHead;
+        this.persistManifestToSql();
       }
       // The segment list comes from the object store, before anything reads it.
       await this.restoreRootFromStore();
@@ -1199,7 +1204,7 @@ export class WorkspaceSequencer {
       const current = toManifestV2(this._root!);
       const next = await update(current);
       if (!next) return;
-      if (this.options.isFenced?.()) throw new Error("scope_deleted");
+      this.assertCanPublish();
       const res = await store.swap(this._rootEtag, next);
       if (res !== "conflict") {
         await this.adoptRoot(next, res.etag);
@@ -1578,7 +1583,6 @@ export class WorkspaceSequencer {
     // Only explicitly speculative sources publish provisional events.
     if (this._speculativeRelay) return planTransaction(ctx, entries, position, this._receipts, false);
     const stage = new OutboxStage(this._jobs, position, this.options.outbox);
-    const job = receipt?.jobId ? this._jobs.get(receipt.jobId) : undefined;
     await tx?.stage?.(stage);
     const scratch = new RustEngine(this._engine.wasmModule, this.schema);
     scratch.setRowsOnly(true);
@@ -1590,7 +1594,7 @@ export class WorkspaceSequencer {
       scratch.applyCommitted({ events, headSeq: events.at(-1)!.seq, rejected: [] });
     };
     try {
-      const plan = await planTransaction({ ...ctx, stage, streams: job && (job.streams ?? {}), view: {
+      const plan = await planTransaction({ ...ctx, stage, view: {
         headSeq: () => head,
         getRow: (model, id) => scratch.get(model, id),
         getRawRow: (model, id) => scratch.getRawConfirmed(model, id),
@@ -1614,16 +1618,6 @@ export class WorkspaceSequencer {
         plan.events.length = 0;
         head = this._manifest.headSeq;
       } else if (stage.abortLanes.size) plan.abort = this.outboxRunner.capture(stage.abortLanes);
-      if (job && !tx?.terminal) {
-        // The receipt and the generations it opened must survive the same crash.
-        const streams = { ...job.streams };
-        for (const event of plan.events) {
-          for (const [field, fence] of Object.entries(event.fieldStreamFence ?? {})) {
-            if (fence.state === "open") streams[encodeTuple([event.op.model, event.op.id, field])] = fence.streamId;
-          }
-        }
-        if (Object.keys(streams).length) stage.changes.set(job.id, { ...job, streams });
-      }
       if (receipt) plan.receipts.push({ ...receipt, commitPosition: position,
         outcome: { accepted: !plan.rejected.length, reason: plan.rejected[0]?.reason, domainSeq: head } });
       if (!tx || !plan.rejected.length) plan.outboxOps = stage.finish(this._receipts, plan.receipts);
@@ -2992,11 +2986,20 @@ export class WorkspaceSequencer {
     return `${this.r2Prefix()}/manifest.json`;
   }
 
+  private assertCanPublish(): void {
+    this.assertWalHealthy();
+    if (this.options.isFenced?.()) throw new Error("scope_deleted");
+    if (this._ownerEpoch && (this._root?.epoch ?? 0) > this._ownerEpoch) throw new WalFencedError();
+  }
+
   private persistManifestToSql(headSeq = this._manifest.headSeq): void {
     if (!this._sql) return;
+    this.assertCanPublish();
     // The object store holds the segment list, so SQLite keeps only the counters.
     this._sql.exec(
-      "INSERT OR REPLACE INTO sb_manifest (id, json) VALUES (1, ?)",
+      `INSERT INTO sb_manifest (id, json) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET json = json_set(excluded.json, '$.headSeq',
+         MAX(COALESCE(json_extract(sb_manifest.json, '$.headSeq'), 0), json_extract(excluded.json, '$.headSeq')))`,
       JSON.stringify({ ...this._manifest, headSeq, segments: [] }),
     );
   }

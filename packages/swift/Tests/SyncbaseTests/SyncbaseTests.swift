@@ -81,22 +81,6 @@ final class SyncbaseTests: XCTestCase {
         return url
     }
 
-    func testBatchFencesReachSecondaryRowsThroughFFI() throws {
-        let engine = try SyncbaseNativeEngine.open(schemaJson: Self.schemaJSON, storageDir: nil)
-        let batch = """
-        {"headSeq":7,"events":[{"seq":7,"op":{"op":"batch","model":"Issue","id":"a","ops":[
-          {"op":"put","model":"Issue","id":"a","fields":{"title":"first"},"syncGroups":[]},
-          {"op":"put","model":"Issue","id":"b","fields":{"title":"last"},"syncGroups":[]}]},
-          "rowStreamFences":[[{"model":"Issue","id":"b"},{"title":{"streamId":5,"state":"closed"}}]]}]}
-        """
-        let converted = try XCTUnwrap(engineBatchFromServer(batchJson: batch, headSeq: 0))
-        _ = try engine.applyServerBatch(batchJson: converted)
-        let row = try jsonObject(XCTUnwrap(engine.get(model: "Issue", id: "b")))
-        let fences = try XCTUnwrap(row["field_stream_fence"] as? [String: [String: Any]])
-        XCTAssertEqual(fences["title"]?["streamId"] as? Int, 5)
-        XCTAssertEqual(fences["title"]?["state"] as? String, "closed")
-    }
-
     @MainActor
     func testHandshakeDeadlineCoversRepairAndBufferedGap() async throws {
         let session = URLSessionConfiguration.ephemeral
@@ -440,6 +424,24 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 6])
         XCTAssertEqual(client.get(Node.self, id: "b")?.y, 123)
         XCTAssertNil(client.row("CanvasNode", "lost"))
+    }
+
+    @MainActor
+    func testPartitionPatchAfterPartialHydrationUsesSourceClock() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        let boot: [String: Any] = ["rows": [], "headSeq": 5, "partitionSeqs": ["A": 5, "B": 3]]
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: boot), setHead: true)
+        let page: [String: Any] = ["rows": [serverNode("a", y: 42, seq: 70)], "headSeq": 70]
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: page), setHead: false)
+        XCTAssertEqual(client.headSeq, 5)
+        XCTAssertEqual(client.partitionSeqs, ["A": 5, "B": 3])
+        try client.applyBatch(["events": [["seq": 71, "partitionId": "A", "op": ["op": "patch",
+            "model": "CanvasNode", "id": "a", "fields": ["y": 123]]]], "headSeq": 71, "partitionSeqs": ["A": 71]])
+        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 123)
+        XCTAssertEqual(client.partitionSeqs, ["A": 71, "B": 3])
     }
 
     @MainActor

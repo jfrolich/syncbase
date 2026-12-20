@@ -431,7 +431,10 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (params.repair) await params.repair(target, handshake.signal);
         do {
           if (!isCurrent() || settled) return;
-          for (const frame of buffer) this.handleMessage(frame);
+          for (const frame of buffer) {
+            if (!isCurrent() || settled) return;
+            this.handleMessage(frame);
+          }
           buffer.length = 0;
           if (params.drained) await params.drained(handshake.signal);
         } while (buffer.length);
@@ -448,7 +451,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (!isCurrent()) return;
         const hello = {
           type: "hello",
-          capabilities: ["stream_v2"],
+          capabilities: ["stream_relay"],
           clientId: params.clientId,
           userId: params.userId,
           syncGroups: params.syncGroups,
@@ -495,7 +498,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         const msg = isSyncbaseBinary(raw) ? decodeWire<any>(raw) : JSON.parse(new TextDecoder().decode(raw));
         if (msg.type === "hello_ack" || (msg.type === "subscribed" && msg.ackId === 0 && !msg.capabilities?.includes("hello_ack"))) {
           void complete(msg.type === "hello_ack" ? msg : undefined).catch(err => restart("repair failed", err));
-        } else if (["subscribed", "upgrade_required", "scope_revoked"].includes(msg.type)) this.handleMessage(ev);
+        } else if (["subscribed", "upgrade_required", "scope_revoked", "revoke"].includes(msg.type)) this.handleMessage(ev);
         else {
           bytes += raw.length;
           buffer.push(ev);

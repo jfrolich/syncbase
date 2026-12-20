@@ -235,7 +235,11 @@ The workspace syncs session headers. Opening a session attaches its own ordered 
 
 On reconnect, the owner reports a durable cursor for each partition in `hello_ack`. The client has 10 seconds to receive that reply, catch up and drain buffered changes. If repair fails, it retries before sending pending edits. Each page and live batch carries its own evictions. Historical groups and subscription hashes let the server decide which rows a reader gained or lost at that point, even after compaction.
 
-Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. The owner checks the parent ACL and write policies before each preview. It records a stream ID per field and closes it even if the final write fails authorization. A terminal command closes the streams it writes across all rows in its batch. Clients ignore previews for closed or superseded streams. A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. `distinctBy` selects one winning hit per session before paging.
+If groups shrink during a handshake, the TypeScript host discards the old buffer, purges unauthorized rows and requests a fresh partition list. Losing a partition triggers a new snapshot. A failed live gap fetch triggers a reconnect with backoff. SQLite rejects maintenance writes from retired owners and repairs a stale head from the surviving log on open.
+
+Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. Client patches use the normal commit queue. Only a leased room handler can preview text to authorized subscribers. The TypeScript client matches `baseSeq` to the durable row and orders previews by `attempt`, then `streamSeq`. Any durable change to the row clears its previews. No preview enters storage.
+
+A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. `distinctBy` selects one winning hit per session before paging.
 
 ## 06 — AI agents
 

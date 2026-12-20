@@ -80,7 +80,6 @@ export interface RowKey {
 }
 
 export interface RowState {
-  fieldStreamFence?: Record<string, { streamId: number; state: "open" | "closed" }>;
   fields: Record<string, FieldEntry>;
   deletedAt: number | null;
   /** Highest `Put` sequence number; only a `Put` newer than `deletedAt` resurrects a tombstone. */
@@ -183,8 +182,6 @@ export interface RowRoute extends RowKey {
 }
 
 export interface CommittedEvent {
-  fieldStreamFence?: RowState["fieldStreamFence"];
-  rowStreamFences?: [RowKey, NonNullable<RowState["fieldStreamFence"]>][];
   routes?: RowRoute[];
   seq: number;
   clientEventId: string | null;
@@ -199,16 +196,13 @@ export interface CommittedEvent {
   coalescedClientEventIds?: string[];
 }
 
-export type StreamRelayFrame = StreamRelayFrameV2;
-export interface StreamRelayFrameV2 extends RowKey {
+export interface StreamRelayFrame extends RowKey {
   scopeKey: string;
   field: string;
   value: string;
-  streamId: number;
+  baseSeq: number;
+  attempt: number;
   streamSeq: number;
-  userId: string;
-  clientId: string;
-  timestampMs: number;
 }
 
 export interface PendingMutation {

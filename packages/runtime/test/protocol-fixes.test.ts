@@ -108,6 +108,24 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     expect(sent[2].batch.prevSeq).toBe(5);
   });
 
+  test("a revoke invalidates the vector sampled by an outstanding hello", async () => {
+    const head = Promise.withResolvers<{ headSeq: number }>();
+    const fanout = new WorkspaceFanout({}, {
+      getHeadSeq: async () => head.promise,
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    });
+    const { sent, ws } = makeMockSocket();
+    let closed: number | undefined;
+    ws.close = code => { closed = code; };
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: ["a", "b"], subscriptions: [] });
+    const hello = fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello" }));
+    await fanout.revokeSyncGroups("u", ["b"]);
+    head.resolve({ headSeq: 4 });
+    await hello;
+    expect(sent.map(m => m.type)).toEqual(["revoke"]);
+    expect(closed).toBe(1012);
+  });
+
   test("cold direct fanout signals a missed first event even on a filtered push", async () => {
     for (const visible of [true, false]) {
       const fanout = new WorkspaceFanout({}, { getHeadSeq: async () => ({ headSeq: 0 }),

@@ -1,7 +1,7 @@
 import { parseScopeKey, type RowKey, type RowState, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
 import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.ts";
 import { scopeAclAllows, stampScopeOp, type CommitBatchEntry, type ScopeAcl } from "./commit-pipeline.ts";
-import { WorkspaceFanout, type SocketAttachment, type StreamCoalescingOptions } from "./fanout.ts";
+import { WorkspaceFanout, type SocketAttachment } from "./fanout.ts";
 import { scopeStoragePrefix, scopeTombstoneKey, wrapR2Bucket, type KeyPrefixMode, type ObjectStoreLike } from "./object-store.ts";
 import { DoSqliteScopeStateStore, ObjectScopeStateStore, type ScopeMeta, type ScopeStateStore } from "./scope-state.ts";
 import type { TailSnapshot } from "./search-index.ts";
@@ -33,7 +33,6 @@ export interface ScopedSyncRoomOptions extends Omit<WorkspaceSequencerOptions, "
   acl: ScopeAcl;
   ctx?: DurableObjectStateLike;
   stateStore?: ScopeStateStore;
-  streamCoalescing?: StreamCoalescingOptions;
   searchProjection?: SearchProjectionOptions;
   onStreamRelay?(frame: StreamRelayFrame): void;
   onAclChange?(acl: ScopeAcl): void;
@@ -85,9 +84,8 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     this.meta = { state: "active", acl: opts.acl, epoch, finalSeq: 0, projectedSeq: 0, projectedAclSeq: opts.acl.aclSeq,
       searchDeleteAcked: false, sweepAfterMs: null, sweepComplete: false };
     this.fanout = new WorkspaceFanout(ctx ?? {}, this, {
-      scope: { key: scopeKey, acl: () => this.meta.acl, head: () => this.sequencer.durableSeq, relay: opts.onStreamRelay },
-      maxMutationsPerBatch: opts.maxMutationsPerBatch,
-      streamCoalescing: opts.streamCoalescing, schemaVersion: opts.schemaVersion, minClientSchemaVersion: opts.minClientSchemaVersion,
+      scope: { key: scopeKey, acl: () => this.meta.acl, head: () => this.sequencer.durableSeq },
+      schemaVersion: opts.schemaVersion, minClientSchemaVersion: opts.minClientSchemaVersion,
     });
     const options: WorkspaceSequencerOptions = {
       ...opts, sql, partitionId: `$scope:${scopeKey}`, storagePrefix, scopeAcl: () => this.meta.acl,
@@ -177,7 +175,6 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     return this.fanout.onWebSocketMessage(ws, raw);
   }
   onWebSocketClose(ws: HibernatableWebSocket) { this.fanout.onWebSocketClose(ws); }
-  flushStreamBuffers() { return this.fanout.flushStreamBuffers(); }
   async submitMutations(entry: CommitBatchEntry) {
     await this.active();
     return this.fanout.submitMutations(entry);
@@ -284,7 +281,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     } finally { release(); }
     const { finalSeq } = this.meta;
     const closedSockets = this.fanout.kickAllSockets(4410, "scope_deleted", { type: "scope_revoked", scopeKey: this.opts.scopeKey, reason: "scope_deleted" });
-    this.fanout.dispose("scope_deleted");
+    this.fanout.dispose();
     clearTimeout(this.timer);
     await this.drain?.catch(() => {});
     await this.sequencer.waitForBackgroundWork();

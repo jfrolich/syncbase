@@ -115,18 +115,25 @@ test("a watched collection settles empty without suspending again after revocati
   host.host.dispose();
 });
 
-test("a durable close before any relay survives restart and a delayed close cannot retire a newer stream", async () => {
+test("row versions reject late relays across restart and a multi-row terminal command", async () => {
   const root = memoryOpfs();
   const first = await setup(root);
   first.store.attachScope(key);
   await first.wait("live");
   const m = (await first.store.load(Message, "m"))!;
-  const fence = (streamId: number, state: "open" | "closed") => ({ text: { streamId, state } });
-  first.scope.commit([{ fieldStreamFence: fence(1, "closed"), op: { op: "patch", ...row, fields: { text: "final" } } }]);
+  // The workspace clock runs ahead of the room before the next room patch.
+  first.workspace.seq = 1500;
+  first.workspace.commit([{ op: { op: "patch", model: "Session", id: "a", fields: { title: "ahead" } } }]);
+  await first.settle();
+  expect(first.host.host.opfsHost!.workspaceCursor).toBe(1501);
+  first.scope.commit([{ op: { op: "patch", ...row, fields: { text: "final" } } }]);
   await first.settle();
   first.stream(99, "late");
   await first.settle();
   expect(m.text).toBe("final");
+  first.stream(1, "fresh", 901);
+  await first.settle();
+  expect(m.text).toBe("fresh");
   first.host.host.dispose();
   const next = await setup(root, 2, 1, first.scope);
   next.store.attachScope(key);
@@ -135,15 +142,15 @@ test("a durable close before any relay survives restart and a delayed close cann
   next.stream(100, "still late");
   await next.settle();
   expect(reopened.text).toBe("final");
-  next.scope.commit([{ fieldStreamFence: fence(2, "open"), op: { op: "patch", ...row, fields: {} } }]);
-  next.stream(1, "new", 2);
-  await next.settle();
-  expect(reopened.text).toBe("new");
-  next.scope.commit([{ fieldStreamFence: fence(1, "closed"), op: { op: "patch", ...row, fields: { text: "old" } } }]);
+  next.stream(7, "prior", 901);
+  next.stream(1, "new", 901, 2);
+  next.stream(8, "stale", 901);
+  next.stream(1, "duplicate", 901, 2);
+  next.stream(2, "future", 902, 2);
   await next.settle();
   expect(reopened.text).toBe("new");
   const other = { model: "Message", id: "second" };
-  next.scope.commit([{ rowStreamFences: [[row, fence(2, "closed")]], op: { op: "batch", ...other, ops: [
+  next.scope.commit([{ op: { op: "batch", ...other, ops: [
     { op: "put", ...other, fields: { sessionId: "a" }, syncGroups: [] }, { op: "patch", ...row, fields: { text: "done" } },
   ] } }]);
   await next.settle();
@@ -153,7 +160,7 @@ test("a durable close before any relay survives restart and a delayed close cann
   last.store.attachScope(key);
   await last.wait("live");
   const final = (await last.store.load(Message, "m"))!;
-  last.stream(102, "late second", 2);
+  last.stream(102, "late second", 901, 3);
   await last.settle();
   expect(final.text).toBe("done");
   last.host.host.dispose();
@@ -167,10 +174,10 @@ test("stream values ignore stale frames, yield to optimistic edits and clear on 
   stream(2, "two"); stream(1, "one");
   await settle();
   expect(message.text).toBe("two");
-  scope.commit([{ fieldStreamFence: { text: { streamId: 1, state: "closed" } }, op: { op: "patch", ...row, fields: { text: "durable" } } }]);
+  scope.commit([{ op: { op: "patch", ...row, fields: { text: "durable" } } }]);
   await settle();
   expect(message.text).toBe("durable");
-  stream(3, "discard");
+  stream(3, "discard", 901);
   detach();
   await wait("detached");
   expect(message.text).toBe("durable");
@@ -179,7 +186,7 @@ test("stream values ignore stale frames, yield to optimistic edits and clear on 
   message.text = "mine";
   await message.save();
   await settle();
-  stream(4, "peer");
+  stream(4, "peer", 901);
   await settle();
   expect(message.text).toBe("mine");
   expect(scope.inbox[0]?.scopeKey).toBe(key);

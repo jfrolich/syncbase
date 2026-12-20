@@ -22,7 +22,7 @@ import {
 } from "@syncbase/client";
 import {
   type AuthenticatedUser,
-  type ScopeAuthorization, type ScopeAcl, type SearchProjectionOptions, type StreamCoalescingOptions,
+  type ScopeAuthorization, type ScopeAcl, type SearchProjectionOptions,
   type ProjectionTargets, type SearchProjectionEvent,
   ScopedSyncRoom, createSyncbaseWorker, SearchProjectionIngestor, DoSqliteProjectionStateStore,
   type BeforeWriteHook,
@@ -339,7 +339,6 @@ export interface StandaloneServerOptions {
   authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
   searchProjection?: SearchProjectionOptions;
   projectionTargets?: ProjectionTargets;
-  streamCoalescing?: StreamCoalescingOptions;
   resolveQueryOnlyPartitions?(auth: AuthenticatedUser, model: string): string[] | Promise<string[]>;
   workspaceId: string;
   /** The `@model` classes of the app. Give this or `schema`. */
@@ -426,8 +425,10 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       }
     };
   }
-  const openWorkspace = (): WorkspaceSequencer => new WorkspaceSequencer({
+  let workspaceEpoch = 0;
+  const openWorkspace = (epoch = ++workspaceEpoch): WorkspaceSequencer => new WorkspaceSequencer({
     ...versions,
+    isFenced: () => closed || epoch !== workspaceEpoch,
     outbox: options.outbox,
     outboxHost: { admit: admission() },
     workspaceId: options.workspaceId,
@@ -469,7 +470,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         outbox: options.outbox, outboxHost: { admit: admission(scopeKey), workspaceCommand: (key, cmd) => sequencer.commitProjection(key, cmd) },
         serverCommands: options.serverCommands, policies: options.policies,
         beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
-        searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing });
+        searchProjection: options.searchProjection });
       rooms.set(scopeKey, room);
     }
     return room;

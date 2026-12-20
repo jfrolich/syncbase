@@ -1,9 +1,9 @@
 # RFC 0006: Server Commands and Minimal Transactional Outbox
 
-- **Status:** Implemented (v3.1).
+- **Status:** Implemented (v3.1 with the ephemeral streaming revision).
 - **Date:** 2026-12-18
 - **Packages:** `@syncbase/client`, `@syncbase/runtime`, `@syncbase/cf`, `@syncbase/node`, `@syncbase/cli`, `@syncbase/schema`, Swift (`syncbase-ffi` / `syncbase-core`), and the Rust sync server.
-- **Wire & storage impact:** Acknowledged `hello`, atomic live evictions, contiguous mirror repair, page-prefix cursors, subscription-filtered HTTP delta, negotiated stream incarnations with durable terminal fences, durable command receipts, and `formatVersion: 4` two-clock WAL/manifest substrate.
+- **Wire & storage impact:** Acknowledged `hello`, atomic live evictions, contiguous mirror repair, page-prefix cursors, subscription-filtered HTTP delta, ephemeral scoped previews, durable command receipts, and `formatVersion: 4` two-clock WAL/manifest substrate.
 - **Related:** [RFC 0002](./0002-stateless-workers-wal-cas.md), [RFC 0003](./0003-search-index-on-object-storage.md), [RFC 0004](./0004-main-thread-cache.md), [RFC 0005](./0005-scoped-sync-sources.md).
 
 `defineServerCommand`, `defineOutboxHandler`, and `defineSyncbaseApp` let one application ship atomic server business rules, crash-safe background handoff, and authenticated HTTP routes on Cloudflare Workers (Durable Objects + R2) or self-hosted Bun with a single deployment.
@@ -46,6 +46,8 @@ Concrete requirements:
 2. **Authoritative handshake:** On `hello`, install `subscriptions`, `lastSeq`, and `partitionSeqs`, then sample the durable authoritative head via `SequencerRpcClient.getHeadSeq(groups)`. In `@syncbase/node` cluster mode, `getHeadSeq` must throw `"owner unavailable"` (closing the socket with code `1012` so the client reconnects) whenever `attach()` fails to reach an authoritative owner; it must never synthesize `{ headSeq: 0 }`.
 3. **Finite repair target:** Send `{ type: "hello_ack", headSeq, partitionSeqs?, ackId?, capabilities? }` and advance the socket's live send boundary to at least that durable vector without dropping concurrent broadcasts. Clients buffer live frames during handshake up to a bounded byte cap (restarting repair if exceeded), catch up over HTTP until every partition cursor reaches the **finite** **`hello_ack`** **target vector** (never chasing an unbounded moving head; falling back to authoritative sequencer repair if a mirror cannot prove contiguous coverage through that target), drain overlapping buffered live frames in order using normal dedup/gap handling, and only then flush pending writes. Never advance durable cursors through unconfirmed speculative events.
 4. **Handshake timeout & legacy servers:** Define a client handshake timeout (default 10s, triggering reconnect) and backward-compatible fallback when connecting to older servers that omit `hello_ack` (detected via server capability or `hello` protocol version).
+5. **Changing authorization:** A group change invalidates the TypeScript host's current attempt, including queued frames. A shrink purges rows outside the union. The fresh hello retains authorized partition cursors and triggers replacement if a partition disappeared. A fan-out that loses authorization during the head read closes with `1012` instead of acknowledging that vector.
+6. **Live repair:** A failed HTTP gap fetch after connect retires the socket and queued successors. Retry with bounded backoff from the applied prefix, even if the next broadcasts are all filtered.
 
 ### 1.3 Subscription-filtered HTTP catch-up and historical ACL metadata
 
@@ -61,35 +63,28 @@ Concrete requirements:
 - `syncbase-core` and `syncbase-ffi` persist `partitionSeqs` atomically inside the native engine alongside applied rows and evictions, and filter partitioned `apply_server_batch` events by their partition's cursor rather than discarding them against the scalar `headSeq`.
 - **No scalar inheritance for unknown partitions:** Once a client uses vector semantics (`partitionSeqs`), a newly authorized partition absent from `partitionSeqs` must start from cursor `0` (or explicit bootstrap) in `PartitionedWorkspaceSequencer.readDelta` — never inherit scalar `afterSeq` from another partition. Removing authorization for a partition purges its local rows and clears its retained cursor so later reauthorization bootstraps cleanly.
 
-### 1.5 Wire-negotiated stream incarnations and durable terminal fences (`StreamRelayFrame`)
+- Partial hydration preserves field clocks without advancing replication coverage. Map each newly covered partition event to `max(localHead + 1, originalSeq)` so a patch at 71 wins over a hydrated field at 70 even when the replication cursor was 5.
 
-Clients map independent sources onto one local engine clock, so comparing a server `baseSeq` against a client row's local `seq` is invalid, and an optional `closedStreamId` fails when the durable commit arrives before the first relay frame or after a restart/watermark eviction.
+### 1.5 Ephemeral scoped previews (`StreamRelayFrame`)
 
-1. **Backward-compatible wire negotiation:** Clients advertise stream-v2 support in `hello` (`capabilities: ["stream_v2"]`). Legacy clients without `stream_v2` keep receiving v1 `StreamRelayFrame` (or have ephemeral streaming disabled while preserving durable replication).
-2. **Authoritative monotonic numeric** **`streamId`** **and durable row fence:**
+Client patches always use the normal FIFO commit path. They never produce previews. Only a scoped outbox handler may call `ctx.stream(model, id, field, value)`. The owner verifies the active lease under the commit lock, reads the live row, rechecks the lease and sends a full replacement string to authorized room subscribers that advertised `capabilities: ["stream_relay"]` in `hello`. Other clients receive durable changes only.
 
 ```ts
-interface StreamRelayFrameV2 {
+interface StreamRelayFrame {
   scopeKey: string;
   model: string;
   id: string;
   field: string;
-  /** Server-assigned monotonic integer incarnation, never reused after owner restart (e.g. derived from commitPosition/epoch). */
-  streamId: number;
-  /** Strictly increasing sequence within `streamId`. */
-  streamSeq: number;
-  /** Full replacement value for `field` (coalescing never drops append-only chunks). */
   value: string;
-  userId: string;
-  clientId: string;
-  timestampMs: number;
+  baseSeq: number;   // durable room row's updatedSeq
+  attempt: number;   // job.attempts, incremented on every durable claim
+  streamSeq: number; // starts at 1 in each handler invocation
 }
 ```
 
-  - Every streamed field carries an authoritative durable fence persisted in row/event metadata (`fieldStreamFence[field] = { streamId: number, state: "open" | "closed" }`, surviving WAL recovery, delta packs, bootstrap, and client snapshot replacement).
-  - Opening a stream (or committing a row with an open stream generation) records `{ streamId, state: "open" }`; the final durable commit for that field records `{ streamId, state: "closed" }`.
-  - `HostCache.streamRelay(frame)` accepts a frame **only** when the confirmed row's durable fence for `field` is `{ streamId: frame.streamId, state: "open" }` (and `frame.streamSeq > lastSeenStreamSeq` for that `streamId`).
-  - Consequently: (a) a final commit arriving before the first relay frame permanently rejects the late relay because the row's durable fence is already `"closed"`, (b) closing `streamId = 1` never closes a newer `streamId = 2`, (c) watermark eviction, tab restart, and rebootstrap cannot reopen a closed stream because the durable row itself carries the fence.
+Scoped rows preserve room sequences independently of the workspace clock. The client accepts a preview only for a live row with exactly that `baseSeq` and a strictly increasing `(attempt, streamSeq)` for that scope, row, field and version. A retry at `(2, 1)` supersedes `(1, 7)`. Use one producing job per field and row version: attempt numbers are job-local.
+
+Any durable update or delete of the row, including inside a batch, supersedes all its previews. An older frame cannot override that commit even after restart or if it arrives first among the previews. A private ack or cancellation alone does not change the row. Finalize or cancel with a row write. Neither the row nor the job stores stream metadata; detaching discards the overlay and its in-memory ordering history.
 
 ### 1.6 Capability and rolling-upgrade compatibility matrix
 
@@ -168,6 +163,7 @@ Rules:
   1. *Application rejection / validation error (Stages 1–2):* Roll back that command's savepoint, return rejection, keep sequencer healthy.
   2. *Provably rolled-back storage error (Stage 3, e.g. SQLite rollback):* Discard isolated view, fail call, keep sequencer healthy.
   3. *Ambiguous durable append (Stage 3, e.g. external WAL timeout) or fenced/corrupt storage:* Fence/stop owner (`walBroken = true`) for takeover recovery.
+     Broken or replaced owners cannot publish SQLite maintenance state. The SQLite manifest head never decreases; opening a source repairs a stale head from the highest surviving WAL sequence.
   4. *Stage-4 in-memory publication failure (Stage 3 succeeded, adoption failed):* Immediately stop serving the partially adopted view (`walBroken = true`) so the owner recovers cleanly from durable storage and retries receive the durable receipt. Keep per-socket WebSocket send failures and notification hook errors isolated from authoritative view adoption.
 
 ### 2.3 Durable command receipts and caller-qualified routing
@@ -253,6 +249,7 @@ Invariants:
 - **Aligned idempotency horizon:** Obligation IDs are intended to be immutable and never reused for the lifetime of a source. Bounded retention (`outboxDoneRetentionMs`, default 24h, and `maxRetainedDoneIds`, default 10,000) trims `"done"` IDs and their corresponding terminal receipts **together on the same** **`commitPosition`** **boundary** so a pruned done ID can never collide with a still-present receipt (and vice versa).
 - **Earliest-due serial lanes:** Total scheduling order is `(deliverAt, commitPosition, emitOrdinal)`. Within a `lane`, at most one unexpired `"running"` job executes at a time; recovery reclaims expired running leases before admitting successors; delayed retries or missing-handler jobs yield to other due ready jobs rather than permanently wedging the lane. Jobs without `lane` run concurrently.
 - **Size guardrails:** Enforce configurable caps on payload bytes (`maxOutboxPayloadBytes`, default 64 KiB), truncated `lastError` bytes (default 2 KiB), and active/dead-letter snapshot bytes (`maxOutboxSnapshotBytes`, default 4 MiB). A command whose outbox emits would exceed the backlog/snapshot cap fails atomically in Stage 2 rather than silently dropping obligations.
+- A lower cap on reopen allows existing jobs to drain without increasing their prior total reservation. New emits must fit the new cap. After a failed claim the runner waits at least one second before retrying.
 
 ### 3.2 Job-bound fenced handler API and settlement rules
 
@@ -281,12 +278,12 @@ Handlers receive a **job-bound** **`OutboxContext`** — never an unfenced syste
 
 - `ctx.workspaceId`, `ctx.scopeKey?`, `ctx.scopeId?`, `ctx.signal: AbortSignal`, `ctx.now()`.
 - `ctx.getRow(model, id)` and `ctx.query(spec)` — local source reads.
-- `ctx.stream({ model, id, field, value, streamId, streamSeq })` — fenced in-process `StreamRelayFrameV2` relay.
+- `ctx.stream(model, id, field, value)` sends a scoped preview as defined in section 1.5.
 - `ctx.commit({ operationId, mutations?, command? })` — intermediate fenced domain commit (requires explicit stable `operationId` for repeatable commits; does not ack the job).
 - `ctx.commitAndAck({ operationId?, mutations?, command? })` — atomic domain write + optional next-outbox emit + job ack. Defaults `operationId` to a deterministic terminal key bound to the immutable job ID; throws on `rejected.length > 0` or `LeaseLostError`.
   - **Receipt-before-lease replay rule:** Logical receipt lookup by `encodeTuple(["outbox", job.id, operationId])` (fingerprint excludes ephemeral `leaseToken`) runs under `lockCommits()` before failing an expired/completed lease. A lost-response retry with matching fingerprint returns the recorded outcome idempotently; a conflicting fingerprint returns `receipt_conflict`; an uncommitted operation with a stale lease throws `LeaseLostError`.
 - `ctx.heartbeat()` — fenced lease extension (`leaseExpiresAt = now + leaseMs`).
-- `ctx.ack()`, `ctx.nack({ deliverAt?, error?, countAttempt? })`, `ctx.deadLetter(error)` — explicit idempotent fenced transitions (`countAttempt: false` supports provider 429 `Retry-After` deferral without burning `maxAttempts`).
+- `ctx.ack()`, `ctx.nack({ deliverAt?, error?, countAttempt? })`, `ctx.deadLetter(error)` are explicit fenced transitions. Every claim increments `attempts`, including after expiry. `countAttempt: false` skips the `maxAttempts` check for this nack only. It never rewinds the lease ordinal used by later checks and backoff.
 - `ctx.workspace.commitCommand({ idempotencyKey, name, id, payload })` — (on scoped rooms) submits to Workspace Core using canonical tuple-encoded receipt key `encodeTuple(["scope-proj", workspaceId, scopeKey, idempotencyKey])` and throws if `rejected.length > 0`.
 
 ### Explicit one-way settlement
@@ -326,7 +323,6 @@ export default defineSyncbaseApp({
   policies,
   beforeWrite,
   authorizeScope,
-  streamCoalescing,
   searchProjection,
   projectionTargets,
   resolveQueryOnlyPartitions,
@@ -393,7 +389,7 @@ else await ctx.storage.deleteAlarm();
 
 Keep `bun run test`, `bun run test:rust`, `bun run typecheck`, and `cargo clippy --workspace --all-targets -- -D warnings` under 10 seconds on a warm build (put exhaustive crash-matrix and fault-injection sweeps in `*.fuzz.ts` / `#[ignore]`).
 
-1. **Phase 1a — Sync correctness:** Section 1 (atomic live evictions, page-prefix invariant, contiguous mirror repair, finite `hello_ack`, subscription-filtered HTTP delta with historical ACL/hash metadata, native Swift `partitionSeqs` + unknown-partition rule, negotiated `StreamRelayFrameV2` + durable row fence).
+1. **Phase 1a — Sync correctness:** Section 1 (atomic live evictions, page-prefix invariant, contiguous mirror repair, finite `hello_ack`, subscription-filtered HTTP delta with historical ACL/hash metadata, native Swift `partitionSeqs` + unknown-partition rule, negotiated ephemeral previews).
 2. **Phase 1b — Server commands & v4 transaction substrate:** Section 2 (two-clock `domainSeq` + `commitPosition` WAL in `epoch` & `follower` modes, mandatory real SQLite `transactionSync`, immutable `txstate` receipt snapshots, isolated transaction view with per-command savepoints, Stage-4 failure recovery, speculative-relay guard, caller-correlated receipt routing, `defineServerCommand`, `ModelWritePolicy`, `defineSyncbaseApp`).
 3. **Phase 2 — Minimal in-room outbox:** Sections 3 and 4 (`sb_outbox`, contiguous `commitPosition` recovery, job-bound fenced `OutboxContext`, receipt-before-lease replay, `FailureDisposition` unsafe replay, earliest-due serial lanes, non-blocking admission-safe DO alarm, standalone startup recovery of all nonterminal jobs, write-ahead conditional `_sb_work/` markers, operator APIs, and an end-to-end agent + Modal reference test).
 
@@ -406,7 +402,7 @@ Keep `bun run test`, `bun run test:rust`, `bun run typecheck`, and `cargo clippy
 | 1a | 3 | Continuous writes during reconnect repair to a finite `hello_ack` vector + bounded live buffer overflow | Reconnect starvation or unbounded buffering |
 | 1a | 4 | New partition B (head 12) added alongside partition A (head 1,000); Swift native restart with asymmetric partition clocks (A=1,000, B=5, offline event 6 on B) | Scalar cursor skipping new or behind partition |
 | 1a | 5 | Subscription-filtered HTTP catch-up after row moves slices and multi-row secondary ACL eviction, across SQLite restart and delta pack consolidation | Lost historical routing metadata or skipped pack block |
-| 1a | 6 | Final durable stream commit arrives *before* first relay; new stream S2 starts before delayed S1 commit arrives; repeat after watermark eviction and restart | Reopening closed stream or closing active newer stream |
+| 1a | 6 | Final row commit arrives before first preview; retry `(2, 1)` supersedes `(1, 7)`; late frames after a terminal batch and restart | Stale previews overriding durable rows or newer attempts |
 | 1b | 7 | Real Bun `openDiskSqlite` statement failure after `sb_wal` + `sb_receipts` insert | Non-transactional partial commit |
 | 1b | 8 | Read head, delta, query, hot rows, and trigger `onAlarm()` while command preparation awaits cold R2 read; plus one rejected command between two accepted commands in a multi-user batch | Uncommitted observation or wrong rollback scope |
 | 1b | 9 | Two simultaneous callers submit the same raw `clientEventId` with different outcomes; command on A expanding to single op on B for A-only subscriber; zero-domain-event command | Misrouted or missing caller receipt |

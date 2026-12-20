@@ -901,7 +901,6 @@ mod tests {
             updated_seq: seq,
             incomplete: false,
             partition: None,
-            field_stream_fence: Default::default(),
         }
     }
 

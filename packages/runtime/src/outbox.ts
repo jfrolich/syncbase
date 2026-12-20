@@ -1,4 +1,4 @@
-import type { MutationOp, QueryResult, QuerySpec, RowState, ServerBatch, StreamRelayFrameV2 } from "@syncbase/client";
+import type { MutationOp, QueryResult, QuerySpec, RowState, ServerBatch } from "@syncbase/client";
 import type { CommandReceipt } from "./host-adapters.ts";
 
 export interface OutboxEmit {
@@ -37,7 +37,6 @@ export interface OutboxJob<Payload = unknown> {
 export interface OutboxCommand { name: string; id: string; payload: unknown }
 export interface WorkspaceCommand extends OutboxCommand { idempotencyKey: string }
 export interface OutboxWrite { operationId?: string; mutations?: MutationOp[]; command?: OutboxCommand }
-export type OutboxStream = Pick<StreamRelayFrameV2, "model" | "id" | "field" | "value" | "streamId" | "streamSeq">;
 export interface NackOptions { deliverAt?: number; error?: string; countAttempt?: boolean }
 export type OutboxRunOutcome = { kind: "ack" } | ({ kind: "nack" } & NackOptions) | { kind: "dead"; error: string };
 export interface OutboxContext {
@@ -48,7 +47,7 @@ export interface OutboxContext {
   now(): number;
   getRow(model: string, id: string): Promise<RowState | null>;
   query(spec: QuerySpec): Promise<QueryResult>;
-  stream(frame: OutboxStream): Promise<void>;
+  stream(model: string, id: string, field: string, value: string): Promise<void>;
   commit(write: OutboxWrite & { operationId: string }): Promise<ServerBatch>;
   commitAndAck(write: OutboxWrite): Promise<ServerBatch>;
   heartbeat(): Promise<void>;
@@ -108,7 +107,7 @@ export async function fingerprint(input: unknown): Promise<string> {
 }
 
 // Terminal records retain the logical fingerprint instead of the provider payload.
-export interface StoredJob extends OutboxJob { digest: string; donePosition?: number; streams?: Record<string, number> }
+export interface StoredJob extends OutboxJob { digest: string; donePosition?: number }
 export type OutboxWalOp = { job: StoredJob } | { prune: string; receiptKeys: string[] };
 
 // Reserve the longest lifecycle representation so claiming or retrying a job
@@ -181,6 +180,16 @@ export class OutboxStage {
     if (!this.changes.size) return [];
     let remaining = (this.options?.maxOutboxSnapshotBytes ?? 4194304) - 1;
     for (const job of this.merged()) remaining -= reservedBytes(job);
+    // A redeploy may lower the cap below outstanding reservations. Existing
+    // work can drain without growing that backlog; emit still enforces the cap.
+    if (remaining < 0) {
+      let growth = 0;
+      for (const [id, job] of this.changes) {
+        const old = this.jobs.get(id);
+        growth += reservedBytes(job) - (old ? reservedBytes(old) : 0);
+      }
+      remaining = Math.max(remaining, -growth);
+    }
     if (remaining < 0) {
       for (const [id, job] of this.changes) {
         if (job.lastError === undefined) continue;

@@ -139,7 +139,6 @@ fn arb_row() -> impl Strategy<Value = RowState> {
                 sync_groups_seq,
                 incomplete,
                 partition,
-                field_stream_fence: Default::default(),
             }
         })
 }

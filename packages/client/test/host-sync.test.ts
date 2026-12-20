@@ -56,7 +56,7 @@ function countingPort(port: SharedPortLike) {
   return { port, seen };
 }
 
-function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreReject) => void } = {}) {
+function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreReject) => void; retryBaseDelayMs?: number } = {}) {
   const srv = new ScriptedServer(wasm, schema);
   const n = opts.rows ?? 0;
   if (n > 0) {
@@ -72,6 +72,7 @@ function setup(opts: { rows?: number; groups?: string[]; onReject?: (r: StoreRej
     wasm,
     dbName: "host-sync",
     transport,
+    retryBaseDelayMs: opts.retryBaseDelayMs,
     opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 },
   });
   const tab = countingPort(host.connect());
@@ -104,6 +105,65 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     host.host.dispose();
   });
 
+  test("a group shrink supersedes an outstanding first hello and discards its buffered partition", async () => {
+    const { host, transport } = setup();
+    const upstream: SyncTransport = transport;
+    Object.assign(upstream, { repairsOnConnect: true });
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const opened: string[][] = [];
+    const vector = (groups: string[]): Record<string, number> => groups.includes("b") ? { A: 8, B: 4 } : { A: 8 };
+    upstream.fetchBootstrap = async groups => ({ headSeq: 8, partitionSeqs: vector(groups), rows: [] });
+    upstream.connect = async params => {
+      opened.push(params.syncGroups);
+      if (opened.length === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      await params.repair!({ headSeq: 8, partitionSeqs: vector(params.syncGroups) });
+      if (params.syncGroups.includes("b")) host.host.sync.onServerBatch({ partitionId: "B", headSeq: 5, rejected: [], events: [
+        { seq: 5, clientEventId: null, op: { op: "put", model: "Issue", id: "revoked", fields: { title: "hidden" }, syncGroups: ["b"] } },
+      ] });
+      await params.drained!();
+    };
+    const connecting = host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: ["a", "b"], schemaVersion: 1 });
+    await started.promise;
+    await host.host.sync.setSyncGroups("tab", ["a"]);
+    release.resolve();
+    await connecting;
+    expect(opened).toEqual([["a", "b"], ["a"]]);
+    expect(host.host.opfsHost!.partitionSeqs).toEqual({ A: 8 });
+    expect(host.host.opfsHost!.engine!.get("Issue", "revoked")).toBeUndefined();
+    host.host.dispose();
+  });
+
+  test("failed live gap repair retries without another visible broadcast", async () => {
+    const { host, transport, srv } = setup({ retryBaseDelayMs: 1 });
+    const upstream: SyncTransport = transport;
+    Object.assign(upstream, { repairsOnConnect: true });
+    const repaired = Promise.withResolvers<void>();
+    const cursors: number[] = [];
+    upstream.connect = async params => {
+      await params.repair!({ headSeq: srv.seq });
+      await params.drained!();
+      host.host.sync.onConnectionState("connected");
+      if (srv.seq === 3) repaired.resolve();
+    };
+    upstream.fetchDelta = async (cursor, groups) => {
+      cursors.push(cursor);
+      if (cursors.length === 1) throw Error("temporary HTTP failure");
+      return srv.delta(cursor, groups, {});
+    };
+    await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: ["a"], schemaVersion: 1 });
+    srv.commit(["a", "b", "b"].map((g, i) => ({ op: { op: "put" as const, model: "Issue", id: `${i}`, fields: { title: g }, syncGroups: [g] } })));
+    host.host.sync.onServerBatch({ events: [], rejected: [], prevSeq: 1, headSeq: 2 });
+    await repaired.promise;
+    expect(cursors).toEqual([0, 0]);
+    expect(host.host.opfsHost!.workspaceCursor).toBe(3);
+    expect(host.host.opfsHost!.engine!.get("Issue", "0")).toBeDefined();
+    expect(host.host.opfsHost!.engine!.get("Issue", "1")).toBeUndefined();
+    host.host.dispose();
+  });
+
   test("buffered gap failure rejects this handshake without poisoning the next attempt", async () => {
     const { host, transport } = setup({ rows: 1 });
     const upstream: SyncTransport = transport;
@@ -129,7 +189,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
       await params.drained!();
       const bootstrap = upstream.fetchBootstrap.bind(upstream);
       upstream.fetchBootstrap = async (_, __, signal) => {
-        expect(signal).toBe(controller.signal);
+        expect(signal?.aborted).toBe(false);
         controller.abort(new Error("timeout"));
         signal!.throwIfAborted();
         throw new Error("missing cancellation");

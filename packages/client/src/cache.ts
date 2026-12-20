@@ -563,8 +563,7 @@ export class HostCache implements RowSource {
 
   private streamOpen(frame: StreamRelayFrame) {
     const row = this.client.row(frame.model, frame.id, "__confirmed") ?? this.client.row(frame.model, frame.id);
-    const fence = row?.fieldStreamFence?.[frame.field];
-    return fence?.state === "open" && fence.streamId === frame.streamId;
+    return row && !isRowDeleted(row) && row.updatedSeq === frame.baseSeq;
   }
 
   streamRelay(frame: StreamRelayFrame) {
@@ -573,7 +572,8 @@ export class HostCache implements RowSource {
     let fields = this._streamOverlay.get(key);
     if (!fields) this._streamOverlay.set(key, fields = new Map());
     const prior = fields.get(frame.field);
-    if (prior?.streamId === frame.streamId && prior.streamSeq >= frame.streamSeq) return;
+    if (prior?.scopeKey === frame.scopeKey && prior.baseSeq === frame.baseSeq &&
+        (prior.attempt > frame.attempt || (prior.attempt === frame.attempt && prior.streamSeq >= frame.streamSeq))) return;
     fields.set(frame.field, frame);
     this.rehydrate(undefined, frame.model, frame.id, true);
   }
@@ -582,7 +582,7 @@ export class HostCache implements RowSource {
     for (const [key, fields] of this._streamOverlay) {
       let changed: RowKey | undefined;
       for (const [name, f] of fields) {
-        if (scopeKey !== f.scopeKey || (rows && (!rows.some(r => r.model === f.model && r.id === f.id) || this.streamOpen(f)))) continue;
+        if (scopeKey !== f.scopeKey || (rows && (seq <= f.baseSeq || !rows.some(r => r.model === f.model && r.id === f.id)))) continue;
         fields.delete(name);
         changed = f;
       }

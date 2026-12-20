@@ -215,7 +215,6 @@ export interface RustRowStateJson {
   sync_groups_seq?: number;
   sync_groups: string[];
   updated_seq: number;
-  field_stream_fence?: RowState["fieldStreamFence"];
 }
 
 export function scalarToRustValue(v: ScalarValue): RustValueJson {
@@ -274,7 +273,6 @@ export function rowStateToRustJson(row: RowState): RustRowStateJson {
     sync_groups_seq: row.syncGroupsSeq ?? 0,
     sync_groups: [...row.syncGroups],
     updated_seq: row.updatedSeq,
-    ...(row.fieldStreamFence ? { field_stream_fence: row.fieldStreamFence } : {}),
   };
 }
 
@@ -306,7 +304,6 @@ export function rustJsonToRowState(raw: RustRowStateJson): RowState {
     syncGroupsSeq: raw.sync_groups_seq ?? 0,
     syncGroups: [...raw.sync_groups],
     updatedSeq: raw.updated_seq,
-    ...(raw.field_stream_fence ? { fieldStreamFence: raw.field_stream_fence } : {}),
   };
 }
 

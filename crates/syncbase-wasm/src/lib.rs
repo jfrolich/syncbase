@@ -444,7 +444,7 @@ impl WasmEngine {
                     };
                     let rejected = if last { std::mem::take(&mut batch.rejected) } else { Vec::new() };
                     *next = end;
-                    let slice = ServerBatch { events, rejected, head_seq: head, ..Default::default() };
+                    let slice = ServerBatch { events, rejected, head_seq: head, scoped: batch.scoped, ..Default::default() };
                     (self.live.apply_server_batch(&mut self.inner, &slice), last)
                 }
                 Ingest::Rows { rows, head_seq } => match rows.next_chunk(k) {

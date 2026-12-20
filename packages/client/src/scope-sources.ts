@@ -170,6 +170,7 @@ export class ScopeSources {
         if (!current()) return;
         await host.replaceScopeConfirmed(key, encodeRows(boot.rows));
         host.advanceSource(boot.headSeq, key);
+        this.deps.clear(key);
         this.deps.flush();
       });
     };
@@ -206,7 +207,7 @@ export class ScopeSources {
       draining = true;
       while (current() && inbox.length) {
         const b = inbox.shift()!;
-        if ("streamId" in b) {
+        if ("baseSeq" in b) {
           this.deps.relay(b);
           continue;
         }
@@ -222,7 +223,7 @@ export class ScopeSources {
       this.set(s, "live");
       this.send(s);
     };
-    // A preview can arrive while the opening fence is still being published.
+    // A preview can arrive before the durable row update reaches the tabs.
     const enqueue = (b: ServerBatch | StreamRelayFrame) => {
       inbox.push(b);
       if (s.state === "live") void drain().catch(err => this.fail(s, gen, err));

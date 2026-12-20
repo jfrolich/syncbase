@@ -62,6 +62,9 @@ pub struct RejectedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ServerBatch {
     pub events: Vec<CommittedEvent>,
+    /// The unlogged host already filtered these disjoint rows by their room cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scoped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_seqs: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

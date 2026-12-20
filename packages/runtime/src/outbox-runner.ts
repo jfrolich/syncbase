@@ -1,4 +1,4 @@
-import { parseScopeKey, type ServerBatch, type StreamRelayFrameV2 } from "@syncbase/client";
+import { isRowDeleted, parseScopeKey, type ServerBatch, type StreamRelayFrame } from "@syncbase/client";
 import { encodeTuple, fingerprint, LeaseLostError, truncateError, type OutboxContext, type OutboxFilter,
   type OutboxHandler, type OutboxOptions, type OutboxRunOutcome, type OutboxStage, type OutboxWrite,
   type StoredJob, type WorkspaceCommand } from "./outbox.ts";
@@ -18,7 +18,7 @@ export interface OutboxHost {
   admit?<T>(run: () => Promise<T>): Promise<T>;
   beforeAppend?(deadline: number): Promise<void>;
   workspaceCommand?(scopeKey: string, command: WorkspaceCommand): Promise<ServerBatch>;
-  relay?(frame: StreamRelayFrameV2): void;
+  relay?(frame: StreamRelayFrame): void;
 }
 
 interface Source extends Pick<OutboxContext, "workspaceId" | "scopeKey" | "getRow" | "query"> {
@@ -33,7 +33,7 @@ function order(a: StoredJob, b: StoredJob) {
 }
 
 function done(job: StoredJob, donePosition: number): StoredJob {
-  return { ...job, status: "done", payload: null, streams: undefined, lastError: undefined, donePosition, updatedAt: Date.now(),
+  return { ...job, status: "done", payload: null, lastError: undefined, donePosition, updatedAt: Date.now(),
     leaseToken: "", leaseExpiresAt: 0, interrupted: false };
 }
 
@@ -49,6 +49,7 @@ export class OutboxRunner {
   private stopped = false;
   private draining = false;
   private missingAt = 0;
+  private retryAt = 0;
   private readonly concurrency: number;
 
   constructor(private source: Source, private options?: OutboxOptions, private host?: OutboxHost) {
@@ -93,7 +94,7 @@ export class OutboxRunner {
     }
     const candidate = running < this.concurrency && ready.sort(order).find(j => !j.lane || !lanes.has(j.lane));
     if (candidate) next = Math.min(next, candidate.deliverAt);
-    return { next, candidate, expired };
+    return { next: Math.max(next, this.retryAt), candidate, expired };
   }
 
   nextWakeAt() {
@@ -120,7 +121,10 @@ export class OutboxRunner {
 
   wake(): Promise<void> {
     if (this.stopped || this.draining) return Promise.resolve();
-    return this.pumping ??= this.pump().finally(() => { this.pumping = undefined; this.changed(); });
+    return this.pumping ??= this.pump().catch(error => {
+      this.retryAt = Date.now() + 1000;
+      throw error;
+    }).finally(() => { this.pumping = undefined; this.changed(); });
   }
 
   private recover(job: StoredJob, drain: boolean): StoredJob {
@@ -151,7 +155,7 @@ export class OutboxRunner {
         } else if (candidate) {
           const h = this.handler(candidate)!;
           const now = Date.now();
-          claimed = { ...candidate, status: "running", leaseToken: crypto.randomUUID(),
+          claimed = { ...candidate, status: "running", attempts: candidate.attempts + 1, leaseToken: crypto.randomUUID(),
             leaseExpiresAt: now + (h.leaseMs ?? 60000), updatedAt: now,
             replay: candidate.replay === "unsafe" ? "unsafe" : h.replay ?? "safe" };
           stage.changes.set(candidate.id, claimed);
@@ -183,7 +187,7 @@ export class OutboxRunner {
       return current;
     };
     let settled = false;
-    const watermarks = new Map<string, number>();
+    let streamSeq = 0;
     const misuse = () => this.report(new Error("outbox_already_settled"), job.id);
     const finish = async (outcome: OutboxRunOutcome, ambiguous = false) => {
       if (settled) return misuse();
@@ -191,12 +195,12 @@ export class OutboxRunner {
         const current = lease();
         const now = Date.now();
         if (outcome.kind === "ack") return void stage.changes.set(job.id, done(current, stage.position));
-        const attempts = job.attempts + (outcome.kind === "nack" && outcome.countAttempt === false ? 0 : 1);
-        const dead = outcome.kind === "dead" || (!ambiguous && attempts >= (h.maxAttempts ?? 5));
-        const delay = Math.min(h.backoffMaxMs ?? 60000, (h.backoffBaseMs ?? 1000) * 2 ** Math.max(0, attempts - 1));
+        const counted = !ambiguous && (outcome.kind !== "nack" || outcome.countAttempt !== false);
+        const dead = outcome.kind === "dead" || (counted && job.attempts >= (h.maxAttempts ?? 5));
+        const delay = Math.min(h.backoffMaxMs ?? 60000, (h.backoffBaseMs ?? 1000) * 2 ** (job.attempts - 1));
         const deliverAt = outcome.kind === "nack" ? outcome.deliverAt ?? now + delay : now;
         if (!Number.isSafeInteger(deliverAt)) throw new Error("invalid deliverAt");
-        stage.changes.set(job.id, { ...current, status: dead ? "dead" : "pending", attempts,
+        stage.changes.set(job.id, { ...current, status: dead ? "dead" : "pending",
           interrupted: job.interrupted || ambiguous, deliverAt, updatedAt: now, leaseExpiresAt: 0, leaseToken: "",
           lastError: outcome.error && truncateError(outcome.error, this.options?.maxLastErrorBytes) });
       } });
@@ -218,18 +222,13 @@ export class OutboxRunner {
     const ctx: OutboxContext = {
       workspaceId, scopeKey, scopeId: scopeKey && parseScopeKey(scopeKey).id, signal, now: () => Date.now(),
       getRow: this.source.getRow, query: this.source.query,
-      stream: async frame => this.source.snapshot(async () => {
+      stream: (model, id, field, value) => this.source.snapshot(async () => {
         lease();
         if (!scopeKey || !this.host?.relay) throw new Error("stream requires a scoped room");
-        const { model, id, field, streamId, streamSeq } = frame;
-        const key = encodeTuple([model, id, field]);
-        const fence = (await this.source.getRow(model, id))?.fieldStreamFence?.[field];
-        if (lease().streams?.[key] !== streamId || fence?.streamId !== streamId || fence?.state !== "open") throw new Error("stream_closed");
-        const incarnation = encodeTuple([key, String(streamId)]);
-        if (!Number.isSafeInteger(streamSeq) || streamSeq <= (watermarks.get(incarnation) ?? -1)) throw new Error("invalid streamSeq");
-        watermarks.set(incarnation, streamSeq);
-        this.host.relay({ model, id, field, value: frame.value, streamId, streamSeq,
-          scopeKey, userId: "_outbox", clientId: "_outbox", timestampMs: Date.now() });
+        const row = await this.source.getRow(model, id);
+        const attempt = lease().attempts;
+        if (!row || isRowDeleted(row) || signal.aborted) throw new Error("stream_closed");
+        this.host.relay({ scopeKey, model, id, field, value, baseSeq: row.updatedSeq, attempt, streamSeq: ++streamSeq });
       }),
       commit: write => commit(write, false), commitAndAck: write => commit(write, true),
       heartbeat: async () => {

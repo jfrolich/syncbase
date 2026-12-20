@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { MutationOp, SchemaDescriptor, StreamRelayFrameV2 } from "@syncbase/client";
+import type { MutationOp, SchemaDescriptor, StreamRelayFrame } from "@syncbase/client";
 import { defineOutboxHandler, defineServerCommand, LeaseLostError, MemoryObjectStore, ScopedSyncRoom, WorkspaceSequencer,
   type OutboxContext, type OutboxOptions } from "../src/index.ts";
 import { bunSqlite, entry } from "./phase3-helpers.ts";
@@ -18,13 +18,14 @@ const schema: SchemaDescriptor = { models: {
 const patch = (title: string): MutationOp => ({ op: "patch", model: "AgentStep", id: "step", fields: { title } });
 const command = (name: string, payload: unknown = null) => entry(name, [{ op: "command", model: "AgentStep", id: "step", name, payload }]);
 
-test("one terminal command closes both rows' latest generations in the job's durable transaction", async () => {
+test("relays use the durable row and lease attempt; a terminal command advances both rows", async () => {
   const model = "AgentStep";
   const ids = ["step", "other"];
   const tasks: Promise<unknown>[] = [];
-  const frames: StreamRelayFrameV2[] = [];
+  const frames: StreamRelayFrame[] = [];
+  let stale!: OutboxContext;
   const options = { ...common, schema, acl, scopeKey: "session:eng", sql: bunSqlite(), objectStore: new MemoryObjectStore(),
-    waitUntil: (task: Promise<unknown>) => tasks.push(task), onStreamRelay: (f: StreamRelayFrameV2) => frames.push(f),
+    waitUntil: (task: Promise<unknown>) => tasks.push(task), onStreamRelay: (f: StreamRelayFrame) => frames.push(f),
     outboxHost: { changed() {} }, serverCommands: [
       defineServerCommand({ name: "start", model, execute: () => ({
         mutations: ids.map(id => ({ op: "put" as const, model, id, fields: { teamId: "eng", title: "" }, syncGroups: [] })),
@@ -34,22 +35,38 @@ test("one terminal command closes both rows' latest generations in the job's dur
         { op: "put", model, id: "other", fields: { teamId: "eng", title: "final:other" }, syncGroups: [] }, patch("final:step"),
       ] }),
     ], outbox: { authorizeAdmin: () => true, handlers: [defineOutboxHandler({ topic: "model", async run(job, ctx) {
-      if (job.attempts) {
-        await ctx.commit({ operationId: "draft:0", mutations: [patch("draft")] });
+      if (job.attempts === 2) {
+        await ctx.stream(model, "step", "title", "retry");
+        await ctx.stream(model, "other", "title", "more");
         await ctx.commitAndAck({ command: { name: "finish", id: "step", payload: null } });
         return;
       }
-      for (const id of ["step", "other", "step"]) {
-        const { headSeq } = await ctx.commit({ operationId: `draft:${frames.length}`, mutations: [{ ...patch("draft"), id }] });
-        await ctx.stream({ model, id, field: "title", value: "partial", streamId: headSeq, streamSeq: 1 });
-      }
+      stale = ctx;
+      for (let i = 1; i <= 7; i++) await ctx.stream(model, "step", "title", `token:${i}`);
       await ctx.nack({ deliverAt: 0 });
     } })] } };
   const room = new ScopedSyncRoom(options);
+  const observe = async (capabilities: string[]) => {
+    const received: StreamRelayFrame[] = [];
+    let attachment: unknown;
+    const ws = { send(raw: unknown) {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === "streamRelay") received.push(msg.frame);
+    }, close() {}, serializeAttachment(a: unknown) { attachment = a; }, deserializeAttachment: () => attachment };
+    await room.acceptClient(ws, { clientId: `observer:${capabilities}`, userId: "bob", syncGroups: acl.syncGroups, subscriptions: [] });
+    await room.onWebSocketMessage(ws, JSON.stringify({ type: "hello", capabilities, lastSeq: 0 }));
+    return received;
+  };
+  const peer = await observe(["stream_relay"]), legacy = await observe([]);
   await room.commitBatch(command("start"));
   await room.outboxRunner.wake();
   while (tasks.length) await Promise.all(tasks.splice(0));
-  expect(frames.map(f => f.streamId)).toEqual([2, 3, 4]);
+  await expect(stale.stream(model, "step", "title", "stale")).rejects.toBeInstanceOf(LeaseLostError);
+  expect(peer).toEqual(frames);
+  expect(legacy).toBeEmpty();
+  expect(frames).toHaveLength(7);
+  expect(frames[6]).toEqual({ scopeKey: "session:eng", model, id: "step", field: "title", value: "token:7", baseSeq: 1, attempt: 1, streamSeq: 7 });
+  expect(room.sequencer.durableSeq).toBe(1);
   room.dispose();
   const retry = new ScopedSyncRoom(options);
   await retry.ensureInitialized();
@@ -57,20 +74,20 @@ test("one terminal command closes both rows' latest generations in the job's dur
   while (tasks.length) await Promise.all(tasks.splice(0));
   retry.dispose();
   const restarted = new ScopedSyncRoom(options);
-  const delta = await restarted.readScopeDelta(4);
+  const delta = await restarted.readScopeDelta(1);
   expect(delta.events).toHaveLength(1);
-  expect(delta.events[0]?.rowStreamFences).toHaveLength(2);
+  expect(frames.slice(7)).toMatchObject([{ baseSeq: 1, attempt: 2, streamSeq: 1 }, { baseSeq: 1, attempt: 2, streamSeq: 2 }]);
   expect((await restarted.outboxRunner.listOutbox()).jobs[0]?.status).toBe("done");
-  for (const [id, streamId] of [["step", 4], ["other", 3]] as const) {
+  for (const id of ids) {
     const row = await restarted.sequencer.getAuthoritativeRow(model, id);
     expect(row?.fields.title?.value).toBe(`final:${id}`);
-    expect(row?.fieldStreamFence?.title).toEqual({ streamId, state: "closed" });
+    expect(row?.updatedSeq).toBe(2);
   }
   restarted.dispose();
 });
 
 test("a detached tool completes before dispatch returns; equal job IDs project independently and parent closure wins", async () => {
-  const frames: StreamRelayFrameV2[] = [], cancelled: string[] = [], reports: unknown[] = [];
+  const frames: StreamRelayFrame[] = [], cancelled: string[] = [], reports: unknown[] = [];
   const env: ExecutionEnv = {
     async spawn(id, webhook) { await webhook(id); return `sandbox:${id}`; },
     async terminate(handle) { cancelled.push(handle); },
@@ -107,8 +124,8 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
   const active = deferred<OutboxContext>();
   const handlers: OutboxOptions["handlers"] = [
     { topic: "model", async run(_, ctx) {
-      const opened = await ctx.commit({ operationId: "draft", mutations: [patch("")] });
-      await ctx.stream({ model: "AgentStep", id: "step", field: "title", value: "Build?", streamId: opened.headSeq, streamSeq: 1 });
+      await ctx.commit({ operationId: "draft", mutations: [patch("")] });
+      await ctx.stream("AgentStep", "step", "title", "Build?");
       await ctx.commitAndAck({ mutations: [patch("needs approval")] });
     } },
     { topic: "tool", async run(job, ctx) {
@@ -157,7 +174,7 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
     await run(room);
     const step = await room.sequencer.getAuthoritativeRow("AgentStep", "step");
     expect(step?.fields.title?.value).toBe("needs approval");
-    expect(step?.fieldStreamFence?.title).toEqual({ streamId: frames.at(-1)!.streamId, state: "closed" });
+    expect(step!.updatedSeq).toBeGreaterThan(frames.at(-1)!.baseSeq);
     expect(room.outboxRunner.nextWakeAt()).toBeUndefined();
     await room.commitBatch(command("approve"));
     await run(room);

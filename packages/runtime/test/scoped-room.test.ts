@@ -3,14 +3,12 @@ import { PnCounterCrdtCodec } from "@syncbase/client";
 import { MemoryObjectStore, ScopedSyncRoom, createSyncbaseWorker, deleteScope, objectStoreAsR2Bucket, scopeStoragePrefix, scopeTombstoneKey, workspaceStoragePrefix } from "../src/index.ts";
 import { bunSqlite, del, entry, patch, put } from "./phase3-helpers.ts";
 import { acl, common, source } from "./scope-helpers.ts";
-import { streamChange, type StreamMutation } from "../src/commit-pipeline.ts";
 
 const id = "01H00000000000000000000000";
 const create = put(id, { teamId: "eng", title: "initial" }, ["team:forged"]);
 const setup = () => {
   const objectStore = new MemoryObjectStore();
-  const room = new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, sql: bunSqlite(),
-    streamCoalescing: { fields: ["Issue.title"], flushIntervalMs: 10000 } });
+  const room = new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, sql: bunSqlite() });
   return { room, objectStore };
 };
 
@@ -120,39 +118,21 @@ test("read-only rejections carry no cursor, and ACL changes close denied sockets
   room.dispose();
 });
 
-test("switching writers on one field closes each burst in admission order", async () => {
+test("switching writers on one field commits every write in FIFO order", async () => {
   const { room } = setup();
   await room.commitBatch(entry("start", [create]));
   const results = await Promise.all(["A1", "B1", "A2"].map(title => room.submitMutations({
     ...entry(title, [patch(id, { title })]), userId: title[0]!,
   })).concat(room.submitMutations(entry("end", [patch(id, { votes: 1 })]))));
-  expect(results.slice(0, 3).map(r => r.events[0]?.fieldStreamFence?.title?.streamId)).toEqual([2, 4, 6]);
-  expect(await room.sequencer.getAuthoritativeRow("Issue", id)).toMatchObject({ fields: { title: { value: "A2" } },
-    fieldStreamFence: { title: { streamId: 6, state: "closed" } } });
+  expect(results.map(r => r.events[0]?.seq)).toEqual([2, 3, 4, 5]);
+  expect((await room.sequencer.getAuthoritativeRow("Issue", id))?.fields.title?.value).toBe("A2");
   room.dispose();
 });
 
-test("a superseded finalization cannot replace text or retire the newer preview", async () => {
-  const { room } = setup();
-  await room.commitBatch(entry("start", [create]));
-  const change = (tag: string, streamId?: number) => {
-    const write = entry(tag, [patch(id, { title: tag })]);
-    (write.mutations[0] as StreamMutation)[streamChange] = { fields: ["title"], streamId,
-      preview: streamId === undefined ? () => {} : undefined };
-    return room.commitBatch(write);
-  };
-  await change("first");
-  await change("second");
-  const stale = await change("stale", 2);
-  expect(stale.rejected[0]?.reason).toBe("superseded stream");
-  expect(await room.sequencer.getAuthoritativeRow("Issue", id)).toMatchObject({ fields: { title: { value: "initial" } },
-    fieldStreamFence: { title: { streamId: 3, state: "open" } } });
-  room.dispose();
-});
-
-test("stream splitting preserves the original mutation budget", async () => {
+test("HTTP and socket writes enforce the batch limit after dedup", async () => {
   const room = new ScopedSyncRoom({ ...common, acl, objectStore: new MemoryObjectStore(), scopeKey: source.scopeKey,
-    sql: bunSqlite(), maxMutationsPerBatch: 1, streamCoalescing: { fields: ["Issue.title"] } });
+    sql: bunSqlite(), maxMutationsPerBatch: 1,
+    serverCommands: [{ name: "rename", model: "Issue", execute: () => [patch(id, { title: "new" })] }] });
   const result = await room.submitMutations(entry("limit", [create, create]));
   expect(result.rejected).toEqual([{ clientEventId: "limit-1", reason: "batch limit exceeded (max 1)" }]);
   expect(result.events).toHaveLength(1);
@@ -163,48 +143,24 @@ test("stream splitting preserves the original mutation budget", async () => {
   }, close() {}, serializeAttachment(a: unknown) { att = a; }, deserializeAttachment: () => att };
   await room.acceptClient(ws, { clientId: "writer", userId: "alice", syncGroups: acl.syncGroups, subscriptions: [] });
   await room.onWebSocketMessage(ws, JSON.stringify({ type: "mutate", mutations: entry("ws", [create, create]).mutations }));
-  await room.fanout.flushStreamBuffers();
   expect(rejected).toEqual(["ws-1"]);
   expect(room.sequencer.durableSeq).toBe(2);
+  const first = entry("rename", [{ op: "command", model: "Issue", name: "rename", id, payload: null }]);
+  expect((await room.submitMutations(first)).ackedClientEventIds).toEqual(["rename-0"]);
+  const retry = entry("another", [create]);
+  retry.mutations.push(first.mutations[0]!);
+  expect(await room.submitMutations(retry)).toMatchObject({ rejected: [], ackedClientEventIds: ["rename-0"] });
+  expect(room.sequencer.durableSeq).toBe(4);
   room.dispose();
 });
 
-test("stream relays immediately; a scalar barrier flushes one FIFO event with every id", async () => {
-  const { room } = setup();
-  const messages: string[] = [];
-  let att: unknown;
-  const ws = { send: (msg: unknown) => { messages.push(String(msg)); }, close() {},
-    serializeAttachment(a: unknown) { att = a; }, deserializeAttachment: () => att };
-  await room.acceptClient(ws, { clientId: "observer", userId: "b", syncGroups: acl.syncGroups, subscriptions: [] });
-  await room.onWebSocketMessage(ws, JSON.stringify({ type: "hello", capabilities: ["stream_v2"], subscriptions: [], lastSeq: 0 }));
-  const burst = Array.from({ length: 50 }, (_, i) => patch(id, { title: String(i) }));
-  const batch = await room.submitMutations(entry("burst", [create, ...burst, patch(id, { votes: 1 })]));
-  expect(messages.filter(m => m.includes("streamRelay"))).toHaveLength(50);
-  expect(batch.events.map(e => e.seq)).toEqual([1, 3, 4]);
-  expect(batch.events[1]?.fieldStreamFence).toEqual({ title: { streamId: 2, state: "closed" } });
-  expect(batch.events[1]?.op).toMatchObject({ fields: { title: "49" } });
-  expect(new Set(batch.events[1]?.coalescedClientEventIds).size).toBe(50);
-  // A retry of an earlier token gets an ack, never a preview over the newer confirmed text.
-  const retry = entry("burst", [create, burst[0]!]);
-  retry.mutations.shift();
-  for (const cold of [false, true]) {
-    if (cold) await room.flushL0ToR2();
-    const row = await room.sequencer.getAuthoritativeRow("Issue", id);
-    expect(row?.fieldStreamFence).toEqual({ title: { streamId: 2, state: "closed" } });
-    expect(await room.submitMutations(retry)).toMatchObject({ events: [], ackedClientEventIds: ["burst-1"] });
-    expect(messages.filter(m => m.includes("streamRelay"))).toHaveLength(50);
-  }
-  room.dispose();
-});
-
-test("peers only see approved, rewritten stream values and a refused finalization retires the preview", async () => {
+test("client patches pass field policy and beforeWrite without relaying previews", async () => {
   const previews: string[] = [];
   const room = new ScopedSyncRoom({ ...common, acl, objectStore: new MemoryObjectStore(), scopeKey: source.scopeKey, sql: bunSqlite(),
-    streamCoalescing: { fields: ["Issue.title", "Issue.secret"], flushIntervalMs: 10000 },
     policies: { Issue: { serverOnlyFields: ["secret"] } },
     async beforeWrite({ op }) {
       if (op.op !== "patch" || typeof op.fields.title !== "string") return { ok: true };
-      if (op.fields.title === "blocked" || previews.includes("safe:expire")) return { ok: false, reason: "denied" };
+      if (op.fields.title === "blocked") return { ok: false, reason: "denied" };
       return { ok: true, op: { ...op, fields: { ...op.fields, title: `safe:${op.fields.title}` } } };
     },
   });
@@ -214,15 +170,13 @@ test("peers only see approved, rewritten stream values and a refused finalizatio
     if (msg.type === "streamRelay") previews.push(msg.frame.value);
   }, close() {}, serializeAttachment(a: unknown) { att = a; }, deserializeAttachment: () => att };
   await room.acceptClient(peer, { clientId: "observer", userId: "b", syncGroups: acl.syncGroups, subscriptions: [] });
-  await room.onWebSocketMessage(peer, JSON.stringify({ type: "hello", capabilities: ["stream_v2"], subscriptions: [], lastSeq: 0 }));
+  await room.onWebSocketMessage(peer, JSON.stringify({ type: "hello", capabilities: ["stream_relay"], subscriptions: [], lastSeq: 0 }));
   const result = await room.submitMutations(entry("stream", [create, patch(id, { secret: "private" }),
-    patch(id, { title: "first" }), patch(id, { title: "blocked" }), patch(id, { title: "last" }), patch(id, { votes: 1 }),
-    patch(id, { title: "expire" }), patch(id, { votes: 2 })]));
-  expect(result.rejected.map(r => r.clientEventId)).toEqual(["stream-1", "stream-3", "stream-6"]);
-  expect(previews).toEqual(["safe:first", "safe:last", "safe:expire"]);
+    patch(id, { title: "first" }), patch(id, { title: "blocked" }), patch(id, { title: "last" }), patch(id, { votes: 1 })]));
+  expect(result.rejected.map(r => r.clientEventId)).toEqual(["stream-1", "stream-3"]);
+  expect(previews).toBeEmpty();
   const row = await room.sequencer.getAuthoritativeRow("Issue", id);
   expect(row?.fields.title?.value).toBe("safe:last");
-  expect(row?.fieldStreamFence).toEqual({ title: { streamId: 5, state: "closed" } });
   room.dispose();
 });
 

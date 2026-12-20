@@ -1123,8 +1123,6 @@ mod fs {
                 sync_groups: Some(vec!["team:a".to_string()]),
                 coalesced_client_event_ids: None,
                 partition_id: None,
-                field_stream_fence: Default::default(),
-                row_stream_fences: Vec::new(),
             }
         }
 

@@ -17,20 +17,44 @@ const serverCommands = [defineServerCommand<number>({ name: "start", model: "Iss
 const start = (id: string, payload: number) => entry(id, [{ op: "command", name: "start", model: "Issue", id, payload }]);
 const tomorrow = Date.now() + 86400000;
 
-test("standalone recreates a failed SQLite owner and runs its durable job without a client", async () => {
+test("a paused flush cannot roll back the SQLite head after failed adoption", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "sb-adoption-"));
-  const done = deferred();
-  const server = await createStandaloneSyncbaseServer({ workspaceId: "org", schema, dataDir, authenticate: () => null,
+  const done = deferred(), uploading = deferred(), release = deferred();
+  const objectStore = new MemoryObjectStore();
+  const open = () => createStandaloneSyncbaseServer({ workspaceId: "org", schema, dataDir, objectStore, authenticate: () => null,
     serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put("a", { title: "saved" }, [])],
       outbox: [{ id: "job", topic: "job", payload: {} }] }) }],
     outbox: { handlers: [{ topic: "job", async run(_, ctx) { await ctx.ack(); done.resolve(); } }] } });
+  let server = await open();
   try {
     const owner = server.sequencer;
-    await expect(failAdoption(() => owner.commitBatch(start("a", 0)))).rejects.toThrow("adoption failed");
+    await owner.commitBatch(entry("one", [put("seed", { title: "one" }, [])]));
+    const upload = objectStore.put.bind(objectStore);
+    objectStore.put = async (...args) => {
+      uploading.resolve();
+      await release.promise;
+      return upload(...args);
+    };
+    const flushing = owner.flushL0ToR2().catch(error => error as Error);
+    await uploading.promise;
+    const failure = failAdoption(() => owner.commitBatch(start("a", 0))).catch(error => error as Error);
+    await until(() => owner.walBroken, "failed adoption");
+    release.resolve();
+    expect(await flushing).toBeInstanceOf(Error);
+    expect(await failure).toMatchObject({ message: expect.stringContaining("adoption failed") });
     await done.promise;
     expect(server.sequencer).not.toBe(owner);
-    expect(server.sequencer.durableSeq).toBe(1);
-  } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
+    expect(server.sequencer.durableSeq).toBe(2);
+    expect((await server.sequencer.readDelta(1, [])).events.map(e => e.seq)).toEqual([2]);
+    expect((await server.sequencer.commitBatch(entry("three", [put("b", {}, [])]))).headSeq).toBe(3);
+    server.close();
+    // Simulate a stale manifest left by an earlier release.
+    const db = new Database(join(dataDir, "sequencer.sqlite"));
+    try { db.run("UPDATE sb_manifest SET json = json_set(json, '$.headSeq', 1)"); } finally { db.close(); }
+    server = await open();
+    expect(server.sequencer.durableSeq).toBe(3);
+    expect((await server.sequencer.commitBatch(entry("four", [put("c", {}, [])]))).headSeq).toBe(4);
+  } finally { release.resolve(); server.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
 for (const outbox of ["empty", "absent"]) test(`standalone resumes a pending scope sweep when the outbox is ${outbox}`, async () => {

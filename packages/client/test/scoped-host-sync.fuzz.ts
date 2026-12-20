@@ -10,7 +10,6 @@ test("two tabs share a source across offline opens, eviction, streaming, log tri
     let value = "initial";
     for (let step = 1; step <= 30; step++) {
       const action = Math.floor(Math.random() * 5);
-      let streamId: number | undefined;
       if (!leases.length || action === 0) {
         leases.push((Math.random() < .5 ? store : second).attachScope(key));
         await wait("live");
@@ -18,11 +17,8 @@ test("two tabs share a source across offline opens, eviction, streaming, log tri
         leases.pop()!();
         if (!leases.length) await wait("detached");
       } else if (action === 2) {
-        streamId = scope.seq + 1;
-        scope.commit([{ fieldStreamFence: { text: { streamId, state: "open" } }, op: { op: "patch", ...row, fields: {} } }]);
-        await settle();
         await store.load(Message, "m");
-        stream(1, "preview", streamId);
+        stream(1, "preview", scope.seq);
         await settle();
         expect((await store.load(Message, "m"))?.text).toBe("preview");
       } else if (action === 3) {
@@ -37,7 +33,6 @@ test("two tabs share a source across offline opens, eviction, streaming, log tri
       }
       value = `step-${step}`;
       scope.commit([{
-        fieldStreamFence: streamId ? { text: { streamId, state: "closed" } } : undefined,
         op: { op: "patch", ...row, fields: { text: value } },
       }]);
       if (!leases.length && Math.random() < .5) scope.trimmedBelow = scope.seq;

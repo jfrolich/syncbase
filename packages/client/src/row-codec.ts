@@ -280,8 +280,7 @@ function writeRow(w: Writer, row: RowState): void {
   // (Rust `RowState::encode`).
   const hasDeleted = row.deletedAt !== null && row.deletedAt !== undefined;
   const hasPartition = row.partition !== undefined;
-  const fences = inByteOrder(Object.keys(row.fieldStreamFence ?? {}));
-  w.u8((hasDeleted ? 1 : 0) | (row.incomplete ? 2 : 0) | (hasPartition ? 4 : 0) | (fences.length ? 8 : 0));
+  w.u8((hasDeleted ? 1 : 0) | (row.incomplete ? 2 : 0) | (hasPartition ? 4 : 0));
   if (hasDeleted) w.u64(row.deletedAt!);
   if (hasPartition) w.str(row.partition!);
   w.u64(row.recreatedSeq ?? 0);
@@ -311,15 +310,6 @@ function writeRow(w: Writer, row: RowState): void {
         w.u64(u.seq);
         w.bytes(u.bytes);
       }
-    }
-  }
-  if (fences.length) {
-    w.u32(fences.length);
-    for (const field of fences) {
-      const fence = row.fieldStreamFence![field]!;
-      w.str(field);
-      w.u64(fence.streamId);
-      w.u8(fence.state === "closed" ? 1 : 0);
     }
   }
 }
@@ -359,13 +349,9 @@ function readRow(r: Reader): RowState {
   if (partition !== undefined) row.partition = partition;
   if (flags & 8) {
     const n = r.u32();
-    row.fieldStreamFence = Object.create(null);
     for (let i = 0; i < n; i++) {
-      const field = r.str();
-      const streamId = r.u64();
-      const state = r.u8();
-      if (state > 1) throw new Error("invalid stream fence");
-      row.fieldStreamFence![field] = { streamId, state: state ? "closed" : "open" };
+      // Skip the retired optional row extension on old replicas.
+      r.str(); r.u64(); r.u8();
     }
   }
   return row;

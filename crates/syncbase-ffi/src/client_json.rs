@@ -171,9 +171,6 @@ pub fn row_to_engine(row: &Value) -> Result<Value> {
     if row.get("incomplete").and_then(Value::as_bool) == Some(true) {
         out["incomplete"] = json!(true);
     }
-    if let Some(fences) = row.get("fieldStreamFence") {
-        out["field_stream_fence"] = fences.clone();
-    }
     if let Some(p) = row.get("partition").filter(|p| p.is_string()) {
         out["partition"] = p.clone();
     }
@@ -492,11 +489,6 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         let mut out = json!({ "seq": seq, "clientEventId": primary, "op": op_to_engine(&op)? });
         if let Some(pid) = ev.get("partitionId").or_else(|| batch.get("partitionId")) {
             out["partitionId"] = pid.clone();
-        }
-        for key in ["fieldStreamFence", "rowStreamFences"] {
-            if let Some(fences) = ev.get(key) {
-                out[key] = fences.clone();
-            }
         }
         if let Some(c) = ev.get("coalescedClientEventIds").filter(|c| c.is_array()) {
             out["coalescedClientEventIds"] = c.clone();
