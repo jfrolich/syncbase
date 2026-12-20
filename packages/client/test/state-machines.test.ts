@@ -219,6 +219,41 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       t.disconnect();
     }));
 
+  test("socket loss aborts a hanging live gap fetch before automatic reconnect repairs", () =>
+    withFakeSockets(async () => {
+      const transport = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, reconnectBaseDelayMs: 1 });
+      const host = createInProcessHost({ wasm, schema: buildSchemaDescriptor([Note]), dbName: "live-gap", transport,
+        opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+      const started = Promise.withResolvers<AbortSignal>(), repaired = Promise.withResolvers<void>();
+      const cursors: number[] = [];
+      transport.fetchBootstrap = async () => ({ rows: [], headSeq: 0 });
+      transport.fetchDelta = async (cursor, _, opts) => {
+        cursors.push(cursor);
+        if (cursors.length > 1) return { events: [], rejected: [], headSeq: 2 };
+        const signal = opts!.signal!;
+        started.resolve(signal);
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+      };
+      transport.onConnectionState(state => {
+        if (state === "connecting") queueMicrotask(() => {
+          const ws = FakeWebSocket.instances.at(-1)!;
+          ws.open();
+          ws.onmessage!({ data: JSON.stringify({ type: "hello_ack", headSeq: cursors.length ? 2 : 0 }) });
+        });
+        if (state === "connected" && cursors.length) repaired.resolve();
+      });
+      await host.host.sync.connect("tab", { ...params, schemaVersion: 1 });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.onmessage!({ data: JSON.stringify({ type: "delta", batch: { events: [], rejected: [], prevSeq: 1, headSeq: 2 } }) });
+      const signal = await started.promise;
+      ws.serverClose();
+      expect(signal.aborted).toBeTrue();
+      await repaired.promise;
+      expect(cursors).toEqual([0, 0]);
+      expect(host.host.opfsHost!.workspaceCursor).toBe(2);
+      host.host.dispose();
+    }));
+
   for (const phase of ["repair", "drain"]) test(`hello deadline cancels stalled ${phase} and retries without waiting for close`, () =>
     withFakeSockets(async () => {
       const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, handshakeTimeoutMs: 8, reconnectBaseDelayMs: 1 });

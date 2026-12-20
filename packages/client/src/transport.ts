@@ -150,6 +150,14 @@ export class SyncbaseFiles {
   }
 }
 
+/** A stalled read must release its source's repair queue even if the socket stays open. */
+export function syncFetchSignal(socket?: AbortSignal, authorization?: AbortSignal): AbortSignal {
+  const signals = [AbortSignal.timeout(10_000)];
+  if (socket) signals.push(socket);
+  if (authorization) signals.push(authorization);
+  return AbortSignal.any(signals);
+}
+
 /**
  * Pluggable network transport between `SyncedStore` and the server runtime
  * (Cloudflare Fan-out DO + R2/Edge Worker, or in-memory test hub).
@@ -158,7 +166,7 @@ export interface SyncTransport {
   readonly repairsOnConnect?: boolean;
   readonly files?: SyncbaseFiles;
   connect(params: {
-    /** Runs before the transport admits live traffic and writes. Undefined target: legacy peer. */
+    /** Runs before live traffic and writes. The signal lasts until this socket closes or is replaced. */
     repair?(target?: import("./types.ts").SyncHead, signal?: AbortSignal): Promise<void>;
     drained?(signal?: AbortSignal): Promise<void>;
     clientId: string;
@@ -197,13 +205,13 @@ export interface SyncTransport {
   remoteQuery?(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[] },
+    opts?: { syncGroups?: string[]; signal?: AbortSignal },
   ): Promise<QueryResult & { headSeq: number }>;
   /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`); `opts` as for `remoteQuery`. */
   remoteAggregate?(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[] },
+    opts?: { syncGroups?: string[]; signal?: AbortSignal },
   ): Promise<AggregateResult & { headSeq: number }>;
   /** Server `EXPLAIN` / `EXPLAIN ANALYZE` (`POST /sync/explain`). */
   remoteExplain?(
@@ -238,7 +246,7 @@ type ConnectParams = Parameters<SyncTransport["connect"]>[0];
 type SocketState =
   | { status: "idle" }
   | { status: "connecting"; ws: WebSocket; attempt: number; cancel(): void }
-  | { status: "open"; ws: WebSocket }
+  | { status: "open"; ws: WebSocket; cancel(): void }
   | { status: "backoff"; timer: ReturnType<typeof setTimeout>; attempt: number }
   | { status: "upgradeBlocked" };
 
@@ -385,17 +393,18 @@ export class WebSocketSyncTransport implements SyncTransport {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       let timeout: ReturnType<typeof setTimeout> | undefined;
-      const handshake = new AbortController();
+      const socket = new AbortController();
       const settle = (err?: unknown) => {
+        // A successful hello settles connect(), but live repairs still belong
+        // to this socket, even on a transport-managed reconnect.
+        if (err !== undefined) socket.abort();
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
         if (err === undefined) resolve();
-        else {
-          handshake.abort();
-          reject(err);
-        }
+        else reject(err);
       };
+      const cancel = () => settle(new Error("connection cancelled"));
 
       let ws: WebSocket;
       try {
@@ -406,7 +415,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         return;
       }
       ws.binaryType = "arraybuffer";
-      this._socket = { status: "connecting", ws, attempt, cancel: () => settle(new Error("connection cancelled")) };
+      this._socket = { status: "connecting", ws, attempt, cancel };
       // Events from a socket that `connect()`, `disconnect()` or an upgrade
       // block already replaced must not touch the current state.
       const isCurrent = () =>
@@ -428,7 +437,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       const complete = async (target?: import("./types.ts").SyncHead) => {
         if (repairing || settled) return;
         repairing = true;
-        if (params.repair) await params.repair(target, handshake.signal);
+        if (params.repair) await params.repair(target, socket.signal);
         do {
           if (!isCurrent() || settled) return;
           for (const frame of buffer) {
@@ -436,11 +445,11 @@ export class WebSocketSyncTransport implements SyncTransport {
             this.handleMessage(frame);
           }
           buffer.length = 0;
-          if (params.drained) await params.drained(handshake.signal);
+          if (params.drained) await params.drained(socket.signal);
         } while (buffer.length);
         if (!isCurrent() || settled) return;
         waiting = false;
-        this._socket = { status: "open", ws };
+        this._socket = { status: "open", ws, cancel };
         this.emitConn("connected");
         const isReconnect = this._hasConnectedOnce;
         this._hasConnectedOnce = true;
@@ -639,8 +648,10 @@ export class WebSocketSyncTransport implements SyncTransport {
     const cur = this._socket;
     this._socket = { status: "idle" };
     if (cur.status === "backoff") clearTimeout(cur.timer);
-    if (cur.status === "connecting") cur.cancel();
-    if (cur.status === "connecting" || cur.status === "open") cur.ws.close();
+    if (cur.status === "connecting" || cur.status === "open") {
+      cur.cancel();
+      cur.ws.close();
+    }
   }
 
   private openWs(): WebSocket | null {
@@ -779,19 +790,19 @@ export class WebSocketSyncTransport implements SyncTransport {
   async remoteQuery(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[] },
+    opts?: { syncGroups?: string[]; signal?: AbortSignal },
   ): Promise<QueryResult & { headSeq: number }> {
     const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
-    return this.postDeclarative("/query", body, "Remote query", schemaVersion);
+    return this.postDeclarative("/query", body, "Remote query", schemaVersion, opts?.signal);
   }
 
   async remoteAggregate(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[] },
+    opts?: { syncGroups?: string[]; signal?: AbortSignal },
   ): Promise<AggregateResult & { headSeq: number }> {
     const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
-    return this.postDeclarative("/aggregate", body, "Remote aggregate", schemaVersion);
+    return this.postDeclarative("/aggregate", body, "Remote aggregate", schemaVersion, opts?.signal);
   }
 
   async remoteExplain(
@@ -811,8 +822,10 @@ export class WebSocketSyncTransport implements SyncTransport {
     body: unknown,
     label: string,
     schemaVersion?: number,
+    signal?: AbortSignal,
   ): Promise<T> {
     const res = await fetch(`${this._baseUrl}${path}`, {
+      signal,
       method: "POST",
       headers: { ...this.authHeaders(schemaVersion), "content-type": "application/json" },
       body: JSON.stringify(body),

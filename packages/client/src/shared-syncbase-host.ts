@@ -70,7 +70,7 @@ export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
  * of the build before could not take: a message removed or renamed, a field whose meaning
  * changed, a new message the other side must answer.
  */
-export const HOST_PROTOCOL = 2;
+export const HOST_PROTOCOL = 3;
 
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
@@ -1005,6 +1005,7 @@ export class SharedSyncbaseHost {
     w.due = false;
     const t0 = this.trace.now();
     const current = () => tab.remoteSubs.get(req.subId) === w && tab.liveTab !== undefined;
+    const epoch = this._sync.authEpoch;
     w.asking = (async () => {
       // Subscribed to the slice first: a change committed after the server read is delivered.
       await this._sync.trackWindow(w.slice);
@@ -1012,23 +1013,25 @@ export class SharedSyncbaseHost {
       let answer: Awaited<ReturnType<typeof remoteAnswer>>;
       try {
         // Unsubscribed while it waited its turn (a search box's earlier keystrokes): not asked.
-        if (!current()) return;
+        if (!current() || epoch !== this._sync.authEpoch) return;
+        const signal = this._sync.fetchSignal();
         const ask = (base: PageEnd | null) =>
-          remoteAnswer(transport, req, host.schemaVersion, this._sync.sliceGroups(), pendingRows(host.liveWrites(), req.spec.model), base ?? undefined);
+          remoteAnswer(transport, req, host.schemaVersion, this._sync.sliceGroups(), signal, pendingRows(host.liveWrites(), req.spec.model), base ?? undefined);
         // Chosen now, not when the query was subscribed: a change may have arrived while it waited.
         const base = first ? this.pageBase(w) : null;
         // A cursor the server refuses (it was built for another index): the page from its first row.
         answer = await (base ? ask(base).catch((err) => (err instanceof RemoteQueryError ? ask(null) : Promise.reject(err))) : ask(null));
+        signal.throwIfAborted();
       } finally {
         done();
       }
       this.trace.add("remote.answer", t0, { n: answer.rows.length });
       if (!current()) return;
       const counts = req.mode === "count" || answer.facts.total !== undefined;
-      await this._sync.hydrateAnswer(answer.rows, answer.headSeq, counts ? req.spec.model : undefined);
+      await this._sync.hydrateAnswer(epoch, answer.rows, answer.headSeq, counts ? req.spec.model : undefined);
       await this._queue.run(0, async () => {
         const engine = host.engine;
-        if (!current() || !engine || this._sync.sliceLoaded(host, w.slice)) return;
+        if (!current() || epoch !== this._sync.authEpoch || !engine || this._sync.sliceLoaded(host, w.slice)) return;
         // A change applied here that the answer has not seen (it was asked again for it): the
         // answer would take the view back. The first answer is shown all the same.
         if (w.again && w.answered && answer.headSeq < Number(engine.headSeq())) return;
@@ -1054,6 +1057,7 @@ export class SharedSyncbaseHost {
       .then(
         () => this.scheduleLiveFlush(),
         (err) => {
+          if (epoch !== this._sync.authEpoch) return;
           w.due = true;
           if (err instanceof RemoteQueryError) return;
           const delay = Math.min(WINDOW_RETRY_MAX_MS, this._windowRetryMs * 2 ** (w.failures ?? 0));
@@ -1067,7 +1071,7 @@ export class SharedSyncbaseHost {
       .finally(() => {
         this._asks.delete(asking);
         w.asking = null;
-        if (w.again && current()) this.askWindow(tab, w);
+        if ((w.again || epoch !== this._sync.authEpoch) && current()) this.askWindow(tab, w);
       });
     const asking = w.asking;
     this._asks.add(asking);
@@ -1103,6 +1107,7 @@ export class SharedSyncbaseHost {
     if (touched && touched.size === 0) return;
     for (const tab of this._tabs.values()) {
       for (const w of tab.remoteSubs.values()) {
+        if (!batch) w.page = undefined;
         if (!w.loads && (!touched || touches(touched, w.req))) this.askWindow(tab, w);
       }
     }
@@ -1623,12 +1628,13 @@ async function remoteAnswer(
   req: LiveSubscribeRequest,
   schemaVersion: number | undefined,
   syncGroups: string[],
+  signal: AbortSignal,
   pending = 0,
   base?: PageEnd,
 ): Promise<{ facts: WindowFacts; page?: PageEnd; resultJson?: string; rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; whole?: boolean }> {
   const { select: _select, ...spec } = req.spec;
   // The rows of the replica's groups: the answer the replica would give if it held them all.
-  const opts = { syncGroups };
+  const opts = { syncGroups, signal };
   if (req.mode === "count") {
     // The server refuses `limit: 0`: one row, and its total.
     const r = await transport.remoteQuery!({ ...spec, limit: 1, includeTotal: true }, schemaVersion, opts);

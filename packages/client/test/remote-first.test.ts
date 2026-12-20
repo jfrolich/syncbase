@@ -119,6 +119,57 @@ const serverEng = (srv: ScriptedServer, limit = 10) =>
 const shown = (view: { values: unknown[] }) => view.values.filter((v) => v !== "pending") as string[][];
 
 describe("views of partial models never download their slice (RFC 0004 section 6.8)", () => {
+  test("a partial response from before a shrink is refetched before the slice is marked loaded", async () => {
+    const { srv, host, transport, held, close } = setup(0);
+    srv.commit([{ op: { op: "put", model: "Issue", id: "b", fields: { teamId: "eng" }, syncGroups: ["B"] } }]);
+    const sync = host.host.sync;
+    await sync.connect("tab", { clientId: "c", userId: "u", syncGroups: ["A", "B"], schemaVersion: 1 });
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const requests: string[][] = [];
+    transport.fetchPartial = async req => {
+      requests.push(req.syncGroups);
+      const page = srv.partial(req);
+      started.resolve();
+      await release.promise;
+      return page;
+    };
+    const slice = { model: "Issue", indexName: "teamId", keyValue: "eng" };
+    const load = sync.loadPartial("tab", [slice]);
+    await started.promise;
+    await sync.setSyncGroups("tab", ["A"]);
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeFalse();
+    release.resolve();
+    await load;
+    expect(requests).toEqual([["A", "B"], ["A"]]);
+    expect(held()).toEqual([]);
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
+    close();
+  });
+
+  test("a stale window answer cannot rehydrate a revoked row or publish its page", async () => {
+    const { transport, store, held, quiet, close } = setup(3);
+    await store.connect();
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const query = transport.remoteQuery.bind(transport);
+    transport.remoteQuery = async (...args) => {
+      const page = await query(...args);
+      started.resolve();
+      await release.promise;
+      return page;
+    };
+    const view = watch(engView(store));
+    await started.promise;
+    await store.setSyncGroups(["other"]);
+    release.resolve();
+    await quiet();
+    expect(transport.calls.query).toBeGreaterThan(1);
+    expect(held()).toBeEmpty();
+    expect(shown(view).at(-1)).toEqual([]);
+    expect(shown(view).flat()).toBeEmpty();
+    view.stop();
+    close();
+  });
+
   test("a view shows the server's answer; the replica holds the rows it names, not the slice", async () => {
     const { srv, transport, host, store, quiet, held, close } = setup();
     let subscribed: number[] = [];

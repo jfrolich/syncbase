@@ -453,6 +453,8 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const same: HostAddress = { url: "https://app.test/w2.js", name, module: true, protocol: HOST_PROTOCOL, compat: a };
     const diffCmd: HostAddress = { url: "https://app.test/w2.js", name, module: true, protocol: HOST_PROTOCOL, compat: added };
     expect(canRebindToHost("shared-worker", name, a, same)).toBe(true);
+    // Protocol 2 tabs expect a fields map instead of single-field previews.
+    expect(canRebindToHost("shared-worker", name, a, { ...same, protocol: 2 })).toBe(false);
     expect(canRebindToHost("shared-worker", name, a, diffCmd)).toBe(false);
     expect(canRebindToHost("leader-tab", name, a, same)).toBe(false);
   });

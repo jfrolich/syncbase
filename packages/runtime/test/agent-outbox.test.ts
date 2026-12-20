@@ -86,6 +86,38 @@ test("relays advance the lease epoch across an uncounted nack and reopen; a term
   restarted.dispose();
 });
 
+test("a leased producer can pin previews to the row version before cancellation", async () => {
+  const frames: StreamRelayFrame[] = [];
+  const active = deferred<OutboxContext>();
+  const finish = deferred<void>();
+  const tasks: Promise<unknown>[] = [];
+  const model = "AgentStep";
+  const room = new ScopedSyncRoom({ ...common, schema, acl, scopeKey: "session:eng", sql: bunSqlite(),
+    objectStore: new MemoryObjectStore(), waitUntil: task => tasks.push(task), onStreamRelay: f => frames.push(f),
+    outboxHost: { changed() {} }, serverCommands: [
+      defineServerCommand({ name: "start", model, execute: () => ({
+        mutations: [{ op: "put", model, id: "step", fields: { teamId: "eng", title: "" }, syncGroups: [] }],
+        outbox: [{ topic: "model", id: "draft", payload: {} }],
+      }) }),
+    ], outbox: { handlers: [{ topic: "model", async run(_, ctx) {
+      active.resolve(ctx);
+      await finish.promise;
+      return { kind: "ack" };
+    } }] } });
+  await room.commitBatch(command("start"));
+  await room.outboxRunner.wake();
+  const ctx = await active.promise;
+  const base = (await ctx.getRow(model, "step"))!.updatedSeq;
+  await ctx.stream(model, "step", "title", "draft", base);
+  await room.commitBatch(entry("cancel", [patch("cancelled")]));
+  await expect(ctx.stream(model, "step", "title", "late", base)).rejects.toThrow("stream_closed");
+  await ctx.stream(model, "step", "title", "current");
+  expect(frames).toMatchObject([{ value: "draft", baseSeq: 1, streamSeq: 1 }, { value: "current", baseSeq: 2, streamSeq: 2 }]);
+  finish.resolve();
+  await Promise.all(tasks);
+  room.dispose();
+});
+
 test("a detached tool completes before dispatch returns; equal job IDs project independently and parent closure wins", async () => {
   const frames: StreamRelayFrame[] = [], cancelled: string[] = [], reports: unknown[] = [];
   const env: ExecutionEnv = {

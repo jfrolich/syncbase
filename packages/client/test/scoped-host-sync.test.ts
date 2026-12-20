@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { autorun } from "@syncbase/reactive";
 import { setup, Session, Message, key, row } from "./scoped-helpers.ts";
 import { memoryOpfs } from "./scripted-server.ts";
-import { encodeRows } from "../src/row-codec.ts";
+import { decodeRow, encodeRows } from "../src/row-codec.ts";
 import type { SyncTransport } from "../src/transport.ts";
 
 test("detaching cancels the diagnostic HTTP probe after a failed scope upgrade", async () => {
@@ -36,6 +36,59 @@ test("crash after cursor removal reopens cold and replaces still-present rows", 
   expect(next.socket.calls.bootstrap).toBe(1);
   expect(await next.store.load(Message, "m")).toBeUndefined();
   next.host.host.dispose();
+});
+
+test.each([1500, 1600])("legacy room clocks are replaced once with a pending edit at workspace %i", async workspaceSeq => {
+  const root = memoryOpfs();
+  const first = await setup(root, 2, 1, undefined, workspaceSeq);
+  first.store.attachScope(key);
+  await first.wait("live");
+  first.scope.commit([{ op: { op: "patch", ...row, fields: { text: "before" } } }]);
+  await first.settle();
+  const message = (await first.store.load(Message, "m"))!;
+  // main stored the update at room 901 as a write above the workspace's 1500.
+  await first.host.host.withEngine(async h => {
+    const old = decodeRow(h.engine!.getConfirmed!(row.model, row.id)!);
+    old.fields.text!.seq = old.updatedSeq = 1501;
+    await h.replaceScopeConfirmed(key, encodeRows([{ key: row, row: old }]));
+    await h.flushL0();
+  }, { stepped: true });
+  message.text = "pending";
+  await message.save();
+  await first.settle();
+  first.host.host.dispose();
+  const dir = await root.getDirectoryHandle("syncbase-scopes");
+  for (const name of ["manifest.json", "manifest.json.bak"]) {
+    const file = await dir.getFileHandle(name);
+    const manifest = JSON.parse(new TextDecoder().decode(await (await file.getFile!()).arrayBuffer()));
+    expect(manifest.scopeSeqs[key]).toBe(901);
+    delete manifest.sourceClockVersion;
+    const writer = await file.createWritable!();
+    await writer.write(new TextEncoder().encode(JSON.stringify(manifest)));
+    await writer.close();
+  }
+  first.scope.inbox.length = 0;
+  first.scope.commit([{ op: { op: "patch", ...row, fields: { text: "after" } } }]);
+  const next = await setup(root, 2, 1, first.scope, workspaceSeq);
+  next.store.attachScope(key);
+  await next.wait("live");
+  // A workspace that has since caught up needs only the room replaced.
+  expect(next.transport.calls.bootstrap).toBe(workspaceSeq < 1501 ? 1 : 0);
+  expect(next.socket.calls.bootstrap).toBe(1);
+  expect(next.scope.inbox[0]?.scopeKey).toBe(key);
+  expect((await next.store.load(Message, "m"))?.text).toBe("pending");
+  next.scope.process(() => "reject");
+  await next.settle();
+  expect((await next.store.load(Message, "m"))?.text).toBe("after");
+  expect(next.host.host.opfsHost!.scopeSeqs[key]).toBe(902);
+  await next.host.host.withEngine(h => h.flushL0(), { stepped: true });
+  next.host.host.dispose();
+  const last = await setup(root, 2, 1, first.scope, workspaceSeq);
+  last.store.attachScope(key);
+  await last.wait("live");
+  expect(last.socket.calls.bootstrap).toBe(0);
+  expect((await last.store.load(Message, "m"))?.text).toBe("after");
+  last.host.host.dispose();
 });
 
 test("optimistic delete survives migration and a snapshot that omits the hidden row", async () => {

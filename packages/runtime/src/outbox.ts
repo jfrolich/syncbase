@@ -50,7 +50,8 @@ export interface OutboxContext {
   now(): number;
   getRow(model: string, id: string): Promise<RowState | null>;
   query(spec: QuerySpec): Promise<QueryResult>;
-  stream(model: string, id: string, field: string, value: string): Promise<void>;
+  /** Pass the original row.updatedSeq across retries to reject previews after a durable change. */
+  stream(model: string, id: string, field: string, value: string, expectedBaseSeq?: number): Promise<void>;
   commit(write: OutboxWrite & { operationId: string }): Promise<ServerBatch>;
   commitAndAck(write: OutboxWrite): Promise<ServerBatch>;
   heartbeat(): Promise<void>;

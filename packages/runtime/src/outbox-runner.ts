@@ -223,12 +223,14 @@ export class OutboxRunner {
     const ctx: OutboxContext = {
       workspaceId, scopeKey, scopeId: scopeKey && parseScopeKey(scopeKey).id, signal, now: () => Date.now(),
       getRow: this.source.getRow, query: this.source.query,
-      stream: (model, id, field, value) => this.source.snapshot(async () => {
+      stream: (model, id, field, value, expectedBaseSeq) => this.source.snapshot(async () => {
         lease();
         if (!scopeKey || !this.host?.relay) throw new Error("stream requires a scoped room");
         const row = await this.source.getRow(model, id);
         const attempt = lease().leaseEpoch;
-        if (!row || isRowDeleted(row) || signal.aborted) throw new Error("stream_closed");
+        if (!row || isRowDeleted(row) || signal.aborted || (expectedBaseSeq !== undefined && row.updatedSeq !== expectedBaseSeq)) {
+          throw new Error("stream_closed");
+        }
         this.host.relay({ scopeKey, model, id, field, value, baseSeq: row.updatedSeq, attempt, streamSeq: ++streamSeq });
       }),
       commit: write => commit(write, false), commitAndAck: write => commit(write, true),

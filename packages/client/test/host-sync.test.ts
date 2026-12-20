@@ -513,6 +513,23 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h2.host.dispose();
   });
 
+  test("overlapping A+B to A+C to C cannot claim coverage of C before bootstrap", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("a", "A"), put("b", "B"), put("c", "C")]);
+    const h = open(srv, memoryOpfs());
+    const sync = h.host.sync;
+    await sync.connect("tab", { clientId: "c", userId: "u", syncGroups: ["A", "B"], schemaVersion: 1 });
+    const host = h.host.opfsHost!;
+    expect(host.engine!.get("Issue", "c")).toBeUndefined();
+    await Promise.all([sync.setSyncGroups("tab", ["A", "C"]), sync.setSyncGroups("tab", ["C"])]);
+    await sync.idle();
+    expect(host.syncGroups).toEqual(["C"]);
+    expect(host.engine!.get("Issue", "c")).toBeDefined();
+    expect(host.engine!.get("Issue", "a")).toBeUndefined();
+    expect(host.engine!.get("Issue", "b")).toBeUndefined();
+    h.host.dispose();
+  });
+
   test("groups added while the server is down are bootstrapped when it is back", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put("x", "g:1"), put("y", "g:2")]);

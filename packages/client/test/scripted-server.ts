@@ -174,9 +174,9 @@ export class ScriptedServer {
       const before = this.row(key)?.syncGroups ?? [];
       const pid = this.partitionOf(key);
       const seq = pid ? ++this.partitionSeqs[pid]! : ++this.seq;
-      const engineSeq = pid ? ++this.engineSeq : seq;
       this.engine.applyServerBatch(
-        JSON.stringify({ events: [{ seq: engineSeq, clientEventId: clientEventId ?? null, op: opToRustJson(op) }], rejected: [], headSeq: engineSeq }),
+        JSON.stringify({ events: [{ seq, partitionId: pid, clientEventId: clientEventId ?? null, op: opToRustJson(op) }],
+          rejected: [], headSeq: seq, partitionSeqs: pid ? { [pid]: seq } : undefined }),
       );
       const after = this.row(key);
       const ev: LogEvent = {
@@ -200,9 +200,6 @@ export class ScriptedServer {
     }
     return batches;
   }
-
-  /** The engine's own cursor (partition seqs map onto it in commit order). */
-  private engineSeq = 0;
 
   /**
    * An expanded command's ops on other rows carry those rows' groups after the event, as the
@@ -247,9 +244,8 @@ export class ScriptedServer {
     const before = this.row(key)?.syncGroups ?? [];
     const seq = ++this.partitionSeqs[pid]!;
     if (apply) {
-      const engineSeq = ++this.engineSeq;
-      // The put re-creates the row over its old state (as a move leaves it: live, same fields).
-      this.engine.applyServerBatch(JSON.stringify({ events: [{ seq: engineSeq, clientEventId: null, op: opToRustJson(op) }], rejected: [], headSeq: engineSeq }));
+      this.engine.applyServerBatch(JSON.stringify({ events: [{ seq, partitionId: pid, clientEventId: null, op: opToRustJson(op) }],
+        rejected: [], headSeq: seq, partitionSeqs: { [pid]: seq } }));
     }
     const after = this.row(key);
     const ev: LogEvent = { seq, clientEventId: null, op, groups: after?.syncGroups ?? [], before, key, whole: this.wholeRow(key), partitionId: pid };

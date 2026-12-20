@@ -2,7 +2,7 @@ import { parseScopeKey } from "./decorators.ts";
 import type { HostSyncTabParams } from "./host-sync.ts";
 import type { OpfsWorkerHost } from "./opfs-worker.ts";
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
-import { SyncHttpError, type SyncTransport } from "./transport.ts";
+import { syncFetchSignal, SyncHttpError, type SyncTransport } from "./transport.ts";
 import { isRowDeleted, type RowKey, type ServerBatch, type StreamRelayFrame, type MutationOp } from "./types.ts";
 
 export interface ScopeSyncStatus {
@@ -164,7 +164,9 @@ export class ScopeSources {
     const params = this.deps.params();
     const inbox: (ServerBatch | StreamRelayFrame)[] = [];
     const snapshot = async () => {
-      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, signal);
+      const request = syncFetchSignal(signal);
+      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, request);
+      request.throwIfAborted();
       if (!current()) return;
       await this.deps.publish(async () => {
         if (!current()) return;
@@ -190,7 +192,9 @@ export class ScopeSources {
       if (!transport.fetchDelta) return snapshot();
       while (current() && (target === undefined || cursor() < target)) {
         const from = cursor();
-        const page = await transport.fetchDelta(from, params.syncGroups, { signal, schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
+        const request = syncFetchSignal(signal);
+        const page = await transport.fetchDelta(from, params.syncGroups, { signal: request, schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
+        request.throwIfAborted();
         if (!current()) return;
         if (page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) return snapshot();
         await apply(page);

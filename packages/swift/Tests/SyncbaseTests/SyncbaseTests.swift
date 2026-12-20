@@ -432,16 +432,26 @@ final class SyncbaseTests: XCTestCase {
             .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
         let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
             lockfile: Data(contentsOf: file), userId: "me"))
-        let boot: [String: Any] = ["rows": [], "headSeq": 5, "partitionSeqs": ["A": 5, "B": 3]]
+        let boot: [String: Any] = ["rows": [], "headSeq": 1000, "partitionSeqs": ["A": 5, "B": 1000]]
         _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: boot), setHead: true)
-        let page: [String: Any] = ["rows": [serverNode("a", y: 42, seq: 70)], "headSeq": 70]
-        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: page), setHead: false)
-        XCTAssertEqual(client.headSeq, 5)
-        XCTAssertEqual(client.partitionSeqs, ["A": 5, "B": 3])
+        var node = serverNode("a", y: 42, seq: 70)
+        var row = try XCTUnwrap(node["row"] as? [String: Any])
+        row["partition"] = "A"
+        node["row"] = row
+        let page = try JSONSerialization.data(withJSONObject: ["rows": [node], "headSeq": 70] as [String: Any])
+        _ = try await client.hydrate(body: page, setHead: false)
+        XCTAssertEqual(client.headSeq, 1000)
+        XCTAssertEqual(client.partitionSeqs, ["A": 5, "B": 1000])
+        try client.applyBatch(["events": [["seq": 6, "partitionId": "A", "op": ["op": "patch",
+            "model": "CanvasNode", "id": "a", "fields": ["y": 99]]]], "headSeq": 1000, "partitionSeqs": ["A": 6]])
+        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
+        _ = try await client.hydrate(body: page, setHead: false)
+        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
+        XCTAssertEqual(client.partitionSeqs, ["A": 6, "B": 1000])
         try client.applyBatch(["events": [["seq": 71, "partitionId": "A", "op": ["op": "patch",
-            "model": "CanvasNode", "id": "a", "fields": ["y": 123]]]], "headSeq": 71, "partitionSeqs": ["A": 71]])
+            "model": "CanvasNode", "id": "a", "fields": ["y": 123]]]], "headSeq": 1000, "partitionSeqs": ["A": 71]])
         XCTAssertEqual(client.get(Node.self, id: "a")?.y, 123)
-        XCTAssertEqual(client.partitionSeqs, ["A": 71, "B": 3])
+        XCTAssertEqual(client.partitionSeqs, ["A": 71, "B": 1000])
     }
 
     @MainActor

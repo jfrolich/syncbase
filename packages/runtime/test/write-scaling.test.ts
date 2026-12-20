@@ -714,12 +714,15 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     // The Rust engine handles overlapping seq=1 across partitions without collision!
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const wasmEng = new RustEngine(wasm, schema);
-    await wasmEng.applyServerBatch(batch);
-
-    expect(wasmEng.get("Issue", "eng-1")?.fields.title).toMatchObject({ value: "Eng task" });
-    expect(wasmEng.get("Issue", "des-1")?.fields.title).toMatchObject({ value: "Design task" });
-    expect(wasmEng.get("AuditLog", "log-1")?.fields.message).toMatchObject({ value: "created eng-1" });
-    expect(wasmEng.partitionSeqs()).toEqual({ "team:eng": 2, "team:design": 1, "stream:audit": 1 });
+    const mirror = new RustEngine(wasm, schema);
+    mirror.setUnlogged(true);
+    for (const engine of [wasmEng, mirror]) {
+      await engine.applyServerBatch(batch);
+      expect(engine.get("Issue", "eng-1")?.fields.title).toMatchObject({ value: "Eng task", seq: 1 });
+      expect(engine.get("Issue", "des-1")?.fields.title).toMatchObject({ value: "Design task", seq: 1 });
+      expect(engine.get("AuditLog", "log-1")?.fields.message).toMatchObject({ value: "created eng-1", seq: 1 });
+      expect(engine.partitionSeqs()).toEqual({ "team:eng": 2, "team:design": 1, "stream:audit": 1 });
+    }
 
     // Flush all partitions to isolated R2 prefixes and read back via PartitionedEdgeSegmentReader + Worker!
     await sharded.flushAllL0ToR2();

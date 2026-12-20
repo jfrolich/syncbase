@@ -1310,6 +1310,7 @@ export class OpfsWorkerHost {
         files?: Record<string, string>;
         loadedSlices?: unknown[];
         partitionSeqs?: PartitionCursorMap;
+        sourceClockVersion?: number;
         workspaceCursor?: number;
         scopeSeqs?: SourceProgress["scopeSeqs"];
         scopeMeta?: SourceProgress["scopeMeta"];
@@ -1351,13 +1352,23 @@ export class OpfsWorkerHost {
       objectsOnDisk.clear();
       for (const [k, v] of loadedMap) objectsOnDisk.set(k, v);
       this.prepareEngine(engine);
+      // Older hosts promoted source events onto the aggregate engine clock.
+      // Keep detached room identities for eviction, but require replacement
+      // before following each room again. Pending writes live independently.
+      const legacy = manifest.sourceClockVersion !== 1;
+      const scopeSeqs = manifest.scopeSeqs ?? {};
+      if (legacy) for (const key of Object.keys(scopeSeqs)) scopeSeqs[key] = 0;
+      const head = Number(engine.headSeq());
+      const workspaceCursor = manifest.workspaceCursor ?? head;
+      // A room ahead of the workspace could also inflate subsequent workspace writes.
+      const replaceWorkspace = legacy && (manifest.partitionSeqs || head > workspaceCursor);
       return {
         engine,
         slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
         partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
-        progress: { workspaceCursor: manifest.workspaceCursor ?? Number(engine.headSeq()), scopeSeqs: manifest.scopeSeqs ?? {}, scopeMeta: manifest.scopeMeta ?? {} },
+        progress: { workspaceCursor, scopeSeqs, scopeMeta: manifest.scopeMeta ?? {} },
         syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
-        synced: manifest.synced === true,
+        synced: manifest.synced === true && !replaceWorkspace,
         // A replica saved before versions were recorded is version 1.
         schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
         schemaHash: typeof manifest.schemaHash === "string" ? manifest.schemaHash : null,
@@ -1421,6 +1432,7 @@ export class OpfsWorkerHost {
     }
     const manifest: Record<string, unknown> = {
       format: OPFS_FORMAT,
+      sourceClockVersion: 1,
       ...this.savedProgress,
       engine: stored,
       files: Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!])),

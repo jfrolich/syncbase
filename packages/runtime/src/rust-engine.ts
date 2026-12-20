@@ -27,7 +27,6 @@ import {
   encodeRows,
   fromWireAggregateResult,
   fromWireExplainReport,
-  isRowDeleted,
   opToRustJson,
   queryResultFromFrame,
   toWireQuerySpec,
@@ -60,6 +59,7 @@ export class RustEngine {
   private readonly _overlayPending = new Map<string, PendingMutation[]>();
   private readonly _partitionSeqs = new Map<string, number>();
   private readonly _appliedPartitionSeqs = new Set<string>();
+  private _unlogged = false;
   private _nextLocalSeq = 1;
 
   constructor(readonly wasmModule: RustWasmModule, schema: SchemaDescriptor) {
@@ -93,6 +93,7 @@ export class RustEngine {
    */
   setUnlogged(unlogged: boolean): void {
     this._wasm.setUnlogged?.(unlogged);
+    this._unlogged = unlogged;
   }
 
   partitionSeqs(): PartitionCursorMap {
@@ -154,9 +155,6 @@ export class RustEngine {
       partitionId?: string;
     }> = [];
 
-    let nextRustSeq = this.headSeq() + 1;
-    let maxRustSeq = this.headSeq();
-
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
       if (ev.coalescedClientEventIds) {
@@ -169,30 +167,18 @@ export class RustEngine {
       }
 
       const partitionId = ev.partitionId ?? batch.partitionId;
-      let applySeq = ev.seq;
       if (partitionId) {
         const dedupKey = `${partitionId}\x1f${ev.seq}`;
         if (this._appliedPartitionSeqs.has(dedupKey)) continue;
         this._appliedPartitionSeqs.add(dedupKey);
         const prev = this._partitionSeqs.get(partitionId) ?? 0;
         if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
-        // Never bump an older cross-partition delete (e.g. from moveRowPartition's source
-        // shard) past a newer live Put on the destination shard.
-        if (ev.op.op === "delete") {
-          const cur = this.getRawConfirmed(ev.op.model, ev.op.id);
-          if (cur && !isRowDeleted(cur) && ev.seq < (cur.recreatedSeq ?? 0)) {
-            continue;
-          }
-        }
-        applySeq = Math.max(nextRustSeq, ev.seq);
-        nextRustSeq = applySeq + 1;
       }
-      if (applySeq > maxRustSeq) maxRustSeq = applySeq;
 
       const expanded = this.expandIfCommand(ev.op);
       for (let i = 0; i < expanded.length; i++) {
         rustEvents.push({
-          seq: applySeq,
+          seq: ev.seq,
           clientEventId:
             ev.clientEventId && expanded.length > 1
               ? `${ev.clientEventId}#${i}`
@@ -219,12 +205,17 @@ export class RustEngine {
     for (const [name, list] of this._overlayPending) {
       this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));
     }
+    const partitioned = Boolean(batch.partitionSeqs || batch.partitionId || rustEvents[0]?.partitionId);
     const res = JSON.parse(
       this._wasm.applyServerBatch(
         JSON.stringify({
           events: rustEvents,
           rejected: rustRejected,
-          headSeq: Math.max(batch.headSeq, maxRustSeq),
+          headSeq: batch.headSeq,
+          // Mirrors filter partition events above. A logged engine owns its
+          // vector; neither path may rewrite source clocks before hydration.
+          sourceFiltered: partitioned && this._unlogged,
+          partitionSeqs: partitioned && !this._unlogged ? this.partitionSeqs() : undefined,
         }),
       ),
     ) as AffectedRow[];

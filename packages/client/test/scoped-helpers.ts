@@ -18,9 +18,9 @@ const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
 export const key = "session:a";
 export const row = { model: "Message", id: "m" };
 
-export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer) {
+export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer, workspaceSeq = 10) {
   const workspace = new ScriptedServer(wasm, schema);
-  workspace.seq = 9;
+  workspace.seq = workspaceSeq - 1;
   workspace.commit([{ op: { op: "put", model: "Session", id: "a", fields: { title: "ten" }, syncGroups: [] } }]);
   const scope = existingScope ?? new ScriptedServer(wasm, schema);
   if (!existingScope) scope.seq = 899;
