@@ -155,7 +155,7 @@ export class OutboxRunner {
         } else if (candidate) {
           const h = this.handler(candidate)!;
           const now = Date.now();
-          claimed = { ...candidate, status: "running", attempts: candidate.attempts + 1, leaseToken: crypto.randomUUID(),
+          claimed = { ...candidate, status: "running", leaseEpoch: candidate.leaseEpoch + 1, leaseToken: crypto.randomUUID(),
             leaseExpiresAt: now + (h.leaseMs ?? 60000), updatedAt: now,
             replay: candidate.replay === "unsafe" ? "unsafe" : h.replay ?? "safe" };
           stage.changes.set(candidate.id, claimed);
@@ -195,12 +195,13 @@ export class OutboxRunner {
         const current = lease();
         const now = Date.now();
         if (outcome.kind === "ack") return void stage.changes.set(job.id, done(current, stage.position));
-        const counted = !ambiguous && (outcome.kind !== "nack" || outcome.countAttempt !== false);
-        const dead = outcome.kind === "dead" || (counted && job.attempts >= (h.maxAttempts ?? 5));
-        const delay = Math.min(h.backoffMaxMs ?? 60000, (h.backoffBaseMs ?? 1000) * 2 ** (job.attempts - 1));
+        const counted = outcome.kind === "nack" && outcome.countAttempt !== false;
+        const attempts = current.attempts + Number(counted);
+        const dead = outcome.kind === "dead" || (counted && attempts >= (h.maxAttempts ?? 5));
+        const delay = Math.min(h.backoffMaxMs ?? 60000, (h.backoffBaseMs ?? 1000) * 2 ** current.attempts);
         const deliverAt = outcome.kind === "nack" ? outcome.deliverAt ?? now + delay : now;
         if (!Number.isSafeInteger(deliverAt)) throw new Error("invalid deliverAt");
-        stage.changes.set(job.id, { ...current, status: dead ? "dead" : "pending",
+        stage.changes.set(job.id, { ...current, attempts, status: dead ? "dead" : "pending",
           interrupted: job.interrupted || ambiguous, deliverAt, updatedAt: now, leaseExpiresAt: 0, leaseToken: "",
           lastError: outcome.error && truncateError(outcome.error, this.options?.maxLastErrorBytes) });
       } });
@@ -226,7 +227,7 @@ export class OutboxRunner {
         lease();
         if (!scopeKey || !this.host?.relay) throw new Error("stream requires a scoped room");
         const row = await this.source.getRow(model, id);
-        const attempt = lease().attempts;
+        const attempt = lease().leaseEpoch;
         if (!row || isRowDeleted(row) || signal.aborted) throw new Error("stream_closed");
         this.host.relay({ scopeKey, model, id, field, value, baseSeq: row.updatedSeq, attempt, streamSeq: ++streamSeq });
       }),

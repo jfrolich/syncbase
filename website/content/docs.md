@@ -763,7 +763,7 @@ export default defineSyncbaseApp({
 
 Give each obligation an immutable ID unique within its workspace or room. Repeating the same ID, topic, version (default 1) and JSON payload does nothing. Changing any content under that ID rejects the command with `outbox_id_conflict`. The owner checks `maxOutboxPayloadBytes` (64 KiB) and `maxOutboxSnapshotBytes` (4 MiB of active and dead jobs) before admitting new jobs. It truncates errors to `maxLastErrorBytes` (2 KiB). Completed jobs drop their payloads. The owner prunes completed IDs and their job receipts together on outbox writes, subject to `outboxDoneRetentionMs` (24 hours) and `maxRetainedDoneIds` (10,000). Never reuse an ID after that window.
 
-The snapshot budget reserves space for future lease tokens, deadlines and counters. If you lower the cap below the existing reservations, the owner lets those jobs drain without growing the backlog. New jobs must fit the new cap. Error text can be shorter than `maxLastErrorBytes` or absent if its JSON encoding would exceed the remaining budget. After a failed claim the runner waits at least one second before retrying.
+The snapshot budget reserves space for future lease tokens, deadlines and the maximum width of `leaseEpoch`, `attempts` and `restarts`. If you lower the cap below the existing reservations, the owner lets those jobs drain without growing the backlog. New jobs must fit the new cap. Error text can be shorter than `maxLastErrorBytes` or absent if its JSON encoding would exceed the remaining budget. After a failed claim the runner waits at least one second before retrying.
 
 Set `deliverAt` to an epoch time in milliseconds and `lane` to serialize related work. The runner orders ready jobs by deadline, transaction position and emission order. Delayed retries and missing handlers let other ready jobs proceed. Default concurrency is 4 per workspace and 16 per room. `abortLanes` signals only attempts already running locally when the command commits. Check application generations before applying results, since cancellation is best effort.
 
@@ -773,7 +773,13 @@ The handler reads its source through `ctx.getRow` and `ctx.query`. Call `ctx.hea
 
 Keep operation IDs stable across attempts. The terminal default is `terminal`. A matching receipt recovers the original result even after expiry. Changed input yields `receipt_conflict`; a stale attempt without a receipt gets `LeaseLostError`. Rejected writes throw. The first settlement wins. Call `ack`, `nack` or `deadLetter` on the context, or return an `ack`, `nack` or `dead` outcome. Returning nothing without settling retries as `outbox_unsettled`. The optional `onReport` hook receives misuse after settlement.
 
-Each claim increments `job.attempts`, starting at 1, including after lease expiry. Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry deadline even at the attempt limit. This skips the limit check for that nack only. Later checks and backoff still use the full claim count. Defaults are five attempts, exponential backoff from one to 60 seconds, and five expired-lease restarts.
+Each job starts with three counters at zero:
+
+- `leaseEpoch` increases on every claim, including reclaims. Stream previews use it to order drafts across handler invocations.
+- `attempts` counts failures settled with a nack. The runner dead-letters the job at `maxAttempts` (default 5). Retry delays start at one second and double after each counted failure up to 60 seconds.
+- `restarts` counts expired leases. The runner dead-letters the job at `restartLimit` (default 5). A graceful drain leaves all three counters unchanged until the next claim.
+
+Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry deadline. Neither this deferral nor an ambiguous handoff to `onInterrupted` uses a failure retry or increases backoff. When loading an older job without `leaseEpoch`, the owner keeps the old claim count as `leaseEpoch` and starts `attempts` at zero because the record cannot distinguish failures from deferrals.
 
 **A lease protects Syncbase writes only.** Default `replay: "safe"` can repeat external calls. Give the provider a stable correlation ID before dispatch. Saving a returned handle alone leaves a crash window. For nonrepeatable calls use `replay: "unsafe"` and reconcile in `onInterrupted`. Expiry, graceful drain or an ambiguous failure sends unsafe work there instead of rerunning it. Without that handler it becomes a dead letter. Deployments can tighten the stored policy but cannot weaken it. `classifyError` returns `retry`, `permanent` or `ambiguous`; unclassified throws default to retry for safe jobs and ambiguous for unsafe jobs.
 
@@ -787,8 +793,8 @@ Bun clusters write conditional `_sb_work/` markers before the WAL and reconcile 
 
 Supply `outbox.authorizeAdmin(principal, { workspaceId, scopeKey })` to allow server-side operator calls. They default to denied and have no client sync route. Use the owning sequencer or room's `outboxRunner` (or the source DO's RPC methods):
 
-- `listOutbox({ status, topic, lane, limit, cursor }, principal)` returns `{ jobs, cursor }` including leases, errors, attempts, restarts and `missingHandler`. All filters are optional.
-- `replayDeadLetter(id, { mode: "reconcile" }, principal)` keeps the ID and routes unsafe work to reconciliation. `mode: "fresh"` creates a new ID and resets the counters. It can repeat external work.
+- `listOutbox({ status, topic, lane, limit, cursor }, principal)` returns `{ jobs, cursor }` including leases, errors, `leaseEpoch`, `attempts`, `restarts` and `missingHandler`. All filters are optional.
+- `replayDeadLetter(id, { mode: "reconcile" }, principal)` keeps the ID and all three counters and routes unsafe work to reconciliation. `mode: "fresh"` creates a new ID and resets the counters. It can repeat external work.
 - `purgeDeadLetter(id, principal)` drops the payload and retains the ID for the deduplication window.
 
 ## CRDT fields
@@ -1056,7 +1062,7 @@ Node clusters record unfinished deletions under `scope-deletions/` outside the s
 
 Client patches use the ordinary FIFO commit path over HTTP and WebSockets. The owner checks retries before enforcing `maxMutationsPerBatch`, then applies authorization, field policies and `beforeWrite`. Client patches never generate previews.
 
-Only a scoped outbox handler with a live lease can send `streamRelay` previews. Authorized room subscribers opt in with `capabilities: ["stream_relay"]` in `hello`. A preview carries `{ scopeKey, model, id, field, value, baseSeq, attempt, streamSeq }`. The TypeScript client requires `baseSeq` to match the confirmed row's room sequence. For each field at that version it accepts only increasing `(attempt, streamSeq)` pairs. The first preview on attempt 2 supersedes the seventh on attempt 1. Use one job per field and row version because attempts count claims of a single job.
+Only a scoped outbox handler with a live lease can send `streamRelay` previews. Authorized room subscribers opt in with `capabilities: ["stream_relay"]` in `hello`. A preview carries `{ scopeKey, model, id, field, value, baseSeq, attempt, streamSeq }`. The wire field `attempt` carries `job.leaseEpoch`. The TypeScript client requires `baseSeq` to match the confirmed row's room sequence. For each field at that version it accepts only increasing `(attempt, streamSeq)` pairs. The first preview on lease 2 supersedes the seventh on lease 1 even if `job.attempts` is still zero. Use one job per field and row version because lease epochs are local to each job.
 
 Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. Clients without the capability, including Swift, receive durable changes only.
 

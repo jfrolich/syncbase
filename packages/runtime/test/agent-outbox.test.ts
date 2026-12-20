@@ -18,7 +18,7 @@ const schema: SchemaDescriptor = { models: {
 const patch = (title: string): MutationOp => ({ op: "patch", model: "AgentStep", id: "step", fields: { title } });
 const command = (name: string, payload: unknown = null) => entry(name, [{ op: "command", model: "AgentStep", id: "step", name, payload }]);
 
-test("relays use the durable row and lease attempt; a terminal command advances both rows", async () => {
+test("relays advance the lease epoch across an uncounted nack and reopen; a terminal command advances both rows", async () => {
   const model = "AgentStep";
   const ids = ["step", "other"];
   const tasks: Promise<unknown>[] = [];
@@ -35,7 +35,7 @@ test("relays use the durable row and lease attempt; a terminal command advances 
         { op: "put", model, id: "other", fields: { teamId: "eng", title: "final:other" }, syncGroups: [] }, patch("final:step"),
       ] }),
     ], outbox: { authorizeAdmin: () => true, handlers: [defineOutboxHandler({ topic: "model", async run(job, ctx) {
-      if (job.attempts === 2) {
+      if (job.leaseEpoch === 2) {
         await ctx.stream(model, "step", "title", "retry");
         await ctx.stream(model, "other", "title", "more");
         await ctx.commitAndAck({ command: { name: "finish", id: "step", payload: null } });
@@ -43,7 +43,7 @@ test("relays use the durable row and lease attempt; a terminal command advances 
       }
       stale = ctx;
       for (let i = 1; i <= 7; i++) await ctx.stream(model, "step", "title", `token:${i}`);
-      await ctx.nack({ deliverAt: 0 });
+      await ctx.nack({ deliverAt: 0, countAttempt: false });
     } })] } };
   const room = new ScopedSyncRoom(options);
   const observe = async (capabilities: string[]) => {
@@ -77,7 +77,7 @@ test("relays use the durable row and lease attempt; a terminal command advances 
   const delta = await restarted.readScopeDelta(1);
   expect(delta.events).toHaveLength(1);
   expect(frames.slice(7)).toMatchObject([{ baseSeq: 1, attempt: 2, streamSeq: 1 }, { baseSeq: 1, attempt: 2, streamSeq: 2 }]);
-  expect((await restarted.outboxRunner.listOutbox()).jobs[0]?.status).toBe("done");
+  expect((await restarted.outboxRunner.listOutbox()).jobs[0]).toMatchObject({ status: "done", leaseEpoch: 2, attempts: 0 });
   for (const id of ids) {
     const row = await restarted.sequencer.getAuthoritativeRow(model, id);
     expect(row?.fields.title?.value).toBe(`final:${id}`);

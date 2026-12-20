@@ -26,6 +26,9 @@ export interface OutboxJob<Payload = unknown> {
   readonly replay: "safe" | "unsafe";
   readonly leaseToken: string;
   readonly leaseExpiresAt: number;
+  /** Durable claim ordinal, including reclaims. Sent as `attempt` on stream previews. */
+  readonly leaseEpoch: number;
+  /** Counted nacks only. Controls maxAttempts and retry backoff. */
   readonly attempts: number;
   readonly restarts: number;
   readonly interrupted: boolean;
@@ -116,7 +119,7 @@ function reservedBytes(job: StoredJob) {
   if (job.status === "done") return 0;
   const max = Number.MAX_SAFE_INTEGER;
   return 1 + utf8.encode(JSON.stringify({ ...job, status: "running", replay: "unsafe", interrupted: false,
-    leaseToken: "0".repeat(36), leaseExpiresAt: max, attempts: max, restarts: max, deliverAt: -max, updatedAt: max })).length;
+    leaseToken: "0".repeat(36), leaseExpiresAt: max, leaseEpoch: max, attempts: max, restarts: max, deliverAt: -max, updatedAt: max })).length;
 }
 
 /** Private changes in a prepared transaction. A command adds its entire expansion or nothing. */
@@ -163,7 +166,7 @@ export class OutboxStage {
       }
       const job: StoredJob = { id, topic, version, payload: copy, lane, deliverAt, digest, domainSeq,
         commitPosition: this.position, emitOrdinal: this.ordinal + additions.size, status: "pending",
-        leaseToken: "", leaseExpiresAt: 0, attempts: 0, restarts: 0, interrupted: false,
+        leaseToken: "", leaseExpiresAt: 0, leaseEpoch: 0, attempts: 0, restarts: 0, interrupted: false,
         replay: "safe", createdAt: now, updatedAt: now };
       account(job);
       additions.set(id, job);

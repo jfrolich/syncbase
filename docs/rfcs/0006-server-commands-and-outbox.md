@@ -77,12 +77,12 @@ interface StreamRelayFrame {
   field: string;
   value: string;
   baseSeq: number;   // durable room row's updatedSeq
-  attempt: number;   // job.attempts, incremented on every durable claim
+  attempt: number;   // job.leaseEpoch, incremented on every durable claim
   streamSeq: number; // starts at 1 in each handler invocation
 }
 ```
 
-Scoped rows preserve room sequences independently of the workspace clock. The client accepts a preview only for a live row with exactly that `baseSeq` and a strictly increasing `(attempt, streamSeq)` for that scope, row, field and version. A retry at `(2, 1)` supersedes `(1, 7)`. Use one producing job per field and row version: attempt numbers are job-local.
+Scoped rows preserve room sequences independently of the workspace clock. The client accepts a preview only for a live row with exactly that `baseSeq` and a strictly increasing `(attempt, streamSeq)` for that scope, row, field and version. A retry at `(2, 1)` supersedes `(1, 7)` even after an uncounted nack. Use one producing job per field and row version: lease epochs are job-local.
 
 Any durable update or delete of the row, including inside a batch, supersedes all its previews. An older frame cannot override that commit even after restart or if it arrives first among the previews. A private ack or cancellation alone does not change the row. Finalize or cancel with a row write. Neither the row nor the job stores stream metadata; detaching discards the overlay and its in-memory ordering history.
 
@@ -234,8 +234,9 @@ interface OutboxJob<Payload = unknown> {
   readonly replay: "safe" | "unsafe"; // persisted on claim; cannot be weakened by a later deploy
   readonly leaseToken: string;
   readonly leaseExpiresAt: number;
-  readonly attempts: number;
-  readonly restarts: number;
+  readonly leaseEpoch: number; // claims, including reclaims
+  readonly attempts: number;   // counted nacks
+  readonly restarts: number;   // expired leases
   readonly interrupted: boolean;
   readonly lastError?: string;
   readonly createdAt: number;
@@ -249,7 +250,8 @@ Invariants:
 - **Aligned idempotency horizon:** Obligation IDs are intended to be immutable and never reused for the lifetime of a source. Bounded retention (`outboxDoneRetentionMs`, default 24h, and `maxRetainedDoneIds`, default 10,000) trims `"done"` IDs and their corresponding terminal receipts **together on the same** **`commitPosition`** **boundary** so a pruned done ID can never collide with a still-present receipt (and vice versa).
 - **Earliest-due serial lanes:** Total scheduling order is `(deliverAt, commitPosition, emitOrdinal)`. Within a `lane`, at most one unexpired `"running"` job executes at a time; recovery reclaims expired running leases before admitting successors; delayed retries or missing-handler jobs yield to other due ready jobs rather than permanently wedging the lane. Jobs without `lane` run concurrently.
 - **Size guardrails:** Enforce configurable caps on payload bytes (`maxOutboxPayloadBytes`, default 64 KiB), truncated `lastError` bytes (default 2 KiB), and active/dead-letter snapshot bytes (`maxOutboxSnapshotBytes`, default 4 MiB). A command whose outbox emits would exceed the backlog/snapshot cap fails atomically in Stage 2 rather than silently dropping obligations.
-- A lower cap on reopen allows existing jobs to drain without increasing their prior total reservation. New emits must fit the new cap. After a failed claim the runner waits at least one second before retrying.
+- The snapshot budget reserves the maximum serialized width of all three counters, including `leaseEpoch`. A lower cap on reopen allows existing jobs to drain without increasing their prior total reservation. New emits must fit the new cap. After a failed claim the runner waits at least one second before retrying.
+- Each counter starts at zero. Every durable claim increments `leaseEpoch`, including reclaims after expiry, drain or nack. For legacy jobs without `leaseEpoch`, recovery uses the old claim count (`attempts`) as `leaseEpoch` and sets `attempts` to zero because the old record cannot distinguish failures from deferrals.
 
 ### 3.2 Job-bound fenced handler API and settlement rules
 
@@ -283,7 +285,7 @@ Handlers receive a **job-bound** **`OutboxContext`** — never an unfenced syste
 - `ctx.commitAndAck({ operationId?, mutations?, command? })` — atomic domain write + optional next-outbox emit + job ack. Defaults `operationId` to a deterministic terminal key bound to the immutable job ID; throws on `rejected.length > 0` or `LeaseLostError`.
   - **Receipt-before-lease replay rule:** Logical receipt lookup by `encodeTuple(["outbox", job.id, operationId])` (fingerprint excludes ephemeral `leaseToken`) runs under `lockCommits()` before failing an expired/completed lease. A lost-response retry with matching fingerprint returns the recorded outcome idempotently; a conflicting fingerprint returns `receipt_conflict`; an uncommitted operation with a stale lease throws `LeaseLostError`.
 - `ctx.heartbeat()` — fenced lease extension (`leaseExpiresAt = now + leaseMs`).
-- `ctx.ack()`, `ctx.nack({ deliverAt?, error?, countAttempt? })`, `ctx.deadLetter(error)` are explicit fenced transitions. Every claim increments `attempts`, including after expiry. `countAttempt: false` skips the `maxAttempts` check for this nack only. It never rewinds the lease ordinal used by later checks and backoff.
+- `ctx.ack()`, `ctx.nack({ deliverAt?, error?, countAttempt? })`, `ctx.deadLetter(error)` are explicit fenced transitions. Only a counted nack increments `attempts`. The job becomes a dead letter when that count reaches `maxAttempts`. Backoff doubles with each prior counted failure up to `backoffMaxMs`. A nack with `countAttempt: false`, an ambiguous handoff to `onInterrupted`, graceful drain and lease expiry all leave the failure budget and backoff unchanged.
 - `ctx.workspace.commitCommand({ idempotencyKey, name, id, payload })` — (on scoped rooms) submits to Workspace Core using canonical tuple-encoded receipt key `encodeTuple(["scope-proj", workspaceId, scopeKey, idempotencyKey])` and throws if `rejected.length > 0`.
 
 ### Explicit one-way settlement
@@ -379,8 +381,8 @@ else await ctx.storage.deleteAlarm();
 
 - `ScopedSyncRoom.destroyScope()` synchronously calls `outboxRunner.stop()` (aborting all in-isolate `AbortController`s), rejects any subsequent fenced write/ack with `LeaseLostError`, and deletes `sb_outbox` alongside the scope's storage prefix.
 - **Operator APIs** (gated by an explicit server/admin authorization hook, never exposed to ordinary workspace clients):
-  - `listOutbox({ status?, topic?, lane?, limit?, cursor? })` — returns full job diagnostics (`commitPosition`, `emitOrdinal`, `deliverAt`, `replay`, `attempts`, `restarts`, `interrupted`, `leaseExpiresAt`, `lastError`, `missingHandler`).
-  - `replayDeadLetter(id, { mode: "reconcile" | "fresh" })` — `"reconcile"` re-queues `"unsafe"` jobs with `interrupted = true` (preserving original `id`); `"fresh"` creates a new job incarnation with a new `id` and resets `attempts`/`restarts`.
+  - `listOutbox({ status?, topic?, lane?, limit?, cursor? })` returns full job diagnostics (`commitPosition`, `emitOrdinal`, `deliverAt`, `replay`, `leaseEpoch`, `attempts`, `restarts`, `interrupted`, `leaseExpiresAt`, `lastError`, `missingHandler`).
+  - `replayDeadLetter(id, { mode: "reconcile" | "fresh" })` preserves the ID and all counters in `"reconcile"` mode and re-queues unsafe jobs with `interrupted = true`. `"fresh"` creates a new ID and resets `leaseEpoch`, `attempts` and `restarts`.
   - `purgeDeadLetter(id)` — permanently deletes a dead-lettered job while retaining its tombstone ID inside the idempotency horizon so stale retries cannot silently recreate it.
 
 ---

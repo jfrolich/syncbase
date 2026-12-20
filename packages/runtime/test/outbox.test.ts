@@ -54,9 +54,10 @@ test("emit-only commands acknowledge with no cursor, and conflicts and byte limi
   expect(upgraded.durableSeq).toBe(0);
 });
 
-test("lowering the cap below an existing reservation blocks new jobs but allows draining", async () => {
+test("lowering the cap still drains a legacy job without reusing its lease ordinal", async () => {
   const sql = bunSqlite();
   await local([], {}, sql).commitBatch(send("start", [emit("1", { payload: {} })]));
+  sql.exec("UPDATE sb_outbox SET json=json_set(json_remove(json,'$.leaseEpoch'),'$.attempts',7)");
   expect(sql.exec<{ bytes: number }>("SELECT length(CAST(json AS BLOB)) + 2 AS bytes FROM sb_outbox").toArray()[0]!.bytes).toBe(371);
   const { handler, contexts } = hold();
   const reopened = local([handler], { maxOutboxSnapshotBytes: 440 }, sql);
@@ -64,7 +65,7 @@ test("lowering the cap below an existing reservation blocks new jobs but allows 
   expect((await reopened.commitBatch(send("more", [emit("2")]))).rejected[0]?.reason).toBe("outbox_snapshot_too_large");
   await reopened.outboxRunner.wake();
   await contexts[0]!.ack();
-  expect(await list(reopened)).toMatchObject([{ id: "1", status: "done" }]);
+  expect(await list(reopened)).toMatchObject([{ id: "1", status: "done", leaseEpoch: 8, attempts: 0 }]);
   expect(reopened.outboxRunner.nextWakeAt()).toBeUndefined();
 });
 
@@ -85,14 +86,17 @@ test("failed claim backs off instead of immediately waking on the same pending j
 test("claim and dead-letter diagnostics stay inside the serialized snapshot cap", async () => {
   const sql = bunSqlite();
   const { handler, contexts } = hold();
-  const seq = local([handler], { maxOutboxSnapshotBytes: 510 }, sql);
+  // This job reserves 502 bytes including the maximum-width lease epoch.
+  const tooSmall = local([], { maxOutboxSnapshotBytes: 501 });
+  expect((await tooSmall.commitBatch(send("start", [emit("1")]))).rejected[0]?.reason).toBe("outbox_snapshot_too_large");
+  const seq = local([handler], { maxOutboxSnapshotBytes: 502 }, sql);
   const size = () => sql.exec<{ bytes: number }>("SELECT length(CAST(json AS BLOB)) + 2 AS bytes FROM sb_outbox").toArray()[0]!.bytes;
   expect((await seq.commitBatch(send("start", [emit("1")]))).rejected).toBeEmpty();
   await seq.outboxRunner.wake();
-  expect(size()).toBeLessThanOrEqual(510);
+  expect(size()).toBeLessThanOrEqual(502);
   await contexts[0]!.deadLetter('"\n🦆'.repeat(200));
-  expect((await list(seq))[0]?.status).toBe("dead");
-  expect(size()).toBeLessThanOrEqual(510);
+  expect((await list(seq))[0]).toMatchObject({ status: "dead", attempts: 0, leaseEpoch: 1 });
+  expect(size()).toBeLessThanOrEqual(502);
 });
 
 test("lost terminal response replays before lease checks; trimming removes exactly that job's receipts", async () => {
@@ -178,14 +182,35 @@ test("earliest-due lanes yield to ready work; only the preexisting attempt sees 
   const jobs = await list(seq);
   expect(order).toEqual(["z", "a", "new"]);
   expect(jobs.find(j => j.id === "new")?.status).toBe("done");
-  expect(jobs.find(j => j.id === "z")).toMatchObject({ attempts: 1, lastError: "☁".repeat(682) });
+  expect(jobs.find(j => j.id === "z")).toMatchObject({ attempts: 0, leaseEpoch: 1, lastError: "☁".repeat(682) });
   expect(reports.map(String)).toEqual(["Error: outbox_already_settled", "Error: outbox_already_settled"]);
+});
+
+test("rate limit deferrals advance the lease without spending the failure budget", async () => {
+  const { handler, contexts } = hold({ maxAttempts: 2 });
+  const seq = local([handler]);
+  await seq.commitBatch(send("start", [emit("1")]));
+  expect(await list(seq)).toMatchObject([{ leaseEpoch: 0, attempts: 0 }]);
+  for (let i = 0; i < 2; i++) {
+    await seq.outboxRunner.wake();
+    await contexts[i]!.nack({ deliverAt: 0, countAttempt: false });
+  }
+  await seq.outboxRunner.wake();
+  await contexts[2]!.nack();
+  const pending = (await list(seq))[0]!;
+  expect(pending).toMatchObject({ status: "pending", leaseEpoch: 3, attempts: 1 });
+  expect(pending.deliverAt - pending.updatedAt).toBe(1000);
+  try {
+    setSystemTime(new Date(pending.deliverAt));
+    await seq.outboxRunner.wake();
+    await contexts[3]!.nack();
+  } finally { setSystemTime(); }
+  expect(await list(seq)).toMatchObject([{ status: "dead", leaseEpoch: 4, attempts: 2 }]);
 });
 
 for (const reason of ["expiry", "drain", "error"]) test(`unsafe ${reason} can only reconcile, even under a safe deployment`, async () => {
   const sql = bunSqlite();
   const { handler } = hold({ replay: "unsafe" });
-  const invoked = deferred();
   const seq = local([reason === "error" ? { ...handler, async run() { throw new Error("lost response"); } } : handler], {}, sql);
   await seq.commitBatch(send("start", [emit("1")]));
   await seq.outboxRunner.wake();
@@ -194,14 +219,14 @@ for (const reason of ["expiry", "drain", "error"]) test(`unsafe ${reason} can on
   if (reason === "error") expect((await list(seq))[0]).toMatchObject({ interrupted: true, status: "pending" });
   seq.outboxRunner.stop();
   let runs = 0;
-  const next = local([{ topic: "mail", replay: "safe", async run() { runs++; }, async onInterrupted(job, ctx) {
-    await ctx.ack(); invoked.resolve();
-  } }], {}, sql);
+  const recovery = hold();
+  const next = local([{ topic: "mail", replay: "safe", maxAttempts: 2, async run() { runs++; }, onInterrupted: recovery.handler.run }], {}, sql);
   await next.ensureInitialized();
   await next.outboxRunner.wake();
-  await invoked.promise;
   expect(runs).toBe(0);
-  expect((await list(next))[0]).toMatchObject({ replay: "unsafe", status: "done", attempts: 2, restarts: reason === "expiry" ? 1 : 0 });
+  expect((await list(next))[0]).toMatchObject({ replay: "unsafe", status: "running", leaseEpoch: 2, attempts: 0, restarts: reason === "expiry" ? 1 : 0 });
+  await recovery.contexts[0]!.nack();
+  expect((await list(next))[0]).toMatchObject({ status: "pending", leaseEpoch: 2, attempts: 1 });
 });
 
 test("unsettled, ambiguous and permanent failures; authorized dead letter replay and purge retain IDs", async () => {
@@ -217,9 +242,9 @@ test("unsettled, ambiguous and permanent failures; authorized dead letter replay
   expect(await list(seq)).toMatchObject([{ status: "dead", lastError: "interrupted_unhandled" },
     { status: "dead", lastError: "bad payload" }, { status: "pending", lastError: "outbox_unsettled" }]);
   await runner.replayDeadLetter("a", { mode: "reconcile" }, "admin");
-  expect((await list(seq))[0]).toMatchObject({ status: "pending", interrupted: true });
+  expect((await list(seq))[0]).toMatchObject({ status: "pending", interrupted: true, leaseEpoch: 2, attempts: 0 });
   const id = await runner.replayDeadLetter("b", { mode: "fresh" }, "admin");
-  expect((await list(seq)).find(j => j.id === id)).toMatchObject({ attempts: 0, restarts: 0 });
+  expect((await list(seq)).find(j => j.id === id)).toMatchObject({ leaseEpoch: 0, attempts: 0, restarts: 0 });
   await runner.wake();
   await runner.purgeDeadLetter("a", "admin");
   await seq.commitBatch(send("again", [emit("a")]));
@@ -243,7 +268,7 @@ for (const mode of ["epoch", "follower"]) test(`${mode}: each private transition
   try {
     let seq = await open();
     await seq.commitBatch(send("a", [emit("1")]));
-    for (const step of ["claim", "heartbeat", "nack", "commit", "ack"]) {
+    for (const [index, step] of ["claim", "heartbeat", "nack", "commit", "ack"].entries()) {
       await seq.outboxRunner.wake();
       const ctx = contexts.at(-1)!;
       const pos = seq.commitPosition;
@@ -256,7 +281,8 @@ for (const mode of ["epoch", "follower"]) test(`${mode}: each private transition
       seq.outboxRunner.stop();
       seq = await open();
       expect(seq.manifestV2).toMatchObject({ flushedCommitPosition: cut, flushedSeq: ["commit", "ack"].includes(step) ? 1 : 0 });
-      expect((await list(seq))[0]?.status).toBe(step === "nack" ? "pending" : step === "ack" ? "done" : "running");
+      expect((await list(seq))[0]).toMatchObject({ leaseEpoch: index + 1, attempts: index < 2 ? 0 : 1,
+        status: step === "nack" ? "pending" : step === "ack" ? "done" : "running" });
       setSystemTime(new Date(now + epoch * 120000));
     }
     expect(published).toHaveLength(1);

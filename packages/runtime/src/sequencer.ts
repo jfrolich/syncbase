@@ -963,7 +963,7 @@ export class WorkspaceSequencer {
       await this.restoreRootFromStore();
       this._commitPosition = this._walStore.openSource(this.workspaceId, this.options.scopeKey, this._manifest.headSeq);
       for (const receipt of this._walStore.readReceipts()) this._receipts.set(receipt.key, receipt);
-      for (const job of this._walStore.readOutbox()) this._jobs.set(job.id, job);
+      for (const job of this._walStore.readOutbox()) this.setOutboxJob(job);
 
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
@@ -1022,7 +1022,7 @@ export class WorkspaceSequencer {
       const state: TransactionSnapshot = JSON.parse(await obj.text());
       if (state.commitPosition !== this._commitPosition) throw new Error("transaction snapshot cut mismatch");
       for (const receipt of state.receipts) this._receipts.set(receipt.key, receipt);
-      for (const job of state.outbox ?? []) this._jobs.set(job.id, job);
+      for (const job of state.outbox ?? []) this.setOutboxJob(job);
     }
     this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushedSeq);
     let batches: WalBatch[];
@@ -1636,9 +1636,16 @@ export class WorkspaceSequencer {
     }
   }
 
+  private setOutboxJob(job: StoredJob) {
+    // Older records counted claims in attempts. They cannot distinguish a
+    // failure from a deferral, so preserve ordering and start a new retry budget.
+    if (job.leaseEpoch === undefined) job = { ...job, leaseEpoch: job.attempts, attempts: 0 };
+    this._jobs.set(job.id, job);
+  }
+
   private applyOutbox(ops: OutboxWalOp[]) {
     for (const op of ops) {
-      if ("job" in op) this._jobs.set(op.job.id, op.job);
+      if ("job" in op) this.setOutboxJob(op.job);
       else {
         this._jobs.delete(op.prune);
         for (const key of op.receiptKeys) this._receipts.delete(key);
