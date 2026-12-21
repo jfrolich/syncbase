@@ -42,6 +42,10 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     expect(claims?.sub).toBe("alice");
     expect(claims?.syncGroups).toEqual(["team:eng", "team:ops"]);
     expect(await verifySyncbaseToken(token, "wrong-secret")).toBeNull();
+    for (const group of ["", "team:eng,team:ops"]) {
+      const invalid = await signSyncbaseToken({ sub: "alice", workspaceId: "ws-1", syncGroups: [group] }, secret);
+      expect(await verifySyncbaseToken(invalid, secret)).toBeNull();
+    }
 
     const expired = await signSyncbaseToken(
       { sub: "alice", workspaceId: "ws-1", syncGroups: ["team:eng"], exp: 1000 },

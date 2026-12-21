@@ -173,6 +173,8 @@ fn jwt_tokens_are_checked_as_verify_syncbase_token_checks_them() {
         json!({"sub": "u", "workspaceId": "", "syncGroups": []}),
         json!({"sub": "u", "workspaceId": "w"}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": "a"}),
+        json!({"sub": "u", "workspaceId": "w", "syncGroups": [""]}),
+        json!({"sub": "u", "workspaceId": "w", "syncGroups": ["a,b"]}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": ["a", 1]}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": [], "exp": "200"}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": [], "exp": null}),

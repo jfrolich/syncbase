@@ -592,7 +592,9 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           return env.upgraded ? undefined : result;
         }
 
-        const syncGroups = resolveEffectiveGroups(auth.syncGroups, requestedSyncGroups(url));
+        const requested = requestedSyncGroups(url);
+        if (requested && !validSyncGroups(requested)) return new Response("Invalid syncGroups", { status: 400 });
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, requested);
         if (url.pathname === "/sync/ws") {
           const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
           if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups, clientId } })) {

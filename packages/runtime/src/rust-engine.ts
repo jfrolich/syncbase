@@ -161,6 +161,11 @@ export class RustEngine {
       partitionId?: string;
     }> = [];
 
+    const pageKeys = new Set<string>();
+    const advances = new Map<string, number>();
+    const advance = (pid: string, seq: number) => {
+      if (seq > (advances.get(pid) ?? this._partitionSeqs.get(pid) ?? 0)) advances.set(pid, seq);
+    };
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
       if (ev.coalescedClientEventIds) {
@@ -175,10 +180,9 @@ export class RustEngine {
       const partitionId = ev.partitionId ?? batch.partitionId;
       if (partitionId) {
         const dedupKey = `${partitionId}\x1f${ev.seq}`;
-        if (this._appliedPartitionSeqs.has(dedupKey)) continue;
-        this._appliedPartitionSeqs.add(dedupKey);
-        const prev = this._partitionSeqs.get(partitionId) ?? 0;
-        if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
+        if (this._appliedPartitionSeqs.has(dedupKey) || pageKeys.has(dedupKey)) continue;
+        pageKeys.add(dedupKey);
+        advance(partitionId, ev.seq);
       }
 
       const expanded = this.expandIfCommand(ev.op);
@@ -198,19 +202,11 @@ export class RustEngine {
     }
 
     if (batch.partitionSeqs) {
-      for (const [pid, seq] of Object.entries(batch.partitionSeqs)) {
-        const prev = this._partitionSeqs.get(pid) ?? 0;
-        if (seq > prev) this._partitionSeqs.set(pid, seq);
-      }
-    } else if (batch.partitionId && batch.headSeq > (this._partitionSeqs.get(batch.partitionId) ?? 0)) {
-      this._partitionSeqs.set(batch.partitionId, batch.headSeq);
+      for (const [pid, seq] of Object.entries(batch.partitionSeqs)) advance(pid, seq);
+    } else if (batch.partitionId) {
+      advance(batch.partitionId, batch.headSeq);
     }
 
-    this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
-    // Forks of the optimistic view carry copies of default writes: settled ones leave them (as in Rust).
-    for (const [name, list] of this._overlayPending) {
-      this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));
-    }
     const partitioned = Boolean(batch.partitionSeqs || batch.partitionId || rustEvents[0]?.partitionId);
     const res = JSON.parse(
       this._wasm.applyServerBatch(
@@ -222,10 +218,18 @@ export class RustEngine {
           // Mirrors filter partition events above. A logged engine owns its
           // vector; neither path may rewrite source clocks before hydration.
           sourceFiltered: partitioned && this._unlogged,
-          partitionSeqs: partitioned && (!this._unlogged || evictedKeys?.length) ? this.partitionSeqs() : undefined,
+          partitionSeqs: partitioned && (!this._unlogged || evictedKeys?.length)
+            ? { ...this.partitionSeqs(), ...Object.fromEntries(advances) } : undefined,
         }),
       ),
     ) as AffectedRow[];
+    // A rejected page must remain retryable, including its optimistic writes.
+    for (const [pid, seq] of advances) this._partitionSeqs.set(pid, seq);
+    for (const key of pageKeys) this._appliedPartitionSeqs.add(key);
+    this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));
+    }
     return res;
   }
 
@@ -235,14 +239,9 @@ export class RustEngine {
     partitionSeqs?: PartitionCursorMap,
   ): Promise<AffectedRow[]> {
     let effectiveHeadSeq = headSeq;
-    if (partitionSeqs) {
-      for (const [pid, seq] of Object.entries(partitionSeqs)) {
-        const prev = this._partitionSeqs.get(pid) ?? 0;
-        if (seq > prev) this._partitionSeqs.set(pid, seq);
-        if (effectiveHeadSeq === undefined || seq > effectiveHeadSeq) {
-          effectiveHeadSeq = seq;
-        }
-      }
+    const entries = Object.entries(partitionSeqs ?? {});
+    for (const [, seq] of entries) {
+      if (effectiveHeadSeq === undefined || seq > effectiveHeadSeq) effectiveHeadSeq = seq;
     }
     const res = JSON.parse(
       this._wasm.hydrateRows(
@@ -250,6 +249,9 @@ export class RustEngine {
         effectiveHeadSeq !== undefined ? BigInt(effectiveHeadSeq) : undefined,
       ),
     ) as AffectedRow[];
+    for (const [pid, seq] of entries) {
+      if (seq > (this._partitionSeqs.get(pid) ?? 0)) this._partitionSeqs.set(pid, seq);
+    }
     return res;
   }
 

@@ -3,7 +3,7 @@ import { signSyncbaseToken } from "@syncbase/cf";
 import { verifyToken } from "../src/server/auth.ts";
 import { advisors, overview } from "../src/server/observability.ts";
 import { filterLogs } from "../src/shared/logs.ts";
-import { parsePartitions, queryPartition, resolver } from "../src/server/partitions.ts";
+import { fanoutShardsChanged, parsePartitions, queryPartition, resolver } from "../src/server/partitions.ts";
 import { SnapshotStore } from "../src/server/snapshots.ts";
 import { BucketStore, matchesMime, signObjectUrl, validateObjectKey, verifySignedToken } from "../src/server/files.ts";
 import { buildTestPayload, deliverWebhook, signPayload, WebhookStore } from "../src/server/webhooks.ts";
@@ -19,6 +19,15 @@ const fields = [
   ...["pn_counter", "lww_set", "fractional_order", "yrs"].map(crdtCodec => ({ name: crdtCodec, fieldType: "crdt", crdtCodec })),
 ];
 const schema = parseSchema({ models: { Message: { fields } } });
+test("fanout resizing cannot remap dynamic owner records", () => {
+  for (const config of [{ strategy: "field", fields: { Message: "session" } }, { strategy: "syncGroup" }] as const) {
+    expect(() => fanoutShardsChanged(config, 4, 1)).toThrow("dynamic partition ownership");
+    expect(fanoutShardsChanged(config, undefined, 4)).toBe(false);
+    expect(fanoutShardsChanged(config, 1)).toBe(false);
+  }
+  expect(fanoutShardsChanged({ strategy: "hash", shardCount: 8 }, 4, 1)).toBe(true);
+});
+
 test("schema round-trips all load modes, fields, search and compound indexes", () => {
   const models = Object.fromEntries(["instant", "placeholder", "partial", "explicit"].map(loadStrategy => [loadStrategy, {
     loadStrategy, fields, indexes: [{ name: "open", fields: ["session", "seen"] }], allowedSyncGroupPrefixes: ["team:"],

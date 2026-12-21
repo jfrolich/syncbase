@@ -54,7 +54,7 @@ Concrete requirements:
 ### 1.3 Subscription-filtered HTTP catch-up and historical ACL metadata
 
 - The TypeScript Worker and Node routers intersect authenticated groups with the requested `syncGroups` on bootstrap, delta, partial reads, each partial-batch item and WebSocket hello. Omission keeps all memberships; an empty list selects only public rows. Use the effective groups for partition selection, head sampling and live routing.
-- A group name cannot contain a comma. Check the current room ACL against the effective groups for each scoped read, including every item in a batch. Reject the request if any item lacks access.
+- Group names must be non-empty and cannot contain commas. An empty array selects public rows; `[""]` is invalid. Check the current room ACL against the effective groups for each scoped read, including every item in a batch. Reject the request if any item lacks access.
 - Serialize group transitions. A repeated shrink must wait for the purge and retry a failed manifest write. Evictions invalidate pending reads even if they remove no local rows. Unloading a slice invalidates its outstanding responses. Reconnect restores only previously loaded slices.
 - Read required bases for entering rows before publishing any part of a page. Apply completions, events, evictions and cursor together. Failure or cancellation leaves the previous prefix intact in memory and on disk.
 - `GET /sync/delta` accepts optional subscription hashes (`subscriptions`) for Workspace Core catch-up (RFC 0005 scoped rooms remain the primary physical isolation mechanism for agent sessions).
@@ -71,6 +71,7 @@ Concrete requirements:
 
 - Partial hydration preserves field clocks without advancing replication coverage. Use the original source sequence for every field, independent of the aggregate head. Partitioned pages and live batches carry `evictedKeys: [{ model, id, partitionId, seq }]` at the leaving event's position. Apply only evictions in the newly covered source interval and only to rows owned by that source with `updatedSeq <= seq`. A hydrated A:70 survives A:6 and B:1001 but leaves at A:71. Never split the page into extra requests.
 - **Immutable partition keys:** A `(model, id)` has one partition for its lifetime, including after deletion. Reject a patch or put targeting another partition with `immutable_partition_key`. To transfer an entity, create a new ID in the destination and delete the original in its source. These are independent commits. Never compare field clocks across owners or raise a partition's sequence to match another's.
+- **Group routing:** `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to another group can miss that partition. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows.
 - SharedWorker host protocol 3 prevents older tabs from rebinding to a host with the new preview format. OPFS manifests record `sourceClockVersion: 1`. For legacy replicas, replace each room from a snapshot on next attach and refresh the workspace if partitioned or ahead of its source cursor. Rebase pending edits on the replacement.
 
 ### 1.5 Ephemeral scoped previews (`StreamRelayFrame`)

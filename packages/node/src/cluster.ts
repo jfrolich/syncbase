@@ -1973,7 +1973,9 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
     const endpoint = match ? `/sync/${match[2]}` : pathname;
     if (endpoint === "/sync/ws") {
-      const syncGroups = resolveEffectiveGroups(auth.syncGroups, requestedSyncGroups(requestUrl));
+      const requested = requestedSyncGroups(requestUrl);
+      if (requested && !validSyncGroups(requested)) return json({ error: "Invalid syncGroups" }, 400);
+      const syncGroups = resolveEffectiveGroups(auth.syncGroups, requested);
       if (scope) {
         const result = await sourceAction({ workspaceId: auth.workspaceId, scope, kind: "acl" });
         if (!result.acl) return json({ error: "scope_deleted" }, 410);

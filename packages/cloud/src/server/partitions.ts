@@ -22,6 +22,15 @@ export function parsePartitions(input: unknown, schema: SchemaDescriptor): Parti
   }
   return config;
 }
+
+/** Dynamic owner records live on the fanout shard selected at first write. */
+export function fanoutShardsChanged(config: PartitionConfig, current = 4, next?: number) {
+  if (next === undefined || next === current) return false;
+  check(config.strategy !== "field" && config.strategy !== "syncGroup", 409,
+    "Cannot change fanoutShards with dynamic partition ownership");
+  return true;
+}
+
 function fieldId(key: string, value: unknown) {
   check(["string", "boolean", "number"].includes(typeof value) && String(value).length <= 128, 400, "Missing partition field");
   const pid = `${key}:${JSON.stringify(value)}`;

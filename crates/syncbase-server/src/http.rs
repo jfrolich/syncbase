@@ -380,6 +380,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             "text/plain",
         );
     };
+    if param(&query, "syncGroups").is_some_and(|s| !s.is_empty() && s.split(',').any(str::is_empty))
+    {
+        return error("invalid sync group name", binary, StatusCode::BAD_REQUEST);
+    }
     let version = header(&req, "x-syncbase-schema-version").or(param(&query, "schemaVersion"));
     if let Some(body) = upgrade_required(server.options(), version) {
         let _ = req.into_body().collect().await;
@@ -482,6 +486,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             })
         }
         "/sync/partial" if get || post => {
+            if let Err(e) = value::sync_groups(body.get("syncGroups")) {
+                return error(&e, binary, StatusCode::BAD_REQUEST);
+            }
             let field = |q: &str, b: &str| {
                 param(&query, q)
                     .map(str::to_string)
@@ -528,6 +535,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             let mut results = Vec::with_capacity(items.len());
             let mut failed = None;
             for r in &items {
+                if let Err(e) = value::sync_groups(r.get("syncGroups")) {
+                    return error(&e, binary, StatusCode::BAD_REQUEST);
+                }
                 let s = |k: &str| r.get(k).and_then(WireValue::as_str).unwrap_or_default();
                 match partial(
                     &ws,

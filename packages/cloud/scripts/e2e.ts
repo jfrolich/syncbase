@@ -103,6 +103,8 @@ try {
   await write(other, put("same", "a", "other project"));
   assert.equal((await query(other)).hits[0].fields.body, "other project");
   assert.equal((await query(alice)).hits.length, 2);
+  // A resize would move the owner lookup for a field-less patch.
+  await call(api, { fanoutShards: 1 }, admin, "PATCH", 409);
   await write(alice, { op: "patch", model: "Message", id: "b", fields: { body: "bright berry" } });
   assert.equal((await call(api + "/workspaces/default/rows/Message/b")).row.fields.body.seq, 2);
   console.log("PASS project, workspace and group isolation, independent clocks and field-less patch routing");

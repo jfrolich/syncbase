@@ -1,4 +1,4 @@
-import type { MutationOp, RowState } from "@syncbase/client";
+import { validSyncGroups, type MutationOp, type RowState } from "@syncbase/client";
 import type { BeforeWriteHook, WriteHookContext } from "./sequencer.ts";
 import type { AuthenticatedUser } from "./worker.ts";
 
@@ -120,8 +120,7 @@ export async function verifySyncbaseToken(
       claims.sub.length === 0 ||
       typeof claims.workspaceId !== "string" ||
       claims.workspaceId.length === 0 ||
-      !Array.isArray(claims.syncGroups) ||
-      !claims.syncGroups.every((g) => typeof g === "string")
+      !validSyncGroups(claims.syncGroups)
     ) {
       return null;
     }

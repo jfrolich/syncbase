@@ -610,6 +610,44 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h2.host.dispose();
   });
 
+  test.each(["bootstrap", "connect"])("a revoke can purge while growth is blocked in %s", async phase => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("a", "A"), put("b", "B")]);
+    const transport = srv.transport();
+    const h = open(srv, memoryOpfs(), { transport });
+    const sync = h.host.sync;
+    await sync.connect("tab", { clientId: "c", userId: "u", syncGroups: ["A"], schemaVersion: 1 });
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    if (phase === "bootstrap") {
+      transport.fetchBootstrap = async groups => {
+        started.resolve();
+        await release.promise;
+        return srv.bootstrap(groups);
+      };
+    } else {
+      const connect = transport.connect.bind(transport);
+      transport.connect = async p => {
+        await connect(p);
+        if (p.syncGroups.includes("B")) {
+          started.resolve();
+          await release.promise;
+        }
+      };
+    }
+    const growth = sync.setSyncGroups("tab", ["A", "B"]);
+    await started.promise;
+    sync.onRevoke(["A", "B"]);
+    await sync.setSyncGroups("tab", []);
+    const replica = h.host.opfsHost!;
+    expect(replica.syncGroups).toEqual([]);
+    expect(replica.engine!.get("Issue", "a")).toBeUndefined();
+    release.resolve();
+    await growth;
+    await sync.idle();
+    expect(replica.engine!.get("Issue", "b")).toBeUndefined();
+    h.host.dispose();
+  });
+
   test("overlapping A+B to A+C to C cannot claim coverage of C before bootstrap", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put("a", "A"), put("b", "B"), put("c", "C")]);

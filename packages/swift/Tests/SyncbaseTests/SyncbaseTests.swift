@@ -427,12 +427,14 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
-    func testGroupNamesCannotContainCommas() throws {
+    func testInvalidGroupNames() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
-        let config = try SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
-            lockfile: Data(contentsOf: file), userId: "me", syncGroups: ["A,B"])
-        XCTAssertThrowsError(try SyncbaseClient(config: config))
+        for group in ["A,B", ""] {
+            let config = try SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+                lockfile: Data(contentsOf: file), userId: "me", syncGroups: [group])
+            XCTAssertThrowsError(try SyncbaseClient(config: config))
+        }
     }
 
     @MainActor

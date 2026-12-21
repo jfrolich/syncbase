@@ -25,13 +25,13 @@ import {
 
 export type ConnectionState = "disconnected" | "connecting" | "connected";
 
-/** GET and socket URLs use commas to separate distinct memberships. */
+/** URLs use commas as separators and the empty string denotes public access. */
 export function validSyncGroups(groups: unknown): groups is string[] {
-  return Array.isArray(groups) && groups.every(g => typeof g === "string" && !g.includes(","));
+  return Array.isArray(groups) && groups.every(g => typeof g === "string" && g.length > 0 && !g.includes(","));
 }
 
 export function checkedSyncGroups<T extends readonly string[]>(groups: T): T {
-  if (!validSyncGroups(groups)) throw new Error("Sync group names cannot contain commas");
+  if (!validSyncGroups(groups)) throw new Error("Sync group names must be non-empty and cannot contain commas");
   return groups;
 }
 

@@ -1443,7 +1443,7 @@ The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze
 
 On the TypeScript Worker and Node servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows.
 
-**Sync group names cannot contain commas.** `syncGroups=A,B` requests two groups. The array `["A,B"]` is invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
+**Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
 
@@ -1466,6 +1466,8 @@ Partial loads preserve field clocks without advancing replication cursors. Parti
 **Partition keys are immutable.** A `patch` or `put` that routes an existing `(model, id)` to a different partition fails with `immutable_partition_key`. Create a new ID in the target partition, then delete the old row. These are separate commits. Deletion does not free the old ID for another partition.
 
 Hash and model routing derive ownership from the row key. For dynamic routing, `PartitionedWorkspaceSequencer` requires each target to implement `commitPartitionBatch` and reserve ownership after authorization. Built-in sequencers share a write-once owner directory in the workspace object store. Reservations survive a failed log write, so retry on the same partition. Before upgrading a dynamically partitioned workspace, backfill ownership for existing IDs and route all writers through the same directory.
+
+`syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 
 The Rust `syncbase-server` advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. Upgrade readers before enabling new writers: older Rust servers cannot read the new routed WAL event records. This sync upgrade does not activate v4 manifests or an outbox.
 

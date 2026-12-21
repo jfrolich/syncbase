@@ -383,6 +383,9 @@ fn on_message(
                 c.subscriptions = h.into_iter().collect();
             }
             if kind == "hello" {
+                if value::sync_groups(msg.get("syncGroups")).is_err() {
+                    return Step::Close(Vec::new(), 1008, "invalid sync group name");
+                }
                 if let Some(seq) = msg.get("lastSeq").and_then(WireValue::as_f64) {
                     c.last_sent = seq.max(0.0) as u64;
                 }

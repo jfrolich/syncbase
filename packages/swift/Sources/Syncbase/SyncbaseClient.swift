@@ -912,8 +912,8 @@ public final class SyncbaseClient {
     }
 
     private static func validateGroups(_ groups: [String]) throws {
-        if groups.contains(where: { $0.contains(",") }) {
-            throw SyncbaseError.invalidArgument("Sync group names cannot contain commas")
+        if groups.contains(where: { $0.isEmpty || $0.contains(",") }) {
+            throw SyncbaseError.invalidArgument("Sync group names must be non-empty and cannot contain commas")
         }
     }
 

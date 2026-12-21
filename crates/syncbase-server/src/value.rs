@@ -213,15 +213,16 @@ fn str_of(v: &WireValue) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn string_list(v: Option<&WireValue>) -> Result<Option<Vec<String>>, String> {
+pub(crate) fn sync_groups(v: Option<&WireValue>) -> Result<Option<Vec<String>>, String> {
     match v {
         None | Some(WireValue::Null) | Some(WireValue::Undefined) => Ok(None),
         Some(WireValue::Array(items)) => items
             .iter()
             .map(|i| {
                 i.as_str()
+                    .filter(|g| crate::auth::valid_group(g))
                     .map(str::to_string)
-                    .ok_or_else(|| "syncGroups must be strings".to_string())
+                    .ok_or_else(|| "invalid sync group name".to_string())
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
@@ -249,7 +250,7 @@ pub fn mutation_op(v: &WireValue) -> Result<MutationOp, String> {
         .and_then(WireValue::as_str)
         .ok_or("mutation op needs `id`")?
         .to_string();
-    let groups = string_list(v.get("syncGroups"))?;
+    let groups = sync_groups(v.get("syncGroups"))?;
     let fields = || -> Result<BTreeMap<String, Value>, String> {
         match v.get("fields") {
             Some(WireValue::Object(entries)) => Ok(entries
@@ -788,7 +789,7 @@ pub fn read_body(body: &WireValue) -> Result<ReadBody, String> {
     }
     Ok(ReadBody {
         spec: query_spec(spec)?,
-        sync_groups: string_list(body.get("syncGroups"))?,
+        sync_groups: sync_groups(body.get("syncGroups"))?,
     })
 }
 

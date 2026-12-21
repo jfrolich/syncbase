@@ -126,7 +126,7 @@ export interface ScopeAcl {
 }
 
 export function scopeAclAllows(acl: ScopeAcl, groups: readonly string[]): boolean {
-  return acl.public === true || groups.some(g => acl.syncGroups.includes(g));
+  return acl.public === true || (validSyncGroups(acl.syncGroups) && groups.some(g => acl.syncGroups.includes(g)));
 }
 
 export function stampScopeOp(op: MutationOp, syncGroups: string[]): MutationOp {
@@ -386,6 +386,8 @@ export async function planCommit(
   };
 
   for (const entry of entries) {
+    const invalidGroups = !validSyncGroups(entry.syncGroups) ||
+      (scoped && ctx.scopeAcl && !ctx.scopeAcl.public && !validSyncGroups(ctx.scopeAcl.syncGroups));
     const allowedGroups = new Set(entry.syncGroups);
     const clientVer = entry.clientSchemaVersion;
 
@@ -412,7 +414,7 @@ export async function planCommit(
 
       // `__sb_*` models are engine-internal (e.g. `__sb_dedup`): no client may write them.
       const denied = scoped && (!ctx.scopeAcl || (!ctx.trusted && !scopeAclAllows(ctx.scopeAcl, entry.syncGroups)));
-      const initialError = denied ? "forbidden: caller does not have access to scope" :
+      const initialError = invalidGroups ? "invalid sync groups" : denied ? "forbidden: caller does not have access to scope" :
         hasPrivateMetadata(mut) ? "forbidden: private metadata" : sourceError(ctx, mut.op);
       if (initialError) {
         for (const cid of allEventIds) {
@@ -721,7 +723,7 @@ export async function planCommit(
         const prefixes = ctx.schema.models[op.model]?.allowedSyncGroupPrefixes;
         if (server && !Object.hasOwn(ctx.schema.models, op.model)) invalid = "unknown command target model";
         if (ctx.resolvePartition && ctx.resolvePartition(op, entry.syncGroups) !== ctx.partitionId) {
-          invalid = ctx.claimPartition ? "immutable_partition_key" : "cross-partition write";
+          invalid = ctx.claimPartition && !ctx.trusted ? "immutable_partition_key" : "cross-partition write";
         }
         if (!scoped && prefixes?.length && op.syncGroups?.some(g => !prefixes.some(p => g.startsWith(p)))) invalid = "forbidden: invalid group prefix";
         if (rowAuth && !server && ((row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) ||

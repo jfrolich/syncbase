@@ -641,6 +641,8 @@ export class WorkspaceSequencer {
       serverCommands: new Map(options.serverCommands?.map(cmd => [cmd.name, cmd])),
       policies: options.policies,
       resolvePartition: options.resolvePartition,
+      claimPartition: options.resolvePartition && this.partitionId && !options.scopeKey
+        ? this.partitionClaim(this.partitionId) : undefined,
       beforeWrite: this._beforeWrite,
       maxMutationBytes: this._maxMutationBytes,
       maxMutationsPerBatch: this._maxMutationsPerBatch,
@@ -1526,20 +1528,24 @@ export class WorkspaceSequencer {
 
   /** A write-once reservation, shared by all shards and retained across deletes.
    * A retry after a failed WAL write can only use the same partition. */
+  private partitionClaim(pid: string): NonNullable<CommitPipelineContext["claimPartition"]> {
+    const prefix = workspaceStoragePrefix(this.workspaceId, undefined, this._keyPrefixMode);
+    return async ({ model, id }) => {
+      const key = `${prefix}/owners/${await fingerprint([model, id])}`;
+      if (await this._objectStore.put(key, pid, { onlyIf: { absent: true } }) !== "conflict") return true;
+      const owner = await this._objectStore.get(key);
+      if (!owner || owner === "not-modified") throw new Error("owner unavailable");
+      return await owner.text() === pid;
+    };
+  }
+
   async commitPartitionBatch(entries: CommitBatchEntry[], resolver: import("./partitioned-sequencer.ts").PartitionResolver): Promise<ServerBatch> {
     const pid = this.partitionId;
     if (!pid) throw new Error("Missing partition ID");
-    const prefix = workspaceStoragePrefix(this.workspaceId, undefined, this._keyPrefixMode);
     return this.commitEntries(entries, {
       ...this._commitCtx,
       resolvePartition: (op, groups) => resolver.resolveOp(op, groups),
-      claimPartition: resolver.fixedByKey ? undefined : async ({ model, id }) => {
-        const key = `${prefix}/owners/${await fingerprint([model, id])}`;
-        if (await this._objectStore.put(key, pid, { onlyIf: { absent: true } }) !== "conflict") return true;
-        const owner = await this._objectStore.get(key);
-        if (!owner || owner === "not-modified") throw new Error("owner unavailable");
-        return await owner.text() === pid;
-      },
+      claimPartition: resolver.fixedByKey ? undefined : this.partitionClaim(pid),
     });
   }
 

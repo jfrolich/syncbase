@@ -235,9 +235,12 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       if (!identity) {
         return new Response("Unauthorized", { status: 401 });
       }
-      if (!validSyncGroups(identity.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
+      const requested = request.method === "GET" ? requestedSyncGroups(url) : undefined;
+      if (!validSyncGroups(identity.syncGroups) || (requested && !validSyncGroups(requested))) {
+        return new Response("Invalid syncGroups", { status: 400 });
+      }
       const auth = request.method === "GET"
-        ? { ...identity, syncGroups: resolveEffectiveGroups(identity.syncGroups, requestedSyncGroups(url)) }
+        ? { ...identity, syncGroups: resolveEffectiveGroups(identity.syncGroups, requested) }
         : identity;
       const rawR2 = config.getR2(env);
       const r2 = createEdgeCachedR2(rawR2, { maxCacheCalls: config.edgeCacheCallsPerRequest });

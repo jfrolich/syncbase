@@ -3,6 +3,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { subscriptionHash, type MutationOp, type ServerBatch } from "@syncbase/client";
 import {
   EdgeSegmentReader, FollowerWalStore, InMemoryFollowerTransport, MemoryObjectStore, NodeWalBundler,
+  PartitionedWorkspaceSequencer, syncGroupPartitionResolver,
   ObjectEpochWalStore, RustEngine, WorkspaceFanout, WorkspaceSequencer, createWasmSegmentCodec, defineServerCommand,
   type HibernatableWebSocket, type WalBatchV4, type WalStore,
 } from "../src/index.ts";
@@ -97,6 +98,26 @@ test("caller-qualified receipts settle invisible commands, rejections and duplic
   expect((await fanout.submitMutations(entry("same", [command({ y: 3 })]))).rejected[0]?.reason).toBe("receipt_conflict");
   expect(seq.commitPosition).toBe(2);
   expect(seq.durableSeq).toBe(2);
+});
+
+test("trusted writes and projections respect router ownership before staging outbox jobs", async () => {
+  const resolver = syncGroupPartitionResolver();
+  const objectStore = new MemoryObjectStore();
+  const sql = bunSqlite();
+  const foreign = put("x", { title: "foreign" }, ["team:b"]);
+  const project = defineServerCommand({ name: "project", model: "Issue", execute: () => ({
+    mutations: [foreign], outbox: [{ id: "mail", topic: "mail", payload: {} }],
+  }) });
+  const options = { workspaceId, wasm, schema, objectStore, resolvePartition: resolver.resolveOp };
+  const a = new WorkspaceSequencer({ ...options, partitionId: "team:a", sql: bunSqlite() });
+  const b = new WorkspaceSequencer({ ...options, partitionId: "team:b", sql, serverCommands: [project] });
+  const router = new PartitionedWorkspaceSequencer({ workspaceId, resolver, getPartition: pid => pid === "team:a" ? a : b });
+  expect((await router.commitBatch(entry("seed", [put("x", {}, ["team:a"])]))).events).toHaveLength(1);
+  expect((await b.commitTrusted(entry("direct", [foreign]))).rejected[0]?.reason).toBe("immutable_partition_key");
+  const result = await b.commitProjection("room", { name: "project", id: "x", payload: {}, idempotencyKey: "project" });
+  expect(result.rejected[0]?.reason).toBe("immutable_partition_key");
+  expect(sql.count("sb_outbox")).toBe(0);
+  expect(b.durableSeq).toBe(0);
 });
 
 test("trusted entry points bypass client policy, never partition, tombstone or primitive checks", async () => {

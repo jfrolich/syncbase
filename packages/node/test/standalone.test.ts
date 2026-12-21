@@ -36,6 +36,12 @@ describe("@syncbase/node standalone self-hosted server", () => {
     try {
       await write("seed");
       const syncGroups = ["A"];
+      await expect(client.fetchBootstrap([""])).rejects.toThrow("non-empty");
+      expect((await fetch(`${baseUrl}/sync/bootstrap?syncGroups=A,`)).status).toBe(400);
+      const malformed = await fetch(`${baseUrl}/sync/mutate`, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mutations: [{ localSeq: 3, clientEventId: "invalid", op: {
+          op: "put", model: "Memo", id: "hidden", fields: { text: "private" }, syncGroups: [""] } }] }) });
+      expect(await malformed.json()).toMatchObject({ rejected: [{ reason: "invalid sync groups" }] });
       const ambiguous = ["A,B"];
       await expect(client.fetchBootstrap(ambiguous)).rejects.toThrow("commas");
       await expect(client.fetchDelta(0, ambiguous)).rejects.toThrow("commas");

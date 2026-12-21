@@ -592,6 +592,21 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 
 describe("authorized page prefixes", () => {
   const groups = ["team:a"];
+  test("rejected partition pages and hydration leave the same position retryable", async () => {
+    const client = new RustEngine(await loadSyncbaseWasm(), schema);
+    const page = (partitionId: string, id: string): ServerBatch => ({ partitionId, headSeq: 1, rejected: [],
+      events: [{ seq: 1, clientEventId: null, op: put(id, { title: id }, [partitionId]) }] });
+    client.applyCommitted(page("A", "x"));
+    expect(() => client.applyCommitted(page("B", "x"))).toThrow("immutable_partition_key");
+    expect(client.partitionSeqs()).toEqual({ A: 1 });
+    const row = { ...client.get("Issue", "x")!, partition: "B" };
+    await expect(client.hydrateRows([{ key: { model: "Issue", id: "x" }, row }], 20, { B: 20 })).rejects.toThrow("immutable_partition_key");
+    expect(client.partitionSeqs()).toEqual({ A: 1 });
+    client.applyCommitted(page("B", "y"));
+    expect(client.get("Issue", "y")?.partition).toBe("B");
+    expect(client.partitionSeqs()).toEqual({ A: 1, B: 1 });
+  });
+
   test("concurrent first writes reserve one owner even after deletion and SQLite restart", async () => {
     const store = new MemoryObjectStore();
     const databases = ALL_GROUPS.map(() => bunSqlite());
@@ -681,10 +696,15 @@ describe("authorized page prefixes", () => {
     transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
       ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
     });
-    let fail = true;
+    let fail = "throw";
     transport.fetchPartial = async req => {
-      if (fail && req.indexName === "id" && req.keyValue === "x") throw Error("point read failed");
-      return edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      const result = await edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      if (req.indexName === "id" && req.keyValue === "x") {
+        if (fail === "throw") throw Error("point read failed");
+        if (fail === "empty") return { ...result, rows: [] };
+        if (fail === "stale") result.rows[0]!.row.updatedSeq = 1;
+      }
+      return result;
     };
     const root = memoryOpfs();
     const open = () => createInProcessHost({ schema: partial, wasm: hostWasm, dbName: "page", transport,
@@ -698,6 +718,10 @@ describe("authorized page prefixes", () => {
       { op: "batch", model: "Issue", id: "x", ops: [patch("x", { teamId: "eng" }), patch("y", { title: "new" })] }]));
     expect(page.headSeq).toBe(5);
     await expect(repair({ headSeq: 5 })).rejects.toThrow("point read failed");
+    for (fail of ["empty", "stale"]) {
+      await expect(repair({ headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
+      expect(first.host.opfsHost!.workspaceCursor).toBe(3);
+    }
     await first.host.opfsHost!.flushL0(true);
     first.host.dispose();
     const reopened = open();
@@ -708,7 +732,7 @@ describe("authorized page prefixes", () => {
       expect(decodeRow(h.engine!.get("Issue", "y")!).fields.title?.value).toBe("old");
       expect(h.engine!.get("Issue", "z")).toBeDefined();
     });
-    fail = false;
+    fail = "";
     await reopened.host.sync.connect("tab", params);
     await repair({ headSeq: 5 });
     const replica = reopened.host.opfsHost!;

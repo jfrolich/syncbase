@@ -145,6 +145,34 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
+  test("unloading after beginHydrate drops stepped rows but keeps an overlapping slice", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("shared", "eng", 1), put("unloaded", "eng", 2)]);
+    const host = createInProcessHost({ schema, wasm, dbName: "stepped", transport: srv.transport(),
+      opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0, ingestDirectBytes: 0, ingestSlice: 1 } });
+    const sync = host.host.sync;
+    await sync.connect("tab", params);
+    const overlap = { model: "Issue", indexName: "prio", keyValue: "1" };
+    await sync.loadPartial("tab", [overlap]);
+    const replica = host.host.opfsHost!;
+    const started = Promise.withResolvers<void>();
+    const engine = replica.engine!;
+    const begin = engine.beginHydrate.bind(engine);
+    engine.beginHydrate = (rows, head) => {
+      begin(rows, head);
+      started.resolve(); // The host yields before the first ingestStep.
+    };
+    const load = sync.loadPartial("tab", [slice]);
+    await started.promise;
+    await sync.unloadSlices("tab", [slice], []);
+    await load;
+    expect(sync.sliceLoaded(replica, slice)).toBeFalse();
+    expect(sync.sliceLoaded(replica, overlap)).toBeTrue();
+    expect(replica.engine!.get("Issue", "shared")).toBeDefined();
+    expect(replica.engine!.getRawConfirmed!("Issue", "unloaded")).toBeUndefined();
+    host.host.dispose();
+  });
+
   test("a failed first load never gates socket reconnect", async () => {
     const { store, transport, close } = setup(0);
     await store.connect();

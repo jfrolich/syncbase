@@ -242,6 +242,10 @@ export class WorkspaceFanout implements FanoutTarget {
 
   acceptClient(ws: HibernatableWebSocket, initialAttachment: SocketAttachment): void {
     this._ctx.acceptWebSocket?.(ws);
+    if (!validSyncGroups(initialAttachment.syncGroups)) {
+      ws.close(1008, "invalid sync groups");
+      return;
+    }
     this.writeAttachment(ws, initialAttachment);
     this._sockets.add(ws);
   }

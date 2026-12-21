@@ -863,6 +863,7 @@ export class SyncedStore {
   }
 
   private sourceOf(op: MutationOp, view?: string): string | undefined {
+    if (op.syncGroups !== undefined) checkedSyncGroups(op.syncGroups);
     if (op.op === "batch") {
       const sources = new Set(op.ops.map(child => this.sourceOf(child, view)));
       if (sources.size !== 1) throw new Error("Batch must target one sync source");
