@@ -427,36 +427,46 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
-    func testMoveHistoryAndSourceLocalEvictions() async throws {
+    func testGroupNamesCannotContainCommas() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
-        for destinationFirst in [false, true] {
-            let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
-                lockfile: Data(contentsOf: file), userId: "me"))
-            func page(_ pid: String, _ seq: Int, _ op: String) -> [String: Any] {
-                let mutation: [String: Any] = ["model": "CanvasNode", "id": "a", "op": op,
-                    "fields": ["y": seq, "x": 0, "kind": "sticky", "text": "orig", "boardId": "main"] as [String: Any]]
-                return ["headSeq": seq, "partitionId": pid, "events": [["seq": seq, "op": mutation]]]
-            }
-            let dest = [page("A", 3, "put"), page("A", 4, "patch")]
-            let source = [page("B", 1, "put"), page("B", 2, "delete")]
-            for batch in (destinationFirst ? dest + source : source + dest) { try client.applyBatch(batch) }
-            XCTAssertEqual(client.get(Node.self, id: "a")?.y, 4)
-            var node = serverNode("a", y: 42, seq: 70)
-            var row = try XCTUnwrap(node["row"] as? [String: Any])
-            row["partition"] = "A"
-            node["row"] = row
-            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
-            func eviction(_ pid: String, _ seq: Int) -> [String: Any] {
-                ["model": "CanvasNode", "id": "a", "partitionId": pid, "seq": seq]
-            }
-            try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 69, "B": 1001],
-                "evictedKeys": [eviction("A", 6), eviction("B", 1001)]])
-            XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
-            try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 71, "B": 1001],
-                "evictedKeys": [eviction("A", 71)]])
-            XCTAssertNil(client.row("CanvasNode", "a"))
+        let config = try SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me", syncGroups: ["A,B"])
+        XCTAssertThrowsError(try SyncbaseClient(config: config))
+    }
+
+    @MainActor
+    func testImmutablePartitionAndSourceLocalEvictions() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        func page(_ pid: String, _ seq: Int, _ op: String) -> [String: Any] {
+            let mutation: [String: Any] = ["model": "CanvasNode", "id": "a", "op": op,
+                "fields": ["y": seq, "x": 0, "kind": "sticky", "text": "orig", "boardId": "main"] as [String: Any]]
+            return ["headSeq": seq, "partitionId": pid, "events": [["seq": seq, "op": mutation]]]
         }
+        try client.applyBatch(page("A", 4, "put"))
+        for op in ["patch", "put"] {
+            XCTAssertThrowsError(try client.applyBatch(page("B", 900, op))) { error in
+                XCTAssertTrue(String(describing: error).contains("immutable_partition_key"))
+            }
+        }
+        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 4)
+        var node = serverNode("a", y: 42, seq: 70)
+        var row = try XCTUnwrap(node["row"] as? [String: Any])
+        row["partition"] = "A"
+        node["row"] = row
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
+        func eviction(_ pid: String, _ seq: Int) -> [String: Any] {
+            ["model": "CanvasNode", "id": "a", "partitionId": pid, "seq": seq]
+        }
+        try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 69, "B": 1001],
+            "evictedKeys": [eviction("A", 6), eviction("B", 1001)]])
+        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
+        try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 71, "B": 1001],
+            "evictedKeys": [eviction("A", 71)]])
+        XCTAssertNil(client.row("CanvasNode", "a"))
     }
 
     @MainActor

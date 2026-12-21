@@ -25,6 +25,16 @@ import {
 
 export type ConnectionState = "disconnected" | "connecting" | "connected";
 
+/** GET and socket URLs use commas to separate distinct memberships. */
+export function validSyncGroups(groups: unknown): groups is string[] {
+  return Array.isArray(groups) && groups.every(g => typeof g === "string" && !g.includes(","));
+}
+
+export function checkedSyncGroups<T extends readonly string[]>(groups: T): T {
+  if (!validSyncGroups(groups)) throw new Error("Sync group names cannot contain commas");
+  return groups;
+}
+
 export interface UpgradeRequiredInfo {
   serverSchemaVersion: number;
   minClientSchemaVersion: number;
@@ -112,7 +122,7 @@ export class SyncbaseFiles {
   ): Promise<SyncbaseFile> {
     const name = options.name ?? ("name" in body && typeof body.name === "string" ? body.name : "file");
     const params = new URLSearchParams({ name });
-    for (const group of options.syncGroups ?? []) params.append("syncGroup", group);
+    for (const group of checkedSyncGroups(options.syncGroups ?? [])) params.append("syncGroup", group);
     const contentType = options.contentType || (body instanceof Blob && body.type) || "application/octet-stream";
     const response = await this.request(`?${params}`, {
       method: "POST",
@@ -345,6 +355,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     }
     this._lastConnectParams = {
       ...params,
+      syncGroups: [...checkedSyncGroups(params.syncGroups)],
       schemaVersion: this._schemaVersion,
       partitionSeqs: params.partitionSeqs ? { ...params.partitionSeqs } : undefined,
       subscriptions: [...params.subscriptions],
@@ -706,7 +717,7 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   async fetchBootstrap(syncGroups: string[], schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
     const res = await fetch(
-      `${this._baseUrl}/bootstrap?syncGroups=${encodeURIComponent(syncGroups.join(","))}`,
+      `${this._baseUrl}/bootstrap?syncGroups=${encodeURIComponent(checkedSyncGroups(syncGroups).join(","))}`,
       { headers: this.authHeaders(schemaVersion), signal },
     );
     signal?.throwIfAborted();
@@ -719,7 +730,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       model: params.model,
       index: params.indexName,
       value: params.keyValue,
-      syncGroups: params.syncGroups.join(","),
+      syncGroups: checkedSyncGroups(params.syncGroups).join(","),
     });
     const res = await fetch(`${this._baseUrl}/partial?${qs.toString()}`, {
       headers: this.authHeaders(params.schemaVersion), signal,
@@ -738,7 +749,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         model: r.model,
         indexName: r.indexName,
         keyValue: r.keyValue,
-        syncGroups: r.syncGroups,
+        syncGroups: checkedSyncGroups(r.syncGroups),
       })),
     };
     const headers: Record<string, string> = {
@@ -768,7 +779,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   ): Promise<ServerBatch> {
     const qs = new URLSearchParams({
       lastSeq: String(lastSeq),
-      syncGroups: syncGroups.join(","),
+      syncGroups: checkedSyncGroups(syncGroups).join(","),
     });
     if (options?.limit) qs.set("limit", String(options.limit));
     if (options?.subscriptions?.length) qs.set("subscriptions", options.subscriptions.join(","));
@@ -794,7 +805,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     schemaVersion?: number,
     opts?: { syncGroups?: string[]; signal?: AbortSignal },
   ): Promise<QueryResult & { headSeq: number }> {
-    const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
+    const body = opts?.syncGroups ? { spec, syncGroups: checkedSyncGroups(opts.syncGroups) } : { spec };
     return this.postDeclarative("/query", body, "Remote query", schemaVersion, opts?.signal);
   }
 
@@ -803,7 +814,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     schemaVersion?: number,
     opts?: { syncGroups?: string[]; signal?: AbortSignal },
   ): Promise<AggregateResult & { headSeq: number }> {
-    const body = opts?.syncGroups ? { spec, syncGroups: opts.syncGroups } : { spec };
+    const body = opts?.syncGroups ? { spec, syncGroups: checkedSyncGroups(opts.syncGroups) } : { spec };
     return this.postDeclarative("/aggregate", body, "Remote aggregate", schemaVersion, opts?.signal);
   }
 

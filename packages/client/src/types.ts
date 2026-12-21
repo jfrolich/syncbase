@@ -90,7 +90,7 @@ export interface RowState {
   updatedSeq: number;
   /** Made by ops other than a `Put` with no row to apply them to: hidden until a put or a complete row's merge completes it. */
   incomplete?: boolean;
-  /** Partitioned workspaces: the partition whose put made the row last (a delete from another one is a move's). */
+  /** Partitioned workspaces: the immutable owner of this row key. */
   partition?: string;
 }
 

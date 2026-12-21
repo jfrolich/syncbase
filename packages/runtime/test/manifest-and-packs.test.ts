@@ -1,7 +1,8 @@
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
 import type { CommittedEvent, RowKey, ServerBatch } from "@syncbase/client";
-import { subscriptionHash } from "@syncbase/client";
+import { createInProcessHost, decodeRow, modelSubscriptionHash, subscriptionHash } from "@syncbase/client";
+import { emittingTransport, hostWasm, memoryOpfs } from "./host-helpers.ts";
 import { RustEngine, WorkspaceFanout, PartitionedWorkspaceSequencer, PartitionedEdgeSegmentReader, syncGroupPartitionResolver } from "../src/index.ts";
 import {
   DeltaFold,
@@ -591,13 +592,36 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 
 describe("authorized page prefixes", () => {
   const groups = ["team:a"];
-  test("a SQLite handoff survives both partition orders across one-event pages", async () => {
+  test("concurrent first writes reserve one owner even after deletion and SQLite restart", async () => {
+    const store = new MemoryObjectStore();
+    const databases = ALL_GROUPS.map(() => bunSqlite());
+    const open = () => {
+      const targets = ALL_GROUPS.map((partitionId, i) => v2Sequencer(store, databases[i], { partitionId }));
+      return new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(),
+        getPartition: pid => targets[ALL_GROUPS.indexOf(pid)]! });
+    };
+    const router = open();
+    const writes = await Promise.all(ALL_GROUPS.map(pid => router.commitBatch(entry(pid, [put("same", { title: pid }, [pid])]))));
+    const events = writes.flatMap(b => b.events);
+    expect(events).toHaveLength(1);
+    const owner = events[0]!.partitionId!;
+    const other = ALL_GROUPS.find(pid => pid !== owner)!;
+    expect(writes.flatMap(b => b.rejected)).toEqual([{ clientEventId: `${other}-0`, reason: "immutable_partition_key" }]);
+    expect((await router.commitBatch(entry("del", [del("same")], [owner]))).events).toHaveLength(1);
+    const restarted = open();
+    const conflict = await restarted.commitBatch(entry("reuse", [put("same", { title: "foreign" }, [other])]));
+    expect(conflict.rejected).toEqual([{ clientEventId: "reuse-0", reason: "immutable_partition_key" }]);
+    expect((await restarted.commitBatch(entry("restore", [put("same", { title: "restored" }, [owner])]))).events[0]?.seq).toBe(3);
+  });
+
+  test("a new ID and deletion survive both partition orders across one-event SQLite pages", async () => {
     const store = new MemoryObjectStore();
     const a = v2Sequencer(store, bunSqlite(), { partitionId: "team:a" });
     const b = v2Sequencer(store, bunSqlite(), { partitionId: "team:b" });
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a : b });
-    await b.commitBatch(entry("source", [put("x", { title: "old" }, ["team:b"])]));
-    await router.moveRowPartition({ userId: "u", syncGroups: ALL_GROUPS, model: "Issue", id: "x", fromPartition: "team:b", toPartition: "team:a", newSyncGroups: groups });
+    await router.commitBatch(entry("source", [put("old", { title: "old" }, ["team:b"])]));
+    await router.commitBatch(entry("copy", [put("x", { title: "copy" }, groups)]));
+    await router.commitBatch(entry("delete", [{ op: "delete", model: "Issue", id: "old", syncGroups: ["team:b"] }]));
     await a.commitBatch(entry("edit", [patch("x", { title: "new" })]));
     for (const order of [ALL_GROUPS, [...ALL_GROUPS].reverse()]) {
       const client = new RustEngine(await loadSyncbaseWasm(), schema);
@@ -607,8 +631,9 @@ describe("authorized page prefixes", () => {
         seen.push(page.events[0]!.seq);
         await client.applyServerBatch(page);
       }
-      expect(seen).toEqual(order[0] === "team:a" ? [3, 4, 1, 2] : [1, 2, 3, 4]);
-      expect(client.get("Issue", "x")).toMatchObject({ partition: "team:a", fields: { title: { value: "new", seq: 4 } }, deletedAt: null });
+      expect(seen).toEqual([1, 2, 1, 2]);
+      expect(client.getRawConfirmed("Issue", "old")?.deletedAt).toBe(2);
+      expect(client.get("Issue", "x")).toMatchObject({ partition: "team:a", fields: { title: { value: "new", seq: 2 } }, deletedAt: null });
     }
   });
 
@@ -638,6 +663,60 @@ describe("authorized page prefixes", () => {
       expect(replica.get("Issue", "x")).toBeNull();
       expect(replica.get("Issue", "y")).not.toBeNull();
     }
+  });
+
+  test("a failed entering-row read leaves the entire SQLite page out of OPFS until retry", async () => {
+    const store = new MemoryObjectStore();
+    const partial = { models: { Issue: { ...schema.models.Issue!, loadStrategy: "partial" as const } } };
+    const seq = v2Sequencer(store, bunSqlite(), { schema: partial, catchUpFactor: Infinity });
+    const edge = new EdgeSegmentReader(store, codec);
+    const groups = ["team:a"];
+    await seq.commitBatch(entry("seed", [put("x", { title: "base", teamId: "other" }, groups),
+      put("y", { title: "old", teamId: "eng" }, groups), put("z", { title: "secret", teamId: "eng" }, groups)]));
+    const { transport } = emittingTransport({ headSeq: 3 });
+    let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
+    transport.connect = async p => { repair = p.repair!; };
+    // A whole-model window also follows x outside the loaded slice, so
+    // SQLite sends the entering patch rather than synthesizing a full put.
+    transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
+      ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
+    });
+    let fail = true;
+    transport.fetchPartial = async req => {
+      if (fail && req.indexName === "id" && req.keyValue === "x") throw Error("point read failed");
+      return edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+    };
+    const root = memoryOpfs();
+    const open = () => createInProcessHost({ schema: partial, wasm: hostWasm, dbName: "page", transport,
+      opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0 } });
+    const first = open();
+    const sync = first.host.sync;
+    const params = { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: groups };
+    await sync.connect("tab", params);
+    await sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
+    const page = await seq.commitBatch(entry("page", [patch("z", {}, ["team:b"]),
+      { op: "batch", model: "Issue", id: "x", ops: [patch("x", { teamId: "eng" }), patch("y", { title: "new" })] }]));
+    expect(page.headSeq).toBe(5);
+    await expect(repair({ headSeq: 5 })).rejects.toThrow("point read failed");
+    await first.host.opfsHost!.flushL0(true);
+    first.host.dispose();
+    const reopened = open();
+    await reopened.host.withEngine(async h => {
+      await h.init(JSON.stringify(partial), "page");
+      expect(h.workspaceCursor).toBe(3);
+      expect(h.engine!.getRawConfirmed!("Issue", "x")).toBeUndefined();
+      expect(decodeRow(h.engine!.get("Issue", "y")!).fields.title?.value).toBe("old");
+      expect(h.engine!.get("Issue", "z")).toBeDefined();
+    });
+    fail = false;
+    await reopened.host.sync.connect("tab", params);
+    await repair({ headSeq: 5 });
+    const replica = reopened.host.opfsHost!;
+    expect(replica.workspaceCursor).toBe(5);
+    expect(decodeRow(replica.engine!.get("Issue", "x")!).fields.title?.value).toBe("base");
+    expect(decodeRow(replica.engine!.get("Issue", "y")!).fields.title?.value).toBe("new");
+    expect(replica.engine!.get("Issue", "z")).toBeUndefined();
+    reopened.host.dispose();
   });
 
   test("live disconnect, SQLite restart, mirror, partition and pack pages agree on secondary evictions", async () => {
@@ -732,22 +811,21 @@ describe("authorized page prefixes", () => {
     expect(page).toMatchObject({ rebootstrapRequired: true, events: [] });
   });
 
-  test("250,252,251 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {
+  test("1,3,2 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
-    await seq.ensureSeqFloor(249);
     const all = await seq.commitBatch(entry("gap", ["a", "b", "c"].map(id => put(id, { title: id }, groups))));
     const mirror = new WorkspaceFanout({}, seq);
     for (const i of [0, 2, 1]) {
       const e = all.events[i]!;
       await mirror.broadcastDelta({ events: [e], headSeq: e.seq, rejected: [] }, {});
     }
-    expect(mirror.readDelta(250, groups).hit).toBeFalse();
+    expect(mirror.readDelta(1, groups).hit).toBeFalse();
     const worker = createSyncbaseWorker<object>({ schema, getR2: () => store, getSequencer: () => seq, getFanout: () => mirror,
       authenticate: async () => ({ workspaceId: "ws", userId: "u", syncGroups: groups }),
       upgradeToFanout: async () => new Response(null, { status: 500 }), segmentCodec: codec });
-    const delta = await (await worker.fetch(new Request("https://x/sync/delta?lastSeq=250"), {})).json() as ServerBatch;
-    expect(delta.events.map(e => e.seq)).toEqual([251, 252]);
+    const delta = await (await worker.fetch(new Request("https://x/sync/delta?lastSeq=1"), {})).json() as ServerBatch;
+    expect(delta.events.map(e => e.seq)).toEqual([2, 3]);
   });
 
   test("unknown B starts at zero even with A at 1000, and an untouched partition retains its cursor", async () => {

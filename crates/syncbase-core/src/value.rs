@@ -283,9 +283,7 @@ pub struct RowState {
     /// No `Put` and no complete row reached this row yet (see above).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
-    /// Partitioned workspaces: the partition whose `Put` made the row last
-    /// (its `recreated_seq`). A delete from another partition is a move's
-    /// and leaves the live row (RFC 0004 sections 6.8 and 10.9).
+    /// Immutable source of this row's field clocks, including tombstones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
 }
@@ -330,8 +328,7 @@ impl RowState {
     /// CRDT fields, max for sequence watermarks and tombstones.
     pub fn merge_from(&mut self, other: &RowState) {
         self.updated_seq = self.updated_seq.max(other.updated_seq);
-        // The partition follows the newest put (ties: the larger name, so the merge commutes).
-        if (other.recreated_seq, &other.partition) > (self.recreated_seq, &self.partition) {
+        if self.partition.is_none() {
             self.partition = other.partition.clone();
         }
         self.recreated_seq = self.recreated_seq.max(other.recreated_seq);

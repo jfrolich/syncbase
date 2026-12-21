@@ -618,6 +618,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
+        self.apply_server_page(batch, Vec::new())
+    }
+
+    pub(crate) fn apply_server_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -626,9 +630,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
 
         let filtered = self.unlogged && batch.source_filtered;
-        let atomic = batch.partition_seqs.is_some() || !batch.evicted_keys.is_empty();
+        let atomic = batch.partition_seqs.is_some() || !batch.evicted_keys.is_empty() || !completions.is_empty();
         if atomic { self.finish_jobs()?; }
-        let mut moved = false;
         let mut partitions = self.manifest.partition_seqs.clone();
         // Staged rows act as a copy-on-write layer over the memtable: nothing in
         // memtable, WAL, manifest, or overlays changes until every event applied.
@@ -651,7 +654,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 // aggregate head never participates in a source's field clocks.
                 continue;
             }
-            moved |= stage_event(
+            stage_event(
                 &mut staged,
                 &mut bases,
                 mem_stack(&self.frozen, &self.memtable),
@@ -660,14 +663,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.footer_cache,
                 &self.commands,
                 ev,
-                batch.partition_seqs.is_some() || filtered,
             )?;
             head = head.max(ev.seq);
             if !self.unlogged && !atomic { new_events.push(ev.clone()); }
         }
 
-        if atomic || moved {
-            if !atomic { self.finish_jobs()?; }
+        if atomic {
+            // A point read may be ahead of the page. Join its field clocks
+            // without advancing the cursor beyond the events we received.
+            for (key, base) in completions {
+                let row = staged.get_mut(&key).ok_or_else(|| Error::Validation("unexpected completion".into()))?;
+                check_owner(row.partition.as_ref(), base.partition.as_ref())?;
+                row.merge_from(&base);
+            }
             let mut keys = BTreeSet::new();
             let mut advanced = Vec::new();
             if let Some(vector) = &batch.partition_seqs {
@@ -679,7 +687,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
             for eviction in &batch.evicted_keys {
                 let key = &eviction.key;
-                let (owner, after, through) = if let Some(vector) = &batch.partition_seqs {
+                let (owner, after, through) = if filtered {
+                    // OPFS keeps source cursors outside the engine and already
+                    // checked this interval against the corresponding cursor.
+                    (eviction.partition_id.as_ref(), 0, eviction.seq.unwrap_or(batch.head_seq))
+                } else if let Some(vector) = &batch.partition_seqs {
                     let pid = match (&eviction.partition_id, advanced.as_slice()) {
                         (Some(pid), _) => pid,
                         (None, []) => continue,
@@ -854,9 +866,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         &self,
         rows: &[(RowKey, RowState)],
     ) -> Result<Vec<Option<HydrationBase>>> {
+        let mut owners = BTreeMap::new();
+        let mem = mem_stack(&self.frozen, &self.memtable);
         rows.iter()
-            .map(|(key, _)| {
-                if mem_stack(&self.frozen, &self.memtable).contains_key(key) {
+            .map(|(key, row)| {
+                // A partial read may be newer than our cursor, but never
+                // compare field clocks from two owners of the same key.
+                if let Some(pid) = &row.partition {
+                    check_owner(owners.insert(key, pid), Some(pid))?;
+                }
+                if let Some(existing) = mem.get(key) {
+                    if row.partition.is_some() {
+                        check_owner(existing.decode().partition.as_ref(), row.partition.as_ref())?;
+                    }
                     return Ok(None);
                 }
                 let found = get_flushed_row_with_doc_id(
@@ -865,6 +887,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     &self.footer_cache,
                     key,
                 )?;
+                if let Some((existing, _)) = &found {
+                    check_owner(existing.partition.as_ref(), row.partition.as_ref())?;
+                }
                 Ok(Some((found.as_ref().map(|(r, _)| r.clone()), indexed_base(found))))
             })
             .collect()
@@ -944,7 +969,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.commands,
             &ev,
-            false,
         )?;
         let mut next_manifest = self.manifest.clone();
         next_manifest.head_seq = seq;
@@ -1882,7 +1906,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.commands,
             ev,
-            false,
         )?;
         let touched = self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
@@ -2038,10 +2061,16 @@ impl FlushedBases {
     }
 }
 
+fn check_owner(current: Option<&String>, incoming: Option<&String>) -> Result<()> {
+    if current.zip(incoming).is_some_and(|(a, b)| a != b) {
+        return Err(Error::Validation("immutable_partition_key".into()));
+    }
+    Ok(())
+}
+
 /// Expand and apply one confirmed event without mutating `layer`: base rows
 /// resolve from `staged` (earlier events of the same batch) first, then from
 /// `layer` plus immutable segments. On error `staged` is left unchanged.
-/// Returns whether an ownership transfer requires replacing the flushed base.
 #[allow(clippy::too_many_arguments)]
 fn stage_event<O: ObjectStore>(
     staged: &mut StagedRows,
@@ -2052,9 +2081,7 @@ fn stage_event<O: ObjectStore>(
     footer_cache: &SegmentFooters,
     commands: &CommandRegistry,
     ev: &CommittedEvent,
-    independent_clocks: bool,
-) -> Result<bool> {
-    let mut moved = false;
+) -> Result<()> {
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
             Some(row) => Ok(Some(row.clone())),
@@ -2106,32 +2133,14 @@ fn stage_event<O: ObjectStore>(
         }
         let row = local.get_mut(&key).expect("staged row");
         if let Some(pid) = &ev.partition_id {
-            let other = row.partition.as_ref().is_some_and(|own| own != pid);
-            if independent_clocks && other {
-                // Only puts carry ownership. The mover raises the destination
-                // floor before the put, so its (seq, partition) supersedes the
-                // prior put even when the old log arrives on a later page.
-                if !matches!(prim, MutationOp::Put { .. })
-                    || (ev.seq, Some(pid)) <= (row.recreated_seq, row.partition.as_ref())
-                {
-                    continue;
-                }
-                *row = RowState::default();
-                tied.remove(&key);
-                moved = true;
-            } else if other && !row.is_deleted() && matches!(prim, MutationOp::Delete { .. }) {
-                continue;
-            }
-            // On a scalar log the partition is only the last put's origin.
-            // On independent clocks even a tombstone needs a source.
-            if independent_clocks || matches!(prim, MutationOp::Put { .. }) {
-                row.partition = Some(pid.clone());
+            if row.partition.get_or_insert_with(|| pid.clone()) != pid {
+                return Err(Error::Validation("immutable_partition_key".into()));
             }
         }
         apply_primitive_op(row, ev.seq, prim)?;
     }
     if let Some(groups) = &ev.sync_groups {
-        if let Some(row) = local.get_mut(&primary).filter(|r| !independent_clocks || ev.partition_id.is_none() || r.partition == ev.partition_id) {
+        if let Some(row) = local.get_mut(&primary) {
             assign_sync_groups(row, ev.seq, groups);
         }
     }
@@ -2151,7 +2160,7 @@ fn stage_event<O: ObjectStore>(
     }
     staged.extend(local);
     bases.extend(local_bases);
-    Ok(moved)
+    Ok(())
 }
 
 /// Whether merging `other` into `row` leaves it unchanged (compared encoded,
@@ -3378,33 +3387,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_put_replaces_flushed_source_clocks_in_either_delivery_order() {
-        for dest_first in [true, false] {
-            let mut e = replica_engine();
-            let batch = |pid: &str, seq, op| {
-                let mut event = CommittedEvent::new(seq, None, op);
-                event.partition_id = Some(pid.into());
-                let mut batch = batch_of(seq, vec![event]);
-                batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
-                batch
-            };
-            e.apply_server_batch(&batch("B", 1, put("x", "first", &["b"]))).unwrap();
-            e.apply_server_batch(&batch("B", 1000, patch("x", "old"))).unwrap();
-            e.flush_l0().unwrap();
-            let remove = batch("B", 1001, del("x"));
-            let insert = batch("A", 6, put("x", "new", &["a"]));
-            for change in if dest_first { [insert, remove] } else { [remove, insert] } {
-                e.apply_server_batch(&change).unwrap();
-            }
-            let row = reopen(e).get("Todo", "x").unwrap().unwrap();
-            assert_eq!(row.partition.as_deref(), Some("A"));
-            assert_eq!(row.updated_seq, 6);
-            assert_eq!(row.scalar_field("title"), Some(&Value::String("new".into())));
-        }
-    }
-
-    #[test]
-    fn ownership_survives_reverse_history_and_evictions_are_source_local() {
+    fn partition_is_immutable_and_evictions_are_source_local() {
         let batch = |pid: &str, seq, op| {
             let mut event = CommittedEvent::new(seq, None, op);
             event.partition_id = Some(pid.into());
@@ -3412,32 +3395,36 @@ mod tests {
             batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
             batch
         };
-        for destination_first in [false, true] {
-            let mut e = replica_engine();
-            let source = [batch("B", 1, put("x", "old", &[])), batch("B", 2, del("x"))];
-            let dest = [batch("A", 3, put("x", "copy", &[])), batch("A", 4, patch("x", "new"))];
-            for page in if destination_first { [dest, source] } else { [source, dest] } {
-                for event in page { e.apply_server_batch(&event).unwrap(); }
-                e = reopen(e);
-            }
-            let key = RowKey::new("Todo", "x");
-            let mut row = e.get("Todo", "x").unwrap().unwrap();
-            assert_eq!(row.partition.as_deref(), Some("A"));
-            assert_eq!(row.scalar_field("title"), Some(&Value::String("new".into())));
-            apply_primitive_op(&mut row, 70, &patch("x", "partial")).unwrap();
-            e.hydrate_partial_rows(vec![(key.clone(), row.clone())]).unwrap();
-            let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq: Some(seq) };
-            let mut page = batch_of(1001, vec![]);
-            page.partition_seqs = Some(BTreeMap::from([("A".into(), 69), ("B".into(), 1001)]));
-            page.evicted_keys = vec![eviction("A", 6), eviction("B", 1001)];
-            e.apply_server_batch(&page).unwrap();
-            let mut e = reopen(e);
-            assert_eq!(e.get("Todo", "x").unwrap(), Some(row));
-            page.partition_seqs.as_mut().unwrap().insert("A".into(), 71);
-            page.evicted_keys = vec![eviction("A", 71)];
-            e.apply_server_batch(&page).unwrap();
-            assert!(reopen(e).get("Todo", "x").unwrap().is_none());
+        let mut e = replica_engine();
+        e.apply_server_batch(&batch("A", 4, put("x", "new", &[]))).unwrap();
+        let mut e = reopen(e);
+        for op in [put("x", "foreign", &[]), patch("x", "foreign"), del("x")] {
+            let err = e.apply_server_batch(&batch("B", 900, op)).unwrap_err();
+            assert!(err.to_string().contains("immutable_partition_key"));
+            assert!(!e.manifest.partition_seqs.contains_key("B"));
         }
+        let key = RowKey::new("Todo", "x");
+        let mut row = e.get("Todo", "x").unwrap().unwrap();
+        assert_eq!(row.partition.as_deref(), Some("A"));
+        assert_eq!(row.scalar_field("title"), Some(&Value::String("new".into())));
+        apply_primitive_op(&mut row, 70, &patch("x", "partial")).unwrap();
+        e.hydrate_partial_rows(vec![(key.clone(), row.clone())]).unwrap();
+        let mut foreign = row.clone();
+        foreign.partition = Some("B".into());
+        apply_primitive_op(&mut foreign, 1000, &patch("x", "foreign")).unwrap();
+        let err = e.hydrate_partial_rows(vec![(key.clone(), foreign)]).unwrap_err();
+        assert!(err.to_string().contains("immutable_partition_key"));
+        let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq: Some(seq) };
+        let mut page = batch_of(1001, vec![]);
+        page.partition_seqs = Some(BTreeMap::from([("A".into(), 69), ("B".into(), 1001)]));
+        page.evicted_keys = vec![eviction("A", 6), eviction("B", 1001)];
+        e.apply_server_batch(&page).unwrap();
+        let mut e = reopen(e);
+        assert_eq!(e.get("Todo", "x").unwrap(), Some(row));
+        page.partition_seqs.as_mut().unwrap().insert("A".into(), 71);
+        page.evicted_keys = vec![eviction("A", 71)];
+        e.apply_server_batch(&page).unwrap();
+        assert!(reopen(e).get("Todo", "x").unwrap().is_none());
     }
 
     #[test]

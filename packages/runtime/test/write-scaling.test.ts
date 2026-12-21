@@ -652,7 +652,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     room.dispose();
   });
 
-  test("#3: Partitioned workspace sequencers scale horizontally with per-partition seqs, vector-clock catchup, R2 reads, Rust WASM dedup, and partition migration", async () => {
+  test("#3: Partitioned workspace sequencers scale horizontally with per-partition seqs, vector-clock catchup, R2 reads, Rust WASM dedup, and immutable partition keys", async () => {
     const r2 = new MemoryR2Bucket();
     const partitions = new Map<string, WorkspaceSequencer>();
 
@@ -776,22 +776,13 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(deltaBody.events.map((e) => `${e.partitionId}:${e.op.id}`)).toEqual(["team:design:des-2"]);
     expect(deltaBody.partitionSeqs).toEqual({ "team:eng": 2, "team:design": 2, "stream:audit": 1 });
 
-    // 2-step partition migration: move eng-1 (scalar + CRDT body) from team:eng -> team:design!
-    const moved = await sharded.moveRowPartition({
-      userId: "alice",
-      syncGroups: ["team:eng", "team:design"],
-      model: "Issue",
-      id: "eng-1",
-      fromPartition: "team:eng",
-      toPartition: "team:design",
-      newSyncGroups: ["team:design"],
-    });
-    expect(moved.putBatch.events.length).toBe(2); // put scalar + crdtUpdate
-    expect(moved.deleteBatch.events.length).toBe(1);
-    expect((await partitions.get("team:eng")!.getAuthoritativeRow("Issue", "eng-1"))?.deletedAt).not.toBeNull();
-    const migrated = await partitions.get("team:design")!.getAuthoritativeRow("Issue", "eng-1");
-    expect(migrated?.fields.title).toMatchObject({ value: "Eng task" });
-    expect(migrated?.fields.body?.kind).toBe("crdt");
+    const conflict = await sharded.commitBatch({ userId: "alice", syncGroups: ["team:eng", "team:design"],
+      mutations: [{ localSeq: 4, clientEventId: "foreign", op: { op: "patch", model: "Issue", id: "eng-1", fields: {}, syncGroups: ["team:design"] } }] });
+    expect(conflict.rejected).toEqual([{ clientEventId: "foreign", reason: "immutable_partition_key" }]);
+    expect(await partitions.get("team:design")!.getAuthoritativeRow("Issue", "eng-1")).toBeNull();
+    const original = await partitions.get("team:eng")!.getAuthoritativeRow("Issue", "eng-1");
+    expect(original?.fields.title).toMatchObject({ value: "Eng task" });
+    expect(original?.fields.body?.kind).toBe("crdt");
 
     // Verify hashPartitionResolver & modelPartitionResolver helper strategies.
     const hashRes = hashPartitionResolver(4);

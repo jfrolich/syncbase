@@ -350,7 +350,7 @@ describe("edge reader: randomized differential through the endpoints", () => {
     }, 120_000);
   }
 
-  test("randomized: partitioned workspace with moves and rows live in two partitions", async () => {
+  test("randomized: partitioned workspace with immutable partition keys", async () => {
     const { codec } = await loadIndexWasm();
     const r = rng(4242);
     const inner = new MemoryObjectStore();
@@ -420,24 +420,15 @@ describe("edge reader: randomized differential through the endpoints", () => {
           return op.op === "put" ? { ...op, syncGroups: [group], fields: { ...op.fields, teamId: group.slice(5) } } : op;
         }));
       } else if (roll < 0.62) {
-        // A row moves: the destination's put lands first, then the source's tombstone.
         const live = (await oracle()).rowsOf("admin").filter((x) => x.row.syncGroups.length === 1);
         if (live.length > 0) {
           const row = r.pick(live);
           const from = row.row.syncGroups[0]!;
           const to = r.pick(GROUPS.filter((g) => g !== from));
-          const moved = await sharded.moveRowPartition({
-            userId: "admin",
-            syncGroups: GROUPS,
-            model: "Issue",
-            id: row.key.id,
-            fromPartition: from,
-            toPartition: to,
-            newSyncGroups: [to],
-          });
-          if (process.env.SB_DEBUG) console.log("move", row.key.id, from, to, JSON.stringify(moved.putBatch.events), JSON.stringify(moved.deleteBatch.events));
-          await applyBatch(moved.putBatch, to);
-          await applyBatch(moved.deleteBatch, from);
+          const conflict = await sharded.commitBatch(entry(uniqueTag("foreign"), [
+            { op: "patch", model: row.key.model, id: row.key.id, fields: {}, syncGroups: [to] },
+          ], GROUPS));
+          expect(conflict.rejected[0]?.reason).toBe("immutable_partition_key");
           count("move");
         }
       } else if (roll < 0.8) {

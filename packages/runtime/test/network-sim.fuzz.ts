@@ -739,7 +739,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
   const groups = ["team:eng", "team:design", "team:secret"];
   let mutId = 0;
 
-  // Run random partitioned writes, flushes, DO restarts, and cross-partition row moves!
+  // Run random partitioned writes, flushes, DO restarts, and rejected changes of owner!
   for (let step = 0; step < 25; step++) {
     const act = rng.int(0, 5);
     if (act <= 2) {
@@ -766,20 +766,15 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
       // Flush all partitions to R2
       await sharded.flushAllL0ToR2();
     } else if (act === 4) {
-      // Cross-partition row move (team:eng -> team:design)!
       const src = getPartition("team:eng");
       await src.ensureInitialized();
       const cand = await src.getAuthoritativeRow("SimIssue", "eng-1");
       if (cand && !isRowDeleted(cand)) {
-        await sharded.moveRowPartition({
-          userId: "admin",
-          syncGroups: groups,
-          model: "SimIssue",
-          id: "eng-1",
-          fromPartition: "team:eng",
-          toPartition: "team:design",
-          newSyncGroups: ["team:design"],
-        });
+        const conflict = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [{
+          clientEventId: `foreign-${step}`, localSeq: ++mutId,
+          op: { op: "patch", model: "SimIssue", id: "eng-1", fields: {}, syncGroups: ["team:design"] },
+        }] });
+        expect(conflict.rejected[0]?.reason).toBe("immutable_partition_key");
       }
     } else if (act === 5) {
       // Restart a random partition sequencer DO from SQLite + R2
@@ -865,7 +860,7 @@ describe("Layer 7: Deterministic seeded network & DO fault simulation", () => {
     }
   });
 
-  test(`partitioned-sequencer simulation with cross-shard row moves & vector-clock catchup passes across ${seeds.length} seeds`, async () => {
+  test(`partitioned-sequencer simulation with immutable partition keys & vector-clock catchup passes across ${seeds.length} seeds`, async () => {
     const wasm = await loadSyncbaseWasm();
     for (const seed of seeds) {
       try {

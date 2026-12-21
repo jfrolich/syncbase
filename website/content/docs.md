@@ -1443,6 +1443,8 @@ The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze
 
 On the TypeScript Worker and Node servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows.
 
+**Sync group names cannot contain commas.** `syncGroups=A,B` requests two groups. The array `["A,B"]` is invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
+
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
 
 Apply each live `delta` or HTTP page as one change: apply its events, remove `evictedKeys`, and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
@@ -1453,11 +1455,17 @@ On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partit
 
 A failed gap repair during the drain restarts the handshake before the client reports a connection. Even a filtered first broadcast signals a missed prefix. Each live HTTP repair request has a 10-second deadline. Closing or replacing a socket cancels its requests. If repair fails after connection, the TypeScript host drops queued successors and reconnects with bounded backoff from the last applied cursor. It needs no further broadcast to retry.
 
-After a replacement snapshot, the client checks every target cursor again, even on the first room attach. It fetches the missing prefix or reconnects if repair stalls. The TypeScript host retains each tab's requested slices through failed replacements. If an entering row needs a point read, failure leaves the cursor behind for retry. An eviction invalidates outstanding partial and window answers before they can restore the row.
+After a replacement snapshot, the client checks every target cursor again, even on the first room attach. It fetches the missing prefix or reconnects if repair stalls. The TypeScript host restores previously loaded slices on reconnect. A failed first `store.load` never blocks the socket. Unloading a slice discards its late replies.
 
-When sync groups change, the TypeScript host cancels the old connection, discards queued frames and stale replies, and retries reads under the new groups. Before `setSyncGroups` resolves a shrink, the host saves the purge and narrower coverage together in OPFS. Only a snapshot establishes coverage for a new group. A fresh `hello_ack` determines which partitions remain authorized. If a partition disappears the host replaces the replica; otherwise it retains the existing cursors.
+The host fetches any missing base rows before applying a page. A failed or canceled read leaves all edits, evictions and cursors on that page unapplied, even after reopening OPFS. An eviction invalidates outstanding partial and window answers even when `store.evictRows` returns zero.
 
-Partial loads preserve field clocks without advancing replication cursors. Partitioned responses carry `evictedKeys: [{ model, id, partitionId, seq }]`. TypeScript and Swift check each eviction against its own cursor, row owner and row clock. A row loaded at A:70 survives A:6 and B:1001 evictions but leaves at A:71. A cross-partition move requires `ensureSeqFloor` on the destination. It gives the destination put a higher sequence than the source's last put, so replaying the old partition later cannot undo the move.
+When sync groups change, the TypeScript host cancels the old connection, discards queued frames and stale replies, and retries reads under the new groups. The host processes `setSyncGroups` calls in order. A shrink resolves only after OPFS saves the purge and narrower coverage together. Repeating the call retries a failed save. Only a snapshot establishes coverage for a new group. A fresh `hello_ack` determines which partitions remain authorized. If a partition disappears the host replaces the replica; otherwise it retains the existing cursors.
+
+Partial loads preserve field clocks without advancing replication cursors. Partitioned responses carry `evictedKeys: [{ model, id, partitionId, seq }]`. TypeScript and Swift check each eviction against its own cursor, row owner and row clock. A row loaded at A:70 survives A:6 and B:1001 evictions but leaves at A:71.
+
+**Partition keys are immutable.** A `patch` or `put` that routes an existing `(model, id)` to a different partition fails with `immutable_partition_key`. Create a new ID in the target partition, then delete the old row. These are separate commits. Deletion does not free the old ID for another partition.
+
+Hash and model routing derive ownership from the row key. For dynamic routing, `PartitionedWorkspaceSequencer` requires each target to implement `commitPartitionBatch` and reserve ownership after authorization. Built-in sequencers share a write-once owner directory in the workspace object store. Reservations survive a failed log write, so retry on the same partition. Before upgrading a dynamically partitioned workspace, backfill ownership for existing IDs and route all writers through the same directory.
 
 The Rust `syncbase-server` advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. Upgrade readers before enabling new writers: older Rust servers cannot read the new routed WAL event records. This sync upgrade does not activate v4 manifests or an outbox.
 
@@ -1512,7 +1520,7 @@ Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `St
 - **One layout on every host** — Durable Objects and self-hosted clusters write the same `manifest.json`, `manifests/`, `segments/` and `packs/`. Only the hot WAL differs: DO SQLite, follower fsync, or `wal/e<epoch>/` objects.
 - **Traits** — `ObjectStore` and `WalStore` keep the Rust core independent of the host.
 
-Verified with proptest state machines against brute-force oracles, crash-consistency tests that fail the k-th write and require recovery to a step boundary, deterministic network simulation, and Quint specifications of flush/compaction CAS and partitioned moves.
+Verified with proptest state machines against brute-force oracles, crash-consistency tests that fail the k-th write and require recovery to a step boundary, deterministic network simulation, and Quint specifications of flush and compaction CAS.
 
 ## Limits
 

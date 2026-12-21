@@ -12,6 +12,7 @@ function target(env: Env, c: EngineConfig, pid: string): PartitionSequencerTarge
   return {
     commitBatch: entry => stub.commit(c, pid, [entry]),
     commitMultiUserBatch: entries => stub.commit(c, pid, entries),
+    commitPartitionBatch: entries => stub.commit(c, pid, entries),
     readDelta: (after, groups, options) => stub.delta(c, pid, after, groups, options?.limit),
     readHotRows: (groups, model) => stub.hot(c, pid, groups, model),
     readTail: model => stub.tail(c, pid, model),

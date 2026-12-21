@@ -24,7 +24,7 @@ export class WasmEngine {
     aggregateJson(spec_json: string, filter_json?: string | null): string;
     applyLocalToOverlay(name: string, client_event_id: string, op_json: string): string;
     applyLocal(client_event_id: string, op_json: string): string;
-    applyServerBatch(batch_json: string): string;
+    applyServerBatch(batch_json: string, completions?: Uint8Array | number[] | null): string;
     /**
      * Start merging snapshot rows (a rows frame) in slices (`ingestStep`).
      * The frame is taken by value: one copy in WebAssembly memory, not two
@@ -762,7 +762,7 @@ export interface InitOutput {
     readonly wasmengine_aggregateJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-    readonly wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly wasmengine_applyServerBatch: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_beginHydrate: (a: number, b: number, c: number, d: number, e: bigint) => [number, number];
     readonly wasmengine_beginServerBatch: (a: number, b: number, c: number) => [number, number];
     readonly wasmengine_checkpointMemtable: (a: number) => [number, number];

@@ -24,7 +24,7 @@ import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from 
 import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
-import { requestedSyncGroups, resolveEffectiveGroups } from "./sync-groups.ts";
+import { requestedSyncGroups, resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 export { requestedSyncGroups, resolveEffectiveGroups, resolveEffectiveGroups as narrowSyncGroups } from "./sync-groups.ts";
 import { handleFileRequest, isFileRequest, syncPreflight } from "./files.ts";
 import type {
@@ -235,6 +235,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       if (!identity) {
         return new Response("Unauthorized", { status: 401 });
       }
+      if (!validSyncGroups(identity.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
       const auth = request.method === "GET"
         ? { ...identity, syncGroups: resolveEffectiveGroups(identity.syncGroups, requestedSyncGroups(url)) }
         : identity;
@@ -306,12 +307,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       let room: ScopedRoomClient | undefined;
       let scopeGroups: string[] | undefined;
+      let acl: ScopeAcl | undefined;
+      const allowedRead = (groups: readonly string[]) => !acl || scopeAclAllows(acl, groups);
       if (scopeKey) {
         const access = await config.authorizeScope!(auth, scopeKey, env);
         if (!access.allowed) return new Response("Forbidden", { status: 403 });
         if (!access.acl) return new Response("Missing scope ACL", { status: 500 });
-        let acl = access.acl;
-        if (!scopeAclAllows(acl, auth.syncGroups)) return new Response("Forbidden", { status: 403 });
+        acl = access.acl;
+        if (!allowedRead(auth.syncGroups)) return new Response("Forbidden", { status: 403 });
         const gone = () => wireOrJsonResponse({ error: "scope_deleted" }, wantsBinary, 410);
         if (await rawR2.get(scopeTombstoneKey(auth.workspaceId, scopeKey, config.keyPrefixMode))) return gone();
         const cold = access.cold && !["/sync/ws", "/sync/mutate", "/sync/delta"].includes(url.pathname);
@@ -319,7 +322,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           room = config.getScopeRoom!(env, auth.workspaceId, scopeKey);
           if (await room.isDeleted()) return gone();
           acl = await room.updateScopeAcl(acl);
-          if (!scopeAclAllows(acl, auth.syncGroups)) return new Response("Forbidden", { status: 403 });
+          if (!allowedRead(auth.syncGroups)) return new Response("Forbidden", { status: 403 });
         }
         scopeGroups = acl.public ? [] : acl.syncGroups;
         if (url.pathname === "/sync/ws") {
@@ -499,7 +502,8 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return wireOrJsonResponse({ results: [] }, wantsBinary);
         }
         for (const r of reqs) {
-          if (r.syncGroups !== undefined && !Array.isArray(r.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
+          if (r.syncGroups !== undefined && !validSyncGroups(r.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
+          if (!allowedRead(resolveEffectiveGroups(auth.syncGroups, r.syncGroups))) return new Response("Forbidden", { status: 403 });
           if (!validModel(r.model)) {
             return wireOrJsonResponse({ error: `unknown model: ${r.model}` }, wantsBinary, 400);
           }
@@ -523,6 +527,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         }
         const { spec, analyze } = parsed;
         const syncGroups = resolveEffectiveGroups(auth.syncGroups, parsed.syncGroups);
+        if (!allowedRead(syncGroups)) return new Response("Forbidden", { status: 403 });
         if (!validModel(spec.model, true)) {
           return wireOrJsonResponse({ error: `unknown model: ${spec.model}` }, wantsBinary, 400);
         }
@@ -753,8 +758,8 @@ async function readDeclarativeBody(
   if (obj.analyze !== undefined && typeof obj.analyze !== "boolean") {
     throw new Error("analyze must be a boolean");
   }
-  if (obj.syncGroups !== undefined && (!Array.isArray(obj.syncGroups) || obj.syncGroups.some((g) => typeof g !== "string"))) {
-    throw new Error("syncGroups must be an array of strings");
+  if (obj.syncGroups !== undefined && !validSyncGroups(obj.syncGroups)) {
+    throw new Error("syncGroups must be an array of strings without commas");
   }
   return {
     spec: spec as unknown as QuerySpec,

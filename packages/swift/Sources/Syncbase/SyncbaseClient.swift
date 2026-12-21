@@ -243,6 +243,7 @@ public final class SyncbaseClient {
     /// fixed for the client's life, and registered before a saved replica's
     /// pending commands are replayed.
     public init(config: SyncbaseClientConfig, commands: [SyncbaseCommand] = [], session: URLSession = .shared) throws {
+        try Self.validateGroups(config.syncGroups)
         self.config = config
         clientId = UUID().uuidString.lowercased()
         self.session = session
@@ -910,10 +911,22 @@ public final class SyncbaseClient {
         ])
     }
 
+    private static func validateGroups(_ groups: [String]) throws {
+        if groups.contains(where: { $0.contains(",") }) {
+            throw SyncbaseError.invalidArgument("Sync group names cannot contain commas")
+        }
+    }
+
+    private static func validateGroups(in op: [String: Any]) throws {
+        if let groups = op["syncGroups"] as? [String] { try validateGroups(groups) }
+        for child in op["ops"] as? [[String: Any]] ?? [] { try validateGroups(in: child) }
+    }
+
     /// Apply a client `MutationOp` (the web client's shape, plain values) and
     /// send it. Returns its `clientEventId`.
     @discardableResult
     public func write(_ op: [String: Any]) throws -> String {
+        try Self.validateGroups(in: op)
         let cid = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOpFromClient(opJson: try jsonString(op)))
         let affected = (try? parseJSON(res) as? [String: Any])?["affected"] as? [Any] ?? []
@@ -1150,7 +1163,8 @@ public final class SyncbaseClient {
 
     @discardableResult
     public func write(_ op: [String: Any], inOverlay name: String) throws -> String {
-        try mutateInOverlay(name: name, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
+        try Self.validateGroups(in: op)
+        return try mutateInOverlay(name: name, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
     }
 
     /// Run a query against a named overlay (its writes over the replica), as `rows` does.

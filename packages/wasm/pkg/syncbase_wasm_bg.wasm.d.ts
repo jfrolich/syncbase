@@ -46,7 +46,7 @@ export const wasmengine_aggregateInOverlayJson: (a: number, b: number, c: number
 export const wasmengine_aggregateJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_applyLocal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_applyLocalToOverlay: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-export const wasmengine_applyServerBatch: (a: number, b: number, c: number) => [number, number, number, number];
+export const wasmengine_applyServerBatch: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
 export const wasmengine_beginHydrate: (a: number, b: number, c: number, d: number, e: bigint) => [number, number];
 export const wasmengine_beginServerBatch: (a: number, b: number, c: number) => [number, number];
 export const wasmengine_checkpointMemtable: (a: number) => [number, number];

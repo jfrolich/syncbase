@@ -36,6 +36,15 @@ describe("@syncbase/node standalone self-hosted server", () => {
     try {
       await write("seed");
       const syncGroups = ["A"];
+      const ambiguous = ["A,B"];
+      await expect(client.fetchBootstrap(ambiguous)).rejects.toThrow("commas");
+      await expect(client.fetchDelta(0, ambiguous)).rejects.toThrow("commas");
+      await expect(client.connect({ clientId: "bad", userId: "user", syncGroups: ambiguous, subscriptions: [], lastSeq: 0 })).rejects.toThrow("commas");
+      const invalid = { model: "Memo", indexName: "id", keyValue: "seedB", syncGroups: ambiguous };
+      await expect(client.fetchPartialBatch([invalid, invalid])).rejects.toThrow("commas");
+      const bad = await fetch(`${baseUrl}/sync/partial-batch`, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requests: [invalid] }) });
+      expect(bad.status).toBe(400);
       const boot = await client.fetchBootstrap(syncGroups);
       expect(boot.rows.map(r => r.key.id)).toEqual(["seedA"]);
       expect((await client.fetchBootstrap([])).rows).toBeEmpty();

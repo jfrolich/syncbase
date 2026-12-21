@@ -1572,10 +1572,20 @@ impl LiveTable {
         e: &mut SyncbaseEngine<O, W>,
         batch: &ServerBatch,
     ) -> Result<Vec<AffectedRow>> {
+        self.apply_server_page(e, batch, Vec::new())
+    }
+
+    /// Publish a delta and the point reads needed by its entering rows together.
+    pub fn apply_server_page<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        batch: &ServerBatch,
+        completions: Vec<(RowKey, RowState)>,
+    ) -> Result<Vec<AffectedRow>> {
         if self.tabs.is_empty() {
-            return e.apply_server_batch(batch);
+            return e.apply_server_page(batch, completions);
         }
-        let mut predicted = BTreeSet::new();
+        let mut predicted: BTreeSet<_> = batch.evicted_keys.iter().map(|k| k.key.clone()).collect();
         let mut unknown = false;
         for ev in &batch.events {
             match e.op_row_keys(&ev.op, TailView::Confirmed) {
@@ -1589,7 +1599,7 @@ impl LiveTable {
             Self::with_pending(e, predicted)
         };
         let probe = self.probe(e, keys);
-        let affected = e.apply_server_batch(batch)?;
+        let affected = e.apply_server_page(batch, completions)?;
         self.observe_change(e, probe, &affected, Change::Server);
         for ev in &batch.events {
             for cid in ev.confirmed_client_ids() {

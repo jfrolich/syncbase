@@ -5,6 +5,7 @@ import type { PartitionStats, ServerBatch } from "../shared/types.ts";
 import { evaluatePolicy } from "../shared/policies.ts";
 import { found, permit } from "./http.ts";
 import { Records, migrations, root, shardName, shardNames, type EngineConfig, type Identity } from "./platform.ts";
+import { resolver } from "./partitions.ts";
 import { segmentCodec, storage, wasm } from "./storage.ts";
 
 function compile(config: EngineConfig) {
@@ -62,14 +63,18 @@ export class SequencerDO extends DurableObject {
         if (!currentRow && op.op !== "put") return { ok: false, reason: "Row not found" };
         const field = c.partitions.strategy === "field" && c.partitions.fields[op.model];
         if (field && currentRow && "fields" in op && field in op.fields && currentRow.fields[field]?.value !== op.fields[field]) {
-          return { ok: false, reason: "Partition field is immutable" };
+          return { ok: false, reason: "immutable_partition_key" };
+        }
+        if (c.partitions.strategy === "syncGroup" && op.syncGroups !== undefined &&
+            resolver(c.partitions).resolveOp(op, [...context.userSyncGroups]) !== pid) {
+          return { ok: false, reason: "immutable_partition_key" };
         }
         // Claim only after checking policy. Two concurrent puts on different
         // partitions must never create two owners of one logical row.
         if (!currentRow && (field || c.partitions.strategy === "syncGroup")) {
           const key = JSON.stringify([op.model, op.id]);
           const owner = await this.env.FANOUT.getByName(shardName(c, key)).locate(key, pid);
-          if (owner !== pid) return { ok: false, reason: "Partition conflict" };
+          if (owner !== pid) return { ok: false, reason: "immutable_partition_key" };
         }
         return result;
       },

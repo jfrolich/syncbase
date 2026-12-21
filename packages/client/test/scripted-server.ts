@@ -4,7 +4,7 @@
  * are committed or rejected, when batches are delivered or dropped (a
  * sequence gap), when the connection drops, when the log is trimmed (a
  * rebootstrap), and whether the workspace is partitioned (per-partition
- * cursors, cross-partition row moves).
+ * cursors).
  *
  * `transport()` is the `SyncTransport` of one host: bootstrap, catch-up
  * deltas (paged, filtered by sync groups, evictions for rows that left
@@ -70,8 +70,6 @@ export class ScriptedServer {
   /** Partitioned workspace: partition ids (events of a row go to `partitionOf`). */
   readonly partitions: string[] | null;
   readonly partitionSeqs: PartitionCursorMap = {};
-  /** Per-row partition (moves change it). */
-  readonly rowPartition = new Map<string, string>();
   /** Fail the next connect / fetches (an outage). */
   down = false;
   private readonly commands = new Map<string, CommandDefinition<any>>();
@@ -87,7 +85,8 @@ export class ScriptedServer {
     if (!def) return null;
     const bytes = this.engine.get(op.model, op.id);
     const ops = def.apply({ model: op.model, id: op.id, current: bytes ? decodeRow(bytes) : null, payload: op.payload });
-    if (ops.length === 0) return null;
+    // Like the partition router, reject a command spanning two owners.
+    if (ops.length === 0 || ops.some(o => this.partitionOf(o) !== this.partitionOf(op))) return null;
     const groups = (op as { syncGroups?: string[] }).syncGroups;
     if (ops.length === 1) {
       const one = ops[0]! as MutationOp & { syncGroups?: string[] };
@@ -153,14 +152,9 @@ export class ScriptedServer {
   private partitionOf(key: RowKey): string | undefined {
     if (!this.partitions) return undefined;
     const k = `${key.model}\u0000${key.id}`;
-    let p = this.rowPartition.get(k);
-    if (!p) {
-      let h = 0;
-      for (const c of k) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-      p = this.partitions[h % this.partitions.length]!;
-      this.rowPartition.set(k, p);
-    }
-    return p;
+    let h = 0;
+    for (const c of k) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    return this.partitions[h % this.partitions.length]!;
   }
 
   /** Commit events (another client's writes, or received ones) and deliver them live. */
@@ -213,45 +207,6 @@ export class ScriptedServer {
       return groups.length > 0 ? ({ ...o, syncGroups: [...groups] } as MutationOp) : o;
     });
     return { ...op, ops };
-  }
-
-  /**
-   * Move a row to another partition (partitioned workspaces): a delete in the source partition
-   * and a put in the destination, delivered in the order `destFirst` says.
-   */
-  move(key: RowKey, destFirst: boolean): void {
-    if (!this.partitions) return;
-    const row = this.row(key);
-    if (!row || isRowDeleted(row)) return;
-    const from = this.partitionOf(key)!;
-    const to = this.partitions.find((p) => p !== from)!;
-    const fields: Record<string, unknown> = {};
-    for (const [f, v] of Object.entries(row.fields)) if (v.kind === "scalar") fields[f] = v.value;
-    const put = { op: "put", model: key.model, id: key.id, fields, syncGroups: [...row.syncGroups] } as MutationOp;
-    const del = { op: "delete", model: key.model, id: key.id } as MutationOp;
-    const k = `${key.model}\u0000${key.id}`;
-    // Engine state: the row ends up live (as the destination put leaves it).
-    const delEv = this.commitIn(from, del, false);
-    this.rowPartition.set(k, to);
-    this.partitionSeqs[to] = Math.max(this.partitionSeqs[to]!, delEv.seq);
-    const putEv = this.commitIn(to, put, true);
-    const order = destFirst ? [putEv, delEv] : [delEv, putEv];
-    // The two partitions' streams are independent: two batches, in either order.
-    for (const ev of order) for (const t of this.transports) t.batchFor([ev]);
-  }
-
-  private commitIn(pid: string, op: MutationOp, apply: boolean): LogEvent {
-    const key = { model: op.model, id: op.id };
-    const before = this.row(key)?.syncGroups ?? [];
-    const seq = ++this.partitionSeqs[pid]!;
-    if (apply) {
-      this.engine.applyServerBatch(JSON.stringify({ events: [{ seq, partitionId: pid, clientEventId: null, op: opToRustJson(op) }],
-        rejected: [], headSeq: seq, partitionSeqs: { [pid]: seq } }));
-    }
-    const after = this.row(key);
-    const ev: LogEvent = { seq, clientEventId: null, op, groups: after?.syncGroups ?? [], before, key, whole: this.wholeRow(key), partitionId: pid };
-    this.log.push(ev);
-    return ev;
   }
 
   /** Process received writes: commit (or reject, by `decide`) each in order; re-sent ones are acknowledged. */
@@ -571,6 +526,8 @@ export class ScriptedTransport implements SyncTransport {
   }
 
   revoke(groups: string[]): void {
+    // A closed socket cannot deliver a live revoke frame.
+    if (!this.connected) return;
     this.groups = this.groups.filter((g) => !groups.includes(g));
     for (const l of this.revokes) l(groups);
   }
@@ -656,7 +613,7 @@ export class ScriptedTransport implements SyncTransport {
 }
 
 /** An in-memory OPFS root (`keys` / `del`: a test wipes the replica and keeps the pending file). */
-export function memoryOpfs(): OpfsDirectoryHandleLike {
+export function memoryOpfs(beforeWrite?: (name: string) => Promise<void>): OpfsDirectoryHandleLike {
   const files = new Map<string, Uint8Array>();
   const dir = (prefix: string): OpfsDirectoryHandleLike => ({
     async getDirectoryHandle(name) {
@@ -667,7 +624,13 @@ export function memoryOpfs(): OpfsDirectoryHandleLike {
       if (!opts?.create && !files.has(key)) throw new Error(`Not found: ${key}`);
       const handle: OpfsFileHandleLike = {
         async createWritable() {
-          return { async write(d: Uint8Array) { files.set(key, new Uint8Array(d)); }, async close() {} };
+          return {
+            async write(d: Uint8Array) {
+              if (beforeWrite) await beforeWrite(name);
+              files.set(key, new Uint8Array(d));
+            },
+            async close() {},
+          };
         },
         async getFile() {
           const b = files.get(key) ?? new Uint8Array();

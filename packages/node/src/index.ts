@@ -19,6 +19,7 @@ import {
   type SchemaDescriptor,
   buildSchemaDescriptor,
   encodeWire,
+  validSyncGroups,
 } from "@syncbase/client";
 import {
   type AuthenticatedUser,
@@ -583,6 +584,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
           return handleFileRequest(req, url, auth, r2, options);
         }
         if (!auth) return new Response("Unauthorized", { status: 401 });
+        if (!validSyncGroups(auth.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
 
         if (url.pathname.startsWith("/sync/scopes/") || ["/sync/mutate", "/sync/partial", "/sync/partial-batch", "/sync/query", "/sync/aggregate", "/sync/explain"].includes(url.pathname)) {
           const env = { auth: { ...auth, workspaceId: options.workspaceId }, upgrade: (data: StandaloneWsData) => srv.upgrade(req, { data }), upgraded: false };

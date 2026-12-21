@@ -1,3 +1,5 @@
+export { validSyncGroups } from "@syncbase/client";
+
 /** Omission means all memberships. An explicit empty request means public rows only. */
 export function resolveEffectiveGroups(authenticated: readonly string[], requested?: readonly string[]): string[] {
   if (requested === undefined) return [...authenticated];

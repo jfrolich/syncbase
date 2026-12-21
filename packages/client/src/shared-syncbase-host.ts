@@ -793,7 +793,7 @@ export class SharedSyncbaseHost {
       case "syncState":
         return host.syncState();
       case "evictRows":
-        return host.evictRows(req.keys, req.atSeq);
+        return this._sync.evictRows(req.keys, req.atSeq);
       case "flushL0":
         return host.flushL0();
       case "clearOpfs":

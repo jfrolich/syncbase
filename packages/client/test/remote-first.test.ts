@@ -123,6 +123,65 @@ describe("views of partial models never download their slice (RFC 0004 section 6
   const slice = { model: "Issue", indexName: "teamId", keyValue: "eng" };
   const params = { clientId: "c", userId: "u", schemaVersion: 1, syncGroups: ["g:1"] };
 
+  test("unloading a pending slice drops its late response and marker", async () => {
+    const { host, transport, held, close } = setup(3);
+    const sync = host.host.sync;
+    await sync.connect("tab", params);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async req => {
+      const result = await fetch(req);
+      started.resolve();
+      await release.promise;
+      return result;
+    };
+    const load = sync.loadPartial("tab", [slice]);
+    await started.promise;
+    await sync.unloadSlices("tab", [slice], []);
+    release.resolve();
+    await load;
+    expect(held()).toEqual([]);
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeFalse();
+    close();
+  });
+
+  test("a failed first load never gates socket reconnect", async () => {
+    const { store, transport, close } = setup(0);
+    await store.connect();
+    let attempts = 0;
+    transport.fetchPartial = async () => { attempts++; throw Error("unavailable"); };
+    await expect(store.load(Issue, "x")).rejects.toThrow("unavailable");
+    store.disconnect();
+    await store.connect();
+    expect(transport.calls.connect).toBe(2);
+    expect(attempts).toBe(1);
+    close();
+  });
+
+  test("a no-op store eviction invalidates a pending point read", async () => {
+    const { srv, store, transport, held, close } = setup(0);
+    srv.commit([put("x", "eng", 1)]);
+    await store.connect();
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async req => {
+      const result = await fetch(req);
+      started.resolve();
+      await release.promise;
+      return result;
+    };
+    const load = store.load(Issue, "x");
+    await started.promise;
+    transport.holding = true;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: {}, syncGroups: ["other"] } }]);
+    expect(await store.evictRows([{ model: "Issue", id: "x" }], srv.seq)).toBe(0);
+    release.resolve();
+    await load;
+    expect(transport.calls.partial).toBe(2);
+    expect(held()).toEqual([]);
+    close();
+  });
+
   test.each([false, true])("an eviction fences an outstanding partial read (during catch-up: %s)", async duringCatchUp => {
     const { srv, host, transport, held, close } = setup(0);
     const sync = host.host.sync;

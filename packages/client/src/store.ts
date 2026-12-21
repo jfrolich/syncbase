@@ -26,7 +26,7 @@ import {
   fromWireExplainReport,
   toWireQuerySpec,
 } from "./query-types.ts";
-import { type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import { checkedSyncGroups, type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
 import {
   type AwarenessFrame,
   type CrdtFieldState,
@@ -210,7 +210,7 @@ export class SyncedStore {
     this.schemaVersion = resolved.schemaVersion;
     this._onUpgradeRequired = options.onUpgradeRequired;
     this._onDatabaseHandedOver = options.onDatabaseHandedOver;
-    this._syncGroups = [...(options.syncGroups ?? [])];
+    this._syncGroups = [...checkedSyncGroups(options.syncGroups ?? [])];
     this._alwaysDehydrateOnIdle = options.dehydrateAfterMs !== undefined;
     this._dehydrateAfterMs = options.dehydrateAfterMs ?? 30_000;
 
@@ -403,9 +403,10 @@ export class SyncedStore {
    * syncs the union of its tabs' groups and purges rows outside it.
    */
   async setSyncGroups(nextGroups: string[]): Promise<number> {
-    this._syncGroups = [...nextGroups];
+    const syncGroups = [...checkedSyncGroups(nextGroups)];
+    this._syncGroups = syncGroups;
     await this.hostInit();
-    const n = (await this.hostSync({ kind: "setSyncGroups", syncGroups: this._syncGroups })) as number;
+    const n = (await this.hostSync({ kind: "setSyncGroups", syncGroups })) as number;
     await this._cache.client.sync();
     return n;
   }

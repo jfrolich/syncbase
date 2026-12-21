@@ -22,6 +22,7 @@ import {
   modelSubscriptionHash,
   parseScopeKey,
   subscriptionHash,
+  validSyncGroups,
 } from "@syncbase/client";
 import { isSystemModel } from "./row-source.ts";
 import { createPolicyBeforeWriteHook, type ModelWritePolicy } from "./auth.ts";
@@ -144,8 +145,7 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
       !["put", "patch", "delete", "crdtUpdate", "crdtCheckpoint", "batch", "command"].includes(op.op)) return "invalid mutation";
   if (hasPrivateMetadata(op)) return "forbidden: private metadata";
   if ((op.op === "put" || op.op === "patch") && (!op.fields || typeof op.fields !== "object" || Array.isArray(op.fields))) return "invalid fields";
-  if ((op.op === "put" || op.syncGroups !== undefined) &&
-    (!Array.isArray(op.syncGroups) || op.syncGroups.some(g => typeof g !== "string"))) return "invalid sync groups";
+  if ((op.op === "put" || op.syncGroups !== undefined) && !validSyncGroups(op.syncGroups)) return "invalid sync groups";
   if (op.op === "batch" && (!Array.isArray(op.ops) || !op.ops.length)) return "invalid batch";
   if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && typeof op.field !== "string") return "invalid CRDT field";
   if (op.op === "crdtUpdate" && !(op.update instanceof Uint8Array)) return "invalid CRDT update";
@@ -176,6 +176,7 @@ export interface CommitPipelineContext {
   policies?: Record<string, ModelWritePolicy>;
   trusted?: boolean;
   resolvePartition?: (op: MutationOp, groups: readonly string[]) => string;
+  claimPartition?: (key: RowKey) => Promise<boolean>;
   authMode?: "row" | "scope";
   scopeKey?: string;
   scopeAcl?: ScopeAcl;
@@ -719,13 +720,23 @@ export async function planCommit(
         const key = JSON.stringify([op.model, op.id]);
         const prefixes = ctx.schema.models[op.model]?.allowedSyncGroupPrefixes;
         if (server && !Object.hasOwn(ctx.schema.models, op.model)) invalid = "unknown command target model";
-        if (ctx.resolvePartition && ctx.resolvePartition(op, entry.syncGroups) !== ctx.partitionId) invalid = "cross-partition write";
+        if (ctx.resolvePartition && ctx.resolvePartition(op, entry.syncGroups) !== ctx.partitionId) {
+          invalid = ctx.claimPartition ? "immutable_partition_key" : "cross-partition write";
+        }
         if (!scoped && prefixes?.length && op.syncGroups?.some(g => !prefixes.some(p => g.startsWith(p)))) invalid = "forbidden: invalid group prefix";
         if (rowAuth && !server && ((row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) ||
           op.syncGroups?.some(g => !allowedGroups.has(g)))) invalid = "forbidden: unauthorized inner row";
         if (op.op === "delete" || op.op === "put") deleted.set(key, op.op === "delete");
         else if ((deleted.get(key) ?? (row && isRowDeleted(row)))) invalid = "conflict: cannot patch or update a deleted row";
         if (invalid) break;
+      }
+      if (!invalid && ctx.claimPartition) {
+        for (const key of mutationOpRowKeys(opToApply)) {
+          if (!view.getRawRow(key.model, key.id) && !await ctx.claimPartition(key)) {
+            invalid = "immutable_partition_key";
+            break;
+          }
+        }
       }
       if (invalid) {
         for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: invalid });

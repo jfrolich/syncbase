@@ -1228,7 +1228,7 @@ class CacheWorld extends World {
  * server's own state is a Rust engine; it commits other clients' writes and the writes the
  * host sent when a step says so (or rejects them), delivers batches live, drops one (a
  * sequence gap), trims its log (a rebootstrap), drops and restores the connection, revokes a
- * sync group, moves rows between partitions (partitioned seeds), commits a third client's
+ * sync group, commits a third client's
  * CRDT update, and serves bootstraps, catch-up deltas and partial loads. A fresh host with an
  * empty replica bootstraps in slices with views mounted and mounting meanwhile.
  *
@@ -1246,13 +1246,13 @@ class CacheWorld extends World {
  */
 const SYNC_ACTIONS = [
   ...CACHE_ACTIONS,
-  "upDrop", "upRestore", "gap", "walTrim", "groups", "revoke", "partial", "partialUnload", "move",
+  "upDrop", "upRestore", "gap", "walTrim", "groups", "revoke", "partial", "partialUnload",
   "crdtRemote", "storeOffline", "storeOnline", "freshBootstrap", "serverDown", "reopen",
 ] as const;
 type SyncAction = (typeof SYNC_ACTIONS)[number];
 const ONE_CHANGE_SYNC = new Set<SyncAction>(["partial", "crdtRemote", "revoke", "walTrim", "freshBootstrap"]);
 const syncCovered = new Map<SyncAction, number>();
-const syncStats = { windowChecks: 0, modelViews: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, movesDestFirst: 0, exactlyOnce: 0, finalConverged: 0 };
+const syncStats = { windowChecks: 0, modelViews: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, exactlyOnce: 0, finalConverged: 0 };
 
 const rowKey = (model: string, id: string) => `${model}\u0000${id}`;
 
@@ -1464,7 +1464,7 @@ class SyncWorld extends CacheWorld {
     // Besides the step's action: a view of every comment, in one store of ten steps.
     if (this.slicesOn && this.modelViewsOn && this.r4.chance(0.1)) this.mountModel(this.r4.int(this.stores.length));
     if (this.slicesOn && this.r3.chance(0.3)) return this.sliceStep();
-    const pool = SYNC_ACTIONS.filter((a) => (a !== "move" || this.partitioned) && a !== "reopen");
+    const pool = SYNC_ACTIONS.filter((a) => a !== "reopen");
     const action = r.pick(pool.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
     const si = r.int(this.stores.length);
     const store = this.stores[si]!;
@@ -1543,12 +1543,6 @@ class SyncWorld extends CacheWorld {
       case "revoke":
         t.revoke([r.pick(["g:1", "g:2"])]);
         break;
-      case "move": {
-        const destFirst = r.chance(0.5);
-        if (destFirst) syncStats.movesDestFirst++;
-        this.srv.move({ model: "Issue", id: r.pick(IDS) }, destFirst);
-        break;
-      }
       case "crdtRemote": {
         const update = new SimpleTextDocImpl().append("srv", r.pick(WORDS), Date.now() + r.int(1000));
         this.srv.commit([{ op: { op: "crdtUpdate", model: "Issue", id: r.pick(IDS), field: "body", update } as MutationOp }]);
@@ -2222,7 +2216,6 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     expect(syncStats.quietChecks, "convergence checked while quiet").toBeGreaterThan(0);
     expect(syncStats.heldDuringBootstrap, "views mounted during a first bootstrap").toBeGreaterThan(0);
     expect(syncStats.partitionedSeeds).toBeGreaterThan(0);
-    expect(syncStats.movesDestFirst, "a move whose destination put arrives first").toBeGreaterThan(0);
     expect(syncStats.exactlyOnce, "writes checked applied once").toBeGreaterThan(0);
     expect(syncStats.reopens, "reopened at a new schema version").toBeGreaterThan(0);
     expect(syncStats.migratedRows, "replica rows migrated on reopen").toBeGreaterThan(0);

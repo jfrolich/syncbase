@@ -5,14 +5,12 @@ import {
   type MigrationRegistry,
   type MutationOp,
   type PartitionCursorMap,
-  type PendingMutation,
   type QueryCursor,
   type QueryResult,
   type QuerySpec,
   type RejectedEvent,
   type RowKey,
   type RowState,
-  type ScalarValue,
   type SchemaDescriptor,
   type ServerBatch,
   type WireAggregateResult,
@@ -20,7 +18,6 @@ import {
   fromWireAggregateResult,
   fromWireExplainReport,
   fromWireQueryResult,
-  generateId,
   isRowDeleted,
   toMigrationRegistry,
 } from "@syncbase/client";
@@ -70,27 +67,14 @@ export interface PartitionedDeclarativeReadOptions extends DeclarativeReadOption
   partitionIds: string[];
 }
 
-/** Merge rows sharing a `(model, id)` with the commutative `mergeRowStates`. */
-function mergeRowsByKey(
-  lists: ReadonlyArray<ReadonlyArray<{ key: RowKey; row: RowState }>>,
-): Array<{ key: RowKey; row: RowState }> {
-  const merged = new Map<string, { key: RowKey; row: RowState }>();
-  for (const list of lists) {
-    for (const item of list) {
-      const k = `${item.key.model}\x1f${item.key.id}`;
-      const prev = merged.get(k);
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
-    }
-  }
-  return Array.from(merged.values());
-}
-
 /**
  * Strategy mapping mutations and users to owning workspace partition IDs.
  * Each partition gets its own independent Sequencer DO, SQLite WAL, R2 prefix,
  * and compaction loop so workspace write throughput scales linearly with shards.
  */
 export interface PartitionResolver {
+  /** Hash/model routing cannot change with the payload, so it needs no owner directory. */
+  readonly fixedByKey?: boolean;
   /** Determine the owning partition ID for a mutation. */
   resolveOp(op: MutationOp, userSyncGroups: readonly string[]): string;
   /** Return all partition IDs that may contain rows visible to a user. */
@@ -143,6 +127,7 @@ export function hashPartitionResolver(
   const allShards = Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
 
   return {
+    fixedByKey: true,
     resolveOp(op) {
       const key = `${op.model}\x1f${op.id}`;
       let hash = 2166136261;
@@ -168,6 +153,7 @@ export function modelPartitionResolver(
 ): PartitionResolver {
   const all = Array.from(new Set([defaultPartition, ...Object.values(mapping)]));
   return {
+    fixedByKey: true,
     resolveOp(op) {
       return mapping[op.model] ?? defaultPartition;
     },
@@ -195,13 +181,10 @@ export interface PartitionSequencerTarget {
     syncGroups: string[],
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
-  getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
+  /** Dynamic routes must reserve the immutable owner after write authorization. */
+  commitPartitionBatch?(entries: CommitBatchEntry[], resolver: PartitionResolver): Promise<ServerBatch>;
   /** Unflushed rows of `model` with their flushed document ids (`WorkspaceSequencer.readTail`). */
   readTail?(model: string): Record<string, TailSnapshot> | Promise<Record<string, TailSnapshot>>;
-  /** Required for moves: the destination put must carry a newer ownership generation. */
-  ensureSeqFloor?(minSeq: number): void | Promise<void>;
-  /** Optional current manifest snapshot (used to read source headSeq before move). */
-  readonly manifest?: WorkspaceManifest;
   flushL0ToR2?(): Promise<SegmentMeta | null>;
   waitForBackgroundWork?(): Promise<void>;
 }
@@ -215,12 +198,6 @@ export interface PartitionedWorkspaceSequencerOptions {
    * `WorkspaceSequencer({ workspaceId, partitionId, ... })`.
    */
   getPartition: (partitionId: string) => PartitionSequencerTarget;
-}
-
-export interface MoveRowPartitionResult {
-  putBatch: ServerBatch;
-  deleteBatch: ServerBatch;
-  partitionSeqs: PartitionCursorMap;
 }
 
 /**
@@ -301,7 +278,11 @@ export class PartitionedWorkspaceSequencer {
         const target = this.getPartition(pid);
         const pEntries = Array.from(userMap.values());
         let batch: ServerBatch;
-        if (target.commitMultiUserBatch) {
+        if (target.commitPartitionBatch) {
+          batch = await target.commitPartitionBatch(pEntries, this.resolver);
+        } else if (!this.resolver.fixedByKey) {
+          throw new Error("Dynamic partition routing requires an owner directory");
+        } else if (target.commitMultiUserBatch) {
           batch = await target.commitMultiUserBatch(pEntries);
         } else {
           const events: CommittedEvent[] = [];
@@ -424,139 +405,7 @@ export class PartitionedWorkspaceSequencer {
     const lists = await Promise.all(
       partitions.map((pid) => Promise.resolve(this.getPartition(pid).readHotRows(syncGroups, model))),
     );
-    // A moved row lives in two partitions (source tombstone + destination
-    // copy); merge both states instead of keeping only the newer one, so
-    // tombstones, sync-group moves, and per-field LWW all survive.
-    return mergeRowsByKey(lists);
-  }
-
-  /**
-   * 2-step cross-partition row handoff (e.g. moving an issue from `team:eng` to `team:design`):
-   * 1. Copies scalar + CRDT state to `toPartition` with updated `syncGroups`.
-   * 2. Tombstones the row on `fromPartition`.
-   */
-  async moveRowPartition(params: {
-    userId: string;
-    syncGroups: string[];
-    model: string;
-    id: string;
-    fromPartition: string;
-    toPartition: string;
-    newSyncGroups?: string[];
-  }): Promise<MoveRowPartitionResult> {
-    if (params.fromPartition === params.toPartition) {
-      throw new Error("fromPartition and toPartition must differ");
-    }
-    const source = this.getPartition(params.fromPartition);
-    const dest = this.getPartition(params.toPartition);
-
-    let row: RowState | null = null;
-    if (source.getAuthoritativeRow) {
-      row = await source.getAuthoritativeRow(params.model, params.id);
-    } else {
-      const hot = await source.readHotRows(params.syncGroups, params.model);
-      row = hot.find((r) => r.key.id === params.id)?.row ?? null;
-    }
-
-    if (!row || isRowDeleted(row)) {
-      throw new Error(
-        `Cannot move ${params.model}(${params.id}): row not found in partition '${params.fromPartition}'`,
-      );
-    }
-
-    const nextGroups = params.newSyncGroups ?? [params.toPartition];
-    const scalarFields: Record<string, ScalarValue> = {};
-    const crdtOps: MutationOp[] = [];
-
-    for (const [fieldName, entry] of Object.entries(row.fields)) {
-      if (entry.kind === "scalar") {
-        scalarFields[fieldName] = entry.value;
-      } else {
-        if (entry.value.checkpoint.length > 0) {
-          crdtOps.push({
-            op: "crdtUpdate",
-            model: params.model,
-            id: params.id,
-            field: fieldName,
-            update: entry.value.checkpoint,
-            syncGroups: nextGroups,
-          });
-        }
-        for (const u of entry.value.updates) {
-          crdtOps.push({
-            op: "crdtUpdate",
-            model: params.model,
-            id: params.id,
-            field: fieldName,
-            update: u.bytes,
-            syncGroups: nextGroups,
-          });
-        }
-      }
-    }
-
-    const moveTag = generateId();
-    const putMutations: PendingMutation[] = [
-      {
-        localSeq: 1,
-        clientEventId: `move-put:${moveTag}:0`,
-        op: {
-          op: "put",
-          model: params.model,
-          id: params.id,
-          fields: scalarFields,
-          syncGroups: nextGroups,
-        },
-      },
-      ...crdtOps.map((op, i) => ({
-        localSeq: i + 2,
-        clientEventId: `move-put:${moveTag}:${i + 1}`,
-        op,
-      })),
-    ];
-
-    // Lamport clock bump: ensure the destination partition's Put receives a strictly
-    // higher seq than the source partition's upcoming Delete tombstone so clients and
-    // multi-partition readers converge to the live row regardless of shard delivery order.
-    const srcHeadSeq = source.manifest?.headSeq ?? row.updatedSeq;
-    if (!dest.ensureSeqFloor) throw new Error("Partition move requires a destination sequence floor");
-    await dest.ensureSeqFloor(srcHeadSeq + 1);
-
-    const putBatch = await dest.commitBatch({
-      userId: params.userId,
-      syncGroups: params.syncGroups,
-      mutations: putMutations,
-    });
-    if (putBatch.rejected.length > 0) {
-      throw new Error(
-        `Partition move failed writing destination '${params.toPartition}': ${putBatch.rejected[0]!.reason}`,
-      );
-    }
-
-    const deleteBatch = await source.commitBatch({
-      userId: params.userId,
-      syncGroups: params.syncGroups,
-      mutations: [
-        {
-          localSeq: 1,
-          clientEventId: `move-del:${moveTag}`,
-          op: {
-            op: "delete",
-            model: params.model,
-            id: params.id,
-            syncGroups: row.syncGroups,
-          },
-        },
-      ],
-    });
-
-    const partitionSeqs: PartitionCursorMap = {
-      [params.toPartition]: putBatch.partitionSeqs?.[params.toPartition] ?? putBatch.headSeq,
-      [params.fromPartition]:
-        deleteBatch.partitionSeqs?.[params.fromPartition] ?? deleteBatch.headSeq,
-    };
-
-    return { putBatch, deleteBatch, partitionSeqs };
+    return lists.flat();
   }
 
   /** Flush all active partitions' hot WALs to R2 in parallel. */

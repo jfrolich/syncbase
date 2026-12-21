@@ -512,10 +512,10 @@ describe("edge reader: forced interleavings", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Rows live in two partitions
+// Partitioned reads
 // ---------------------------------------------------------------------------
 
-describe("edge reader: rows live in two partitions", () => {
+describe("edge reader: immutable partitions", () => {
   async function partitioned() {
     const { codec } = await loadIndexWasm();
     const inner = new MemoryObjectStore();
@@ -558,6 +558,7 @@ describe("edge reader: rows live in two partitions", () => {
       const batch = await sharded.commitBatch(entry(uniqueTag("lp"), ops, [group]));
       sharded.getPartition(group);
       await roots.get(group)!.apply(batch);
+      return batch;
     };
     const oracle = () => buildOracle(schema, roots, (groups) => resolver.partitionsForUser(groups));
     return { sharded, parts, roots, worker, commit, oracle };
@@ -577,10 +578,8 @@ describe("edge reader: rows live in two partitions", () => {
       await p.commit("team:a", [put("m-1", "team:a", "rust", 3), put("m-2", "team:a", "rust", 1), put("k-1", "team:a", "rust", 2)]);
       await p.commit("team:b", [put("k-2", "team:b", "rust", 2)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
-      // m-1 and m-2 move to team:b and change on the way: the destination
-      // holds the newer versions, the source's tombstones are not written
-      // yet (both partitions hold them live).
-      await p.commit("team:b", [put("m-1", "team:b", "merge", 0), put("m-2", "team:b", "rust", 4)]);
+      const conflict = await p.commit("team:b", [put("m-1", "team:b", "merge", 0), put("m-2", "team:b", "rust", 4)]);
+      expect(conflict.rejected.map(r => r.reason)).toEqual(["immutable_partition_key", "immutable_partition_key"]);
       if (flushed) await p.sharded.flushAllL0ToR2();
       const o = await p.oracle();
       const specs: QuerySpec[] = [
@@ -625,14 +624,11 @@ describe("edge reader: rows live in two partitions", () => {
 
     test(`regression: superseded rows that empty a page before its offset continue past them (was an error) (${flushed ? "flushed" : "hot"})`, async () => {
       const p = await partitioned();
-      // team:a ranks three rows first that all moved to team:b with votes
-      // 0 (team:b's newer versions do not match `votes >= 1`), so the
-      // first `offset + limit` hits of team:a are all superseded.
+      // Three formerly matching rows drop out before the page offset.
       await p.commit("team:a", [put("m-1", "team:a", "rust", 10), put("m-2", "team:a", "rust", 9), put("m-3", "team:a", "rust", 8), put("a-1", "team:a", "rust", 3), put("a-2", "team:a", "rust", 2), put("a-3", "team:a", "rust", 1)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
-      // Partitions number their own seqs: team:b's second batch is newer than team:a's first.
       await p.commit("team:b", [put("b-1", "team:b", "rust", 1)]);
-      await p.commit("team:b", [put("m-1", "team:b", "rust", 0), put("m-2", "team:b", "rust", 0), put("m-3", "team:b", "rust", 0)]);
+      await p.commit("team:a", [put("m-1", "team:a", "rust", 0), put("m-2", "team:a", "rust", 0), put("m-3", "team:a", "rust", 0)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
       const o = await p.oracle();
       const base: QuerySpec = { model: "Issue", filter: { type: "range", field: "votes", gte: 1 }, sort: [{ field: "votes", direction: "desc" }], includeTotal: true };

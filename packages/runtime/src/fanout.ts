@@ -26,7 +26,7 @@ import {
 import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
 import type { RequestResult } from "./commit-pipeline.ts";
 import { DeltaFold } from "./pack.ts";
-import { resolveEffectiveGroups } from "./sync-groups.ts";
+import { resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 import { scopeAclAllows, stampScopeOp, type ScopeAcl } from "./commit-pipeline.ts";
 
 export interface SocketAttachment {
@@ -360,12 +360,16 @@ export class WorkspaceFanout implements FanoutTarget {
       }
       if (msg.type === "hello") {
         if (msg.syncGroups !== undefined) {
-          if (!Array.isArray(msg.syncGroups) || msg.syncGroups.some(g => typeof g !== "string")) {
+          if (!validSyncGroups(msg.syncGroups)) {
             ws.close(1008, "invalid sync groups");
             return;
           }
           att.syncGroups = resolveEffectiveGroups(att.allSyncGroups ? msg.syncGroups : att.syncGroups, msg.syncGroups);
           att.allSyncGroups = false;
+        }
+        if (this.scope && !scopeAclAllows(this.scope.acl(), att.syncGroups)) {
+          ws.close(1008, "scope revoked");
+          return;
         }
         att.streamRelay = msg.capabilities?.includes("stream_relay");
         if (typeof msg.lastSeq === "number" && Number.isFinite(msg.lastSeq)) {

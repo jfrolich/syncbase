@@ -39,6 +39,7 @@ import {
   type ServerBatch,
   buildSchemaDescriptor,
   encodeWire,
+  validSyncGroups,
 } from "@syncbase/client";
 import {
   type AuthenticatedUser,
@@ -1946,6 +1947,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
     if (!auth) return new Response("Unauthorized", { status: 401 });
     if (!pathname.startsWith("/sync/")) return options.http!(req, auth);
+    if (!validSyncGroups(auth.syncGroups)) return json({ error: "Invalid syncGroups" }, 400);
     const match = /^\/sync\/scopes\/([^/]+)\/(ws|bootstrap|delta|partial|partial-batch|mutate|query|aggregate|explain)$/.exec(pathname);
     let scope: ScopeRoute | undefined;
     let access: ScopeAuthorization | undefined;
@@ -1971,10 +1973,11 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
     }
     const endpoint = match ? `/sync/${match[2]}` : pathname;
     if (endpoint === "/sync/ws") {
+      const syncGroups = resolveEffectiveGroups(auth.syncGroups, requestedSyncGroups(requestUrl));
       if (scope) {
         const result = await sourceAction({ workspaceId: auth.workspaceId, scope, kind: "acl" });
         if (!result.acl) return json({ error: "scope_deleted" }, 410);
-        if (!scopeAclAllows(result.acl, auth.syncGroups)) return json({ error: "forbidden" }, 403);
+        if (!scopeAclAllows(result.acl, syncGroups)) return json({ error: "forbidden" }, 403);
         scope.acl = result.acl;
       }
       const clientId = searchParams.get("clientId") ?? crypto.randomUUID();
@@ -1983,7 +1986,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         workspaceId: auth.workspaceId,
         workspaceKey,
         userId: auth.userId,
-        syncGroups: resolveEffectiveGroups(auth.syncGroups, requestedSyncGroups(requestUrl)),
+        syncGroups,
         clientId,
       };
       if (srv.upgrade(req, { data })) return undefined;

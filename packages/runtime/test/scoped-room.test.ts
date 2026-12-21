@@ -48,6 +48,27 @@ test("ACL stamping covers CRDT writes and each primitive of an atomic batch", as
   room.dispose();
 });
 
+test.each([true, false])("every narrowed read must pass the room ACL (cold: %s)", async cold => {
+  const { room, objectStore } = setup();
+  await room.commitBatch(entry("a", [create]));
+  await room.flushL0ToR2();
+  const worker = createSyncbaseWorker({ ...common, authenticate: async () => ({ workspaceId: "org", userId: "u", syncGroups: ["team:a", "team:b"] }),
+    authorizeScope: () => ({ allowed: true, cold, acl }), getR2: () => objectStoreAsR2Bucket(objectStore), getObjectStore: () => objectStore,
+    getScopeRoom: () => room, getSequencer: () => { throw Error("workspace"); }, upgradeToFanout: async () => new Response() });
+  const read = (path: string, body?: unknown) => worker.fetch(new Request(`https://app/sync/scopes/session%3Aeng/${path}`, body ? {
+    method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}), undefined);
+  const item = { model: "Issue", indexName: "teamId", keyValue: "eng", syncGroups: ["team:a"] };
+  expect((await read("partial?model=Issue&index=teamId&value=eng&syncGroups=team:b")).status).toBe(403);
+  expect(await (await read("partial-batch", { requests: [item] })).text()).toContain(id);
+  for (const syncGroups of [["team:b"], []]) {
+    expect((await read("partial-batch", { requests: [item, { ...item, syncGroups }] })).status).toBe(403);
+    for (const path of ["query", "aggregate", "explain"]) {
+      expect((await read(path, { spec: { model: "Issue" }, syncGroups })).status).toBe(403);
+    }
+  }
+  room.dispose();
+});
+
 test("cold scope snapshots, partial and query bypass the owner; external tombstone survives prefix sweep", async () => {
   const { room, objectStore } = setup();
   const other = `${workspaceStoragePrefix("org", "session:eng")}/untouched`;

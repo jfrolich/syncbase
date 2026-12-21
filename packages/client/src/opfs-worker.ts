@@ -424,6 +424,17 @@ export class OpfsWorkerHost {
     return { ...res, resetEpoch: this._resetEpoch };
   }
 
+  /** A sync page has one publication point. No flush can capture the rows
+   * without their source cursors, or publish an intermediate eviction. */
+  applySyncPage(publish: (engine: RustWasmEngineInstance) => void): Promise<void> {
+    const ready = this.requireReady();
+    return this.serialized(async () => {
+      publish(ready.engine);
+      this.afterSettle(ready);
+      this.afterWrite(ready);
+    });
+  }
+
   /** Apply a server batch (wire JSON); one over `ingestDirectBytes` is applied in slices. Answers with the affected rows (or their number, sliced). */
   async applyServerBatch(batchJson: string): Promise<unknown> {
     const ready = this.requireReady();
@@ -491,9 +502,8 @@ export class OpfsWorkerHost {
 
   /**
    * Evict rows as a stepped job (RFC 0004 section 10.3); returns how many rows it changed. With
-   * `atSeq`, a row the server wrote again after the eviction was decided stays; with `partition`
-   * (a partitioned batch's eviction), a row whose last put came from another partition (a move)
-   * stays: it is that partition's to remove.
+   * `atSeq`, a row the server wrote again after the eviction was decided stays. A tagged
+   * eviction only applies to rows owned by its source partition.
    */
   async evictRows(keys: NonNullable<ServerBatch["evictedKeys"]>, atSeq?: number): Promise<number> {
     const ready = this.requireReady();

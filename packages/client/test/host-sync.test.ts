@@ -487,6 +487,43 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   };
   const pending = (host: ReturnType<typeof open>) => (JSON.parse(host.host.opfsHost!.engine!.pendingMutations!()) as Array<{ op: { id: string; fields?: Record<string, unknown> } }>).map((p) => p.op);
 
+  test("an identical shrink waits for the first manifest write and retries it on failure", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put("x", "A"), put("y", "B")]);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let fail = false;
+    const root = memoryOpfs(async name => {
+      if (!fail || name !== "manifest.json.bak") return;
+      fail = false;
+      started.resolve();
+      await release.promise;
+      throw Error("disk full");
+    });
+    const first = open(srv, root);
+    const sync = first.host.sync;
+    await sync.connect("tab", { clientId: "c", userId: "u", syncGroups: ["A", "B"], schemaVersion: 1 });
+    await first.host.opfsHost!.flushL0();
+    fail = true;
+    const shrink = sync.setSyncGroups("tab", ["A"]);
+    await started.promise;
+    let done = false;
+    const duplicate = sync.setSyncGroups("tab", ["A"]).then(() => { done = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(done).toBeFalse();
+    release.resolve();
+    await expect(shrink).rejects.toThrow("disk full");
+    await duplicate;
+    first.host.dispose();
+    const reopened = open(srv, root);
+    await reopened.host.withEngine(async h => {
+      await h.init(JSON.stringify(schema), "reopen");
+      expect(h.syncGroups).toEqual(["A"]);
+      expect(h.engine!.get("Issue", "x")).toBeDefined();
+      expect(h.engine!.get("Issue", "y")).toBeUndefined();
+    });
+    reopened.host.dispose();
+  });
+
   test.each([false, true])("a shrink survives immediate termination (removed row: %s)", async removed => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put("x", "A"), ...(removed ? [put("y", "B")] : [])]);
@@ -610,41 +647,6 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
-  test("a moved row's source delete that arrives after a restart leaves the row (the row records its partition)", async () => {
-    // RFC 0004 10.9: a cross-partition move is the destination's put and the source's delete on
-    // independent streams. The host's in-memory map of a row's partition was gone after a
-    // restart, so a source delete arriving then removed the row the destination made.
-    const srv = new ScriptedServer(wasm, schema, [], { partitions: ["p0", "p1"] });
-    srv.commit([put("x", "g:1")]);
-    const opfs = memoryOpfs();
-    const h1 = open(srv, opfs);
-    const s1 = tab(h1, ["g:1"]);
-    await s1.connect();
-    await settle(h1, [s1]);
-    const [t] = [...srv.transports];
-    t!.holding = true;
-    srv.move({ model: "Issue", id: "x" }, true);
-    const [destPut, sourceDelete] = t!.held.splice(0);
-    expect(destPut!.events[0]!.op.op).toBe("put");
-    expect(sourceDelete!.events[0]!.op.op).toBe("delete");
-    t!.holding = false;
-    for (const l of t!.batches) l(structuredClone(destPut!));
-    await settle(h1, [s1]);
-    await h1.host.opfsHost!.flushL0();
-    s1.dispose();
-    h1.host.dispose();
-
-    // Restarted from the flushed replica: the catch-up brings the source partition's delete.
-    const h2 = open(srv, opfs);
-    const s2 = tab(h2, ["g:1"]);
-    await s2.connect();
-    await settle(h2, [s2]);
-    expect(h2.host.opfsHost!.partitionSeqs).toEqual(srv.partitionSeqs);
-    const x = await s2.load(Issue, "x");
-    expect(x?.title).toBe("x");
-    s2.dispose();
-    h2.host.dispose();
-  });
 
   test("a tab's edit of a row it kept from its previous host shows until the new host sends the row", async () => {
     // RFC 0004 10.9: after a host change the tab keeps the rows it shows until the new host sends

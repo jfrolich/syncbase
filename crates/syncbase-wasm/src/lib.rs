@@ -375,11 +375,12 @@ impl WasmEngine {
     }
 
     #[wasm_bindgen(js_name = applyServerBatch)]
-    pub fn apply_server_batch(&mut self, batch_json: &str) -> Result<String, JsValue> {
+    pub fn apply_server_batch(&mut self, batch_json: &str, completions: Option<Vec<u8>>) -> Result<String, JsValue> {
         let batch: ServerBatch = serde_json::from_str(batch_json).map_err(to_js_err)?;
+        let rows = completions.as_deref().map(syncbase_core::decode_rows).transpose().map_err(to_js_err)?.unwrap_or_default();
         let affected = self
             .live
-            .apply_server_batch(&mut self.inner, &batch)
+            .apply_server_page(&mut self.inner, &batch, rows)
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }

@@ -1477,22 +1477,6 @@ export class WorkspaceSequencer {
     };
   }
 
-  /**
-   * Lamport clock floor bump used by `PartitionedWorkspaceSequencer.moveRowPartition`
-   * so a row copied into a quieter destination shard receives a strictly higher seq than
-   * the source shard's tombstone, guaranteeing order-independent convergence across shards.
-   */
-  async ensureSeqFloor(minSeq: number): Promise<void> {
-    await this.ensureInitialized();
-    if (minSeq > this._manifest.headSeq) {
-      if (this._durableSeq === this._manifest.headSeq) this._durableSeq = minSeq;
-      this._manifest.headSeq = minSeq;
-      if (this._sql) {
-        this.persistManifestToSql();
-      }
-    }
-  }
-
   get walSize(): number {
     return this._wal.length;
   }
@@ -1538,6 +1522,25 @@ export class WorkspaceSequencer {
    */
   async commitMultiUserBatch(entries: CommitBatchEntry[]): Promise<ServerBatch> {
     return this.commitEntries(entries, this._commitCtx);
+  }
+
+  /** A write-once reservation, shared by all shards and retained across deletes.
+   * A retry after a failed WAL write can only use the same partition. */
+  async commitPartitionBatch(entries: CommitBatchEntry[], resolver: import("./partitioned-sequencer.ts").PartitionResolver): Promise<ServerBatch> {
+    const pid = this.partitionId;
+    if (!pid) throw new Error("Missing partition ID");
+    const prefix = workspaceStoragePrefix(this.workspaceId, undefined, this._keyPrefixMode);
+    return this.commitEntries(entries, {
+      ...this._commitCtx,
+      resolvePartition: (op, groups) => resolver.resolveOp(op, groups),
+      claimPartition: resolver.fixedByKey ? undefined : async ({ model, id }) => {
+        const key = `${prefix}/owners/${await fingerprint([model, id])}`;
+        if (await this._objectStore.put(key, pid, { onlyIf: { absent: true } }) !== "conflict") return true;
+        const owner = await this._objectStore.get(key);
+        if (!owner || owner === "not-modified") throw new Error("owner unavailable");
+        return await owner.text() === pid;
+      },
+    });
   }
 
   /** Host-only entry point. Trust never comes from an RPC or mutation property. */

@@ -1244,10 +1244,10 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(leakyAgg.groups[0]!.columns.n).toBe(21);
   });
 
-  test("cross-partition move (busy team:eng -> quiet team:design): one live version, no duplicates, no stale values", async () => {
+  test("copy with a new ID and delete (busy team:eng -> quiet team:design): one live version, no duplicates, no stale values", async () => {
     const seed = await seedPartitionedWorkspace();
-    const { commit, flush, sharded, worker, r2OnlyWorker, r2Heads } = seed;
-    const MV = id(100);
+    const { commit, flush, worker, r2OnlyWorker, r2Heads } = seed;
+    const MV = id(101);
     const others = [0, 2, 6, 8, 1, 3];
     await commit(others.map((i) => put(i)));
     await commit([put(100, { ...issueFields(100), teamId: "eng", title: "movable rust original", priority: 3, estimate: 5 })]);
@@ -1256,16 +1256,8 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     const before = await r2Heads();
     expect(before["team:eng"]).toBeGreaterThan(before["team:design"] + 20);
 
-    const moved = await sharded.moveRowPartition({
-      userId: "admin",
-      syncGroups: USERS.admin!,
-      model: "Issue",
-      id: MV,
-      fromPartition: "team:eng",
-      toPartition: "team:design",
-      newSyncGroups: ["team:design"],
-    });
-    expect(moved.partitionSeqs["team:design"]!).toBeGreaterThan(moved.partitionSeqs["team:eng"]!);
+    await commit([put(101, { ...issueFields(101), teamId: "design", title: "movable rust original", priority: 3, estimate: 5 })]);
+    await commit([{ op: "delete", model: "Issue", id: id(100), syncGroups: ["team:eng"] }]);
 
     const otherPri = others.reduce((s, i) => s + (issueFields(i).priority as number), 0);
     const check = async (
@@ -1304,8 +1296,8 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     };
     USERS.design = ["team:design"];
     try {
-      // 1. Source tombstone + destination copy both unflushed (hot rows from two partitions merge).
-      const original = { title: "movable rust original", priority: 3, teamId: "eng" };
+      // 1. Source tombstone + destination copy both unflushed.
+      const original = { title: "movable rust original", priority: 3, teamId: "design" };
       await check(worker, original);
       // 2. Both flushed: R2 segments of both partitions alone.
       await flush();

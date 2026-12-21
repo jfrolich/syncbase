@@ -18,7 +18,7 @@ export interface RustWasmEngineInstance {
   setRowsOnly?(rowsOnly: boolean): void;
   manifestJson(): string;
   applyLocal(clientEventId: string, opJson: string): string;
-  applyServerBatch(batchJson: string): string;
+  applyServerBatch(batchJson: string, completions?: Uint8Array): string;
   /** `rows`: rows frame (`encodeRows`); returns affected rows JSON. */
   hydrateRows(rows: Uint8Array, headSeq?: bigint | null): string;
   replaceScopeConfirmed?(modelsJson: string, id: string, rows: Uint8Array): string;
