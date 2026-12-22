@@ -156,7 +156,7 @@ async function data(request: Request, env: Env, c: EngineConfig, identity: Ident
       submitMutations: entry => timed(io, "fanout", shard.submit(c, identity, entry)),
       readHotRows: (groups, model) => timed(io, "fanout", shard.hot(groups, model)),
       readDelta: (after, groups, opts) => timed(io, "fanout", shard.delta(after, groups, {
-        limit: opts?.limit, partitionSeqs: single ? undefined : Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])),
+        ...opts, partitionSeqs: single ? undefined : Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])),
       })),
     }),
     upgradeToFanout: upgrade,

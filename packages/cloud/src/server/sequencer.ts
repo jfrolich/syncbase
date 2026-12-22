@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createPolicyBeforeWriteHook, EdgeSegmentReader, FanoutShardRegistry, WorkspaceSequencer, type BeforeWriteHook, type CommitBatchEntry, type CompactionSliceCheckpoint, type WriteHookContext } from "@syncbase/cf";
+import type { DeltaOptions } from "@syncbase/client";
 import { CONTROL_WORKSPACE_ID, controlRow } from "../shared/control-schema.ts";
 import type { PartitionStats, ServerBatch } from "../shared/types.ts";
 import { evaluatePolicy } from "../shared/policies.ts";
@@ -155,7 +156,7 @@ export class SequencerDO extends DurableObject {
   groups() { return this.db.list<string>("group:"); }
   async tail(c: EngineConfig, pid: string, model: string) { return (await this.get(c, pid)).readTail(model); }
   async hot(c: EngineConfig, pid: string, groups: string[], model?: string) { return (await this.get(c, pid)).readHotRows(groups, model); }
-  async delta(c: EngineConfig, pid: string, cursor: number, groups: string[], limit?: number) { return (await this.get(c, pid)).readDelta(cursor, groups, { limit }); }
+  async delta(c: EngineConfig, pid: string, cursor: number, groups: string[], options?: DeltaOptions) { return (await this.get(c, pid)).readDelta(cursor, groups, options); }
   async row(c: EngineConfig, pid: string, model: string, key: string) { return (await this.get(c, pid)).getAuthoritativeRow(model, key); }
   async migration(c: EngineConfig, pid: string) { return (await this.get(c, pid)).getMigrationStatus(); }
   async stats(c: EngineConfig, pid: string, force: boolean): Promise<PartitionStats> {

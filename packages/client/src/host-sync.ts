@@ -1370,7 +1370,7 @@ export class HostSync {
     const tracks = !scope && b.durableSeq !== undefined && !b.partitionId && !b.partitionSeqs;
     const { batchJson, fresh, advance } = this.engineBatch(host, b, scope);
     const authorization = this._auth.signal;
-    const completions = scope ? undefined : await this.enteringRows(host, fresh, signal);
+    const completions = scope ? undefined : await this.enteringRows(host, b, fresh, signal);
     await this.write(() => host.applySyncPage(engine => {
       // A purge or socket replacement may have canceled the page while it
       // waited behind a flush. Check inside the same turn as publication.
@@ -1393,25 +1393,31 @@ export class HostSync {
   }
 
   /** Fold the page's patches before writing anything. Only a missing row
-   * whose final indexed value enters a loaded slice needs a point read. */
-  private async enteringRows(host: OpfsWorkerHost, fresh: CommittedEvent[], signal?: AbortSignal): Promise<Uint8Array | undefined> {
+   * whose final indexed value enters a loaded slice needs a point read.
+   * A row that is already gone stays incomplete, so hidden, until the log says how it left. */
+  private async enteringRows(host: OpfsWorkerHost, b: ServerBatch, fresh: CommittedEvent[], signal?: AbortSignal): Promise<Uint8Array | undefined> {
     const transport = this._deps.transport();
     if (!transport || !this._slices.size || !fresh.length) return;
     const slices = this.slices();
     const instant = new Set(this.instantModels(host));
-    const patches = new Map<string, { model: string; id: string; seq: number; fields: Record<string, unknown> } | null>();
-    const visit = (op: MutationOp, seq: number) => {
-      if (op.op === "batch") return op.ops.forEach(child => visit(child, seq));
+    const patches = new Map<string, { model: string; id: string; seq: number; pid?: string; fields: Record<string, unknown> } | null>();
+    const visit = (op: MutationOp, seq: number, pid?: string) => {
+      if (op.op === "batch") return op.ops.forEach(child => visit(child, seq, pid));
       const { model, id } = op;
       const key = `${model}\0${id}`;
       if (op.op === "put" || op.op === "delete") patches.set(key, null);
       if (op.op !== "patch" || instant.has(model) || patches.get(key) === null) return;
-      const patch = patches.get(key) ?? { model, id, seq, fields: {} };
+      const patch = patches.get(key) ?? { model, id, seq, pid, fields: {} };
       patch.seq = seq;
       Object.assign(patch.fields, op.fields);
       patches.set(key, patch);
     };
-    for (const ev of fresh) visit(ev.op, ev.seq);
+    for (const ev of fresh) visit(ev.op, ev.seq, ev.partitionId ?? b.partitionId);
+    for (const k of b.evictedKeys ?? []) {
+      const key = `${k.model}\0${k.id}`;
+      const patch = patches.get(key);
+      if (patch && patch.pid === (k.partitionId ?? b.partitionId) && patch.seq <= (k.seq ?? Infinity)) patches.set(key, null);
+    }
     const reqs: PartialLoadRequest[] = [];
     for (const patch of patches.values()) {
       if (!patch || !slices.some(s => s.model === patch.model && Object.hasOwn(patch.fields, s.indexName) &&
@@ -1425,11 +1431,13 @@ export class HostSync {
     const results = await readPartials(transport, reqs, request);
     request.throwIfAborted();
     if (results.length !== reqs.length) throw new Error("missing entering-row response");
-    return encodeRows(results.map(({ rows }, i) => {
+    return encodeRows(results.flatMap(({ rows, firstSeq, partitionSeqs }, i) => {
       const { model, keyValue: id } = reqs[i]!;
+      const { seq, pid } = patches.get(`${model}\0${id}`)!;
+      if (!rows.length && (pid ? partitionSeqs?.[pid] ?? 0 : firstSeq) >= seq) return [];
       const match = rows[0];
       if (rows.length !== 1 || !match || match.key.model !== model || match.key.id !== id ||
-          isRowDeleted(match.row) || !(match.row.updatedSeq >= patches.get(`${model}\0${id}`)!.seq)) {
+          isRowDeleted(match.row) || !(match.row.updatedSeq >= seq)) {
         throw new Error("missing or stale entering-row response");
       }
       return match;

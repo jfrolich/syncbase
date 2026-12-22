@@ -13,7 +13,7 @@ function target(env: Env, c: EngineConfig, pid: string): PartitionSequencerTarge
     commitBatch: entry => stub.commit(c, pid, [entry]),
     commitMultiUserBatch: entries => stub.commit(c, pid, entries),
     commitPartitionBatch: entries => stub.commit(c, pid, entries),
-    readDelta: (after, groups, options) => stub.delta(c, pid, after, groups, options?.limit),
+    readDelta: (after, groups, options) => stub.delta(c, pid, after, groups, options),
     readHotRows: (groups, model) => stub.hot(c, pid, groups, model),
     readTail: model => stub.tail(c, pid, model),
   };
@@ -102,8 +102,8 @@ export function reader(env: Env, c: EngineConfig, ids: string[], io: Metrics): S
     commitBatch: entry => commit(env, c, [entry]),
     readTail: (model, pids) => timed(io, "sequencer", single ? direct.tail(c, "", model) : router.readTail(model, pids)),
     readHotRows: (groups, model) => timed(io, "sequencer", single ? direct.hot(c, "", groups, model) : router.readHotRows(groups, model)),
-    readDelta: (after, groups, opts) => timed(io, "sequencer", single ? direct.delta(c, "", after, groups, opts?.limit) :
-      router.readDelta(after, groups, { limit: opts?.limit, partitionSeqs: Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])) })),
+    readDelta: (after, groups, opts) => timed(io, "sequencer", single ? direct.delta(c, "", after, groups, opts) :
+      router.readDelta(after, groups, { ...opts, partitionSeqs: Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])) })),
     async getMigrationStatus() {
       const list = await Promise.all(ids.map(pid => sequencer(env, c, pid).migration(c, pid)));
       const outdatedSegmentIds = list.flatMap(m => m.outdatedSegmentIds);

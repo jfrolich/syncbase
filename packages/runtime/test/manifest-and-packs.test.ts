@@ -1,6 +1,6 @@
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { describe, expect, test } from "bun:test";
-import type { CommittedEvent, RowKey, ServerBatch } from "@syncbase/client";
+import type { CommittedEvent, MutationOp, RowKey, ServerBatch } from "@syncbase/client";
 import { createInProcessHost, decodeRow, modelSubscriptionHash, subscriptionHash } from "@syncbase/client";
 import { emittingTransport, hostWasm, memoryOpfs } from "./host-helpers.ts";
 import { RustEngine, WorkspaceFanout, PartitionedWorkspaceSequencer, PartitionedEdgeSegmentReader, syncGroupPartitionResolver } from "../src/index.ts";
@@ -701,7 +701,7 @@ describe("authorized page prefixes", () => {
       const result = await edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
       if (req.indexName === "id" && req.keyValue === "x") {
         if (fail === "throw") throw Error("point read failed");
-        if (fail === "empty") return { ...result, rows: [] };
+        if (fail === "behind") return { ...result, rows: [], firstSeq: 3 };
         if (fail === "stale") result.rows[0]!.row.updatedSeq = 1;
       }
       return result;
@@ -718,7 +718,7 @@ describe("authorized page prefixes", () => {
       { op: "batch", model: "Issue", id: "x", ops: [patch("x", { teamId: "eng" }), patch("y", { title: "new" })] }]));
     expect(page.headSeq).toBe(5);
     await expect(repair({ headSeq: 5 })).rejects.toThrow("point read failed");
-    for (fail of ["empty", "stale"]) {
+    for (fail of ["behind", "stale"]) {
       await expect(repair({ headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
       expect(first.host.opfsHost!.workspaceCursor).toBe(3);
     }
@@ -741,6 +741,36 @@ describe("authorized page prefixes", () => {
     expect(decodeRow(replica.engine!.get("Issue", "y")!).fields.title?.value).toBe("new");
     expect(replica.engine!.get("Issue", "z")).toBeUndefined();
     reopened.host.dispose();
+  });
+
+  test("a row that enters a loaded slice and is gone again cannot block repair, and appears once it returns", async () => {
+    const partial = { models: { Issue: { ...schema.models.Issue!, loadStrategy: "partial" as const } } };
+    const gone: Record<string, MutationOp> = { evicted: patch("x", {}, ["team:b"]), deleted: { op: "delete", model: "Issue", id: "x" } };
+    for (const [how, leave] of Object.entries(gone)) for (const pageSize of [1, 100]) {
+      const store = new MemoryObjectStore();
+      const seq = v2Sequencer(store, bunSqlite(), { schema: partial, catchUpFactor: Infinity });
+      const edge = new EdgeSegmentReader(store, codec);
+      await seq.commitBatch(entry("seed", [put("x", { title: "base", teamId: "other" }, ["team:a"])]));
+      const { transport } = emittingTransport({ headSeq: 1 });
+      let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
+      transport.connect = async p => { repair = p.repair!; };
+      transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
+        ...opts, limit: pageSize, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
+      });
+      transport.fetchPartial = req => edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      const { host } = createInProcessHost({ schema: partial, wasm: hostWasm, dbName: `${how}-${pageSize}`, transport,
+        opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+      await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ["team:a"] });
+      await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
+      await seq.commitBatch(entry("move", [patch("x", { teamId: "eng" }), leave]));
+      await repair({ headSeq: 3 });
+      expect(host.opfsHost!.workspaceCursor).toBe(3);
+      expect(host.opfsHost!.engine!.get("Issue", "x")).toBeUndefined();
+      await seq.commitBatch(entry("back", [put("x", { title: "back", teamId: "eng" }, ["team:a"])]));
+      await repair({ headSeq: 4 });
+      expect(decodeRow(host.opfsHost!.engine!.get("Issue", "x")!).fields.title?.value).toBe("back");
+      host.dispose();
+    }
   });
 
   test("live disconnect, SQLite restart, mirror, partition and pack pages agree on secondary evictions", async () => {

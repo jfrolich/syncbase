@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { WorkspaceFanout, responseJson, type CommitBatchEntry, type HibernatableWebSocket, type RowEviction } from "@syncbase/cf";
-import { decodeWire, encodeWire, isSyncbaseBinary, type PartitionCursorMap } from "@syncbase/client";
+import { decodeWire, encodeWire, isSyncbaseBinary, type DeltaOptions } from "@syncbase/client";
 import type { Connection, ServerBatch } from "../shared/types.ts";
 import { check, found, id, permit } from "./http.ts";
 import { Records, shardNames, type EngineConfig, type Identity } from "./platform.ts";
@@ -93,7 +93,7 @@ export class FanoutDO extends DurableObject {
     }
     await this.get().broadcastDelta(batch, hashes, evictions);
   }
-  delta(after: number, groups: string[], opts: { limit?: number; partitionSeqs?: PartitionCursorMap }) {
+  delta(after: number, groups: string[], opts: DeltaOptions) {
     if (!this.fanout || !this.complete) return { hit: false };
     return this.fanout.readDelta(after, groups, opts);
   }

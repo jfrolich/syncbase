@@ -34,7 +34,7 @@ async function subscribe(headers = owner) {
   const ws = await open(headers);
   const ack = new Promise<unknown>(resolve => { ws.onmessage = e => resolve(JSON.parse(e.data)); });
   ws.send(JSON.stringify({ type: "subscribe", subscriptions: Object.keys(CONTROL_SCHEMA.models).map(modelSubscriptionHash), ackId: 5 }));
-  expect(await ack).toEqual({ type: "subscribed", ackId: 5 });
+  expect(await ack).toMatchObject({ type: "subscribed", ackId: 5 });
   return ws;
 }
 beforeAll(async () => {

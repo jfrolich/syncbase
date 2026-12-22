@@ -71,8 +71,12 @@ test("dashboard sync requires the project owner or a matching key and both scope
 test("preview uses saved groups and roles, including for writes, while admin sees all groups", async () => {
   expect(ids(await call(`${admin}/query`, spec))).toEqual(["blue", "public", "red"]);
   expect(ids(await call(`${member}/query`, { spec, asUserId: "", trusted: true }))).toEqual(["blue", "public"]);
-  expect((await call(`${member}/bootstrap?syncGroups=red`)).rows).toHaveLength(2);
+  expect((await call(`${member}/bootstrap?syncGroups=red`)).rows.map((r: { key: { id: string } }) => r.key.id)).toEqual(["public"]);
   expect((await call(`${member}/delta?lastSeq=0`)).events).toHaveLength(3);
+  // The mirror answers without `through`, the sequencer with it. Both must filter by slice and stop at the cut.
+  for (const through of ["", `&through=${JSON.stringify({ headSeq: 2 })}`]) {
+    expect(await call(`${member}/delta?lastSeq=0&subscriptions=1${through}`)).toMatchObject({ events: [], headSeq: through ? 2 : 4 });
+  }
   const result: ServerBatch = await call(`${member}/mutate`, mutations(patch, put("wrong", "red"), put("mine", "blue")));
   expect(result.events.map(e => e.op.id)).toEqual(["mine"]);
   expect(result.rejected.map(r => r.reason)).toEqual(["Forbidden: patch policy", "forbidden: user lacks sync group access to target sync groups"]);
@@ -105,7 +109,7 @@ test("same-origin sockets see new groups only as admin and reject preview writes
     const evicted = new Promise<unknown>(resolve => { b.onmessage = e => resolve(JSON.parse(e.data)); });
     const move = { ...patch, id: "public", syncGroups: ["red"] };
     a.send(JSON.stringify({ type: "mutate", ...mutations(move) }));
-    expect(await evicted).toMatchObject({ type: "evict", keys: [{ model: "Note", id: "public" }] });
+    expect(await evicted).toMatchObject({ type: "delta", batch: { events: [], evictedKeys: [{ model: "Note", id: "public" }] } });
     expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: "public" }]);
     const restored = next(b);
     a.send(JSON.stringify({ type: "mutate", ...mutations({ ...move, syncGroups: [] }) }));

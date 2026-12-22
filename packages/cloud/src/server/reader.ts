@@ -72,7 +72,7 @@ export class ReaderDO extends DurableObject {
             io,
             "fanout",
             shard.delta(after, groups, {
-              limit: opts?.limit,
+              ...opts,
               partitionSeqs: single
                 ? undefined
                 : Object.fromEntries(ids.map((pid) => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])),
