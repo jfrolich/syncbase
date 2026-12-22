@@ -554,8 +554,7 @@ export async function startSyncbaseServe(
       async stop() {
         if (closed) return;
         closed = true;
-        await standalone.drain();
-        standalone.close();
+        try { await standalone.drain(); } finally { standalone.close(); }
       },
     };
   }

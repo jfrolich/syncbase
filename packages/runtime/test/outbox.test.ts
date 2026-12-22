@@ -208,6 +208,22 @@ test("rate limit deferrals advance the lease without spending the failure budget
   expect(await list(seq)).toMatchObject([{ status: "dead", leaseEpoch: 4, attempts: 2 }]);
 });
 
+test("drain hands running jobs back even when the claim it waits for fails", async () => {
+  const sql = bunSqlite(), { handler, contexts } = hold();
+  let outage = false;
+  const seq = new WorkspaceSequencer({ ...base, sql, objectStore: new MemoryObjectStore(), outbox: { handlers: [handler] },
+    outboxHost: { changed() {}, async admit(run) { if (outage) { outage = false; throw new Error("outage"); } return run(); } } });
+  await seq.commitBatch(send("start", [emit("1")]));
+  await seq.outboxRunner.wake();
+  await seq.commitBatch(send("more", [emit("2")]));
+  outage = true;
+  const claim = seq.outboxRunner.wake().catch(String);
+  await seq.outboxRunner.drain();
+  expect(await claim).toContain("outage");
+  expect(contexts[0]!.signal.aborted).toBe(true);
+  expect(sql.exec<{ status: string }>("SELECT json_extract(json,'$.status') AS status FROM sb_outbox").toArray().map(j => j.status)).toEqual(["pending", "pending"]);
+});
+
 for (const reason of ["expiry", "drain", "error"]) test(`unsafe ${reason} can only reconcile, even under a safe deployment`, async () => {
   const sql = bunSqlite();
   const { handler } = hold({ replay: "unsafe" });

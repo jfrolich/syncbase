@@ -80,7 +80,10 @@ export class WorkMarker {
       if (this.source?.walBroken && !this.fenced) {
         this.stop();
         this.lost();
-      } else if (success && !this.inFlightAdmissions && !this.fenced) await this.refresh();
+      } else if (success && !this.inFlightAdmissions && !this.fenced) {
+        // The transaction is durable, and a stale marker only wakes too early: the work scan retries it.
+        await this.refresh().catch(() => {});
+      }
     }
   };
 

@@ -111,7 +111,7 @@ export class ScopedSyncRoom implements ScopedRoomClient {
   get acl() { return this.meta.acl; }
   get outboxRunner() { return this.sequencer.outboxRunner; }
   get deletionPending() { return this.meta.state !== "active" && !this.meta.sweepComplete; }
-  ensureInitialized() { return this.ready ??= this.initialize(); }
+  ensureInitialized() { return this.ready ??= this.initialize().catch(err => { this.ready = undefined; throw err; }); }
   private async initialize() {
     const marker = await this.store.get(this.marker);
     const saved = await this.state.load();
@@ -261,7 +261,6 @@ export class ScopedSyncRoom implements ScopedRoomClient {
     } finally { release(); }
   }
   async destroyScope(gracePeriodMs = 900_000) {
-    this.outboxRunner.stop();
     await this.ensureInitialized();
     return this.deletion ??= this.destroy(gracePeriodMs).catch(err => { this.deletion = undefined; throw err; });
   }
@@ -278,6 +277,8 @@ export class ScopedSyncRoom implements ScopedRoomClient {
         }
         await this.save({ state: "deleting", finalSeq: this.sequencer.manifest.headSeq, sweepAfterMs });
       }
+      // Only now: a scope whose deletion could not be saved is still active and keeps its jobs running.
+      this.outboxRunner.stop();
     } finally { release(); }
     const { finalSeq } = this.meta;
     const closedSockets = this.fanout.kickAllSockets(4410, "scope_deleted", { type: "scope_revoked", scopeKey: this.opts.scopeKey, reason: "scope_deleted" });

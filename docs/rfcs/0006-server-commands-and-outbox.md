@@ -385,7 +385,7 @@ else await ctx.storage.deleteAlarm();
 
 ### 4.3 Bun standalone and cluster (`@syncbase/node`, `@syncbase/cli`)
 
-- **Standalone startup recovery:** Enumerate local SQLite databases, read `(workspaceId, scopeKey)` from `sb_meta`, and schedule **every nonterminal job** (`pending` by `deliverAt`, `running` by `leaseExpiresAt` — including unexpired running leases left by a fast crash-restart! — and missing-handler backoff) without waiting for a client connection.
+- **Standalone startup recovery:** Enumerate local SQLite databases, read `(workspaceId, scopeKey)` from `sb_meta`, and schedule **every nonterminal job** (`pending` by `deliverAt`, `running` by `leaseExpiresAt` — including unexpired running leases left by a fast crash-restart! — and missing-handler backoff) without waiting for a client connection. A scope database that cannot be opened is reported through `onReport` and retried every 30 seconds; it does not stop the workspace or its other scopes.
 - **Cluster idle eviction:** `evictIdle` never evicts a source with active running handlers or imminent work; evicting a source with future scheduled/unexpired-lease work is permitted only after confirming its durable `_sb_work/` marker covers `nextWakeAt()`.
 - **Write-ahead conditional** **`_sb_work/`** **markers:**
   - *Write-ahead invariant:* Before any transaction commits work requiring an earlier wake than the source's currently durable `_sb_work/` marker, the owner must durably install/advance the marker with `{ epoch, rev, nextWakeAt }` (where `rev` is a monotonic nonce preventing identical-content ETags) via conditional `ObjectStoreLike` writes (`If-None-Match` / `If-Match`).
@@ -395,7 +395,7 @@ else await ctx.storage.deleteAlarm();
 
 ### 4.4 `destroyScope()` and operator APIs
 
-- `ScopedSyncRoom.destroyScope()` synchronously calls `outboxRunner.stop()` (aborting all in-isolate `AbortController`s), rejects any subsequent fenced write/ack with `LeaseLostError`, and deletes `sb_outbox` alongside the scope's storage prefix.
+- `ScopedSyncRoom.destroyScope()` saves the `deleting` state, then calls `outboxRunner.stop()` under the same commit lock (aborting all in-isolate `AbortController`s). If the save fails, the scope stays active and its jobs keep running. After the save it rejects any subsequent fenced write/ack with `LeaseLostError`, and deletes `sb_outbox` alongside the scope's storage prefix.
 - **Operator APIs** (gated by an explicit server/admin authorization hook, never exposed to ordinary workspace clients):
   - `listOutbox({ status?, topic?, lane?, limit?, cursor? })` returns full job diagnostics (`commitPosition`, `emitOrdinal`, `deliverAt`, `replay`, `leaseEpoch`, `attempts`, `restarts`, `interrupted`, `leaseExpiresAt`, `lastError`, `missingHandler`).
   - `replayDeadLetter(id, { mode: "reconcile" | "fresh" })` preserves the ID and all counters in `"reconcile"` mode and re-queues unsafe jobs with `interrupted = true`. `"fresh"` creates a new ID and resets `leaseEpoch`, `attempts` and `restarts`.

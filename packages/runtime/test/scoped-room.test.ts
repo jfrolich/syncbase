@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { PnCounterCrdtCodec } from "@syncbase/client";
 import { MemoryObjectStore, ScopedSyncRoom, createSyncbaseWorker, deleteScope, objectStoreAsR2Bucket, scopeStoragePrefix, scopeTombstoneKey, workspaceStoragePrefix } from "../src/index.ts";
+import { DoSqliteScopeStateStore, type ScopeMeta } from "../src/scope-state.ts";
 import { bunSqlite, del, entry, patch, put } from "./phase3-helpers.ts";
 import { acl, common, source } from "./scope-helpers.ts";
 
@@ -118,6 +119,35 @@ test("deletion fences a flush paused before manifest publication", async () => {
   expect((await removal).finalSeq).toBe(1);
   await room.finishDeletion();
   expect((await objectStore.list({ prefix: scopeStoragePrefix("org", source.scopeKey) })).objects).toBeEmpty();
+});
+
+test("a scope whose deletion cannot be saved stays active and keeps running its jobs", async () => {
+  const objectStore = new MemoryObjectStore();
+  let ran = 0;
+  const room = new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, sql: bunSqlite(), outboxHost: { changed() {} },
+    serverCommands: [{ name: "send", model: "Issue", execute: () => ({ mutations: [], outbox: [{ id: "1", topic: "mail", payload: {} }] }) }],
+    outbox: { handlers: [{ topic: "mail", async run() { ran++; return { kind: "ack" }; } }] },
+    stateStore: Object.assign(new DoSqliteScopeStateStore(bunSqlite()), { failing: true, async save(this: { failing: boolean }, meta: ScopeMeta) {
+      if (this.failing && meta.state === "deleting") throw new Error("disk full");
+    } }) });
+  await expect(room.destroyScope(0)).rejects.toThrow("disk full");
+  expect((await room.commitBatch(entry("send", [{ op: "command", name: "send", model: "Issue", id, payload: {} }]))).rejected).toBeEmpty();
+  await room.outboxRunner.wake();
+  expect(ran).toBe(1);
+  room.dispose();
+});
+
+test("a deletion begun before the outbox tables existed finishes after the upgrade", async () => {
+  const objectStore = new MemoryObjectStore(), sql = bunSqlite();
+  sql.exec("CREATE TABLE sb_wal (seq INTEGER PRIMARY KEY, json TEXT)");
+  sql.exec("INSERT INTO sb_wal VALUES (3, '{}')");
+  await new DoSqliteScopeStateStore(sql).save({ state: "deleting", epoch: 0, acl, projectedAclSeq: 1, finalSeq: 3, projectedSeq: 0,
+    searchDeleteAcked: false, sweepAfterMs: 0, sweepComplete: false });
+  const room = new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, sql });
+  await room.onAlarm();
+  expect(room.deletionPending).toBe(false);
+  expect(sql.count("sb_wal")).toBe(0);
+  room.dispose();
 });
 
 test("read-only rejections carry no cursor, and ACL changes close denied sockets", async () => {

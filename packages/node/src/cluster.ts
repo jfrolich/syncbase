@@ -1846,7 +1846,7 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
         const room = owned.room!;
         if (action.kind === "delete") {
           const { finalSeq } = await room.destroyScope(action.grace);
-          await owned.marker?.refresh();
+          await owned.marker?.refresh().catch(err => options.outbox?.onReport?.(err));
           await signalScope(local, owned.epoch, { scopeDeleted: true });
           await room.finishDeletion();
           return { finalSeq };

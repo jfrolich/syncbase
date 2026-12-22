@@ -481,14 +481,13 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     return room;
   }
   // Filenames are opaque. Only open a room when the database itself reports unfinished work.
-  for (const file of readdirSync(options.dataDir)) {
-    if (!/^[a-f0-9]{64}\.sqlite$/.test(file)) continue;
+  async function resumeScope(file: string) {
     const db = new Database(path.join(options.dataDir, file), { readonly: true });
     try {
       const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map(t => t.name));
-      if (!tables.has("sb_meta")) continue;
+      if (!tables.has("sb_meta")) return;
       const source = db.query<{ workspaceId: string; scopeKey: string | null }, []>("SELECT workspaceId, scopeKey FROM sb_meta").get();
-      if (source?.workspaceId !== options.workspaceId || !source.scopeKey) continue;
+      if (source?.workspaceId !== options.workspaceId || !source.scopeKey) return;
       const hasWork = tables.has("sb_outbox") && db.query("SELECT 1 FROM sb_outbox WHERE json_extract(json,'$.status') IN ('pending','running') LIMIT 1").get();
       const deleting = tables.has("sb_scope_meta") && db.query(`SELECT 1 FROM sb_scope_meta WHERE key='meta' AND json_extract(value,'$.state') != 'active'
         AND NOT coalesce(json_extract(value,'$.sweepComplete'), 0)`).get();
@@ -496,6 +495,17 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         await scopeRoom(source.scopeKey, { aclSeq: -1, syncGroups: [] }).ensureInitialized();
       }
     } finally { db.close(); }
+  }
+  /** One unreadable scope must not keep the workspace and its other scopes offline. */
+  async function recoverScope(file: string): Promise<void> {
+    if (closed) return;
+    try { await resumeScope(file); } catch (cause) {
+      (options.outbox?.onReport ?? console.error)(new Error(`could not resume scope database ${file}`, { cause }));
+      setTimeout(() => void recoverScope(file), 30_000).unref();
+    }
+  }
+  for (const file of readdirSync(options.dataDir)) {
+    if (/^[a-f0-9]{64}\.sqlite$/.test(file)) await recoverScope(file);
   }
   const searchOwners = new Map<string, Promise<WorkspaceSequencer>>();
   async function openSearchOwner(partitionId: string) {
@@ -700,7 +710,9 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       await ingestor.applyBatch(events);
     },
     async drain() {
-      await Promise.all([sequencer.outboxRunner.drain(), ...Array.from(rooms.values(), room => room.outboxRunner.drain())]);
+      const drained = await Promise.allSettled([sequencer, ...rooms.values()].map(source => source.outboxRunner.drain()));
+      const failed = drained.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
     },
     close() {
       closed = true;

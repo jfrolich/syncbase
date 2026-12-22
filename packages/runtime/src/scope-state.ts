@@ -60,7 +60,9 @@ export class DoSqliteScopeStateStore implements ScopeStateStore {
       .toArray().map(({ model, id, last_seq, deleted }) => ({ key: { model, id }, seq: last_seq, deleted: !!deleted }));
   }
   clear() {
-    for (const table of ["sb_wal", "sb_dedup", "sb_proj_dirty", "sb_outbox", "sb_receipts"]) this.sql.exec(`DELETE FROM ${table}`);
+    // A room whose deletion began on an earlier release never created the newer tables.
+    const tables = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sb_wal','sb_dedup','sb_proj_dirty','sb_outbox','sb_receipts')").toArray();
+    for (const { name } of tables) this.sql.exec(`DELETE FROM ${name}`);
   }
 }
 

@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineServerCommand, MemoryObjectStore, WorkspaceSequencer, ObjectEpochWalStore, type OutboxContext } from "@syncbase/runtime";
@@ -136,6 +136,53 @@ for (const failure of ["before marker", "after marker", "after WAL"]) test(`admi
   const jobs = (await open(2).outboxRunner.listOutbox()).jobs;
   expect(jobs.map(j => j.id)).toEqual(failure === "after WAL" ? ["later", "now"] : ["later"]);
   expect((await read()).nextWakeAt).toBe(failure === "before marker" ? tomorrow : 0);
+});
+
+test("a marker outage after a durable commit neither fails the commit nor hides its work", async () => {
+  const store = new PausableStore(new MemoryObjectStore());
+  const marker = new WorkMarker(store, prefix, { workspaceId: "org", epoch: 1 }, () => {});
+  const seq = new WorkspaceSequencer({ workspaceId: "org", schema, objectStore: store, serverCommands,
+    ownerEpoch: 1, walStore: new ObjectEpochWalStore(store, prefix), outbox: { handlers: [{ topic: "job", async run() { return { kind: "ack" }; } }] },
+    outboxHost: { manualStart: true, changed() {}, admit: marker.admit, beforeAppend: marker.beforeAppend } });
+  await seq.ensureInitialized();
+  await marker.open(seq);
+  await seq.commitBatch(start("later", tomorrow));
+  await seq.commitBatch(start("now", 0));
+  const put = store.put.bind(store);
+  store.put = async (path, ...rest) => { if (path === key) throw Error("outage"); return put(path, ...rest); };
+  await seq.outboxRunner.wake();
+  await until(() => !seq.outboxRunner.hasActiveOrDueWork(), "the ack");
+  const read = async () => {
+    const obj = await store.get(key);
+    return obj && obj !== "not-modified" && JSON.parse(await obj.text()).nextWakeAt;
+  };
+  expect(await read()).toBeLessThan(Date.now() + 60_001);
+  store.put = put;
+  await marker.refresh();
+  expect(await read()).toBe(tomorrow);
+});
+
+test("standalone drain settles every room, and one unreadable scope database cannot stop startup", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "sb-corrupt-")), reports: unknown[] = [];
+  const running = deferred(), scope = (key: string) => join(dataDir, `${new Bun.CryptoHasher("sha256").update(`scope:${key}`).digest("hex")}.sqlite`);
+  let recovered = 0;
+  const open = () => createStandaloneSyncbaseServer({ workspaceId: "org", dataDir, port: 0, schema: scoped, serverCommands, authenticate: () => null,
+    outbox: { onReport: err => reports.push(err), handlers: [{ topic: "job", async run() {
+      if (!recovered++) { running.resolve(); await new Promise(() => {}); }
+      return { kind: "ack" };
+    } }] } });
+  let server = await open();
+  try {
+    await server.scopeRoom("session:good", acl).commitBatch(start("start", 0));
+    await running.promise;
+    server.sequencer.outboxRunner.drain = async () => { throw new Error("disk full"); };
+    await expect(server.drain()).rejects.toThrow("disk full");
+    server.close();
+    writeFileSync(scope("session:bad"), "not a database");
+    server = await open();
+    await until(() => recovered === 2, "the healthy scope's job");
+    expect(reports.map(String)).toEqual([expect.stringContaining("could not resume scope database")]);
+  } finally { server.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
 test("idle refresh cannot overtake admission, conditional GC and a displaced owner cannot erase new work", async () => {

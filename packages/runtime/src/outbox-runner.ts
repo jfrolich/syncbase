@@ -269,15 +269,16 @@ export class OutboxRunner {
     clearTimeout(this.timer);
     // In-flight callbacks may leave `active` while the final claim finishes.
     const attempts = new Map(this.active);
-    await this.pumping;
-    for (const [token, attempt] of this.active) attempts.set(token, attempt);
-    if (attempts.size && !this.stopped) await this.source.transact({ stage: stage => {
-      for (const { job } of attempts.values()) {
-        const current = this.source.jobs.get(job.id);
-        if (current?.leaseToken === job.leaseToken) stage.changes.set(job.id, this.recover(current, true));
-      }
-    } });
-    this.stop();
+    try {
+      await this.pumping?.catch(() => {}); // Its `wake()` caller reports the error.
+      for (const [token, attempt] of this.active) attempts.set(token, attempt);
+      if (attempts.size && !this.stopped) await this.source.transact({ stage: stage => {
+        for (const { job } of attempts.values()) {
+          const current = this.source.jobs.get(job.id);
+          if (current?.leaseToken === job.leaseToken) stage.changes.set(job.id, this.recover(current, true));
+        }
+      } });
+    } finally { this.stop(); }
   }
 
   stop() {
