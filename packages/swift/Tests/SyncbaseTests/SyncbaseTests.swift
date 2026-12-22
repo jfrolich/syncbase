@@ -452,7 +452,7 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
-    func testImmutablePartitionAndSourceLocalEvictions() async throws {
+    func testClashingIdsAndSourceLocalEvictions() async throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
         let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
@@ -463,12 +463,13 @@ final class SyncbaseTests: XCTestCase {
             return ["headSeq": seq, "partitionId": pid, "events": [["seq": seq, "op": mutation]]]
         }
         try client.applyBatch(page("A", 4, "put"))
-        for op in ["patch", "put"] {
-            XCTAssertThrowsError(try client.applyBatch(page("B", 900, op))) { error in
-                XCTAssertTrue(String(describing: error).contains("immutable_partition_key"))
-            }
+        XCTAssertEqual(client.idClashes, [])
+        for (seq, op) in [(900, "patch"), (901, "put")] {
+            try client.applyBatch(page("B", seq, op))
+            XCTAssertEqual(client.get(Node.self, id: "a")?.y, 4)
         }
-        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 4)
+        XCTAssertEqual(client.partitionSeqs, ["A": 4, "B": 901])
+        XCTAssertEqual(client.idClashes, [SyncbaseIdClash(model: "CanvasNode", id: "a", shown: "A", hidden: "B")])
         var node = serverNode("a", y: 42, seq: 70)
         var row = try XCTUnwrap(node["row"] as? [String: Any])
         row["partition"] = "A"
@@ -483,6 +484,36 @@ final class SyncbaseTests: XCTestCase {
         try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 71, "B": 1001],
             "evictedKeys": [eviction("A", 71)]])
         XCTAssertNil(client.row("CanvasNode", "a"))
+    }
+
+    @MainActor
+    func testWritesNameTheirPartition() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me", partitionOf: { _, fields, _ in fields["boardId"]?.stringValue }))
+        var node = serverNode("held", y: 1, seq: 3)
+        var row = try XCTUnwrap(node["row"] as? [String: Any])
+        row["partition"] = "B"
+        node["row"] = row
+        // As a build that kept no partition with its rows stored it.
+        var bare = serverNode("bare", y: 1, seq: 4)
+        var bareRow = try XCTUnwrap(bare["row"] as? [String: Any])
+        var bareFields = try XCTUnwrap(bareRow["fields"] as? [String: Any])
+        bareFields["boardId"] = ["kind": "scalar", "seq": 4, "value": "D"]
+        bareRow["fields"] = bareFields
+        bare["row"] = bareRow
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node, bare]]), setHead: false)
+        try client.create("CanvasNode", id: "new", fields: ["boardId": .string("A"), "y": .int(1)], syncGroups: [])
+        try client.update("CanvasNode", id: "new", fields: ["y": .int(2)])
+        try client.update("CanvasNode", id: "held", fields: ["y": .int(3)])
+        try client.delete("CanvasNode", id: "far", partition: "C")
+        try client.update("CanvasNode", id: "bare", fields: ["y": .int(4)])
+        XCTAssertThrowsError(try client.delete("CanvasNode", id: "far2")) { error in
+            XCTAssertTrue(String(describing: error).contains("partition_required"))
+        }
+        let sent = try client.pendingMutations().map { ($0["op"] as? [String: Any])?["partition"] as? String }
+        XCTAssertEqual(sent, ["A", "A", "B", "C", "D"])
     }
 
     @MainActor

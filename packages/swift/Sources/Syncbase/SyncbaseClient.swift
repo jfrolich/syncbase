@@ -66,6 +66,10 @@ public struct SyncbaseClientConfig: Sendable {
     /// The lockfile's commands (`ir.commands` JSON): ones without a Swift
     /// handler run their declarative op, or queue for the server (`serverOnly`).
     public let commandsJSON: String?
+    /// The partition of a new row, by its model, fields and sync groups: set it when the server
+    /// splits the workspace by sync group, field or a custom rule, so writes must name theirs.
+    /// Edits take the partition of the row the replica holds.
+    public let partitionOf: (@Sendable (_ model: String, _ fields: [String: SyncbaseValue], _ syncGroups: [String]) -> String?)?
 
     /// `baseURL` is the server's root, under which it serves `sync/*` (a hosted
     /// example room: `https://examples.syncbase.org/canvas/r/<room>/`).
@@ -78,7 +82,8 @@ public struct SyncbaseClientConfig: Sendable {
         storageDirectory: URL? = nil,
         schemaVersion: UInt32 = 1,
         syncGroupTemplates: [String: [String]] = [:],
-        commandsJSON: String? = nil
+        commandsJSON: String? = nil,
+        partitionOf: (@Sendable (_ model: String, _ fields: [String: SyncbaseValue], _ syncGroups: [String]) -> String?)? = nil
     ) {
         self.baseURL = baseURL
         self.schemaJSON = schemaJSON
@@ -89,6 +94,7 @@ public struct SyncbaseClientConfig: Sendable {
         self.schemaVersion = schemaVersion
         self.syncGroupTemplates = syncGroupTemplates
         self.commandsJSON = commandsJSON
+        self.partitionOf = partitionOf
     }
 
     /// The schema, its version and the sync group templates from the app's
@@ -99,7 +105,8 @@ public struct SyncbaseClientConfig: Sendable {
         userId: String,
         token: String? = nil,
         syncGroups: [String] = [],
-        storageDirectory: URL? = nil
+        storageDirectory: URL? = nil,
+        partitionOf: (@Sendable (_ model: String, _ fields: [String: SyncbaseValue], _ syncGroups: [String]) -> String?)? = nil
     ) throws {
         let text = String(decoding: lockfile, as: UTF8.self)
         let lock = try parseJSON(text) as? [String: Any] ?? [:]
@@ -118,7 +125,8 @@ public struct SyncbaseClientConfig: Sendable {
             storageDirectory: storageDirectory,
             schemaVersion: (lock["schemaVersion"] as? NSNumber)?.uint32Value ?? 1,
             syncGroupTemplates: templates,
-            commandsJSON: try jsonString(ir["commands"] ?? [])
+            commandsJSON: try jsonString(ir["commands"] ?? []),
+            partitionOf: partitionOf
         )
     }
 }
@@ -185,6 +193,15 @@ public struct SyncbaseRejection: Hashable, Sendable {
     public let reason: String
 }
 
+/// One ID that live rows of two partitions share: IDs must be unique across the workspace. The
+/// replica shows the row of the partition whose name sorts first.
+public struct SyncbaseIdClash: Hashable, Sendable {
+    public let model: String
+    public let id: String
+    public let shown: String
+    public let hidden: String
+}
+
 /// A peer's presence on an awareness channel (cursor, selection, name).
 public struct SyncbaseAwarenessPeer: Identifiable, Hashable, Sendable {
     /// The peer's client (`clientId`).
@@ -246,6 +263,8 @@ public final class SyncbaseClient {
     public private(set) var pendingCount = 0
     /// Writes the server rejected, oldest first.
     public private(set) var rejections: [SyncbaseRejection] = []
+    /// IDs two partitions share, as met since this client opened (up to 100).
+    public private(set) var idClashes: [SyncbaseIdClash] = []
     /// The last sync error (cleared by the next successful sync).
     public private(set) var lastError: String?
     /// Peers on each awareness channel, by client id.
@@ -430,9 +449,21 @@ public final class SyncbaseClient {
         partitionSeqs = (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
         pendingCount = (try? pendingMutations().count) ?? pendingCount
         revision &+= 1
+        takeIdClashes()
         liveQueries.removeAll { $0.query == nil }
         for live in liveQueries {
             if let q = live.query, models.contains(q.model) { q.refresh(loaded: loaded) }
+        }
+    }
+
+    private func takeIdClashes() {
+        let found = (try? parseJSON(engine.takeIdClashes()) as? [[String: Any]]) ?? []
+        for clash in found where idClashes.count < 100 {
+            guard let key = clash["key"] as? [String: Any], let model = key["model"] as? String, let id = key["id"] as? String,
+                  let shown = clash["shown"] as? String, let hidden = clash["hidden"] as? String,
+                  !idClashes.contains(where: { $0.model == model && $0.id == id })
+            else { continue }
+            idClashes.append(SyncbaseIdClash(model: model, id: id, shown: shown, hidden: hidden))
         }
     }
 
@@ -940,15 +971,21 @@ public final class SyncbaseClient {
         return try write(["op": "put", "model": model, "id": id, "fields": fields.mapValues(\.jsonObject), "syncGroups": groups ?? []])
     }
 
-    /// Set some fields of a row (last writer wins per field).
+    /// Set some fields of a row (last writer wins per field). `partition`: where the row is, when
+    /// writes must name it (`SyncbaseClientConfig.partitionOf`) and the replica does not hold the row.
     @discardableResult
-    public func update(_ model: String, id: String, fields: [String: SyncbaseValue]) throws -> String {
-        try write(["op": "patch", "model": model, "id": id, "fields": fields.mapValues(\.jsonObject)])
+    public func update(_ model: String, id: String, fields: [String: SyncbaseValue], partition: String? = nil) throws -> String {
+        try write(Self.at(partition, ["op": "patch", "model": model, "id": id, "fields": fields.mapValues(\.jsonObject)]))
     }
 
     @discardableResult
-    public func delete(_ model: String, id: String) throws -> String {
-        try write(["op": "delete", "model": model, "id": id])
+    public func delete(_ model: String, id: String, partition: String? = nil) throws -> String {
+        try write(Self.at(partition, ["op": "delete", "model": model, "id": id]))
+    }
+
+    private static func at(_ partition: String?, _ op: [String: Any]) -> [String: Any] {
+        guard let partition else { return op }
+        return op.merging(["partition": partition]) { $1 }
     }
 
     /// Add `by` (negative subtracts) to a `pn_counter` field, counted for
@@ -973,13 +1010,33 @@ public final class SyncbaseClient {
         for child in op["ops"] as? [[String: Any]] ?? [] { try validateGroups(in: child) }
     }
 
+    /// A client `MutationOp` as the engine takes it, with what finds its partition when it must name one.
+    private func engineOp(_ op: [String: Any]) throws -> String {
+        var op = op
+        if let partitionOf = config.partitionOf {
+            var route: [String: Any] = [:]
+            route["partition"] = op["partition"]
+            let model = op["model"] as? String ?? "", id = op["id"] as? String ?? ""
+            if op["op"] as? String == "put" {
+                let fields = (op["fields"] as? [String: Any] ?? [:]).mapValues(SyncbaseValue.init(json:))
+                route["dataPartition"] = partitionOf(model, fields, op["syncGroups"] as? [String] ?? [])
+            } else if let raw = try engine.get(model: model, id: id), let held = try parseJSON(raw) as? [String: Any],
+                      held["partition"] as? String == nil {
+                // A row stored by a build that kept no partition with it.
+                route["dataPartition"] = partitionOf(model, row(model, id)?.fields ?? [:], held["sync_groups"] as? [String] ?? [])
+            }
+            op["route"] = route
+        }
+        return try engineOpFromClient(opJson: try jsonString(op))
+    }
+
     /// Apply a client `MutationOp` (the web client's shape, plain values) and
     /// send it. Returns its `clientEventId`.
     @discardableResult
     public func write(_ op: [String: Any]) throws -> String {
         try Self.validateGroups(in: op)
         let cid = "\(clientId):\(UUID().uuidString.lowercased())"
-        let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOpFromClient(opJson: try jsonString(op)))
+        let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOp(op))
         let affected = (try? parseJSON(res) as? [String: Any])?["affected"] as? [Any] ?? []
         changed(Self.affectedModels((try? jsonString(affected)) ?? "[]"))
         // The server sends a connection only the events it subscribes to, its own included: a
@@ -995,7 +1052,7 @@ public final class SyncbaseClient {
         return cid
     }
 
-    private func pendingMutations() throws -> [[String: Any]] {
+    func pendingMutations() throws -> [[String: Any]] {
         try parseJSON(try clientMutationsFromEngine(pendingJson: try engine.pendingMutationsJson())) as? [[String: Any]] ?? []
     }
 
@@ -1196,10 +1253,10 @@ public final class SyncbaseClient {
 
     /// Apply a client `MutationOp` (as `write` takes) to a named overlay only.
     /// Write an app command: its Swift handler (or declarative op) applies it
-    /// at once, and the server's run of the JS `apply` settles it.
+    /// at once, and the server's run of the JS `apply` settles it. `partition`: as in `update`.
     @discardableResult
-    public func runCommand(_ name: String, model: String, id: String, payload: SyncbaseValue) throws -> String {
-        try write(Self.commandOp(name, model: model, id: id, payload: payload))
+    public func runCommand(_ name: String, model: String, id: String, payload: SyncbaseValue, partition: String? = nil) throws -> String {
+        try write(Self.at(partition, Self.commandOp(name, model: model, id: id, payload: payload)))
     }
 
     /// `runCommand` in a named overlay: staged there until `promoteOverlay` sends it.
@@ -1215,7 +1272,7 @@ public final class SyncbaseClient {
     @discardableResult
     public func write(_ op: [String: Any], inOverlay name: String) throws -> String {
         try Self.validateGroups(in: op)
-        return try mutateInOverlay(name: name, opJSON: try engineOpFromClient(opJson: try jsonString(op)))
+        return try mutateInOverlay(name: name, opJSON: try engineOp(op))
     }
 
     /// Run a query against a named overlay (its writes over the replica), as `rows` does.
