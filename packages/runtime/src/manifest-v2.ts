@@ -31,6 +31,8 @@ export interface ManifestV2 {
   formatVersion: 3 | 4;
   flushedCommitPosition?: number;
   txStateSnapshotKey?: string;
+  /** `flushedSeq` when the source moved to v4: commands up to it are known by `__sb_dedup`, not by receipts. */
+  receiptsFrom?: number;
   /** Monotonic owner epoch (0 on Durable Objects unless migrating between hosts). */
   epoch: number;
   /**
@@ -328,7 +330,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
   }
   return {
     formatVersion: raw.formatVersion,
-    ...(raw.formatVersion === 4 && { flushedCommitPosition: raw.flushedCommitPosition, txStateSnapshotKey: raw.txStateSnapshotKey }),
+    ...(raw.formatVersion === 4 && { flushedCommitPosition: raw.flushedCommitPosition, txStateSnapshotKey: raw.txStateSnapshotKey, receiptsFrom: raw.receiptsFrom ?? 0 }),
     epoch: raw.epoch ?? 0,
     compactorEpoch: raw.compactorEpoch ?? 0,
     flushedSeq: raw.flushedSeq ?? 0,
@@ -347,7 +349,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
 export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
     formatVersion: manifest.formatVersion,
-    ...(manifest.formatVersion === 4 && { flushedCommitPosition: manifest.flushedCommitPosition, txStateSnapshotKey: manifest.txStateSnapshotKey }),
+    ...(manifest.formatVersion === 4 && { flushedCommitPosition: manifest.flushedCommitPosition, txStateSnapshotKey: manifest.txStateSnapshotKey, receiptsFrom: manifest.receiptsFrom ?? 0 }),
     epoch: manifest.epoch,
     compactorEpoch: manifest.compactorEpoch,
     flushedSeq: manifest.flushedSeq,

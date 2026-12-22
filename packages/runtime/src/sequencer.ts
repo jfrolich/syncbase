@@ -16,7 +16,7 @@ import {
 import { RustEngine } from "./rust-engine.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
 import { OutboxRunner, type OutboxHost, type OutboxTransaction } from "./outbox-runner.ts";
-import { encodeTuple, fingerprint, LeaseLostError, OutboxStage, type OutboxOptions, type OutboxWalOp,
+import { encodeTuple, expiredReceipts, fingerprint, LeaseLostError, OutboxStage, type OutboxOptions, type OutboxWalOp, type ReceiptRetention,
   type StoredJob, type WorkspaceCommand } from "./outbox.ts";
 import { fullTextLength } from "./row-merge.ts";
 import {
@@ -160,7 +160,7 @@ export interface WorkspaceMigrationStatus {
   needsBackfill: boolean;
 }
 
-export interface WorkspaceSequencerOptions {
+export interface WorkspaceSequencerOptions extends ReceiptRetention {
   storagePrefix?: string;
   onDurableEvents?(events: CommittedEvent[]): void;
   scopeKey?: string;
@@ -255,6 +255,7 @@ export interface WorkspaceSequencerOptions {
   serverCommands?: ServerCommandDefinition<any>[];
   outbox?: OutboxOptions;
   outboxHost?: OutboxHost;
+  /** Keep receipts for commands even without server commands or an outbox. */
   durableReceipts?: boolean;
   policies?: CommitPipelineContext["policies"];
   resolvePartition?: CommitPipelineContext["resolvePartition"];
@@ -456,7 +457,10 @@ export class WorkspaceSequencer {
   private readonly _preImages = new Map<string, Array<{ seq: number; inTail: boolean; row: RowState | null }>>();
   private _nextBatchNum = 1;
   private _commitPosition = 0;
+  /** In commit order. */
   private readonly _receipts = new Map<string, CommandReceipt>();
+  /** Commands up to this seq left only a dedup entry (null: the source keeps no receipts yet). */
+  private _receiptsFrom: number | null = null;
   private readonly _jobs = new Map<string, StoredJob>();
   readonly outboxRunner: OutboxRunner;
   private _outboxDirtyGen = 0;
@@ -467,7 +471,8 @@ export class WorkspaceSequencer {
   private get receiptsDirty() { return this._receiptGen !== this._flushedReceiptGen; }
   get commitPosition() { return this._commitPosition; }
   private get usesReceipts() {
-    return !!(this.options.outbox || this.options.serverCommands?.length || this.options.durableReceipts || this._root?.formatVersion === 4);
+    return !!(this.options.outbox || this.options.serverCommands?.length || this.options.durableReceipts ||
+      this._receiptsFrom !== null || this._root?.formatVersion === 4);
   }
   /** Set once an append failed or was fenced: memory is ahead of the WAL and nothing more is accepted. */
   private _walBroken: unknown = null;
@@ -724,6 +729,12 @@ export class WorkspaceSequencer {
     return this._rowSource.hasClientEventIds(ids);
   }
 
+  private async committedBeforeReceipts(id: string): Promise<boolean> {
+    if (!this._receiptsFrom) return false;
+    const seq = this._dedup.get(id) ?? await this._rowSource?.lookupClientEventSeq(id);
+    return seq != null && seq <= this._receiptsFrom;
+  }
+
   /** Rows currently merged into the in-memory engine from segments. */
   get loadedRowCount(): number {
     return this._loadedKeys.size;
@@ -963,7 +974,8 @@ export class WorkspaceSequencer {
       }
       // The segment list comes from the object store, before anything reads it.
       await this.restoreRootFromStore();
-      this._commitPosition = this._walStore.openSource(this.workspaceId, this.options.scopeKey, this._manifest.headSeq);
+      ({ commitPosition: this._commitPosition, receiptsFrom: this._receiptsFrom } =
+        this._walStore.openSource(this.workspaceId, this.options.scopeKey, this._manifest.headSeq, this.usesReceipts));
       for (const receipt of this._walStore.readReceipts()) this._receipts.set(receipt.key, receipt);
       for (const job of this._walStore.readOutbox()) this.setOutboxJob(job);
 
@@ -1014,6 +1026,7 @@ export class WorkspaceSequencer {
     const flushedSeq = root.flushedSeq;
     if (this.usesReceipts && this._speculativeRelay) throw new Error("speculativeRelay is incompatible with v4");
     this._commitPosition = root.flushedCommitPosition ?? flushedSeq;
+    this._receiptsFrom = root.receiptsFrom ?? null;
     this._receipts.clear();
     this._jobs.clear();
     this._flushedOutboxGen = this._outboxDirtyGen;
@@ -1088,11 +1101,14 @@ export class WorkspaceSequencer {
       // The last legacy tail must be consolidated and trimmed under v3 semantics.
       await this.withManifestLock(() => this.swapRoot(current => {
         if (migrate && current.formatVersion === 3) {
-          return { ...current, epoch, formatVersion: 4, flushedCommitPosition: current.flushedSeq };
+          return { ...current, epoch, formatVersion: 4, flushedCommitPosition: current.flushedSeq, receiptsFrom: current.flushedSeq };
         }
         return current.epoch >= epoch ? null : { ...current, epoch };
       }));
-      if (migrate) this._commitPosition = this._root!.flushedCommitPosition!;
+      if (migrate) {
+        this._commitPosition = this._root!.flushedCommitPosition!;
+        this._receiptsFrom = this._root!.receiptsFrom!;
+      }
     }
   }
 
@@ -1583,8 +1599,7 @@ export class WorkspaceSequencer {
     if (prior) {
       if (prior.fingerprint !== receipt!.fingerprint) throw new Error("receipt_conflict");
       const replay = await planTransaction(ctx, [], position, this._receipts, false);
-      replay.replayHead = prior.outcome.domainSeq;
-      if (!prior.outcome.accepted) replay.rejected.push({ clientEventId: prior.key, reason: prior.outcome.reason! });
+      replay.replayHead = prior.domainSeq;
       return replay;
     }
     tx?.verify?.();
@@ -1620,16 +1635,21 @@ export class WorkspaceSequencer {
           if (rows.length) await scratch.hydrateRows(rows);
         },
         hasClientEventIds: ids => this.hasClientEventIds(ids.filter(id => !seen.has(id))),
+        committedBeforeReceipts: id => this.committedBeforeReceipts(id),
         applyEvent: ev => apply([ev]), applyEvents: apply,
         recordCommitted: (ev, ids) => { head = ev.seq; for (const id of ids) seen.add(id); },
       } }, entries, position, this._receipts, this.usesReceipts && !tx);
       if (tx && plan.rejected.length) {
         plan.events.length = 0;
-        head = this._manifest.headSeq;
-      } else if (stage.abortLanes.size) plan.abort = this.outboxRunner.capture(stage.abortLanes);
-      if (receipt) plan.receipts.push({ ...receipt, commitPosition: position,
-        outcome: { accepted: !plan.rejected.length, reason: plan.rejected[0]?.reason, domainSeq: head } });
-      if (!tx || !plan.rejected.length) plan.outboxOps = stage.finish(this._receipts, plan.receipts);
+        return plan;
+      }
+      if (stage.abortLanes.size) plan.abort = this.outboxRunner.capture(stage.abortLanes);
+      if (receipt) plan.receipts.push({ ...receipt, commitPosition: position, domainSeq: head, createdAt: Date.now() });
+      plan.outboxOps = stage.finish(this._receipts, plan.receipts);
+      if (plan.receipts.length) {
+        const receiptKeys = expiredReceipts([...this._receipts.values(), ...plan.receipts], this.options);
+        if (receiptKeys.length) plan.outboxOps.push({ receiptKeys });
+      }
       if (this.options.outboxHost?.beforeAppend && plan.outboxOps.length) {
         let at = Infinity;
         // A settlement can unblock a previously admitted lane successor without changing its record.
@@ -1656,7 +1676,7 @@ export class WorkspaceSequencer {
     for (const op of ops) {
       if ("job" in op) this.setOutboxJob(op.job);
       else {
-        this._jobs.delete(op.prune);
+        if (op.prune) this._jobs.delete(op.prune);
         for (const key of op.receiptKeys) this._receipts.delete(key);
       }
     }

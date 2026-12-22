@@ -125,7 +125,7 @@ Every source maintains **two explicit, independent clocks**:
 | Clock | Advances on | Used by |
 | --- | --- | --- |
 | `domainSeq` | Domain events only (`put`, `patch`, `delete`, `crdt*`, `batch`) | Client cursors, `hello_ack`, delta packs, L0 `.sbseg` segments, RFC 0005 search projections (`projectedSeq === durableSeq`) |
-| `commitPosition` | **Every** durable source transaction (domain-only, receipt-only, domain + outbox, or outbox-only) | Contiguous WAL recovery & dedup, manifest cut, private receipt/outbox snapshots, takeover sealing, follower bundle trimming & GC |
+| `commitPosition` | **Every** durable source transaction (domain-only, receipt-only for an accepted command without domain events, domain + outbox, or outbox-only) | Contiguous WAL recovery & dedup, manifest cut, private receipt/outbox snapshots, takeover sealing, follower bundle trimming & GC |
 
 ### SQLite storage (Cloudflare DOs and Bun standalone)
 
@@ -179,7 +179,7 @@ Rules:
 
 ### 2.3 Durable command receipts and caller-qualified routing
 
-- Every committed client or trusted command with a receipt key stores a durable `CommandReceipt` in `sb_receipts` (and `txstate` snapshots on external WAL) inside the same transaction as its domain/outbox writes:
+- Every accepted client or trusted command with a receipt key stores a durable `CommandReceipt` in `sb_receipts` (and `txstate` snapshots on external WAL) inside the same transaction as its domain/outbox writes:
 
 ```ts
 interface CommandReceipt {
@@ -188,11 +188,16 @@ interface CommandReceipt {
   /** SHA-256 fingerprint of normalized logical request (command/op, target, payload — excluding ephemeral leaseToken). */
   fingerprint: string;
   commitPosition: number;
-  outcome: { accepted: boolean; reason?: string; domainSeq: number };
+  domainSeq: number;
+  createdAt: number;
+  jobId?: string; // set for job-bound commits, pruned with the job
 }
 ```
 
-- **Retry rules:** Re-submitting an existing `key` with the **same** **`fingerprint`** returns the original `outcome` idempotently. Re-submitting an existing `key` with a **different** **`fingerprint`** fails explicitly with `receipt_conflict`.
+- **Retry rules:** Re-submitting an existing `key` with the **same** **`fingerprint`** acknowledges the original commit idempotently. Re-submitting an existing `key` with a **different** **`fingerprint`** fails explicitly with `receipt_conflict`.
+- **Rejections leave no receipt.** A rejected command, job-bound commit or projection changed nothing durable, so a retry validates again. Storing rejections would make rate limits, a full backlog and row state that later changes permanent.
+- **Retention:** Receipts without a `jobId` are kept for `receiptRetentionMs` (default 7 days) and at most `maxRetainedReceipts` (default 10,000) per source. A transaction that adds a receipt prunes the expired ones in the same WAL record. A retry after that runs as a new command.
+- **Commands from before receipts:** The source records its head as `receiptsFrom` (`sb_meta`, v4 manifest) when it first keeps receipts, and keeps them from then on. Without a receipt, an ID whose dedup entry is at or below `receiptsFrom` is acknowledged. Later dedup entries belong to plain writes and prove nothing about a command.
 - **Originator routing (fixing multi-caller collisions):** `WorkspaceFanout.pumpWriteQueue` and `routeBatchResults` route replies using an **internal server-generated request correlation ID** per submission (never a bare `Map<clientEventId, WebSocket>`), and always send an explicit durable receipt (`ackedClientEventIds`, with `headSeq: 0` when not carried by a visible domain event) directly to the originator regardless of group visibility, subscription visibility, or zero-domain-event commands.
 
 ### 2.4 Server commands (`defineCommand` / `defineServerCommand`) and write policies
@@ -204,7 +209,7 @@ interface CommandReceipt {
   - `execute(ctx)` runs inside the isolated transaction view with `workspaceId`, `partitionId?`, `scopeKey?`, `scopeId?`, `nowMs`, `userId`, `userSyncGroups`, `trusted`, `model`, `id`, `current`, `payload`, `getRow(model, id)`, and `reject(reason)`. `ctx.getRow()` is a trusted source-local read; the server command author owns authorization of any data derived from rows outside `ctx.userSyncGroups`. No external network I/O is permitted inside `execute`.
   - Expansions must produce primitive ops only (reject nested `batch`/`command`), do not inherit untrusted caller `syncGroups` hints on related rows, stamp the scope ACL on every primitive inside a `ScopedSyncRoom`, and validate every primitive post-migration and post-`beforeWrite`.
   - Client commands must produce at least one mutation or outbox emit; trusted commands paired with an outbox ack may return `{ mutations: [] }`.
-- `ModelWritePolicy` (`serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`, plus `beforeWrite`) governs direct client writes; authorized server expansions and trusted writes bypass client policies, never tombstone or scope/partition boundaries.
+- `ModelWritePolicy` (`serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand`, plus `beforeWrite`) governs direct client writes. Neither a hook nor a shared command may assign a sync group the caller lacks (`2e20342` let hooks do so); server commands may. Authorized server expansions and trusted writes bypass client policies, never tombstone or scope/partition boundaries.
 
 ---
 
@@ -258,7 +263,7 @@ interface OutboxJob<Payload = unknown> {
 Invariants:
 
 - **Strict idempotent emit:** Re-emitting an existing `id` with the **identical** `(topic, version, payload)` is an idempotent no-op; re-emitting an existing `id` with a **conflicting** `(topic, version, payload)` fails explicitly with `outbox_id_conflict` (never silently discarding a different job).
-- **Aligned idempotency horizon:** Obligation IDs are intended to be immutable and never reused for the lifetime of a source. Bounded retention (`outboxDoneRetentionMs`, default 24h, and `maxRetainedDoneIds`, default 10,000) trims `"done"` IDs and their corresponding terminal receipts **together on the same** **`commitPosition`** **boundary** so a pruned done ID can never collide with a still-present receipt (and vice versa).
+- **Aligned idempotency horizon:** Obligation IDs are intended to be immutable and never reused for the lifetime of a source. Bounded retention (`outboxDoneRetentionMs`, default 24h, and `maxRetainedDoneIds`, default 10,000) trims `"done"` IDs and their corresponding job receipts **together on the same** **`commitPosition`** **boundary** so a pruned done ID can never collide with a still-present receipt (and vice versa).
 - **Earliest-due serial lanes:** Total scheduling order is `(deliverAt, commitPosition, emitOrdinal)`. Within a `lane`, at most one unexpired `"running"` job executes at a time; recovery reclaims expired running leases before admitting successors; delayed retries or missing-handler jobs yield to other due ready jobs rather than permanently wedging the lane. Jobs without `lane` run concurrently.
 - **Size guardrails:** Enforce configurable caps on payload bytes (`maxOutboxPayloadBytes`, default 64 KiB), truncated `lastError` bytes (default 2 KiB), and active/dead-letter snapshot bytes (`maxOutboxSnapshotBytes`, default 4 MiB). A command whose outbox emits would exceed the backlog/snapshot cap fails atomically in Stage 2 rather than silently dropping obligations.
 - The snapshot budget reserves the maximum serialized width of all three counters, including `leaseEpoch`. A lower cap on reopen allows existing jobs to drain without increasing their prior total reservation. New emits must fit the new cap. After a failed claim the runner waits at least one second before retrying.
@@ -294,7 +299,7 @@ Handlers receive a **job-bound** **`OutboxContext`** — never an unfenced syste
 - `ctx.stream(model, id, field, value, expectedBaseSeq?)` sends a scoped preview as defined in section 1.5.
 - `ctx.commit({ operationId, mutations?, command? })` — intermediate fenced domain commit (requires explicit stable `operationId` for repeatable commits; does not ack the job).
 - `ctx.commitAndAck({ operationId?, mutations?, command? })` — atomic domain write + optional next-outbox emit + job ack. Defaults `operationId` to a deterministic terminal key bound to the immutable job ID; throws on `rejected.length > 0` or `LeaseLostError`.
-  - **Receipt-before-lease replay rule:** Logical receipt lookup by `encodeTuple(["outbox", job.id, operationId])` (fingerprint excludes ephemeral `leaseToken`) runs under `lockCommits()` before failing an expired/completed lease. A lost-response retry with matching fingerprint returns the recorded outcome idempotently; a conflicting fingerprint returns `receipt_conflict`; an uncommitted operation with a stale lease throws `LeaseLostError`.
+  - **Receipt-before-lease replay rule:** Logical receipt lookup by `encodeTuple(["outbox", job.id, operationId])` (fingerprint excludes ephemeral `leaseToken`) runs under `lockCommits()` before failing an expired/completed lease. A lost-response retry with matching fingerprint returns the recorded commit idempotently; a conflicting fingerprint returns `receipt_conflict`; an uncommitted operation with a stale lease throws `LeaseLostError`.
 - `ctx.heartbeat()` — fenced lease extension (`leaseExpiresAt = now + leaseMs`).
 - `ctx.ack()`, `ctx.nack({ deliverAt?, error?, countAttempt? })`, `ctx.deadLetter(error)` are explicit fenced transitions. Only a counted nack increments `attempts`. The job becomes a dead letter when that count reaches `maxAttempts`. Backoff doubles with each prior counted failure up to `backoffMaxMs`. A nack with `countAttempt: false`, an ambiguous handoff to `onInterrupted`, graceful drain and lease expiry all leave the failure budget and backoff unchanged.
 - `ctx.workspace.commitCommand({ idempotencyKey, name, id, payload })` — (on scoped rooms) submits to Workspace Core using canonical tuple-encoded receipt key `encodeTuple(["scope-proj", workspaceId, scopeKey, idempotencyKey])` and throws if `rejected.length > 0`.

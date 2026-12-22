@@ -45,6 +45,7 @@ import {
   type ObjectStoreListResult,
   type ObjectStorePutOptions,
   type R2BucketLike,
+  type ReceiptRetention,
   type R2GetOptionsLike,
   type SqlStorageLike,
   type SyncbaseMetricEvent,
@@ -332,7 +333,7 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
   }
 }
 
-export interface StandaloneServerOptions {
+export interface StandaloneServerOptions extends ReceiptRetention {
   outbox?: import("@syncbase/runtime").OutboxOptions;
   http?: import("@syncbase/runtime").SyncbaseApp["http"];
   durableReceipts?: boolean;
@@ -399,7 +400,8 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
 
   let fanout!: WorkspaceFanout;
   const versions = { schemaVersion: options.schemaVersion, minClientSchemaVersion: options.minClientSchemaVersion,
-    migrations: options.migrations, durableReceipts: options.durableReceipts };
+    migrations: options.migrations, durableReceipts: options.durableReceipts,
+    receiptRetentionMs: options.receiptRetentionMs, maxRetainedReceipts: options.maxRetainedReceipts };
   let closed = false;
   // Adoption can fail after SQLite commits. Retire the failed owner and its
   // sockets, then restore from the same database without waiting for traffic.

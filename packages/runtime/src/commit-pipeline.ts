@@ -102,6 +102,8 @@ export interface CommitView {
   getRawRow(model: string, id: string): RowState | null;
   /** Load rows that are not in memory yet. Return nothing when there is nothing to load. */
   prefetchRows?(keys: RowKey[]): Promise<void> | void;
+  /** Whether `id` committed before the source kept receipts, when its dedup entry is its only proof. */
+  committedBeforeReceipts?(id: string): boolean | Promise<boolean>;
   /** True when every id was already committed (a client retry). */
   hasClientEventIds(ids: string[]): boolean | Promise<boolean>;
   /** Apply one committed event with per-field LWW. */
@@ -255,8 +257,11 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
         const receipt = staged.get(key) ?? prior.get(key);
         if (receipt) {
           if (receipt.fingerprint !== hash) plan.rejected.push({ clientEventId: id, reason: "receipt_conflict" });
-          else if (receipt.outcome.accepted) plan.ackedClientEventIds.push(id);
-          else plan.rejected.push({ clientEventId: id, reason: receipt.outcome.reason! });
+          else plan.ackedClientEventIds.push(id);
+          continue;
+        }
+        if (await ctx.view.committedBeforeReceipts?.(id)) {
+          plan.ackedClientEventIds.push(id);
           continue;
         }
       }
@@ -266,9 +271,10 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       if (hash) {
         const failure = part.rejected[0];
         if (failure) failure.clientEventId = id;
-        else plan.ackedClientEventIds.push(id);
-        staged.set(key, { key, fingerprint: hash, commitPosition: position,
-          outcome: { accepted: !failure, reason: failure?.reason, domainSeq: ctx.view.headSeq() } });
+        else {
+          plan.ackedClientEventIds.push(id);
+          staged.set(key, { key, fingerprint: hash, commitPosition: position, domainSeq: ctx.view.headSeq(), createdAt: Date.now() });
+        }
       }
       plan.events.push(...part.events);
       plan.rejected.push(...part.rejected);
@@ -543,7 +549,8 @@ export async function planCommit(
       }
 
       // Default authorization check #2: user cannot create rows in, or move rows into,
-      // syncGroups they do not belong to (unless explicitly rewritten by a beforeWrite hook).
+      // syncGroups they do not belong to. The final check below holds `beforeWrite` and shared
+      // commands to the same rule; only a server command or a trusted write may assign others.
       const requestedTargetGroups = extractOpSyncGroups(opToApply);
       if (
         rowAuth && requestedTargetGroups.length > 0 &&
@@ -726,8 +733,11 @@ export async function planCommit(
           invalid = ctx.claimPartition && !ctx.trusted ? "immutable_partition_key" : "cross-partition write";
         }
         if (!scoped && prefixes?.length && op.syncGroups?.some(g => !prefixes.some(p => g.startsWith(p)))) invalid = "forbidden: invalid group prefix";
-        if (rowAuth && !server && ((row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) ||
-          op.syncGroups?.some(g => !allowedGroups.has(g)))) invalid = "forbidden: unauthorized inner row";
+        if (rowAuth && !server) {
+          const foreign = op.syncGroups?.find(g => !allowedGroups.has(g));
+          if (row?.syncGroups.length && !row.syncGroups.some(g => allowedGroups.has(g))) invalid = "forbidden: unauthorized inner row";
+          else if (foreign !== undefined) invalid = `forbidden: cannot assign sync group '${foreign}': the caller is not in it (use a server command)`;
+        }
         if (op.op === "delete" || op.op === "put") deleted.set(key, op.op === "delete");
         else if ((deleted.get(key) ?? (row && isRowDeleted(row)))) invalid = "conflict: cannot patch or update a deleted row";
         if (invalid) break;

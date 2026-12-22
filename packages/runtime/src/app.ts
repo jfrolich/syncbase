@@ -5,7 +5,7 @@ import type { WorkspaceSequencerOptions } from "./sequencer.ts";
 import type { AuthenticatedUser } from "./worker.ts";
 
 export interface SyncbaseApp extends Pick<WorkspaceSequencerOptions,
-  "commands" | "serverCommands" | "policies" | "beforeWrite" | "crdtCompactors" | "durableReceipts" |
+  "commands" | "serverCommands" | "policies" | "beforeWrite" | "crdtCompactors" | "durableReceipts" | "receiptRetentionMs" | "maxRetainedReceipts" |
   "schemaVersion" | "minClientSchemaVersion" | "migrations" | "outbox"> {
   models?: ModelClass[];
   schema?: SchemaDescriptor;

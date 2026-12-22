@@ -109,6 +109,7 @@ import {
   walJsonParse,
   walJsonStringify,
   workspaceStoragePrefix,
+  type ReceiptRetention,
 } from "@syncbase/runtime";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { CompactionWorker, type CompactionWorkerConfig } from "./compaction-worker.ts";
@@ -237,7 +238,7 @@ export const CLUSTER_OWNER_HEADER = "x-syncbase-owner";
 
 export type ClusterWalMode = "follower" | "epoch";
 
-export interface ClusterServerOptions {
+export interface ClusterServerOptions extends ReceiptRetention {
   outbox?: import("@syncbase/runtime").OutboxOptions;
   authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
   searchProjection?: SearchProjectionOptions;
@@ -1158,6 +1159,8 @@ export async function createClusterSyncbaseServer(options: ClusterServerOptions)
           workspaceCommand: async (scopeKey, command) => (await sourceAction({ kind: "summary", workspaceId: local.workspaceId, scopeKey, command })).batch! },
         policies: options.policies,
         durableReceipts: options.durableReceipts,
+        receiptRetentionMs: options.receiptRetentionMs,
+        maxRetainedReceipts: options.maxRetainedReceipts,
         beforeWrite: options.beforeWrite,
         crdtCompactors: options.crdtCompactors,
         flushThresholdEvents: options.flushThresholdEvents ?? 200,

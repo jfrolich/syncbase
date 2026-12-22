@@ -14,13 +14,15 @@ import type { OutboxWalOp, StoredJob } from "./outbox.ts";
 // WAL
 // -----------------------------------------------------------------------------
 
-/** One committed batch of the hot WAL: contiguous `firstSeq..lastSeq`, in seq order. */
+/** Proof that a command committed. Rejections leave none: they changed nothing, so a retry validates again. */
 export interface CommandReceipt {
   jobId?: string;
   key: string;
   fingerprint: string;
   commitPosition: number;
-  outcome: { accepted: boolean; reason?: string; domainSeq: number };
+  /** Domain head once the command committed. */
+  domainSeq: number;
+  createdAt: number;
 }
 
 export interface TransactionSnapshot {
@@ -29,6 +31,7 @@ export interface TransactionSnapshot {
   outbox?: StoredJob[];
 }
 
+/** One committed batch of the hot WAL: contiguous `firstSeq..lastSeq`, in seq order. */
 export interface WalBatch {
   formatVersion?: 4;
   commitPosition?: number;
@@ -428,7 +431,7 @@ export class DoSqliteWalStore implements WalStore {
   ensureSchema(): void {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sb_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1), workspaceId TEXT NOT NULL, scopeKey TEXT,
-      commitPosition INTEGER NOT NULL, formatVersion INTEGER NOT NULL)`);
+      commitPosition INTEGER NOT NULL, formatVersion INTEGER NOT NULL, receiptsFrom INTEGER)`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS sb_receipts (key TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sb_outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec(`
@@ -446,18 +449,21 @@ export class DoSqliteWalStore implements WalStore {
       `);
   }
 
-  openSource(workspaceId: string, scopeKey: string | undefined, initial: number): number {
-    this.sql.exec("INSERT OR IGNORE INTO sb_meta VALUES (1, ?, ?, ?, 4)", workspaceId, scopeKey ?? null, initial);
-    const [meta] = this.sql.exec<{ workspaceId: string; scopeKey: string | null; formatVersion: number; commitPosition: number }>(
+  /** `receipts` turns receipts on for good: `receiptsFrom` is the head when they started (null: not yet). */
+  openSource(workspaceId: string, scopeKey: string | undefined, head: number, receipts: boolean) {
+    this.sql.exec("INSERT OR IGNORE INTO sb_meta VALUES (1, ?, ?, ?, 4, NULL)", workspaceId, scopeKey ?? null, head);
+    if (receipts) this.sql.exec("UPDATE sb_meta SET receiptsFrom = ? WHERE receiptsFrom IS NULL", head);
+    const [meta] = this.sql.exec<{ workspaceId: string; scopeKey: string | null; formatVersion: number; commitPosition: number; receiptsFrom: number | null }>(
       "SELECT * FROM sb_meta WHERE id = 1").toArray();
     if (!meta || meta.workspaceId !== workspaceId || meta.scopeKey !== (scopeKey ?? null) || meta.formatVersion !== 4) {
       throw new Error("SQLite source identity or format mismatch");
     }
-    return meta.commitPosition;
+    return { commitPosition: meta.commitPosition, receiptsFrom: meta.receiptsFrom };
   }
 
   readReceipts(): CommandReceipt[] {
-    return this.sql.exec<{ json: string }>("SELECT json FROM sb_receipts").toArray().map(r => JSON.parse(r.json));
+    return this.sql.exec<{ json: string }>("SELECT json FROM sb_receipts").toArray()
+      .map((r): CommandReceipt => JSON.parse(r.json)).sort((a, b) => a.commitPosition - b.commitPosition);
   }
 
   readOutbox(): StoredJob[] {
@@ -471,7 +477,7 @@ export class DoSqliteWalStore implements WalStore {
     for (const op of ops) {
       if ("job" in op) this.sql.exec("INSERT OR REPLACE INTO sb_outbox VALUES (?, ?)", op.job.id, JSON.stringify(op.job));
       else {
-        this.sql.exec("DELETE FROM sb_outbox WHERE id = ?", op.prune);
+        if (op.prune) this.sql.exec("DELETE FROM sb_outbox WHERE id = ?", op.prune);
         for (const key of op.receiptKeys) this.sql.exec("DELETE FROM sb_receipts WHERE key = ?", key);
       }
     }

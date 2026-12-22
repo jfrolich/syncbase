@@ -711,19 +711,23 @@ export default defineSyncbaseApp({
 
 Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on Bun. The default export supplies `models` or `schema`, shared `commands`, `serverCommands`, policies and optional authenticated HTTP routes outside `/sync/`. The same definition works with `createCloudflareSyncbase` below. A server definition takes precedence over a shared command of the same name.
 
-`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. A scope room stamps its own ACL on every operation. For sharded workspaces, supply the partition resolver's `resolveOp` as `resolvePartition` on each sequencer.
+`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. They may include groups the caller does not hold, so this is where to share a row with, say, an audit group. A scope room stamps its own ACL on every operation. For sharded workspaces, supply the partition resolver's `resolveOp` as `resolvePartition` on each sequencer.
 
 `ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only trusted server calls, including job-bound commands, can run an `internalOnly` command. A wire flag cannot grant trust.
 
 ### Durable receipts and upgrades
 
-Registering server commands or configuring `outbox` enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover the original outcome. Changing the request yields `receipt_conflict`. The caller receives an explicit acknowledgement even if no event matches its subscription. A receipt with `headSeq: 0` never moves the sync cursor.
+Registering server commands or configuring `outbox` enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover an accepted outcome. Changing an accepted request yields `receipt_conflict`. **A rejection leaves no receipt.** It changed nothing, so a retry with the same ID runs validation again and can succeed once the cause is gone. The caller receives an explicit acknowledgement even if no event matches its subscription. A receipt with `headSeq: 0` never moves the sync cursor.
+
+The owner keeps receipts that belong to no outbox job for `receiptRetentionMs` (7 days), and at most the newest `maxRetainedReceipts` (10,000) per workspace, partition or room. It drops older ones when a later command commits. **A retry that arrives after its receipt is gone runs as a new command.** Raise the limits if clients can stay offline longer with an unanswered command or if a source commits more than 10,000 commands in that time, or make the command safe to repeat, for example by checking `current` first. Each receipt takes about 200 bytes of memory and, on a cluster, of every snapshot.
+
+Once a source keeps receipts it always does. Commands from before then have only the deduplication entry of their event. The owner acknowledges a retry of one by its ID, without comparing the request.
 
 Each coalesced group commits once. Commands see earlier accepted changes; a rejected command rolls back only its own changes. Other readers see the previous state until storage succeeds. An ambiguous append or failed publication stops the owner so recovery can replay durable state. `speculativeRelay` is incompatible with server commands and durable receipts. Commits serialize through the durability round trip; fan-out groups concurrent submissions to amortize it.
 
 SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`), jobs (`sb_outbox`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
 
-**Upgrade all cluster replicas, followers, compactors and garbage collectors before enabling receipts or the outbox.** Both epoch and follower WALs consolidate v3 history first, then publish a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. V4 envelopes and manifests reject old readers. Do not roll back to v3 binaries after activation. `domainSeq` counts public events; `commitPosition` counts transactions, including receipt-only rejections and job transitions. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` snapshot of receipts and jobs together. Only domain events reach replication clients.
+**Upgrade all cluster replicas, followers, compactors and garbage collectors before enabling receipts or the outbox.** Both epoch and follower WALs consolidate v3 history first, then publish a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. V4 envelopes and manifests reject old readers. Do not roll back to v3 binaries after activation. `domainSeq` counts public events; `commitPosition` counts transactions, including commands with no row change and job transitions. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` snapshot of receipts and jobs together. Only domain events reach replication clients.
 
 ### Transactional outbox
 
@@ -1034,7 +1038,7 @@ The Explorer keeps an in-memory replica for the current workspace, schema and id
 
 ### Write policies
 
-The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. Add per-model rules with `createPolicyBeforeWriteHook`:
+The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. Earlier versions allowed it; such writes now fail with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups. Add per-model rules with `createPolicyBeforeWriteHook`:
 
 ```ts
 import { createPolicyBeforeWriteHook, getScalarField } from "@syncbase/cf";
@@ -1292,6 +1296,7 @@ process.once("SIGTERM", async () => {
 | `gc`, `onGc(result)` | — | Per-resource garbage collection policies, and a callback with the result of every background pass. See [Garbage collection](#garbage-collection-and-tombstones). |
 | `leaseRenewIntervalMs`, `leaseTtlMs`, `idleEvictMs`, `remoteCacheTtlMs`, `peerRefreshMs` | 5 s, 15 s, 60 s, 10 s, 1 s | Ownership and routing timers. |
 | `isNodeAlive(nodeId, ownerUrl)`, `onLeaseLost(reason)` | — | Health hook for fast failover; fail-stop callback. |
+| `durableReceipts`, `receiptRetentionMs`, `maxRetainedReceipts` | `false`, 7 days, 10,000 | See [Durable receipts](#durable-receipts-and-upgrades). |
 | `beforeWrite`, `schemaVersion`, `minClientSchemaVersion`, `migrations`, `rateLimitPerSec`, `onMetric` | — | Same meaning as on Cloudflare. |
 
 The returned server exposes `url`, `port`, `nodeId`, `walMode`, `ownedWorkspaceIds()`, `sequencer(workspaceId)`, `socketCount(workspaceId)`, `runGc()`, `gcPolicies`, `evictIdle()`, `markNodeDead(nodeId)`, `stop({ release })` and `close()` (a crash-like stop that releases nothing).

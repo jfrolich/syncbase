@@ -112,7 +112,29 @@ export async function fingerprint(input: unknown): Promise<string> {
 
 // Terminal records retain the logical fingerprint instead of the provider payload.
 export interface StoredJob extends OutboxJob { digest: string; donePosition?: number }
-export type OutboxWalOp = { job: StoredJob } | { prune: string; receiptKeys: string[] };
+/** Without `prune`, only receipts that no job owns are dropped. */
+export type OutboxWalOp = { job: StoredJob } | { prune?: string; receiptKeys: string[] };
+
+export interface ReceiptRetention {
+  /** How long a receipt that belongs to no outbox job answers retries (default 7 days). */
+  receiptRetentionMs?: number;
+  /** Newest such receipts kept per source (default 10 000). */
+  maxRetainedReceipts?: number;
+}
+
+/** Keys past retention. `receipts` is in commit order; a job's receipts go with the job. */
+export function expiredReceipts(receipts: CommandReceipt[], options: ReceiptRetention): string[] {
+  const cutoff = Date.now() - (options.receiptRetentionMs ?? 604800000);
+  let excess = -(options.maxRetainedReceipts ?? 10000);
+  for (const r of receipts) if (!r.jobId) excess++;
+  const keys: string[] = [];
+  for (const r of receipts) {
+    if (r.jobId) continue;
+    if (keys.length >= excess && r.createdAt > cutoff) break;
+    keys.push(r.key);
+  }
+  return keys;
+}
 
 // Reserve the longest lifecycle representation so claiming or retrying a job
 // never needs additional capacity. Diagnostics use only the remaining bytes.

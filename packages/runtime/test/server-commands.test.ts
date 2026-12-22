@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { subscriptionHash, type MutationOp, type ServerBatch } from "@syncbase/client";
+import { defineCommand, subscriptionHash, type MutationOp, type ServerBatch } from "@syncbase/client";
 import {
   EdgeSegmentReader, FollowerWalStore, InMemoryFollowerTransport, MemoryObjectStore, NodeWalBundler,
   PartitionedWorkspaceSequencer, syncGroupPartitionResolver,
@@ -18,6 +18,10 @@ const add = defineServerCommand<number>({ name: "add", model: "Issue", execute(c
   if (ctx.payload < 0) ctx.reject("negative");
   return { mutations: [patch(ctx.id, { votes: Number(ctx.current?.fields.votes?.value ?? 0) + ctx.payload })] };
 } });
+/** Commits a receipt and a far-off job, and no domain event. */
+const later = defineServerCommand({ name: "later", model: "Issue",
+  execute: ({ id }) => ({ mutations: [], outbox: [{ id, topic: "later", payload: null, deliverAt: Date.now() + 1e9 }] }) });
+const quiet = (id: string) => entry(id, [{ op: "command", name: "later", model: "Issue", id, payload: null }]);
 
 test("a cold read sees earlier staged writes, but readers and an alarm cannot see the staged prefix", async () => {
   const sql = bunSqlite();
@@ -60,7 +64,7 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
   expect(batch.events[1]!.op).toMatchObject({ fields: { votes: 8 } });
   await alarm;
   expect(seq.manifest.flushedSeq).toBe(3);
-  expect(sql.count("sb_receipts")).toBe(3);
+  expect(sql.count("sb_receipts")).toBe(2);
 });
 
 test("caller-qualified receipts settle invisible commands, rejections and duplicate zero-event retries", async () => {
@@ -139,6 +143,15 @@ test("trusted entry points bypass client policy, never partition, tombstone or p
   expect(seq.durableSeq).toBe(2);
 });
 
+test("beforeWrite cannot assign a group the caller lacks; a server command can", async () => {
+  const groups = ["team:a", "team:audit"];
+  const audit = defineServerCommand({ name: "audit", model: "Issue", execute: ({ id }) => [put(id, {}, groups)] });
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(), serverCommands: [audit],
+    beforeWrite: ({ op }) => op.op === "put" ? { ok: true, op: { ...op, syncGroups: groups } } : { ok: true } });
+  expect((await seq.commitBatch(entry("hook", [put("a", {}, ["team:a"])], ["team:a"]))).rejected[0]?.reason).toContain("cannot assign sync group 'team:audit'");
+  expect((await seq.commitBatch(entry("cmd", [{ op: "command", name: "audit", model: "Issue", id: "a", payload: null }], ["team:a"]))).events[0]?.syncGroups).toEqual(groups);
+});
+
 test("a receipt committed during snapshot upload stays dirty and never enters the domain bus", async () => {
   const store = new PausableStore(new MemoryObjectStore());
   const started = deferred(), resume = deferred();
@@ -148,13 +161,13 @@ test("a receipt committed during snapshot upload stays dirty and never enters th
     return putObject(key, body, opts);
   };
   const published: unknown[] = [];
-  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, serverCommands: [add], ownerEpoch: 1,
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, serverCommands: [add, later], ownerEpoch: 1,
     objectStore: store, walStore: new ObjectEpochWalStore(store, prefix),
     fanoutBus: { async publish(m) { published.push(m.batch); }, subscribe: () => () => {} } });
   await seq.commitBatch(entry("first", [command(2)]));
   const flush = seq.flushL0ToR2();
   await started.promise;
-  await seq.commitBatch(entry("second", [command(-1)]));
+  await seq.commitBatch(quiet("second"));
   resume.resolve();
   await flush;
   expect(seq.manifestV2!.flushedCommitPosition).toBe(1);
@@ -171,23 +184,102 @@ function external(mode: string, store: MemoryObjectStore): WalStore {
   return new FollowerWalStore({ store, workspaceKey: prefix, bundler, transport: new InMemoryFollowerTransport(), followerUrls: [] });
 }
 
+test("a rejection leaves no receipt, so the same request succeeds once its cause is gone", async () => {
+  const sql = bunSqlite();
+  const project = defineServerCommand({ name: "project", model: "Issue", execute: ({ id }) => ({ mutations: [patch(id, { votes: 1 })] }) });
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql, objectStore: new MemoryObjectStore(), rateLimitPerSec: 2,
+    serverCommands: [add, project] });
+  await seq.commitBatch(entry("put", [put("a", { votes: 0 }, ["team:a"]), put("gone", {}, ["team:a"])]));
+  const limited = entry("limited", [command(5)]);
+  expect((await seq.commitBatch(limited)).rejected[0]?.reason).toBe("rate limit exceeded");
+  const summary = { name: "project", id: "gone", payload: {}, idempotencyKey: "k" };
+  await seq.commitTrusted({ ...entry("del", [{ op: "delete", model: "Issue", id: "gone" }]), userId: "bob" });
+  expect((await seq.commitProjection("room", summary)).rejected[0]?.reason).toContain("deleted");
+  expect(sql.count("sb_receipts")).toBe(0);
+  await seq.commitTrusted({ ...entry("back", [put("gone", {}, ["team:a"])]), userId: "bob" });
+  expect((await seq.commitProjection("room", summary)).events).toHaveLength(1);
+  try {
+    setSystemTime(new Date(Date.now() + 5000));
+    expect((await seq.commitBatch(limited)).events[0]?.op).toMatchObject({ fields: { votes: 5 } });
+  } finally { setSystemTime(); }
+  expect((await seq.commitBatch(limited))).toMatchObject({ events: [], ackedClientEventIds: ["limited-0"] });
+});
+
+const inc = defineCommand<number>({ name: "add", model: "Issue", apply: ({ id, current, payload }) =>
+  [patch(id, { votes: Number(current?.fields.votes?.value ?? 0) + payload })] });
+
+test("SQLite: a command from before receipts is acknowledged; a later plain write's ID proves nothing", async () => {
+  const sql = bunSqlite();
+  const options = { workspaceId, schema, wasm, sql, objectStore: new MemoryObjectStore(), commands: [inc] };
+  const legacy = new WorkspaceSequencer(options);
+  await legacy.commitBatch(entry("cold", [command(1)]));
+  await legacy.flushL0ToR2();
+  await legacy.commitBatch(entry("hot", [command(1)]));
+  const seq = new WorkspaceSequencer({ ...options, durableReceipts: true });
+  for (const tag of ["cold", "hot"]) {
+    expect(await seq.commitBatch(entry(tag, [command(1)]))).toMatchObject({ events: [], ackedClientEventIds: [`${tag}-0`] });
+  }
+  await seq.commitBatch(entry("plain", [patch("b", { votes: 1 })]));
+  expect((await seq.commitBatch({ ...entry("plain", [command(1)]), userId: "bob" })).events[0]?.op).toMatchObject({ fields: { votes: 3 } });
+  // Receipts stay on once a source has them, or a deploy without the option would run its commands again.
+  const without = new WorkspaceSequencer(options);
+  expect((await without.commitBatch({ ...entry("plain", [command(1)]), userId: "bob" })).events).toEqual([]);
+});
+
+test("SQLite prunes the oldest receipts by count and age, and a pruned command runs again", async () => {
+  const sql = bunSqlite();
+  const open = () => new WorkspaceSequencer({ workspaceId, schema, wasm, sql, objectStore: new MemoryObjectStore(), serverCommands: [add],
+    maxRetainedReceipts: 2, receiptRetentionMs: 60_000 });
+  let seq = open();
+  for (const tag of ["1", "2", "3"]) await seq.commitBatch(entry(tag, [command(1)]));
+  expect(sql.count("sb_receipts")).toBe(2);
+  seq = open();
+  expect((await seq.commitBatch(entry("2", [command(1)]))).events).toEqual([]);
+  expect((await seq.commitBatch(entry("1", [command(1)]))).events[0]?.op).toMatchObject({ fields: { votes: 4 } });
+  try {
+    setSystemTime(new Date(Date.now() + 61_000));
+    await seq.commitBatch(entry("4", [command(1)]));
+  } finally { setSystemTime(); }
+  expect(sql.count("sb_receipts")).toBe(1);
+});
+
 for (const mode of ["epoch", "follower"]) {
+  test(`${mode}: receipts are pruned through the WAL and the next snapshot`, async () => {
+    const objectStore = new MemoryObjectStore();
+    const owner = (ownerEpoch: number) => new WorkspaceSequencer({ workspaceId, schema, wasm, ownerEpoch, objectStore,
+      walStore: external(mode, objectStore), serverCommands: [add], maxRetainedReceipts: 1 });
+    const first = owner(1);
+    await first.commitBatch(entry("1", [command(1)]));
+    await first.flushL0ToR2();
+    await first.commitBatch(entry("2", [command(1)]));
+    // The takeover replays the prune over a snapshot that still holds the first receipt.
+    const second = owner(2);
+    await second.ensureInitialized();
+    const snapshot = JSON.parse(await (await objectStore.get(second.manifestV2!.txStateSnapshotKey!) as { text(): Promise<string> }).text());
+    expect(snapshot.receipts.map((r: { key: string }) => r.key)).toEqual([expect.stringContaining('"2-0"')]);
+    expect((await second.commitBatch(entry("2", [command(1)]))).events).toEqual([]);
+    expect((await second.commitBatch(entry("1", [command(1)]))).events).toHaveLength(1);
+  });
+
   test(`${mode}: upgrade consolidates the entire v3 tail before accepting v4 commands`, async () => {
     const objectStore = new MemoryObjectStore();
     const options = { workspaceId, schema, wasm, objectStore };
-    const legacy = new WorkspaceSequencer({ ...options, ownerEpoch: 1, walStore: external(mode, objectStore) });
-    await legacy.commitBatch(entry("old", [patch("a", { votes: 1 }), patch("b", { votes: 2 })]));
+    const legacy = new WorkspaceSequencer({ ...options, ownerEpoch: 1, walStore: external(mode, objectStore), commands: [inc] });
+    await legacy.commitBatch(entry("old", [command(1), patch("b", { votes: 2 })]));
     const upgraded = new WorkspaceSequencer({ ...options, ownerEpoch: 2, walStore: external(mode, objectStore), serverCommands: [add] });
+    expect(await upgraded.commitBatch(entry("old", [command(1)]))).toMatchObject({ events: [], ackedClientEventIds: ["old-0"] });
     const result = await upgraded.commitBatch(entry("new", [command(3)]));
     expect(upgraded.manifestV2).toMatchObject({ formatVersion: 4, flushedCommitPosition: 2, flushedSeq: 2 });
     expect(result.events[0]).toMatchObject({ seq: 3, op: { fields: { votes: 4 } } });
     expect(upgraded.commitPosition).toBe(3);
+    const next = new WorkspaceSequencer({ ...options, ownerEpoch: 3, walStore: external(mode, objectStore), serverCommands: [add] });
+    expect((await next.commitBatch(entry("old", [command(1)]))).events).toEqual([]);
   });
 
   test(`${mode}: a failed publication stops reads; takeover recovers both clocks, trims, and keeps private-only receipts`, async () => {
     const objectStore = new MemoryObjectStore();
     const owner = (ownerEpoch: number, engine?: RustEngine) => new WorkspaceSequencer({ workspaceId, schema, wasm, engine,
-      ownerEpoch, walStore: external(mode, objectStore), objectStore, serverCommands: [add] });
+      ownerEpoch, walStore: external(mode, objectStore), objectStore, serverCommands: [add, later] });
     const engine = new RustEngine(wasm, schema);
     const first = owner(1, engine);
     const request = entry("same", [command(2)]);
@@ -200,13 +292,12 @@ for (const mode of ["epoch", "follower"]) {
     expect(await second.commitBatch(request)).toMatchObject({ headSeq: 1, events: [], ackedClientEventIds: ["same-0"] });
     const snapshot = second.manifestV2!.txStateSnapshotKey!;
     expect(snapshot).toStartWith(`${prefix}/txstate/2/1/`);
-    const reject = entry("no", [command(-1)]);
-    expect((await second.commitBatch(reject)).rejected[0]?.reason).toBe("negative");
+    expect((await second.commitBatch(quiet("job"))).ackedClientEventIds).toEqual(["job-0"]);
     const third = owner(3);
     await third.ensureInitialized();
     expect(third.manifestV2).toMatchObject({ formatVersion: 4, epoch: 3, flushedSeq: 1, flushedCommitPosition: 2 });
     expect(third.manifestV2!.txStateSnapshotKey).not.toBe(snapshot);
-    expect((await third.commitBatch(reject)).rejected[0]?.reason).toBe("negative");
+    expect((await third.commitBatch(quiet("job"))).ackedClientEventIds).toEqual(["job-0"]);
     expect(third.commitPosition).toBe(2);
     expect((await third.commitBatch(entry("next", [command(1)]))).events[0]?.seq).toBe(2);
     await third.flushL0ToR2();

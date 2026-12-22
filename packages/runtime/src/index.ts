@@ -2,7 +2,7 @@ export * from "./bindings.ts";
 export * from "./app.ts";
 export { defineOutboxHandler, LeaseLostError, encodeTuple, type OutboxCommand, type OutboxContext, type OutboxEmit, type OutboxHandler,
   type OutboxFilter, type OutboxJob, type OutboxOptions, type OutboxRunOutcome, type OutboxStatus, type OutboxWalOp,
-  type OutboxWrite, type WorkspaceCommand, type FailureDisposition } from "./outbox.ts";
+  type OutboxWrite, type ReceiptRetention, type WorkspaceCommand, type FailureDisposition } from "./outbox.ts";
 export * from "./object-store.ts";
 export * from "./host-adapters.ts";
 export * from "./node-lease-coordinator.ts";
