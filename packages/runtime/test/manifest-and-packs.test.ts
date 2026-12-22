@@ -828,6 +828,42 @@ describe("authorized page prefixes", () => {
     }
   });
 
+  test("a point read covers a partition's unflushed tail, so repair passes a row deleted since the last flush", async () => {
+    const partial = { models: { Issue: { ...schema.models.Issue!, loadStrategy: "partial" as const } } };
+    const store = new MemoryObjectStore();
+    const [a, b] = ALL_GROUPS.map(partitionId => v2Sequencer(store, bunSqlite(), { schema: partial, catchUpFactor: Infinity, partitionId }));
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a! : b! });
+    const edge = new PartitionedEdgeSegmentReader(store, codec);
+    // B is far ahead of A: its position says nothing about A's.
+    await router.commitBatch(entry("b", Array.from({ length: 9 }, (_, i) => put(`b${i}`, { teamId: "other" }, ["team:b"]))));
+    await router.commitBatch(entry("seed", [put("x", { title: "base", teamId: "other" }, ["team:a"])]));
+    await a!.flushL0ToR2();
+    const { transport } = emittingTransport({ headSeq: 9, partitionSeqs: { "team:a": 1, "team:b": 9 } });
+    let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
+    transport.connect = async p => { repair = p.repair!; };
+    transport.fetchDelta = (after, allowed, opts) => router.readDelta(after, allowed, {
+      ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
+    });
+    const covered: unknown[] = [];
+    transport.fetchPartial = async req => {
+      const result = await edge.readPartial({ ...req, workspaceId: "ws", partitionIds: ALL_GROUPS, schema: partial, tail: (model, ids) => router.readTail(model, ids) });
+      covered.push(result.partitionSeqs);
+      return result;
+    };
+    const { host } = createInProcessHost({ schema: partial, wasm: hostWasm, dbName: "point", transport,
+      opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+    await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ALL_GROUPS });
+    await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
+    await router.commitBatch(entry("enter", [patch("x", { teamId: "eng" }, ["team:a"])]));
+    const target = await router.getHeadSeq(ALL_GROUPS);
+    await router.commitBatch(entry("leave", [{ op: "delete", model: "Issue", id: "x", syncGroups: ["team:a"] }]));
+    await repair(target);
+    expect(covered).toEqual([{ "team:a": 1, "team:b": 9 }, { "team:a": 3, "team:b": 9 }]);
+    expect(host.opfsHost!.partitionSeqs).toEqual({ "team:a": 2, "team:b": 9 });
+    expect(host.opfsHost!.engine!.get("Issue", "x")).toBeUndefined();
+    host.dispose();
+  });
+
   test("live disconnect, SQLite restart, mirror, partition and pack pages agree on secondary evictions", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();

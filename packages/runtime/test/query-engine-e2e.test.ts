@@ -1023,12 +1023,13 @@ async function seedPartitionedWorkspace() {
   const worker = makeWorker(() => sharded as never, { partitioned: true });
   const r2OnlyWorker = makeWorker(() => sharded as never, { partitioned: true, r2Only: true });
   const partReader = new PartitionedEdgeSegmentReader(r2, codec);
-  const r2Heads = async () => ({
-    "team:eng": (await partReader.readManifest(PWS, "team:eng"))?.headSeq ?? 0,
-    "team:design": (await partReader.readManifest(PWS, "team:design"))?.headSeq ?? 0,
+  /** What an answer covers in each partition: flushed rows and the owner's tail. */
+  const coverage = () => ({
+    "team:eng": parts.get("team:eng")!.manifest.headSeq,
+    "team:design": parts.get("team:design")!.manifest.headSeq,
     [EMPTY_PARTITION]: 0,
   });
-  return { r2, oracleR2, codec, sharded, parts, oracleSeq, commit, flush, makeWorker, worker, r2OnlyWorker, partReader, r2Heads };
+  return { r2, oracleR2, codec, sharded, parts, oracleSeq, commit, flush, makeWorker, worker, r2OnlyWorker, partReader, coverage };
 }
 
 type PartitionedSeed = Awaited<ReturnType<typeof seedPartitionedWorkspace>>;
@@ -1076,11 +1077,11 @@ const readOnlyPartitionedIssues = () => (sharedPartitionedIssues ??= seedPartiti
 
 describe("partitioned workspaces (resolvePartitions): query / aggregate / explain pushdown", () => {
   test("query + keyset pagination across partitions equals the single-sequencer oracle; partitionSeqs reported", async () => {
-    const { worker, oracle, r2Heads, parts, r2 } = await readOnlyPartitionedIssues();
+    const { worker, oracle, coverage, parts, r2 } = await readOnlyPartitionedIssues();
     expect(r2.keys()).toContain(`workspaces/${PWS}/partitions/team%3Aeng/manifest.json`);
     expect(r2.keys()).toContain(`workspaces/${PWS}/partitions/team%3Adesign/manifest.json`);
     expect(r2.keys().some((k) => k.includes("team%3Aarchive"))).toBe(false);
-    const heads = await r2Heads();
+    const heads = coverage();
     expect(heads["team:eng"]).toBeGreaterThan(heads["team:design"]);
 
     const res = await post<QueryResult & { headSeq: number; partitionSeqs: Record<string, number> }>(
@@ -1093,7 +1094,6 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect(res.body.partitionSeqs).toEqual(heads);
     const hotHead = Math.max(parts.get("team:eng")!.manifest.headSeq, parts.get("team:design")!.manifest.headSeq);
     expect(res.body.headSeq).toBe(hotHead);
-    expect(res.body.headSeq).toBeGreaterThan(heads["team:eng"]);
 
     const byId = await query(worker, { model: "Issue", filter: { type: "in", field: "_id", values: [id(1), id(2), id(3), id(4), id(51)] } });
     expect(ids(byId)).toEqual([id(1), id(2), id(51)]);
@@ -1144,8 +1144,8 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
   });
 
   test("aggregate rollups combine every partition exactly", async () => {
-    const { worker, oracle, r2Heads } = await readOnlyPartitionedIssues();
-    const heads = await r2Heads();
+    const { worker, oracle, coverage } = await readOnlyPartitionedIssues();
+    const heads = coverage();
     const total = await post<AggregateResult & { partitionSeqs: Record<string, number> }>(
       worker, "/sync/aggregate", { model: "Issue", aggregate: { measures: [{ name: "n", kind: "countAll" }, { name: "s", kind: "sum", field: "priority" }] } },
     );
@@ -1182,8 +1182,8 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
   });
 
   test("explain analyze reports partitionSeqs and exact counts across partitions", async () => {
-    const { worker, oracle, r2Heads } = await readOnlyPartitionedIssues();
-    const heads = await r2Heads();
+    const { worker, oracle, coverage } = await readOnlyPartitionedIssues();
+    const heads = coverage();
     const specs: QuerySpec[] = [
       { model: "Issue", sort: [{ field: "priority", direction: "desc" }], limit: 3 },
       { model: "Issue", filter: { type: "eq", field: "status", value: "todo" } },
@@ -1208,12 +1208,12 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
   });
 
   test("team:eng user over a partitioned workspace never sees, counts, or explains team:design rows", async () => {
-    const { worker, r2Heads, r2, sharded, codec } = await readOnlyPartitionedIssues();
+    const { worker, coverage, r2, sharded, codec } = await readOnlyPartitionedIssues();
     const engAll = await post<QueryResult & { partitionSeqs: Record<string, number> }>(
       worker, "/sync/query", { model: "Issue", includeTotal: true }, { user: "eng" },
     );
     // eng user resolves only its own partition (+ the empty one).
-    const heads = await r2Heads();
+    const heads = coverage();
     expect(engAll.body.partitionSeqs).toEqual({ "team:eng": heads["team:eng"], [EMPTY_PARTITION]: 0 });
     // 20 eng rows - 1 hot delete + hot eng put + public row.
     expect(engAll.body.total).toBe(21);
@@ -1246,14 +1246,14 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
 
   test("copy with a new ID and delete (busy team:eng -> quiet team:design): one live version, no duplicates, no stale values", async () => {
     const seed = await seedPartitionedWorkspace();
-    const { commit, flush, worker, r2OnlyWorker, r2Heads } = seed;
+    const { commit, flush, worker, r2OnlyWorker, coverage } = seed;
     const MV = id(101);
     const others = [0, 2, 6, 8, 1, 3];
     await commit(others.map((i) => put(i)));
     await commit([put(100, { ...issueFields(100), teamId: "eng", title: "movable rust original", priority: 3, estimate: 5 })]);
     await commit(Array.from({ length: 30 }, (_, k) => ({ op: "patch", model: "Issue", id: id(0), fields: { estimate: k } }) as MutationOp), ["team:eng"]);
     await flush();
-    const before = await r2Heads();
+    const before = coverage();
     expect(before["team:eng"]).toBeGreaterThan(before["team:design"] + 20);
 
     await commit([put(101, { ...issueFields(101), teamId: "design", title: "movable rust original", priority: 3, estimate: 5 })]);

@@ -1078,7 +1078,7 @@ For search, supply `searchProjection.projector` to turn changed rows into `{ ups
 
 Use one `SearchProjectionIngestor` per partition owner. Node resumes unfinished work when it opens the partition. In a Durable Object, use `DoSqliteProjectionStateStore` with the sequencer's SQLite storage and await `ingestor.resume()` on wake and alarm before serving reads. Acknowledge queue deliveries only after `applyBatch` resolves.
 
-Query-only results include the hot tail in each `partitionSeqs` entry. `headSeq` is the maximum of those heads. Regular sync partitions still report flushed manifest cursors in `partitionSeqs`.
+Each `partitionSeqs` entry is the head the answer was read at in that partition, unflushed writes included. `headSeq` is the maximum of those heads.
 
 **Search is eventually consistent**, including ACL changes and deletions. Check the current parent ACL again when opening a result. The projection consumer handles retries, out-of-order documents and interrupted ACL rewrites. Do not put content requiring immediate revocation into an asynchronous projection.
 
