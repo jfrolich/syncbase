@@ -621,7 +621,7 @@ A page is a query like any other: on a `partial` model the server answers it and
 
 In a React render, a first page that is still loading suspends for up to `COLLECTION_SUSPEND_MS` (150 ms), then renders the rows in memory (`[]` on a first load) and renders again when the load ends: a fast load never paints an empty list, and a slow one never holds the screen.
 
-A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, it unsubscribes and may be evicted from memory.
+A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, it unsubscribes and may be evicted from memory. Rows that another loaded slice or a mounted view of the model holds stay.
 
 ## Mutations
 

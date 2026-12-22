@@ -173,6 +173,33 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     host.host.dispose();
   });
 
+  test("unloading a slice keeps the rows a view of the model shows, or another loaded slice holds", async () => {
+    const { srv, host, store, quiet, held, close } = setup(12);
+    await store.connect();
+    const sync = host.host.sync;
+    const [tab] = (host.host as unknown as { _tabs: Map<string, unknown> })._tabs.keys();
+    const prio = { model: "Issue", indexName: "prio", keyValue: "1" };
+    await sync.loadPartial(tab!, [slice, prio]);
+    const inPrio = srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "prio") === 1);
+    const byPrio = watch(() => store.query(Issue).orderBy("prio").orderBy("id" as never).limit(3).page({ suspend: true }).items.map((i) => i.id));
+    await quiet();
+    const top = shown(byPrio).at(-1)!;
+    expect(top).toHaveLength(3);
+    await sync.unloadSlices(tab!, [slice], []);
+    await quiet();
+    // Never fewer rows, not even until a refetch.
+    expect(shown(byPrio).every((ids) => ids.length === 3)).toBeTrue();
+    expect(shown(byPrio).at(-1)).toEqual(top);
+    byPrio.stop();
+    await sync.loadPartial(tab!, [slice]);
+    await quiet();
+    store.cache!.sweep(Date.now() + 1e9);
+    await quiet();
+    await sync.unloadSlices(tab!, [slice], []);
+    expect(held("eng").sort()).toEqual(inPrio.filter((id) => srv.field("Issue", id, "teamId") === "eng").sort());
+    close();
+  });
+
   test("a failed first load never gates socket reconnect", async () => {
     const { store, transport, close } = setup(0);
     await store.connect();

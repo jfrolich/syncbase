@@ -525,7 +525,18 @@ export class HostSync {
       void this.syncSubscriptions();
     }
     if (evict.size === 0 || !changed) return 0;
-    return this.evictRows([...evict.values()]);
+    const covered = this.covering();
+    return this.evictRows([...evict.values()].filter(({ model, id }) =>
+      ![host.engine!.get(model, id), host.engine!.getRawConfirmed?.(model, id)].some(row => row && covered({ model, id }, decodeRow(row)))));
+  }
+
+  /** Whether a loaded slice, a window or a view of the whole model still holds a row, so an unload must leave it. */
+  private covering(extra: SliceKey[] = []): (key: RowKey, row: RowState) => boolean {
+    const kept = [...this.slices(), ...extra, ...Array.from(this._windows.values(), w => w.slice)]
+      // The window of a model outlives the views that asked for it. Only a mounted one keeps rows.
+      .filter(s => !isModelSlice(s) || this._deps.sliceBound?.(s));
+    return (key, row) => kept.some(s => s.model === key.model && (isModelSlice(s) ||
+      (s.indexName === "id" ? key.id : String((row.fields[s.indexName] as { value?: unknown } | undefined)?.value)) === s.keyValue));
   }
 
   /** Whether a slice's rows are in the replica (loaded this session, or restored with it). */
@@ -1708,14 +1719,10 @@ export class HostSync {
         // updates, drop rows whose last interested tab left during any step.
         const stale = ingested.filter(i => !current(slices[i]!) && !this._deps.sliceBound?.(slices[i]!));
         if (stale.length) {
-          const kept = [...this.slices(), ...slices.filter(current), ...Array.from(this._windows.values(), w => w.slice)];
+          const covered = this.covering(slices.filter(current));
           const keys = [];
           for (const i of stale) {
-            for (const { key, row } of results[i]!.rows) {
-              const retained = kept.some(s => s.model === key.model &&
-                (s.indexName === "id" ? key.id : String(row.fields[s.indexName]?.value)) === s.keyValue);
-              if (!retained) keys.push({ ...key, seq: row.updatedSeq });
-            }
+            for (const { key, row } of results[i]!.rows) if (!covered(key, row)) keys.push({ ...key, seq: row.updatedSeq });
           }
           if (keys.length) await this.evict(host, keys);
         }
