@@ -621,6 +621,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.apply_server_page(batch, Vec::new())
     }
 
+    /// Whether a page's rows, evictions and cursors publish in one manifest swap.
+    pub(crate) fn is_atomic_page(batch: &ServerBatch, completions: &[(RowKey, RowState)]) -> bool {
+        batch.partition_seqs.is_some() || !batch.evicted_keys.is_empty() || !completions.is_empty()
+    }
+
     pub(crate) fn apply_server_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
@@ -630,7 +635,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
 
         let filtered = self.unlogged && batch.source_filtered;
-        let atomic = batch.partition_seqs.is_some() || !batch.evicted_keys.is_empty() || !completions.is_empty();
+        let atomic = Self::is_atomic_page(batch, &completions);
         if atomic { self.finish_jobs()?; }
         let mut partitions = self.manifest.partition_seqs.clone();
         // Staged rows act as a copy-on-write layer over the memtable: nothing in

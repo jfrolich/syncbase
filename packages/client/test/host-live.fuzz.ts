@@ -2192,6 +2192,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [102284662, "a server event for a row the replica lacked moved a window's count, which the server's next answer took back"],
     [214053472, "a pending write moved a page's row past the end of the server's page: the page was empty until the server took the write"],
     [195033490, "the same for a view of the whole model, whose rows two pending writes had moved past the end of the server's page"],
+    [269259, "a partitioned page finished a running eviction, and the tabs kept the rows it removed"],
   ];
   for (const [seed, found] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {

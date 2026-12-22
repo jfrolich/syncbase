@@ -14,7 +14,7 @@ use syncbase_core::live::{
     decode_update, run_subscription, LiveTable, SubMode, SubResult, SubscribeRequest,
 };
 use syncbase_core::{
-    CommittedEvent, FieldSchema, FieldType, LoadStrategy, MemoryObjectStore, MemoryWalStore,
+    CommittedEvent, FieldSchema, FieldType, JobRequest, LoadStrategy, MemoryObjectStore, MemoryWalStore,
     ModelSchema, MutationOp, QuerySpec, RowKey, RowState, SchemaDescriptor, ServerBatch,
     SyncbaseEngine, Value,
 };
@@ -364,6 +364,31 @@ fn changing_only_the_group_field_promotes_a_hidden_runner_up() {
     w.commit(put(1, "eng", 2, "other"), true);
     assert!(w.take());
     assert_eq!(w.shown().len(), 2);
+}
+
+#[test]
+fn a_page_that_finishes_a_running_eviction_tells_the_tab_which_rows_left() {
+    let mut w = World::new(&[(true, 1), (true, 2)], SubMode::Rows);
+    w.go_local();
+    assert!(w.take());
+    let evicted = RowKey::new("Issue", id(0));
+    assert!(w.rows.contains_key(&evicted));
+    let job = JobRequest::Evict { keys: [evicted.clone()].into(), allowed_groups: None };
+    assert!(w.host.start_job(job).unwrap());
+    // Unrelated to the evicted row, but its cursors publish with it in one swap.
+    let mut event = CommittedEvent::new(1, None, put(2, "eng", 3, "new"));
+    event.partition_id = Some("p".into());
+    let page = ServerBatch {
+        events: vec![event],
+        partition_seqs: Some([("p".to_string(), 1)].into()),
+        head_seq: 1,
+        ..Default::default()
+    };
+    w.live.apply_server_batch(&mut w.host, &page).unwrap();
+    assert!(w.take());
+    assert!(!w.rows.contains_key(&evicted));
+    let shown: Vec<_> = w.shown().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(shown, [id(1), id(2)]);
 }
 
 #[test]

@@ -1585,6 +1585,10 @@ impl LiveTable {
         if self.tabs.is_empty() {
             return e.apply_server_page(batch, completions);
         }
+        // Before such a page the engine finishes a running job itself, unseen by the tabs.
+        if SyncbaseEngine::<O, W>::is_atomic_page(batch, &completions) {
+            self.finish_job(e)?;
+        }
         let mut predicted: BTreeSet<_> = batch.evicted_keys.iter().map(|k| k.key.clone()).collect();
         let mut unknown = false;
         for ev in &batch.events {
