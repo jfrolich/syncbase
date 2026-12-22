@@ -1038,7 +1038,11 @@ The Explorer keeps an in-memory replica for the current workspace, schema and id
 
 ### Write policies
 
-The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. Earlier versions allowed it; such writes now fail with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups. Add per-model rules with `createPolicyBeforeWriteHook`:
+The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. Earlier versions allowed it; such writes now fail with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
+
+**A `beforeWrite` hook must have no side effects.** It runs before the commit is durable, and the commit can still fail or be retried after it. Send email, call another service or charge a card from an [outbox job](#transactional-outbox) instead.
+
+Add per-model rules with `createPolicyBeforeWriteHook`:
 
 ```ts
 import { createPolicyBeforeWriteHook, getScalarField } from "@syncbase/cf";
