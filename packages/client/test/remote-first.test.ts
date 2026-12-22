@@ -200,6 +200,34 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
+  test("unloading a slice keeps a row that a queued server batch moves into another slice", async () => {
+    const { srv, host, transport, held, close } = setup(0);
+    srv.commit([put("x", "eng", 1)]);
+    const sync = host.host.sync;
+    await sync.connect("tab", params);
+    const two = { model: "Issue", indexName: "prio", keyValue: "2" };
+    await sync.loadPartial("tab", [slice, two]);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchDelta.bind(transport);
+    transport.fetchDelta = async (...args) => {
+      started.resolve();
+      await release.promise;
+      return fetch(...args);
+    };
+    // The move is lost, so the next batch makes the host repair the gap first.
+    transport.dropNext = 1;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: { prio: 2 } } as MutationOp }]);
+    srv.commit([put("y", "eng", 2)]);
+    await started.promise;
+    const unload = sync.unloadSlices("tab", [slice], [{ model: "Issue", id: "x" }]);
+    await Promise.resolve();
+    release.resolve();
+    await unload;
+    expect(sync.sliceLoaded(host.host.opfsHost!, two)).toBeTrue();
+    expect(held().sort()).toEqual(["x", "y"]);
+    close();
+  });
+
   test("a failed first load never gates socket reconnect", async () => {
     const { store, transport, close } = setup(0);
     await store.connect();

@@ -500,8 +500,7 @@ export class HostSync {
   async unloadSlices(tabId: string, slices: SliceKey[], keys: RowKey[]): Promise<number> {
     const host = await this._deps.ready();
     this.restoreSlices(host);
-    let changed = false;
-    const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
+    const dropped: SliceKey[] = [];
     for (const s of slices) {
       const e = this._desiredSlices.get(sliceKey(s));
       const window = this._windows.has(sliceKey(s));
@@ -512,22 +511,27 @@ export class HostSync {
       if ((e?.tabs.size ?? 0) === 0 && !this._deps.sliceBound?.(s)) {
         this._slices.delete(sliceKey(s));
         this._windows.delete(sliceKey(s));
-        changed = true;
-        // Its rows as the replica holds them, not only the ones the tab knows of (its cache
-        // entry may have gone, or never named them all).
+        dropped.push(s);
+      }
+    }
+    if (!dropped.length) return 0;
+    this.saveSlices(host);
+    void this.syncSubscriptions();
+    // In line with server batches: one queued before may move a row into a slice that stays.
+    return this.enqueue(async () => {
+      const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
+      // Its rows as the replica holds them, not only the ones the tab knows of (its cache
+      // entry may have gone, or never named them all).
+      for (const s of dropped) {
         try {
           for (const r of decodeRows(host.engine!.scanIndex(s.model, s.indexName, s.keyValue))) evict.set(`${r.key.model}\u0000${r.key.id}`, r.key);
         } catch {}
       }
-    }
-    if (changed) {
-      this.saveSlices(host);
-      void this.syncSubscriptions();
-    }
-    if (evict.size === 0 || !changed) return 0;
-    const covered = this.covering();
-    return this.evictRows([...evict.values()].filter(({ model, id }) =>
-      ![host.engine!.get(model, id), host.engine!.getRawConfirmed?.(model, id)].some(row => row && covered({ model, id }, decodeRow(row)))));
+      const covered = this.covering();
+      const gone = [...evict.values()].filter(({ model, id }) =>
+        ![host.engine!.get(model, id), host.engine!.getRawConfirmed?.(model, id)].some(row => row && covered({ model, id }, decodeRow(row))));
+      return gone.length ? this.evict(host, gone) : 0;
+    });
   }
 
   /** Whether a loaded slice, a window or a view of the whole model still holds a row, so an unload must leave it. */
