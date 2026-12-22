@@ -19,6 +19,7 @@ import {
   fromWireAggregateResult,
   fromWireExplainReport,
   fromWireQueryResult,
+  indexKeyFields,
   isRowDeleted,
   toMigrationRegistry,
 } from "@syncbase/client";
@@ -120,24 +121,11 @@ export function partialQuerySpec(
   indexName: string,
   keyValue: string,
 ): QuerySpec {
-  const m = schema.models[model];
-  const typed = (field: string, raw: string): string | number | boolean => {
-    const t = m?.fields.find((f) => f.name === field)?.fieldType;
-    if (t === "number") {
-      const n = Number(raw);
-      return raw.trim() !== "" && Number.isFinite(n) ? n : raw;
-    }
-    if (t === "boolean") return raw === "1" || raw === "true";
-    return raw;
-  };
   let filter: FilterExpr;
   if (indexName === "id" || indexName === "_id") {
     filter = { type: "eq", field: "_id", value: keyValue };
   } else {
-    const compound = m?.indexes.find((i) => i.name === indexName && i.fields.length > 0);
-    const fields = compound ? compound.fields : [indexName];
-    const parts = fields.length > 1 ? keyValue.split("\x1f") : [keyValue];
-    const clauses: FilterExpr[] = fields.map((f, i) => ({ type: "eq", field: f, value: typed(f, parts[i] ?? "") }));
+    const clauses: FilterExpr[] = indexKeyFields(schema, model, indexName, keyValue).map(([field, value]) => ({ type: "eq", field, value }));
     filter = clauses.length === 1 ? clauses[0]! : { type: "and", clauses };
   }
   return { model, filter, sort: [{ field: "_id", direction: "asc" }] };

@@ -42,12 +42,14 @@ import {
   type PendingMutation,
   type RowKey,
   type RowState,
+  type SchemaDescriptor,
   type ServerBatch,
   isRowDeleted,
   modelSubscriptionHash,
   subscriptionHash,
 } from "./types.ts";
 import { opToRustJson } from "./engine-binding.ts";
+import { indexKeyFields } from "./query-types.ts";
 import type { HostTrace } from "./host-trace.ts";
 
 /** What the host pushes to its tabs (`syncStatus`), from which a store serves its sync observables. */
@@ -266,6 +268,7 @@ export class HostSync {
   /** Slices being fetched: subscribed before their rows are asked for (section 8.9). */
   private readonly _fetching = new Map<string, { slice: SliceKey; n: number }>();
   /** The instant models (held whole: subscribed with their model hash), from the host's schema. */
+  private _schema: SchemaDescriptor | null = null;
   private _instant: string[] | null = null;
   /** The subscription set last given to the transport (sorted, joined). */
   private _sentSubs: string | null = null;
@@ -315,9 +318,7 @@ export class HostSync {
     this._connectRequested = false;
     if (this._bootstrapped || !this._deps.transport() || this._upstream.status !== "idle") return;
     if (this.replicaRestored(host)) return;
-    const schema = host.schemaJson ? (JSON.parse(host.schemaJson) as { models?: Record<string, { loadStrategy?: string }> }) : null;
-    const instant = new Set(Object.entries(schema?.models ?? {}).filter(([, m]) => m.loadStrategy === "instant").map(([name]) => name));
-    this.hold(instant);
+    this.hold(new Set(this.instantModels(host)));
   }
 
   private hold(models: ReadonlySet<string>): void {
@@ -527,7 +528,7 @@ export class HostSync {
           for (const r of decodeRows(host.engine!.scanIndex(s.model, s.indexName, s.keyValue))) evict.set(`${r.key.model}\u0000${r.key.id}`, r.key);
         } catch {}
       }
-      const covered = this.covering();
+      const covered = this.covering(host);
       const gone = [...evict.values()].filter(({ model, id }) =>
         ![host.engine!.get(model, id), host.engine!.getRawConfirmed?.(model, id)].some(row => row && covered({ model, id }, decodeRow(row))));
       return gone.length ? this.evict(host, gone) : 0;
@@ -535,12 +536,22 @@ export class HostSync {
   }
 
   /** Whether a loaded slice, a window or a view of the whole model still holds a row, so an unload must leave it. */
-  private covering(extra: SliceKey[] = []): (key: RowKey, row: RowState) => boolean {
+  private covering(host: OpfsWorkerHost, extra: SliceKey[] = []): (key: RowKey, row: RowState) => boolean {
     const kept = [...this.slices(), ...extra, ...Array.from(this._windows.values(), w => w.slice)]
       // The window of a model outlives the views that asked for it. Only a mounted one keeps rows.
-      .filter(s => !isModelSlice(s) || this._deps.sliceBound?.(s));
-    return (key, row) => kept.some(s => s.model === key.model && (isModelSlice(s) ||
-      (s.indexName === "id" ? key.id : String((row.fields[s.indexName] as { value?: unknown } | undefined)?.value)) === s.keyValue));
+      .filter(s => !isModelSlice(s) || this._deps.sliceBound?.(s))
+      .map(s => ({ s, matches: this.sliceFilter(host, s) }));
+    return (key, row) => kept.some(({ s, matches }) => s.model === key.model && (isModelSlice(s) ||
+      (s.indexName === "id" ? key.id === s.keyValue : matches(f => (row.fields[f] as { value?: unknown } | undefined)?.value))));
+  }
+
+  /** Whether the values `read` gives (of every field, or with `partial` of the ones that changed) fit a slice's index key. */
+  private sliceFilter(host: OpfsWorkerHost, s: SliceKey) {
+    const fields = indexKeyFields(this.schema(host)!, s.model, s.indexName, s.keyValue);
+    return (read: (field: string) => unknown, partial = false): boolean => {
+      const values = fields.map(([field, want]) => [read(field), want] as const).filter(([v]) => !partial || v !== undefined);
+      return values.length > 0 && values.every(([v, want]) => v != null && (typeof want === "string" ? String(v) : v) === want);
+    };
   }
 
   /** Whether a slice's rows are in the replica (loaded this session, or restored with it). */
@@ -947,14 +958,17 @@ export class HostSync {
     return [...hashes].sort((a, b) => a - b);
   }
 
+  /** The app's schema, once the engine is open with it (a host never changes it). */
+  private schema(host: OpfsWorkerHost): SchemaDescriptor | null {
+    return this._schema ??= host.schemaJson ? JSON.parse(host.schemaJson) as SchemaDescriptor : null;
+  }
+
   private instantModels(host: OpfsWorkerHost): string[] {
-    if (this._instant) return this._instant;
-    const schema = host.schemaJson ? (JSON.parse(host.schemaJson) as { models?: Record<string, { loadStrategy?: string }> }) : null;
+    const schema = this.schema(host);
     if (!schema) return [];
-    this._instant = Object.entries(schema.models ?? {})
+    return this._instant ??= Object.entries(schema.models ?? {})
       .filter(([, m]) => m.loadStrategy === "instant")
       .map(([name]) => name);
-    return this._instant;
   }
 
   /**
@@ -1421,7 +1435,7 @@ export class HostSync {
   private async enteringRows(host: OpfsWorkerHost, b: ServerBatch, fresh: CommittedEvent[], signal?: AbortSignal): Promise<Uint8Array | undefined> {
     const transport = this._deps.transport();
     if (!transport || !this._slices.size || !fresh.length) return;
-    const slices = this.slices();
+    const slices = this.slices().map(s => ({ s, matches: this.sliceFilter(host, s) }));
     const instant = new Set(this.instantModels(host));
     const patches = new Map<string, { model: string; id: string; seq: number; pid?: string; fields: Record<string, unknown> } | null>();
     const visit = (op: MutationOp, seq: number, pid?: string) => {
@@ -1443,8 +1457,7 @@ export class HostSync {
     }
     const reqs: PartialLoadRequest[] = [];
     for (const patch of patches.values()) {
-      if (!patch || !slices.some(s => s.model === patch.model && Object.hasOwn(patch.fields, s.indexName) &&
-          String(patch.fields[s.indexName]) === s.keyValue)) continue;
+      if (!patch || !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) continue;
       const raw = host.engine!.getRawConfirmed?.(patch.model, patch.id);
       if (raw && !decodeRow(raw).incomplete) continue;
       reqs.push({ model: patch.model, indexName: "id", keyValue: patch.id, syncGroups: this.sliceGroups(), schemaVersion: this.defaultParams().schemaVersion });
@@ -1725,7 +1738,7 @@ export class HostSync {
         // updates, drop rows whose last interested tab left during any step.
         const stale = ingested.filter(i => !current(slices[i]!) && !this._deps.sliceBound?.(slices[i]!));
         if (stale.length) {
-          const covered = this.covering(slices.filter(current));
+          const covered = this.covering(host, slices.filter(current));
           const keys = [];
           for (const i of stale) {
             for (const { key, row } of results[i]!.rows) if (!covered(key, row)) keys.push({ ...key, seq: row.updatedSeq });

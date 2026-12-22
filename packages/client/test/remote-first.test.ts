@@ -14,6 +14,7 @@ import {
   SyncedStore,
   buildSchemaDescriptor,
   createInProcessHost,
+  decodeRow,
   DEFAULT_PAGE_SIZE,
   field,
   model,
@@ -226,6 +227,27 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     expect(sync.sliceLoaded(host.host.opfsHost!, two)).toBeTrue();
     expect(held().sort()).toEqual(["x", "y"]);
     close();
+  });
+
+  test("a composite slice keeps its rows when another slice unloads, and fetches a row a patch moves in", async () => {
+    const composite = structuredClone(schema);
+    composite.models.Issue!.indexes = [{ name: "teamPrio", fields: ["teamId", "prio"] }];
+    const srv = new ScriptedServer(wasm, composite);
+    srv.commit([put("both", "eng", 1), put("eng", "eng", 2), put("enters", "des", 1)]);
+    const { host } = createInProcessHost({ schema: composite, wasm, dbName: "composite", transport: srv.transport(),
+      opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+    await host.sync.connect("tab", params);
+    await host.sync.loadPartial("tab", [slice, { model: "Issue", indexName: "teamPrio", keyValue: "eng\x1f1" }]);
+    await host.sync.unloadSlices("tab", [slice], []);
+    const title = (id: string) => {
+      const row = host.opfsHost!.engine!.get("Issue", id);
+      return row && (decodeRow(row).fields.title as { value: unknown }).value;
+    };
+    expect([title("both"), title("eng")]).toEqual(["t-both", undefined]);
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "enters", fields: { teamId: "eng" } } as MutationOp }]);
+    await host.sync.idle();
+    expect(title("enters")).toBe("t-enters");
+    host.dispose();
   });
 
   test("a failed first load never gates socket reconnect", async () => {
