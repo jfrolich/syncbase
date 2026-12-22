@@ -739,49 +739,175 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
   const groups = ["team:eng", "team:design", "team:secret"];
   let mutId = 0;
 
-  // Run random partitioned writes, flushes, DO restarts, and rejected changes of owner!
-  for (let step = 0; step < 25; step++) {
-    const act = rng.int(0, 5);
-    if (act <= 2) {
-      const g = rng.pick(groups);
-      const id = `${g.replace("team:", "")}-${rng.int(1, 3)}`;
-      await sharded.commitBatch({
-        userId: "admin",
-        syncGroups: groups,
-        mutations: [
-          {
-            localSeq: ++mutId,
-            clientEventId: `pm-${mutId}`,
-            op: {
-              op: "put",
-              model: "SimIssue",
-              id,
-              fields: { title: `v${mutId}`, teamId: g.replace("team:", ""), votes: mutId },
-              syncGroups: [g],
-            },
-          },
-        ],
-      });
-    } else if (act === 3) {
-      // Flush all partitions to R2
-      await sharded.flushAllL0ToR2();
-    } else if (act === 4) {
-      const src = getPartition("team:eng");
-      await src.ensureInitialized();
-      const cand = await src.getAuthoritativeRow("SimIssue", "eng-1");
-      if (cand && !isRowDeleted(cand)) {
-        const conflict = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [{
-          clientEventId: `foreign-${step}`, localSeq: ++mutId,
-          op: { op: "patch", model: "SimIssue", id: "eng-1", fields: {}, syncGroups: ["team:design"] },
-        }] });
-        expect(conflict.rejected[0]?.reason).toBe("immutable_partition_key");
-      }
-    } else if (act === 5) {
-      // Restart a random partition sequencer DO from SQLite + R2
-      const pid = rng.pick(groups);
-      seqByPart.delete(pid);
-      await getPartition(pid).ensureInitialized();
+  // A connected client of two of the groups, whose host names the partition of each write. It
+  // misses some batches and gets others twice. IDs `clash-*` are used in every partition.
+  const mine = ["team:design", "team:eng"];
+  const link = emittingTransport();
+  Object.assign(link.transport, { repairsOnConnect: true });
+  let open = false;
+  let onState = (_state: "connected" | "disconnected") => {};
+  link.transport.onConnectionState = (listener) => {
+    onState = listener;
+    return () => {};
+  };
+  link.transport.connect = async (params) => {
+    open = true;
+    await params.repair!(await sharded.getHeadSeq(mine));
+    await params.drained!();
+    onState("connected");
+  };
+  link.transport.disconnect = () => {
+    open = false;
+    onState("disconnected");
+  };
+  link.transport.fetchBootstrap = async (allowed) =>
+    new PartitionedEdgeSegmentReader(r2).readBootstrap("ws-part-sim", mine, allowed, await sharded.readHotRows(allowed));
+  link.transport.fetchDelta = (after, allowed, opts) => sharded.readDelta(after, allowed, opts);
+  // As the fan-out does: each batch says how far the source was before it, whatever the client got.
+  const sent: PartitionCursorMap = {};
+  const deliver = (batch: ServerBatch, { drop = 0, twice = 0 } = {}) => {
+    const events = batch.events.filter((ev) => mine.includes(ev.partitionId!));
+    if (events.length === 0) return;
+    const prevPartitionSeqs: PartitionCursorMap = {};
+    for (const [pid, seq] of Object.entries(batch.partitionSeqs ?? {})) {
+      prevPartitionSeqs[pid] = Math.max(sent[pid] ?? 0, (events.find((ev) => ev.partitionId === pid)?.seq ?? 1) - 1);
+      sent[pid] = Math.max(sent[pid] ?? 0, seq);
     }
+    for (const { op } of events) ids.add(op.id);
+    if (rng.chance(drop) || !open) return;
+    for (let i = rng.chance(twice) ? 2 : 1; i > 0; i--) link.emit({ ...batch, events, rejected: [], prevPartitionSeqs });
+  };
+  const faults = { drop: 0.2, twice: 0.2 };
+  const ids = new Set<string>();
+  const committing = new Set<Promise<void>>();
+  link.transport.sendMutations = async (mutations) => {
+    for (const { op } of mutations) expect(mine).toContain(op.partition!);
+    const commit = sharded.commitBatch({ userId: "me", syncGroups: mine, mutations });
+    const done = commit.then(() => void committing.delete(done));
+    committing.add(done);
+    const { rejected, ackedClientEventIds, ...batch } = await commit;
+    deliver({ ...batch, rejected: [] });
+    if (rejected.length || ackedClientEventIds?.length) link.emit({ events: [], rejected, headSeq: 0, ...(ackedClientEventIds && { ackedClientEventIds }) });
+  };
+  const live = hostStore({ models: [SimIssue], transport: link.transport, syncGroups: mine, partitions: resolver, retryBaseDelayMs: 1 });
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await live.store.connect();
+
+    // Run random partitioned writes, flushes, DO restarts, and rejected changes of owner!
+    for (let step = 0; step < 40; step++) {
+      const act = rng.int(0, 9);
+      if (act >= 6) {
+        const held = live.confirmedRows("SimIssue");
+        const row = rng.chance(0.7) && held.length > 0 ? await live.store.load(SimIssue, rng.pick(held).key.id) : null;
+        if (!row) {
+          const g = rng.pick(mine);
+          await live.store.create(SimIssue, { title: `c${step}`, teamId: g.slice(5), votes: step }, { id: `own-${step}`, syncGroups: [g] }).save();
+        } else if (rng.chance(0.2)) {
+          await row.delete();
+        } else {
+          row.title = `edit-${row.teamId}-${step}`;
+          await row.save();
+        }
+        if (rng.chance(0.7)) await live.settled();
+      } else if (act <= 2) {
+        const g = rng.pick(groups);
+        const clash = rng.chance(0.4);
+        const id = clash ? `clash-${rng.int(1, 2)}` : `${g.replace("team:", "")}-${rng.int(1, 3)}`;
+        if (clash && rng.chance(0.2)) {
+          deliver(await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [
+            { localSeq: ++mutId, clientEventId: `pm-${mutId}`, op: { op: "delete", partition: g, model: "SimIssue", id } }] }), faults);
+          continue;
+        }
+        deliver(await sharded.commitBatch({
+          userId: "admin",
+          syncGroups: groups,
+          mutations: [
+            {
+              localSeq: ++mutId,
+              clientEventId: `pm-${mutId}`,
+              op: {
+                op: "put",
+                partition: g,
+                model: "SimIssue",
+                id,
+                fields: { title: `v${mutId}`, teamId: g.replace("team:", ""), votes: mutId },
+                syncGroups: [g],
+              },
+            },
+          ],
+        }), faults);
+      } else if (act === 3) {
+        // Flush all partitions to R2
+        await sharded.flushAllL0ToR2();
+      } else if (act === 4) {
+        const src = getPartition("team:eng");
+        await src.ensureInitialized();
+        const cand = await src.getAuthoritativeRow("SimIssue", "eng-1");
+        if (cand && !isRowDeleted(cand)) {
+          const conflict = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [{
+            clientEventId: `foreign-${step}`, localSeq: ++mutId,
+            op: { op: "patch", partition: "team:eng", model: "SimIssue", id: "eng-1", fields: {}, syncGroups: ["team:design"] },
+          }] });
+          // The connected client may have deleted the row meanwhile.
+          const still = await src.getAuthoritativeRow("SimIssue", "eng-1");
+          if (still && !isRowDeleted(still)) expect(conflict.rejected[0]?.reason).toBe("immutable_partition_key");
+          expect(conflict.rejected).toHaveLength(1);
+        }
+      } else if (act === 5) {
+        // Restart a random partition sequencer DO from SQLite + R2
+        const pid = rng.pick(groups);
+        // One instance at a time: none of its writes is under way.
+        while (committing.size > 0) await Promise.all(committing);
+        seqByPart.delete(pid);
+        await getPartition(pid).ensureInitialized();
+      }
+    }
+
+    const until = async (done: () => boolean) => {
+      for (let i = 0; i < 200 && !done(); i++) {
+        await live.settled();
+        if (i > 20) await new Promise((r) => setTimeout(r, 2)); // A reconnect.
+      }
+    };
+    await until(() => live.store.hostSyncStatus!.pending === 0);
+    // One more write in each of its partitions shows the client what it missed.
+    for (const g of mine) {
+      deliver(await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [{ localSeq: ++mutId, clientEventId: `pm-${mutId}`,
+        op: { op: "put", partition: g, model: "SimIssue", id: `last-${g}`, fields: { title: "last", teamId: g.slice(5), votes: 0 }, syncGroups: [g] } }] }));
+    }
+    const { partitionSeqs } = await sharded.getHeadSeq(mine);
+    await until(() => !live.store.hostSyncStatus!.error && mine.every((g) => live.confirmed("SimIssue", `last-${g}`)));
+    const status = live.store.hostSyncStatus!;
+    expect(status).toMatchObject({ error: null, pending: 0 });
+    // A snapshot's rows can be ahead of its cursor.
+    for (const g of mine) expect(live.store.partitionSeqs[g]!).toBeLessThanOrEqual(partitionSeqs![g]!);
+    const shown = new Map(live.confirmedRows("SimIssue").map((r) => [r.key.id, r.row]));
+    const stored = new Map<string, Array<[string, RowState]>>();
+    for (const g of mine) {
+      for (const id of ids) {
+        const row = await getPartition(g).getAuthoritativeRow("SimIssue", id);
+        if (!row || isRowDeleted(row)) continue;
+        expect(`team:${row.fields.teamId!.value}`).toBe(g);
+        stored.set(id, [...(stored.get(id) ?? []), [g, row]]);
+      }
+    }
+    for (const [id, row] of shown) {
+      // Every row is one partition's row whole, whatever the other one did.
+      const [from, truth] = stored.get(id)!.find(([g]) => g === row.partition)!;
+      expect({ id, from, fields: row.fields }).toEqual({ id, from, fields: truth.fields });
+    }
+    for (const [id, rows] of stored) {
+      // The hidden row of a clash stays out until its next put when the shown one was deleted.
+      if (!id.startsWith("clash-") || rows.length === 2) expect([id, shown.get(id)?.partition]).toEqual([id, rows[0]![0]]);
+      if (rows.length === 2) {
+        expect(status.idClashes?.map((c) => [c.key.id, c.shown, c.hidden])).toContainEqual([id, ...mine]);
+      }
+    }
+  } finally {
+    console.warn = warn;
+    live.dispose();
   }
 
   await sharded.flushAllL0ToR2();
@@ -821,6 +947,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
         clientEventId: `tail-${mutId}`,
         op: {
           op: "put" as const,
+          partition: g,
           model: "SimIssue",
           id: `tail-${mutId}`,
           fields: { title: "tail", teamId: g.replace("team:", ""), votes: 1 },

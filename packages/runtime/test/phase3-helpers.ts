@@ -73,6 +73,11 @@ export function del(id: string): MutationOp {
   return { op: "delete", model: "Issue", id };
 }
 
+/** `op` naming the partition it goes to. */
+export function at(partition: string, op: MutationOp): MutationOp {
+  return { ...op, partition };
+}
+
 let eventCounter = 0;
 
 /** One user entry; client event ids are deterministic per `tag`. */

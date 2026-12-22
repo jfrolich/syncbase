@@ -42,7 +42,7 @@ import {
   workspaceStoragePrefix,
   createWasmSegmentCodec,
 } from "../src/index.ts";
-import { bunSqlite, entry, put, schema as issueSchema, uniqueTag } from "./phase3-helpers.ts";
+import { at, bunSqlite, entry, put, schema as issueSchema, uniqueTag } from "./phase3-helpers.ts";
 import { deferred, listing, tick } from "./wal-test-helpers.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
@@ -671,7 +671,7 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     for (let round = 0; round < 3; round++) {
       for (const team of ["team:a", "team:b"]) {
         await router.commitBatch(
-          entry(uniqueTag("pe"), Array.from({ length: 4 }, (_, i) => put(`${team}-${round}-${i}`, { title: `r${round}`, votes: i, teamId: "eng" }, [team]))),
+          entry(uniqueTag("pe"), Array.from({ length: 4 }, (_, i) => at(team, put(`${team}-${round}-${i}`, { title: `r${round}`, votes: i, teamId: "eng" }, [team])))),
         );
       }
       await router.flushAllL0ToR2();
@@ -732,7 +732,7 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     const { router } = partitioned(store, { catchUpFactor: 0 });
     const groups = ["team:a", "team:b"];
     const commit = (team: string, id: string, title: string) =>
-      router.commitBatch(entry(uniqueTag("pw"), [put(id, { title, votes: 1, teamId: "eng" }, [team])], groups));
+      router.commitBatch(entry(uniqueTag("pw"), [at(team, put(id, { title, votes: 1, teamId: "eng" }, [team]))], groups));
     for (let i = 0; i < 6; i++) await commit("team:a", `a${i}`, `a ${i}`);
     await commit("team:b", "b0", "b 0");
     await router.flushAllL0ToR2();

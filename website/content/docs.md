@@ -344,6 +344,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `models` | `ModelClass[]` | All model classes (or `schema`, or a `lockfile`). |
 | `lockfile` | `syncbase.lock.json` | The schema lockfile, the same one the store is given. |
 | `commands` | `CommandDefinition[]` | Semantic commands. They run in the host. |
+| `partitions` | `PartitionResolver` | The server's resolver, when it splits the workspace by sync group, field or your own rule. See [Writing to a split workspace](#writing-to-a-split-workspace). |
 | `schemaVersion` | `number` | The app's schema version (default: the lockfile's, else `1`). |
 | `migrations` | `MigrationRegistry \| Migration[]` | Forward migrations for a local copy and pending writes saved by an older version. |
 | `dbName` | `string` | Name of the saved local copy. |
@@ -377,7 +378,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `aggregate(Model, spec, { filter?, overlay? }?)` | Reactive grouped aggregate over local rows; does not request missing rows itself. See [Grouped aggregates](#grouped-aggregates). |
 | `explain(Model, spec?, { analyze?, overlay? }?)` | Asynchronous local query plan; `spec` omits `model`. `analyze: true` also executes it. |
 | `remoteQuery(spec)`, `remoteAggregate(spec)`, `remoteExplain(spec, { analyze? }?)` | One-shot server reads over authorized rows. Require an upstream transport. See [Server queries and explain](#server-queries-and-explain). |
-| `runCommand(cmd, target, payload)` | Run a semantic command. See [Commands](#commands). |
+| `runCommand(cmd, target, payload, { partition? }?)` | Run a semantic command. See [Commands](#commands). In a [split workspace](#writing-to-a-split-workspace), `partition` says where an unloaded `target` is. |
 | `files.upload`, `files.download`, `files.signedUrl`, `files.delete` | Transfer files and create expiring links. See [Files](#files). |
 | `createOverlay`, `applyLocalToOverlay`, `promoteOverlay`, `discardOverlay`, `listOverlays` | Named drafts. See [Overlays](#overlays). |
 | `setAwareness(channel, bytes \| null)`, `awareness(channel)`, `pauseAwareness()`, `resumeAwareness()` | Ephemeral presence. See [Presence](#presence). |
@@ -386,7 +387,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 
 ### Reactive properties
 
-`connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`. Reading them inside `useQuery` or `useReactive` re-renders on change.
+`connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`, `hostSyncStatus` (the host's cursors and error, plus up to 100 each of `idClashes` and `droppedWrites`). Reading them inside `useQuery` or `useReactive` re-renders on change.
 
 ## Files
 
@@ -711,7 +712,7 @@ export default defineSyncbaseApp({
 
 Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on Bun. The default export supplies `models` or `schema`, shared `commands`, `serverCommands`, policies and optional authenticated HTTP routes outside `/sync/`. The same definition works with `createCloudflareSyncbase` below. A server definition takes precedence over a shared command of the same name.
 
-`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. They may include groups the caller does not hold, so this is where to share a row with, say, an audit group. A scope room stamps its own ACL on every operation. For sharded workspaces, supply the partition resolver's `resolveOp` as `resolvePartition` on each sequencer.
+`execute(ctx)` runs inside the source's transaction. It can read `current`, `payload`, `workspaceId`, `partitionId`, `scopeKey`, `scopeId`, `nowMs`, `userId`, `userSyncGroups` and `trusted`. **Do not perform external I/O.** `await ctx.getRow(model, id)` is a trusted read within this source, even outside the caller's groups. Authorize any data you derive from it. Return a primitive mutation array or `{ mutations, outbox?, abortLanes? }`, never nested batches or commands. Set related rows' groups explicitly. They may include groups the caller does not hold, so this is where to share a row with, say, an audit group. A scope room stamps its own ACL on every operation. For sharded workspaces, give each sequencer the resolver as `partitions`.
 
 `ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only trusted server calls, including job-bound commands, can run an `internalOnly` command. A wire flag cannot grant trust.
 
@@ -1472,22 +1473,47 @@ When sync groups change, the TypeScript host cancels the old connection, discard
 
 Partial loads preserve field clocks without advancing replication cursors. Partitioned responses carry `evictedKeys: [{ model, id, partitionId, seq }]`. TypeScript and Swift check each eviction against its own cursor, row owner and row clock. A row loaded at A:70 survives A:6 and B:1001 evictions but leaves at A:71.
 
-**Partition keys are immutable.** A `patch` or `put` that routes an existing `(model, id)` to a different partition fails with `immutable_partition_key`. Create a new ID in the target partition, then delete the old row. These are separate commits. Deletion does not free the old ID for another partition.
+### Writing to a split workspace
 
-Hash and model routing derive ownership from the row key. For dynamic routing, `PartitionedWorkspaceSequencer` requires each target to implement `commitPartitionBatch` and reserve ownership after authorization. Built-in sequencers share a write-once owner directory in the workspace object store. Reservations survive a failed log write, so retry on the same partition. Each new row costs one conditional PUT, sent 16 at a time per commit. If another partition already owns one of the rows, the sequencer plans the commit again without that write, so `beforeWrite` hooks and server commands can run twice. With `speculativeRelay`, rows are reserved one at a time.
+`PartitionedWorkspaceSequencer` splits one workspace over several sequencers. How you split it decides what a write must say:
 
-Rows written before the directory existed have no owner on record, so another partition could reuse their IDs. If you host `PartitionedWorkspaceSequencer` with a dynamic resolver, stop the old writers and reserve the existing rows once before the new version accepts writes. Reserve the live rows of every partition before the deleted ones:
+- With `hashPartitionResolver` or `modelPartitionResolver`, the row's key gives its partition. Writes stay as they are.
+- With `syncGroupPartitionResolver` or your own resolver, **every write names its partition** (`op.partition`), except to models listed in `fixedByKey`.
+
+Give the host the server's resolver, and it names the partition for you:
 
 ```ts
-for (const rows of ["live", "deleted"] as const) {
-  for (const sequencer of partitions) {
-    const { claimed, conflicts } = await sequencer.claimPartitionRows(rows);
-    if (rows === "live" && conflicts.length) console.warn(sequencer.partitionId, claimed, conflicts);
-  }
-}
+// syncbase.worker.ts
+import { serveSyncbaseHost, syncGroupPartitionResolver } from "@syncbase/client";
+serveSyncbaseHost({ models: MODELS, commands, partitions: syncGroupPartitionResolver() });
+
+// In the app
+const task = store.create(Task, { title: "Ship it" }, { syncGroups: ["team:a"] });
+await task.save();                                             // "team:a", from the new row's data
+task.title = "Shipped";
+await task.save();                                             // "team:a", from the loaded row
+await store.runCommand(archive, id, {}, { partition: "team:a" }); // only an ID: you name it
 ```
 
-A live conflict means two partitions already hold the same ID. Copy one of the rows to a new ID and delete the original. You can run the loop again after a failure. Syncbase Cloud keeps its own directory and needs no backfill.
+A write to an ID the host does not hold fails with `partition_required` until you name the partition or load the row. On the server, set `op.partition` on each mutation you pass to `commitBatch`, and `partition` on the command that finishes an outbox job. Give a sequencer that a router reaches over RPC the same resolver as its `partitions` option, so it can check each write.
+
+The server looks nothing up and stores nothing extra to route a write. It rejects:
+
+| Reason | When |
+| --- | --- |
+| `partition_required` | The write names no partition. Older clients get this until they update. |
+| `forbidden` | The caller cannot access that partition. |
+| `cross-partition write` | A new row's data gives another partition. |
+| `immutable_partition_key` | The edit would move the row to another partition. |
+| `row_not_in_partition` | That partition has no such row. |
+
+To move a row, create it under a new ID in the target partition, then delete the old one. These are two separate commits.
+
+**IDs must be unique across the whole workspace.** The partition says where a write goes and is not part of a row's identity. Generated IDs are unique. If you choose IDs yourself, do not reuse one in another partition, even after deleting the row. The server does not check for this.
+
+If two partitions do hold a live row with the same ID, sync continues and every other row still applies. Clients and merged server queries show the row of the partition whose name sorts first. Fields of the two rows never mix, and an edit goes to the partition of the row on screen. The host logs a warning and lists the clash in `store.hostSyncStatus.idClashes` as `{ key, shown, hidden }`. Swift lists it in `client.idClashes`. To repair it, copy one row to a new ID and delete the original. If you delete the row that is shown, the other one appears after its next `put` or the next time it loads. A merged server query hides the second row without reporting it, so a client that only queries a partial model may not see the warning.
+
+**Upgrading a split workspace.** Update the clients and give their hosts `partitions` before the server, because the new server rejects writes that name no partition. Stored rows need no migration. An upgraded host gives each pending edit a partition from the row it holds or the edit's own data. It drops an edit when neither gives one, logs a warning, and lists it in `store.hostSyncStatus.droppedWrites` with the reason. Unsplit workspaces, scoped rooms, and hash and model splits need no change. Syncbase Cloud keeps its own directory and fills in the partition of each write itself.
 
 `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 

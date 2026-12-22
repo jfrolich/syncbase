@@ -161,13 +161,13 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _minClientSchemaVersion: number;
   private readonly _crdtCoalescer?: DocumentCrdtCoalescer<HibernatableWebSocket>;
   /**
-   * The hot-row mirror: a rows-only Rust engine (no postings; it serves no queries) that folds
-   * every relayed batch, opened with the first one.
+   * The hot-row mirror: rows-only Rust engines (no postings; they serve no queries) that fold
+   * every relayed batch, each opened with its first one. One per partition ("" without any), so
+   * that an ID two partitions share has both rows.
    */
-  private _hotRowEngine: Promise<RustEngine> | null = null;
-  private _hotRowEngineReady: RustEngine | null = null;
+  private readonly _hotRowEngines = new Map<string, RustEngine>();
   private readonly _hotRowSchema?: SchemaDescriptor;
-  private readonly _hotRowWasm?: RustWasmModule;
+  private _hotRowWasm?: RustWasmModule | Promise<RustWasmModule>;
 
   /**
    * Cross-user write pump:
@@ -863,13 +863,12 @@ export class WorkspaceFanout implements FanoutTarget {
    * `/sync/bootstrap` and `/sync/partial` can avoid hitting the Sequencer DO.
    */
   readHotRows(syncGroups: string[], model?: string): FanoutHotRowsLookupResult {
-    const engine = this._hotRowEngineReady;
-    if (!engine || !this._hotRowMirrorWarm) {
+    if (!this._hotRowMirrorWarm) {
       return { warm: false, rows: [] };
     }
     const allowed = new Set(syncGroups);
     const rows: Array<{ key: RowKey; row: RowState }> = [];
-    for (const item of engine.exportConfirmedRows(true)) {
+    for (const item of [...this._hotRowEngines.values()].flatMap(engine => engine.exportConfirmedRows(true))) {
       if (model && item.key.model !== model) continue;
       const isAllowed =
         item.row.syncGroups.length === 0 || item.row.syncGroups.some((g) => allowed.has(g));
@@ -885,6 +884,7 @@ export class WorkspaceFanout implements FanoutTarget {
             syncGroupsSeq: item.row.syncGroupsSeq ?? 0,
             syncGroups: [...item.row.syncGroups],
             updatedSeq: item.row.updatedSeq,
+            ...(item.row.partition !== undefined && { partition: item.row.partition }),
           },
         });
       }
@@ -914,9 +914,9 @@ export class WorkspaceFanout implements FanoutTarget {
       this._hotRowMirrorWarm = false;
       return;
     }
+    const grouped = new Map<string, CommittedEvent[]>();
     // Even a disabled mirror needs a contiguous live boundary for gap detection.
     {
-      const grouped = new Map<string, CommittedEvent[]>();
       for (const ev of batch.events) {
         const pid = ev.partitionId ?? batch.partitionId ?? "";
         let list = grouped.get(pid);
@@ -978,18 +978,22 @@ export class WorkspaceFanout implements FanoutTarget {
     }
 
     if (this._hotRowSchema && batch.events.length > 0) {
-      const engine = await (this._hotRowEngine ??= this.openHotRowEngine(this._hotRowSchema));
-      await engine.applyServerBatch(batch);
+      const wasm = await (this._hotRowWasm ??= loadDefaultWasmModule());
+      for (const [pid, events] of grouped) {
+        if (!events.length) continue;
+        let engine = this._hotRowEngines.get(pid);
+        if (!engine) this._hotRowEngines.set(pid, engine = this.openHotRowEngine(wasm, this._hotRowSchema));
+        await engine.applyServerBatch(pid ? { events, rejected: [], headSeq: events.at(-1)!.seq, partitionId: pid } : batch);
+      }
       this._hotRowMirrorWarm = !Array.from(this._hotStreams.values()).some(s => s.repairThrough !== undefined);
     }
   }
 
-  private async openHotRowEngine(schema: SchemaDescriptor): Promise<RustEngine> {
-    const engine = new RustEngine(this._hotRowWasm ?? (await loadDefaultWasmModule()), schema);
+  private openHotRowEngine(wasm: RustWasmModule, schema: SchemaDescriptor): RustEngine {
+    const engine = new RustEngine(wasm, schema);
     engine.setRowsOnly(true);
     // A mirror of rows the sequencer owns: nothing reopens it.
     engine.setUnlogged(true);
-    this._hotRowEngineReady = engine;
     return engine;
   }
 

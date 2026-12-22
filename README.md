@@ -269,7 +269,7 @@ client  write ──▶ local overlay ──▶ render (0 ms)
 client  drop overlay · apply seq n · replay pending
 ```
 
-On reconnect, TypeScript and Swift clients catch up to a fixed durable cursor per partition before replaying pending writes. Each eviction carries its source and sequence, so a delayed page cannot remove a newer row or another partition's row. Partition keys are immutable. To transfer an entity, create a new ID in the target partition, then delete the original. The standalone Rust `syncbase-server` supports sync but rejects command mutations with `unsupported_command_host`.
+On reconnect, TypeScript and Swift clients catch up to a fixed durable cursor per partition before replaying pending writes. Each eviction carries its source and sequence, so a delayed page cannot remove a newer row or another partition's row. Partition keys are immutable. To transfer an entity, create a new ID in the target partition, then delete the original. In a workspace split by sync group, field or a custom rule, each write names its partition; the client fills it in. The standalone Rust `syncbase-server` supports sync but rejects command mutations with `unsupported_command_host`.
 
 On Bun and Cloudflare, [server commands](website/content/docs.md#server-commands) commit row changes, a private retry receipt and optional [outbox jobs](website/content/docs.md#transactional-outbox) together. Handlers run in the owning workspace or room. Syncbase fences their writes; external calls still need provider idempotency or reconciliation. See the [detached build and approval example](packages/runtime/test/agent-outbox.test.ts).
 

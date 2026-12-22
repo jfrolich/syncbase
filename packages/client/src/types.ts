@@ -104,7 +104,13 @@ export function isRowDeleted(row: RowState): boolean {
   return row.deletedAt >= (row.recreatedSeq ?? 0);
 }
 
-export type MutationOp =
+export type MutationOp = {
+  /**
+   * The partition the write goes to. Required, on every write, by a workspace whose split cannot
+   * be derived from `(model, id)` (`PartitionResolver`); no other workspace takes it.
+   */
+  partition?: string;
+} & (
   | {
       op: "put";
       model: string;
@@ -156,7 +162,19 @@ export type MutationOp =
       id: string;
       ops: MutationOp[];
       syncGroups?: string[];
-    };
+    }
+);
+
+/**
+ * One `(model, id)` used by live rows of two partitions. IDs are unique across a workspace, which
+ * is the app's to ensure; when it fails, a replica shows the row of the partition whose name
+ * sorts first and hides the other.
+ */
+export interface IdClash {
+  key: RowKey;
+  shown: string;
+  hidden: string;
+}
 
 /** Per-partition sequence cursor map (vector clock) for sharded workspace sequencers. */
 export type PartitionCursorMap = Record<string, number>;

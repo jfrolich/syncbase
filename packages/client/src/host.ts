@@ -22,6 +22,7 @@ import { decodeUpdateFrame } from "./row-codec.ts";
 import type { ModelClass } from "./decorators.ts";
 import { type SchemaLockfileLike, hostCompatKey, resolveSchema } from "./schema.ts";
 import { HOST_PROTOCOL, SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
+import type { PartitionResolver } from "./partitions.ts";
 import { isRowDeleted, type CrdtFieldState, type MutationOp, type RowKey, type RowState, type SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./engine-binding.ts";
@@ -147,7 +148,8 @@ export type LiveTabMessage =
   | { kind: "subscribe"; req: LiveSubscribeRequest }
   | { kind: "unsubscribe"; subId: number }
   | { kind: "read"; reqId: number; keys: RowKey[]; view?: string }
-  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string }
+  /** `shown`: the partition of the row the tab shows (`MutationOp.partition`). */
+  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string; shown?: string }
   /** `reqId`: answered as a `read` once the host processed the release (rows of updates taken before it are dropped). */
   | { kind: "release"; keys: RowKey[]; view?: string; reqId?: number }
   | { kind: "overlay"; action: "create" | "discard" | "promote"; name: string; fromOptimistic?: boolean };
@@ -416,7 +418,9 @@ export class LiveHostClient {
   mutate(op: MutationOp, opts: { clientEventId?: string; overlay?: string; scopeKey?: string } = {}): number {
     const localSeq = ++this._localSeq;
     const clientEventId = opts.clientEventId ?? `live-${Date.now().toString(36)}-${localSeq}-${Math.random().toString(36).slice(2, 8)}`;
-    const w = { localSeq, clientEventId, op, ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
+    const row = this.row(op.model, op.id, opts.overlay);
+    const shown = row && !isRowDeleted(row) ? row.partition : undefined;
+    const w = { localSeq, clientEventId, op, ...(shown !== undefined && { shown }), ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
     this._unacked.push(w);
     this.send({ kind: "mutate", ...w });
     return localSeq;
@@ -810,6 +814,12 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
    */
   commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
   /**
+   * How the server splits the workspace (the resolver it was given). With a split by sync group,
+   * field or a custom rule, the host names the partition of each write: that of the row it holds,
+   * or what a new row's data gives.
+   */
+  partitions?: PartitionResolver;
+  /**
    * The app's schema version (default: the lockfile's, else 1). The host saves it with its replica and migrates a
    * replica saved at an older version when it opens it (`migrations`); a tab whose
    * `SyncedStore.schemaVersion` differs is refused at connect (`UpgradeRequiredError`, RFC 0004
@@ -856,7 +866,7 @@ declare const __SYNCBASE_BUILD_TIME__: number | undefined;
 function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostOptions["loadWasm"] }): SharedSyncbaseHostOptions {
   const resolved = opts.schema ? null : opts.models || opts.lockfile ? resolveSchema(opts) : null;
   const schema = opts.schema ?? resolved?.schema;
-  const { commands, migrations, models: _models, lockfile: _lockfile, schemaVersion: _version, buildTime: _buildTime, ...rest } = opts;
+  const { commands, migrations, partitions, models: _models, lockfile: _lockfile, schemaVersion: _version, buildTime: _buildTime, ...rest } = opts;
   const schemaVersion = resolved?.schemaVersion ?? opts.schemaVersion;
   return {
     ...rest,
@@ -867,6 +877,7 @@ function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostO
       ...(commands ? { commands } : {}),
       ...(schemaVersion !== undefined ? { schemaVersion } : {}),
       ...(migrations ? { migrations } : {}),
+      ...(partitions ? { partitions } : {}),
     },
   };
 }

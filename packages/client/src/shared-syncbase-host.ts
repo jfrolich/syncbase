@@ -20,8 +20,8 @@ import {
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
 } from "./transport.ts";
-import { OpfsWorkerHost, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
-import { opToRustJson, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
+import { OpfsWorkerHost, withPartition, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
+import { type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import { jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
 import { encodeRows } from "./row-codec.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
@@ -464,6 +464,7 @@ export class SharedSyncbaseHost {
             this._opfsOptions?.onDatabaseUnavailable?.();
             this.broadcast({ type: "syncStatus", status: this.withDatabaseState(this._sync.status(null)) });
           },
+          onNotice: () => this._sync.pushStatus(),
           onDatabaseTakeover: (from) => this.handOver(from),
           ...(this._worker?.address ? { address: this._worker.address } : {}),
           scheduleStep: async (step, priority) => {
@@ -859,15 +860,15 @@ export class SharedSyncbaseHost {
           t,
           BigInt(msg.localSeq),
           msg.clientEventId,
-          JSON.stringify(opToRustJson(msg.op)),
+          this._opfsHost!.engineOp(engine, msg.op, this._sync.sliceGroups(), msg),
           msg.overlay ?? null,
         );
         // A write of the default view is the host's until the server settles it: saved in
         // `pending.sbw1` (an update acknowledges it only once it is there) and sent upstream once
         // per connection, as the tab wrote it.
         if (pendingJson && msg.overlay === undefined) {
-          const { localSeq } = JSON.parse(pendingJson) as { localSeq: number };
-          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: msg.op, ...(msg.scopeKey && { scopeKey: msg.scopeKey }) });
+          const { localSeq, partition } = JSON.parse(pendingJson) as { localSeq: number; partition?: string };
+          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: withPartition(msg.op, partition), ...(msg.scopeKey && { scopeKey: msg.scopeKey }) });
           // Not awaited: the queue would wait for the network (queries behind it).
           void this.sendLiveWrites();
         } else if (msg.overlay && msg.scopeKey) {
@@ -881,7 +882,7 @@ export class SharedSyncbaseHost {
         if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
         else if (msg.action === "discard") engine.discardOverlay!(msg.name);
         else {
-          const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }> };
+          const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
           void this._opfsHost!.adoptLiveWrites(promoted.pending ?? [], msg.name);
           void this.sendLiveWrites();

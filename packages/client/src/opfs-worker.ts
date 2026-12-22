@@ -1,7 +1,8 @@
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, setMigrationWasm, toMigrationRegistry } from "./migration.ts";
-import type { PartitionCursorMap, PendingMutation, ServerBatch } from "./types.ts";
+import { isPartitioned, type PartitionResolver } from "./partitions.ts";
+import type { IdClash, MutationOp, PartitionCursorMap, PendingMutation, ServerBatch } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
 import { schemaFingerprint } from "./schema.ts";
@@ -181,6 +182,13 @@ export interface OpfsWorkerHostOptions {
    */
   commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
   /**
+   * How the server splits the workspace. With a split by sync group, field or a custom rule the
+   * host fills in the partition of each write (`MutationOp.partition`).
+   */
+  partitions?: PartitionResolver;
+  /** `idClashes` or `droppedWrites` changed. */
+  onNotice?: () => void;
+  /**
    * The app's schema version (default 1), saved with the replica. A replica saved at an older
    * version is migrated when the host opens it (`migrations`, rows and the host's pending
    * writes); one saved at a newer version, or with no path, is discarded and bootstrapped again.
@@ -206,6 +214,20 @@ interface JobStepResult {
   segment?: { id: string } | null;
   /** Rows the job changed (an eviction); their JSON comes from `takeJobAffected`. */
   affectedCount?: number;
+}
+
+/** A saved write that could not be restored: no server will see it. */
+export interface DroppedWrite {
+  clientEventId: string;
+  op: MutationOp;
+  error: string;
+}
+
+const MAX_NOTICES = 100;
+
+/** `op`, naming the partition the engine settled for it. */
+export function withPartition(op: MutationOp, partition: string | undefined): MutationOp {
+  return partition === undefined || partition === op.partition ? op : { ...op, partition };
 }
 
 /** Resolve after one macrotask, so pending messages and timers run first. */
@@ -272,12 +294,21 @@ export class OpfsWorkerHost {
   }> | null = null;
 
   private readonly _commands: ReadonlyArray<CommandDefinition<any>>;
+  private readonly _partitions?: PartitionResolver;
+  private readonly _onNotice?: () => void;
+
+  /** IDs two partitions share, as met since this host opened (the first `MAX_NOTICES`). */
+  readonly idClashes = new Map<string, IdClash>();
+  /** Saved writes that could not be restored (the first `MAX_NOTICES`). */
+  readonly droppedWrites: DroppedWrite[] = [];
 
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
     this._wasm = wasm;
     setMigrationWasm(wasm);
     const defs = options.commands;
     this._commands = Array.isArray(defs) ? defs : Object.values(defs ?? {});
+    this._partitions = options.partitions;
+    this._onNotice = options.onNotice;
     this._autoFlushThreshold = options.autoFlushThreshold ?? 40;
     this._idleFlushMs = options.idleFlushMs ?? 300;
     this._compactAtSegments = options.compactAtSegments ?? 8;
@@ -727,10 +758,12 @@ export class OpfsWorkerHost {
       if (pendingBytes && pendingBytes.length > 0) {
         for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
           try {
-            engine.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
-            livePending.set(p.clientEventId, p);
-          } catch {
-            // Refused now (an unknown command): dropped, as a reject would.
+            livePending.set(p.clientEventId, this.restoreWrite(engine, p, syncGroups ?? []));
+          } catch (err) {
+            // Refused now (an unknown command, no partition to send it to): dropped, as a reject would.
+            const error = err instanceof Error ? err.message : String(err);
+            console.warn(`syncbase: dropped a saved write to ${p.op.model} '${p.op.id}': ${error}`);
+            if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push({ clientEventId: p.clientEventId, op: p.op, error });
           }
         }
       }
@@ -911,8 +944,65 @@ export class OpfsWorkerHost {
     return run;
   }
 
+  /**
+   * A new write as the engine takes it. Where writes must name a partition, the engine settles
+   * which: the named one, else `shown`, the one of the row the tab shows, else the one of the row
+   * the engine shows, else what the data gives.
+   */
+  engineOp(engine: RustWasmEngineInstance, op: MutationOp, groups: readonly string[], opts: { scopeKey?: string; shown?: string } = {}): string {
+    const raw = opToRustJson(op);
+    const resolver = this._partitions;
+    if (!opts.scopeKey && (op.partition !== undefined || (resolver && isPartitioned(resolver, op.model)))) {
+      raw.route = { partition: op.partition ?? opts.shown, dataPartition: resolver && this.dataPartition(engine, resolver, op, groups) };
+    }
+    return JSON.stringify(raw);
+  }
+
+  /** The partition the data of a new row gives, or that of a row saved before rows named theirs. */
+  private dataPartition(engine: RustWasmEngineInstance, resolver: PartitionResolver, op: MutationOp, groups: readonly string[]): string | undefined {
+    let from: MutationOp = op;
+    if (op.op !== "put") {
+      const bytes = engine.get(op.model, op.id);
+      const row = bytes && decodeRow(bytes);
+      if (!row || row.partition) return;
+      const fields = Object.fromEntries(Object.entries(row.fields).flatMap(([k, f]) => (f.kind === "scalar" ? [[k, f.value]] : [])));
+      from = { op: "put", model: op.model, id: op.id, fields, syncGroups: row.syncGroups };
+    }
+    try {
+      return resolver.resolveOp(from, groups);
+    } catch {
+      // It gives none: the engine refuses the write.
+    }
+  }
+
+  /**
+   * Put a write the engine had accepted before back into it. It keeps its partition; one saved
+   * by a build that named none is given one now.
+   */
+  restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation, groups: readonly string[]): PendingMutation {
+    const op = p.op.partition === undefined ? this.engineOp(engine, p.op, groups, p)
+      : JSON.stringify({ ...opToRustJson(p.op), partition: p.op.partition });
+    const { pending } = JSON.parse(engine.applyLocal(p.clientEventId, op)) as { pending: { partition?: string } };
+    return { ...p, op: withPartition(p.op, pending.partition) };
+  }
+
+  private takeIdClashes(ready: ReadyHost): void {
+    const json = ready.engine.takeIdClashes?.();
+    if (!json) return;
+    let found = false;
+    for (const clash of JSON.parse(json) as IdClash[]) {
+      const id = `${clash.key.model}\0${clash.key.id}`;
+      if (this.idClashes.has(id) || this.idClashes.size >= MAX_NOTICES) continue;
+      this.idClashes.set(id, clash);
+      found = true;
+      console.warn(`syncbase: ${clash.key.model} '${clash.key.id}' exists in partitions '${clash.shown}' and '${clash.hidden}': showing the one in '${clash.shown}'`);
+    }
+    if (found) this._onNotice?.();
+  }
+
   /** After a server batch or hydration slice: flush when enough piled up, else later when idle. */
   private afterWrite(ready: ReadyHost): void {
+    this.takeIdClashes(ready);
     ready.dirtySinceFlush++;
     if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
       // Not awaited: the flush steps through the host's queue, behind this request.
@@ -1007,13 +1097,13 @@ export class OpfsWorkerHost {
    * Track writes an overlay promote moved into the default view's queue (`pending`: as
    * `promoteOverlay` reports them); resolves once `pending.sbw1` holds them.
    */
-  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }>, overlay?: string): Promise<void> {
+  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }>, overlay?: string): Promise<void> {
     const ready = this.requireReady();
     let added = false;
     for (const p of pending) {
       if (ready.livePending.has(p.clientEventId)) continue;
       const scopeKey = overlay && this.drafts.get(overlay)?.get(p.clientEventId)?.scopeKey;
-      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: rustJsonToOp(p.op), ...(scopeKey && { scopeKey }) });
+      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), ...(scopeKey && { scopeKey }) });
       added = true;
     }
     return added || this.settleLiveWrites(ready) ? this.savePendingFile(ready) : this._pendingWrite;

@@ -43,6 +43,7 @@ interface CrdtBucket<TOwner> {
   userId: string;
   userSyncGroups: string[];
   opSyncGroups?: string[];
+  partition?: string;
   firstLocalSeq: number;
   updates: Uint8Array[];
   eventIds: string[];
@@ -121,10 +122,11 @@ export class DocumentCrdtCoalescer<TOwner = unknown> {
     if (!this.findMerger(op.model, op.field)) return false;
 
     const opGroupSig = op.syncGroups ? [...op.syncGroups].sort().join(",") : "";
+    const document = `${op.model}\x1f${op.id}\x1f${op.field}\x1f${op.partition ?? ""}`;
     const key =
       this._scope === "per-user"
-        ? `${op.model}\x1f${op.id}\x1f${op.field}\x1f${params.userId}\x1f${opGroupSig}`
-        : `${op.model}\x1f${op.id}\x1f${op.field}\x1f${opGroupSig}`;
+        ? `${document}\x1f${params.userId}\x1f${opGroupSig}`
+        : `${document}\x1f${opGroupSig}`;
 
     let bucket = this._buckets.get(key);
     if (!bucket) {
@@ -136,6 +138,7 @@ export class DocumentCrdtCoalescer<TOwner = unknown> {
         userId: params.userId,
         userSyncGroups: [...params.syncGroups],
         opSyncGroups: op.syncGroups ? [...op.syncGroups] : undefined,
+        partition: op.partition,
         firstLocalSeq: params.mutation.localSeq,
         updates: [],
         eventIds: [],
@@ -207,6 +210,7 @@ export class DocumentCrdtCoalescer<TOwner = unknown> {
         field: bucket.field,
         update: mergedBytes,
         ...(bucket.opSyncGroups ? { syncGroups: bucket.opSyncGroups } : {}),
+        ...(bucket.partition !== undefined ? { partition: bucket.partition } : {}),
       },
       ...(bucket.eventIds.length > 1 ? { coalescedClientEventIds: [...bucket.eventIds] } : {}),
     };

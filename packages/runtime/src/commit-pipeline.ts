@@ -12,15 +12,18 @@ import {
   type CommittedEvent,
   type MigrationRegistry,
   type MutationOp,
+  type PartitionResolver,
   type PendingMutation,
   type RejectedEvent,
   type RowKey,
   type RowState,
   type ScalarValue,
   type SchemaDescriptor,
+  isPartitioned,
   isRowDeleted,
   modelSubscriptionHash,
   parseScopeKey,
+  partitionAccessError,
   subscriptionHash,
   validSyncGroups,
 } from "@syncbase/client";
@@ -171,15 +174,61 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
   }
 }
 
+/** The partition is on the event (`partitionId`), never in the log's ops. */
+function withoutPartition(op: MutationOp): MutationOp {
+  if (op.op === "batch" && op.ops.some(inner => "partition" in inner)) op = { ...op, ops: op.ops.map(withoutPartition) };
+  if (!("partition" in op)) return op;
+  const { partition: _, ...rest } = op;
+  return rest;
+}
+
+type RoutedRow = Pick<RowState, "fields" | "syncGroups">;
+
+/** `row` after `op`, with what a resolver reads of it. */
+function routedRow(op: MutationOp, row: RoutedRow | null, pid = ""): RoutedRow {
+  let groups = op.syncGroups;
+  // Rows keep their groups sorted, so a caller cannot know the order they were created with:
+  // a row stays where it is while its partition's group is still one of them.
+  if (row && groups?.includes(pid)) groups = [pid, ...groups.filter(g => g !== pid)];
+  return {
+    fields: op.op === "put" || op.op === "patch"
+      ? { ...row?.fields, ...Object.fromEntries(Object.entries(op.fields).map(([k, value]) => [k, { kind: "scalar" as const, value, seq: 0 }])) }
+      : row?.fields ?? {},
+    syncGroups: groups?.length && !(row && groups.length === row.syncGroups.length && groups.every(g => row.syncGroups.includes(g)))
+      ? groups : row?.syncGroups ?? [],
+  };
+}
+
+/** Why `op` may not write `row` in partition `pid`. `row` is the live row; `held` counts a deleted one. */
+function partitionError(resolver: PartitionResolver, pid: string | undefined, groups: readonly string[],
+  op: MutationOp, row: RoutedRow | null, next: RoutedRow | null, held: boolean): string | undefined {
+  if (!row && op.op !== "put") return held ? undefined : `row_not_in_partition: '${pid}' has no ${op.model} '${op.id}'`;
+  const owner = (r: RoutedRow) => {
+    const put: MutationOp = { op: "put", model: op.model, id: op.id, syncGroups: r.syncGroups, fields: Object.fromEntries(
+      Object.entries(r.fields).flatMap(([k, f]) => f.kind === "scalar" ? [[k, f.value]] : [])) };
+    try {
+      const own = resolver.resolveOp(put, groups);
+      // Without groups of its own, a row may live in any partition the caller named.
+      return own === pid || pid === undefined ? own : resolver.resolveOp(put, [pid]);
+    } catch {
+      return undefined;
+    }
+  };
+  const target = owner(next!);
+  if (target === pid) return;
+  if (!row) return `cross-partition write: the data of ${op.model} '${op.id}' ${target === undefined ? "gives no partition" : `belongs in '${target}', not '${pid}'`}`;
+  // A row with several groups is stored without their order, so its data alone can point elsewhere.
+  if (next!.syncGroups !== row.syncGroups || target !== owner(row)) return "immutable_partition_key";
+}
+
 export interface CommitPipelineContext {
   stage?: OutboxStage;
   terminal?: boolean;
   serverCommands?: ReadonlyMap<string, ServerCommandDefinition<any>>;
   policies?: Record<string, ModelWritePolicy>;
   trusted?: boolean;
-  resolvePartition?: (op: MutationOp, groups: readonly string[]) => string;
-  /** Reserve a new row for this partition; false when another one owns it. */
-  claimPartition?: (key: RowKey) => boolean | Promise<boolean>;
+  /** How the workspace is split, to check that each write belongs in this partition. */
+  partitions?: PartitionResolver;
   authMode?: "row" | "scope";
   scopeKey?: string;
   scopeAcl?: ScopeAcl;
@@ -518,7 +567,19 @@ export async function planCommit(
         }
         opToApply = upgraded;
       }
-      const migrationError = sourceError(ctx, opToApply);
+      // The primitives of a batch or a command go where the write itself does. Trusted code
+      // picked the partition when it called this sequencer.
+      const named = mut.op.partition ?? (ctx.trusted ? ctx.partitionId : undefined);
+      const routeError = (op: MutationOp) => {
+        if (op.partition !== undefined && (!ctx.partitions || scoped)) return "partition_not_supported: this source takes no partition";
+        if ((op.partition ?? named ?? ctx.partitionId) !== ctx.partitionId) return "cross-partition write";
+        if (!ctx.partitions || scoped) return;
+        if (!isPartitioned(ctx.partitions, op.model)) {
+          return ctx.partitions.resolveOp(op, entry.syncGroups) === ctx.partitionId ? undefined : "cross-partition write";
+        }
+        if (rowAuth) return partitionAccessError(ctx.partitions, op.model, named, entry.syncGroups);
+      };
+      const migrationError = sourceError(ctx, opToApply) ?? routeError(opToApply);
       if (migrationError) {
         for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: migrationError });
         continue;
@@ -642,7 +703,7 @@ export async function planCommit(
         try {
           const input = { model: opToApply.model, id: opToApply.id, current: currentRow, payload: opToApply.payload };
           if (server?.internalOnly && !ctx.trusted) throw new Error("forbidden: internalOnly");
-          if (server && ctx.partitionId && !scoped && !ctx.resolvePartition) throw new Error("partitioned server commands require resolvePartition");
+          if (server && ctx.partitionId && !scoped && !ctx.partitions) throw new Error("partitioned server commands require `partitions`");
           const result = server ? await server.execute({ ...input, workspaceId: ctx.workspaceId,
             partitionId: ctx.partitionId, scopeKey: ctx.scopeKey, scopeId: ctx.scopeKey && parseScopeKey(ctx.scopeKey).id,
             nowMs: Date.now(), userId: entry.userId, userSyncGroups: allowedGroups, trusted: !!ctx.trusted,
@@ -725,13 +786,18 @@ export async function planCommit(
       }
       let invalid: string | undefined;
       const deleted = new Map<string, boolean>();
+      const routed = new Map<string, RoutedRow | null>();
       for (const op of opToApply.op === "batch" ? opToApply.ops : [opToApply]) {
         const row = op.model === original.model && op.id === original.id ? prevRawRow : view.getRawRow(op.model, op.id);
         const key = JSON.stringify([op.model, op.id]);
         const prefixes = ctx.schema.models[op.model]?.allowedSyncGroupPrefixes;
         if (server && !Object.hasOwn(ctx.schema.models, op.model)) invalid = "unknown command target model";
-        if (ctx.resolvePartition && ctx.resolvePartition(op, entry.syncGroups) !== ctx.partitionId) {
-          invalid = ctx.claimPartition && !ctx.trusted ? "immutable_partition_key" : "cross-partition write";
+        invalid ??= routeError(op);
+        if (!invalid && ctx.partitions && !scoped && !ctx.allowQueryOnlyWrites && isPartitioned(ctx.partitions, op.model)) {
+          const live = routed.has(key) ? routed.get(key)! : row && !isRowDeleted(row) ? row : null;
+          const next = op.op === "delete" ? live : routedRow(op, live, ctx.partitionId);
+          invalid = partitionError(ctx.partitions, ctx.partitionId, entry.syncGroups, op, live, next, !!row || routed.has(key));
+          routed.set(key, op.op === "delete" ? null : next);
         }
         if (!scoped && prefixes?.length && op.syncGroups?.some(g => !prefixes.some(p => g.startsWith(p)))) invalid = "forbidden: invalid group prefix";
         if (rowAuth && !server) {
@@ -743,20 +809,11 @@ export async function planCommit(
         else if ((deleted.get(key) ?? (row && isRowDeleted(row)))) invalid = "conflict: cannot patch or update a deleted row";
         if (invalid) break;
       }
-      if (!invalid && ctx.claimPartition) {
-        for (const key of mutationOpRowKeys(opToApply)) {
-          const row = view.getRawRow(key.model, key.id);
-          // A deleted row is claimed again: its ID may have moved before the owner directory existed.
-          if ((!row || isRowDeleted(row)) && !await ctx.claimPartition(key)) {
-            invalid = "immutable_partition_key";
-            break;
-          }
-        }
-      }
       if (invalid) {
         for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: invalid });
         continue;
       }
+      opToApply = withoutPartition(opToApply);
       const seq = view.headSeq() + 1 + pending.length;
       if (expansion && !await stageExpansion(seq)) continue;
       const ev: CommittedEvent = {

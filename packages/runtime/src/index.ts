@@ -31,6 +31,9 @@ export * from "./search-projection.ts";
 export * from "./crdt-coalescer.ts";
 export * from "./fanout.ts";
 export * from "./partitioned-sequencer.ts";
+export {
+  type PartitionResolver, hashPartitionResolver, modelPartitionResolver, syncGroupPartitionResolver,
+} from "@syncbase/client";
 export * from "./compactor.ts";
 export * from "./edge-query.ts";
 export * from "./bootstrap.ts";

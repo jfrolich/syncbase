@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { CommittedEvent, MutationOp, RowKey, ServerBatch } from "@syncbase/client";
 import { createInProcessHost, decodeRow, modelSubscriptionHash, subscriptionHash } from "@syncbase/client";
 import { emittingTransport, hostWasm, memoryOpfs } from "./host-helpers.ts";
-import { RustEngine, WorkspaceFanout, PartitionedWorkspaceSequencer, PartitionedEdgeSegmentReader, syncGroupPartitionResolver } from "../src/index.ts";
+import { defineServerCommand, RustEngine, WorkspaceFanout, PartitionedWorkspaceSequencer, PartitionedEdgeSegmentReader, syncGroupPartitionResolver } from "../src/index.ts";
 import {
   DeltaFold,
   EdgeSegmentReader,
@@ -36,7 +36,7 @@ import {
   emptyManifestIndex,
   createWasmSegmentCodec,
 } from "../src/index.ts";
-import { ALL_GROUPS, bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
+import { ALL_GROUPS, at, bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
 
 const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 
@@ -592,96 +592,81 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 
 describe("authorized page prefixes", () => {
   const groups = ["team:a"];
-  test("rejected partition pages and hydration leave the same position retryable", async () => {
+  test("a rejected partition page leaves the same position retryable", async () => {
     const client = new RustEngine(await loadSyncbaseWasm(), schema);
     const page = (partitionId: string, id: string): ServerBatch => ({ partitionId, headSeq: 1, rejected: [],
       events: [{ seq: 1, clientEventId: null, op: put(id, { title: id }, [partitionId]) }] });
     client.applyCommitted(page("A", "x"));
-    expect(() => client.applyCommitted(page("B", "x"))).toThrow("immutable_partition_key");
-    expect(client.partitionSeqs()).toEqual({ A: 1 });
-    const row = { ...client.get("Issue", "x")!, partition: "B" };
-    await expect(client.hydrateRows([{ key: { model: "Issue", id: "x" }, row }], 20, { B: 20 })).rejects.toThrow("immutable_partition_key");
+    const evictedKeys = [{ model: "Issue", id: "x", partitionId: "B", seq: 5 }];
+    expect(() => client.applyCommitted({ ...page("B", "y"), evictedKeys })).toThrow("eviction outside covered prefix");
     expect(client.partitionSeqs()).toEqual({ A: 1 });
     client.applyCommitted(page("B", "y"));
     expect(client.get("Issue", "y")?.partition).toBe("B");
     expect(client.partitionSeqs()).toEqual({ A: 1, B: 1 });
   });
 
-  test("concurrent first writes reserve one owner even after deletion and SQLite restart", async () => {
+  test("the server takes only writes that name the partition their row belongs in", async () => {
     const store = new MemoryObjectStore();
+    const ran: string[] = [];
+    const add = defineServerCommand<string>({ name: "add", model: "Issue", execute: ({ id, payload }) => {
+      ran.push(id);
+      return [put(id, {}, [payload])];
+    } });
     const databases = ALL_GROUPS.map(() => bunSqlite());
     const open = () => {
-      const targets = ALL_GROUPS.map((partitionId, i) => v2Sequencer(store, databases[i], { partitionId }));
+      const targets = ALL_GROUPS.map((partitionId, i) => v2Sequencer(store, databases[i], { partitionId, serverCommands: [add] }));
       return new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(),
         getPartition: pid => targets[ALL_GROUPS.indexOf(pid)]! });
     };
     const router = open();
-    const writes = await Promise.all(ALL_GROUPS.map(pid => router.commitBatch(entry(pid, [put("same", { title: pid }, [pid])]))));
-    const events = writes.flatMap(b => b.events);
-    expect(events).toHaveLength(1);
-    const owner = events[0]!.partitionId!;
-    const other = ALL_GROUPS.find(pid => pid !== owner)!;
-    expect(writes.flatMap(b => b.rejected)).toEqual([{ clientEventId: `${other}-0`, reason: "immutable_partition_key" }]);
-    expect((await router.commitBatch(entry("del", [del("same")], [owner]))).events).toHaveLength(1);
-    const restarted = open();
-    const conflict = await restarted.commitBatch(entry("reuse", [put("same", { title: "foreign" }, [other])]));
-    expect(conflict.rejected).toEqual([{ clientEventId: "reuse-0", reason: "immutable_partition_key" }]);
-    expect((await restarted.commitBatch(entry("restore", [put("same", { title: "restored" }, [owner])]))).events[0]?.seq).toBe(3);
-  });
-
-  test("a commit reserves the rows of all its users in parallel and drops only the ones another partition owns", async () => {
-    const store = new MemoryObjectStore();
-    const [a, b] = ALL_GROUPS.map(partitionId => v2Sequencer(store, bunSqlite(), { partitionId, rateLimitPerSec: 1,
-      beforeWrite: ({ op }) => op.id === "refused" ? { ok: false, reason: "no" } : { ok: true } }));
-    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(),
-      getPartition: pid => pid === "team:a" ? a! : b! });
-    await router.commitBatch(entry("b", [put("taken", {}, ["team:b"])]));
-    const storePut = store.put.bind(store);
-    let active = 0, peak = 0;
-    store.put = async (...args) => {
-      peak = Math.max(peak, ++active);
-      await Bun.sleep(1);
-      return storePut(...args).finally(() => active--);
+    const seeded = await router.commitBatch(entry("seed", [at("team:a", put("x", { title: "x" }, groups)),
+      at("team:b", put("both", {}, ["team:b", "team:a"]))]));
+    // The partition is on the event, not in the stored op.
+    expect(seeded.events.map(ev => [ev.partitionId, ev.op.partition])).toEqual([["team:a", undefined], ["team:b", undefined]]);
+    const command = (id: string, group: string): MutationOp => ({ op: "command", name: "add", model: "Issue", id, payload: group });
+    const cases: Array<[MutationOp, string | undefined, string[]?]> = [
+      [put("new", {}, groups), "partition_required: a write to 'Issue' must name its partition"],
+      [patch("x", { title: "no" }), "partition_required: a write to 'Issue' must name its partition"],
+      [at("team:b", put("new", {}, ["team:b"])), "forbidden: no access to partition 'team:b'", groups],
+      [at("nowhere", put("new", {}, groups)), "forbidden: no access to partition 'nowhere'"],
+      [at("team:b", put("new", {}, groups)), "cross-partition write: the data of Issue 'new' belongs in 'team:a', not 'team:b'"],
+      [at("team:a", patch("x", {}, ["team:b"])), "immutable_partition_key"],
+      [at("team:a", put("x", {}, ["team:b"])), "immutable_partition_key"],
+      [at("team:b", patch("x", { title: "no" })), "row_not_in_partition: 'team:b' has no Issue 'x'"],
+      [at("team:b", del("x")), "row_not_in_partition: 'team:b' has no Issue 'x'"],
+      [at("team:a", command("away", "team:b")), "cross-partition write: the data of Issue 'away' belongs in 'team:b', not 'team:a'"],
+      [at("team:a", { op: "batch", model: "Issue", id: "x", ops: [patch("x", { title: "no" }), put("y", {}, ["team:b"])] }),
+        "cross-partition write: the data of Issue 'y' belongs in 'team:b', not 'team:a'"],
+      [at("team:a", patch("x", { title: "yes" })), undefined],
+      [at("team:a", command("made", "team:a")), undefined],
+      // Rows keep their groups sorted: "both" now lists team:a first and still belongs to team:b.
+      [at("team:b", patch("both", { title: "yes" })), undefined],
+      [at("team:b", patch("both", {}, ["team:a", "team:b"])), undefined],
+    ];
+    const check = async (r: PartitionedWorkspaceSequencer) => {
+      const run = uniqueTag("case");
+      for (const [i, [op, reason, allowed]] of cases.entries()) {
+        const batch = await r.commitBatch({ ...entry(`${run}-${i}`, [op], allowed), requestId: `${run}-${i}` });
+        expect(batch.rejected.map(x => x.reason), JSON.stringify(op)).toEqual(reason ? [reason] : []);
+        // A fan-out delivers each caller's rejections by request.
+        expect((batch as unknown as { requestResults: Array<{ requestId: string; rejected: unknown[] }> }).requestResults)
+          .toMatchObject([{ requestId: `${run}-${i}`, rejected: batch.rejected }]);
+        expect(batch.events).toHaveLength(reason ? 0 : 1);
+      }
     };
-    const ids = ["r0", "taken", "r1", "refused", "r2", ...Array.from({ length: 20 }, (_, i) => `s${i}`)];
-    // One token per user: planning again after a lost claim must not charge it twice.
-    const batch = await router.commitMultiUserBatch(ids.map((id, i) => ({ ...entry(`many-${i}`, [put(id, { title: id }, ["team:a"])]), userId: `u${i}` })));
-    expect(peak).toBe(16);
-    expect(batch.rejected.sort((x, y) => x.clientEventId.localeCompare(y.clientEventId))).toEqual([
-      { clientEventId: "many-1-0", reason: "immutable_partition_key" }, { clientEventId: "many-3-0", reason: "no" }]);
-    const kept = ids.filter(id => id !== "taken" && id !== "refused");
-    expect(batch.events.map(ev => [ev.seq, ev.op.id])).toEqual(kept.map((id, i) => [i + 1, id]));
-    expect((await a!.readDelta(0, ["team:a"])).events.map(ev => ev.seq)).toEqual(kept.map((_, i) => i + 1));
-    // Validation comes first: a refused write reserves nothing.
-    expect((await router.commitBatch({ ...entry("free", [put("refused", {}, ["team:b"])]), userId: "free" })).rejected[0]?.reason).toBe("no");
-    expect((await store.list({ prefix: "workspaces/ws/owners/" })).objects).toHaveLength(kept.length + 1);
-  });
-
-  test("claimPartitionRows reserves rows written before the owner directory, live rows first", async () => {
-    const store = new MemoryObjectStore();
-    const sequencers = ALL_GROUPS.map(partitionId => v2Sequencer(store, bunSqlite(), { partitionId }));
-    const [a, b] = sequencers;
-    // `commitBatch` on a partition bypasses the directory, as every write did before it existed.
-    await a!.commitBatch(entry("a", [put("moved", {}, ["team:a"]), put("flushed", {}, ["team:a"]), put("twice", {}, ["team:a"])]));
-    await a!.flushL0ToR2();
-    await a!.commitBatch(entry("a2", [del("moved"), put("hot", {}, ["team:a"]), put("gone", {}, ["team:a"]), del("gone")]));
-    await b!.commitBatch(entry("b", [put("moved", {}, ["team:b"]), put("twice", {}, ["team:b"])], ["team:b"]));
-    const run = async () => {
-      const out = [];
-      for (const rows of ["live", "deleted"] as const) for (const s of sequencers) out.push(await s.claimPartitionRows(rows));
-      return out;
-    };
-    const issue = (id: string) => ({ model: "Issue", id });
-    const expected = [{ claimed: 3, conflicts: [] }, { claimed: 1, conflicts: [issue("twice")] },
-      { claimed: 1, conflicts: [issue("moved")] }, { claimed: 0, conflicts: [] }];
-    expect(await run()).toEqual(expected);
-    expect(await run()).toEqual(expected);
-    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(),
-      getPartition: pid => pid === "team:a" ? a! : b! });
-    const steal = await router.commitBatch(entry("steal", [...["flushed", "hot", "gone"].map(id => put(id, {}, ["team:b"])),
-      put("moved", {}, ["team:a"])]));
-    expect(steal.events).toEqual([]);
-    expect(steal.rejected.map(r => r.reason)).toEqual(Array(4).fill("immutable_partition_key"));
+    await check(router);
+    await router.flushAllL0ToR2();
+    await check(open());
+    // A command to a partition the caller cannot reach never runs.
+    ran.length = 0;
+    await router.commitBatch(entry("denied", [at("team:b", command("denied", "team:b"))], groups));
+    expect(ran).toEqual([]);
+    // No lookup and nothing stored beside the log.
+    expect(store.keys().filter(k => !/\/(manifests?|segments|index|packs)(\/|\.json$)/.test(k))).toEqual([]);
+    // A workspace without a split takes no partition.
+    const single = v2Sequencer(new MemoryObjectStore(), bunSqlite());
+    expect((await single.commitBatch(entry("one", [at("team:a", put("x", {}, groups))]))).rejected[0]?.reason)
+      .toBe("partition_not_supported: this source takes no partition");
   });
 
   test("a new ID and deletion survive both partition orders across one-event SQLite pages", async () => {
@@ -689,9 +674,9 @@ describe("authorized page prefixes", () => {
     const a = v2Sequencer(store, bunSqlite(), { partitionId: "team:a" });
     const b = v2Sequencer(store, bunSqlite(), { partitionId: "team:b" });
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a : b });
-    await router.commitBatch(entry("source", [put("old", { title: "old" }, ["team:b"])]));
-    await router.commitBatch(entry("copy", [put("x", { title: "copy" }, groups)]));
-    await router.commitBatch(entry("delete", [{ op: "delete", model: "Issue", id: "old", syncGroups: ["team:b"] }]));
+    await router.commitBatch(entry("source", [at("team:b", put("old", { title: "old" }, ["team:b"]))]));
+    await router.commitBatch(entry("copy", [at("team:a", put("x", { title: "copy" }, groups))]));
+    await router.commitBatch(entry("delete", [at("team:b", del("old"))]));
     await a.commitBatch(entry("edit", [patch("x", { title: "new" })]));
     for (const order of [ALL_GROUPS, [...ALL_GROUPS].reverse()]) {
       const client = new RustEngine(await loadSyncbaseWasm(), schema);
@@ -835,8 +820,8 @@ describe("authorized page prefixes", () => {
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a! : b! });
     const edge = new PartitionedEdgeSegmentReader(store, codec);
     // B is far ahead of A: its position says nothing about A's.
-    await router.commitBatch(entry("b", Array.from({ length: 9 }, (_, i) => put(`b${i}`, { teamId: "other" }, ["team:b"]))));
-    await router.commitBatch(entry("seed", [put("x", { title: "base", teamId: "other" }, ["team:a"])]));
+    await router.commitBatch(entry("b", Array.from({ length: 9 }, (_, i) => at("team:b", put(`b${i}`, { teamId: "other" }, ["team:b"])))));
+    await router.commitBatch(entry("seed", [at("team:a", put("x", { title: "base", teamId: "other" }, ["team:a"]))]));
     await a!.flushL0ToR2();
     const { transport } = emittingTransport({ headSeq: 9, partitionSeqs: { "team:a": 1, "team:b": 9 } });
     let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
@@ -854,9 +839,9 @@ describe("authorized page prefixes", () => {
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ALL_GROUPS });
     await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
-    await router.commitBatch(entry("enter", [patch("x", { teamId: "eng" }, ["team:a"])]));
+    await router.commitBatch(entry("enter", [at("team:a", patch("x", { teamId: "eng" }, ["team:a"]))]));
     const target = await router.getHeadSeq(ALL_GROUPS);
-    await router.commitBatch(entry("leave", [{ op: "delete", model: "Issue", id: "x", syncGroups: ["team:a"] }]));
+    await router.commitBatch(entry("leave", [at("team:a", del("x"))]));
     await repair(target);
     expect(covered).toEqual([{ "team:a": 1, "team:b": 9 }, { "team:a": 3, "team:b": 9 }]);
     expect(host.opfsHost!.partitionSeqs).toEqual({ "team:a": 2, "team:b": 9 });

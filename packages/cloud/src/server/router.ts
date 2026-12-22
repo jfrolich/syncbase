@@ -12,7 +12,6 @@ function target(env: Env, c: EngineConfig, pid: string): PartitionSequencerTarge
   return {
     commitBatch: entry => stub.commit(c, pid, [entry]),
     commitMultiUserBatch: entries => stub.commit(c, pid, entries),
-    commitPartitionBatch: entries => stub.commit(c, pid, entries),
     readDelta: (after, groups, options) => stub.delta(c, pid, after, groups, options),
     readHotRows: (groups, model) => stub.hot(c, pid, groups, model),
     readTail: model => stub.tail(c, pid, model),
@@ -49,7 +48,7 @@ function validate(c: EngineConfig, op: MutationOp) {
   } else check(op.op === "delete" || op.op === "command");
 }
 
-/** Resolve field-less patches and deletes through the sharded row directory.
+/** Fill in the partition of each write. Field-less patches and deletes find it in the sharded row directory.
  * Only the owning sequencer may claim a new row, after its write policy passes. */
 export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntry[]): Promise<ServerBatch> {
   const base = resolver(c.partitions);
@@ -87,7 +86,7 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
   await Promise.all(requests);
   for (const entry of entries) entry.mutations = entry.mutations.filter(m => owners.has(m.op));
   const batch = c.partitions.strategy === "single" ? await sequencer(env, c, "").commit(c, "", entries) :
-    await new PartitionedWorkspaceSequencer({ workspaceId: root(c), resolver: { ...base, resolveOp: op => owners.get(op)! },
+    await new PartitionedWorkspaceSequencer({ workspaceId: root(c), resolver: { ...base, fixedByKey: true, resolveOp: op => owners.get(op)! },
       getPartition: pid => target(env, c, pid) }).commitMultiUserBatch(entries);
   batch.rejected.push(...rejected);
   return batch;

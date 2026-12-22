@@ -287,6 +287,7 @@ export class MigrationRegistry {
       }
       ver = nextVer;
     }
+    if (current && op.partition !== undefined) current = { ...current, partition: op.partition };
     return current;
   }
 

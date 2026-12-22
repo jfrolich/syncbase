@@ -12,6 +12,7 @@ import {
   generateId,
   isRowDeleted,
   toMigrationRegistry,
+  type PartitionResolver,
 } from "@syncbase/client";
 import { RustEngine } from "./rust-engine.ts";
 import { EdgeSegmentReader } from "./compactor.ts";
@@ -37,7 +38,7 @@ import {
   planTransaction,
 } from "./commit-pipeline.ts";
 import { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts";
-import { WalFencedError, mapWithConcurrency } from "./epoch-wal.ts";
+import { WalFencedError } from "./epoch-wal.ts";
 import {
   DoSqliteWalStore,
   type CommandReceipt,
@@ -258,7 +259,8 @@ export interface WorkspaceSequencerOptions extends ReceiptRetention {
   /** Keep receipts for commands even without server commands or an outbox. */
   durableReceipts?: boolean;
   policies?: CommitPipelineContext["policies"];
-  resolvePartition?: CommitPipelineContext["resolvePartition"];
+  /** The workspace's split. Needed by server commands and by partitions a router reaches over RPC. */
+  partitions?: PartitionResolver;
   beforeWrite?: BeforeWriteHook;
   fanoutTargets?: FanoutTarget[];
   /** Number of WAL events before flushing an immutable L0 segment to R2. */
@@ -645,9 +647,7 @@ export class WorkspaceSequencer {
       commands: this._commandMap,
       serverCommands: new Map(options.serverCommands?.map(cmd => [cmd.name, cmd])),
       policies: options.policies,
-      resolvePartition: options.resolvePartition,
-      claimPartition: options.resolvePartition && this.partitionId && !options.scopeKey
-        ? this.partitionClaim(this.partitionId) : undefined,
+      partitions: options.partitions,
       beforeWrite: this._beforeWrite,
       maxMutationBytes: this._maxMutationBytes,
       maxMutationsPerBatch: this._maxMutationsPerBatch,
@@ -1542,60 +1542,10 @@ export class WorkspaceSequencer {
     return this.commitEntries(entries, this._commitCtx);
   }
 
-  /** A write-once reservation, shared by all shards and retained across deletes.
-   * A retry after a failed WAL write can only use the same partition. */
-  private partitionClaim(pid: string): (key: RowKey) => Promise<boolean> {
-    const prefix = workspaceStoragePrefix(this.workspaceId, undefined, this._keyPrefixMode);
-    return async ({ model, id }) => {
-      const key = `${prefix}/owners/${await fingerprint([model, id])}`;
-      if (await this._objectStore.put(key, pid, { onlyIf: { absent: true } }) !== "conflict") return true;
-      const owner = await this._objectStore.get(key);
-      if (!owner || owner === "not-modified") throw new Error("owner unavailable");
-      return await owner.text() === pid;
-    };
-  }
-
-  /**
-   * Reserve this partition's existing rows in the owner directory. Needed once for a
-   * dynamically routed workspace written before the directory existed: run it for the `live`
-   * rows of every partition, then for the `deleted` ones, so that a row which moved belongs to
-   * the partition that still shows it. Safe to repeat. `conflicts` belong to another partition.
-   */
-  async claimPartitionRows(rows: "live" | "deleted"): Promise<{ claimed: number; conflicts: RowKey[] }> {
-    if (!this.partitionId || this.options.scopeKey) throw new Error("claimPartitionRows requires a workspace partition");
-    await this.flushL0ToR2();
-    await this.refreshManifest();
-    const found = new Map<string, { key: RowKey; deletedAt: number; recreatedSeq: number }>();
-    for (const segment of this._manifest.segments) {
-      const object = await this._r2.get(this.segmentR2Key(segment.id));
-      if (!object) throw new Error(`segment ${segment.id} was replaced while reading; run claimPartitionRows again`);
-      let items: Array<{ key: RowKey; row: RowState }> = this._codec.readRows(new Uint8Array(await object.arrayBuffer()));
-      const version = segment.schemaVersion ?? 1;
-      if (version < this.schemaVersion && this.migrations.canMigrate(version, this.schemaVersion)) {
-        items = this.migrations.migrateRows(items, version, this.schemaVersion);
-      }
-      for (const { key, row } of items) {
-        if (isSystemModel(key.model)) continue;
-        const id = JSON.stringify([key.model, key.id]);
-        const seen = found.get(id);
-        found.set(id, { key, deletedAt: Math.max(seen?.deletedAt ?? -1, row.deletedAt ?? -1),
-          recreatedSeq: Math.max(seen?.recreatedSeq ?? 0, row.recreatedSeq ?? 0) });
-      }
-    }
-    const keys = [...found.values()].filter(r => (r.deletedAt >= r.recreatedSeq) === (rows === "deleted")).map(r => r.key);
-    const claimed = await mapWithConcurrency(keys, 16, this.partitionClaim(this.partitionId));
-    const conflicts = keys.filter((_, i) => !claimed[i]);
-    return { claimed: keys.length - conflicts.length, conflicts };
-  }
-
-  async commitPartitionBatch(entries: CommitBatchEntry[], resolver: import("./partitioned-sequencer.ts").PartitionResolver): Promise<ServerBatch> {
-    const pid = this.partitionId;
-    if (!pid) throw new Error("Missing partition ID");
-    return this.commitEntries(entries, {
-      ...this._commitCtx,
-      resolvePartition: (op, groups) => resolver.resolveOp(op, groups),
-      claimPartition: resolver.fixedByKey ? undefined : this.partitionClaim(pid),
-    });
+  /** Commit writes routed by `partitions`, which this sequencer checks them against. */
+  async commitPartitionBatch(entries: CommitBatchEntry[], partitions: PartitionResolver): Promise<ServerBatch> {
+    if (!this.partitionId) throw new Error("Missing partition ID");
+    return this.commitEntries(entries, { ...this._commitCtx, partitions });
   }
 
   /** Host-only entry point. Trust never comes from an RPC or mutation property. */
@@ -1605,9 +1555,9 @@ export class WorkspaceSequencer {
 
   async commitProjection(scopeKey: string, command: WorkspaceCommand) {
     if (!command.idempotencyKey || this.options.scopeKey) throw new Error("invalid workspace projection");
-    const { name, id, payload } = structuredClone(command);
+    const { name, id, payload, partition } = structuredClone(command);
     const key = encodeTuple(["scope-proj", this.workspaceId, scopeKey, command.idempotencyKey]);
-    return this.commitOutbox({ write: { command: { name, id, payload } }, terminal: true,
+    return this.commitOutbox({ write: { command: { name, id, payload, partition } }, terminal: true,
       receipt: { key, fingerprint: await fingerprint({ name, id, payload }) } });
   }
 
@@ -1625,9 +1575,7 @@ export class WorkspaceSequencer {
       terminal: tx.terminal }, undefined, tx);
   }
 
-  /** `owners` and `tokens`: claims and rate limit verdicts of an attempt that lost a row to another partition. */
-  private async prepare(ctx: CommitPipelineContext, entries: CommitBatchEntry[], tx?: OutboxTransaction,
-    owners = new Map<string, boolean>(), tokens: boolean[] = []): Promise<Awaited<ReturnType<typeof planTransaction>>> {
+  private async prepare(ctx: CommitPipelineContext, entries: CommitBatchEntry[], tx?: OutboxTransaction): Promise<Awaited<ReturnType<typeof planTransaction>>> {
     const position = this._commitPosition + 1;
     const receipt = tx?.receipt;
     const prior = receipt && this._receipts.get(receipt.key);
@@ -1649,20 +1597,11 @@ export class WorkspaceSequencer {
     const loaded = new Set<string>();
     const seen = new Set<string>();
     let head = this._manifest.headSeq;
-    let token = 0;
-    const claim = ctx.claimPartition;
-    const unclaimed = new Map<string, RowKey>();
     const apply = async (events: CommittedEvent[]) => {
       scratch.applyCommitted({ events, headSeq: events.at(-1)!.seq, rejected: [] });
     };
     try {
-      const plan = await planTransaction({ ...ctx, stage,
-        consumeRateToken: userId => tokens[token++] ??= ctx.consumeRateToken(userId),
-        claimPartition: claim && (key => {
-          const k = JSON.stringify([key.model, key.id]);
-          if (!owners.has(k)) unclaimed.set(k, key);
-          return owners.get(k) ?? true;
-        }), view: {
+      const plan = await planTransaction({ ...ctx, stage, view: {
         headSeq: () => head,
         getRow: (model, id) => scratch.get(model, id),
         getRawRow: (model, id) => scratch.getRawConfirmed(model, id),
@@ -1686,13 +1625,6 @@ export class WorkspaceSequencer {
       if (tx && plan.rejected.length) {
         plan.events.length = 0;
         return plan;
-      }
-      if (claim && unclaimed.size) {
-        // Claim what the whole commit creates at once, and only rows whose writes were accepted.
-        const written = new Set(plan.events.flatMap(ev => ev.routes!.map(r => JSON.stringify([r.model, r.id]))));
-        const claims = [...unclaimed].filter(([k]) => written.has(k));
-        await mapWithConcurrency(claims, 16, async ([k, key]) => { owners.set(k, await claim(key)); });
-        if (claims.some(([k]) => !owners.get(k))) return await this.prepare(ctx, entries, tx, owners, tokens);
       }
       if (stage.abortLanes.size) plan.abort = this.outboxRunner.capture(stage.abortLanes);
       if (receipt) plan.receipts.push({ ...receipt, commitPosition: position, domainSeq: head, createdAt: Date.now() });
@@ -2825,6 +2757,7 @@ export class WorkspaceSequencer {
             syncGroupsSeq: raw.syncGroupsSeq ?? 0,
             syncGroups: [...raw.syncGroups],
             updatedSeq: raw.updatedSeq,
+            ...(raw.partition !== undefined && { partition: raw.partition }),
           },
         });
       }

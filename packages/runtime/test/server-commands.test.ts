@@ -7,7 +7,7 @@ import {
   ObjectEpochWalStore, RustEngine, WorkspaceFanout, WorkspaceSequencer, createWasmSegmentCodec, defineServerCommand,
   type HibernatableWebSocket, type WalBatchV4, type WalStore,
 } from "../src/index.ts";
-import { bunSqlite, entry, put, patch, schema } from "./phase3-helpers.ts";
+import { at, bunSqlite, entry, put, patch, schema } from "./phase3-helpers.ts";
 import { deferred, PausableStore } from "./wal-test-helpers.ts";
 
 const wasm = await loadSyncbaseWasm();
@@ -108,18 +108,18 @@ test("trusted writes and projections respect router ownership before staging out
   const resolver = syncGroupPartitionResolver();
   const objectStore = new MemoryObjectStore();
   const sql = bunSqlite();
-  const foreign = put("x", { title: "foreign" }, ["team:b"]);
+  const foreign = put("x", { title: "foreign" }, ["team:a"]);
   const project = defineServerCommand({ name: "project", model: "Issue", execute: () => ({
     mutations: [foreign], outbox: [{ id: "mail", topic: "mail", payload: {} }],
   }) });
-  const options = { workspaceId, wasm, schema, objectStore, resolvePartition: resolver.resolveOp };
+  const options = { workspaceId, wasm, schema, objectStore, partitions: resolver };
   const a = new WorkspaceSequencer({ ...options, partitionId: "team:a", sql: bunSqlite() });
   const b = new WorkspaceSequencer({ ...options, partitionId: "team:b", sql, serverCommands: [project] });
   const router = new PartitionedWorkspaceSequencer({ workspaceId, resolver, getPartition: pid => pid === "team:a" ? a : b });
-  expect((await router.commitBatch(entry("seed", [put("x", {}, ["team:a"])]))).events).toHaveLength(1);
-  expect((await b.commitTrusted(entry("direct", [foreign]))).rejected[0]?.reason).toBe("immutable_partition_key");
+  expect((await router.commitBatch(entry("seed", [at("team:a", put("x", {}, ["team:a"]))]))).events).toHaveLength(1);
+  expect((await b.commitTrusted(entry("direct", [foreign]))).rejected[0]?.reason).toContain("belongs in 'team:a', not 'team:b'");
   const result = await b.commitProjection("room", { name: "project", id: "x", payload: {}, idempotencyKey: "project" });
-  expect(result.rejected[0]?.reason).toBe("immutable_partition_key");
+  expect(result.rejected[0]?.reason).toContain("belongs in 'team:a', not 'team:b'");
   expect(sql.count("sb_outbox")).toBe(0);
   expect(b.durableSeq).toBe(0);
 });
@@ -128,7 +128,8 @@ test("trusted entry points bypass client policy, never partition, tombstone or p
   const internal = defineServerCommand<string>({ name: "add", model: "Issue", internalOnly: true,
     execute: ctx => ({ mutations: [ctx.payload === "nested" ? command(1) : patch(ctx.payload, { votes: 7 })] }) });
   const options = { workspaceId, wasm, schema, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
-    serverCommands: [internal], partitionId: "local", resolvePartition: (op: MutationOp) => op.id === "remote" ? "other" : "local" };
+    serverCommands: [internal], partitionId: "local", 
+    partitions: { fixedByKey: true, resolveOp: (op: MutationOp) => op.id === "remote" ? "other" : "local", partitionsForUser: () => ["local", "other"] } };
   expect(() => new WorkspaceSequencer({ ...options, speculativeRelay: true })).toThrow("speculativeRelay");
   const seq = new WorkspaceSequencer({ ...options, policies: { Issue: { serverOnlyFields: ["votes"],
     beforeWrite: ({ op }) => op.op === "patch" ? { ok: true, op: patch(op.id, { votes: 99 }) } : { ok: true } } } });

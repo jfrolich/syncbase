@@ -29,7 +29,7 @@ import {
   sweepOrphans,
   syncGroupPartitionResolver,
 } from "../src/index.ts";
-import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
+import { at, bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import {
   EventRows,
   GROUPS,
@@ -407,7 +407,7 @@ describe("edge reader: randomized differential through the endpoints", () => {
       }
     };
     const commit = async (group: string, ops: MutationOp[]) => {
-      const batch = await sharded.commitBatch(entry(uniqueTag("p"), ops, [group]));
+      const batch = await sharded.commitBatch(entry(uniqueTag("p"), ops.map((op) => at(group, op)), [group]));
       await applyBatch(batch, group);
     };
     const oracle = () => buildOracle(schema, rootsOf, (groups) => resolver.partitionsForUser(groups));
@@ -426,7 +426,7 @@ describe("edge reader: randomized differential through the endpoints", () => {
           const from = row.row.syncGroups[0]!;
           const to = r.pick(GROUPS.filter((g) => g !== from));
           const conflict = await sharded.commitBatch(entry(uniqueTag("foreign"), [
-            { op: "patch", model: row.key.model, id: row.key.id, fields: {}, syncGroups: [to] },
+            at(from, { op: "patch", model: row.key.model, id: row.key.id, fields: {}, syncGroups: [to] }),
           ], GROUPS));
           expect(conflict.rejected[0]?.reason).toBe("immutable_partition_key");
           count("move");

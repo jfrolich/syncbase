@@ -687,8 +687,8 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
         userId: "alice",
         syncGroups: ["team:eng", "team:design"],
         mutations: [
-          { localSeq: 1, clientEventId: "p-1", op: { op: "put", model: "Issue", id: "eng-1", fields: { title: "Eng task", teamId: "eng" }, syncGroups: ["team:eng"] } },
-          { localSeq: 2, clientEventId: "p-2", op: { op: "crdtUpdate", model: "Issue", id: "eng-1", field: "body", update: u1, syncGroups: ["team:eng"] } },
+          { localSeq: 1, clientEventId: "p-1", op: { partition: "team:eng", op: "put", model: "Issue", id: "eng-1", fields: { title: "Eng task", teamId: "eng" }, syncGroups: ["team:eng"] } },
+          { localSeq: 2, clientEventId: "p-2", op: { partition: "team:eng", op: "crdtUpdate", model: "Issue", id: "eng-1", field: "body", update: u1, syncGroups: ["team:eng"] } },
           { localSeq: 3, clientEventId: "p-3", op: { op: "put", model: "AuditLog", id: "log-1", fields: { message: "created eng-1" }, syncGroups: ["team:eng"] } },
         ],
       },
@@ -696,7 +696,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
         userId: "bob",
         syncGroups: ["team:design"],
         mutations: [
-          { localSeq: 1, clientEventId: "p-4", op: { op: "put", model: "Issue", id: "des-1", fields: { title: "Design task", teamId: "design" }, syncGroups: ["team:design"] } },
+          { localSeq: 1, clientEventId: "p-4", op: { partition: "team:design", op: "put", model: "Issue", id: "des-1", fields: { title: "Design task", teamId: "design" }, syncGroups: ["team:design"] } },
         ],
       },
     ]);
@@ -761,7 +761,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       userId: "alice",
       syncGroups: ["team:design"],
       mutations: [
-        { localSeq: 5, clientEventId: "p-5", op: { op: "put", model: "Issue", id: "des-2", fields: { title: "Icons", teamId: "design" }, syncGroups: ["team:design"] } },
+        { localSeq: 5, clientEventId: "p-5", op: { partition: "team:design", op: "put", model: "Issue", id: "des-2", fields: { title: "Icons", teamId: "design" }, syncGroups: ["team:design"] } },
       ],
     });
     const qs = encodeURIComponent(JSON.stringify({ "team:eng": 2, "team:design": 1, "stream:audit": 1 }));
@@ -777,7 +777,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     expect(deltaBody.partitionSeqs).toEqual({ "team:eng": 2, "team:design": 2, "stream:audit": 1 });
 
     const conflict = await sharded.commitBatch({ userId: "alice", syncGroups: ["team:eng", "team:design"],
-      mutations: [{ localSeq: 4, clientEventId: "foreign", op: { op: "patch", model: "Issue", id: "eng-1", fields: {}, syncGroups: ["team:design"] } }] });
+      mutations: [{ localSeq: 4, clientEventId: "foreign", op: { partition: "team:eng", op: "patch", model: "Issue", id: "eng-1", fields: {}, syncGroups: ["team:design"] } }] });
     expect(conflict.rejected).toEqual([{ clientEventId: "foreign", reason: "immutable_partition_key" }]);
     expect(await partitions.get("team:design")!.getAuthoritativeRow("Issue", "eng-1")).toBeNull();
     const original = await partitions.get("team:eng")!.getAuthoritativeRow("Issue", "eng-1");

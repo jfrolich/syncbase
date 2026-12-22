@@ -37,7 +37,11 @@ export interface OutboxJob<Payload = unknown> {
   readonly updatedAt: number;
 }
 
-export interface OutboxCommand { name: string; id: string; payload: unknown }
+export interface OutboxCommand {
+  name: string; id: string; payload: unknown;
+  /** The partition of `id`, in a workspace whose writes must name it. */
+  partition?: string;
+}
 export interface WorkspaceCommand extends OutboxCommand { idempotencyKey: string }
 export interface OutboxWrite { operationId?: string; mutations?: MutationOp[]; command?: OutboxCommand }
 export interface NackOptions { deliverAt?: number; error?: string; countAttempt?: boolean }

@@ -22,7 +22,7 @@
 import { encodeRows, decodeRow, decodeRows } from "./row-codec.ts";
 import { ScopeSources, type ScopeSyncStatus } from "./scope-sources.ts";
 import type { StreamRelayFrame } from "./types.ts";
-import type { HostAddress, OpfsWorkerHost } from "./opfs-worker.ts";
+import type { DroppedWrite, HostAddress, OpfsWorkerHost } from "./opfs-worker.ts";
 import { yieldMacrotask } from "./opfs-worker.ts";
 import {
   type BootstrapResult,
@@ -37,6 +37,7 @@ import {
 } from "./transport.ts";
 import {
   type CommittedEvent,
+  type IdClash,
   type MutationOp,
   type PartitionCursorMap,
   type PendingMutation,
@@ -73,6 +74,10 @@ export interface HostSyncStatus {
   /** The last sync error (cleared by the next success). */
   error: string | null;
   upgradeRequired: UpgradeRequiredInfo | null;
+  /** IDs that live rows of two partitions share (up to 100): the app reused an ID. */
+  idClashes?: IdClash[];
+  /** Writes saved by an earlier session that this host could not restore (up to 100). */
+  droppedWrites?: DroppedWrite[];
   /**
    * The host of another build of the app (an older worker whose tabs are still open) keeps the
    * local database and did not hand it over (`OpfsWorkerHostOptions.onDatabaseUnavailable`):
@@ -835,6 +840,8 @@ export class HostSync {
       syncGroups: [...this.groups(host ?? undefined)],
       error: this._error,
       upgradeRequired: this._upgradeRequired,
+      ...(host?.idClashes.size ? { idClashes: [...host.idClashes.values()] } : {}),
+      ...(host?.droppedWrites.length ? { droppedWrites: [...host.droppedWrites] } : {}),
     };
   }
 
@@ -902,7 +909,7 @@ export class HostSync {
     this.pushStatus();
   }
 
-  private pushStatus(): void {
+  pushStatus(): void {
     if (this._statusScheduled || this._disposed) return;
     this._statusScheduled = true;
     queueMicrotask(() => {
@@ -1438,10 +1445,11 @@ export class HostSync {
     const slices = this.slices().map(s => ({ s, matches: this.sliceFilter(host, s) }));
     const instant = new Set(this.instantModels(host));
     const patches = new Map<string, { model: string; id: string; seq: number; pid?: string; fields: Record<string, unknown> } | null>();
+    const keyOf = ({ model, id }: RowKey, pid = "") => `${model}\0${id}\0${pid}`;
     const visit = (op: MutationOp, seq: number, pid?: string) => {
       if (op.op === "batch") return op.ops.forEach(child => visit(child, seq, pid));
       const { model, id } = op;
-      const key = `${model}\0${id}`;
+      const key = keyOf(op, pid);
       if (op.op === "put" || op.op === "delete") patches.set(key, null);
       if (op.op !== "patch" || instant.has(model) || patches.get(key) === null) return;
       const patch = patches.get(key) ?? { model, id, seq, pid, fields: {} };
@@ -1451,29 +1459,36 @@ export class HostSync {
     };
     for (const ev of fresh) visit(ev.op, ev.seq, ev.partitionId ?? b.partitionId);
     for (const k of b.evictedKeys ?? []) {
-      const key = `${k.model}\0${k.id}`;
+      const key = keyOf(k, k.partitionId ?? b.partitionId);
       const patch = patches.get(key);
-      if (patch && patch.pid === (k.partitionId ?? b.partitionId) && patch.seq <= (k.seq ?? Infinity)) patches.set(key, null);
+      if (patch && patch.seq <= (k.seq ?? Infinity)) patches.set(key, null);
     }
-    const reqs: PartialLoadRequest[] = [];
-    for (const patch of patches.values()) {
-      if (!patch || !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) continue;
+    const entering = [...patches.values()].flatMap(patch => {
+      if (!patch || !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) return [];
       const raw = host.engine!.getRawConfirmed?.(patch.model, patch.id);
-      if (raw && !decodeRow(raw).incomplete) continue;
-      reqs.push({ model: patch.model, indexName: "id", keyValue: patch.id, syncGroups: this.sliceGroups(), schemaVersion: this.defaultParams().schemaVersion });
-    }
-    if (!reqs.length) return;
+      const held = raw && decodeRow(raw);
+      const foreign = held && patch.pid !== undefined && held.partition !== undefined && held.partition !== patch.pid;
+      return held && !held.incomplete && !(foreign && isRowDeleted(held)) ? [] : [patch];
+    });
+    if (!entering.length) return;
+    const reqs: PartialLoadRequest[] = entering.map(({ model, id }) => (
+      { model, indexName: "id", keyValue: id, syncGroups: this.sliceGroups(), schemaVersion: this.defaultParams().schemaVersion }));
     const request = this.fetchSignal(signal);
     const results = await readPartials(transport, reqs, request);
     request.throwIfAborted();
     if (results.length !== reqs.length) throw new Error("missing entering-row response");
     return encodeRows(results.flatMap(({ rows, firstSeq, partitionSeqs }, i) => {
-      const { model, keyValue: id } = reqs[i]!;
-      const { seq, pid } = patches.get(`${model}\0${id}`)!;
+      const { model, id, seq, pid } = entering[i]!;
       if (!rows.length && (pid ? partitionSeqs?.[pid] ?? 0 : firstSeq) >= seq) return [];
       const match = rows[0];
+      // Another partition's row with this ID, which the engine will show, is as new as that
+      // partition's cursor.
+      const owner = match?.row.partition;
+      const current = pid && owner && owner !== pid
+        ? (partitionSeqs?.[owner] ?? 0) >= Math.max(host.partitionSeqs[owner] ?? 0, b.partitionSeqs?.[owner] ?? 0)
+        : match && match.row.updatedSeq >= seq;
       if (rows.length !== 1 || !match || match.key.model !== model || match.key.id !== id ||
-          isRowDeleted(match.row) || !(match.row.updatedSeq >= seq)) {
+          isRowDeleted(match.row) || !current) {
         throw new Error("missing or stale entering-row response");
       }
       return match;
@@ -1741,7 +1756,7 @@ export class HostSync {
           const covered = this.covering(host, slices.filter(current));
           const keys = [];
           for (const i of stale) {
-            for (const { key, row } of results[i]!.rows) if (!covered(key, row)) keys.push({ ...key, seq: row.updatedSeq });
+            for (const { key, row } of results[i]!.rows) if (!covered(key, row)) keys.push({ ...key, seq: row.updatedSeq, partitionId: row.partition });
           }
           if (keys.length) await this.evict(host, keys);
         }
@@ -1810,7 +1825,7 @@ export class HostSync {
     for (const { mutation } of held) {
       if (pending.has(mutation.clientEventId)) continue;
       await this._deps.run(0, async () => {
-        host.engine!.applyLocal(mutation.clientEventId, JSON.stringify(opToRustJson(mutation.op)));
+        host.restoreWrite(host.engine!, mutation, this.groups(host));
       });
       await host.trackLiveWrite(mutation);
     }

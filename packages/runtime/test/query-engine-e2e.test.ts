@@ -982,7 +982,8 @@ async function seedPartitionedWorkspace() {
   let n = 0;
   const commit = async (ops: MutationOp[], groups = USERS.admin!, mirror = true) => {
     const mutations = ops.map((op) => ({ localSeq: ++n, clientEventId: `pc${n}`, op }));
-    const batch = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations });
+    const batch = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: mutations.map((m) => ({
+      ...m, op: { ...m.op, partition: resolver.resolveOp(m.op, groups) } })) });
     expect(batch.rejected).toEqual([]);
     if (!mirror) return;
     const oracleBatch = await oracleSeq.commitBatch({ userId: "admin", syncGroups: groups, mutations });
@@ -1462,7 +1463,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
         };
       })(),
     });
-    const t = (tid: string, label: string, teamId: string): MutationOp => ({ op: "put", model: "Task", id: tid, fields: { label, teamId }, syncGroups: [`team:${teamId}`] });
+    const t = (tid: string, label: string, teamId: string): MutationOp => ({ op: "put", partition: `team:${teamId}`, model: "Task", id: tid, fields: { label, teamId }, syncGroups: [`team:${teamId}`] });
     await sharded.commitBatch({
       userId: "admin",
       syncGroups: USERS.admin!,

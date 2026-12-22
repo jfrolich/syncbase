@@ -18,6 +18,7 @@ import {
   MemoryObjectStore,
   ObjectEpochWalStore,
   PartitionedWorkspaceSequencer,
+  WorkspaceFanout,
   WorkspaceSequencer,
   manifestObjectKeys,
   objectStoreAsR2Bucket,
@@ -25,7 +26,7 @@ import {
   sweepOrphans,
   syncGroupPartitionResolver,
 } from "../src/index.ts";
-import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
+import { at, bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import {
   EventRows,
   GROUPS,
@@ -515,70 +516,71 @@ describe("edge reader: forced interleavings", () => {
 // Partitioned reads
 // ---------------------------------------------------------------------------
 
-describe("edge reader: immutable partitions", () => {
-  async function partitioned() {
-    const { codec } = await loadIndexWasm();
-    const inner = new MemoryObjectStore();
-    const schema = issueSchema();
-    const resolver = syncGroupPartitionResolver();
-    const parts = new Map<string, WorkspaceSequencer>();
-    const roots = new Map<string, EventRows>();
-    const sharded = new PartitionedWorkspaceSequencer({
-      workspaceId: "ws",
-      resolver,
-      getPartition: (pid) => {
-        let s = parts.get(pid);
-        if (!s) {
-          s = new WorkspaceSequencer({
-            workspaceId: "ws",
-            partitionId: pid,
-            schema,
-            sql: bunSqlite(),
-            objectStore: inner,
-            segmentCodec: codec,
-            flushThresholdEvents: 1_000_000,
-            flushThresholdBytes: 0,
-          });
-          parts.set(pid, s);
-          roots.set(pid, new EventRows(schema));
-        }
-        return s;
-      },
-    });
-    const worker = makeWorker({
-      schema,
-      schemaVersion: 1,
-      migrations: [],
-      codec,
-      r2: objectStoreAsR2Bucket(inner),
-      sequencer: () => sharded,
-      partitioned: (groups) => resolver.partitionsForUser(groups),
-    });
-    const commit = async (group: string, ops: MutationOp[]) => {
-      const batch = await sharded.commitBatch(entry(uniqueTag("lp"), ops, [group]));
-      sharded.getPartition(group);
-      await roots.get(group)!.apply(batch);
-      return batch;
-    };
-    const oracle = () => buildOracle(schema, roots, (groups) => resolver.partitionsForUser(groups));
-    return { sharded, parts, roots, worker, commit, oracle };
-  }
-
-  const put = (id: string, group: string, title: string, votes: number): MutationOp => ({
-    op: "put",
-    model: "Issue",
-    id,
-    fields: { title, body: "x", votes, teamId: group.slice(5) },
-    syncGroups: [group],
+async function partitioned() {
+  const { codec } = await loadIndexWasm();
+  const inner = new MemoryObjectStore();
+  const schema = issueSchema();
+  const resolver = syncGroupPartitionResolver();
+  const parts = new Map<string, WorkspaceSequencer>();
+  const roots = new Map<string, EventRows>();
+  const sharded = new PartitionedWorkspaceSequencer({
+    workspaceId: "ws",
+    resolver,
+    getPartition: (pid) => {
+      let s = parts.get(pid);
+      if (!s) {
+        s = new WorkspaceSequencer({
+          workspaceId: "ws",
+          partitionId: pid,
+          schema,
+          sql: bunSqlite(),
+          objectStore: inner,
+          segmentCodec: codec,
+          flushThresholdEvents: 1_000_000,
+          flushThresholdBytes: 0,
+        });
+        parts.set(pid, s);
+        roots.set(pid, new EventRows(schema));
+      }
+      return s;
+    },
   });
+  const worker = makeWorker({
+    schema,
+    schemaVersion: 1,
+    migrations: [],
+    codec,
+    r2: objectStoreAsR2Bucket(inner),
+    sequencer: () => sharded,
+    partitioned: (groups) => resolver.partitionsForUser(groups),
+  });
+  const commit = async (group: string, ops: MutationOp[]) => {
+    const batch = await sharded.commitBatch(entry(uniqueTag("lp"), ops.map((op) => at(group, op)), [group]));
+    sharded.getPartition(group);
+    await roots.get(group)!.apply(batch);
+    return batch;
+  };
+  const oracle = () => buildOracle(schema, roots, (groups) => resolver.partitionsForUser(groups));
+  return { sharded, parts, roots, worker, commit, oracle };
+}
 
+const put = (id: string, group: string, title: string, votes: number): MutationOp => ({
+  op: "put",
+  model: "Issue",
+  id,
+  fields: { title, body: "x", votes, teamId: group.slice(5) },
+  syncGroups: [group],
+});
+
+describe("edge reader: immutable partitions", () => {
   for (const flushed of [false, true]) {
     test(`regression: a superseded version in one partition never answers for its row (${flushed ? "flushed" : "hot"})`, async () => {
       const p = await partitioned();
       await p.commit("team:a", [put("m-1", "team:a", "rust", 3), put("m-2", "team:a", "rust", 1), put("k-1", "team:a", "rust", 2)]);
       await p.commit("team:b", [put("k-2", "team:b", "rust", 2)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
-      const conflict = await p.commit("team:b", [put("m-1", "team:b", "merge", 0), put("m-2", "team:b", "rust", 4)]);
+      const conflict = await p.sharded.commitBatch(entry(uniqueTag("lp"), [
+        at("team:a", put("m-1", "team:b", "merge", 0)), at("team:a", put("m-2", "team:b", "rust", 4))]));
       expect(conflict.rejected.map(r => r.reason)).toEqual(["immutable_partition_key", "immutable_partition_key"]);
       if (flushed) await p.sharded.flushAllL0ToR2();
       const o = await p.oracle();
@@ -652,6 +654,79 @@ describe("edge reader: immutable partitions", () => {
           expect(ids, `${limit}/${offset}`).toEqual(all.slice(offset));
         }
       }
+    });
+  }
+});
+
+describe("edge reader: an ID two partitions use", () => {
+  // Which of the two rows, and the segment they were deleted or updated in, are flushed.
+  for (const flushes of ["", "a", "b", "ab"]) {
+    test(`every read gives whole rows, a merged one that of the first partition the caller may see (flushed: ${flushes || "none"})`, async () => {
+      const p = await partitioned();
+      const fanout = new WorkspaceFanout({}, p.sharded, { schema: issueSchema() });
+      const commit = async (group: string, ops: MutationOp[]) => {
+        const batch = await p.commit(group, ops);
+        expect(batch.rejected).toEqual([]);
+        await fanout.broadcastDelta({ ...batch, partitionId: group, headSeq: batch.partitionSeqs![group]! }, {});
+      };
+      const flush = async () => {
+        for (const f of flushes) await p.parts.get(`team:${f}`)!.flushL0ToR2();
+      };
+      // `b`'s clock is ahead and only its row matches the filter.
+      await commit("team:b", [put("b-1", "team:b", "rust", 7), put("b-2", "team:b", "rust", 0), put("x", "team:b", "merge", 9)]);
+      await commit("team:a", [put("x", "team:a", "rust", 3), put("a-1", "team:a", "rust", 8)]);
+      const check = async (user: string, want: Record<string, number>, ...inBoot: string[]) => {
+        const context = `${user} ${flushes}`;
+        const seen = (rows: Array<{ id: string; votes: unknown; teamId: unknown }>) => {
+          expect(Object.fromEntries(rows.map(r => [r.id, r.votes])), context).toEqual(want);
+          expect(rows, context).toHaveLength(Object.keys(want).length);
+          for (const r of rows) if (r.id === "x") expect(r.teamId, context).toBe(r.votes === 3 ? "a" : "b");
+        };
+        type Loaded = { rows: Array<{ key: { id: string }; row: { partition?: string; fields: Record<string, { value: unknown }> } }> };
+        const loaded = (r: Loaded) => r.rows.map(({ key, row }) => ({ id: key.id, votes: row.fields.votes!.value, teamId: row.fields.teamId!.value }));
+        // A snapshot has both rows, each whole: the replica picks one and reports the clash.
+        const boot = (await call<Loaded>(p.worker, "GET", "/sync/bootstrap", null, user)).body;
+        const shared = boot.rows.filter(r => r.key.id === "x").sort((r, s) => (r.row.partition! < s.row.partition! ? -1 : 1));
+        expect(shared.map(r => r.row.partition), context).toEqual(inBoot);
+        for (const r of shared) expect(r.row.fields, context).toMatchObject(r.row.partition === "team:a" ? { votes: { value: 3 }, teamId: { value: "a" } } : { votes: { value: 9 }, teamId: { value: "b" } });
+        seen(loaded({ rows: boot.rows.filter(r => !shared.slice(1).includes(r)) }));
+        const mirrored = fanout.readHotRows(USERS[user]!);
+        expect(mirrored.warm).toBeTrue();
+        const part = async (id: string) => loaded((await call<Loaded>(p.worker, "GET", `/sync/partial?model=Issue&index=id&value=${id}`, null, user)).body);
+        seen((await Promise.all(["x", "a-1", "b-1", "b-2"].map(part))).flat());
+        for (const limit of [1, 10]) {
+          const base: QuerySpec = { model: "Issue", filter: { type: "range", field: "votes", gte: 5 }, sort: [{ field: "votes", direction: "desc" }], limit, includeTotal: true };
+          const high = Object.keys(want).filter(id => want[id]! >= 5).sort((a, b) => want[b]! - want[a]!);
+          const ids: string[] = [];
+          for (let after: QueryCursor | undefined, i = 0; i < 10; i++) {
+            const { body } = await call<QueryResult>(p.worker, "POST", "/sync/query", { spec: { ...base, ...(after && { after }) } }, user);
+            expect(body.total, context).toBe(high.length);
+            ids.push(...body.hits.map(h => h.id));
+            if (!body.hasNext) break;
+            after = body.nextCursor!;
+          }
+          expect(ids, context).toEqual(high);
+        }
+        const sum = await call<AggregateResult>(p.worker, "POST", "/sync/aggregate",
+          { model: "Issue", aggregate: { groups: [], measures: [{ name: "n", kind: "countAll" }, { name: "votes", kind: "sum", field: "votes" }] } }, user);
+        expect(sum.body.groups[0]!.columns, context).toMatchObject({ n: Object.keys(want).length, votes: Object.values(want).reduce((a, b) => a + b, 0) });
+        return mirrored.rows.filter(r => r.key.id === "x").map(r => r.row.partition).sort();
+      };
+      const b = { "b-1": 7, "b-2": 0 };
+      for (const flushed of [false, true]) {
+        if (flushed) await flush();
+        expect(await check("admin", { ...b, "a-1": 8, x: 3 }, "team:a", "team:b")).toEqual(["team:a", "team:b"]);
+        await check("a", { "a-1": 8, x: 3 }, "team:a");
+        await check("bc", { ...b, x: 9 }, "team:b");
+      }
+      // The row of `a` goes: its tombstone hides `a`'s own versions only.
+      await commit("team:a", [{ op: "delete", model: "Issue", id: "x" }]);
+      for (const flushed of [false, true]) {
+        if (flushed) await flush();
+        expect(await check("admin", { ...b, "a-1": 8, x: 9 }, "team:b")).toEqual(["team:a", "team:b"]);
+        await check("a", { "a-1": 8 });
+      }
+      fanout.dispose();
     });
   }
 });

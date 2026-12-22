@@ -146,6 +146,8 @@ export interface RustWasmEngineInstance {
   liveHeldRows?(tab: number): string;
   queryInOverlay?(overlay: string, specJson: string, filterJson?: string | null): Uint8Array;
   setBlockCacheBytes?(bytes: number): void;
+  /** JSON `IdClash[]`: the IDs two partitions share, met since the last call. */
+  takeIdClashes?(): string | undefined;
   countQueryJson?(specJson: string, filterJson?: string | null): number;
   countQueryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): number;
   aggregateJson?(specJson: string, filterJson?: string | null): string;
@@ -215,6 +217,7 @@ export interface RustRowStateJson {
   sync_groups_seq?: number;
   sync_groups: string[];
   updated_seq: number;
+  partition?: string;
 }
 
 export function scalarToRustValue(v: ScalarValue): RustValueJson {
@@ -273,6 +276,7 @@ export function rowStateToRustJson(row: RowState): RustRowStateJson {
     sync_groups_seq: row.syncGroupsSeq ?? 0,
     sync_groups: [...row.syncGroups],
     updated_seq: row.updatedSeq,
+    ...(row.partition !== undefined && { partition: row.partition }),
   };
 }
 
@@ -304,6 +308,7 @@ export function rustJsonToRowState(raw: RustRowStateJson): RowState {
     syncGroupsSeq: raw.sync_groups_seq ?? 0,
     syncGroups: [...raw.sync_groups],
     updatedSeq: raw.updated_seq,
+    ...(raw.partition !== undefined && { partition: raw.partition }),
   };
 }
 

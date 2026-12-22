@@ -84,6 +84,7 @@ describe("Partitioned sequencer immutable partition keys", () => {
         clientEventId: `busy-${i}`,
         op: {
           op: "put",
+          partition: "team:eng",
           model: "SimIssue",
           id: i === 20 ? "moved-1" : `other-${i}`,
           fields: { title: `t${i}`, teamId: "eng", votes: i },
@@ -98,9 +99,9 @@ describe("Partitioned sequencer immutable partition keys", () => {
     });
 
     await sharded.flushAllL0ToR2();
-    const conflict = await sharded.commitBatch({ userId: "bob", syncGroups: ["team:design"],
+    const conflict = await sharded.commitBatch({ userId: "bob", syncGroups: ["team:eng", "team:design"],
       mutations: (["patch", "put"] as const).map((op, i) => ({ localSeq: i + 1, clientEventId: op,
-        op: { op, model: "SimIssue", id: "moved-1", fields: { title: "foreign" }, syncGroups: ["team:design"] } })) });
+        op: { op, partition: "team:eng", model: "SimIssue", id: "moved-1", fields: { title: "foreign" }, syncGroups: ["team:design"] } })) });
     expect(conflict.events).toEqual([]);
     expect(conflict.rejected.map(r => r.reason)).toEqual(["immutable_partition_key", "immutable_partition_key"]);
     expect(await sharded.getHeadSeq(["team:eng", "team:design"])).toMatchObject({ partitionSeqs: { "team:eng": 20, "team:design": 0 } });

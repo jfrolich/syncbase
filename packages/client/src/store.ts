@@ -640,16 +640,18 @@ export class SyncedStore {
   /**
    * Run a named semantic command: the host expands it against its rows, saves it and ships it
    * to the server, so concurrent replays preserve user intent. A command with a `preview` shows
-   * its field overwrites at once (RFC 0004 section 6.5).
+   * its field overwrites at once (RFC 0004 section 6.5). In a workspace whose writes name their
+   * partition, `opts.partition` says where `target` is when the host does not hold its row.
    */
   async runCommand<TPayload>(
     cmd: CommandDefinition<TPayload>,
     target: Model | string,
     payload: TPayload,
+    opts?: { partition?: string },
   ): Promise<void> {
     const id = typeof target === "string" ? target : target.id;
     const syncGroups = typeof target === "string" ? undefined : target.syncGroups;
-    const op: MutationOp = { op: "command", name: cmd.name, model: cmd.model, id, payload, syncGroups };
+    const op: MutationOp = { op: "command", name: cmd.name, model: cmd.model, id, payload, syncGroups, ...(opts?.partition !== undefined && { partition: opts.partition }) };
     const clientEventId = `${this.clientId}:${generateId()}`;
     if (cmd.preview) {
       const current = this._cache.row(undefined, cmd.model, id) ?? null;
