@@ -1251,9 +1251,10 @@ export class HostSync {
 
   /**
    * Catch-up deltas after the replica's cursor (pages of `DELTA_PAGE` events), or a rebootstrap
-   * when the server's log no longer reaches back to it (a WAL trim, a schema change).
+   * when the server's log no longer reaches back to it (a WAL trim, a schema change). Stops at
+   * `through`; with `exact`, a server whose log ends before it is an error.
    */
-  private async catchUp(host: OpfsWorkerHost, through?: import("./types.ts").SyncHead, signal?: AbortSignal): Promise<void> {
+  private async catchUp(host: OpfsWorkerHost, through?: import("./types.ts").SyncHead, signal?: AbortSignal, exact = !!through): Promise<void> {
     const transport = this._deps.transport();
     if (!transport?.fetchDelta && !through) return;
     const p = this.defaultParams();
@@ -1290,14 +1291,14 @@ export class HostSync {
           // The server's log is shorter than what was applied here: provisional events went with
           // it, so this host's writes in them are sent again.
           await this.replayProvisional(host);
-          if (!through) return;
+          if (!exact) return;
         } else {
           const progress = delta.partitionSeqs
             ? Object.entries(delta.partitionSeqs).some(([pid, n]) => n > (pSeqs[pid] ?? 0))
             : delta.headSeq > cursor;
           if (progress || delta.events.length || delta.evictedKeys?.length || delta.rejected.length) await this.applyBatch(host, delta, undefined, signal);
           if (this._syncing) this._syncing = { ...this._syncing, rows: this._syncing.rows + delta.events.length };
-          if (!through && !delta.hasMore) return;
+          if (!exact && !delta.hasMore) return;
         }
         // A page, like a snapshot, must advance a cursor still below its target.
         const advanced = hasPartitions || delta.partitionSeqs
@@ -1668,7 +1669,7 @@ export class HostSync {
         if (epoch !== this.readEpoch) throw new Error("slice invalidated");
         mark();
       };
-      if (inChain) await this.whileLoading(async () => apply(await read()));
+      if (inChain) await apply(await this.whileLoading(read));
       else {
         const results = await read();
         await this.enqueue(() => apply(results));
@@ -1698,7 +1699,8 @@ export class HostSync {
         if (epoch !== this.readEpoch) return;
         if (!current(slices[i]!) || r.rows.length === 0) continue;
         if (this.behind(host, r)) {
-          await this.catchUp(host, undefined, signal);
+          // Only as far as the answer: a busy source never runs out of pages.
+          await this.catchUp(host, { headSeq: r.firstSeq, partitionSeqs: r.partitionSeqs }, signal, false);
           if (epoch !== this.readEpoch) return;
           if (!current(slices[i]!)) continue;
         }
@@ -1710,7 +1712,7 @@ export class HostSync {
         trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.reduce((n, b) => n + b.byteLength, 0) });
         t = trace?.now() ?? 0;
         ingested.push(i);
-        await host.hydrateRows(bytes);
+        await this.whileLoading(() => host.hydrateRows(bytes));
         trace?.add("slice.hydrate", t, { n: r.rows.length });
       }
     } finally {

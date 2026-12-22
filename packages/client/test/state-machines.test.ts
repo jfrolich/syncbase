@@ -23,6 +23,11 @@ class Note extends Model {
   @field() accessor title = "";
 }
 
+@model({ name: "Task", loadStrategy: "partial" })
+class Task extends Model {
+  @field({ indexed: true }) accessor teamId = "";
+}
+
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 /** OPFS in memory: a host reopened on it finds what the last one wrote. */
@@ -343,6 +348,47 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       await expect(transport.fetchBootstrap([])).rejects.toThrow("stopped sending");
     } finally { host.dispose(); server.stop(true); }
   });
+
+  test("restoring a slice reads only the deltas it needs from a source that never runs out of them", async () => {
+    let boots = 0;
+    let trimmed = false;
+    const deltas: string[] = [];
+    const scalar = (value: string) => ({ kind: "scalar", seq: 1, value });
+    const row = { fields: { teamId: scalar("eng") }, syncGroups: [], syncGroupsSeq: 1, updatedSeq: 1, recreatedSeq: 1, deletedAt: null };
+    const server = Bun.serve({ port: 0,
+      async fetch(req, srv) {
+        const { pathname, searchParams: q } = new URL(req.url);
+        if (pathname.endsWith("/ws")) return srv.upgrade(req) ? undefined : new Response(null, { status: 400 });
+        if (pathname.endsWith("/bootstrap")) return Response.json({ rows: [], headSeq: ++boots });
+        // Restored, the slice is read after the snapshot: one event newer.
+        if (pathname.endsWith("/partial")) return Response.json({ rows: [{ key: { model: "Task", id: "x" }, row }], firstSeq: boots === 1 ? 1 : 3 });
+        deltas.push(q.get("lastSeq")!);
+        if (trimmed && boots === 1) return Response.json({ events: [], rejected: [], headSeq: 2, rebootstrapRequired: true });
+        await Bun.sleep(1);
+        return Response.json({ events: [], rejected: [], headSeq: Number(q.get("lastSeq")) + 1, hasMore: true });
+      },
+      websocket: { message(ws, data) {
+        const msg = JSON.parse(String(data));
+        if (msg.type === "hello") ws.send(JSON.stringify({ type: "hello_ack", headSeq: trimmed ? 3 : 1 }));
+        if (msg.type === "subscribe") ws.send(JSON.stringify({ type: "subscribed", ackId: msg.ackId, capabilities: ["hello_ack"] }));
+      } },
+    });
+    const transport = new WebSocketSyncTransport({ baseUrl: server.url.origin, binary: false, handshakeTimeoutMs: 500, autoReconnect: false });
+    const { host } = createInProcessHost({ wasm, schema: buildSchemaDescriptor([Task]), dbName: "busy", transport,
+      opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+    try {
+      await host.sync.connect("tab", { ...params, schemaVersion: 1 });
+      await host.sync.loadPartial("tab", [{ model: "Task", indexName: "teamId", keyValue: "eng" }]);
+      host.sync.offline("tab");
+      deltas.length = 0;
+      trimmed = true;
+      await host.sync.connect("tab", { ...params, schemaVersion: 1 });
+      expect(transport.socketStatus).toBe("open");
+      expect(boots).toBe(2);
+      expect(host.opfsHost!.workspaceCursor).toBe(3);
+      expect(deltas).toEqual(["1", "2"]);
+    } finally { host.dispose(); server.stop(true); }
+  }, 2_000);
 
   test("a stalled hello cannot buffer unbounded live data; legacy subscribe ack falls back to HTTP", () =>
     withFakeSockets(async () => {
