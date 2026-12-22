@@ -654,6 +654,78 @@ internal open class UniffiForeignFutureStructVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceNativeCommandHandlerMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`name`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`id`: RustBuffer.ByValue,`currentJson`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("apply", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceNativeCommandHandler(
+    @JvmField internal var `apply`: UniffiCallbackInterfaceNativeCommandHandlerMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `apply`: UniffiCallbackInterfaceNativeCommandHandlerMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceNativeCommandHandler(`apply`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceNativeCommandHandler) {
+        `apply` = other.`apply`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -820,6 +892,7 @@ internal interface UniffiLib : Library {
             .also { lib: UniffiLib ->
                 uniffiCheckContractApiVersion(lib)
                 uniffiCheckApiChecksums(lib)
+                uniffiCallbackInterfaceNativeCommandHandler.register(lib)
                 }
         }
         
@@ -829,11 +902,21 @@ internal interface UniffiLib : Library {
         }
     }
 
+    fun uniffi_syncbase_ffi_fn_clone_nativecommandhandler(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_syncbase_ffi_fn_free_nativecommandhandler(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler(`vtable`: UniffiVTableCallbackInterfaceNativeCommandHandler,
+    ): Unit
+    fun uniffi_syncbase_ffi_fn_method_nativecommandhandler_apply(`ptr`: Pointer,`name`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`id`: RustBuffer.ByValue,`currentJson`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_clone_syncbasenativeengine(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_syncbase_ffi_fn_free_syncbasenativeengine(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open(`schemaJson`: RustBuffer.ByValue,`storageDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands(`schemaJson`: RustBuffer.ByValue,`storageDir`: RustBuffer.ByValue,`commandsJson`: RustBuffer.ByValue,`handled`: RustBuffer.ByValue,`handler`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -871,6 +954,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_list_overlays(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_mutations_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_promote_overlay(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -880,6 +965,8 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(`ptr`: Pointer,`rowsJson`: RustBuffer.ByValue,`headSeq`: Long,`partitionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index(`ptr`: Pointer,`model`: RustBuffer.ByValue,`indexName`: RustBuffer.ByValue,`keyValue`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -893,6 +980,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version(`ptr`: Pointer,`version`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_id_clashes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_clone_yrsdocument(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_syncbase_ffi_fn_free_yrsdocument(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -903,6 +992,8 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_syncbase_ffi_fn_method_yrsdocument_apply_update(`ptr`: Pointer,`update`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_client_id(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
     fun uniffi_syncbase_ffi_fn_method_yrsdocument_delete_text(`ptr`: Pointer,`field`: RustBuffer.ByValue,`index`: Int,`len`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_yrsdocument_encode_diff(`ptr`: Pointer,`remoteStateVector`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -913,13 +1004,49 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_yrsdocument_get_text(`ptr`: Pointer,`field`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_json(`ptr`: Pointer,`field`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_plain_text(`ptr`: Pointer,`field`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_yrsdocument_insert_text(`ptr`: Pointer,`field`: RustBuffer.ByValue,`index`: Int,`chunk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_yrsdocument_set_text(`ptr`: Pointer,`field`: RustBuffer.ByValue,`value`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_delete_children(`ptr`: Pointer,`field`: RustBuffer.ByValue,`parentPath`: RustBuffer.ByValue,`index`: Int,`len`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_insert_nodes_json(`ptr`: Pointer,`field`: RustBuffer.ByValue,`parentPath`: RustBuffer.ByValue,`index`: Int,`nodesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_relative_position_json(`ptr`: Pointer,`field`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`index`: Int,`assoc`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_replace_fragment_json(`ptr`: Pointer,`field`: RustBuffer.ByValue,`nodesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_resolve_relative_position_json(`ptr`: Pointer,`field`: RustBuffer.ByValue,`relPosJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_set_element_attr(`ptr`: Pointer,`field`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`key`: RustBuffer.ByValue,`valueJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_delete(`ptr`: Pointer,`field`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`index`: Int,`len`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_format(`ptr`: Pointer,`field`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`index`: Int,`len`: Int,`marksJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_insert(`ptr`: Pointer,`field`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`index`: Int,`chunk`: RustBuffer.ByValue,`marksJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_client_mutations_from_engine(`pendingJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_client_query_result_from_engine(`resultJson`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_client_rows_from_engine(`rowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_func_decode_wire_json(`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_func_encode_wire_json(`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_engine_batch_from_server(`batchJson`: RustBuffer.ByValue,`headSeq`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_engine_op_from_client(`opJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_engine_query_spec_from_client(`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_engine_rows_from_server(`rowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_func_eval_declarative_command(`cmdIrJson`: RustBuffer.ByValue,`currentRowJson`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -928,6 +1055,8 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_fn_func_merge_builtin_crdt(`codecName`: RustBuffer.ByValue,`updates`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_func_merge_yrs_updates(`updates`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_func_schema_json_from_lockfile(`lockfileJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_func_subscription_hash(`model`: RustBuffer.ByValue,`indexName`: RustBuffer.ByValue,`keyValue`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
@@ -1043,9 +1172,23 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_syncbase_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_syncbase_ffi_checksum_func_client_mutations_from_engine(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_func_client_query_result_from_engine(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_func_client_rows_from_engine(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_func_decode_wire_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_func_encode_wire_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_func_engine_batch_from_server(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_func_engine_op_from_client(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_func_engine_query_spec_from_client(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_func_engine_rows_from_server(
     ): Short
     fun uniffi_syncbase_ffi_checksum_func_eval_declarative_command(
     ): Short
@@ -1055,7 +1198,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_func_merge_yrs_updates(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_func_schema_json_from_lockfile(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_func_subscription_hash(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_nativecommandhandler_apply(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json(
     ): Short
@@ -1093,6 +1240,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_promote_overlay(
@@ -1102,6 +1251,8 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_in_overlay_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index(
     ): Short
@@ -1115,7 +1266,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_client_id(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_yrsdocument_delete_text(
     ): Short
@@ -1127,11 +1282,35 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_yrsdocument_get_text(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_plain_text(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_yrsdocument_insert_text(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_yrsdocument_set_text(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_delete_children(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_insert_nodes_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_relative_position_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_replace_fragment_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_resolve_relative_position_json(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_set_element_attr(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_delete(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_format(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_insert(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open_with_commands(
     ): Short
     fun uniffi_syncbase_ffi_checksum_constructor_yrsdocument_from_update(
     ): Short
@@ -1154,10 +1333,31 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_syncbase_ffi_checksum_func_client_mutations_from_engine() != 27379.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_func_client_query_result_from_engine() != 5687.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_func_client_rows_from_engine() != 33564.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_func_decode_wire_json() != 45947.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_func_encode_wire_json() != 8137.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_func_engine_batch_from_server() != 50449.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_func_engine_op_from_client() != 41750.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_func_engine_query_spec_from_client() != 49372.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_func_engine_rows_from_server() != 30476.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_func_eval_declarative_command() != 4712.toShort()) {
@@ -1172,7 +1372,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_func_merge_yrs_updates() != 29291.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_func_schema_json_from_lockfile() != 13263.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_func_subscription_hash() != 18135.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_nativecommandhandler_apply() != 64215.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json() != 1789.toShort()) {
@@ -1229,6 +1435,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs() != 2839.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json() != 33901.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1242,6 +1451,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json() != 33095.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica() != 18756.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index() != 29904.toShort()) {
@@ -1262,7 +1474,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 47670.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes() != 758.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update() != 44927.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_client_id() != 17504.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_delete_text() != 7769.toShort()) {
@@ -1280,13 +1498,49 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_get_text() != 26954.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_json() != 21858.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_plain_text() != 6410.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_insert_text() != 44251.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_set_text() != 43887.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_delete_children() != 7935.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_insert_nodes_json() != 52282.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_relative_position_json() != 56680.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_replace_fragment_json() != 55801.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_resolve_relative_position_json() != 57338.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_set_element_attr() != 56801.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_delete() != 23256.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_format() != 37455.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_insert() != 1636.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open() != 28625.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open_with_commands() != 15205.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_constructor_yrsdocument_from_update() != 42890.toShort()) {
@@ -1341,6 +1595,29 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
  * @suppress
  * */
 object NoPointer
+
+/**
+ * @suppress
+ */
+public object FfiConverterByte: FfiConverter<Byte, Byte> {
+    override fun lift(value: Byte): Byte {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Byte {
+        return buf.get()
+    }
+
+    override fun lower(value: Byte): Byte {
+        return value
+    }
+
+    override fun allocationSize(value: Byte) = 1UL
+
+    override fun write(value: Byte, buf: ByteBuffer) {
+        buf.put(value)
+    }
+}
 
 /**
  * @suppress
@@ -1650,6 +1927,333 @@ private class JavaLangRefCleanable(
     override fun clean() = cleanable.clean()
 }
 /**
+ * The app's command handlers, called by the engine when a write or a rebase
+ * expands a command it handles. `current_json` is the target row as an app
+ * row (`{model, id, fields, crdt}`), `None` when absent or deleted;
+ * `payload_json` is the payload as plain JSON. Returns `{"ops": [..]}` (the
+ * client `MutationOp`s it expands to) or `{"error": ".."}`, which rejects
+ * the write as a throwing JS `apply` does.
+ *
+ * It runs synchronously while the engine is locked and again on every
+ * rebase, so it must be deterministic and must not call the engine.
+ */
+public interface NativeCommandHandler {
+    
+    fun `apply`(`name`: kotlin.String, `model`: kotlin.String, `id`: kotlin.String, `currentJson`: kotlin.String?, `payloadJson`: kotlin.String): kotlin.String
+    
+    companion object
+}
+
+/**
+ * The app's command handlers, called by the engine when a write or a rebase
+ * expands a command it handles. `current_json` is the target row as an app
+ * row (`{model, id, fields, crdt}`), `None` when absent or deleted;
+ * `payload_json` is the payload as plain JSON. Returns `{"ops": [..]}` (the
+ * client `MutationOp`s it expands to) or `{"error": ".."}`, which rejects
+ * the write as a throwing JS `apply` does.
+ *
+ * It runs synchronously while the engine is locked and again on every
+ * rebase, so it must be deterministic and must not call the engine.
+ */
+open class NativeCommandHandlerImpl: Disposable, AutoCloseable, NativeCommandHandler {
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_free_nativecommandhandler(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_clone_nativecommandhandler(pointer!!, status)
+        }
+    }
+
+    override fun `apply`(`name`: kotlin.String, `model`: kotlin.String, `id`: kotlin.String, `currentJson`: kotlin.String?, `payloadJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_nativecommandhandler_apply(
+        it, FfiConverterString.lower(`name`),FfiConverterString.lower(`model`),FfiConverterString.lower(`id`),FfiConverterOptionalString.lower(`currentJson`),FfiConverterString.lower(`payloadJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+
+    
+    
+    companion object
+    
+}
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+internal const val IDX_CALLBACK_FREE = 0
+// Callback return codes
+internal const val UNIFFI_CALLBACK_SUCCESS = 0
+internal const val UNIFFI_CALLBACK_ERROR = 1
+internal const val UNIFFI_CALLBACK_UNEXPECTED_ERROR = 2
+
+/**
+ * @suppress
+ */
+public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: FfiConverter<CallbackInterface, Long> {
+    internal val handleMap = UniffiHandleMap<CallbackInterface>()
+
+    internal fun drop(handle: Long) {
+        handleMap.remove(handle)
+    }
+
+    override fun lift(value: Long): CallbackInterface {
+        return handleMap.get(value)
+    }
+
+    override fun read(buf: ByteBuffer) = lift(buf.getLong())
+
+    override fun lower(value: CallbackInterface) = handleMap.insert(value)
+
+    override fun allocationSize(value: CallbackInterface) = 8UL
+
+    override fun write(value: CallbackInterface, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceNativeCommandHandler {
+    internal object `apply`: UniffiCallbackInterfaceNativeCommandHandlerMethod0 {
+        override fun callback(`uniffiHandle`: Long,`name`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`id`: RustBuffer.ByValue,`currentJson`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeNativeCommandHandler.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`apply`(
+                    FfiConverterString.lift(`name`),
+                    FfiConverterString.lift(`model`),
+                    FfiConverterString.lift(`id`),
+                    FfiConverterOptionalString.lift(`currentJson`),
+                    FfiConverterString.lift(`payloadJson`),
+                )
+            }
+            val writeReturn = { value: kotlin.String -> uniffiOutReturn.setValue(FfiConverterString.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeNativeCommandHandler.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceNativeCommandHandler.UniffiByValue(
+        `apply`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler(vtable)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeCommandHandler: FfiConverter<NativeCommandHandler, Pointer> {
+    internal val handleMap = UniffiHandleMap<NativeCommandHandler>()
+
+    override fun lower(value: NativeCommandHandler): Pointer {
+        return Pointer(handleMap.insert(value))
+    }
+
+    override fun lift(value: Pointer): NativeCommandHandler {
+        return NativeCommandHandlerImpl(value)
+    }
+
+    override fun read(buf: ByteBuffer): NativeCommandHandler {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: NativeCommandHandler) = 8UL
+
+    override fun write(value: NativeCommandHandler, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * Thread-safe native Syncbase engine. With a `storage_dir`, segments live
  * under `<dir>/objects/` and the hot WAL + manifest under `<dir>/wal/`, so
  * state survives process restarts; without one, everything is in memory.
@@ -1756,6 +2360,8 @@ public interface SyncbaseNativeEngineInterface {
      */
     fun `listOverlays`(): List<kotlin.String>
     
+    fun `partitionSeqs`(): kotlin.String
+    
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
@@ -1785,6 +2391,8 @@ public interface SyncbaseNativeEngineInterface {
      */
     fun `queryJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String
     
+    fun `replaceReplica`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong, `partitionsJson`: kotlin.String): kotlin.String
+    
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
      */
@@ -1812,6 +2420,11 @@ public interface SyncbaseNativeEngineInterface {
      * Persist a new schema version in the manifest.
      */
     fun `setSchemaVersion`(`version`: kotlin.UInt)
+    
+    /**
+     * Rows of two partitions with one ID met since the last call, as `IdClash[]`.
+     */
+    fun `takeIdClashes`(): kotlin.String
     
     companion object
 }
@@ -2199,6 +2812,19 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
 
     
+    @Throws(FfiException::class)override fun `partitionSeqs`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
@@ -2276,6 +2902,19 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(
         it, FfiConverterString.lower(`specJson`),FfiConverterOptionalString.lower(`filterJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `replaceReplica`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong, `partitionsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(
+        it, FfiConverterString.lower(`rowsJson`),FfiConverterULong.lower(`headSeq`),FfiConverterString.lower(`partitionsJson`),_status)
 }
     }
     )
@@ -2375,6 +3014,22 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
 
     
+    /**
+     * Rows of two partitions with one ID met since the last call, as `IdClash[]`.
+     */
+    @Throws(FfiException::class)override fun `takeIdClashes`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_id_clashes(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
 
     
     companion object {
@@ -2387,6 +3042,23 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open(
         FfiConverterString.lower(`schemaJson`),FfiConverterOptionalString.lower(`storageDir`),_status)
+}
+    )
+    }
+    
+
+        
+    /**
+     * [`Self::open`] with the app's commands registered before it returns:
+     * `handler` runs the `handled` names; the lockfile's other commands
+     * (`commands_json`, its `ir.commands`) run their declarative op, and a
+     * `serverOnly` one is queued with no local effect for the server to apply.
+     */
+    @Throws(FfiException::class) fun `openWithCommands`(`schemaJson`: kotlin.String, `storageDir`: kotlin.String?, `commandsJson`: kotlin.String?, `handled`: List<kotlin.String>, `handler`: NativeCommandHandler?): SyncbaseNativeEngine {
+            return FfiConverterTypeSyncbaseNativeEngine.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands(
+        FfiConverterString.lower(`schemaJson`),FfiConverterOptionalString.lower(`storageDir`),FfiConverterOptionalString.lower(`commandsJson`),FfiConverterSequenceString.lower(`handled`),FfiConverterOptionalTypeNativeCommandHandler.lower(`handler`),_status)
 }
     )
     }
@@ -2525,10 +3197,10 @@ public object FfiConverterTypeSyncbaseNativeEngine: FfiConverter<SyncbaseNativeE
 
 
 /**
- * A `yrs::Doc` holding named text fields. Text indexes count UTF-16 code
- * units, matching Yjs in JS and native string indexes in Swift/Kotlin.
- * Every edit returns the v1 binary update to send to other replicas (or
- * append as a `CrdtUpdate` on a `yrs` CRDT field).
+ * A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
+ * UTF-16 code units, matching Yjs in JS and native string indexes in
+ * Swift/Kotlin. Every edit returns the v1 binary update to send to other
+ * replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
  */
 public interface YrsDocumentInterface {
     
@@ -2536,6 +3208,11 @@ public interface YrsDocumentInterface {
      * Apply a remote v1 update (idempotent, commutative).
      */
     fun `applyUpdate`(`update`: kotlin.ByteArray)
+    
+    /**
+     * This document's Yjs client ID (used in awareness payloads).
+     */
+    fun `clientId`(): kotlin.ULong
     
     /**
      * Delete `len` UTF-16 units starting at `index` (clamped to the text).
@@ -2564,6 +3241,17 @@ public interface YrsDocumentInterface {
     fun `getText`(`field`: kotlin.String): kotlin.String
     
     /**
+     * Read the children of `XmlFragment(field)` as JSON:
+     * `[{"kind":"element","tag":"paragraph","attrs":{},"children":[{"kind":"text","deltas":[{"insert":"hi","attrs":{"bold":{}}}]}]}]`.
+     */
+    fun `getXmlFragmentJson`(`field`: kotlin.String): kotlin.String
+    
+    /**
+     * Plain text of `XmlFragment(field)`, one leaf block per line (matching `bodyPlainText`).
+     */
+    fun `getXmlFragmentPlainText`(`field`: kotlin.String): kotlin.String
+    
+    /**
      * Insert `chunk` at UTF-16 `index` (clamped to the text length).
      * Returns the v1 update.
      */
@@ -2574,14 +3262,72 @@ public interface YrsDocumentInterface {
      */
     fun `setText`(`field`: kotlin.String, `value`: kotlin.String): kotlin.ByteArray
     
+    /**
+     * Delete `len` children starting at `index` inside `parent_path` (clamped).
+     * Returns the v1 update.
+     */
+    fun `xmlDeleteChildren`(`field`: kotlin.String, `parentPath`: List<kotlin.UInt>, `index`: kotlin.UInt, `len`: kotlin.UInt): kotlin.ByteArray
+    
+    /**
+     * Insert one or more XML nodes (JSON object or array) at `index` inside the
+     * fragment (`parent_path = []`) or element at `parent_path`. Returns the v1 update.
+     */
+    fun `xmlInsertNodesJson`(`field`: kotlin.String, `parentPath`: List<kotlin.UInt>, `index`: kotlin.UInt, `nodesJson`: kotlin.String): kotlin.ByteArray
+    
+    /**
+     * Encode a Yjs relative position (`relativePositionToJSON`) at `index` inside
+     * the node at `path` (`[]` = fragment root) for live cursor awareness.
+     */
+    fun `xmlRelativePositionJson`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `assoc`: kotlin.Byte): kotlin.String?
+    
+    /**
+     * Replace all children of `XmlFragment(field)` with `nodes_json` in one
+     * transaction. Returns the v1 update.
+     */
+    fun `xmlReplaceFragmentJson`(`field`: kotlin.String, `nodesJson`: kotlin.String): kotlin.ByteArray
+    
+    /**
+     * Resolve a Yjs relative position JSON (`relativePositionToJSON`) into
+     * `{"path":[...],"index":u32,"isText":bool}` inside `XmlFragment(field)`.
+     * Returns `None` if the position is deleted or outside the fragment.
+     */
+    fun `xmlResolveRelativePositionJson`(`field`: kotlin.String, `relPosJson`: kotlin.String): kotlin.String?
+    
+    /**
+     * Set or remove (`value_json = "null"`) a typed attribute on the `XmlElement`
+     * at `path`. Returns the v1 update.
+     */
+    fun `xmlSetElementAttr`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `key`: kotlin.String, `valueJson`: kotlin.String): kotlin.ByteArray
+    
+    /**
+     * Delete `len` UTF-16 code units starting at `index` in the `XmlText` at
+     * `path` (clamped). Returns the v1 update.
+     */
+    fun `xmlTextDelete`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `len`: kotlin.UInt): kotlin.ByteArray
+    
+    /**
+     * Apply or remove (`null` value) formatting marks on `[index, index + len)`
+     * in the `XmlText` at `path` (e.g. `{"bold":{}}` or `{"bold":null}`).
+     * Returns the v1 update.
+     */
+    fun `xmlTextFormat`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `len`: kotlin.UInt, `marksJson`: kotlin.String): kotlin.ByteArray
+    
+    /**
+     * Insert `chunk` at UTF-16 `index` in the `XmlText` at `path`.
+     * When `marks_json` is `Some`, applies those exact formatting attributes
+     * (e.g. `{"bold":{}}`, or `{}` for plain text). When `None`, inherits
+     * adjacent formatting. Returns the v1 update.
+     */
+    fun `xmlTextInsert`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `chunk`: kotlin.String, `marksJson`: kotlin.String?): kotlin.ByteArray
+    
     companion object
 }
 
 /**
- * A `yrs::Doc` holding named text fields. Text indexes count UTF-16 code
- * units, matching Yjs in JS and native string indexes in Swift/Kotlin.
- * Every edit returns the v1 binary update to send to other replicas (or
- * append as a `CrdtUpdate` on a `yrs` CRDT field).
+ * A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
+ * UTF-16 code units, matching Yjs in JS and native string indexes in
+ * Swift/Kotlin. Every edit returns the v1 binary update to send to other
+ * replicas (or append as a `CrdtUpdate` on a `yrs` CRDT field).
  */
 open class YrsDocument: Disposable, AutoCloseable, YrsDocumentInterface {
 
@@ -2691,6 +3437,21 @@ open class YrsDocument: Disposable, AutoCloseable, YrsDocumentInterface {
 
     
     /**
+     * This document's Yjs client ID (used in awareness payloads).
+     */override fun `clientId`(): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_client_id(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Delete `len` UTF-16 units starting at `index` (clamped to the text).
      * Returns the v1 update.
      */override fun `deleteText`(`field`: kotlin.String, `index`: kotlin.UInt, `len`: kotlin.UInt): kotlin.ByteArray {
@@ -2768,6 +3529,38 @@ open class YrsDocument: Disposable, AutoCloseable, YrsDocumentInterface {
 
     
     /**
+     * Read the children of `XmlFragment(field)` as JSON:
+     * `[{"kind":"element","tag":"paragraph","attrs":{},"children":[{"kind":"text","deltas":[{"insert":"hi","attrs":{"bold":{}}}]}]}]`.
+     */
+    @Throws(FfiException::class)override fun `getXmlFragmentJson`(`field`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_json(
+        it, FfiConverterString.lower(`field`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Plain text of `XmlFragment(field)`, one leaf block per line (matching `bodyPlainText`).
+     */override fun `getXmlFragmentPlainText`(`field`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_plain_text(
+        it, FfiConverterString.lower(`field`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Insert `chunk` at UTF-16 `index` (clamped to the text length).
      * Returns the v1 update.
      */override fun `insertText`(`field`: kotlin.String, `index`: kotlin.UInt, `chunk`: kotlin.String): kotlin.ByteArray {
@@ -2791,6 +3584,163 @@ open class YrsDocument: Disposable, AutoCloseable, YrsDocumentInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_set_text(
         it, FfiConverterString.lower(`field`),FfiConverterString.lower(`value`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Delete `len` children starting at `index` inside `parent_path` (clamped).
+     * Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlDeleteChildren`(`field`: kotlin.String, `parentPath`: List<kotlin.UInt>, `index`: kotlin.UInt, `len`: kotlin.UInt): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_delete_children(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`parentPath`),FfiConverterUInt.lower(`index`),FfiConverterUInt.lower(`len`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Insert one or more XML nodes (JSON object or array) at `index` inside the
+     * fragment (`parent_path = []`) or element at `parent_path`. Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlInsertNodesJson`(`field`: kotlin.String, `parentPath`: List<kotlin.UInt>, `index`: kotlin.UInt, `nodesJson`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_insert_nodes_json(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`parentPath`),FfiConverterUInt.lower(`index`),FfiConverterString.lower(`nodesJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Encode a Yjs relative position (`relativePositionToJSON`) at `index` inside
+     * the node at `path` (`[]` = fragment root) for live cursor awareness.
+     */
+    @Throws(FfiException::class)override fun `xmlRelativePositionJson`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `assoc`: kotlin.Byte): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_relative_position_json(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`path`),FfiConverterUInt.lower(`index`),FfiConverterByte.lower(`assoc`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Replace all children of `XmlFragment(field)` with `nodes_json` in one
+     * transaction. Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlReplaceFragmentJson`(`field`: kotlin.String, `nodesJson`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_replace_fragment_json(
+        it, FfiConverterString.lower(`field`),FfiConverterString.lower(`nodesJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Resolve a Yjs relative position JSON (`relativePositionToJSON`) into
+     * `{"path":[...],"index":u32,"isText":bool}` inside `XmlFragment(field)`.
+     * Returns `None` if the position is deleted or outside the fragment.
+     */
+    @Throws(FfiException::class)override fun `xmlResolveRelativePositionJson`(`field`: kotlin.String, `relPosJson`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_resolve_relative_position_json(
+        it, FfiConverterString.lower(`field`),FfiConverterString.lower(`relPosJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Set or remove (`value_json = "null"`) a typed attribute on the `XmlElement`
+     * at `path`. Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlSetElementAttr`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `key`: kotlin.String, `valueJson`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_set_element_attr(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`path`),FfiConverterString.lower(`key`),FfiConverterString.lower(`valueJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Delete `len` UTF-16 code units starting at `index` in the `XmlText` at
+     * `path` (clamped). Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlTextDelete`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `len`: kotlin.UInt): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_delete(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`path`),FfiConverterUInt.lower(`index`),FfiConverterUInt.lower(`len`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Apply or remove (`null` value) formatting marks on `[index, index + len)`
+     * in the `XmlText` at `path` (e.g. `{"bold":{}}` or `{"bold":null}`).
+     * Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlTextFormat`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `len`: kotlin.UInt, `marksJson`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_format(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`path`),FfiConverterUInt.lower(`index`),FfiConverterUInt.lower(`len`),FfiConverterString.lower(`marksJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Insert `chunk` at UTF-16 `index` in the `XmlText` at `path`.
+     * When `marks_json` is `Some`, applies those exact formatting attributes
+     * (e.g. `{"bold":{}}`, or `{}` for plain text). When `None`, inherits
+     * adjacent formatting. Returns the v1 update.
+     */
+    @Throws(FfiException::class)override fun `xmlTextInsert`(`field`: kotlin.String, `path`: List<kotlin.UInt>, `index`: kotlin.UInt, `chunk`: kotlin.String, `marksJson`: kotlin.String?): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_insert(
+        it, FfiConverterString.lower(`field`),FfiConverterSequenceUInt.lower(`path`),FfiConverterUInt.lower(`index`),FfiConverterString.lower(`chunk`),FfiConverterOptionalString.lower(`marksJson`),_status)
 }
     }
     )
@@ -3081,6 +4031,66 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeNativeCommandHandler: FfiConverterRustBuffer<NativeCommandHandler?> {
+    override fun read(buf: ByteBuffer): NativeCommandHandler? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNativeCommandHandler.read(buf)
+    }
+
+    override fun allocationSize(value: NativeCommandHandler?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNativeCommandHandler.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NativeCommandHandler?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNativeCommandHandler.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceUInt: FfiConverterRustBuffer<List<kotlin.UInt>> {
+    override fun read(buf: ByteBuffer): List<kotlin.UInt> {
+        val len = buf.getInt()
+        return List<kotlin.UInt>(len) {
+            FfiConverterUInt.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.UInt>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterUInt.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.UInt>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterUInt.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
     override fun read(buf: ByteBuffer): List<kotlin.String> {
         val len = buf.getInt()
@@ -3131,6 +4141,45 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
     }
 }
         /**
+         * `pending_mutations_json` output as the server's `mutations` (bytes as `$bytes`).
+         */
+    @Throws(FfiException::class) fun `clientMutationsFromEngine`(`pendingJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_client_mutations_from_engine(
+        FfiConverterString.lower(`pendingJson`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * `query_json` output as `{rows, total?, hasNext}` with app rows.
+         */
+    @Throws(FfiException::class) fun `clientQueryResultFromEngine`(`resultJson`: kotlin.String, `model`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_client_query_result_from_engine(
+        FfiConverterString.lower(`resultJson`),FfiConverterString.lower(`model`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Engine `[[key, row]]` pairs (scans) as app rows `{model, id, fields, crdt}`.
+         */
+    @Throws(FfiException::class) fun `clientRowsFromEngine`(`rowsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_client_rows_from_engine(
+        FfiConverterString.lower(`rowsJson`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Decode an `SBW1` binary frame to JSON (byte strings become `{"$bytes": [..]}`).
          */
     @Throws(FfiException::class) fun `decodeWireJson`(`bytes`: kotlin.ByteArray): kotlin.String {
@@ -3152,6 +4201,59 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_encode_wire_json(
         FfiConverterString.lower(`json`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * A server batch as `apply_server_batch` input over a replica at `head_seq`,
+         * or `None` when it changes nothing (see `batch_to_engine`).
+         */
+    @Throws(FfiException::class) fun `engineBatchFromServer`(`batchJson`: kotlin.String, `headSeq`: kotlin.ULong): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_engine_batch_from_server(
+        FfiConverterString.lower(`batchJson`),FfiConverterULong.lower(`headSeq`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * A client `MutationOp` (plain values) as `apply_local` input.
+         */
+    @Throws(FfiException::class) fun `engineOpFromClient`(`opJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_engine_op_from_client(
+        FfiConverterString.lower(`opJson`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * A client `QuerySpec` (plain filter values) as `query_json` input.
+         */
+    @Throws(FfiException::class) fun `engineQuerySpecFromClient`(`specJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_engine_query_spec_from_client(
+        FfiConverterString.lower(`specJson`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Server rows `[{key, row}]` as `hydrate_rows` input (`[[key, row]]`).
+         */
+    @Throws(FfiException::class) fun `engineRowsFromServer`(`rowsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_engine_rows_from_server(
+        FfiConverterString.lower(`rowsJson`),_status)
 }
     )
     }
@@ -3207,6 +4309,19 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_merge_yrs_updates(
         FfiConverterSequenceByteArray.lower(`updates`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * The engine `SchemaDescriptor` JSON of a `syncbase.lock.json`.
+         */
+    @Throws(FfiException::class) fun `schemaJsonFromLockfile`(`lockfileJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_func_schema_json_from_lockfile(
+        FfiConverterString.lower(`lockfileJson`),_status)
 }
     )
     }

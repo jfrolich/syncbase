@@ -7,7 +7,7 @@ use syncbase_core::{
     eval_sync_groups as core_eval_sync_groups, merge_builtin_crdt as core_merge_builtin_crdt,
     migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
     subscription_hash as core_subscription_hash, tokenize_full_text as core_tokenize_full_text,
-    BuiltInCrdtMerger, CommandOpIR, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
+    BuiltInCrdtMerger, CommandOpIR, LocalWrite, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
     ObjectStore, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
     SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION, encode_row, encode_rows,
@@ -362,7 +362,7 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = applyLocal)]
     pub fn apply_local(&mut self, client_event_id: &str, op_json: &str) -> Result<String, JsValue> {
-        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let op = LocalWrite::from_json(op_json).map_err(to_js_err)?;
         let (pending, affected) = self
             .live
             .apply_local(&mut self.inner, client_event_id, op)
@@ -383,6 +383,17 @@ impl WasmEngine {
             .apply_server_page(&mut self.inner, &batch, rows)
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
+    /// Rows of two partitions with one ID met since the last call (`IdClash[]` JSON), or
+    /// `undefined`.
+    #[wasm_bindgen(js_name = takeIdClashes)]
+    pub fn take_id_clashes(&mut self) -> Result<Option<String>, JsValue> {
+        let clashes = self.inner.take_id_clashes();
+        if clashes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&clashes).map(Some).map_err(to_js_err)
     }
 
     /// Register a command (`JsCommand`): writes and server events naming it
@@ -943,7 +954,7 @@ impl WasmEngine {
         client_event_id: &str,
         op_json: &str,
     ) -> Result<String, JsValue> {
-        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let op = LocalWrite::from_json(op_json).map_err(to_js_err)?;
         let (pending, affected) = self
             .live
             .apply_local_to_overlay(&mut self.inner, name, client_event_id, op)
@@ -1249,7 +1260,7 @@ impl WasmEngine {
         op_json: &str,
         overlay: Option<String>,
     ) -> Result<Option<String>, JsValue> {
-        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let op = LocalWrite::from_json(op_json).map_err(to_js_err)?;
         match self
             .live
             .mutate(&mut self.inner, tab, local_seq, client_event_id, op, overlay.as_deref())

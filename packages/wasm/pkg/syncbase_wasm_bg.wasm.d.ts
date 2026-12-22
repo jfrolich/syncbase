@@ -129,6 +129,7 @@ export const wasmengine_startJob: (a: number, b: number, c: number, d: number, e
 export const wasmengine_stepJob: (a: number, b: number) => [number, number, number, number];
 export const wasmengine_storedManifestJson: (a: number) => [number, number, number, number];
 export const wasmengine_storedObjectKeys: (a: number) => [number, number, number, number];
+export const wasmengine_takeIdClashes: (a: number) => [number, number, number, number];
 export const wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
 export const wasmexecutormanifest_new: (a: number, b: number) => [number, number, number];
 export const wasmfootercache_clear: (a: number) => void;

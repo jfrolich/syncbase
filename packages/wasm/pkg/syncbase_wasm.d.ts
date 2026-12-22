@@ -318,6 +318,11 @@ export class WasmEngine {
      */
     storedObjectKeys(): string;
     /**
+     * Rows of two partitions with one ID met since the last call (`IdClash[]` JSON), or
+     * `undefined`.
+     */
+    takeIdClashes(): string | undefined;
+    /**
      * JSON of the rows the last finished job changed (an eviction's), once.
      */
     takeJobAffected(): string;
@@ -845,6 +850,7 @@ export interface InitOutput {
     readonly wasmengine_stepJob: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_storedManifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_storedObjectKeys: (a: number) => [number, number, number, number];
+    readonly wasmengine_takeIdClashes: (a: number) => [number, number, number, number];
     readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
     readonly wasmexecutormanifest_new: (a: number, b: number) => [number, number, number];
     readonly wasmfootercache_clear: (a: number) => void;

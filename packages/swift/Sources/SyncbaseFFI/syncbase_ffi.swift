@@ -847,7 +847,7 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func listOverlays() throws  -> [String]
     
     func partitionSeqs() throws  -> String
-
+    
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
@@ -878,7 +878,7 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func queryJson(specJson: String, filterJson: String?) throws  -> String
     
     func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String) throws  -> String
-
+    
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
      */
@@ -906,6 +906,11 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      * Persist a new schema version in the manifest.
      */
     func setSchemaVersion(version: UInt32) throws 
+    
+    /**
+     * Rows of two partitions with one ID met since the last call, as `IdClash[]`.
+     */
+    func takeIdClashes() throws  -> String
     
 }
 
@@ -1221,7 +1226,7 @@ open func partitionSeqs()throws  -> String {
     )
 })
 }
-
+    
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
      */
@@ -1292,7 +1297,7 @@ open func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: Stri
     )
 })
 }
-
+    
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
      */
@@ -1365,6 +1370,16 @@ open func setSchemaVersion(version: UInt32)throws  {try rustCallWithError(FfiCon
         FfiConverterUInt32.lower(version),$0
     )
 }
+}
+    
+    /**
+     * Rows of two partitions with one ID met since the last call, as `IdClash[]`.
+     */
+open func takeIdClashes()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_id_clashes(self.uniffiClonePointer(),$0
+    )
+})
 }
     
 
@@ -2527,6 +2542,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 47670) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes() != 758) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update() != 44927) {

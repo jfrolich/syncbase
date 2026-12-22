@@ -145,6 +145,60 @@ pub struct PendingMutation {
     pub local_seq: u64,
     pub client_event_id: String,
     pub op: MutationOp,
+    /// The partition the write goes to, in a partitioned workspace. Rows of another one never
+    /// show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+}
+
+/// How to find the partition of a write to a model whose writes must name one: the partition
+/// the app named, else that of the row the write's view shows, else what the row's data gives (a
+/// new row, or one stored without a partition). A write that has none is refused.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Route {
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub data_partition: Option<String>,
+}
+
+/// A local write: `partition` is known already, or `route` finds it.
+#[derive(Debug, Clone)]
+pub struct LocalWrite {
+    pub op: MutationOp,
+    pub partition: Option<String>,
+    pub route: Option<Route>,
+}
+
+impl LocalWrite {
+    /// A write as a host sends it: a `MutationOp`, with beside its fields `route` when it must
+    /// name its partition, or the `partition` it was given when it was first applied.
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct Routed {
+            route: Option<Route>,
+            partition: Option<String>,
+        }
+        let op = serde_json::from_str(json)?;
+        if !json.contains("\"route\"") && !json.contains("\"partition\"") {
+            return Ok(Self::from(op));
+        }
+        let Routed { route, partition } = serde_json::from_str(json)?;
+        Ok(Self { op, partition, route })
+    }
+}
+
+impl From<MutationOp> for LocalWrite {
+    fn from(op: MutationOp) -> Self {
+        Self { op, partition: None, route: None }
+    }
+}
+
+impl From<PendingMutation> for LocalWrite {
+    fn from(p: PendingMutation) -> Self {
+        Self { op: p.op, partition: p.partition, route: None }
+    }
 }
 
 /// Pluggable CRDT compaction hook. The default keeps updates appended cleanly;

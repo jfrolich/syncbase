@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
     CommandOpIR, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
-    MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
+    LocalWrite, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
     SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
 
@@ -295,7 +295,7 @@ impl SyncbaseNativeEngine {
 
     /// Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
     pub fn apply_local(&self, client_event_id: String, op_json: String) -> FfiResult<String> {
-        let op: MutationOp = serde_json::from_str(&op_json)?;
+        let op = LocalWrite::from_json(&op_json)?;
         let (pending, affected) = self.lock()?.apply_local(client_event_id, op)?;
         to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
     }
@@ -321,7 +321,7 @@ impl SyncbaseNativeEngine {
         client_event_id: String,
         op_json: String,
     ) -> FfiResult<String> {
-        let op: MutationOp = serde_json::from_str(&op_json)?;
+        let op = LocalWrite::from_json(&op_json)?;
         let (pending, affected) = self
             .lock()?
             .apply_local_to_overlay(&name, client_event_id, op)?;
@@ -345,6 +345,11 @@ impl SyncbaseNativeEngine {
     pub fn apply_server_batch(&self, batch_json: String) -> FfiResult<String> {
         let batch: ServerBatch = serde_json::from_str(&batch_json)?;
         to_json(&self.lock()?.apply_server_batch(&batch)?)
+    }
+
+    /// Rows of two partitions with one ID met since the last call, as `IdClash[]`.
+    pub fn take_id_clashes(&self) -> FfiResult<String> {
+        to_json(&self.lock()?.take_id_clashes())
     }
 
     pub fn partition_seqs(&self) -> FfiResult<String> {

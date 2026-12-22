@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::layer::MemLayer;
-use crate::mutation::{apply_primitive_op, CommandRegistry, MutationOp, PendingMutation};
+use crate::mutation::{apply_primitive_op, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route};
 use crate::schema::SchemaDescriptor;
 use crate::value::{RowBytes, RowKey, RowState};
 
@@ -77,7 +77,7 @@ impl OptimisticOverlay {
     pub fn push_local<F>(
         &mut self,
         client_event_id: String,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
         confirmed_head_seq: u64,
         schema: &SchemaDescriptor,
         commands: &CommandRegistry,
@@ -87,13 +87,37 @@ impl OptimisticOverlay {
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
         let local_seq = self.next_local_seq;
+        let LocalWrite { op, mut partition, route } = write.into();
+        if let Some(Route { partition: named, data_partition }) = route {
+            let key = op.row_key();
+            let shown = match self.layer.row(&key) {
+                Some(row) => Some(row),
+                None => base_lookup(&key)?,
+            };
+            let shown = shown.filter(|row| !row.is_deleted()).and_then(|row| row.partition);
+            if let (Some(named), Some(shown), MutationOp::Put { .. }) = (&named, &shown, &op) {
+                if named != shown {
+                    return Err(Error::Validation(format!(
+                        "duplicate_id: {} '{}' already exists in partition '{shown}'", key.model, key.id
+                    )));
+                }
+            }
+            partition = named.or(shown).or(data_partition);
+            if partition.is_none() {
+                return Err(Error::Validation(format!(
+                    "partition_required: a write to '{}' must name its partition: no row '{}' is loaded to take it from",
+                    key.model, key.id
+                )));
+            }
+        }
         let pending = PendingMutation {
             local_seq,
             client_event_id,
             op,
+            partition,
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
-        let staged = stage_one(&self.layer, &pending.op, eff_seq, commands, &base_lookup)??;
+        let staged = stage_one(&self.layer, &pending, eff_seq, commands, &base_lookup)??;
         let touched = commit_staged(&mut self.layer, staged, schema);
         self.next_local_seq += 1;
         self.pending.push(pending.clone());
@@ -134,7 +158,7 @@ impl OptimisticOverlay {
         for p in &remaining {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
             // Inner `Err`: stale against the new confirmed state, skip it.
-            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
+            if let Ok(staged) = stage_one(&layer, p, eff_seq, commands, &base_lookup)? {
                 touched.extend(commit_staged(&mut layer, staged, schema));
             }
         }
@@ -162,7 +186,7 @@ impl OptimisticOverlay {
         let mut layer = MemLayer::new();
         for p in &self.pending {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
+            if let Ok(staged) = stage_one(&layer, p, eff_seq, commands, &base_lookup)? {
                 commit_staged(&mut layer, staged, schema);
             }
         }
@@ -179,9 +203,11 @@ type Staged = BTreeMap<RowKey, RowState>;
 /// Expand and apply `op` against copies of the affected rows (resolved from
 /// `layer`, else `base_lookup`) without mutating `layer`. The outer `Result`
 /// carries read failures; the inner one carries command/validation failures.
+/// A row that now belongs to another partition (two rows with one ID) keeps
+/// the write out: their fields never mix.
 fn stage_one<F>(
     layer: &MemLayer,
-    op: &MutationOp,
+    pending: &PendingMutation,
     eff_seq: u64,
     commands: &CommandRegistry,
     base_lookup: &F,
@@ -195,6 +221,13 @@ where
             None => base_lookup(key),
         }
     };
+    let PendingMutation { op, partition, .. } = pending;
+    let foreign = |row: &RowState| {
+        partition.as_ref().zip(row.partition.as_ref()).is_some_and(|(a, b)| a != b)
+    };
+    if partition.is_some() && resolve(&op.row_key())?.is_some_and(|row| !row.is_deleted() && foreign(&row)) {
+        return Ok(Ok(Staged::new()));
+    }
     // Remember read failures so they abort (outer `Err`) instead of being
     // reported as a stale command (inner `Err`).
     let read_err: RefCell<Option<Error>> = RefCell::new(None);
@@ -219,7 +252,16 @@ where
     for prim in &expanded {
         let key = prim.row_key();
         if !staged.contains_key(&key) {
-            let base = resolve(&key)?.unwrap_or_default();
+            let mut base = resolve(&key)?.unwrap_or_default();
+            if foreign(&base) {
+                if !base.is_deleted() {
+                    continue;
+                }
+                base = RowState::default();
+            }
+            if partition.is_some() {
+                base.partition.clone_from(partition);
+            }
             staged.insert(key.clone(), base);
         }
         let row = staged.get_mut(&key).expect("staged row");

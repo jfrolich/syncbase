@@ -109,3 +109,15 @@ pub struct AwarenessFrame {
     pub payload: Vec<u8>,
     pub timestamp_ms: u64,
 }
+
+/// Two live rows of different partitions with one `(model, id)`. IDs are the app's to keep
+/// unique; when they are not, a replica shows the row of the partition whose name sorts first
+/// and reports the other here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdClash {
+    pub key: RowKey,
+    /// The partition whose row is shown.
+    pub shown: String,
+    /// The partition whose row is not.
+    pub hidden: String,
+}

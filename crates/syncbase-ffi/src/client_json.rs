@@ -310,7 +310,7 @@ pub fn op_to_engine(op: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("op without `op`"))?;
     let (model, id) = key_fields(op)?;
-    Ok(match kind {
+    let mut out = match kind {
         "put" => json!({
             "op": "put", "model": model, "id": id,
             "fields": fields_to_engine(op.get("fields")),
@@ -347,7 +347,13 @@ pub fn op_to_engine(op: &Value) -> Result<Value> {
             "sync_groups": groups_or_null(op),
         }),
         other => return Err(invalid(format!("unknown op {other}"))),
-    })
+    };
+    for name in ["route", "partition"] {
+        if let Some(v) = op.get(name) {
+            out[name] = v.clone();
+        }
+    }
+    Ok(out)
 }
 
 /// `rustJsonToOp`, with bytes as `{"$bytes": [..]}`.
@@ -397,10 +403,14 @@ pub fn mutations_from_engine(pending: &Value) -> Result<Value> {
         .ok_or_else(|| invalid("pending mutations must be an array"))?
         .iter()
         .map(|m| {
+            let mut op = op_from_engine(m.get("op").ok_or_else(|| invalid("pending mutation without op"))?)?;
+            if let Some(partition) = m.get("partition") {
+                op["partition"] = partition.clone();
+            }
             Ok(json!({
                 "localSeq": m.get("localSeq").cloned().unwrap_or(json!(0)),
                 "clientEventId": m.get("clientEventId").cloned().unwrap_or(Value::Null),
-                "op": op_from_engine(m.get("op").ok_or_else(|| invalid("pending mutation without op"))?)?,
+                "op": op,
             }))
         })
         .collect::<Result<Vec<_>>>()

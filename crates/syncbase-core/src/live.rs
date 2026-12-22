@@ -57,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use crate::codec::BinWriter;
 use crate::engine::{JobStep, StepBudget, SyncbaseEngine, TailView};
 use crate::error::{Error, Result};
-use crate::mutation::{MutationOp, PendingMutation};
+use crate::mutation::{LocalWrite, PendingMutation};
 use crate::protocol::{AffectedRow, ServerBatch, SyncFilter};
 use crate::query::ast::{FilterExpr, QueryCursor, QuerySpec};
 use crate::query::exec::{
@@ -1481,7 +1481,7 @@ impl LiveTable {
         tab: TabId,
         local_seq: u64,
         client_event_id: &str,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
         overlay: Option<&str>,
     ) -> Option<PendingMutation> {
         let dup = self.applied_ids.contains(client_event_id)
@@ -1497,10 +1497,10 @@ impl LiveTable {
         } else {
             match overlay {
                 None => self
-                    .apply_local(e, client_event_id, op)
+                    .apply_local(e, client_event_id, write)
                     .map(|(p, _)| Some(p)),
                 Some(n) => self
-                    .apply_local_to_overlay(e, n, client_event_id, op)
+                    .apply_local_to_overlay(e, n, client_event_id, write)
                     .map(|(p, _)| Some(p)),
             }
         };
@@ -1532,17 +1532,18 @@ impl LiveTable {
         &mut self,
         e: &mut SyncbaseEngine<O, W>,
         client_event_id: &str,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        let write = write.into();
         if self.tabs.is_empty() {
-            return e.apply_local(client_event_id.to_string(), op);
+            return e.apply_local(client_event_id.to_string(), write);
         }
-        let keys = match e.op_row_keys(&op, TailView::Optimistic) {
+        let keys = match e.op_row_keys(&write.op, TailView::Optimistic) {
             Some(k) => Keys::known(k),
             None => Keys::All,
         };
         let probe = self.probe(e, keys);
-        let res = e.apply_local(client_event_id.to_string(), op)?;
+        let res = e.apply_local(client_event_id.to_string(), write)?;
         self.observe(e, probe, &res.1);
         Ok(res)
     }
@@ -1552,17 +1553,18 @@ impl LiveTable {
         e: &mut SyncbaseEngine<O, W>,
         name: &str,
         client_event_id: &str,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
+        let write = write.into();
         if self.tabs.is_empty() {
-            return e.apply_local_to_overlay(name, client_event_id.to_string(), op);
+            return e.apply_local_to_overlay(name, client_event_id.to_string(), write);
         }
-        let keys = match e.op_row_keys(&op, TailView::Overlay(name)) {
+        let keys = match e.op_row_keys(&write.op, TailView::Overlay(name)) {
             Some(k) => Keys::known(k),
             None => Keys::All,
         };
         let probe = self.probe(e, keys);
-        let res = e.apply_local_to_overlay(name, client_event_id.to_string(), op)?;
+        let res = e.apply_local_to_overlay(name, client_event_id.to_string(), write)?;
         self.observe(e, probe, &res.1);
         Ok(res)
     }
@@ -1586,7 +1588,11 @@ impl LiveTable {
             return e.apply_server_page(batch, completions);
         }
         // Before such a page the engine finishes a running job itself, unseen by the tabs.
-        if SyncbaseEngine::<O, W>::is_atomic_page(batch, &completions) {
+        if SyncbaseEngine::<O, W>::is_atomic_page(batch, &completions)
+            || e.job_kind().is_some() && e.held_elsewhere(batch.events.iter().filter_map(|ev| {
+                Some((e.op_row_keys(&ev.op, TailView::Confirmed)?, ev.partition_id.as_ref()?))
+            }))?
+        {
             self.finish_job(e)?;
         }
         let mut predicted: BTreeSet<_> = batch.evicted_keys.iter().map(|k| k.key.clone()).collect();
@@ -1636,6 +1642,11 @@ impl LiveTable {
     ) -> Result<Vec<AffectedRow>> {
         if self.tabs.is_empty() {
             return e.hydrate_rows(rows, head_seq);
+        }
+        if e.job_kind().is_some() && e.held_elsewhere(rows.iter().filter_map(|(k, row)| {
+            Some((BTreeSet::from([k.clone()]), row.partition.as_ref()?))
+        }))? {
+            self.finish_job(e)?;
         }
         let keys = Self::with_pending(e, rows.iter().map(|(k, _)| k.clone()));
         let probe = self.probe(e, keys);

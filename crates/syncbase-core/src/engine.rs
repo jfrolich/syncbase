@@ -20,10 +20,10 @@ use crate::layer::{
 use crate::manifest::{IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
-    CommandRegistry, CommittedEvent, CrdtMerger, MutationOp, PendingMutation,
+    CommandRegistry, CommittedEvent, CrdtMerger, LocalWrite, MutationOp, PendingMutation,
 };
 use crate::overlay::OptimisticOverlay;
-use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
+use crate::protocol::{subscription_hash, AffectedRow, IdClash, ServerBatch, SyncFilter};
 use crate::query::index_exec::view_exec::{full_text_lens, TailMasks};
 use crate::query::index_exec::ReadCaches;
 use crate::schema::SchemaDescriptor;
@@ -130,6 +130,8 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     defer_jobs: bool,
     /// Memory released a chunk per step ([`Self::reclaim_step`]).
     garbage: Vec<jobs::Garbage>,
+    /// Clashing rows met since [`Self::take_id_clashes`].
+    clashes: Clashes,
 }
 
 /// The read layers of the memtable from the engine's fields (a free
@@ -216,6 +218,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             followup: None,
             defer_jobs: false,
             garbage: Vec::new(),
+            clashes: Clashes::default(),
         };
         // Objects of a job interrupted before it published (RFC 0004
         // section 10.3): nothing names them.
@@ -487,7 +490,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         &mut self,
         name: &str,
         client_event_id: impl Into<String>,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
@@ -504,7 +507,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let (pending, touched) = ov.push_local(
             client_event_id.into(),
-            op,
+            write,
             confirmed_head,
             schema,
             commands,
@@ -562,8 +565,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         for p in source_pending {
             let (new_pending, sub) = next_overlay.push_local(
-                p.client_event_id,
-                p.op,
+                p.client_event_id.clone(),
+                p,
                 confirmed_head,
                 schema,
                 commands,
@@ -588,7 +591,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     pub fn apply_local(
         &mut self,
         client_event_id: impl Into<String>,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         let confirmed_head = self.manifest.head_seq;
         let schema = &self.schema;
@@ -599,7 +602,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let (pending, touched) = self.overlay.push_local(
             client_event_id.into(),
-            op,
+            write,
             confirmed_head,
             schema,
             &self.commands,
@@ -627,6 +630,33 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     pub(crate) fn apply_server_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
+        let atomic = Self::is_atomic_page(batch, &completions);
+        self.apply_page(batch, completions, atomic)
+    }
+
+    /// The rows of partitions other than the one the store holds, reported once each.
+    pub fn take_id_clashes(&mut self) -> Vec<IdClash> {
+        std::mem::take(&mut self.clashes.found)
+            .into_iter()
+            .map(|(key, (shown, hidden))| IdClash { key, shown, hidden })
+            .collect()
+    }
+
+    /// Whether a row of `keys` is held for another partition than the one given with it.
+    pub(crate) fn held_elsewhere<'k>(&self, keys: impl Iterator<Item = (BTreeSet<RowKey>, &'k String)>) -> Result<bool> {
+        for (keys, pid) in keys {
+            for key in keys {
+                if self.confirmed_view().get_raw(&key)?.is_some_and(|row| foreign(&row, Some(pid))) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// `atomic` publishes the page's rows, evictions and cursors in one manifest swap. Rows that
+    /// replace another partition's need it too: their old version leaves the segments with them.
+    fn apply_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>, atomic: bool) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -635,8 +665,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
 
         let filtered = self.unlogged && batch.source_filtered;
-        let atomic = Self::is_atomic_page(batch, &completions);
         if atomic { self.finish_jobs()?; }
+        let mut clashes = Clashes::default();
         let mut partitions = self.manifest.partition_seqs.clone();
         // Staged rows act as a copy-on-write layer over the memtable: nothing in
         // memtable, WAL, manifest, or overlays changes until every event applied.
@@ -668,7 +698,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.footer_cache,
                 &self.commands,
                 ev,
+                &mut clashes,
             )?;
+            if clashes.replaced && !atomic {
+                return self.apply_page(batch, completions, true);
+            }
             head = head.max(ev.seq);
             if !self.unlogged && !atomic { new_events.push(ev.clone()); }
         }
@@ -677,9 +711,23 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             // A point read may be ahead of the page. Join its field clocks
             // without advancing the cursor beyond the events we received.
             for (key, base) in completions {
-                let row = staged.get_mut(&key).ok_or_else(|| Error::Validation("unexpected completion".into()))?;
-                check_owner(row.partition.as_ref(), base.partition.as_ref())?;
-                row.merge_from(&base);
+                match staged.get_mut(&key) {
+                    Some(row) if foreign(row, base.partition.as_ref()) => {
+                        if clashes.prefers(&key, row, &base) { *row = base; }
+                    }
+                    Some(row) => row.merge_from(&base),
+                    // The page's own version of the row lost to another partition's.
+                    None if clashes.skipped.contains(&key) => {
+                        let mut row = self.get_raw_confirmed(&key.model, &key.id)?.unwrap_or_else(RowState::absent);
+                        if !foreign(&row, base.partition.as_ref()) {
+                            row.merge_from(&base);
+                        } else if clashes.prefers(&key, &row, &base) {
+                            row = base;
+                        }
+                        staged.insert(key, row);
+                    }
+                    None => return Err(Error::Validation("unexpected completion".into())),
+                }
             }
             let mut keys = BTreeSet::new();
             let mut advanced = Vec::new();
@@ -726,6 +774,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 staged.remove(key);
             }
             let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)))?;
+            self.clashes.report(clashes);
             touched.extend(affected.into_iter().map(|r| r.key));
         } else {
             if !new_events.is_empty() {
@@ -742,6 +791,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
             touched.extend(self.commit_staged(staged));
             self.flushed_bases.commit(&self.schema, bases);
+            self.clashes.report(clashes);
         }
 
         if self.overlay.pending_len() > 0 || !self.overlay.layer().is_empty() {
@@ -801,12 +851,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     fn hydrate_decoded(
         &mut self,
         rows: Vec<(RowKey, RowState)>,
-        frame: Option<Vec<u8>>,
+        mut frame: Option<Vec<u8>>,
         head_seq: Option<u64>,
         advance_from_rows: bool,
     ) -> Result<Vec<AffectedRow>> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
+        let given = rows.len();
+        let mut clashes = Clashes::default();
+        let (rows, replacing) = self.settle_clashes(rows, &mut clashes)?;
+        if rows.len() < given {
+            frame = None;
+        }
         for (key, row) in &rows {
             if advance_from_rows {
                 max_seq = max_seq.max(row.updated_seq);
@@ -814,6 +870,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             touched.insert(key.clone());
         }
         // Every fallible read and write happens before memory changes.
+        if !replacing.is_empty() {
+            self.finish_jobs()?;
+            let keys = replacing.iter().map(|(k, _)| k.clone()).collect();
+            touched.extend(self.publish_rows(keys, replacing, None)?.into_iter().map(|r| r.key));
+        }
+        self.clashes.report(clashes);
         let bases = self.read_hydration_bases(&rows)?;
         let target = self.manifest.head_seq.max(max_seq).max(head_seq.unwrap_or(0));
         if !rows.is_empty() || target > self.manifest.head_seq {
@@ -865,25 +927,45 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(out)
     }
 
+    /// One row per ID out of `rows` and the rows held, for IDs that several partitions use:
+    /// the rows to merge as usual, and those that replace a held row of another partition.
+    #[allow(clippy::type_complexity)]
+    fn settle_clashes(
+        &self,
+        rows: Vec<(RowKey, RowState)>,
+        clashes: &mut Clashes,
+    ) -> Result<(Vec<(RowKey, RowState)>, Vec<(RowKey, RowState)>)> {
+        if rows.iter().all(|(_, row)| row.partition.is_none()) {
+            return Ok((rows, Vec::new()));
+        }
+        let rows = clashes.one_per_id(rows);
+        let mut merging = Vec::with_capacity(rows.len());
+        let mut replacing = Vec::new();
+        let view = self.confirmed_view();
+        for (key, row) in rows {
+            let held = if row.partition.is_some() { view.get_raw(&key)? } else { None };
+            match held {
+                Some(held) if foreign(&held, row.partition.as_ref()) => {
+                    if clashes.prefers(&key, &held, &row) {
+                        replacing.push((key, row));
+                    }
+                }
+                _ => merging.push((key, row)),
+            }
+        }
+        Ok((merging, replacing))
+    }
+
     /// For each hydrated row not in the memtable: its flushed state and the
     /// flushed base the document id rule needs at flush time.
     fn read_hydration_bases(
         &self,
         rows: &[(RowKey, RowState)],
     ) -> Result<Vec<Option<HydrationBase>>> {
-        let mut owners = BTreeMap::new();
         let mem = mem_stack(&self.frozen, &self.memtable);
         rows.iter()
-            .map(|(key, row)| {
-                // A partial read may be newer than our cursor, but never
-                // compare field clocks from two owners of the same key.
-                if let Some(pid) = &row.partition {
-                    check_owner(owners.insert(key, pid), Some(pid))?;
-                }
-                if let Some(existing) = mem.get(key) {
-                    if row.partition.is_some() {
-                        check_owner(existing.decode().partition.as_ref(), row.partition.as_ref())?;
-                    }
+            .map(|(key, _)| {
+                if mem.contains_key(key) {
                     return Ok(None);
                 }
                 let found = get_flushed_row_with_doc_id(
@@ -892,9 +974,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     &self.footer_cache,
                     key,
                 )?;
-                if let Some((existing, _)) = &found {
-                    check_owner(existing.partition.as_ref(), row.partition.as_ref())?;
-                }
                 Ok(Some((found.as_ref().map(|(r, _)| r.clone()), indexed_base(found))))
             })
             .collect()
@@ -974,6 +1053,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.commands,
             &ev,
+            &mut Clashes::default(),
         )?;
         let mut next_manifest = self.manifest.clone();
         next_manifest.head_seq = seq;
@@ -1911,6 +1991,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.footer_cache,
             &self.commands,
             ev,
+            &mut Clashes::default(),
         )?;
         let touched = self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
@@ -2066,11 +2147,66 @@ impl FlushedBases {
     }
 }
 
-fn check_owner(current: Option<&String>, incoming: Option<&String>) -> Result<()> {
-    if current.zip(incoming).is_some_and(|(a, b)| a != b) {
-        return Err(Error::Validation("immutable_partition_key".into()));
+/// `row` belongs to another partition than `partition`.
+fn foreign(row: &RowState, partition: Option<&String>) -> bool {
+    row.partition.as_ref().zip(partition).is_some_and(|(a, b)| a != b)
+}
+
+/// How rows of different partitions with one ID were settled. Their fields are never merged:
+/// of two live rows the one whose partition sorts first is kept, and a deleted one gives way.
+#[derive(Debug, Default)]
+struct Clashes {
+    /// Per row: the partition shown and the one hidden.
+    found: BTreeMap<RowKey, (String, String)>,
+    /// Rows an event was skipped for.
+    skipped: BTreeSet<RowKey>,
+    /// An event replaced a held row of another partition.
+    replaced: bool,
+}
+
+/// Clashes kept for a host that never takes them.
+const MAX_CLASHES: usize = 100;
+
+impl Clashes {
+    fn note(&mut self, key: &RowKey, a: &str, b: &str) {
+        self.found.insert(key.clone(), (a.min(b).into(), a.max(b).into()));
     }
-    Ok(())
+
+    fn report(&mut self, other: Clashes) {
+        let room = MAX_CLASHES.saturating_sub(self.found.len());
+        self.found.extend(other.found.into_iter().take(room));
+    }
+
+    /// Whether `row` takes the place of `held`, a row of another partition.
+    fn prefers(&mut self, key: &RowKey, held: &RowState, row: &RowState) -> bool {
+        match (held.is_deleted(), row.is_deleted(), &held.partition, &row.partition) {
+            (false, false, Some(a), Some(b)) => {
+                self.note(key, a, b);
+                b < a
+            }
+            (held_deleted, deleted, ..) => held_deleted && !deleted,
+        }
+    }
+
+    fn one_per_id(&mut self, rows: Vec<(RowKey, RowState)>) -> Vec<(RowKey, RowState)> {
+        let mut at: BTreeMap<RowKey, usize> = BTreeMap::new();
+        let mut out: Vec<(RowKey, RowState)> = Vec::with_capacity(rows.len());
+        for (key, row) in rows {
+            match at.get(&key) {
+                Some(&i) if foreign(&out[i].1, row.partition.as_ref()) => {
+                    if self.prefers(&key, &out[i].1, &row) {
+                        out[i].1 = row;
+                    }
+                }
+                Some(&i) => out[i].1.merge_from(&row),
+                None => {
+                    at.insert(key.clone(), out.len());
+                    out.push((key, row));
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Expand and apply one confirmed event without mutating `layer`: base rows
@@ -2086,6 +2222,7 @@ fn stage_event<O: ObjectStore>(
     footer_cache: &SegmentFooters,
     commands: &CommandRegistry,
     ev: &CommittedEvent,
+    clashes: &mut Clashes,
 ) -> Result<()> {
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
@@ -2138,11 +2275,35 @@ fn stage_event<O: ObjectStore>(
         }
         let row = local.get_mut(&key).expect("staged row");
         if let Some(pid) = &ev.partition_id {
-            if row.partition.get_or_insert_with(|| pid.clone()) != pid {
-                return Err(Error::Validation("immutable_partition_key".into()));
+            if foreign(row, Some(pid)) {
+                let held = row.partition.clone().unwrap_or_default();
+                let live = !row.is_deleted();
+                let delete = matches!(prim, MutationOp::Delete { .. });
+                if live && !delete {
+                    clashes.note(&key, &held, pid);
+                }
+                // Only a put carries the whole row to show instead of a live one.
+                if delete || live && (*pid > held || !matches!(prim, MutationOp::Put { .. })) {
+                    clashes.skipped.insert(key);
+                    continue;
+                }
+                *row = if manifest.replica { RowState::absent() } else { RowState::default() };
+                tied.remove(&key);
+                clashes.replaced = true;
             }
+            row.partition = Some(pid.clone());
         }
         apply_primitive_op(row, ev.seq, prim)?;
+    }
+    if ev.partition_id.is_some() {
+        local.retain(|key, row| {
+            let kept = !foreign(row, ev.partition_id.as_ref());
+            if !kept {
+                local_bases.remove(key);
+                tied.remove(key);
+            }
+            kept
+        });
     }
     if let Some(groups) = &ev.sync_groups {
         if let Some(row) = local.get_mut(&primary) {
@@ -2203,7 +2364,7 @@ fn decode_replay_keys(bytes: &[u8]) -> Result<Vec<RowKey>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mutation::CommandHandler;
+    use crate::mutation::{CommandHandler, Route};
     use crate::protocol::RejectedEvent;
     use crate::schema::{FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema};
     use crate::storage::{MemoryObjectStore, MemoryWalStore};
@@ -3391,34 +3552,47 @@ mod tests {
         assert_eq!(row.scalar_field("title"), Some(&Value::String("newer".into())));
     }
 
-    #[test]
-    fn partition_is_immutable_and_evictions_are_source_local() {
-        let batch = |pid: &str, seq, op| {
+    fn from_partition(pid: &str, seq: u64, ops: Vec<MutationOp>) -> ServerBatch {
+        let first = seq + 1 - ops.len() as u64;
+        let events = ops.into_iter().zip(first..).map(|(op, seq)| {
             let mut event = CommittedEvent::new(seq, None, op);
             event.partition_id = Some(pid.into());
-            let mut batch = batch_of(seq, vec![event]);
-            batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
-            batch
-        };
-        let mut e = replica_engine();
-        e.apply_server_batch(&batch("A", 4, put("x", "new", &[]))).unwrap();
-        let mut e = reopen(e);
-        for op in [put("x", "foreign", &[]), patch("x", "foreign"), del("x")] {
-            let err = e.apply_server_batch(&batch("B", 900, op)).unwrap_err();
-            assert!(err.to_string().contains("immutable_partition_key"));
-            assert!(!e.manifest.partition_seqs.contains_key("B"));
+            event
+        }).collect();
+        let mut batch = batch_of(seq, events);
+        batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
+        batch
+    }
+
+    fn row_in(pid: &str, seq: u64, title: &str) -> RowState {
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, seq, &put("x", title, &[])).unwrap();
+        row.partition = Some(pid.into());
+        row
+    }
+
+    fn x_clash() -> IdClash {
+        IdClash { key: RowKey::new("Todo", "x"), shown: "A".into(), hidden: "B".into() }
+    }
+
+    fn votes(id: &str, n: i64) -> MutationOp {
+        MutationOp::Patch {
+            model: "Todo".into(),
+            id: id.into(),
+            fields: BTreeMap::from([("votes".into(), Value::I64(n))]),
+            sync_groups: None,
         }
+    }
+
+    #[test]
+    fn evictions_are_source_local() {
+        let mut e = replica_engine();
+        e.apply_server_batch(&from_partition("A", 4, vec![put("x", "new", &[])])).unwrap();
+        let mut e = reopen(e);
         let key = RowKey::new("Todo", "x");
         let mut row = e.get("Todo", "x").unwrap().unwrap();
-        assert_eq!(row.partition.as_deref(), Some("A"));
-        assert_eq!(row.scalar_field("title"), Some(&Value::String("new".into())));
         apply_primitive_op(&mut row, 70, &patch("x", "partial")).unwrap();
         e.hydrate_partial_rows(vec![(key.clone(), row.clone())]).unwrap();
-        let mut foreign = row.clone();
-        foreign.partition = Some("B".into());
-        apply_primitive_op(&mut foreign, 1000, &patch("x", "foreign")).unwrap();
-        let err = e.hydrate_partial_rows(vec![(key.clone(), foreign)]).unwrap_err();
-        assert!(err.to_string().contains("immutable_partition_key"));
         let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq: Some(seq) };
         let mut page = batch_of(1001, vec![]);
         page.partition_seqs = Some(BTreeMap::from([("A".into(), 69), ("B".into(), 1001)]));
@@ -3430,6 +3604,156 @@ mod tests {
         page.evicted_keys = vec![eviction("A", 71)];
         e.apply_server_batch(&page).unwrap();
         assert!(reopen(e).get("Todo", "x").unwrap().is_none());
+    }
+
+    /// Two partitions each write a row `x`. In every order of arrival, over a flush and a reopen
+    /// at every step, the row shown is one partition's own, the rest of each batch applies and
+    /// both cursors advance.
+    #[test]
+    fn a_clashing_id_never_mixes_rows_or_stops_a_batch() {
+        // B's clock is far ahead: comparing clocks would pick B.
+        let steps: [Vec<ServerBatch>; 2] = [
+            vec![
+                from_partition("A", 2, vec![put("x", "a", &[]), put("a1", "a1", &[])]),
+                from_partition("A", 4, vec![votes("x", 1), put("a2", "a2", &[])]),
+            ],
+            vec![
+                from_partition("B", 902, vec![put("x", "b", &[]), put("b1", "b1", &[])]),
+                from_partition("B", 904, vec![patch("x", "b!"), put("b2", "b2", &[])]),
+            ],
+        ];
+        for order in [[0, 0, 1, 1], [0, 1, 0, 1], [0, 1, 1, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 1, 0, 0]] {
+            // The browser host keeps the cursors itself and logs nothing: it only flushes.
+            for (host, restarts) in (0..27u32).map(|r| (false, r)).chain((0..27).map(|r| (true, r))) {
+                let at = |i: u32| restarts / 3u32.pow(i) % 3;
+                let mut e = replica_engine();
+                e.set_unlogged(host);
+                let mut next = [0, 0];
+                let (mut found, mut seen) = (Vec::new(), BTreeSet::new());
+                for (i, p) in order.into_iter().enumerate() {
+                    let mut batch = steps[p][next[p]].clone();
+                    if host {
+                        batch.partition_seqs = None;
+                        batch.source_filtered = true;
+                    }
+                    e.apply_server_batch(&batch).unwrap();
+                    next[p] += 1;
+                    seen.insert(p);
+                    found.extend(e.take_id_clashes());
+                    if i < 3 && at(i as u32) > 0 { e.flush_l0().unwrap(); }
+                    if i < 3 && at(i as u32) > 1 && !host { e = reopen(e); }
+                    let row = e.get("Todo", "x").unwrap().unwrap();
+                    let winner = usize::from(!seen.contains(&0));
+                    let ctx = format!("host {host} order {order:?} restarts {restarts} step {i}");
+                    assert_eq!(row.partition.as_deref(), Some(["A", "B"][winner]), "{ctx}");
+                    let title = if winner == 0 { "a" } else if next[1] == 1 { "b" } else { "b!" };
+                    assert_eq!(row.scalar_field("title"), Some(&Value::String(title.into())), "{ctx}");
+                    let n = (winner == 0 && next[0] == 2).then_some(Value::I64(1));
+                    assert_eq!(row.scalar_field("votes"), n.as_ref(), "{ctx}");
+                    assert_eq!(found.is_empty(), seen.len() < 2, "{ctx}");
+                }
+                assert!(found.iter().all(|c| *c == x_clash()));
+                for id in ["a1", "a2", "b1", "b2"] {
+                    assert!(e.get("Todo", id).unwrap().is_some(), "{id}");
+                }
+                if host { e.flush_l0().unwrap(); } else {
+                    assert_eq!(e.manifest.partition_seqs, BTreeMap::from([("A".into(), 4), ("B".into(), 904)]));
+                }
+                assert_eq!(reopen(e).get("Todo", "x").unwrap().unwrap().partition.as_deref(), Some("A"));
+            }
+        }
+    }
+
+    #[test]
+    fn loads_and_snapshots_with_a_clashing_id_keep_one_whole_row() {
+        let key = RowKey::new("Todo", "x");
+        let (a, b) = (row_in("A", 3, "a"), row_in("B", 900, "b"));
+        let y = (RowKey::new("Todo", "y"), row_in("B", 901, "y"));
+        for flushed in [false, true] {
+            for (held, loaded) in [(&a, &b), (&b, &a)] {
+                let mut e = replica_engine();
+                e.hydrate_partial_rows(vec![(key.clone(), held.clone())]).unwrap();
+                if flushed { e.flush_l0().unwrap(); }
+                assert!(e.take_id_clashes().is_empty());
+                e.hydrate_partial_rows(vec![(key.clone(), loaded.clone()), y.clone()]).unwrap();
+                assert_eq!(e.take_id_clashes(), vec![x_clash()]);
+                assert_eq!(e.get("Todo", "x").unwrap().as_ref(), Some(&a));
+                let e = reopen(e);
+                assert_eq!(e.get("Todo", "x").unwrap().as_ref(), Some(&a));
+                assert_eq!(e.get("Todo", "y").unwrap().as_ref(), Some(&y.1));
+            }
+        }
+        for rows in [[&a, &b], [&b, &a]] {
+            let rows: Vec<_> = rows.map(|r| (key.clone(), r.clone())).into_iter().chain([y.clone()]).collect();
+            let mut e = replica_engine();
+            e.hydrate_rows(&rows, Some(5)).unwrap();
+            assert_eq!(e.take_id_clashes(), vec![x_clash()]);
+            assert_eq!(reopen(e).get("Todo", "x").unwrap().as_ref(), Some(&a));
+            let mut e = replica_engine();
+            e.replace_replica(rows, 901, BTreeMap::from([("A".into(), 3), ("B".into(), 901)])).unwrap();
+            assert_eq!(e.take_id_clashes(), vec![x_clash()]);
+            assert_eq!(reopen(e).get("Todo", "x").unwrap().as_ref(), Some(&a));
+        }
+        // A page completing a patched row with a point read: the read's row may be the other one.
+        for (held, pid, seq) in [(None, "B", 950), (Some(&a), "B", 950), (Some(&b), "A", 9)] {
+            let mut e = replica_engine();
+            if let Some(held) = held { e.hydrate_partial_rows(vec![(key.clone(), held.clone())]).unwrap(); }
+            let read = if pid == "A" { &a } else { &b };
+            e.apply_server_page(&from_partition(pid, seq, vec![patch("x", "newer")]), vec![(key.clone(), read.clone())]).unwrap();
+            let row = reopen(e).get("Todo", "x").unwrap().unwrap();
+            let shown = if held.is_some() { "A" } else { "B" };
+            assert_eq!(row.partition.as_deref(), Some(shown), "{pid}");
+            assert_eq!(row.recreated_seq, if shown == "A" { 3 } else { 900 });
+        }
+    }
+
+    /// A deleted row gives its ID up, and is not a clash.
+    #[test]
+    fn a_deleted_row_gives_way_to_another_partition() {
+        for (first, second) in [("A", "B"), ("B", "A")] {
+            let mut e = replica_engine();
+            e.apply_server_batch(&from_partition(first, 9, vec![put("x", "old", &[]), votes("x", 7)])).unwrap();
+            e.flush_l0().unwrap();
+            // A delete in the other partition is not about the row held.
+            e.apply_server_batch(&from_partition(second, 1, vec![del("x")])).unwrap();
+            assert!(e.get("Todo", "x").unwrap().is_some());
+            e.apply_server_batch(&from_partition(first, 10, vec![del("x")])).unwrap();
+            e.apply_server_batch(&from_partition(second, 2, vec![put("x", "new", &[])])).unwrap();
+            assert!(e.take_id_clashes().is_empty());
+            let row = reopen(e).get("Todo", "x").unwrap().unwrap();
+            assert_eq!(row, row_in(second, 2, "new"));
+        }
+    }
+
+    #[test]
+    fn a_routed_write_goes_to_the_partition_of_the_row_shown() {
+        let write = |op, partition: Option<&str>, new_row: Option<&str>| LocalWrite {
+            op, partition: None, route: Some(Route { partition: partition.map(Into::into), data_partition: new_row.map(Into::into) }),
+        };
+        let routed = |op| write(op, None, None);
+        let mut e = replica_engine();
+        e.apply_server_batch(&from_partition("B", 900, vec![put("x", "b", &[])])).unwrap();
+        assert_eq!(e.apply_local("1", routed(patch("x", "mine"))).unwrap().0.partition.as_deref(), Some("B"));
+        // A's row takes the ID: the pending edit still goes to B and leaves A's row alone.
+        e.apply_server_batch(&from_partition("A", 1, vec![put("x", "a", &[])])).unwrap();
+        let shown = |e: &SyncbaseEngine<_, _>| e.get("Todo", "x").unwrap().unwrap();
+        assert_eq!(shown(&e), row_in("A", 1, "a"));
+        assert_eq!(e.pending_mutations()[0].partition.as_deref(), Some("B"));
+        let (p, _) = e.apply_local("2", routed(votes("x", 5))).unwrap();
+        assert_eq!(p.partition.as_deref(), Some("A"));
+        assert_eq!(shown(&e).scalar_field("title"), Some(&Value::String("a".into())));
+        assert_eq!(shown(&e).scalar_field("votes"), Some(&Value::I64(5)));
+        // A row this client created and nobody confirmed yet.
+        let new = write(put("new", "n", &[]), None, Some("C"));
+        assert_eq!(e.apply_local("3", new).unwrap().0.partition.as_deref(), Some("C"));
+        assert_eq!(e.apply_local("4", routed(patch("new", "n2"))).unwrap().0.partition.as_deref(), Some("C"));
+        let err = |r: Result<(PendingMutation, Vec<AffectedRow>)>| r.unwrap_err().to_string();
+        assert!(err(e.apply_local("5", routed(patch("gone", "?")))).contains("partition_required"));
+        let copy = write(put("x", "copy", &[]), Some("B"), None);
+        assert!(err(e.apply_local("6", copy)).contains("duplicate_id: Todo 'x' already exists in partition 'A'"));
+        // Not routed: nothing is named.
+        assert_eq!(e.apply_local("7", patch("x", "plain")).unwrap().0.partition, None);
+        assert_eq!(e.pending_mutations().len(), 5);
     }
 
     #[test]

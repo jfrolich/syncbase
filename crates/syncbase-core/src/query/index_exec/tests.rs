@@ -348,13 +348,14 @@ fn grouped_spec() -> QuerySpec {
 }
 
 #[test]
-fn distinct_by_resolves_versions_before_grouping_and_pages_after_grouping() {
+fn distinct_by_drops_hidden_rows_before_grouping_and_pages_after_grouping() {
+    // The first partition's `x` takes the ID, although it does not match and is older.
     let parts = [vec![
-        distinct_row("x", 10, 100, Value::I64(1), true),
+        distinct_row("x", 10, 100, Value::I64(1), false),
         distinct_row("y", 11, 90, Value::I64(1), true),
         distinct_row("z", 12, 60, Value::Null, true),
     ], vec![
-        distinct_row("x", 20, 100, Value::I64(1), false),
+        distinct_row("x", 20, 100, Value::I64(1), true),
         distinct_row("runner", 19, 85, Value::I64(1), true),
         distinct_row("r", 21, 80, Value::F64(1.0), true),
         distinct_row("q", 22, 50, Value::Null, true),
@@ -375,19 +376,23 @@ proptest! {
     #![proptest_config(cfg(64))]
     #[test]
     #[ignore = "distinctBy partition differential"]
-    fn distinct_by_matches_latest_per_id_oracle(
+    fn distinct_by_matches_first_partition_per_id_oracle(
         data in prop::collection::vec((0u8..20, 0u8..7, 0i64..100, any::<bool>()), 1..80),
         ascending in any::<bool>(), wanted in any::<bool>(), limit in 1usize..6, offset in 0usize..3,
     ) {
         for count in [1, 4] {
             let mut parts = vec![BTreeMap::new(); count];
-            let mut latest = BTreeMap::new();
+            let mut shown = BTreeMap::new();
             for (n, &(id, group, rank, done)) in data.iter().enumerate() {
                 let id = id.to_string();
                 parts[n % count].insert(id.clone(), distinct_row(&id, n as u64 + 1, rank, Value::I64(group.into()), done));
-                latest.insert(id, (rank, group, done));
+                let of = shown.entry(id).or_insert((n % count, rank, group, done));
+                if n % count <= of.0 {
+                    *of = (n % count, rank, group, done);
+                }
             }
-            let mut sorted: Vec<_> = latest.into_iter().filter(|(_, (_, _, done))| *done == wanted).collect();
+            let mut sorted: Vec<_> = shown.into_iter().map(|(id, (_, rank, group, done))| (id, (rank, group, done)))
+                .filter(|(_, (_, _, done))| *done == wanted).collect();
             sorted.sort_by_key(|(_, (rank, _, _))| if ascending { *rank } else { -rank });
             let mut groups = BTreeSet::new();
             let expected: Vec<_> = sorted.into_iter().filter(|(_, (_, g, _))| groups.insert(*g))

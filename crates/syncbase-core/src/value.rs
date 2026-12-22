@@ -328,7 +328,7 @@ impl RowState {
     /// CRDT fields, max for sequence watermarks and tombstones.
     pub fn merge_from(&mut self, other: &RowState) {
         self.updated_seq = self.updated_seq.max(other.updated_seq);
-        // Live writes keep one partition per row (`check_owner`). Data stored before that rule can hold
+        // The engine never merges rows of two partitions. Data stored before that rule can hold
         // two: the newest put decides (ties: the larger name, so the merge commutes).
         if (other.recreated_seq, &other.partition) > (self.recreated_seq, &self.partition) {
             self.partition = other.partition.clone();

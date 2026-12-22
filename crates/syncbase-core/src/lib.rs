@@ -47,11 +47,11 @@ pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
-    PendingMutation,
+    LocalWrite, PendingMutation, Route,
 };
 pub use overlay::OptimisticOverlay;
 pub use protocol::{
-    subscription_hash, AffectedRow, AwarenessFrame, Eviction, RejectedEvent, ServerBatch, SyncFilter,
+    subscription_hash, AffectedRow, AwarenessFrame, Eviction, IdClash, RejectedEvent, ServerBatch, SyncFilter,
 };
 pub use query::{
     AggregateResult, AggregateRow, AggregateSpec, DocSet, FilterExpr, GroupForm, GroupKey,

@@ -124,6 +124,10 @@ fn write_row(out: &mut String, row: &RowState) {
     }
     out.push_str("],\"updatedSeq\":");
     write_number(out, row.updated_seq as f64);
+    if let Some(p) = &row.partition {
+        out.push_str(",\"partition\":");
+        write_string(out, p);
+    }
     out.push('}');
 }
 

@@ -1508,8 +1508,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     pub fn replace_replica(&mut self, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>) -> Result<Vec<AffectedRow>> {
         self.finish_jobs()?;
+        let mut clashes = Clashes::default();
+        let rows = clashes.one_per_id(rows);
         let keys = self.export_confirmed_rows(true)?.into_iter().map(|(key, _)| key).collect();
-        self.publish_rows(keys, rows, Some((head, partitions)))
+        let affected = self.publish_rows(keys, rows, Some((head, partitions)))?;
+        self.clashes.report(clashes);
+        Ok(affected)
     }
 
     pub(super) fn publish_rows(&mut self, mut keys: BTreeSet<RowKey>, rows: Vec<(RowKey, RowState)>, cursors: Option<(u64, BTreeMap<String, u64>)>) -> Result<Vec<AffectedRow>> {
