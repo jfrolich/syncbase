@@ -119,6 +119,20 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
+    func testSnapshotDuringRepairPausesHandshakeDeadline() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        StubServer.snapshotDelay = 0.4
+        defer { StubServer.snapshotDelay = nil }
+        try await client.openSocket(ScriptedSocket([#"{"type":"hello_ack","headSeq":1}"#]), deadline: .milliseconds(200))
+        XCTAssertEqual(client.connectionState, .connected)
+        XCTAssertEqual(client.headSeq, 1)
+        client.disconnect()
+    }
+
+    @MainActor
     func testDisconnectCancelsInitialLoad() async throws {
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [StubServer.self]
@@ -824,6 +838,8 @@ private actor ScriptedSocket: SyncSocket {
 private final class StubServer: URLProtocol {
     nonisolated(unsafe) static var failDelta = false
     nonisolated(unsafe) static var bootstrapStarted: XCTestExpectation?
+    /// Deltas ask for a snapshot, which takes this long.
+    nonisolated(unsafe) static var snapshotDelay: TimeInterval?
     nonisolated(unsafe) static var requests: [[String: Any]] = []
 
     override class func canInit(with _: URLRequest) -> Bool { true }
@@ -833,6 +849,11 @@ private final class StubServer: URLProtocol {
         if request.url?.path == "/sync/bootstrap", let started = StubServer.bootstrapStarted {
             started.fulfill()
             return
+        }
+        if let delay = StubServer.snapshotDelay {
+            if request.url?.path == "/sync/delta" { return answer(["events": [], "headSeq": 1, "rebootstrapRequired": true]) }
+            Thread.sleep(forTimeInterval: delay)
+            return answer(["rows": [], "headSeq": 1])
         }
         if request.url?.path == "/sync/delta" {
             StubServer.requests.append([:])
@@ -863,10 +884,14 @@ private final class StubServer: URLProtocol {
                 "deletedAt": NSNull(), "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["team:eng"], "updatedSeq": 1,
             ] as [String: Any]]
         }
-        var answer: [String: Any] = ["hits": hits, "hasNext": ids.last != "i40", "headSeq": 1]
-        if spec["includeTotal"] as? Bool == true { answer["total"] = 40 }
-        if let last = ids.last { answer["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": last] }
-        let data = try! JSONSerialization.data(withJSONObject: answer)
+        var page: [String: Any] = ["hits": hits, "hasNext": ids.last != "i40", "headSeq": 1]
+        if spec["includeTotal"] as? Bool == true { page["total"] = 40 }
+        if let last = ids.last { page["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": last] }
+        answer(page)
+    }
+
+    private func answer(_ body: [String: Any]) {
+        let data = try! JSONSerialization.data(withJSONObject: body)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)

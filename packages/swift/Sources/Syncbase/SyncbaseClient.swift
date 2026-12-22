@@ -10,6 +10,41 @@ protocol SyncSocket: AnyObject, Sendable {
 
 extension URLSessionWebSocketTask: SyncSocket {}
 
+/// Runs `expire` once `left` has passed, not counting the time spent paused.
+@MainActor
+private final class Deadline {
+    private var left: Duration
+    private var started = ContinuousClock.now
+    private var timer: Task<Void, any Error>?
+    private var expire: (@MainActor () -> Void)?
+
+    init(after left: Duration, expire: @escaping @MainActor () -> Void) {
+        self.left = left
+        self.expire = expire
+        resume()
+    }
+
+    func pause() {
+        timer?.cancel()
+        left -= started.duration(to: .now)
+    }
+
+    func resume() {
+        guard let expire else { return }
+        started = .now
+        timer = Task { [left] in
+            try await Task.sleep(for: left)
+            try Task.checkCancellation()
+            expire()
+        }
+    }
+
+    func stop() {
+        timer?.cancel()
+        expire = nil
+    }
+}
+
 /// Connection lifecycle exposed reactively to SwiftUI views.
 public enum SyncbaseConnectionState: String, Sendable {
     case disconnected
@@ -223,6 +258,8 @@ public final class SyncbaseClient {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var initialLoad: Task<Void, Error>?
     @ObservationIgnored private var handshake: Task<Void, Error>?
+    /// Covers connecting, the acknowledgement and repair, except while a snapshot loads.
+    @ObservationIgnored private var handshakeDeadline: Deadline?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var isDisposed = false
@@ -345,8 +382,11 @@ public final class SyncbaseClient {
         return req
     }
 
-    private func fetch(_ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
-        let (data, resp) = try await session.data(for: request(path, query: query, body: body))
+    /// `idleTimeout`: seconds without a byte before the request fails. `URLSession` restarts it as data arrives.
+    private func fetch(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, idleTimeout: TimeInterval? = nil) async throws -> Data {
+        var req = request(path, query: query, body: body)
+        if let idleTimeout { req.timeoutInterval = idleTimeout }
+        let (data, resp) = try await session.data(for: req)
         try Task.checkCancellation()
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if status == 426 { throw SyncbaseError.upgradeRequired(String(decoding: data, as: UTF8.self)) }
@@ -397,13 +437,24 @@ public final class SyncbaseClient {
     }
 
     private func bootstrap() async throws {
-        let body = try await fetch("sync/bootstrap", query: [groupsParam])
+        let deadline = handshakeDeadline
+        deadline?.pause()
+        defer { deadline?.resume() }
+        let body = try await fetch("sync/bootstrap", query: [groupsParam], idleTimeout: 10)
         // Bootstrap carries instant models only. Fetch subscribed slices before
         // replacing the replica so a failed read leaves the old cursor intact.
         var partials: [Data] = []
         for slice in slices { partials.append(try await fetchSlice(slice)) }
         _ = try await hydrate(body: body, setHead: true)
         for partial in partials { _ = try await hydrate(body: partial, setHead: false) }
+    }
+
+    /// A page is small: it gets 10 seconds in all, so a stalled one cannot hold up later sync work.
+    private func fetchDelta(_ query: [URLQueryItem]) async throws -> Data {
+        let work = Task { try await fetch("sync/delta", query: query) }
+        let deadline = Deadline(after: .seconds(10)) { work.cancel() }
+        defer { deadline.stop() }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     private func catchUp(head: UInt64? = nil, vector: [String: UInt64]? = nil) async throws {
@@ -426,7 +477,7 @@ public final class SyncbaseClient {
                 through["partitionSeqs"] = vector
                 items.append(URLQueryItem(name: "through", value: try jsonString(through)))
             }
-            let body = try await fetch("sync/delta", query: items)
+            let body = try await fetchDelta(items)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
             if obj["rebootstrapRequired"] as? Bool == true || !(obj["rebootstrapPartitions"] as? [String] ?? []).isEmpty {
                 guard !replaced else { throw URLError(.badServerResponse) }
@@ -484,13 +535,13 @@ public final class SyncbaseClient {
         sentOnSocket = []
         let work = Task { try await self.repairAndDrain(task) }
         handshake = work
-        let timeout = Task {
-            try await Task.sleep(for: deadline)
+        let timeout = Deadline(after: deadline) { [self] in
             guard socket === task, handshake != nil else { return }
             work.cancel()
             task.cancel(with: .goingAway, reason: nil)
         }
-        defer { timeout.cancel() }
+        handshakeDeadline = timeout
+        defer { timeout.stop() }
         do {
             try await work.value
         } catch {
@@ -715,7 +766,7 @@ public final class SyncbaseClient {
             URLQueryItem(name: "index", value: slice.field),
             URLQueryItem(name: "value", value: slice.value),
             groupsParam,
-        ])
+        ], idleTimeout: 10)
     }
 
     /// Load a partial model's slice (`/sync/partial`): every row of `model`

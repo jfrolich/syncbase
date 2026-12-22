@@ -163,8 +163,8 @@ export class ScopeSources {
     const transport = s.transport = this.deps.transport(key);
     const params = this.deps.params();
     const inbox: (ServerBatch | StreamRelayFrame)[] = [];
-    const snapshot = async () => {
-      const request = syncFetchSignal(signal);
+    const load = async () => {
+      const request = syncFetchSignal(signal, undefined, false);
       const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, request);
       request.throwIfAborted();
       if (!current()) return;
@@ -176,6 +176,7 @@ export class ScopeSources {
         this.deps.flush();
       });
     };
+    const snapshot = () => transport.whileLoading?.(load) ?? load();
     const apply = (batch: ServerBatch) => this.deps.publish(async () => {
       if (!current()) return;
       await this.deps.apply(host, batch, key);

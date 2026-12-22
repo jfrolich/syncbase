@@ -349,8 +349,12 @@ export class HostSync {
   get readEpoch(): number { return this._readEpoch; }
 
   /** HTTP requests can also run offline. When live, a socket loss must release the queue. */
-  fetchSignal(parent = this._socketSignal?.aborted ? undefined : this._socketSignal): AbortSignal {
-    return syncFetchSignal(parent, this._auth.signal);
+  fetchSignal(parent = this._socketSignal?.aborted ? undefined : this._socketSignal, bounded = true): AbortSignal {
+    return syncFetchSignal(parent, this._auth.signal, bounded);
+  }
+
+  private whileLoading<T>(load: () => Promise<T>): Promise<T> {
+    return this._deps.transport()?.whileLoading?.(load) ?? load();
   }
 
   // -- tabs ---------------------------------------------------------------------
@@ -1161,7 +1165,7 @@ export class HostSync {
       const trace = this._deps.trace;
       const t0 = trace?.now() ?? 0;
       const groups = this.groups(host);
-      const request = this.fetchSignal(signal);
+      const request = this.fetchSignal(signal, false);
       const boot = await readUntilAbort(transport.fetchBootstrap(groups, p.schemaVersion, request), request);
       request.throwIfAborted();
       trace?.add("bootstrap.fetch", t0, { n: boot.rows.length });
@@ -1307,41 +1311,12 @@ export class HostSync {
     const transport = this._deps.transport();
     if (!transport) return;
     const host = await this._deps.ready();
-    const p = this.defaultParams();
     const prev = this._syncing;
     this._syncing = { phase: "rebootstrap", rows: 0 };
     this.pushStatus();
     try {
       const groups = this.groups(host);
-      const request = this.fetchSignal(signal);
-      const boot = await readUntilAbort(transport.fetchBootstrap(groups, p.schemaVersion, request), request);
-      request.throwIfAborted();
-      const slices = this.slices();
-      // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
-      // with the clear: they are not loaded any more). Live queries of every cleared slice are
-      // held with what they show until their slice is back, so the update that ends the
-      // replace does not show them without it.
-      // The rows of windows went as well: queries of them are held, and asked of the server again.
-      const windows = [...this._windows.values()].map((w) => w.slice);
-      this._basesAsked.clear();
-      host.beginReplace();
-      try {
-        this.scopes.stop();
-        await this.write(() => host.clearOpfs(true));
-        this.invalidateReads();
-        this._slices.clear();
-        this._windows.clear();
-        this._deps.slicesDropped?.(
-          [...slices, ...windows],
-          new Set([...slices.map(sliceKey).filter(k => !this._desiredSlices.has(k)), ...windows.map(sliceKey)]),
-          true,
-        );
-        await this.ingestBootstrap(host, boot, false);
-        this.scopes.resume(host);
-      } finally {
-        host.endReplace();
-        this._deps.flushLive();
-      }
+      await this.whileLoading(() => this.replaceSnapshot(host, transport, groups, signal));
       await this.reconcileSlices(host, signal);
       this.saveSlices(host);
       // Restored slices no tab keeps went with the clear.
@@ -1353,6 +1328,38 @@ export class HostSync {
     } finally {
       this._syncing = prev;
       this.pushStatus();
+    }
+  }
+
+  private async replaceSnapshot(host: OpfsWorkerHost, transport: SyncTransport, groups: string[], signal?: AbortSignal): Promise<void> {
+    const request = this.fetchSignal(signal, false);
+    const boot = await readUntilAbort(transport.fetchBootstrap(groups, this.defaultParams().schemaVersion, request), request);
+    request.throwIfAborted();
+    const slices = this.slices();
+    // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
+    // with the clear: they are not loaded any more). Live queries of every cleared slice are
+    // held with what they show until their slice is back, so the update that ends the
+    // replace does not show them without it.
+    // The rows of windows went as well: queries of them are held, and asked of the server again.
+    const windows = [...this._windows.values()].map((w) => w.slice);
+    this._basesAsked.clear();
+    host.beginReplace();
+    try {
+      this.scopes.stop();
+      await this.write(() => host.clearOpfs(true));
+      this.invalidateReads();
+      this._slices.clear();
+      this._windows.clear();
+      this._deps.slicesDropped?.(
+        [...slices, ...windows],
+        new Set([...slices.map(sliceKey).filter(k => !this._desiredSlices.has(k)), ...windows.map(sliceKey)]),
+        true,
+      );
+      await this.ingestBootstrap(host, boot, false);
+      this.scopes.resume(host);
+    } finally {
+      host.endReplace();
+      this._deps.flushLive();
     }
   }
 
@@ -1636,19 +1643,25 @@ export class HostSync {
       t = trace?.now() ?? 0;
       signal?.throwIfAborted();
       if (epoch !== this.readEpoch) throw new Error("slice invalidated");
-      const request = this.fetchSignal(signal);
+      const request = this.fetchSignal(signal, false);
       const p = this.defaultParams();
       const reqs: PartialLoadRequest[] = slices.map((s) => ({ ...s, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
-      const results = await readPartials(transport, reqs, request);
-      trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
-      const apply = async () => {
+      const read = async () => {
+        const results = await readPartials(transport, reqs, request);
+        trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
+        return results;
+      };
+      const apply = async (results: PartialLoadResult[]) => {
         request.throwIfAborted();
         await this.hydrateResults(host, results, epoch, current, slices, request);
         if (epoch !== this.readEpoch) throw new Error("slice invalidated");
         mark();
       };
-      if (inChain) await apply();
-      else await this.enqueue(apply);
+      if (inChain) await this.whileLoading(async () => apply(await read()));
+      else {
+        const results = await read();
+        await this.enqueue(() => apply(results));
+      }
     } finally {
       this.doneFetching(slices);
       if (slices.some(s => !this._slices.has(sliceKey(s)))) void this.syncSubscriptions();

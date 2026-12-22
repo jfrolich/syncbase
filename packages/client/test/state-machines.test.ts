@@ -294,6 +294,56 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       t.disconnect();
     }));
 
+  test("a socket that never opens is given up at the handshake deadline and retried", () =>
+    withFakeSockets(async () => {
+      const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, handshakeTimeoutMs: 8, reconnectBaseDelayMs: 1 });
+      const retried = Promise.withResolvers<void>();
+      const connecting = t.connect({ ...params, repair: async () => {} });
+      t.onConnectionState(state => { if (state === "connecting") retried.resolve(); });
+      await expect(connecting).rejects.toThrow("timeout");
+      await retried.promise;
+      t.disconnect();
+    }));
+
+  test("a snapshot slower than every deadline loads once during repair, and a silent one fails", async () => {
+    let boots = 0, silent = false;
+    const deltas: string[] = [];
+    const server = Bun.serve({ port: 0,
+      async fetch(req, srv) {
+        const { pathname, searchParams } = new URL(req.url);
+        if (pathname.endsWith("/ws")) return srv.upgrade(req) ? undefined : new Response(null, { status: 400 });
+        if (pathname.endsWith("/delta")) {
+          deltas.push(searchParams.get("lastSeq")!);
+          return Response.json({ events: [], rejected: [], headSeq: 2, rebootstrapRequired: true });
+        }
+        const headSeq = ++boots;
+        return new Response(new ReadableStream({ async start(out) {
+          for (let i = 0; headSeq > 1 && i < 30; i++) {
+            out.enqueue(" ");
+            await Bun.sleep(silent ? 1000 : 5);
+            if (req.signal.aborted) return;
+          }
+          out.enqueue(JSON.stringify({ rows: [], headSeq }));
+          out.close();
+        } }));
+      },
+      websocket: { message(ws, data) {
+        if (JSON.parse(String(data)).type === "hello") ws.send(JSON.stringify({ type: "hello_ack", headSeq: 2 }));
+      } },
+    });
+    const transport = new WebSocketSyncTransport({ baseUrl: server.url.origin, binary: false, handshakeTimeoutMs: 75 });
+    const { host } = createInProcessHost({ wasm, schema: buildSchemaDescriptor([Note]), dbName: "slow-snapshot", transport,
+      opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
+    try {
+      await host.sync.connect("tab", { ...params, schemaVersion: 1 });
+      expect(host.opfsHost!.workspaceCursor).toBe(2);
+      expect(transport.socketStatus).toBe("open");
+      expect({ boots, deltas }).toEqual({ boots: 2, deltas: ["1"] });
+      silent = true;
+      await expect(transport.fetchBootstrap([])).rejects.toThrow("stopped sending");
+    } finally { host.dispose(); server.stop(true); }
+  });
+
   test("a stalled hello cannot buffer unbounded live data; legacy subscribe ack falls back to HTTP", () =>
     withFakeSockets(async () => {
       const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, maxHandshakeBytes: 100 });

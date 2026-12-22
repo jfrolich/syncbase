@@ -160,12 +160,41 @@ export class SyncbaseFiles {
   }
 }
 
-/** A stalled read must release its source's repair queue even if the socket stays open. */
-export function syncFetchSignal(socket?: AbortSignal, authorization?: AbortSignal): AbortSignal {
-  const signals = [AbortSignal.timeout(10_000)];
+/** A stalled read must release its source's repair queue even if the socket stays open.
+ * A delta or point read is small and gets a fixed deadline. The transport ends a snapshot
+ * or slice load (`bounded: false`) once its bytes stop arriving. */
+export function syncFetchSignal(socket?: AbortSignal, authorization?: AbortSignal, bounded = true): AbortSignal {
+  const signals = bounded ? [AbortSignal.timeout(10_000)] : [];
   if (socket) signals.push(socket);
   if (authorization) signals.push(authorization);
   return AbortSignal.any(signals);
+}
+
+/** A `fetch` that fails when no bytes arrive for `idleMs`, however long the whole answer takes. */
+async function fetchWhileReceiving(url: string, init: RequestInit, idleMs: number): Promise<Response> {
+  const until = (signal: AbortSignal) => ({ ...init, signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal });
+  // React Native's `fetch` settles once the whole answer is in. It cannot tell slow from stalled.
+  if (!("body" in Response.prototype) || typeof TransformStream === "undefined") return fetch(url, until(AbortSignal.timeout(6 * idleMs)));
+  const idle = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const received = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => idle.abort(new DOMException("The server stopped sending data", "TimeoutError")), idleMs);
+  };
+  received();
+  try {
+    const res = await fetch(url, until(idle.signal));
+    received();
+    const body = res.body?.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+      transform(chunk, out) { received(); out.enqueue(chunk); },
+      flush() { clearTimeout(timer); },
+    }));
+    if (!body) clearTimeout(timer);
+    return new Response(body, { status: res.status, headers: res.headers });
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
 }
 
 /**
@@ -188,6 +217,10 @@ export interface SyncTransport {
     schemaVersion?: number;
   }): Promise<void>;
   disconnect(): void;
+  /** Load a snapshot or slices and put them in the replica. The deadline for connecting does not
+   * run meanwhile. Loads get no other deadline, so `fetchBootstrap` and `fetchPartial` must fail
+   * when the server stops answering. */
+  whileLoading?<T>(load: () => Promise<T>): Promise<T>;
   sendMutations(mutations: PendingMutation[]): Promise<boolean | void>;
   onStreamRelay?(listener: (frame: StreamRelayFrame) => void): () => void;
   onScopeRevoked?(listener: (scopeKey: string, reason: string) => void): () => void;
@@ -276,6 +309,8 @@ export interface WebSocketSyncTransportOptions {
   binary?: boolean;
   autoReconnect?: boolean;
   reconnectBaseDelayMs?: number;
+  /** From opening a socket to the end of its repair, without snapshot and slice loads (10 seconds).
+   * Also the longest silence allowed within a load. */
   handshakeTimeoutMs?: number;
   maxHandshakeBytes?: number;
 }
@@ -305,6 +340,9 @@ export class WebSocketSyncTransport implements SyncTransport {
   /** Whether any socket ever opened, so later opens report a reconnect. */
   private _hasConnectedOnce = false;
   private _onlineHandler: (() => void) | null = null;
+  /** The connecting socket's deadline: `left` is what remained when its clock last started. */
+  private _deadline?: { left: number; started: number; timer?: ReturnType<typeof setTimeout>; expire(): void };
+  private _loads = 0;
 
   private readonly _batchListeners = new Set<(batch: ServerBatch) => void>();
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
@@ -347,6 +385,25 @@ export class WebSocketSyncTransport implements SyncTransport {
     this._reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 250;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000;
     this.maxHandshakeBytes = options.maxHandshakeBytes ?? 1024 * 1024;
+  }
+
+  private runDeadline(): void {
+    const d = this._deadline;
+    if (!d || this._loads) return;
+    d.started = performance.now();
+    d.timer = setTimeout(d.expire, d.left);
+  }
+
+  async whileLoading<T>(load: () => Promise<T>): Promise<T> {
+    const d = this._deadline;
+    if (!this._loads++ && d) {
+      clearTimeout(d.timer);
+      d.left -= performance.now() - d.started;
+    }
+    try { return await load(); } finally {
+      this._loads--;
+      this.runDeadline();
+    }
   }
 
   async connect(params: ConnectParams): Promise<void> {
@@ -404,7 +461,6 @@ export class WebSocketSyncTransport implements SyncTransport {
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
-      let timeout: ReturnType<typeof setTimeout> | undefined;
       const socket = new AbortController();
       const settle = (err?: unknown) => {
         // A successful hello settles connect(), but live repairs still belong
@@ -412,7 +468,8 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (err !== undefined) socket.abort();
         if (settled) return;
         settled = true;
-        clearTimeout(timeout);
+        clearTimeout(this._deadline?.timer);
+        this._deadline = undefined;
         if (err === undefined) resolve();
         else reject(err);
       };
@@ -446,6 +503,8 @@ export class WebSocketSyncTransport implements SyncTransport {
         this.socketGone(attempt);
         ws.close(4000, reason);
       };
+      this._deadline = { left: this.handshakeTimeoutMs, started: 0, expire: () => restart("hello timeout") };
+      this.runDeadline();
       const complete = async (target?: import("./types.ts").SyncHead) => {
         if (repairing || settled) return;
         repairing = true;
@@ -485,7 +544,6 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (!waiting) void complete();
         else {
           // Legacy peers acknowledge subscribe without advertising hello_ack.
-          timeout = setTimeout(() => restart("hello timeout"), this.handshakeTimeoutMs);
           this.sendFrame(ws, { type: "subscribe", subscriptions: params.subscriptions, ackId: 0 });
         }
       };
@@ -716,9 +774,9 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   async fetchBootstrap(syncGroups: string[], schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
-    const res = await fetch(
+    const res = await fetchWhileReceiving(
       `${this._baseUrl}/bootstrap?syncGroups=${encodeURIComponent(checkedSyncGroups(syncGroups).join(","))}`,
-      { headers: this.authHeaders(schemaVersion), signal },
+      { headers: this.authHeaders(schemaVersion), signal }, this.handshakeTimeoutMs,
     );
     signal?.throwIfAborted();
     await this.checkHttpOk(res, "Bootstrap");
@@ -732,9 +790,9 @@ export class WebSocketSyncTransport implements SyncTransport {
       value: params.keyValue,
       syncGroups: checkedSyncGroups(params.syncGroups).join(","),
     });
-    const res = await fetch(`${this._baseUrl}/partial?${qs.toString()}`, {
+    const res = await fetchWhileReceiving(`${this._baseUrl}/partial?${qs.toString()}`, {
       headers: this.authHeaders(params.schemaVersion), signal,
-    });
+    }, this.handshakeTimeoutMs);
     signal?.throwIfAborted();
     await this.checkHttpOk(res, "Partial load");
     return this.decodeResponse<PartialLoadResult>(res);
@@ -756,12 +814,12 @@ export class WebSocketSyncTransport implements SyncTransport {
       ...this.authHeaders(schemaVersion),
       "content-type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json",
     };
-    const res = await fetch(`${this._baseUrl}/partial-batch`, {
+    const res = await fetchWhileReceiving(`${this._baseUrl}/partial-batch`, {
       method: "POST",
       headers,
       signal,
       body: this._useBinary ? encodeWire(payload) : JSON.stringify(payload),
-    });
+    }, this.handshakeTimeoutMs);
     signal?.throwIfAborted();
     if (res.status === 404) {
       // Backwards-compatible fallback when talking to an older server without /sync/partial-batch.
