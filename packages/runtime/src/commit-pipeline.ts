@@ -178,7 +178,8 @@ export interface CommitPipelineContext {
   policies?: Record<string, ModelWritePolicy>;
   trusted?: boolean;
   resolvePartition?: (op: MutationOp, groups: readonly string[]) => string;
-  claimPartition?: (key: RowKey) => Promise<boolean>;
+  /** Reserve a new row for this partition; false when another one owns it. */
+  claimPartition?: (key: RowKey) => boolean | Promise<boolean>;
   authMode?: "row" | "scope";
   scopeKey?: string;
   scopeAcl?: ScopeAcl;
@@ -744,7 +745,9 @@ export async function planCommit(
       }
       if (!invalid && ctx.claimPartition) {
         for (const key of mutationOpRowKeys(opToApply)) {
-          if (!view.getRawRow(key.model, key.id) && !await ctx.claimPartition(key)) {
+          const row = view.getRawRow(key.model, key.id);
+          // A deleted row is claimed again: its ID may have moved before the owner directory existed.
+          if ((!row || isRowDeleted(row)) && !await ctx.claimPartition(key)) {
             invalid = "immutable_partition_key";
             break;
           }

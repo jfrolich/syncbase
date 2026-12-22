@@ -629,6 +629,61 @@ describe("authorized page prefixes", () => {
     expect((await restarted.commitBatch(entry("restore", [put("same", { title: "restored" }, [owner])]))).events[0]?.seq).toBe(3);
   });
 
+  test("a commit reserves the rows of all its users in parallel and drops only the ones another partition owns", async () => {
+    const store = new MemoryObjectStore();
+    const [a, b] = ALL_GROUPS.map(partitionId => v2Sequencer(store, bunSqlite(), { partitionId, rateLimitPerSec: 1,
+      beforeWrite: ({ op }) => op.id === "refused" ? { ok: false, reason: "no" } : { ok: true } }));
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(),
+      getPartition: pid => pid === "team:a" ? a! : b! });
+    await router.commitBatch(entry("b", [put("taken", {}, ["team:b"])]));
+    const storePut = store.put.bind(store);
+    let active = 0, peak = 0;
+    store.put = async (...args) => {
+      peak = Math.max(peak, ++active);
+      await Bun.sleep(1);
+      return storePut(...args).finally(() => active--);
+    };
+    const ids = ["r0", "taken", "r1", "refused", "r2", ...Array.from({ length: 20 }, (_, i) => `s${i}`)];
+    // One token per user: planning again after a lost claim must not charge it twice.
+    const batch = await router.commitMultiUserBatch(ids.map((id, i) => ({ ...entry(`many-${i}`, [put(id, { title: id }, ["team:a"])]), userId: `u${i}` })));
+    expect(peak).toBe(16);
+    expect(batch.rejected.sort((x, y) => x.clientEventId.localeCompare(y.clientEventId))).toEqual([
+      { clientEventId: "many-1-0", reason: "immutable_partition_key" }, { clientEventId: "many-3-0", reason: "no" }]);
+    const kept = ids.filter(id => id !== "taken" && id !== "refused");
+    expect(batch.events.map(ev => [ev.seq, ev.op.id])).toEqual(kept.map((id, i) => [i + 1, id]));
+    expect((await a!.readDelta(0, ["team:a"])).events.map(ev => ev.seq)).toEqual(kept.map((_, i) => i + 1));
+    // Validation comes first: a refused write reserves nothing.
+    expect((await router.commitBatch({ ...entry("free", [put("refused", {}, ["team:b"])]), userId: "free" })).rejected[0]?.reason).toBe("no");
+    expect((await store.list({ prefix: "workspaces/ws/owners/" })).objects).toHaveLength(kept.length + 1);
+  });
+
+  test("claimPartitionRows reserves rows written before the owner directory, live rows first", async () => {
+    const store = new MemoryObjectStore();
+    const sequencers = ALL_GROUPS.map(partitionId => v2Sequencer(store, bunSqlite(), { partitionId }));
+    const [a, b] = sequencers;
+    // `commitBatch` on a partition bypasses the directory, as every write did before it existed.
+    await a!.commitBatch(entry("a", [put("moved", {}, ["team:a"]), put("flushed", {}, ["team:a"]), put("twice", {}, ["team:a"])]));
+    await a!.flushL0ToR2();
+    await a!.commitBatch(entry("a2", [del("moved"), put("hot", {}, ["team:a"]), put("gone", {}, ["team:a"]), del("gone")]));
+    await b!.commitBatch(entry("b", [put("moved", {}, ["team:b"]), put("twice", {}, ["team:b"])], ["team:b"]));
+    const run = async () => {
+      const out = [];
+      for (const rows of ["live", "deleted"] as const) for (const s of sequencers) out.push(await s.claimPartitionRows(rows));
+      return out;
+    };
+    const issue = (id: string) => ({ model: "Issue", id });
+    const expected = [{ claimed: 3, conflicts: [] }, { claimed: 1, conflicts: [issue("twice")] },
+      { claimed: 1, conflicts: [issue("moved")] }, { claimed: 0, conflicts: [] }];
+    expect(await run()).toEqual(expected);
+    expect(await run()).toEqual(expected);
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(),
+      getPartition: pid => pid === "team:a" ? a! : b! });
+    const steal = await router.commitBatch(entry("steal", [...["flushed", "hot", "gone"].map(id => put(id, {}, ["team:b"])),
+      put("moved", {}, ["team:a"])]));
+    expect(steal.events).toEqual([]);
+    expect(steal.rejected.map(r => r.reason)).toEqual(Array(4).fill("immutable_partition_key"));
+  });
+
   test("a new ID and deletion survive both partition orders across one-event SQLite pages", async () => {
     const store = new MemoryObjectStore();
     const a = v2Sequencer(store, bunSqlite(), { partitionId: "team:a" });

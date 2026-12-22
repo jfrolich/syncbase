@@ -1446,7 +1446,7 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 
 The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze? }`, with ordinary JavaScript-valued filters. `syncGroups` can narrow the caller's authorized groups, never expand them. `analyze` applies to explain.
 
-On the TypeScript Worker and Node servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows.
+On the TypeScript Worker, Node and Rust servers, bootstrap, delta, partial reads and WebSocket routing use the intersection of authenticated and requested groups. Pass `syncGroups` as a comma-separated query parameter on GET requests and as an array in `hello` and each `partial-batch` request item. Omitting it keeps all memberships. An empty list requests only public rows.
 
 **Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
@@ -1470,7 +1470,20 @@ Partial loads preserve field clocks without advancing replication cursors. Parti
 
 **Partition keys are immutable.** A `patch` or `put` that routes an existing `(model, id)` to a different partition fails with `immutable_partition_key`. Create a new ID in the target partition, then delete the old row. These are separate commits. Deletion does not free the old ID for another partition.
 
-Hash and model routing derive ownership from the row key. For dynamic routing, `PartitionedWorkspaceSequencer` requires each target to implement `commitPartitionBatch` and reserve ownership after authorization. Built-in sequencers share a write-once owner directory in the workspace object store. Reservations survive a failed log write, so retry on the same partition. Before upgrading a dynamically partitioned workspace, backfill ownership for existing IDs and route all writers through the same directory.
+Hash and model routing derive ownership from the row key. For dynamic routing, `PartitionedWorkspaceSequencer` requires each target to implement `commitPartitionBatch` and reserve ownership after authorization. Built-in sequencers share a write-once owner directory in the workspace object store. Reservations survive a failed log write, so retry on the same partition. Each new row costs one conditional PUT, sent 16 at a time per commit. If another partition already owns one of the rows, the sequencer plans the commit again without that write, so `beforeWrite` hooks and server commands can run twice. With `speculativeRelay`, rows are reserved one at a time.
+
+Rows written before the directory existed have no owner on record, so another partition could reuse their IDs. If you host `PartitionedWorkspaceSequencer` with a dynamic resolver, stop the old writers and reserve the existing rows once before the new version accepts writes. Reserve the live rows of every partition before the deleted ones:
+
+```ts
+for (const rows of ["live", "deleted"] as const) {
+  for (const sequencer of partitions) {
+    const { claimed, conflicts } = await sequencer.claimPartitionRows(rows);
+    if (rows === "live" && conflicts.length) console.warn(sequencer.partitionId, claimed, conflicts);
+  }
+}
+```
+
+A live conflict means two partitions already hold the same ID. Copy one of the rows to a new ID and delete the original. You can run the loop again after a failure. Syncbase Cloud keeps its own directory and needs no backfill.
 
 `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 
