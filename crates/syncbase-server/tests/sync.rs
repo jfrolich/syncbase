@@ -487,6 +487,57 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_and_sockets_serve_only_the_groups_the_client_asked_for() {
+    // Boxed: a debug build of this future outgrows the test thread's stack.
+    Box::pin(async move {
+        let dir = TempDir::new("narrowed");
+        let (server, addr) = serve(&dir.0, Options::default()).await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let issue = |id: &str, groups: &[&str]| {
+            put(id, "Issue", id, json!({"title": id, "teamId": "t", "status": "open", "priority": 1}), groups)
+        };
+        let seed = json!({"mutations": [issue("ia", &["a"]), issue("ib", &["b"]), issue("pub", &[])]});
+        call(&mut conn, "POST", "/sync/mutate", "u", "a,b", seed).await;
+        let rows = |v: &WireValue| {
+            let mut ids: Vec<String> = arr(v.get("rows")).iter()
+                .map(|r| s(r.get("key").and_then(|k| k.get("id"))).to_string()).collect();
+            ids.sort();
+            ids
+        };
+        // The caller holds a and b. `c` is not its own, and an empty list means public rows only.
+        for (asked, want) in [(None, vec!["ia", "ib", "pub"]), (Some("a,c"), vec!["ia", "pub"]), (Some(""), vec!["pub"])] {
+            let param = asked.map(|g| format!("&syncGroups={g}")).unwrap_or_default();
+            let body = asked.map(|g| json!(g.split(',').filter(|g| !g.is_empty()).collect::<Vec<_>>()));
+            let slice = "model=Issue&index=teamId&value=t";
+            let (_, d) = call(&mut conn, "GET", &format!("/sync/delta?lastSeq=0{param}"), "u", "a,b", json!(null)).await;
+            assert_eq!(event_ids(&d), want, "delta {asked:?}");
+            let (_, b) = call(&mut conn, "GET", &format!("/sync/bootstrap?models=Issue{param}"), "u", "a,b", json!(null)).await;
+            assert_eq!(rows(&b), want, "bootstrap {asked:?}");
+            let (_, p) = call(&mut conn, "GET", &format!("/sync/partial?{slice}{param}"), "u", "a,b", json!(null)).await;
+            assert_eq!(rows(&p), want, "partial {asked:?}");
+            let mut item = json!({"model": "Issue", "indexName": "teamId", "keyValue": "t"});
+            if let Some(groups) = &body {
+                item["syncGroups"] = groups.clone();
+            }
+            let (_, p) = call(&mut conn, "POST", "/sync/partial-batch", "u", "a,b", json!({"requests": [item]})).await;
+            assert_eq!(rows(&arr(p.get("results"))[0]), want, "batch {asked:?}");
+
+            let (mut ws, _) = connect_async(format!("ws://{addr}/sync/ws?user=u&groups=a,b&workspace=w")).await.unwrap();
+            let mut hello = json!({"type": "hello", "clientId": "c", "lastSeq": 0});
+            if let Some(groups) = &body {
+                hello["syncGroups"] = groups.clone();
+            }
+            send_json(&mut ws, hello).await;
+            assert_eq!(s(next(&mut ws).await.get("type")), "hello_ack");
+            send_json(&mut ws, json!({"type": "delta", "id": 1, "lastSeq": 0})).await;
+            assert_eq!(event_ids(next(&mut ws).await.get("result").unwrap()), want, "socket {asked:?}");
+        }
+        server.close();
+    })
+    .await;
+}
+
 fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRequest {
     CommitRequest {
         user_id: "u".into(),

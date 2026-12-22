@@ -371,7 +371,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
 
     let query = query_pairs(req.uri().query());
     let user = server.auth().authenticate(|n| header(&req, n), &query);
-    let Some(user) = user else {
+    let Some(mut user) = user else {
         // Read the body even to refuse the request: an unread body ends a keep-alive connection.
         let _ = req.into_body().collect().await;
         return respond(
@@ -383,6 +383,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     if param(&query, "syncGroups").is_some_and(|s| !s.is_empty() && s.split(',').any(str::is_empty))
     {
         return error("invalid sync group name", binary, StatusCode::BAD_REQUEST);
+    }
+    if let Some(asked) = param(&query, "syncGroups").filter(|_| method == Method::GET) {
+        let asked = asked.split(',').map(str::to_string).collect();
+        user.sync_groups = narrow(&user.sync_groups, Some(asked));
     }
     let version = header(&req, "x-syncbase-schema-version").or(param(&query, "schemaVersion"));
     if let Some(body) = upgrade_required(server.options(), version) {
@@ -415,6 +419,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     };
     let get = method == Method::GET;
     let post = method == Method::POST;
+    let groups = match value::sync_groups(body.get("syncGroups")) {
+        Ok(asked) => narrow(&user.sync_groups, asked),
+        Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
+    };
     let result = match path.as_str() {
         "/sync/mutate" if post => {
             let req = match commit_request(&user, &body) {
@@ -428,7 +436,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
         }
         "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
             let kind = &path["/sync/".len()..];
-            read(&ws, kind, &body, &user.sync_groups).map(|out| {
+            read(&ws, kind, &body, &groups).map(|out| {
                 let (bytes, mime) = out.encode(binary);
                 respond(StatusCode::OK, bytes, mime)
             })
@@ -458,7 +466,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 .unwrap_or(Ok(u64::MAX));
             subscriptions
                 .map_err(|_| bad("invalid subscriptions"))
-                .and_then(|subs| delta_for(&ws, after, limit, &user.sync_groups, &subs, through?))
+                .and_then(|subs| delta_for(&ws, after, limit, &groups, &subs, through?))
                 .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
         }
         "/sync/bootstrap" if get || post => {
@@ -479,16 +487,13 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     _ => None,
                 },
             };
-            bootstrap(&ws, models, &user.sync_groups).map(|(rows, head)| {
+            bootstrap(&ws, models, &groups).map(|(rows, head)| {
                 write(binary, StatusCode::OK, |e| {
                     value::bootstrap(e, &rows, head, server.options().schema_version)
                 })
             })
         }
         "/sync/partial" if get || post => {
-            if let Err(e) = value::sync_groups(body.get("syncGroups")) {
-                return error(&e, binary, StatusCode::BAD_REQUEST);
-            }
             let field = |q: &str, b: &str| {
                 param(&query, q)
                     .map(str::to_string)
@@ -521,7 +526,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 },
                 None => body.get("cursor").cloned(),
             };
-            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups).map(|(r, head)| {
+            partial(&ws, &model, &index, &key, limit, cursor, &groups).map(|(r, head)| {
                 write(binary, StatusCode::OK, |e| {
                     value::partial(e, &model, &r, head, server.options().schema_version)
                 })
@@ -535,9 +540,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             let mut results = Vec::with_capacity(items.len());
             let mut failed = None;
             for r in &items {
-                if let Err(e) = value::sync_groups(r.get("syncGroups")) {
-                    return error(&e, binary, StatusCode::BAD_REQUEST);
-                }
+                let groups = match value::sync_groups(r.get("syncGroups")) {
+                    Ok(asked) => narrow(&groups, asked),
+                    Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
+                };
                 let s = |k: &str| r.get(k).and_then(WireValue::as_str).unwrap_or_default();
                 match partial(
                     &ws,
@@ -546,7 +552,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     s("keyValue"),
                     None,
                     None,
-                    &user.sync_groups,
+                    &groups,
                 ) {
                     Ok(out) => results.push((s("model").to_string(), out)),
                     Err(e) => {
@@ -593,6 +599,14 @@ pub fn failure(e: Error) -> Failure {
 
 fn bad(msg: impl Into<String>) -> Failure {
     (StatusCode::BAD_REQUEST, msg.into())
+}
+
+/// The caller's groups, or the ones of them it asked for (none: public rows only).
+pub(crate) fn narrow(groups: &[String], asked: Option<Vec<String>>) -> Vec<String> {
+    match asked {
+        Some(asked) => asked.into_iter().filter(|g| groups.contains(g)).collect(),
+        None => groups.to_vec(),
+    }
 }
 
 fn filter(groups: Vec<String>) -> SyncFilter {
@@ -661,11 +675,7 @@ pub fn read(
             "invalid query: POST /sync/aggregate requires spec.aggregate",
         ));
     }
-    let allowed = match read.sync_groups {
-        Some(asked) => asked.into_iter().filter(|g| groups.contains(g)).collect(),
-        None => groups.to_vec(),
-    };
-    let f = filter(allowed);
+    let f = filter(narrow(groups, read.sync_groups));
     match kind {
         "aggregate" => ws
             .aggregate(&read.spec, &f)

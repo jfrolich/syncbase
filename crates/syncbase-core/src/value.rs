@@ -328,7 +328,9 @@ impl RowState {
     /// CRDT fields, max for sequence watermarks and tombstones.
     pub fn merge_from(&mut self, other: &RowState) {
         self.updated_seq = self.updated_seq.max(other.updated_seq);
-        if self.partition.is_none() {
+        // Live writes keep one partition per row (`check_owner`). Data stored before that rule can hold
+        // two: the newest put decides (ties: the larger name, so the merge commutes).
+        if (other.recreated_seq, &other.partition) > (self.recreated_seq, &self.partition) {
             self.partition = other.partition.clone();
         }
         self.recreated_seq = self.recreated_seq.max(other.recreated_seq);
@@ -805,6 +807,7 @@ mod tests {
             recreated_seq: 1,
             deleted_at: Some(3),
             sync_groups_seq: 2,
+            partition: Some("p:a".into()),
             ..Default::default()
         };
         a.sync_groups.insert("g:a".into());
@@ -820,6 +823,7 @@ mod tests {
             updated_seq: 6,
             recreated_seq: 4,
             sync_groups_seq: 2,
+            partition: Some("p:b".into()),
             ..Default::default()
         };
         b.sync_groups.insert("g:b".into());
@@ -836,6 +840,7 @@ mod tests {
             recreated_seq: 1,
             deleted_at: Some(7),
             sync_groups_seq: 7,
+            partition: Some("p:c".into()),
             ..Default::default()
         };
         c.fields.insert("u".into(), scalar(7, "c"));
