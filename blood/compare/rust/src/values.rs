@@ -361,6 +361,7 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
             }
         }
         17 => epoch::run(&mut r, &mut w).ok()?,
+        19 => crate::epoch::run(&mut r, &mut w).ok()?,
         18 => {
             let b: syncbase_core::epoch_wal::EpochWalBatch = serde_json::from_slice(data).ok()?;
             w.write_raw(&serde_json::to_vec(&b).ok()?);

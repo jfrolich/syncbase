@@ -141,6 +141,7 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
         }
         17 => epoch_trial(mut r,mut w)?
         18 => w.push_bytes(syncbase.core.EpochWalBatch.from_json(data)?.to_json())
+        19 => epoch_random(mut r,mut w)?
         _ => fail .InvalidTag
     }
 }

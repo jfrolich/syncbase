@@ -1,9 +1,10 @@
 /** bun blood/compare/values.ts --rust <rust.wasm> --blood <blood.wasm> --seeds 20000 */
 import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W } from "./shared";
+import { epochProgram, misshapen } from "./programs";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
-const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact", "declarative", "migrations", "takeovers", "walBatches"];
+const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact", "declarative", "migrations", "takeovers", "walBatches", "epochPrograms"];
 const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
@@ -173,6 +174,9 @@ for (seed = 1; seed <= seeds; seed++) {
     events:[{seq:1,clientEventId:id,op:walOp,...(seed%2 ? {partitionId:"p",coalescedClientEventIds:[id],syncGroups:["g"]} : {})}]}));
   check(18,batch);
   check(18,batch.subarray(0,r.int(batch.length)));
+  check(18,utf8(misshapen(JSON.parse(new TextDecoder().decode(batch)),r)));
+  check(15,new W().str(misshapen(JSON.parse(schema),r)).str('{"n":1}').str('{"value":2}').done());
+  check(19,epochProgram(seed));
   const flags=r.int(16), n=r.int(5);
   check(17,new W().u8(flags).u8(n).u8(r.int(n+1)).bytes(batch).done());
   if (flags&1) counts.lostBatch=(counts.lostBatch??0)+1;

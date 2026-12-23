@@ -13,7 +13,11 @@ priv fn engine_schema() -> syncbase.core.SchemaDescriptor {
 }
 
 @export("sb_engine_open")
-pub fn sb_engine_open(data: [u8]) -> u64 {
+pub fn sb_engine_open(raw: [u8]) -> u64 {
+    // 0xfeffffff cannot be a number of models. It precedes the id of a block transformer.
+    let keyed = raw.len() >= 8 && raw[0] == 0xff && raw[1] == 0xff && raw[2] == 0xff && raw[3] == 0xfe
+    let transformer = syncbase.core.Transformer { id: if keyed { raw[4].to_u32() } else { 0 } }
+    let data = if keyed { raw[8..] } else { raw }
     let schema = engine_schema()
     if !data.is_empty() {
         let r = syncbase.core.Input.new(data)
@@ -21,7 +25,7 @@ pub fn sb_engine_open(data: [u8]) -> u64 {
         schema = move s
     }
     provide { ObjectCalls, Host, JsBlockHost, JsObjectHost, syncbase.core.ObjectStore.Content, HostLog, Commands } {
-        let opened: Option<syncbase.core.SyncbaseEngine> = try syncbase.core.SyncbaseEngine.open(move schema)
+        let opened: Option<syncbase.core.SyncbaseEngine> = try syncbase.core.SyncbaseEngine.open(move schema,transformer)
         let .Some(e) = move opened else { return 0 }
         e.register_command("append",7)
         std.hot.box_new(EngineHandle { engine: move e, caches: syncbase.core.ReadCaches.new() })
@@ -152,11 +156,18 @@ pub fn sb_engine_step(h: u64, code: u32, data: [u8], mut out: [u8]) -> i64 {
     let r = syncbase.core.Input.new(data)
     provide { ObjectCalls, Host, JsBlockHost, JsObjectHost, syncbase.core.ObjectStore.Content, HostLog, Commands,
         syncbase.core.CrdtHost.None, syncbase.core.StepClock.Unlimited } {
-        let result: Option<()> = .None
-        if code < 30 { result = try engine_operation(mut e.engine,code,mut r,mut w) }
-        else { result = try live_operation(mut e.engine,mut e.live,mut e.caches,code,mut r,mut w) }
+        let failed: i64 = 0
+        try {
+            if code < 30 { engine_operation(mut e.engine,code,mut r,mut w)? }
+            else if code >= 60 { extra_operation(mut e,code,mut r,mut w)? }
+            else { live_operation(mut e.engine,mut e.live,mut e.caches,code,mut r,mut w)? }
+        } catch {
+            // The store failed: the call may succeed later.
+            syncbase.core.ObjectError.Storage | syncbase.core.ObjectError.NotFound => failed = -2
+            _ => failed = -1
+        }
         std.hot.box_put(h,move e)
-        if result.is_none() { return -1 }
+        if failed != 0 { return failed }
     }
     if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out,w) }
     w.len().to_i64()
