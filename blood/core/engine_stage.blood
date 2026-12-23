@@ -1,0 +1,59 @@
+namespace syncbase.core
+
+// One event can expand into writes to several keys. Keep its changes
+// separate until every command, read and primitive has succeeded.
+priv struct StagedRows {
+    rows: std.BTreeMap<RowKey,RowState> = std.BTreeMap.new<RowKey,RowState>()
+    bases: std.BTreeMap<RowKey,Option<(RowState,u64)>> = std.BTreeMap.new<RowKey,Option<(RowState,u64)>>()
+}
+priv struct ResolvedRow { row: Option<RowState>, flushed: bool = false, doc: Option<u64> = .None }
+priv fn ResolvedRow.indexed_base(x: ResolvedRow) -> Option<(RowState,u64)> {
+    if x.doc is .Some(id) && x.row is .Some(r) && r.visible() { return .Some((r.clone(),id)) }
+    .None
+}
+priv fn reaches_seq(r: RowState, seq: u64) -> bool {
+    if r.updated >= seq || r.recreated >= seq || r.groups_seq >= seq || (r.deleted && r.deleted_at >= seq) { return true }
+    for f in r.fields { if f.seq >= seq { return true } }
+    false
+}
+priv fn StagedRows.stage(mut staged: StagedRows, ev: CommittedEvent, commands: CommandRegistry, replica: bool,
+    lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CommandHost } fails { Error } {
+    let expanded = commands.expand_with(ev.op,ev.seq,{ key =>
+        if staged.rows.get_cloned(key) is .Some(row) { .Ok(.Some(move row)) }
+        else { match move lookup(key) { .Ok(x) => .Ok(move x.row), .Err(e) => .Err(e) } }
+    })?
+    let local = StagedRows {}
+    let tied = std.BTreeMap.new<RowKey,RowState>()
+    for prim in expanded {
+        let prior = local.rows.remove(prim.key)
+        if prior.is_none() {
+            prior = staged.rows.get_cloned(prim.key)
+            if prior.is_none() {
+                let .Ok(found) = lookup(prim.key) else { fail .Corrupt }
+                if found.flushed { local.bases.insert(prim.key.clone(),found.indexed_base()) }
+                prior = move found.row
+            }
+            if prior.is_none() { prior = .Some(if replica { RowState.absent() } else { RowState {} }) }
+            if prior is .Some(base) && reaches_seq(base,ev.seq) { tied.insert(prim.key.clone(),base.clone()) }
+        }
+        let .Some(row) = move prior else { fail .Corrupt }
+        // A delete from the source of a cross-partition move cannot
+        // remove the live destination row.
+        let skip = if ev.partition_id is .Some(pid) {
+            prim.action is .Delete && row.visible() && row.partitioned && row.partition != pid
+        } else { false }
+        if !skip {
+            let _ = apply_primitive_op(mut row,ev.seq,prim)?
+            if prim.action is .Put(_) && ev.partition_id is .Some(pid) { row.partitioned = true; row.partition = pid.clone() }
+        }
+        local.rows.insert(prim.key.clone(),move row)
+    }
+    // Intra-event writes replace at equal sequence. State at the same
+    // sequence from outside this event must instead join by the row tie rule.
+    while local.rows.pop_first() is .Some(pair) {
+        if pair.0 == ev.op.key && ev.sync_groups is .Some(groups) { assign_sync_groups(mut pair.1,ev.seq,groups) }
+        if tied.get_view(pair.0) is .Some(base) { pair.1.merge_from(base)? }
+        staged.rows.insert(move pair.0,move pair.1)
+    }
+    while local.bases.pop_first() is .Some(pair) { staged.bases.insert(move pair.0,move pair.1) }
+}

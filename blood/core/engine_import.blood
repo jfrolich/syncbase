@@ -1,0 +1,63 @@
+namespace syncbase.core
+
+priv fn publish_changes(schema: SchemaDescriptor, transformer: Transformer, mut next: Manifest,
+    mut deleted: std.BTreeMap<str,DocSet64>, mut changes: DocChanges, mut num: u64)
+    needs { ObjectStore, BlockHost } fails { StoreError, ObjectError } {
+    let gone = changes.deleted()
+    let file: Option<IndexOutput> = .None
+    if changes.lists() != 0 || !gone.is_empty() {
+        let id = engine_object_id("idx",mut num,next.generation)
+        file = changes.build_file(id,schema,transformer)?
+    }
+    publish_index_file(mut next.index.runs,mut deleted,move file,gone)?
+    next.index.next_doc_id = changes.next_doc_id()
+    next.index.stats = changes.stats()
+}
+
+priv struct StagedIncoming {
+    meta: SegmentMeta
+    footer: SegmentFooter
+    refresh: Vec<(RowKey,RowState,Option<u64>)>
+}
+
+// Decode all the external data before writing anything. Its blocks are not
+// transformed and its document IDs are local to another store. The segment
+// keeps the incoming state; the index describes its join with flushed rows.
+priv fn stage_incoming(bytes: [u8], id: str, level: u8, schema: SchemaDescriptor, transformer: Transformer,
+    mut next: Manifest, mut deleted: std.BTreeMap<str,DocSet64>, mut num: u64,
+    lookup: |RowKey| -> Result<ResolvedRow,Error>, buffered: |RowKey| -> bool) -> StagedIncoming
+    needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let ext = Segment.read(bytes,"import")?
+    let rows = std.BTreeMap.new<RowKey,Packed>()
+    for i in 0..ext.footer.blocks.len() {
+        let block = ext.load(i)?
+        for pos in 0..block.rows.len() {
+            let key = block.key(pos)?
+            let item = block.take_row(pos)
+            rows.insert(move key,move item.row)
+        }
+    }
+    let writer = SegmentWriter.new(id,SegmentOptions { level, transformer, schema_version: ext.footer.schema_version })
+    let changes = DocChanges.new(next.index.next_doc_id,next.index.stats)
+    let refresh: Vec<(RowKey,RowState,Option<u64>)> = []
+    while rows.pop_first() is .Some(pair) {
+        let .Ok(found) = lookup(pair.0) else { fail Error.Corrupt }
+        let joined = pair.1.decode()?
+        if found.row is .Some(old) {
+            let state = old.clone()
+            state.merge_from(joined)?
+            joined = move state
+        }
+        let base: Option<(RowState,u64)> = .None
+        if found.doc is .Some(doc) && move found.row is .Some(old) && old.visible() { base = .Some((move old,doc)) }
+        let doc = changes.apply(schema,pair.0,base,joined)?
+        writer.push(pair.0,pair.1,doc)?
+        if buffered(pair.0) { refresh.push((move pair.0,move joined,doc)) }
+    }
+    let out = writer.finish()?
+    ObjectStore.put(id,out.bytes)?
+    let cache = BlockCache.new(0)
+    let stored = StoredSegment.open(id,transformer,mut cache)?
+    publish_changes(schema,transformer,mut next,mut deleted,mut changes,mut num)?
+    StagedIncoming { meta: move out.meta, footer: move stored.footer, refresh }
+}

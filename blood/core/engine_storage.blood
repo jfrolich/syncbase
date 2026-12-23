@@ -1,0 +1,76 @@
+namespace syncbase.core
+
+// IDs need only be unique within a save: the first manifest to name an
+// object supplies the other half. Interrupted jobs leave unreferenced IDs.
+priv fn engine_object_id(prefix: str, mut number: u64, generation: u64) -> str {
+    let id = "$prefix-${padded(number,6)}-g$generation"
+    number += 1
+    id
+}
+
+priv fn engine_objects(m: Manifest, replay: bool) -> Vec<str> {
+    let keys: Vec<str> = []
+    for s in m.segments { keys.push(s.id.clone()) }
+    if replay { for r in m.replay { keys.push(r.object.clone()) } }
+    for run in m.index.runs { for f in run.files { keys.push(index_object_key(f.id)) } }
+    keys
+}
+
+priv fn delete_objects(keys: Vec<str>) needs { ObjectStore } {
+    for key in keys { let _ = (try ObjectStore.delete(key)).is_ok() }
+}
+
+priv fn sweep_orphans(m: Manifest) needs { ObjectStore } {
+    let .Ok(keys) = try ObjectStore.list("") else { return }
+    let named = std.BTreeSet.new<str>()
+    for key in move engine_objects(m,true) { let _ = named.insert(move key) }
+    for key in keys {
+        if named.contains(key) { continue }
+        for prefix in ["seg-l0-","seg-l1-","seg-ev-","seg-hyd-","rep-","index/idx-"] {
+            if key.starts_with(prefix) { let _ = (try ObjectStore.delete(key)).is_ok(); break }
+        }
+    }
+}
+
+// Do not mutate the live manifest until all three writes have succeeded.
+// A crash between writes leaves a hidden store at the original head.
+priv fn reset_manifest(old: Manifest) -> Manifest needs { WalStore } fails { ObjectError } {
+    let next = Manifest.new()
+    next.generation = old.generation+1
+    next.schema_version = old.schema_version
+    next.replica = old.replica
+    next.head_seq = std.num.max(old.head_seq,old.flushed_seq)
+    next.flushed_seq = next.head_seq
+    WalStore.save_manifest(next)?
+    WalStore.trim_up_to(std.u64.MAX)?
+    next.generation += 1
+    next.head_seq = 0
+    next.flushed_seq = 0
+    WalStore.save_manifest(next)?
+    next
+}
+
+priv fn decode_replay_keys(bytes: [u8]) -> Vec<RowKey> fails { Error } {
+    let r = Input.new(bytes)
+    let keys: Vec<RowKey> = []
+    for _ in 0..r.count(2)? { keys.push(r.key()?) }
+    keys
+}
+
+priv fn logged_event(ev: CommittedEvent) -> WalRecord {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(ev.to_json())
+    WalRecord { seq: ev.seq, event: bytes.into_vec() }
+}
+
+// Appending to the WAL and saving the head are separate write boundaries.
+// A failed save rolls the in-memory head back but not the durable append.
+priv fn save_head(mut m: Manifest, head: u64, events: Vec<WalRecord>, mut logged: u64) needs { WalStore } fails { ObjectError } {
+    if !events.is_empty() {
+        WalStore.append(events)?
+        logged += events.len()
+    }
+    let old = m.head_seq
+    m.head_seq = head
+    WalStore.save_manifest(m) catch { e => { m.head_seq = old; fail e } }
+}
