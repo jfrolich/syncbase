@@ -18,6 +18,7 @@ import {
   WebSocketSyncTransport,
   crdtField,
   defineCommand,
+  encodeCompositeIndexKey,
   field,
   model,
 } from "@syncbase/client";
@@ -30,10 +31,11 @@ class Team extends Model {
   @field() accessor name = "";
 }
 
-@model({ name: "Issue", loadStrategy: "partial" })
+@model({ name: "Issue", loadStrategy: "partial", indexes: [{ name: "team_state", fields: ["teamId", "done"] }, { name: "byTitle", fields: ["title"] }] })
 class Issue extends Model {
   @field() accessor title = "";
   @field({ indexed: true }) accessor teamId = "";
+  @field({ type: "boolean" }) accessor done = false;
 }
 
 @model({ name: "Note", loadStrategy: "instant" })
@@ -199,6 +201,53 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
     });
   }, 30_000);
 });
+
+test.each(["live", "after a reconnect"])("a slice of a declared index follows rows that enter, change and leave it (%s)", async (how) => {
+  await withServer(async (url) => {
+    const bob = writer(url);
+    await bob.store.connect();
+    for (const id of ["enters", "changes", "leaves", "outside"]) await bob.issue(id, id === "enters" ? "t2" : "t1");
+    const edit = async (id: string, fields: Partial<Pick<Issue, "title" | "teamId" | "done">>) => {
+      const row = (await bob.store.load(Issue, id))!;
+      Object.assign(row, fields);
+      await row.save();
+    };
+    await edit("outside", { done: true });
+    const a = subject(url, memoryOpfs());
+    await a.store.connect();
+    await a.host.host.sync.loadPartial("tab", [
+      // `0` is how the engine's own index keys spell `false`.
+      { model: "Issue", indexName: "team_state", keyValue: how === "live" ? encodeCompositeIndexKey(["t1", false]) : "t1\x1f0" },
+      { model: "Issue", indexName: "byTitle", keyValue: "renamed" },
+    ]);
+    await a.settled();
+    const held = () => Object.fromEntries(["enters", "changes", "leaves", "outside", "elsewhere", "new"].map(id => {
+      const fields = a.confirmed("Issue", id)?.fields;
+      return [id, fields && [fields.title?.value, fields.teamId?.value, fields.done?.value]];
+    }));
+    expect(held()).toMatchObject({ enters: undefined, changes: ["changes", "t1", false], leaves: ["leaves", "t1", false], outside: undefined });
+    if (how !== "live") a.store.disconnect();
+
+    await edit("outside", { title: "never sent" });
+    await edit("enters", { teamId: "t1" });
+    await edit("changes", { title: "still in" });
+    await edit("leaves", { done: true });
+    await bob.issue("elsewhere", "t2");
+    await edit("elsewhere", { title: "renamed" });
+    await bob.issue("new", "t1");
+    await bob.team("last");
+    if (how !== "live") await a.store.connect();
+    await until(() => a.confirmed("Team", "last") !== null, "the last event");
+    await a.settled();
+    // A row that left is gone, or has its new values: no slice shows it either way.
+    const { leaves, ...rest } = held();
+    expect(rest).toEqual({ enters: ["enters", "t1", false], changes: ["still in", "t1", false], outside: undefined,
+      elsewhere: ["renamed", "t2", false], new: ["new", "t1", false] });
+    expect(leaves?.[2]).not.toBe(false);
+    a.dispose();
+    bob.store.dispose();
+  });
+}, 30_000);
 
 describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)", () => {
   const touchBoth = defineCommand<string>({

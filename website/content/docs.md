@@ -227,7 +227,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 | --- | --- | --- | --- |
 | `name` | `string` | class name | Stable model name on the wire and in storage. Set it explicitly; minifiers rename classes. |
 | `loadStrategy` | `"instant" \| "partial" \| "placeholder" \| "explicit" \| "local"` | `"instant"` | When rows are loaded. See below. |
-| `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra composite indexes. |
+| `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra indexes over one or more fields. `GET /sync/partial` loads one of its slices by key (`encodeCompositeIndexKey([…])`), and live updates follow that slice like one of an indexed field. |
 | `syncGroups` | `(row) => string[]` | — | Computes the sync groups a row belongs to. Authorization and routing derive from this. |
 | `syncGroupTemplates` | `string[]` | `[]` | Declarative form, e.g. `["team:{teamId}"]`. Used by schema extraction and diffing. |
 | `allowedSyncGroupPrefixes` | `string[]` | `[]` | Restrict which group prefixes a row may carry. |
@@ -1459,7 +1459,7 @@ Frames are binary `SBW1` by default (`binary: false` on the transport selects JS
 
 Apply each live `delta` or HTTP page as one change: apply its events, remove `evictedKeys`, and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
 
-`GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
+`GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. An event carries the hashes of the indexes its server knew when it committed, so load a slice again after you add its index. Servers before this version hashed only single indexed fields: load slices of declared indexes again after upgrading. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
 
 On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partitionSeqs? }` as JSON in `through` to finish HTTP repair at that point even while writes continue. Drain buffered live frames before sending pending edits. The 10-second handshake deadline (`handshakeTimeoutMs`) starts when the socket is created and covers connecting, the acknowledgement, deltas and the buffer drain together. It pauses while a snapshot or slices load. Clients cancel the attempt and reconnect on timeout or if buffered frames exceed 1 MiB. A legacy `subscribed` response to the `ackId: 0` probe without the `hello_ack` capability selects ordinary HTTP catch-up. A cluster shard that cannot reach its owner closes with code `1012`.
 

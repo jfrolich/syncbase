@@ -588,13 +588,20 @@ async fn subscription_prefixes_match_the_mirror_and_packs_after_restart() {
     assert!(result.rejected.is_empty());
     ws.close();
     let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
-    let subscriptions = [subscription_hash("Issue", "teamId", "a")].into();
-    for (cursor, limit, head, events, lost) in [
+    // The slice of the indexed field, and that of the declared index over it and `status`.
+    let single = subscription_hash("Issue", "teamId", "a");
+    let compound = subscription_hash("Issue", "team_status", "a\u{1f}open");
+    let pages = [
         (0, 2, 2, vec![1, 2], vec![]),
         (2, 1, 4, vec![4], vec!["two"]),
         (4, 1, 6, vec![6], vec!["one"]),
         (4, 2, 7, vec![6, 7], vec![]),
-    ] {
+    ];
+    for (hash, (cursor, limit, head, events, lost)) in [single, compound]
+        .into_iter()
+        .flat_map(|h| pages.clone().map(|p| (h, p)))
+    {
+        let subscriptions = [hash].into();
         let page = ws
             .delta_for(cursor, &["a".into()], limit, &subscriptions, u64::MAX)
             .unwrap();

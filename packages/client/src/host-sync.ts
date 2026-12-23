@@ -50,7 +50,7 @@ import {
   subscriptionHash,
 } from "./types.ts";
 import { opToRustJson } from "./engine-binding.ts";
-import { indexKeyFields } from "./query-types.ts";
+import { encodeCompositeIndexKey, indexKeyFields } from "./query-types.ts";
 import type { HostTrace } from "./host-trace.ts";
 
 /** What the host pushes to its tabs (`syncStatus`), from which a store serves its sync observables. */
@@ -959,9 +959,11 @@ export class HostSync {
   private sliceHashes(host: OpfsWorkerHost): number[] {
     const hashes = new Set<number>(this._deps.subscriptions());
     for (const m of this.instantModels(host)) hashes.add(modelSubscriptionHash(m));
-    for (const s of this._slices.values()) hashes.add(subscriptionHash(s.model, s.indexName, s.keyValue));
-    for (const s of this._fetching.values()) hashes.add(subscriptionHash(s.slice.model, s.slice.indexName, s.slice.keyValue));
-    for (const { slice } of this._windows.values()) hashes.add(subscriptionHash(slice.model, slice.indexName, slice.keyValue));
+    // Servers hash a row's typed values, so a key is written as they write it (`"0"` names `false` too).
+    const add = (s: SliceKey) => hashes.add(subscriptionHash(s.model, s.indexName,
+      encodeCompositeIndexKey(indexKeyFields(this.schema(host)!, s.model, s.indexName, s.keyValue).map(([, value]) => value))));
+    for (const s of this._slices.values()) add(s);
+    for (const { slice } of [...this._fetching.values(), ...this._windows.values()]) add(slice);
     return [...hashes].sort((a, b) => a - b);
   }
 

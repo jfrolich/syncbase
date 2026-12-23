@@ -24,6 +24,7 @@ import {
   modelSubscriptionHash,
   parseScopeKey,
   partitionAccessError,
+  encodeCompositeIndexKey,
   subscriptionHash,
   validSyncGroups,
 } from "@syncbase/client";
@@ -861,8 +862,9 @@ interface PendingEvent {
 /**
  * The subscription hashes of an event (fan-out filtering, RFC 0004 section 8.9): the model's
  * (`modelSubscriptionHash`, which a client holding the whole model subscribes with), the row's
- * id, and each indexed value of the row after the event and before it (`prev`): a row leaving a
- * slice reaches the clients holding that slice.
+ * id, and the key of each index (an indexed field, or a declared index over one or more fields)
+ * of the row after the event and before it (`prev`): a row leaving a slice reaches the clients
+ * holding that slice.
  */
 export function computeRowSubHashes(
   schema: SchemaDescriptor,
@@ -876,13 +878,17 @@ export function computeRowSubHashes(
   if (!m) return [...hashes];
   for (const r of [row, prev]) {
     if (!r) continue;
-    for (const f of m.fields) {
-      if (!f.indexed) continue;
-      const entry = r.fields[f.name];
-      if (entry && entry.kind === "scalar" && entry.value !== null && entry.value !== undefined) {
-        hashes.add(subscriptionHash(model, f.name, String(entry.value)));
+    const add = (name: string, fields: readonly string[]) => {
+      const key: string[] = [];
+      for (const f of fields) {
+        const entry = r.fields[f];
+        if (entry?.kind !== "scalar" || entry.value === null || entry.value === undefined) return;
+        key.push(String(entry.value));
       }
-    }
+      hashes.add(subscriptionHash(model, name, encodeCompositeIndexKey(key)));
+    };
+    for (const f of m.fields) if (f.indexed) add(f.name, [f.name]);
+    for (const i of m.indexes ?? []) if (i.fields.length) add(i.name, i.fields);
   }
   return [...hashes];
 }

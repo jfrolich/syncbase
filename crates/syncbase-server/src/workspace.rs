@@ -1238,7 +1238,8 @@ fn push_hash(hashes: &mut Vec<u32>, h: u32) {
     }
 }
 
-/// The subscription hashes of a stored row: its model, its id and every indexed field.
+/// The subscription hashes of a stored row: its model, its id and the key of every index (an
+/// indexed field, or a declared index over one or more fields, joined as `encodeCompositeIndexKey`).
 fn row_hashes(model: &ModelSchema, key: &RowKey, row: &RowState) -> Vec<u32> {
     let mut out = vec![
         subscription_hash(&key.model, "*", ""),
@@ -1247,11 +1248,22 @@ fn row_hashes(model: &ModelSchema, key: &RowKey, row: &RowState) -> Vec<u32> {
     if row.is_deleted() {
         return out;
     }
-    for f in model.fields.iter().filter(|f| f.indexed) {
-        if let Some(FieldValue::Scalar(v)) = row.fields.get(&f.name).map(|e| &e.value) {
-            if let Some(k) = js_key(v) {
-                push_hash(&mut out, subscription_hash(&key.model, &f.name, &k));
-            }
+    let fields = model.fields.iter().filter(|f| f.indexed);
+    let single = fields.map(|f| (&f.name, std::slice::from_ref(&f.name)));
+    let declared = model.indexes.iter().filter(|i| !i.fields.is_empty());
+    for (name, fields) in single.chain(declared.map(|i| (&i.name, i.fields.as_slice()))) {
+        let parts: Option<Vec<String>> = fields
+            .iter()
+            .map(|f| match row.fields.get(f).map(|e| &e.value) {
+                Some(FieldValue::Scalar(v)) => js_key(v),
+                _ => None,
+            })
+            .collect();
+        if let Some(parts) = parts {
+            push_hash(
+                &mut out,
+                subscription_hash(&key.model, name, &parts.join("\u{1f}")),
+            );
         }
     }
     out
