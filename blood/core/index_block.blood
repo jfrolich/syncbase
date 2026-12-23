@@ -155,8 +155,10 @@ pub fn ListCursor.new(key: PostingKey, blocks: [IndexBlock]) -> ListCursor {
 
 /// Append the part of the list in `b`, the block in slot `slot`.
 pub fn ListCursor.add(mut c: ListCursor, key: PostingKey, slot: u64, b: IndexBlock) {
-    if b.find(key) is .Some(i) { c.parts.push(ListPart { block: slot, next: b.lists[i].first, end: b.lists[i].end }) }
+    if b.find(key) is .Some(i) { c.add_list(slot, b.lists[i]) }
 }
+
+fn ListCursor.add_list(mut c: ListCursor, slot: u64, l: BlockList) { c.parts.push(ListPart { block: slot, next: l.first, end: l.end }) }
 
 /// The part that the next frame lies in, past parts that are used up.
 priv fn ListCursor.upcoming(mut c: ListCursor) -> Option<ListPart> {

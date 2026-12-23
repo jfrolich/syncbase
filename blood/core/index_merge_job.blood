@@ -3,7 +3,8 @@
 ///
 /// An input is read in windows of adjacent blocks, and a key is merged once every input
 /// has all of its blocks. In memory are at most two windows for each input, the blocks of
-/// that key, the delete set, and the output file being written.
+/// that key, the delete set, and the output file being written. Blocks are decoded when the
+/// merge comes to them, so damage in one can show after files that do not depend on it.
 namespace syncbase.core
 
 /// Largest read-ahead window of an input.
@@ -209,11 +210,12 @@ priv fn IndexMergeJob.advance(mut j: IndexMergeJob, supplied: Vec<[u8]>) -> Merg
             return j.need()
         }
 
+        for i in 0..j.chains.len() { if j.queues[i].is_at(key) { while j.queues[i].may_go_on(key) && j.decode_next(i)? {} } }
         let before = j.writer.size()
         merge_list(key, j.queues, j.deleted, j.spec.keep_deletes, j.spec.interleave, mut j.writer, mut j.stats)?
         for i in 0..j.chains.len() {
             if j.queues[i].is_at(key) {
-                j.queues[i].skip_to(key)
+                j.skip_to(i, key)?
                 j.finish_file(i)
             }
         }
@@ -275,15 +277,30 @@ priv fn IndexMergeJob.absorb(mut j: IndexMergeJob, p: Pending, bytes: [u8]) need
             for i in first..=last {
                 let e = j.files[file].footer.blocks[i]
                 let at = e.offset - p.offset
-                j.queues[chain].push(j.files[file].footer.read_block(i, bytes[at..at + e.size.to_u64()], j.files[file].file.object, t)?)
+                j.queues[chain].waiting.push_back(WaitingBlock { index: i, stored: copy_bytes(bytes[at..at + e.size.to_u64()]) })
             }
-            if j.spec.resume_after is .Some(done) { j.queues[chain].skip_to(done) }
+            if j.queues[chain].is_empty() { let _ = j.decode_next(chain)? }
+            if j.spec.resume_after is .Some(done) { j.skip_to(chain, done)? }
             j.finish_file(chain)
             let held: u64 = 0
             for q in j.queues { held += q.stored_bytes() }
             j.io.peak_block_bytes = std.num.max(j.io.peak_block_bytes, held)
         }
     }
+}
+
+/// Decode the next waiting block of chain `i`; false if none waits.
+priv fn IndexMergeJob.decode_next(mut j: IndexMergeJob, i: u64) -> bool needs { BlockHost } fails { Error, StoreError } {
+    let .Some(b) = j.queues[i].waiting.pop_front() else { return false }
+    let file = j.chains[i].files[j.chains[i].at]
+    j.queues[i].push(j.files[file].footer.read_block(b.index, b.stored, j.files[file].file.object, j.spec.transformer)?)
+    true
+}
+
+/// Skip every list of chain `i` up to and including that of `key`.
+priv fn IndexMergeJob.skip_to(mut j: IndexMergeJob, i: u64, key: PostingKey) needs { BlockHost } fails { Error, StoreError } {
+    j.queues[i].skip_to(key)
+    while j.queues[i].is_empty() && j.decode_next(i)? { j.queues[i].skip_to(key) }
 }
 
 /// The footer of the current file of chain `i`, which has started it.
