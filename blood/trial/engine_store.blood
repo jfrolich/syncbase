@@ -22,7 +22,10 @@ priv fn durable_events(after: u64) -> Vec<syncbase.core.WalRecord> needs { syncb
     events
 }
 priv fn write_log(move old: Vec<u8>, events: Vec<syncbase.core.WalRecord>) needs { syncbase.core.ObjectHost } fails { syncbase.core.ObjectError } {
-    for e in events { old.append_cloned(e.event); old.push(10) }
+    let spare = events.len()
+    for e in events { spare += e.event.len() }
+    old.reserve(spare)
+    for e in events { old.append_copy(e.event); old.push(10) }
     syncbase.core.ObjectHost.put("@wal",old)?
 }
 layer HostLog: syncbase.core.WalStore needs { syncbase.core.ObjectHost } {

@@ -1,0 +1,157 @@
+namespace syncbase.core
+
+priv enum Remote { Local, LocalFirst, Waiting, Answered(SubResult), Window(SubResult) }
+priv struct Sub {
+    req: SubscribeRequest, which: LiveView, key: Option<(str,str)>, scored: bool
+    last: Option<SubResult> = .None, members: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    dirty: bool = true, remote: Remote = .Local, window_adj: i64 = 0
+}
+priv fn counts_window(s: Sub) -> bool { s.remote is .Window(_) && (s.req.mode == .Count || s.req.spec.include_total) }
+priv fn holds_rows(s: Sub) -> bool { s.req.mode == .Rows || s.req.mode == .Get }
+priv struct Tab {
+    subs: Vec<Sub> = []
+    held: std.BTreeMap<(LiveView,RowKey),u64> = std.BTreeMap.new<(LiveView,RowKey),u64>()
+    // Probing a write needs the distinct views, not every key held by the tab.
+    held_counts: std.BTreeMap<LiveView,u64> = std.BTreeMap.new<LiveView,u64>()
+    held_order: std.VecDeque<(LiveView,RowKey)> = std.VecDeque.new<(LiveView,RowKey)>()
+    touched: std.BTreeSet<(LiveView,RowKey)> = std.BTreeSet.new<(LiveView,RowKey)>()
+    crdt_held: std.BTreeMap<(LiveView,RowKey),Vec<HeldCrdt>> = std.BTreeMap.new<(LiveView,RowKey),Vec<HeldCrdt>>()
+    applied: u64 = 0, sent: u64 = 0, rejects: Vec<LiveReject> = [], confirmed: Vec<u64> = []
+    reads: Vec<(u32,LiveView,Vec<RowKey>)> = [], resume_after: Option<u32> = .None, deferred: bool = false
+    remote_rows: std.BTreeMap<(LiveView,RowKey),RowState> = std.BTreeMap.new<(LiveView,RowKey),RowState>()
+}
+pub struct LiveTable {
+    priv tabs: std.BTreeMap<u32,Tab> = std.BTreeMap.new<u32,Tab>()
+    epoch: u64 = 0, stats: LiveStats = LiveStats {}
+    priv max_held: u64 = DEFAULT_MAX_HELD_ROWS, priv chunk: u64 = 64
+    priv origin: std.BTreeMap<str,(u32,u64)> = std.BTreeMap.new<str,(u32,u64)>()
+    priv applied_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    priv applied_order: std.VecDeque<str> = std.VecDeque.new<str>()
+    priv recent: std.VecDeque<RowKey> = std.VecDeque.new<RowKey>()
+    priv recent_specs: Vec<(QuerySpec,Option<SyncFilter>)> = []
+}
+pub fn LiveTable.new() -> LiveTable { LiveTable {} }
+pub fn LiveTable.reset_stats(mut l: LiveTable) { l.stats = LiveStats {} }
+pub fn LiveTable.set_max_held_rows(mut l: LiveTable, n: u64) { l.max_held = std.num.max(n,1) }
+pub fn LiveTable.set_touched_chunk(mut l: LiveTable, n: u64) { l.chunk = std.num.max(n,1) }
+pub fn LiveTable.is_empty(l: LiveTable) -> bool {
+    let empty = true
+    l.tabs.for_each { _,t => if !t.subs.is_empty() || !t.held.is_empty() { empty = false } }
+    empty
+}
+pub fn LiveTable.subscription_count(l: LiveTable) -> u64 {
+    let n: u64 = 0
+    l.tabs.for_each { _,t => n += t.subs.len() }
+    n
+}
+pub fn LiveTable.connect(mut l: LiveTable, tab: u32) { l.tabs.insert(tab,Tab {}) }
+pub fn LiveTable.disconnect(mut l: LiveTable, tab: u32) { let _ = l.tabs.remove(tab) }
+pub fn LiveTable.subscribe(mut l: LiveTable, tab: u32, move req: SubscribeRequest, schema: SchemaDescriptor) fails { Error } {
+    if schema.get_model(req.spec.model).is_none() { fail .Corrupt }
+    let which = req.view()
+    let key: Option<(str,str)> = .None
+    if req.mode != .Get { key = equality_key(req.spec.filter) }
+    else if req.ids.len() == 1 { key = .Some(("_id","s${req.ids[0]}")) }
+    let scored = (req.mode == .Rows || req.mode == .Ids) && scores_full_text(req.spec.filter,schema,req.spec.model)
+    let t = l.tabs.remove(tab) ?? Tab {}
+    t.subs.retain { s => s.req.sub_id != req.sub_id }
+    t.subs.push(Sub { req, which, key, scored })
+    t.subs.sort_by { a,b => a.req.sub_id.cmp(b.req.sub_id) }
+    l.tabs.insert(tab,move t)
+}
+priv fn recheck_members(mut t: Tab, s: Sub) {
+    for id in move s.members.to_vec_cloned() {
+        let pair = (s.which.clone(),RowKey { model: s.req.spec.model.clone(), id })
+        if t.held.contains(pair) { let _ = t.touched.insert(move pair) }
+    }
+}
+priv fn prune_remote(mut t: Tab) {
+    if t.remote_rows.is_empty() { return }
+    for k in move t.remote_rows.keys_cloned() {
+        let keep = t.subs.any { s => s.which == k.0 && s.req.spec.model == k.1.model && s.remote is .Answered(r) && r.ids.contains(k.1.id) }
+        if !keep {
+            let _ = t.remote_rows.remove(k)
+            if t.held.contains(k) { let _ = t.touched.insert(move k) }
+        }
+    }
+}
+pub fn LiveTable.unsubscribe(mut l: LiveTable, tab: u32, sub: u32) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    if t.subs.find_index({ s => s.req.sub_id == sub }) is .Some(i) && (try t.subs.remove(i)) is .Ok(s) {
+        if holds_rows(s) {
+            for id in move s.members.to_vec_cloned() {
+                if l.recent.len() == 1024 { let _ = l.recent.pop_front() }
+                l.recent.push_back(RowKey { model: s.req.spec.model.clone(), id })
+            }
+        }
+        if s.req.mode != .Get && s.req.mode != .Aggregate && !l.recent_specs.any({ pair => to_json(pair.0).into_vec() == to_json(s.req.spec).into_vec() }) {
+            if l.recent_specs.len() == 16 { assert (try l.recent_specs.remove(0)).is_ok() }
+            l.recent_specs.push((s.req.spec.clone(),s.req.sync_filter.clone()))
+        }
+        if s.remote is .Waiting { recheck_members(mut t,s) }
+        if !(s.remote is .Local) { prune_remote(mut t) }
+    }
+    l.tabs.insert(tab,move t)
+}
+priv fn remote_mode(mut l: LiveTable, tab: u32, sub: u32, wait: bool) -> bool {
+    let .Some(t) = l.tabs.remove(tab) else { return false }
+    let ok = false
+    for s in mut t.subs {
+        if s.req.sub_id != sub || s.req.mode == .Get || s.which is .Overlay(_) { continue }
+        ok = true
+        if wait {
+            if s.remote is .Local | .LocalFirst | .Window(_) { s.remote = .Waiting }
+        } else if s.remote is .Local { s.remote = .LocalFirst }
+    }
+    l.tabs.insert(tab,move t)
+    ok
+}
+pub fn LiveTable.local_first(mut l: LiveTable, tab: u32, sub: u32) -> bool { remote_mode(mut l,tab,sub,false) }
+pub fn LiveTable.hold_remote(mut l: LiveTable, tab: u32, sub: u32) -> bool { remote_mode(mut l,tab,sub,true) }
+pub fn LiveTable.is_waiting(l: LiveTable, tab: u32, sub: u32) -> bool {
+    let .Some(t) = l.tabs.get_view(tab) else { return false }
+    t.subs.any { s => s.req.sub_id == sub && s.remote is .Waiting }
+}
+priv fn forget_held(mut t: Tab, hk: (LiveView,RowKey)) {
+    if t.held.remove(hk).is_none() { return }
+    if t.held_counts.remove(hk.0) is .Some(n) && n > 1 { t.held_counts.insert(hk.0.clone(),n-1) }
+}
+pub fn LiveTable.release(mut l: LiveTable, tab: u32, which: LiveView, keys: Vec<RowKey>) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    for key in keys {
+        forget_held(mut t,(which.clone(),key.clone()))
+        for s in mut t.subs {
+            if s.which == which && s.req.spec.model == key.model && holds_rows(s) && s.members.contains(key.id) { s.dirty = true }
+        }
+    }
+    l.tabs.insert(tab,move t)
+}
+pub fn LiveTable.read(mut l: LiveTable, tab: u32, req: u32, move which: LiveView, move keys: Vec<RowKey>) {
+    let t = l.tabs.remove(tab) ?? Tab {}
+    t.reads.push((req,move which,move keys))
+    l.tabs.insert(tab,move t)
+}
+pub fn LiveTable.last_result(l: LiveTable, tab: u32, sub: u32) -> Option<SubResult> {
+    let t = l.tabs.get_view(tab)?
+    let i = t.subs.find_index({ s => s.req.sub_id == sub })?
+    t.subs[i].last.clone()
+}
+pub fn LiveTable.held_rows(l: LiveTable, tab: u32) -> Vec<(Option<str>,RowKey,u64)> {
+    let out: Vec<(Option<str>,RowKey,u64)> = []
+    if l.tabs.get_view(tab) is .Some(t) { t.held.for_each { k,h => out.push((k.0.name(),k.1.clone(),h)) } }
+    out
+}
+pub fn LiveTable.invalidate_all(mut l: LiveTable) {
+    l.epoch += 1; l.stats.fallbacks += 1
+    for tab in l.tabs.keys_cloned() {
+        let .Some(t) = l.tabs.remove(tab) else { continue }
+        for s in mut t.subs { s.dirty = true }
+        for key in move t.held.keys_cloned() { let _ = t.touched.insert(move key) }
+        l.tabs.insert(tab,move t)
+    }
+}
+pub fn LiveTable.has_update(l: LiveTable, tab: u32) -> bool {
+    let .Some(t) = l.tabs.get_view(tab) else { return false }
+    t.subs.any({ s => s.dirty && !(s.remote is .Waiting) }) || !t.touched.is_empty() || !t.reads.is_empty() ||
+        !t.rejects.is_empty() || !t.confirmed.is_empty() || t.applied != t.sent
+}

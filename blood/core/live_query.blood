@@ -1,0 +1,50 @@
+namespace syncbase.core
+
+pub fn run_subscription(e: SyncbaseEngine, req: SubscribeRequest, mut c: ReadCaches) -> (SubResult,Vec<(RowKey,RowState)>)
+    needs { ObjectStore, BlockHost } {
+    let out = SubResult { sub_id: req.sub_id }
+    let which = req.view()
+    let .Ok(v) = try e.tail_view(which) else {
+        if which is .Overlay(name) { out.error = .Some("overlay not found: $name") }
+        return (move out,[])
+    }
+    let rows: Vec<(RowKey,RowState)> = []
+    if req.mode == .Get {
+        for id in req.ids {
+            let k = RowKey { model: req.spec.model.clone(), id: id.clone() }
+            let .Ok(row) = raw_lookup(v,mut c,k) else { return (SubResult { sub_id: req.sub_id, error: .Some("row read failed") },[]) }
+            if move row is .Some(r) && r.visible() {
+                if req.sync_filter is .Some(f) && !f.allows_sync_groups(r.groups) { continue }
+                out.ids.push(id.clone())
+                rows.push((move k,move r))
+            }
+        }
+    } else if req.mode == .Count {
+        out.count = try v.count_query(req.spec,req.sync_filter,mut c)
+        if out.count.is_none() { out.error = .Some("count failed") }
+    } else if req.mode == .Aggregate {
+        out.aggregate = try v.aggregate(req.spec,req.sync_filter,mut c)
+        if out.aggregate.is_none() { out.error = .Some("aggregate failed") }
+    } else {
+        // Membership and held-row versions always use the entire row,
+        // even if the tab asked for a projection.
+        let spec = req.spec.clone()
+        spec.select = .None
+        let answer: Option<QueryResult> = try v.query(spec,req.sync_filter,mut c)
+        let .Some(result) = move answer else { return (SubResult { sub_id: req.sub_id, error: .Some("query failed") },[]) }
+        out.total = result.total
+        out.has_next = result.has_next
+        out.next_cursor = move result.next_cursor
+        let scores: Vec<Option<f64>> = []
+        for hit in move result.hits {
+            scores.push(hit.score)
+            if move hit.row is .Some(packed) {
+                let .Ok(row) = try packed.decode() else { return (SubResult { sub_id: req.sub_id, error: .Some("row read failed") },[]) }
+                rows.push((RowKey { model: spec.model.clone(), id: hit.id.clone() },move row))
+            }
+            out.ids.push(move hit.id)
+        }
+        if scores.any({ n => n.is_some() }) { out.scores = .Some(move scores) }
+    }
+    (move out,move rows)
+}
