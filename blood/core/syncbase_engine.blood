@@ -1,0 +1,85 @@
+namespace syncbase.core
+
+// Stores and host callbacks are supplied by the caller's effect layers.
+// Engine instances share neither a registry nor any mutable global state.
+pub struct SyncbaseEngine {
+    schema: SchemaDescriptor
+    manifest: Manifest
+    caches: ReadCaches
+    transformer: Transformer = Transformer {}
+    memtable: MemLayer = MemLayer.new()
+    overlay: OptimisticOverlay = OptimisticOverlay.new()
+    named: std.BTreeMap<str,OptimisticOverlay> = std.BTreeMap.new<str,OptimisticOverlay>()
+    commands: CommandRegistry = CommandRegistry.new()
+    crdts: CrdtRegistry = CrdtRegistry.new()
+    loaded_partials: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    next_segment_num: u64
+    deleted: std.BTreeMap<str,DocSet64>
+    priv bases: FlushedBases = FlushedBases {}
+    priv frozen: Option<Frozen> = .None
+    priv checkpoint: Option<CheckpointJob> = .None
+    priv job: Option<EngineJob> = .None
+    priv garbage: Vec<Garbage> = []
+    replay_logged: u64 = 0
+    unlogged: bool = false
+    followup: Option<JobRequest> = .None
+    defer_jobs: bool = false
+}
+
+pub fn SyncbaseEngine.set_rows_only(mut e: SyncbaseEngine, rows_only: bool) fails { Error } {
+    e.memtable.set_rows_only(rows_only,e.schema)?
+    if move std.mem.replace(mut e.frozen,.None) is .Some(f) {
+        let result = try f.mem.set_rows_only(rows_only,e.schema)
+        e.frozen = .Some(move f)
+        if result.is_err() { fail .Corrupt }
+    }
+}
+pub fn SyncbaseEngine.set_unlogged(mut e: SyncbaseEngine, unlogged: bool) { e.unlogged = unlogged }
+pub fn SyncbaseEngine.set_replica(mut e: SyncbaseEngine, replica: bool) needs { WalStore } fails { ObjectError } {
+    if e.manifest.replica == replica { return }
+    // As in Rust, a save failure here does not undo the local flag.
+    e.manifest.replica = replica
+    WalStore.save_manifest(e.manifest)?
+}
+pub fn SyncbaseEngine.is_replica(e: SyncbaseEngine) -> bool { e.manifest.replica }
+pub fn SyncbaseEngine.head_seq(e: SyncbaseEngine) -> u64 { e.manifest.head_seq }
+pub fn SyncbaseEngine.schema_version(e: SyncbaseEngine) -> u32 { e.manifest.schema_version }
+pub fn SyncbaseEngine.set_schema_version(mut e: SyncbaseEngine, version: u32) needs { WalStore } fails { ObjectError } {
+    e.manifest.schema_version = std.num.max(version,1)
+    WalStore.save_manifest(e.manifest)?
+}
+pub fn SyncbaseEngine.register_command(mut e: SyncbaseEngine, name: str, id: u32) { e.commands.register(name,id) }
+pub fn SyncbaseEngine.mark_partial_loaded(mut e: SyncbaseEngine, model: str, index: str, value: str) -> u32 {
+    let hash = subscription_hash(model,index,value)
+    let _ = e.loaded_partials.insert(hash)
+    hash
+}
+pub fn SyncbaseEngine.is_partial_loaded(e: SyncbaseEngine, model: str, index: str, value: str) -> bool {
+    e.loaded_partials.contains(subscription_hash(model,index,value))
+}
+pub fn SyncbaseEngine.loaded_subscription_hashes(e: SyncbaseEngine) -> Vec<u32> { e.loaded_partials.to_vec_cloned() }
+pub fn SyncbaseEngine.has_pending_on_model(e: SyncbaseEngine, model: str) -> bool {
+    let at = e.overlay.materialized.seek(RowKey { model: model.clone(), id: "" })
+    !e.overlay.materialized.at_end(at) && e.overlay.materialized.key_at(at).model == model
+}
+pub fn SyncbaseEngine.pending_mutations(e: SyncbaseEngine) -> view Vec<PendingMutation> { e.overlay.pending }
+pub fn SyncbaseEngine.create_overlay(mut e: SyncbaseEngine, name: str, from_optimistic: bool) fails { Error } {
+    if name.len() == 0 || e.named.contains(name) { fail .Corrupt }
+    let draft = if from_optimistic { e.overlay.clone() } else { OptimisticOverlay.new() }
+    e.named.insert(name.clone(),move draft)
+}
+pub fn SyncbaseEngine.list_overlays(e: SyncbaseEngine) -> Vec<str> { e.named.keys_cloned() }
+pub fn SyncbaseEngine.overlay_pending_mutations(e: SyncbaseEngine, name: str) -> view Vec<PendingMutation> fails { Error } {
+    let .Some(ov) = e.named.get_view(name) else { fail .Corrupt }
+    ov.pending
+}
+pub fn SyncbaseEngine.discard_overlay(mut e: SyncbaseEngine, name: str) -> bool { e.named.remove(name).is_some() }
+pub fn SyncbaseEngine.stored_manifest(e: SyncbaseEngine) -> Manifest {
+    let out = e.manifest.clone()
+    out.replay.clear()
+    out.head_seq = out.flushed_seq
+    out
+}
+pub fn SyncbaseEngine.stored_object_keys(e: SyncbaseEngine) -> Vec<str> { engine_objects(e.manifest,false) }
+pub fn SyncbaseEngine.tail_masks(e: SyncbaseEngine) -> view TailMasks { e.bases.masks }
+pub fn SyncbaseEngine.has_frozen_memtable(e: SyncbaseEngine) -> bool { e.frozen.is_some() }

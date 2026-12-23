@@ -189,7 +189,7 @@ for (let seed = 1; seed <= seeds; seed++) {
   }
   check(seed,"staging",3,stages.done());
   check(seed,"overlays",2,overlay(r));
-  if (process.argv.includes("--histories")) history(seed,r);
+  history(seed,r);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 

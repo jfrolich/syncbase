@@ -16,7 +16,7 @@ priv fn reaches_seq(r: RowState, seq: u64) -> bool {
     for f in r.fields { if f.seq >= seq { return true } }
     false
 }
-priv fn StagedRows.stage(mut staged: StagedRows, ev: CommittedEvent, commands: CommandRegistry, replica: bool,
+priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, commands: CommandRegistry, replica: bool,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CommandHost } fails { Error } {
     let expanded = commands.expand_with(ev.op,ev.seq,{ key =>
         if staged.rows.get_cloned(key) is .Some(row) { .Ok(.Some(move row)) }
@@ -74,7 +74,7 @@ pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, comma
     for event in batch.events {
         for id in move event.confirmed_client_ids() { let _ = out.settled.insert(move id) }
         if event.seq <= out.head { continue }
-        out.changes.stage(event,commands,manifest.replica,lookup)?
+        stage_event(mut out.changes,event,commands,manifest.replica,lookup)?
         out.head = event.seq
         if !unlogged { out.log.push(logged_event(event)) }
     }

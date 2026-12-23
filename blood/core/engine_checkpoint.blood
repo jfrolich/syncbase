@@ -1,0 +1,89 @@
+namespace syncbase.core
+
+priv struct CheckpointJob {
+    head: u64, records: u64, logged: u64, object: str
+    cursor: Option<RowKey> = .None
+    walked: bool = false
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u32 = 0
+    captured: std.BTreeMap<RowKey,Option<Vec<u8>>> = std.BTreeMap.new<RowKey,Option<Vec<u8>>>()
+    written: Vec<str> = []
+}
+
+priv fn start_checkpoint(mut e: SyncbaseEngine) -> CheckpointJob {
+    let j = CheckpointJob { head: e.manifest.head_seq, records: e.manifest.replay.len(), logged: e.replay_logged,
+        object: engine_object_id("rep",mut e.next_segment_num,e.manifest.generation+1) }
+    j.body.push_u32_le(0)
+    j
+}
+
+// The first write to a key ahead of the cursor preserves its old value.
+// None records that a key did not exist when the checkpoint started.
+priv fn checkpoint_capture(mut j: CheckpointJob, key: RowKey, mem: MemLayer) {
+    if j.walked || j.captured.contains(key) { return }
+    if j.cursor is .Some(c) && key <= c { return }
+    let pre: Option<Vec<u8>> = .None
+    if mem.get(key) is .Some(row) {
+        let w = std.bytes.Bytes.new()
+        key.encode(mut w)
+        w.push_bytes(row.bytes)
+        pre = .Some(w.into_vec())
+    }
+    j.captured.insert(key.clone(),move pre)
+}
+
+priv fn layer_after(mem: MemLayer, cursor: Option<RowKey>) -> LayerPlace {
+    let .Some(key) = cursor else { return mem.first() }
+    let at = mem.seek(key)
+    if !mem.at_end(at) && mem.key_at(at) == key { return mem.next(at) }
+    at
+}
+
+priv fn take_replay_prefix(mut m: Manifest, n: u64) -> Vec<str> {
+    let old: Vec<str> = []
+    let records = std.mem.take(mut m.replay)
+    for record in move records {
+        if old.len() < n { old.push(move record.object) } else { m.replay.push(move record) }
+    }
+    old
+}
+
+priv fn step_checkpoint(mut e: SyncbaseEngine, mut j: CheckpointJob, mut budget: StepBudget) -> Option<JobDone>
+    needs { StepClock, ObjectStore, WalStore } fails { Error, ObjectError } {
+    let at = layer_after(e.memtable,j.cursor)
+    while !j.walked {
+        let next: Option<RowKey> = .None
+        if !e.memtable.at_end(at) { next = .Some(e.memtable.key_at(at)) }
+        if j.captured.first_key_value_cloned() is .Some(item) {
+            if next.is_none() { next = .Some(move item.0) }
+            else if next is .Some(k) && item.0 < k { next = .Some(move item.0) }
+        }
+        let .Some(key) = move next else { j.walked = true; break }
+        if j.captured.remove(key) is .Some(pre) {
+            if pre is .Some(bytes) { j.body.push_bytes(bytes); j.count += 1 }
+        } else {
+            key.encode(mut j.body)
+            j.body.push_bytes(e.memtable.row_at(at).bytes)
+            j.count += 1
+        }
+        if !e.memtable.at_end(at) && e.memtable.key_at(at) == key { at = e.memtable.next(at) }
+        j.cursor = .Some(move key)
+        if !budget.spend(1) { return .None }
+    }
+    let frame = std.mem.replace(mut j.body,std.bytes.Bytes.new()).into_vec()
+    for i in 0..4 { frame[i] = ((j.count >> (i*8).to_u32()) & 255).to_u8() }
+    j.written.push(j.object.clone())
+    ObjectStore.put(j.object,frame)?
+    let next = e.manifest.clone()
+    next.generation += 1
+    let old = take_replay_prefix(mut next,j.records)
+    let record = ReplayRecord { seq: j.head, kind: .Checkpoint, object: j.object.clone(), count: j.count.to_u64() }
+    next.replay.insert(0,move record) catch { _ => fail Error.Corrupt }
+    WalStore.save_manifest(next)?
+    j.written.clear()
+    e.manifest = move next
+    e.replay_logged = e.replay_logged.saturating_sub(j.logged)+j.count.to_u64()
+    delete_objects(old)
+    WalStore.trim_up_to(j.head)?
+    .Some(JobDone { kind: .Checkpoint })
+}
