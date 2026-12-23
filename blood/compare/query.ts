@@ -270,6 +270,8 @@ function specs(r: Rng, m: Model, rows: Rows) {
       q.filter = r.next() < 0.4 ? f : { type: r.pick(["and", "and", "or"]), clauses: [f, r.next() < 0.5 ? leaf() : text()] };
       q.sort = [{ field: "_score", direction: r.pick(["desc", "desc", "desc", "asc"]) }, ...(r.next() < 0.4 ? [sortField()] : [])];
       if (r.next() < 0.1) q.sort.reverse();
+      // Rows to check, which may push those that surely match down the page.
+      if (r.next() < 0.3) { q.filter = { type: "and", clauses: [f, { type: "or", clauses: [leaf(), text(null)] }] }; q.sort = [q.sort[0], ...(r.next() < 0.5 ? [{ field: "_id" }] : [])]; q.offset = 1 + r.int(4); q.limit = r.pick([1, 2, 5]); }
     } else if (kind < 0.45 && m.indexes.some((x) => x.fields.length > 1)) {
       // What a compound index answers in its order.
       const x = r.pick(m.indexes.filter((i) => i.fields.length > 1)), last = x.fields[x.fields.length - 1]!, more = r.next() < 0.4 ? [{ type: "range", field: last, [r.pick(["gt", "lte"])]: value(last) }] : [];
@@ -280,7 +282,7 @@ function specs(r: Rng, m: Model, rows: Rows) {
       const id = { type: "in", field: "_id", values: Array.from({ length: 1 + r.int(5) }, () => value("_id")) };
       q.filter = r.next() < 0.5 ? id : { type: "and", clauses: [id, leaf()] };
     } else if (kind < 0.65) { q.filter = undefined; q.limit = r.pick([1, 3]); q.sort = [sortField(pickOf(r, m.fields.filter((f) => f.indexed && f.type !== "crdt").map((f) => f.name), "rank"))]; }
-    if (r.next() < 0.2) q.offset = r.pick([0, 1, 3, 20]);
+    if (r.next() < 0.2) q.offset ??= r.pick([0, 1, 3, 20]);
     if (r.next() < 0.4) q.includeTotal = true;
     if (r.next() < 0.25) q.select = Array.from({ length: r.int(4) }, field);
     if (r.next() < 0.12) q.distinctBy = r.pick(["_id", "kind", "team", "n", "done", "tags", field()]);
