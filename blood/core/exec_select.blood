@@ -4,6 +4,13 @@ namespace syncbase.core
 
 fn DocAnswer.possible(a: DocAnswer) -> DocSet64 { if a.maybe.is_empty() { a.sure.clone() } else { a.sure.union(a.maybe) } }
 
+/// Keep what `b` answers too.
+priv fn DocAnswer.narrow(mut a: DocAnswer, b: DocAnswer) {
+    let possible: Option<DocSet64> = if a.maybe.is_empty() && b.maybe.is_empty() { .None } else { .Some(a.possible().intersect(b.possible())) }
+    a.sure = a.sure.intersect(b.sure)
+    if possible is .Some(p) { a.maybe = p.difference(a.sure) }
+}
+
 /// What the leaves say, put together.
 priv fn eval_node(n: Node, leaves: Vec<DocAnswer>, universe: DocSet64) -> DocAnswer {
     match n {
@@ -14,13 +21,7 @@ priv fn eval_node(n: Node, leaves: Vec<DocAnswer>, universe: DocSet64) -> DocAns
         .And(list) => {
             if list.is_empty() { return DocAnswer { sure: universe.clone() } }
             let out = eval_node(list[0], leaves, universe)
-            let possible = out.possible()
-            for i in 1..list.len() {
-                let a = eval_node(list[i], leaves, universe)
-                possible = possible.intersect(a.possible())
-                out.sure = out.sure.intersect(a.sure)
-            }
-            out.maybe = possible.difference(out.sure)
+            for i in 1..list.len() { if list[i] is .Leaf(k) { out.narrow(leaves[k]) } else { out.narrow(eval_node(list[i], leaves, universe)) } }
             out
         }
         .Or(list) => {
@@ -86,8 +87,8 @@ fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: Rea
                     if place == .Maybe || (place == .Yes && all_maybe) { maybe.union_with(keys.value(p)) } else if place == .Yes { sure.union_with(keys.value(p)) }
                     p = keys.next(p)
                 }
-                out.sure.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), sure))
-                out.maybe.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), maybe))
+                out.sure.add_part(TAIL_HIGH | i.to_u32(), sure)
+                out.maybe.add_part(TAIL_HIGH | i.to_u32(), maybe)
             }
         }
         .Ids(ids) => for id in ids {
@@ -123,7 +124,7 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         }
     }
     let leaves: Vec<DocAnswer> = [e.leaf_answer(l, t, c)? for l in e.lowered.leaves]
-    let out = eval_node(e.lowered.root, leaves, universe)
+    let out = if e.lowered.root is .Leaf(i) { std.mem.take(mut leaves[i]) } else { eval_node(e.lowered.root, leaves, universe) }
     if !gone.is_empty() {
         out.sure = out.sure.difference(gone)
         out.maybe = out.maybe.difference(gone)
@@ -140,9 +141,11 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         let ok = if e.spec.filter is .Some(f) { eval_filter_in(f, .Some(t.id(doc)), t.row(doc), .Some(e.model))? } else { true }
         if ok { let _ = out.sure.insert(doc) }
     }
-    e.score_stats = e.statistics(gone, t, c)
     e.found = out
-    if e.lowered.has_text { e.score(t, c) }
+    if e.lowered.has_text {
+        e.score_stats = e.statistics(gone, t, c)
+        e.score(t, c)
+    }
 }
 
 fn IndexExecution.sorts_by_score(e: IndexExecution) -> bool { e.lowered.has_text && e.spec.sort.any { s => s.field == "_score" } }

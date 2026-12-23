@@ -72,11 +72,11 @@ fn TailRows.find(t: TailRows, id: str) -> Option<u64> {
 fn TailRows.is_live(t: TailRows, doc: u64) -> bool { t.models[tail_layer(doc)].live.contains(tail_slot(doc)) }
 
 /// Add the live rows; those that a layer above hides too.
-fn TailRows.add_all(t: TailRows, mut out: DocSet64) { for i in 0..t.models.len() { out.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), t.models[i].live.clone())) } }
+fn TailRows.add_all(t: TailRows, mut out: DocSet64) { for i in 0..t.models.len() { out.add_part(TAIL_HIGH | i.to_u32(), t.models[i].live) } }
 
 /// Add the rows with `key` in `index`; hidden ones too.
 fn TailRows.add_list(t: TailRows, index: str, key: str, mut out: DocSet64) {
-    for i in 0..t.models.len() { if t.models[i].list(index, key) is .Some(s) { out.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), s.to_owned())) } }
+    for i in 0..t.models.len() { if t.models[i].list(index, key) is .Some(s) { out.add_part(TAIL_HIGH | i.to_u32(), s) } }
 }
 
 /// What the executor did with documents and rows.
@@ -148,6 +148,7 @@ pub struct RawPage {
 }
 
 /// Documents that surely match, and those whose rows have to be checked.
+@derive(std.Default)
 struct DocAnswer { sure: DocSet64 = DocSet64 {}, maybe: DocSet64 = DocSet64 {} }
 
 pub struct IndexExecution {
@@ -283,27 +284,30 @@ priv fn begin(
     for r in manifest.index.runs {
         for f in r.files {
             if f.min_key.model > name || name > f.max_key.model { continue }
-            let object = index_object_key(f.id)
-            io.files.push(ExecFile { meta: f.clone(), name: io.cache.name(object), object })
+            io.files.push(ExecFile.of(f, name, io.cache))
         }
         for d in r.doc_ranges { if d.model == name { flushed = flushed.saturating_add(d.last.saturating_sub(d.first).saturating_add(1)) } }
     }
     for i in ordered_segments(manifest) {
         let s = manifest.segments[i]
         if s.min_key is .Some(lo) && s.max_key is .Some(hi) && (lo.model > name || name > hi.model) { continue }
-        io.segments.push(ExecSegment { meta: s.clone(), name: io.cache.name(s.id) })
+        io.segments.push(ExecSegment { id: s.id.clone(), min_key: s.min_key.clone(), max_key: s.max_key.clone(), byte_size: s.byte_size, loc: s.footer, name: io.cache.name(s.id) })
     }
     let lowered = if scan is .Some(s) { lower_scan(s) } else { lower(m, spec.filter) }
     let e = IndexExecution {
         mode, model: m.to_owned(), scan: scan.clone() ?? ScanSpec { model: "", index: "" }, filter: filter.clone(), limits: limits.clone(), io,
-        flushed_docs: flushed, layers: [l.version() for l in tail.layers], masked: tail.masked.clone(), masked_stats: tail.stats.clone(), lowered, spec
+        flushed_docs: flushed, layers: [l.version() for l in tail.layers], masked: tail.masked.clone(), lowered, spec
     }
-    if manifest.index.stats.get_view(name) is .Some(s) { e.stats = s.to_owned() }
+    if e.lowered.has_text {
+        e.masked_stats = tail.stats.clone()
+        if manifest.index.stats.get_view(name) is .Some(s) { e.stats = s.to_owned() }
+    }
     let t = tail_rows(tail.layers, name)
     e.hide(t)
-    let live = DocSet64 {}
-    t.add_all(mut live)
-    e.counts.tail_rows = live.difference(e.hidden).len()
+    for i in 0..t.models.len() {
+        let live = t.models[i].live
+        e.counts.tail_rows += live.len() - (if e.hidden.part(TAIL_HIGH | i.to_u32()) is .Some(h) { h.intersect_len(live) } else { 0 })
+    }
     if mode == .Aggregate { e.plan_counts() }
     if mode == .Query && e.spec.limit.is_some() { e.compound = compound_walk(e.model, e.spec) }
     for leaf in e.lowered.leaves { if leaf is .Ids(ids) { e.ids.append_cloned(ids) } }
@@ -321,11 +325,11 @@ priv fn begin(
 fn IndexExecution.hide(mut e: IndexExecution, t: TailRows) {
     for i in 0..t.models.len() {
         let m = t.models[i]
-        for k in 0..m.text_fields() {
+        if e.lowered.has_text { for k in 0..m.text_fields() {
             let f = m.text_field(k).to_owned()
             if m.field_stats(f) is .Some(s) { e.tail_stats.add(f, s) }
-        }
-        e.hidden.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), m.dead.clone()))
+        } }
+        e.hidden.add_part(TAIL_HIGH | i.to_u32(), m.dead)
     }
     for j in 1..std.num.max(t.models.len(), 1) {
         let upper = t.models[j]
@@ -335,7 +339,7 @@ fn IndexExecution.hide(mut e: IndexExecution, t: TailRows) {
             for i in 0..j {
                 let m = t.models[i]
                 let .Some(slot) = m.slot(id) else { continue }
-                if !e.hidden.insert(tail_doc(i, slot)) || !m.live.contains(slot) { continue }
+                if !e.hidden.insert(tail_doc(i, slot)) || !e.lowered.has_text || !m.live.contains(slot) { continue }
                 for f in e.model.fields {
                     if !f.full_text { continue }
                     if m.text(f.name, slot) is .Some(doc) { e.tail_stats.take(f.name, FieldStats { docs: 1, tokens: doc.len.to_u64() }) }
@@ -567,7 +571,7 @@ fn IndexExecution.auth_name(e: IndexExecution) -> str {
     let out = e.io.cache.name("")
     push_name(mut out, e.spec.model)
     out.push("${e.io.files.len()};")
-    for f in e.io.files { push_name(mut out, f.meta.id) }
+    for f in e.io.files { push_name(mut out, f.id) }
     if e.filter is .Some(f) { for g in f.sync_groups { push_name(mut out, g) } } else { out.push("*") }
     out
 }
@@ -607,12 +611,15 @@ fn IndexExecution.read_lists(mut e: IndexExecution, s: Supply, mut c: ReadCaches
         let q = e.reqs[e.lists.len()]
         let sources: Vec<ListSource> = []
         for f in 0..e.io.files.len() {
+            if !q.may_be_in(e.io.files[f].min_key, e.io.files[f].max_key) { continue }
+            if e.io.cache.blocks && c.lists.take_pin(q.name_in(e.io.files[f].name)) is .Some(slot) {
+                e.io.stats.block_cache_hits += 1
+                sources.push(ListSource { file: f, first: 0, end: 0, slot })
+                continue
+            }
             let .Some(footer) = c.footers.index.at(e.io.files[f].footer) else { fail Error.Corrupt }
-            let (first, end) = q.blocks_in(e.io.files[f].meta, footer)
-            if first == end { continue }
-            let slot = if e.io.cache.blocks { c.lists.take_pin(q.name_in(e.io.files[f].name)) ?? NO_PIN } else { NO_PIN }
-            if slot != NO_PIN { e.io.stats.block_cache_hits += 1 }
-            sources.push(ListSource { file: f, first, end, slot })
+            let (first, end) = q.blocks_in(footer)
+            if first != end { sources.push(ListSource { file: f, first, end }) }
         }
         e.lists.push(sources)
     }

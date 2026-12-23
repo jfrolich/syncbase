@@ -22,25 +22,30 @@ priv fn included(k: Option<str>) -> std.Bound<str> { if k is .Some(s) { .Include
 
 fn ListReq.posting_range(q: ListReq) -> PostingRange { PostingRange { model: q.model.clone(), index: q.index.clone(), min: included(q.lo), max: included(q.hi) } }
 
-/// The blocks `first..end` of a file that hold the list.
-fn ListReq.blocks_in(q: ListReq, m: IndexFileMeta, f: IndexFooter) -> (u64, u64) {
-    if !q.range {
-        let k = q.posting_key()
-        return if k < m.min_key || k > m.max_key { (0, 0) } else { f.blocks_for(k) }
+/// Whether a file with keys from `lo` to `hi` can hold the list.
+fn ListReq.may_be_in(q: ListReq, lo: PostingKey, hi: PostingKey) -> bool {
+    if q.range {
+        let r = q.posting_range()
+        return !r.is_below(hi) && !r.is_above(lo)
     }
-    let r = q.posting_range()
-    if r.is_below(m.max_key) || r.is_above(m.min_key) { (0, 0) } else { f.blocks_for_range(r) }
+    let k = q.posting_key()
+    lo <= k && k <= hi
 }
+
+/// The blocks `first..end` of such a file that hold the list.
+fn ListReq.blocks_in(q: ListReq, f: IndexFooter) -> (u64, u64) { if q.range { f.blocks_for_range(q.posting_range()) } else { f.blocks_for(q.posting_key()) } }
 
 /// Append `s` so that no two lists of strings make the same name.
 priv fn push_name(mut out: str, s: str) {
-    out.push("${s.len()}:")
+    std.text.push_u64(mut out, s.len())
+    out.push(":")
     out.push(s)
 }
 
 /// The name of the list of `object` in the cache of lists.
 fn ListReq.name_in(q: ListReq, object: str) -> str {
-    let out: str = if q.range { "r" } else { "k" }
+    let out = std.text.with_capacity(object.len() + q.model.len() + q.index.len() + 32)
+    out.push(if q.range { "r" } else { "k" })
     push_name(mut out, object)
     push_name(mut out, q.model)
     push_name(mut out, q.index)

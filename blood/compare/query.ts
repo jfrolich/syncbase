@@ -182,9 +182,9 @@ class Files {
     for (const [k, x] of some) if (this.rows.has(k) && !this.rows.get(k)!.incomplete) x.incomplete = false;
     this.flushRows(some);
   }
-  flushRows(some: Rows) {
+  flushRows(some: Rows, model?: string) {
     const w = this.store().str(`s${this.n}`).str(`i${this.n++}`).u32(this.r.pick([512, 4096, 16384])).u32(some.size);
-    for (const [k, x] of some) { const [m, id] = split(k); w.str(m).str(id); putRow(w, x); this.rows.set(k, x); }
+    for (const [k, x] of some) { const [m, id] = split(k); w.str(model ?? m).str(id); putRow(w, x); this.rows.set(k, x); }
     const x = this.write(8, w);
     this.segments.push(x.text()); x.text(); this.index = x.text();
     tally("flushes");
@@ -651,12 +651,15 @@ function partitions(r: Rng) {
   checkPages(truth, q, groups, got, n > 1);
 }
 
-/** A query of a host without caches, over whole or damaged files. */
+/**
+ * A query of a host without caches, over whole or damaged files. No key comes twice, as in the maps
+ * of the hosts: Rust would then take the flushed version out of the statistics twice.
+ */
 function cold(r: Rng) {
   const models = richSchema(r), m = models[0]!, f = new Files(r, models, r.pick([0, 0, 1]) && 0, "", 20);
   let seq = 1;
   for (let k = 1 + r.int(3); k > 0; k--) f.flush(1 + r.int(25), () => ++seq);
-  const rows = Array.from({ length: r.int(5) }, () => f.key()).map((k): [string, Row] => [k, f.change(f.rows.get(k), ++seq)]), all = new Map([...f.rows, ...rows]);
+  const rows = [...new Set(Array.from({ length: r.int(5) }, () => f.key()))].map((k): [string, Row] => [k, f.change(f.rows.get(k), ++seq)]), all = new Map([...f.rows, ...rows]);
   const make = specs(r, m, all), hurt = r.next() < 0.6, manifest = f.manifest(), tail = tailJson(f, rows);
   if (hurt) {
     const key = r.pick([...f.objects.keys()]), x = f.objects.get(key)!.slice(), at = r.int(x.length);
@@ -709,3 +712,59 @@ for (seed = first; seed < first + seeds; seed++) {
   for (const [name, run] of Object.entries(parts)) if (!only.length || only.includes(name)) run(rng(seed));
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(seen));
+
+/** The reads of `bench:engine` (benchmarks/engine/src/scenario.ts) at its row counts, timed inside Wasm. */
+async function bench() {
+  const { generateValues, idOf, MODEL, schema, STATUSES, WORDS: words } = await import("../../benchmarks/engine/src/data");
+  const count = Number(arg("rows", "50000")), values = generateValues(count), model = schema.models[MODEL] as Json;
+  const described = utf8(JSON.stringify({ models: { Issue: { ...model, fields: model.fields.map((f: Json) => ({ fullText: false, ...f })) } } }));
+  const issue: Model = { name: MODEL, fields: model.fields.map((f: Json) => ({ name: f.name, type: f.fieldType, indexed: f.indexed, text: !!f.fullText })), indexes: model.indexes };
+  const f = new Files(rng(1), [issue], 0, "", count), rows: Rows = new Map(values.map((v, i) => [`${MODEL[0]}/${idOf(i)}`, { seq: 1, groups: [`team:${v.teamId}`], fields: v as Json }]));
+  const layer = (some: Rows) => { const w = new W().u8(0).u32(some.size); for (const [k, x] of some) { w.u8(0).str(MODEL).str(k.slice(2)); putRow(w, x); } return w.done(); };
+  const empty = f.manifest();
+  f.flushRows(new Map(rows), MODEL);
+  const flushed = f.manifest();
+  for (const e of engines) e.objects.clear();
+  f.load();
+  const team = (i: number) => ({ type: "eq", field: "teamId", value: `t${(i % 4) * 5}` }), json = (x: Json) => JSON.stringify(tagSpec(x));
+  const tagSpec = (x: Json): Json => (Array.isArray(x) ? x.map(tagSpec) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, k === "value" ? tagged(v as Scalar) : tagSpec(v)])) : x);
+  const group = (i: number) => ({ model: MODEL, filter: { type: "and", clauses: [team(i), { type: "eq", field: "status", value: STATUSES[i % STATUSES.length] }] } });
+  const ids = Array.from({ length: 5000 }, (_, i) => idOf((i * 7919 + 13) % count)), many = <T>(n: number, g: (i: number) => T) => Array.from({ length: n }, (_, i) => g(i));
+  const sets: [string, number, [string, string][], number][] = [
+    ["get, repeated", 3, ids.map((x) => [x, ""]), 5000],
+    ["count 2,500", 1, many(20, (i) => [json({ model: MODEL, filter: team(i) }), ""]), 20],
+    ["list 50 of 2,500, unsorted", 0, many(20, (i) => [json({ model: MODEL, filter: team(i), limit: 50 }), ""]), 20],
+    ["list 50 of 2,500 by priority", 0, many(20, (i) => [json({ model: MODEL, filter: team(i), sort: [{ field: "priority", direction: "desc" }], limit: 50 }), ""]), 20],
+    ["full text, top 20", 0, many(100, (i) => [json({ model: MODEL, filter: { type: "text", field: "title", query: words[(i * 13) % 300] }, sort: [{ field: "_score", direction: "desc" }], limit: 20 }), ""]), 100],
+    ["page 100 of a group of 500", 0, many(40, (i) => [json({ ...group(i), sort: [{ field: "sortKey", direction: "asc" }], limit: 100 }), ""]), 40],
+    ["count a group of 500", 1, many(40, (i) => [json(group(i)), ""]), 40],
+    ["prefix search, 100 by key", 0, many(100, (i) => [json({ model: MODEL, filter: { type: "and", clauses: [team(i), { type: "text", field: "title", query: words[(i * 13) % 300]!.slice(0, 3), prefix: true }] }, sort: [{ field: "sortKey", direction: "asc" }], limit: 100 }), ""]), 100],
+    ["scan an index, 2,500", 2, many(8, (i) => ["teamId", `t${(i % 4) * 5}`]), 8],
+  ];
+  const calls = new W().u32(sets.reduce((n, s) => n + s[2].length, 0));
+  for (const [, code, list] of sets) for (const [a, b] of list) calls.u8(code).str(a).str(b);
+  const least = (xs: number[]) => xs.reduce((a, b) => Math.min(a, b)), line = (name: string, us: number[][], n: number) => { const [a, b] = us.map((x) => (least(x) * 1000) / n) as [number, number]; console.log(`${name.padEnd(46)} rust ${a.toFixed(2).padStart(9)} us  blood ${b.toFixed(2).padStart(9)} us  blood/rust ${(b / a).toFixed(2)}`); };
+  for (const [state, manifest, held] of [["loaded", empty, layer(rows)], ["flushed", flushed, layer(new Map())]] as const) {
+    const input = new W().bytes(described).bytes(manifest).raw(held).raw(calls.done()).done();
+    // Cold reads need a view of their own each time.
+    const cold: number[][] = [[], []];
+    for (let i = 0; i < 3 && !process.argv.includes("--timed"); i++) engines.forEach((e, k) => { const v = new Engine(e.name, arg(e.name)); for (const [key, x] of e.objects) v.objects.set(key, x); const view = v.view(input), t0 = performance.now(); view.run(0, 5000); cold[k]!.push(performance.now() - t0); });
+    if (cold[0]!.length) line(`${state}: get, first`, cold, 5000);
+    const views = engines.map((e) => e.view(input));
+    let at = 0;
+    for (const [name, , list] of sets) {
+      const times: number[][] = [[], []], to = at + list.length;
+      if (!`${state}: ${name}`.includes(arg("timed", ""))) { at = to; continue; }
+      const [a, b] = views.map((v) => v.run(at, to)) as [number, number];
+      if (a !== b || a <= 0) throw new Error(`bench ${name}: ${a} and ${b}`);
+      const rounds = Number(arg("rounds", "15"));
+      for (let i = 0; i < rounds; i++) for (const k of i % 2 ? [1, 0] : [0, 1]) {
+        // The least of many runs: what else the machine does only adds to one.
+        for (const end = performance.now() + 25; performance.now() < end;) { const t0 = performance.now(); views[k]!.run(at, to); times[k]!.push(performance.now() - t0); }
+      }
+      line(`${state}: ${name}`, times, list.length);
+      at = to;
+    }
+  }
+}
+if (process.argv.includes("--bench")) await bench();
