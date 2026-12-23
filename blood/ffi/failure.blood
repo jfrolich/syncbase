@@ -79,7 +79,7 @@ fn crdt_refusal(codec: str, updates: [Vec<u8>]) -> Failure {
     }
     for data in updates {
         if data.is_empty() { continue }
-        let v = syncbase.core.decode_wire(data) catch { _ => return wire_refusal(data) }
+        let .Ok(v) = try syncbase.core.decode_wire(data) else { return wire_refusal(data) }
         for name in names { if crdt_part_refusal(codec, v, name) is .Some(why) { return .Engine("serialization error: $why") } }
     }
     .Engine("serialization error: $codec states do not merge")

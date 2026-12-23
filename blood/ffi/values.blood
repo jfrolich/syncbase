@@ -3,7 +3,6 @@
 namespace syncbase.ffi
 
 /// What `sbffi_run` is given besides the object.
-@derive(Copy)
 struct Given { n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8] }
 
 enum Answer {
