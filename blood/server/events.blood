@@ -1,0 +1,125 @@
+namespace syncbase.server
+
+pub struct EventGroups { after: Vec<str> = [], removed: Vec<str> = [] }
+pub struct History { event: syncbase.core.CommittedEvent, groups: Option<EventGroups> = .None }
+
+priv fn strings(mut w: std.bytes.Bytes, list: Vec<str>) {
+    syncbase.core.write_varint(mut w, list.len())
+    for s in list { syncbase.core.write_blob(mut w, s) }
+}
+priv fn optional_strings(mut w: std.bytes.Bytes, list: Option<Vec<str>>) {
+    if list is .Some(values) { w.push_byte(1); strings(mut w, values) } else { w.push_byte(0) }
+}
+priv fn optional_text(mut w: std.bytes.Bytes, text: Option<str>) {
+    if text is .Some(s) { w.push_byte(1); syncbase.core.write_blob(mut w, s) } else { w.push_byte(0) }
+}
+
+priv fn write_op(mut w: std.bytes.Bytes, op: syncbase.core.MutationOp, depth: u64) fails { syncbase.core.Error } {
+    if depth > 128 { fail .Corrupt }
+    w.push_byte(match op.action {
+        .Put(_) => 0, .Patch(_) => 1, .Delete => 2, .CrdtUpdate(_,_) => 3,
+        .CrdtCheckpoint(_,_,_) => 4, .Command(_,_) => 5, .Batch(_) => 6
+    })
+    op.key.encode(mut w)
+    match op.action {
+        .Put(f) | .Patch(f) => {
+            let order = std.BTreeMap.new<str, u64>()
+            for i in 0..f.len() { order.insert(f[i].0.clone(), i) }
+            syncbase.core.write_varint(mut w, order.len())
+            order.for_each { key, i => syncbase.core.write_blob(mut w, key); f[i].1.encode(mut w) }
+        }
+        .Delete => {}
+        .CrdtUpdate(k,b) => { syncbase.core.write_blob(mut w,k); syncbase.core.write_blob(mut w,b) }
+        .CrdtCheckpoint(k,b,n) => {
+            syncbase.core.write_blob(mut w,k); syncbase.core.write_blob(mut w,b); syncbase.core.write_varint(mut w,n)
+        }
+        .Command(k,v) => { syncbase.core.write_blob(mut w,k); v.encode(mut w) }
+        .Batch(ops) => {
+            syncbase.core.write_varint(mut w,ops.len())
+            for child in ops { write_op(mut w, child, depth+1)? }
+        }
+    }
+    if op.action is .Put(_) { strings(mut w, op.sync_groups() ?? []) } else { optional_strings(mut w, op.groups) }
+}
+
+pub fn encode_events(mut w: std.bytes.Bytes, events: Vec<syncbase.core.CommittedEvent>, mut pending: std.BTreeMap<u64,EventGroups>) fails { syncbase.core.Error } {
+    w.push_bytes([83,66,69,1])
+    syncbase.core.write_varint(mut w, events.len())
+    for e in events {
+        syncbase.core.write_varint(mut w,e.seq)
+        optional_text(mut w,e.client_event_id)
+        write_op(mut w,e.op,0)?
+        optional_strings(mut w,e.sync_groups)
+        optional_strings(mut w,e.coalesced_client_event_ids)
+        optional_text(mut w,e.partition_id)
+        let g = pending.remove(e.seq) ?? EventGroups {}
+        strings(mut w,g.after)
+        strings(mut w,g.removed)
+    }
+}
+
+priv fn read_strings(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } {
+    let out: Vec<str> = []
+    let n = r.varint()?
+    for _ in 0..n { out.push(r.text()?) }
+    out
+}
+priv fn maybe_strings(mut r: syncbase.core.Input) -> Option<Vec<str>> fails { syncbase.core.Error } {
+    if r.flag()? { return .Some(read_strings(mut r)?) }
+    .None
+}
+priv fn maybe_text(mut r: syncbase.core.Input) -> Option<str> fails { syncbase.core.Error } {
+    if r.flag()? { return .Some(r.text()?) }
+    .None
+}
+priv fn read_op(mut r: syncbase.core.Input, depth: u64) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    if depth > 128 { fail .Corrupt }
+    let tag = r.byte()?
+    let key = r.key()?
+    let action: syncbase.core.Action = match tag {
+        0 | 1 => {
+            let fields = std.BTreeMap.new<str,syncbase.core.Value>()
+            let n = r.varint()?
+            for _ in 0..n { let name = r.text()?; fields.insert(name, r.value()?) }
+            let pairs: Vec<(str,syncbase.core.Value)> = []
+            fields.for_each { k,v => pairs.push((k.clone(),v.clone())) }
+            if tag == 0 { .Put(pairs) } else { .Patch(pairs) }
+        }
+        2 => .Delete
+        3 => .CrdtUpdate(r.text()?,syncbase.core.copy_bytes(r.blob()?))
+        4 => .CrdtCheckpoint(r.text()?,syncbase.core.copy_bytes(r.blob()?),r.varint()?)
+        5 => .Command(r.text()?,r.value()?)
+        6 => {
+            let ops: Vec<syncbase.core.MutationOp> = []
+            let n = r.varint()?
+            for _ in 0..n { ops.push(read_op(mut r,depth+1)?) }
+            .Batch(ops)
+        }
+        _ => fail .InvalidTag
+    }
+    let groups: Option<Vec<str>> = if tag == 0 { .Some(read_strings(mut r)?) } else { maybe_strings(mut r)? }
+    syncbase.core.MutationOp { key, action, groups }
+}
+
+pub fn decode_payload(data: [u8]) -> Vec<History> fails { syncbase.core.Error } {
+    let out: Vec<History> = []
+    if data.len() < 4 || std.bytes.load_u32_le(data,0) != 0x01454253 {
+        for j in syncbase.core.Json.parse(data)?.array()? { out.push(History { event: syncbase.core.CommittedEvent.parse(j)? }) }
+        return out
+    }
+    let r = syncbase.core.Input.new(data[4..])
+    let n = r.varint()?
+    for _ in 0..n {
+        let seq = r.varint()?
+        let id = maybe_text(mut r)?
+        let event = syncbase.core.CommittedEvent.new(seq, move id, read_op(mut r,0)?)
+        event.sync_groups = maybe_strings(mut r)?
+        event.coalesced_client_event_ids = maybe_strings(mut r)?
+        event.partition_id = maybe_text(mut r)?
+        let after = read_strings(mut r)?
+        let removed = read_strings(mut r)?
+        out.push(History { event, groups: .Some(EventGroups { after, removed }) })
+    }
+    let _ = r.byte() catch { syncbase.core.Error.Eof => return out, e => fail e }
+    fail .Corrupt
+}
