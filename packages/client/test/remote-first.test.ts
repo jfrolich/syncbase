@@ -374,6 +374,23 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
+  test("a row followed because this tab wrote it is still there, and still followed, after a rebootstrap", async () => {
+    const { srv, host, store, quiet, held, close } = setup(0);
+    await store.connect();
+    await store.create(Issue, { teamId: "ops", title: "mine" }, { id: rid("mine"), syncGroups: ["g:1"] } as never).save();
+    srv.process();
+    await quiet();
+    expect(store.pendingCount).toBe(0);
+    expect(held()).toEqual([rid("mine")]);
+    await host.host.sync.rebootstrapNow();
+    expect(held()).toEqual([rid("mine")]);
+    srv.commit([{ op: { op: "patch", model: "Issue", id: rid("mine"), fields: { title: "theirs" } } as MutationOp }]);
+    await quiet();
+    const row = decodeRow(host.host.opfsHost!.engine!.getRawConfirmed!("Issue", rid("mine"))!);
+    expect((row.fields.title as { value: unknown }).value).toBe("theirs");
+    close();
+  });
+
   test("a failed point read leaves the cursor behind and repair completes the entering row", async () => {
     const { srv, host, transport, close } = setup(0);
     srv.commit([put("x", "des", 1)]);

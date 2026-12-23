@@ -227,6 +227,10 @@ export interface SyncTransport {
    * run meanwhile. Loads get no other deadline, so `fetchBootstrap` and `fetchPartial` must fail
    * when the server stops answering. */
   whileLoading?<T>(load: () => Promise<T>): Promise<T>;
+  /**
+   * Resolve `false` (or reject) only when the connection is gone: the host sends every waiting
+   * write again after the next `connect`, not before.
+   */
   sendMutations(mutations: PendingMutation[]): Promise<boolean | void>;
   onStreamRelay?(listener: (frame: StreamRelayFrame) => void): () => void;
   onScopeRevoked?(listener: (scopeKey: string, reason: string) => void): () => void;

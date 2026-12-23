@@ -4,7 +4,7 @@ import { verifyToken } from "../src/server/auth.ts";
 import { advisors, overview } from "../src/server/observability.ts";
 import { filterLogs } from "../src/shared/logs.ts";
 import { fanoutShardsChanged, parsePartitions, queryPartition, resolver } from "../src/server/partitions.ts";
-import { SnapshotStore } from "../src/server/snapshots.ts";
+import { importSnapshotRows, SnapshotStore } from "../src/server/snapshots.ts";
 import { BucketStore, matchesMime, signObjectUrl, validateObjectKey, verifySignedToken } from "../src/server/files.ts";
 import { buildTestPayload, deliverWebhook, signPayload, WebhookStore } from "../src/server/webhooks.ts";
 import { generateOpenApiSpec, generateTypeScriptTypes } from "../src/shared/codegen.ts";
@@ -185,6 +185,15 @@ test("webhooks validate URLs, match filters, sign HMAC payloads, and record deli
   expect(capturedSig).toBe(expectedSig);
   store.recordDelivery(delivery);
   expect(store.deliveries(wh.id)).toHaveLength(1);
+});
+
+test("restoring a snapshot with one bad row ID writes none of its rows", async () => {
+  const row = (id: string) => ({ model: "Task", id, fields: { title: "t" }, syncGroups: [] });
+  let calls = 0;
+  const sync = async () => { calls++; return Response.json({ events: [], rejected: [], headSeq: 0 }); };
+  const rows = [...Array.from({ length: 100 }, () => row(crypto.randomUUID())), row("Task-1")];
+  await expect(importSnapshotRows(rows, sync, "https://example.org")).rejects.toMatchObject({ status: 400 });
+  expect(calls).toBe(0);
 });
 
 test("snapshots store filters by workspace and codegen emits TypeScript and OpenAPI 3.1", () => {
