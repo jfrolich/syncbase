@@ -1005,7 +1005,8 @@ export class FollowerWalStore implements WalStore {
   // ---------------------------------------------------------------------------
 
   private replicate(frame: NodeWalFrame): Promise<"ok" | "fenced" | "no-quorum"> {
-    const urls = this._opts.followerUrls;
+    // The host edits its list as nodes come and go; this append waits for the followers it asked.
+    const urls = [...this._opts.followerUrls];
     if (urls.length < this.quorum) return Promise.resolve("no-quorum");
     return new Promise((resolve) => {
       let ok = 0;

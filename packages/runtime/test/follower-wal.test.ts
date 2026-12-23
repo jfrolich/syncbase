@@ -126,6 +126,23 @@ describe("FollowerWalStore: durability through follower fsync", () => {
     expect(c.node("c").storage.frameCount("a")).toBe(2);
   });
 
+  test("an append settles when the list of followers changes while they answer", async () => {
+    for (const change of [(urls: string[]) => urls.splice(0), (urls: string[]) => urls.push(urlOf("d"))]) {
+      const c = cluster(undefined, ["a", "b"]);
+      const a = c.node("a");
+      const asked = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<{ ok: false; reason: string }>();
+      c.transport.replicateFrame = () => { asked.resolve(); return answer.promise; };
+      const append = a.wal(WS1).append(1, 1, mkBatch("b1", 1));
+      await asked.promise;
+      change(a.followerUrls);
+      answer.resolve({ ok: false, reason: "unreachable" });
+      // No follower has the frame, so the append goes to the bucket.
+      expect(await Promise.race([append, Bun.sleep(500).then(() => "still waiting")])).toBe("ok");
+      expect(Object.keys(await bundlesOf(c.store, "a"))).toEqual(["0000000001.sbwal"]);
+    }
+  });
+
   test("with too few followers reachable, append falls back to waiting for the bucket", async () => {
     const store = new PausableStore(new MemoryObjectStore());
     const c = cluster(store);
