@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import re
 import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,135 @@ def ids(port):
     return keys
 
 
+@contextlib.contextmanager
+def peer(port, name, groups, after=0):
+    with socket.create_connection(('127.0.0.1', port), timeout=5) as s, s.makefile('rb') as f:
+        s.sendall(f'GET /sync/ws?workspace=default&user={name}&clientId=c{name}&groups={groups}&lastSeq={after} HTTP/1.1\r\nHost: x\r\n'
+                  'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                  'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'.encode())
+        assert b'101' in f.readline()
+        while f.readline().strip():
+            pass
+
+        def send(**msg):
+            raw = json.dumps(msg).encode()
+            n = len(raw)
+            length = bytes([128+n]) if n < 126 else b'\xfe'+n.to_bytes(2, 'big')
+            s.sendall(b'\x81'+length+bytes(4)+raw)
+
+        def recv():
+            op, n = f.read(2)
+            assert op == 129 and n <= 127, (op, n)
+            if n >= 126:
+                n = int.from_bytes(f.read(2 if n == 126 else 8), 'big')
+            return json.loads(f.read(n))
+
+        send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=1)
+        send(type='ping')
+        assert recv()['type'] == 'pong'
+        yield send, recv
+
+
+def live(exe, directory):
+    with running(exe, directory) as (_, port):
+        with peer(port, 'a', 'a,b') as (send, sender), peer(port, 'b', 'a') as (reply, receiver):
+            send(type='mutate', mutations=[mutation('m1','x1',groups=['a']),mutation('m2','x2',groups=['b'])])
+            assert [e['op']['id'] for e in sender()['batch']['events']] == ['x1','x2']
+            b = receiver()['batch']
+            assert (b['prevSeq'], b['headSeq'], [e['op']['id'] for e in b['events']]) == (0,2,['x1'])
+            call(port, 'mutate', dict(mutations=[mutation('m3','x1','patch')]))
+            assert receiver()['batch']['prevSeq'] == 2 and sender()['batch']['headSeq'] == 3
+            send(type='mutate', mutations=[mutation('m4','x1','patch',['b'])])
+            evict = receiver()
+            assert evict['type'] == 'evict' and evict['seq'] == 4 and evict['keys'][0]['id'] == 'x1'
+            assert sender()['batch']['events'][0]['op']['op'] == 'put'
+            reply(type='mutate', mutations=[mutation('m5','x4',groups=['b'])])
+            b = receiver()['batch']
+            assert b['headSeq'] == 0 and b['rejected'][0]['clientEventId'] == 'm5'
+        cursor = 4
+        for epoch in range(3):
+            put(port, epoch)
+            with peer(port, 'watch', 'a,b', cursor) as (request, recv):
+                request(type='delta', lastSeq=cursor)
+                catchup = recv()['batch']
+                assert [e['seq'] for e in catchup['events']] == [cursor+1], catchup
+                # The RPC reply does not advance the live broadcast cursor.
+                pushed = cursor
+                cursor += 1
+                with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                    written = dict(pool.map(lambda i: put(port, i), range(cursor+1, cursor+33)))
+                heard = []
+                while len(heard) < 32:
+                    batch = recv()['batch']
+                    assert batch['prevSeq'] == pushed, batch
+                    for e in batch['events']:
+                        cursor += 1
+                        assert e['seq'] == cursor == written[e['op']['id']]
+                        heard.append(e['op']['id'])
+                    assert batch['headSeq'] == cursor
+                    pushed = cursor
+                assert set(heard) == written.keys()
+                counts['live'] += len(heard)
+                counts['reconnect'] += 1
+
+
+def stall(exe, directory):
+    with running(exe, directory, '--flush-rows', '100', '--compact-l0', '2') as (p, port):
+        words = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu '*4
+
+        def write(c):
+            waits = []
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=8)
+            try:
+                for i in range(60):
+                    key = f'r{c}-{i}'
+                    fields = dict(title=f'{words} {i}', teamId='a', status='open', priority=i)
+                    op = dict(op='put', model='Issue', id=key, fields=fields, syncGroups=['a'])
+                    start = time.perf_counter()
+                    b = call(port, 'mutate', dict(mutations=[dict(clientEventId='c-'+key, op=op)]), conn=conn)
+                    waits.append(time.perf_counter()-start)
+                    assert not b['rejected'] and b['events'][0]['op']['id'] == key
+            finally:
+                conn.close()
+            return waits
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            waits = sorted(w for ws in pool.map(write, range(8)) for w in ws)
+        p99 = waits[len(waits)*99//100]
+        assert p99 < .25, p99
+        assert call(port,'delta',dict(lastSeq=479))['headSeq'] == 480
+        assert call(port,'/_admin/settle')['result'] == 'ok'
+        p.stdin.write(b'describe\n')
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 5)[0]
+        state = p.stdout.readline()
+        assert b'L1' in state, state
+        print(exe, 'stall p99 ms', round(p99*1000, 2))
+        counts['stall'] += len(waits)
+
+
+def torn(writer, reader, directory):
+    with running(writer, directory) as (p, port):
+        assert put(port, 1) == ('1', 1)
+        assert put(port, 2) == ('2', 2)
+        p.kill()
+        p.wait()
+    log, = directory.rglob('*.wal')
+    with log.open('r+b') as f:
+        for _ in range(2):
+            f.seek(4 + int.from_bytes(f.read(4), 'little'), 1)
+        end = f.tell()
+        f.write(b'\x20\x00\x00\x00bad')
+    with running(reader, directory) as (_, port):
+        assert ids(port) == {'1', '2'}
+        assert log.stat().st_size == end
+        b = call(port, 'mutate', dict(mutations=[mutation('1','1',groups=['a'])]))
+        assert b['ackedClientEventIds'] == ['1'] and not b['events']
+        assert put(port, 3) == ('3', 3)
+        assert [e['seq'] for e in call(port, 'delta')['events']] == [1,2,3]
+        counts['torn'] += 1
+
+
 def chaos(directory):
     confirmed = {}
     old = set()
@@ -169,5 +299,9 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
         with running(exe, root/d) as (_, port):
             assert ids(port) == {'a', 'b'}
             counts['cross_read'] += 1
+    for name, exe in [('blood',blood), ('rust',rust)]:
+        torn(rust if exe == blood else blood, exe, root/('torn-'+name))
+        live(exe, root/('live-'+name))
+        stall(exe, root/('stall-'+name))
     chaos(root/'chaos')
     print('PASS', dict(counts))

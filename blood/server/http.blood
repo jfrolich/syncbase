@@ -18,10 +18,12 @@ pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
 pub shareable service Workspace {
     fn command(name: str, workspace: Option<str>) -> str from {};
     fn request(user: User, call: Call) -> Answer from {};
+    fn broadcast_head(workspace: str) -> u64 from {};
     fn next_publication() -> Option<Published> from {};
 }
 
 pub layer Stub: Workspace {
+    fn broadcast_head(workspace: str) -> u64 { 0 }
     fn next_publication() -> Option<Published> { .None }
     fn command(name: str, workspace: Option<str>) -> str { "ok" }
     fn request(user: User, call: Call) -> Answer {
@@ -110,7 +112,8 @@ priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex
         if upgrade is .Upgrade { .. } {
             let client_id = first(query,"clientId") ?? "conn-${std.sys.Clock.wall().ns/1000000}"
             let last = count_of(std.num.parse_f64(first(query,"lastSeq") ?? "") ?? 0.0)
-            pending.with { mut map => map.insert(id,Session { user: user.clone(), client_id: client_id.clone(), last }) }
+            let joined = Workspace.broadcast_head(user.workspace_id)
+            pending.with { mut map => map.insert(id,Session { user: user.clone(), client_id: client_id.clone(), last, joined }) }
         }
         return upgrade
     }

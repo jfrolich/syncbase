@@ -189,6 +189,12 @@ layer Native(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, 
         if call is .Commit(mutations) { return submit(writes,user,mutations) }
         state.with { mut db => read_call(mut db,user,call) }
     }
+    fn broadcast_head(workspace: str) -> u64 {
+        state.with { mut db =>
+            for i in 0..db.spaces.len() { if db.spaces[i].id == workspace { return db.spaces[i].head } }
+            0
+        }
+    }
     fn next_publication() -> Option<Published> {
         match live.try_recv() { .Ok(p) => .Some(move p), .Err(_) => .None }
     }

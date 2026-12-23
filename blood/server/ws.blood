@@ -12,12 +12,13 @@ fn handshake(req: http.Request, id: u64) -> http.Outcome {
     .Upgrade { head: final_head, flight: http.FlightId.new(id) }
 }
 
-struct Session { user: User, client_id: str, last: u64 }
+struct Session { user: User, client_id: str, last: u64, joined: u64 }
 linear struct Socket {
     fd: std.os.Fd
     user: User
     client_id: str
     last: u64
+    joined: u64
     subscriptions: std.BTreeMap<u32,bool> = std.BTreeMap.new<u32,bool>()
     awareness: Option<syncbase.core.WireValue> = .None
     lagged: Option<u64> = .None
@@ -31,7 +32,7 @@ linear struct Socket {
 }
 fn Socket.new(move detached: http.DetachedConn, move session: Session) -> Socket {
     let (fd,rx) = detached.into_fd()
-    Socket { fd, user: session.user, client_id: session.client_id, last: session.last, rx }
+    Socket { fd, user: session.user, client_id: session.client_id, last: session.last, joined: session.joined, rx }
 }
 fn Socket.close(move s: Socket) needs { std.sys.Net } {
     match s { Socket { fd, .. } => std.sys.Net.close_quiet(move fd) }
