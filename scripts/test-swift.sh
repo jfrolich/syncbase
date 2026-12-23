@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build `syncbase-ffi` as a macOS dylib and run the SwiftPM `SyncbaseTests`
 # suite and the Budget Planner's command tests linked against it. Pass `--ephemeral` to use temporary Cargo & SwiftPM
-# build directories and remove them on exit.
+# build directories and remove them on exit. With SYNCBASE_FFI=blood it builds the Blood port
+# instead of the Rust library.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,8 +36,13 @@ else
   SWIFT_SCRATCH=""
 fi
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p syncbase-ffi -j 2
-LIB_DIR="$TARGET_DIR/debug"
+if [[ "${SYNCBASE_FFI:-rust}" == blood ]]; then
+  LIB_DIR="$TARGET_DIR/blood-ffi/dev"
+  "$ROOT/scripts/build-ffi-blood.sh" --dev macos "$LIB_DIR"
+else
+  cargo build --manifest-path "$ROOT/Cargo.toml" -p syncbase-ffi -j 2
+  LIB_DIR="$TARGET_DIR/debug"
+fi
 
 if [[ ! -f "$LIB_DIR/libsyncbase_ffi.dylib" ]]; then
   echo "Expected $LIB_DIR/libsyncbase_ffi.dylib" >&2
