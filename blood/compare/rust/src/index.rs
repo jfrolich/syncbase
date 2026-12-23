@@ -682,9 +682,17 @@ fn merge_in_steps(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         }
         put_stats(&mut log, &job.stats(), outputs.into());
         log.write_u64(job.deleted_count());
-        let io = job.io();
-        log.write_u32(io.rounds);
-        [io.requests, io.bytes, io.peak_block_bytes, job.cut_count() as u64].iter().for_each(|n| log.write_u64(*n));
+        // As `WasmIndexMerge::step` writes them.
+        let stats = job.stats();
+        let stats = serde_json::json!({
+            "framesCopied": stats.frames_copied,
+            "framesDecoded": stats.frames_decoded,
+            "postingsDropped": stats.postings_dropped,
+            "filesWritten": stats.files_written,
+        });
+        log.write_bytes(stats.to_string().as_bytes());
+        log.write_bytes(&serde_json::to_vec(&job.io()).unwrap());
+        log.write_u64(job.cut_count() as u64);
         if done {
             break;
         }

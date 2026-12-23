@@ -282,6 +282,9 @@ function history(r: Rng) {
     }
     return w;
   };
+  const schemaJson = () => ({ models: Object.fromEntries(schema.map((m) => [m.name, {
+    name: m.name, fields: m.fields.map((f) => ({ name: f.name, fieldType: f.codec ? "crdt" : "string", indexed: f.indexed, ...(f.codec ? { crdtCodec: f.codec } : {}), fullText: f.text })), indexes: m.indexes,
+  }])) });
   const putStore = (s: Store, segments = s.chains.flat()) => {
     const w = putSchema(new W().u32(t)).u32(version).bytes(utf8(`[${segments.join()}]`)).bytes(utf8(s.index)).u8(Number(s.levels !== null));
     return s.levels === null ? w : w.bytes(utf8(s.levels));
@@ -355,13 +358,15 @@ function history(r: Rng) {
   };
 
   /** Both read what each wrote, and at times something unusual. */
-  const jsonOf = (kind: number, texts: string[]) => {
-    for (const s of texts) {
-      if (flag(0.7)) continue;
-      const x = twist(s, r), a = ask(`index JSON ${kind} ${x}`, 18, new W().u8(kind).bytes(utf8(x)).done());
+  const jsonOf = (kind: number, texts: string[], complete = true, indexes?: string[]) => {
+    texts.forEach((s, i) => {
+      if (flag(0.7)) return;
+      const read = (x: string) => { const w = new W().u8(kind); if (indexes) w.bytes(utf8(indexes[i]!)); return w.bytes(utf8(x)).done(); };
+      const x = twist(s, r), a = ask(`index JSON ${kind} ${x}`, 18, read(x));
       tally(typeof a === "number" ? "index JSON refused" : "index JSON");
-      same(`seed ${seed}: index JSON again`, utf8(s), (ask("index JSON again", 18, new W().u8(kind).bytes(utf8(s)).done()) as Uint8Array).slice(4));
-    }
+      const again = ask("index JSON again", 18, read(s)) as Uint8Array;
+      if (complete) same(`seed ${seed}: index JSON again`, utf8(s), again.slice(4));
+    });
   };
 
   const compact = (all = flag(0.4), migrations?: Json) => {
@@ -389,8 +394,25 @@ function history(r: Rng) {
     const block = r.pick([512, 16384]), ahead = r.pick([0, 1, 2000, 262_144]), groups = r.pick([64, 2]), located = flag(), known = flag(0.7), prune = flag(0.7) ? r.int(seq + 2) : null;
     const before = flag(0.4) ? r.int(seq + 1) : null, since = flag(0.4) ? r.int(seq * 10 + 1) : null, fold = flag();
     const alike = stores[0]!.chains.flat().join() === stores[1]!.chains.flat().join();
+    const asJson = flag(), split = flag(0.3), odd = r.next();
+    /** The spec as a host writes it. */
+    const mergeJson = (chains: string[][], others: { model: string; id: string }[][]) => {
+      const file = (f: string) => {
+        const m = JSON.parse(f), k = known ? range(f) : null;
+        const keys = k ? (split ? { minKey: k[0], maxKey: k[0], dedupMinKey: k[1], dedupMaxKey: k[1] } : { minKey: k[0], maxKey: k[1] }) : odd < 0.5 ? { maxKey: null } : {};
+        return { key: m.id, byteSize: m.byteSize, ...(located ? { footer: m.footer } : {}), ...keys };
+      };
+      return JSON.stringify({
+        inputs: chains.map((c) => c.map(file)), targetLevel: 2, schemaVersion: version, blockSize: block, maxSegmentBytes: target, readAheadBytes: ahead, maxSyncGroups: groups, idPrefix: prefix,
+        ...(prune !== null ? { pruneTombstones: true, tombstoneWatermark: prune } : odd < 0.5 ? { tombstoneWatermark: seq } : {}), deeperRanges: others.map(([minKey, maxKey]) => ({ minKey, maxKey })),
+        dedupBeforeSeq: before, dedupBeforeCreatedAtMs: since, compactBuiltinCrdts: fold, schema: schemaJson(), extra: 1,
+      });
+    };
+    if (asJson) tally("row merges from JSON");
     const x = must(interrupt ? "row merges, interrupted" : "row merges", 10, (s) => {
-      const w = putSchema(new W().u32(t)).u8(2).u32(block).u32(version).str(prefix).u64(target).u64(ahead).u32(groups).u32(hi - lo);
+      const others = [...s.chains.slice(0, lo), ...s.chains.slice(hi)].flat().map(range).filter((k) => !!k);
+      if (asJson) return new W().u32(t).u8(1).bytes(utf8(mergeJson(s.chains.slice(lo, hi), others))).u8(Number(interrupt));
+      const w = putSchema(new W().u32(t).u8(0)).u8(2).u32(block).u32(version).str(prefix).u64(target).u64(ahead).u32(groups).u32(hi - lo);
       for (const chain of s.chains.slice(lo, hi)) {
         w.u32(chain.length);
         for (const f of chain) {
@@ -400,7 +422,6 @@ function history(r: Rng) {
         }
       }
       w.u8(Number(prune !== null)); if (prune !== null) w.u64(prune);
-      const others = [...s.chains.slice(0, lo), ...s.chains.slice(hi)].flat().map(range).filter((k) => !!k);
       w.u32(others.length);
       for (const k of others) for (const x of k!) w.str(x.model).str(x.id);
       w.u8(Number(before !== null)); if (before !== null) w.u64(before);
@@ -448,6 +469,9 @@ function history(r: Rng) {
     const x = must("index steps", 11, (s) => putStore(s).u32(fan).u8(Number(force)).u64(target).u64(ahead).str(prefix).u8(Number(interrupt)));
     same(`seed ${seed}: a step is due`, x[0]!.u8(), x[1]!.u8());
     if (!x[0]!.left && !x[1]!.left) return;
+    const jobs = x.map((a) => a.text()), specs = x.map((a) => a.text());
+    both("job", jobs); both("merge spec", specs); jsonOf(4, specs); jsonOf(3, [JSON.stringify(schemaJson())], false);
+    jsonOf(5, jobs, base[0]!.levels === null, base.map((s) => s.index));
     tally(`index steps ${["to merge", "to reclaim", "forced"][x[0]!.u8()]}${interrupt ? ", interrupted" : ""}`); x[1]!.u8();
     const inputs = x.map((a) => Array.from({ length: a.u32() }, () => a.text()));
     same(`seed ${seed}: inputs of a step`, inputs[0]!.join(), inputs[1]!.join());
@@ -549,7 +573,7 @@ function history(r: Rng) {
   collect(); swap(); verify();
   tally("histories");
   const again = (s: Store) => { const w = putStore(s).str("again").str("again").u32(4096).u32(30); for (let i = 0; i < 30; i++) change(w, i < 15 ? "Issue" : "Team", `row-${i}`); return w; };
-  const one = (key: string) => putSchema(new W().u32(t)).u8(2).u32(512).u32(version).str("again").u64(1).u64(2000).u32(64).u32(1).u32(1).str(key).u8(0).u8(0).u8(0).u32(0).u8(0).u8(0).u8(1).u8(0);
+  const one = (key: string) => putSchema(new W().u32(t).u8(0)).u8(2).u32(512).u32(version).str("again").u64(1).u64(2000).u32(64).u32(1).u32(1).str(key).u8(0).u8(0).u8(0).u32(0).u8(0).u8(0).u8(1).u8(0);
   if (built) damage(r, t, stores, (s) => putStore(s).u8(1), again, one, share);
 }
 
@@ -632,7 +656,7 @@ if (process.argv.includes("--bench")) {
   const compaction = (stream: number) => input(segments, index).u64(0).u8(0).u8(0).str("c").u8(1).u8(stream).done();
   const whole = new In(rust.store(9, compaction(1)) as Uint8Array).text();
   kept.set("c", rust.objects.get("c")!);
-  const merge = new W().raw(schema.subarray(0, -4)).u8(1).u32(16384).u32(1).str("m").u64(16 << 20).u64(262_144).u32(64).u32(segments.length);
+  const merge = new W().raw(schema.subarray(0, 4)).u8(0).raw(schema.subarray(4, -4)).u8(1).u32(16384).u32(1).str("m").u64(16 << 20).u64(262_144).u32(64).u32(segments.length);
   for (const s of segments) { const m = JSON.parse(s); merge.u32(1).str(m.id).u8(1).u8(1).str("Issue").str(m.maxKey.id); }
   merge.u8(0).u32(0).u8(0).u8(0).u8(0).u8(0);
   const rows = JSON.parse(whole).rowCount.toLocaleString("en");

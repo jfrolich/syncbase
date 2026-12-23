@@ -133,18 +133,21 @@ impl ToJson for SegmentMeta {
     }
 }
 
+/// A list of two numbers.
+fn json_pair(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
+    p.enter_array()?
+    if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+    let first = p.read_u64()?
+    if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+    let last = p.read_u64()?
+    if p.next_elem_kind()?.is_some() { fail refuse(p, "two numbers") }
+    (first, last)
+}
+
 /// `[first, last]` by model.
 priv fn json_ranges(mut p: std.json.Pull) -> Vec<DocRange> fails { std.json.Bad } {
     let (map, inside) = (std.BTreeMap.new<str, (u64, u64)>(), false)
-    while json_key(mut p, mut inside)? is .Some(model) {
-        p.enter_array()?
-        if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
-        let first = p.read_u64()?
-        if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
-        let last = p.read_u64()?
-        if p.next_elem_kind()?.is_some() { fail refuse(p, "two numbers") }
-        map.insert(model, (first, last))
-    }
+    while json_key(mut p, mut inside)? is .Some(model) { map.insert(model, json_pair(mut p)?) }
     let out: Vec<DocRange> = []
     map.for_each { model, r => out.push(DocRange { model: model.clone(), first: r.0, last: r.1 }) }
     out

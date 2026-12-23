@@ -156,6 +156,12 @@ priv fn first_limit(interrupt: bool) -> u64 { if interrupt { 1 } else { std.u64.
 
 priv fn merge_rows(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     let transformer = syncbase.core.Transformer { id: r.word()? }
+    if r.flag()? {
+        let spec = syncbase.core.RowMergeSpec.from_json(r.blob()?)?
+        spec.options.transformer = transformer
+        run_row_merge(spec, r.flag()?, mut w)?
+        return
+    }
     let schema = read_schema(mut r)?
     let options = syncbase.core.SegmentOptions { level: r.byte()?, block_size: r.word()?.to_u64(), schema_version: r.word()?, transformer }
     let spec = syncbase.core.RowMergeSpec { inputs: [], options, id_prefix: r.text()?, max_segment_bytes: r.long()?, read_ahead_bytes: r.long()?, max_sync_groups: r.word()?.to_u64() }
@@ -177,8 +183,11 @@ priv fn merge_rows(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { s
     spec.dedup_before_seq = read_opt_long(mut r)?
     spec.dedup_before_ms = read_opt_long(mut r)?
     if r.flag()? { spec.fold_crdts = .Some(schema) }
-    let limit = first_limit(r.flag()?)
+    run_row_merge(spec, r.flag()?, mut w)?
+}
 
+priv fn run_row_merge(move spec: syncbase.core.RowMergeSpec, interrupt: bool, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let limit = first_limit(interrupt)
     let log = std.bytes.Bytes.new()
     loop {
         let job = syncbase.core.RowMergeJob.new(spec.clone())
@@ -188,11 +197,9 @@ priv fn merge_rows(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { s
         while !done && steps < limit {
             steps += 1
             match move job.step(std.mem.take(mut supplied))? {
-                .Need(requests) => for q in requests {
-                    put_str(mut log, q.object)
-                    log.push_u64_le(q.offset)
-                    log.push_u64_le(q.len)
-                    supplied.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?)
+                .Need(requests) => {
+                    put_json(mut log, requests)
+                    for q in requests { supplied.push(syncbase.core.ObjectStore.get_range(q.object, q.offset, q.len)?) }
                 }
                 .Output { bytes, meta } => {
                     syncbase.core.ObjectStore.put(meta.segment.id, bytes)?
@@ -203,9 +210,9 @@ priv fn merge_rows(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { s
                 .Done(_) => { done = true }
             }
         }
-        for n in [job.stats.rows_in, job.stats.rows_out, job.stats.pruned_tombstones, job.stats.expired_dedups, job.stats.segments_written] { log.push_u64_le(n) }
-        log.push_u32_le(job.io.rounds)
-        for n in [job.io.requests, job.io.bytes, job.io.peak_window_bytes, job.outputs] { log.push_u64_le(n) }
+        put_json(mut log, job.stats)
+        put_json(mut log, job.io)
+        log.push_u64_le(job.outputs)
         if done { break }
         if limit < std.u64.MAX { limit += 1 }
     }
@@ -257,8 +264,13 @@ priv fn index_job(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { sy
     // Whether a step is due shows without the files of the runs.
     w.push_byte(if syncbase.core.pick_run_job(s.index.runs, fan_in, force).is_some() { 1 } else { 0 })
     let .Some(job) = syncbase.core.pick_run_job(runs, fan_in, force) else { return }
-    let spec = job.merge_spec(runs, s.schema, prefix, target)
-    spec.read_ahead_bytes = ahead
+    let kept = job.to_json(runs)
+    syncbase.core.write_blob(mut w, kept)
+    let job = syncbase.core.RunJob.from_json(kept, runs)?
+    let made = job.merge_spec(runs, s.schema, prefix, target)
+    made.read_ahead_bytes = ahead
+    put_json(mut w, made)
+    let spec = syncbase.core.IndexMergeSpec.from_json(syncbase.core.to_json(made))?
     spec.transformer = s.transformer
     let outputs = run_index_merge(spec, interrupt)?
     w.push_byte(match job.kind { .Merge => 0, .Reclaim => 1, .Force => 2 })
@@ -471,6 +483,12 @@ priv fn index_json(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { s
     match r.byte()? {
         0 => put_json(mut w, syncbase.core.ServerIndex.from_json(r.blob()?)?)
         1 => put_json(mut w, syncbase.core.IndexLevels.from_json(r.blob()?)?)
+        3 => put_json(mut w, syncbase.core.SchemaDescriptor.from_json(r.blob()?)?)
+        4 => put_json(mut w, syncbase.core.IndexMergeSpec.from_json(r.blob()?)?)
+        5 => {
+            let runs = syncbase.core.ServerIndex.from_json(r.blob()?)?.runs.clone()
+            syncbase.core.write_blob(mut w, syncbase.core.RunJob.from_json(r.blob()?, runs)?.to_json(runs))
+        }
         _ => put_json(mut w, syncbase.core.IndexUpdate.from_json(r.blob()?)?)
     }
 }

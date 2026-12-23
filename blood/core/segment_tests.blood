@@ -190,3 +190,31 @@ test "bounded LZ4 overlaps and hostile lengths" {
     let s = Input { data: b"\xff\xff\xff\xff" }
     assert (try s.blob()).is_err()
 }
+
+test "a row merge takes exactly the ranges it asked for, and is over after a failure" {
+    provide { BlockHost.None, CrdtHost.None } {
+        let w = SegmentWriter.new("a")
+        w.push(RowKey { model: "M", id: "x" }, Packed.encode(RowState { updated: 1 }), .None)?
+        let file = w.finish()?
+        let loc = file.meta.footer
+        let footer = copy_bytes(file.bytes.view_range(loc.offset, loc.offset + loc.len.to_u64()))
+        let spec = RowMergeSpec { inputs: [[RowMergeFile { object: "a", byte_size: file.bytes.len(), footer: .Some(loc) }]], id_prefix: "m", max_segment_bytes: 1000 }
+        for wrong in 0..3 {
+            let job = RowMergeJob.new(spec.clone())
+            let first = job.step([])?
+            assert first is .Need(_)
+            let bad: Vec<Vec<u8>> = match wrong { 0 => [], 1 => [copy_bytes(footer.view_range(1, footer.len()))], _ => [footer.clone(), footer.clone()] }
+            let failed: Option<RowMergeStep> = try job.step(bad)
+            assert failed.is_none()
+            let again: Option<RowMergeStep> = try job.step([footer.clone()])
+            assert again.is_none()
+        }
+        // Windows are taken apart by the offsets of the footer.
+        let f = file.footer
+        assert (try f.check_layout(loc.offset)).is_ok()
+        f.blocks[0].offset = 7
+        assert (try f.check_layout(loc.offset)).is_err()
+        f.blocks[0].offset = std.u64.MAX
+        assert (try f.check_layout(loc.offset)).is_err()
+    }
+}

@@ -117,6 +117,18 @@ pub fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
             match r.read_u8()? {
                 0 => put_json(w, &json::<ServerIndex>(r)?),
                 1 => put_json(w, &json::<IndexLevels>(r)?),
+                3 => put_json(w, &json::<SchemaDescriptor>(r)?),
+                4 => put_json(w, &json::<IndexMergeSpec>(r)?),
+                5 => {
+                    // Blood finds the inputs of a job in the runs it was picked from.
+                    let runs = json::<ServerIndex>(r)?.runs;
+                    let job: syncbase_core::index::RunJob = json(r)?;
+                    let known = |at: usize| runs.get(at..at + job.inputs.len()).is_some_and(|x| x.iter().zip(&job.inputs).all(|(a, b)| a.id == b.id));
+                    if job.inputs.is_empty() || !runs.iter().position(|x| x.id == job.inputs[0].id).is_some_and(known) {
+                        return Err(Error::Serialization("inputs".into()));
+                    }
+                    put_json(w, &syncbase_core::index::RunJob { inputs: job.inputs.iter().map(|x| runs.iter().find(|r| r.id == x.id).unwrap().clone()).collect(), ..job });
+                }
                 _ => put_json(w, &json::<IndexUpdate>(r)?),
             }
             Ok(())
@@ -209,6 +221,10 @@ fn first_limit(interrupt: bool) -> u64 {
 
 fn merge_rows(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let t = transformer(r.read_u32()?);
+    if r.read_bool()? {
+        let spec = json(r)?;
+        return run_row_merge(spec, &t, r.read_bool()?, w);
+    }
     let schema = read_schema(r)?;
     let (target_level, block, schema_version, id_prefix) = (r.read_u8()?, r.read_u32()?, r.read_u32()?, r.read_str()?);
     let (max_segment_bytes, read_ahead_bytes, max_sync_groups) = (r.read_u64()?, r.read_u64()?, r.read_u32()? as usize);
@@ -227,12 +243,17 @@ fn merge_rows(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let deeper_ranges = (0..r.read_u32()?).map(|_| Ok(KeyRange { min_key: RowKey::decode(r)?, max_key: RowKey::decode(r)? })).collect::<Result<_>>()?;
     let (dedup_before_seq, dedup_before_created_at_ms) = (opt(r, |r| r.read_u64())?, opt(r, |r| r.read_u64())?);
     let compact_builtin_crdts = r.read_bool()?;
-    let mut limit = first_limit(r.read_bool()?);
-    let mut spec = RowMergeSpec {
+    let interrupt = r.read_bool()?;
+    let spec = RowMergeSpec {
         inputs, target_level, schema_version, block_size: Some(block as usize), max_segment_bytes, read_ahead_bytes, max_sync_groups, id_prefix,
         start_output_num: 0, tombstone_watermark: watermark.unwrap_or(0), prune_tombstones: watermark.is_some(), deeper_ranges, dedup_before_seq,
         dedup_before_created_at_ms, compact_builtin_crdts, schema: Some(schema), resume_after_key: None,
     };
+    run_row_merge(spec, &t, interrupt, w)
+}
+
+fn run_row_merge(mut spec: RowMergeSpec, t: &BlockTransformerRef, interrupt: bool, w: &mut BinWriter) -> Result<()> {
+    let mut limit = first_limit(interrupt);
     let mut log = BinWriter::new();
     loop {
         let mut job = RowMergeJob::new(spec.clone())?.with_block_transformer(t.clone());
@@ -240,13 +261,13 @@ fn merge_rows(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         while !done && steps < limit {
             steps += 1;
             match job.step(std::mem::take(&mut supplied))? {
-                RowMergeStep::Need(requests) => for q in requests {
-                    log.write_str(&q.key);
-                    log.write_u64(q.offset);
-                    log.write_u64(q.len);
-                    let bytes = S.get_range(&q.key, q.offset, q.len as usize)?;
-                    supplied.push((q, bytes));
-                },
+                RowMergeStep::Need(requests) => {
+                    put_json(&mut log, &requests);
+                    for q in requests {
+                        let bytes = S.get_range(&q.key, q.offset, q.len as usize)?;
+                        supplied.push((q, bytes));
+                    }
+                }
                 RowMergeStep::Output(bytes, meta) => {
                     S.put(&meta.id, bytes)?;
                     put_json(w, &meta);
@@ -256,10 +277,9 @@ fn merge_rows(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
                 RowMergeStep::Done(_) => done = true,
             }
         }
-        let (a, io) = (job.stats(), job.io());
-        [a.rows_in, a.rows_out, a.pruned_tombstones, a.expired_dedups, a.segments_written].iter().for_each(|n| log.write_u64(*n));
-        log.write_u32(io.rounds);
-        [io.requests, io.bytes, io.peak_window_bytes, job.next_output_num() as u64].iter().for_each(|n| log.write_u64(*n));
+        put_json(&mut log, &job.stats());
+        put_json(&mut log, &job.io());
+        log.write_u64(job.next_output_num() as u64);
         if done { break }
         limit = limit.saturating_add(1);
     }
@@ -308,6 +328,8 @@ fn index_job(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let Some(job) = pick_index_job(&s.index, s.levels.as_ref(), &opts)? else { return Ok(()) };
     assert_eq!(Some(&job), pick_run_job(&s.runs()?, opts.fan_in, opts.force).as_ref());
     let spec = job_merge_spec(&job, &s.runs()?, &s.schema, &prefix, opts.max_file_bytes, Some(ahead));
+    put_json(w, &job);
+    put_json(w, &spec);
     let outputs = run_index_merge(spec, &s.t, interrupt)?;
     w.write_u8(job.kind as u8);
     w.write_u32(job.inputs.len() as u32);
