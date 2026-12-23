@@ -1,6 +1,6 @@
 /// Why a query was refused, in the words of Rust's errors. The query paths answer only the
 /// kind of an error; its text is worked out here afterwards, from the query.
-namespace syncbase.wasm
+namespace syncbase.wasm_text
 
 priv struct Refusal { text: str }
 
@@ -8,7 +8,7 @@ priv fn invalid(text: str) -> Refusal { Refusal { text: "invalid query: $text" }
 priv fn over(text: str) -> Refusal { Refusal { text: "query limit exceeded: $text" } }
 
 /// What is wrong with `q`, for which a query of this kind failed with `e`.
-fn query_refusal(q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, schema: syncbase.core.SchemaDescriptor, limits: syncbase.core.QueryLimits, e: syncbase.core.QueryError) -> str {
+pub fn query_refusal(q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, schema: syncbase.core.SchemaDescriptor, limits: syncbase.core.QueryLimits, e: syncbase.core.QueryError) -> str {
     try { explain_refusal(q, kind, schema, limits, e)? } catch { Refusal { text } => text }
 }
 

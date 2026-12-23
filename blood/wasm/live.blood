@@ -5,7 +5,7 @@ namespace syncbase.wasm
 /// here knows only that they failed, so the binding words the reasons.
 priv fn live_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.StepClock }
-    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    fails { Refused, syncbase.core.Error } {
     if op == 188 {
         put_text(fresh_result(mut s, arg(mut r)?)?)
         return
@@ -137,7 +137,10 @@ priv fn reword(mut s: Engine, req: syncbase.core.SubscribeRequest, mut x: syncba
         syncbase.core.QueryError.Invalid => { x.error = .Some(refused_query(s.e, req.spec, kind, .Invalid).text) }
         syncbase.core.QueryError.Limit => { x.error = .Some(refused_query(s.e, req.spec, kind, .Limit).text) }
         syncbase.core.QueryError.UnknownModel => { x.error = .Some(refused_query(s.e, req.spec, kind, .UnknownModel).text) }
-        _ => {}
+        // The query cannot be read again now, so its first text stays.
+        syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform
+        | syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage
+        | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => { x.error = .Some(old) }
     }
 }
 

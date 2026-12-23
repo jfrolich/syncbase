@@ -25,11 +25,11 @@ priv fn refused_scan(e: syncbase.core.SyncbaseEngine, model: str) -> Refused {
 }
 
 priv fn refused_query(e: syncbase.core.SyncbaseEngine, q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, why: syncbase.core.QueryError) -> Refused {
-    Refused { text: query_refusal(q, kind, e.schema, syncbase.core.QueryLimits {}, why) }
+    Refused { text: syncbase.wasm_text.query_refusal(q, kind, e.schema, syncbase.core.QueryLimits {}, why) }
 }
 
 priv fn read_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
-    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     if op == 144 {
         let model = arg_text(mut r)?
         put_opt_bytes(encoded(s.e.confirmed_view().get(model, arg_text(mut r)?, mut s.caches)?))

@@ -277,7 +277,7 @@ priv fn ingest_step(mut s: Engine, budget_ms: f64, most: u64)
 /// `binding.js`.
 priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.StepClock }
-    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     match op {
         100 => put_json(s.e.stored_manifest())
         101 => put_json(s.e.stored_object_keys())

@@ -5,7 +5,7 @@
 ///
 /// Values go through JS on that path, so here too: every number is a JS number, an object
 /// lists its integer keys first, and a `Json` value is parsed and written again.
-namespace syncbase.wasm
+namespace syncbase.wasm_text
 
 priv struct Body {
     w: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -176,7 +176,9 @@ priv fn js_order(move indexes: Vec<(u32, u64)>, n: u64) -> Vec<u64> {
 /// What `JSON.parse` answers. Strings are UTF-8 in which a surrogate may stand alone.
 priv enum JsJson { Null, Bool(bool), Number(f64), Text(Vec<u8>), Array(Vec<JsJson>), Object(Vec<(Vec<u8>, JsJson)>) }
 
+@derive(Copy)
 priv struct JsReader { s: [u8], at: u64 = 0 }
+@derive(Copy)
 priv struct NotJson {}
 
 /// Deepest nesting read; deeper text stays a string.
@@ -505,7 +507,7 @@ priv fn new_body(wire: bool) -> Body {
     b
 }
 
-priv fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
+pub fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
     let b = new_body(wire)
     b.object(3 + (if q.total.is_some() { 1u64 } else { 0 }) + (if q.next_cursor.is_some() { 1u64 } else { 0 }))
     b.name("hits")
@@ -525,7 +527,7 @@ priv fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> s
     move b.w
 }
 
-priv fn aggregate_body(a: syncbase.core.AggregateResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
+pub fn aggregate_body(a: syncbase.core.AggregateResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
     let b = new_body(wire)
     b.object(4)
     b.name("groups")
