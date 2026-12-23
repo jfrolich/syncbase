@@ -62,9 +62,17 @@ fn Supply.get(s: Supply, w: Want) -> Option<[u8]> {
 
 const NO_PIN: u64 = std.u64.MAX
 
-struct ExecFile { meta: IndexFileMeta, object: str, name: str, footer: u64 = NO_PIN, seen: bool = false, counted: bool = false }
+struct ExecFile { id: str, min_key: PostingKey, max_key: PostingKey, docs: Option<DocRange> = .None, byte_size: u64, loc: FooterLoc, object: str, name: str, footer: u64 = NO_PIN, seen: bool = false, counted: bool = false }
+
+fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
+    let object = index_object_key(f.id)
+    let out = ExecFile { id: f.id.clone(), min_key: f.min_key.clone(), max_key: f.max_key.clone(), byte_size: f.byte_size, loc: f.footer, name: cache.name(object), object }
+    for r in f.doc_ranges { if r.model == model { out.docs = .Some(r.clone()); break } }
+    out
+}
+
 /// `number` is what the cache of data blocks calls the segment.
-struct ExecSegment { meta: SegmentMeta, name: str, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, name: str, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
 
 /// Where a row is.
 @derive(Copy)
@@ -142,7 +150,7 @@ fn ExecIo.ask(mut io: ExecIo) -> Vec<BlockRequest> {
             .DataBlock => { io.stats.data_blocks += 1; io.stats.data_block_bytes += w.len }
         }
         let of_index = w.kind is .IndexFooter | .IndexBlock
-        let object = if of_index { io.files[w.at].object.clone() } else { io.segments[w.at].meta.id.clone() }
+        let object = if of_index { io.files[w.at].object.clone() } else { io.segments[w.at].id.clone() }
         let seen = if of_index { io.files[w.at].seen } else { io.segments[w.at].seen }
         if !seen { io.stats.objects += 1 }
         if of_index { io.files[w.at].seen = true } else { io.segments[w.at].seen = true }
@@ -168,7 +176,7 @@ fn ExecIo.index_footers(mut io: ExecIo, s: Supply, mut c: ReadCaches) -> bool ne
             io.files[i].counted = true
             continue
         }
-        let loc = io.files[i].meta.footer
+        let loc = io.files[i].loc
         let w = Want { kind: .IndexFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
         let given = s.get(w)
         let pin: Option<u64> = if io.cache.footers { c.footers.index.take_pin(io.files[i].name) } else { .None }
@@ -184,7 +192,7 @@ fn ExecIo.index_footers(mut io: ExecIo, s: Supply, mut c: ReadCaches) -> bool ne
             let name: Option<str> = if io.cache.footers { .Some(io.files[i].name.clone()) } else { .None }
             io.files[i].footer = keep(mut c.footers.index, name, f, 0, std.u64.MAX)
         } else {
-            loc.check_index(io.files[i].meta.byte_size)?
+            loc.check_index(io.files[i].byte_size)?
             io.want(w)
             complete = false
         }
@@ -195,7 +203,7 @@ fn ExecIo.index_footers(mut io: ExecIo, s: Supply, mut c: ReadCaches) -> bool ne
 /// Pin the footer of a segment; false if it has to be read first.
 fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
     if io.segments[i].footer != NO_PIN { return true }
-    let loc = io.segments[i].meta.footer
+    let loc = io.segments[i].loc
     let w = Want { kind: .SegmentFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
     let given = s.get(w)
     let pin: Option<u64> = if io.cache.footers { c.footers.segments.take_pin(io.segments[i].name) } else { .None }
@@ -203,12 +211,12 @@ fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -
         if given.is_none() { io.stats.footer_cache_hits += 1 }
         io.segments[i].footer = slot
     } else if given is .Some(bytes) {
-        let f = SegmentFooter.read(bytes, loc, io.segments[i].meta.id, io.transformer)?
+        let f = SegmentFooter.read(bytes, loc, io.segments[i].id, io.transformer)?
         let name: Option<str> = if io.cache.footers { .Some(io.segments[i].name.clone()) } else { .None }
         let weight = f.weight()
         io.segments[i].footer = keep(mut c.footers.segments, name, f, weight, std.u64.MAX)
     } else {
-        let size = io.segments[i].meta.byte_size
+        let size = io.segments[i].byte_size
         if size < TRAILER_BYTES || loc.offset < 8 || loc.offset > size - TRAILER_BYTES || w.len > size - TRAILER_BYTES - loc.offset { fail Error.Corrupt }
         io.want(w)
         return false
@@ -260,7 +268,7 @@ fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCache
         io.want(w)
         return .None
     }
-    let block = footer.read_block(b, bytes, io.segments[i].meta.id, io.transformer)?
+    let block = footer.read_block(b, bytes, io.segments[i].id, io.transformer)?
     let slot = if io.cache.blocks { c.blocks.data.insert_pinned(io.segments[i].number, b, block) } else { c.blocks.data.add_pinned(block) }
     let _ = io.data_blocks.insert(key, slot)
     .Some(slot)
@@ -272,7 +280,7 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
     let joined: Option<StoredRow> = .None
     let ready = true
     for i in 0..io.segments.len() {
-        if !io.segments[i].meta.may_hold(key) { continue }
+        if !lies_between(io.segments[i].min_key, io.segments[i].max_key, key) { continue }
         if !io.segment_footer(i, s, mut c)? {
             ready = false
             continue

@@ -25,9 +25,12 @@ pub fn ordered_segments(m: Manifest) -> Vec<u64> {
 }
 
 /// Whether the keys the manifest gives for a segment allow it to hold `key`.
-fn SegmentMeta.may_hold(s: SegmentMeta, key: RowKey) -> bool {
-    if s.min_key is .Some(lo) && key < lo { return false }
-    if s.max_key is .Some(hi) && key > hi { return false }
+fn SegmentMeta.may_hold(s: SegmentMeta, key: RowKey) -> bool { lies_between(s.min_key, s.max_key, key) }
+
+/// Whether `key` lies between these keys, of which none is known of an empty segment.
+fn lies_between(lo: Option<RowKey>, hi: Option<RowKey>, key: RowKey) -> bool {
+    if lo is .Some(k) && key < k { return false }
+    if hi is .Some(k) && key > k { return false }
     true
 }
 

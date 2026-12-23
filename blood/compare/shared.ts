@@ -140,6 +140,12 @@ class Engine {
     const h = this.callRaw("sb_bench_open", [op], [data]); // 64 bits, more than a number holds
     return { run: () => Number(this.e.sb_bench_run!(h)), close: () => this.e.sb_bench_close!(h) };
   }
+  /** A view and calls to time; `run` makes some of them. */
+  view(data: Uint8Array) {
+    const h = this.callRaw("sb_view_open", [], [data]);
+    if (!h) throw new Error(`${this.name}: bad view`);
+    return { run: (from: number, to: number) => Number(this.e.sb_view_run!(h, from, to)) };
+  }
   get memory() { return this.e.memory.buffer.byteLength; }
 }
 

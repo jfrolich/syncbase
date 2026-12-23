@@ -190,3 +190,59 @@ priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>,
 }
 
 priv fn read_opt_text(mut r: syncbase.core.Input) -> Option<str> fails { syncbase.core.Error } { if r.flag()? { .Some(r.text()?) } else { .None } }
+
+/// A view with calls to time: 0 a query as a frame, 1 a count, 2 an index scan as a frame, 3 a point read.
+priv struct TimedCall { code: u8, a: str, b: str }
+priv struct QueryBench { schema: syncbase.core.SchemaDescriptor, manifest: syncbase.core.Manifest, active: syncbase.core.MemLayer, masks: syncbase.core.TailMasks, caches: syncbase.core.ReadCaches, calls: Vec<TimedCall> }
+
+@export("sb_view_open")
+pub fn sb_view_open(data: [u8]) -> u64 {
+    provide { ObjectCalls, Host, JsBlockHost } {
+        provide { JsObjectHost, syncbase.core.ObjectStore.Content } {
+            let r = syncbase.core.Input.new(data)
+            let b: Option<QueryBench> = try QueryBench.load(mut r)
+            return if b is .Some(b) { std.hot.box_new<QueryBench>(move b) } else { 0 }
+        }
+    }
+}
+
+priv fn QueryBench.load(mut r: syncbase.core.Input) -> QueryBench needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let (schema, manifest) = (syncbase.core.SchemaDescriptor.from_json(r.blob()?)?, syncbase.core.Manifest.from_json(r.blob()?)?)
+    let active = read_layer(mut r, schema)?
+    let caches = syncbase.core.ReadCaches.new()
+    let masks = read_masks(active, .None, manifest, syncbase.core.Transformer {}, schema, mut caches)?
+    let calls: Vec<TimedCall> = []
+    let n = r.word()?
+    for _ in 0..n { calls.push(TimedCall { code: r.byte()?, a: r.text()?, b: r.text()? }) }
+    QueryBench { schema, manifest, active, masks, caches, calls }
+}
+
+/// Makes the calls `from..to`; answers a number that depends on what they answer.
+@export("sb_view_run")
+pub fn sb_view_run(h: u64, from: u32, to: u32) -> i64 {
+    provide { ObjectCalls, Host, JsBlockHost } {
+        provide { JsObjectHost, syncbase.core.ObjectStore.Content } {
+            let b = std.hot.box_take<QueryBench>(h)
+            let n: i64 = 0
+            for i in from.to_u64()..to.to_u64() {
+                let x: Option<i64> = try b.call(i)
+                n += x ?? -1_000_000_000
+            }
+            std.hot.box_put(h, move b)
+            return n
+        }
+    }
+}
+
+priv fn QueryBench.call(mut b: QueryBench, i: u64) -> i64 needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    let v = syncbase.core.ReadView {
+        schema: b.schema, manifest: b.manifest, transformer: syncbase.core.Transformer {}, memtable: syncbase.core.MemStack.new(.None, b.active), overlays: [],
+        masked_frozen: .None, masked_active: .Some(b.masks)
+    }
+    match b.calls[i].code {
+        0 => v.query(syncbase.core.QuerySpec.from_json(b.calls[i].a)?, .None, mut b.caches)?.to_frame().len().to_i64()
+        1 => v.count_query(syncbase.core.QuerySpec.from_json(b.calls[i].a)?, .None, mut b.caches)?.to_i64()
+        2 => v.scan_index_frame("Issue", b.calls[i].a, b.calls[i].b, .None, mut b.caches)?.len().to_i64()
+        _ => if v.get("Issue", b.calls[i].a, mut b.caches)? is .Some(p) { p.bytes.len().to_i64() } else { 0 }
+    }
+}

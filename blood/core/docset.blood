@@ -147,9 +147,13 @@ priv fn remove_at<T: std.Copy>(mut xs: Vec<T>, i: u64) { assert (try xs.remove_c
 priv fn DocContainer.insert(mut c: DocContainer, v: u16) -> bool {
     match c.kind {
         .Array => {
-            let i = c.values.view_of().partition_point { x => x < v }
-            if i < c.values.len() && c.values[i] == v { return false }
-            insert_at(mut c.values, i, v)
+            let n = c.values.len()
+            // Ids mostly arrive in ascending order.
+            if n > 0 && c.values[n - 1] < v { c.values.push(v) } else {
+                let i = c.values.view_of().partition_point { x => x < v }
+                if i < n && c.values[i] == v { return false }
+                insert_at(mut c.values, i, v)
+            }
             if c.values.len() > ARRAY_LIMIT { c = DocContainer.from_values(std.mem.take(mut c.values)) }
         }
         .Bitmap => {
@@ -256,13 +260,16 @@ priv fn common_runs(a: Vec<DocRun>, b: Vec<DocRun>) -> Vec<DocRun> {
 
 /// The values of `a` that `b` holds, or with `keep` false, those it does not.
 priv fn DocContainer.filter(a: DocContainer, b: DocContainer, keep: bool) -> DocContainer {
-    let out: Vec<u16> = []
+    let out = Vec.with_capacity<u16>(a.values.len())
     if b.kind is .Array {
         let j: u64 = 0
         for v in a.values {
             while j < b.values.len() && b.values[j] < v { j += 1 }
             if (j < b.values.len() && b.values[j] == v) == keep { out.push(v) }
         }
+    } else if b.kind is .Bitmap {
+        let want: u64 = if keep { 1 } else { 0 }
+        for v in a.values { if (b.words[(v >> 6).to_u64()] >> (v & 63).to_u64()) & 1 == want { out.push(v) } }
     } else {
         for v in a.values { if b.contains(v) == keep { out.push(v) } }
     }

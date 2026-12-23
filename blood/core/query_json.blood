@@ -71,21 +71,50 @@ priv fn Json.opt_value(j: Json, name: str) -> Option<Value> fails { Error } {
     if v.is_absent() { .None } else { .Some(v.tagged_value()?) }
 }
 
-priv fn Json.value_list(j: Json) -> Vec<Value> fails { Error } { [v.tagged_value()? for v in j.array()?] }
+/// `Json.member` where it is, for one that nests.
+priv fn Json.lend(j: Json, name: str) -> Option<view Json> fails { Error } {
+    let .Object(entries) = j else { fail .Corrupt }
+    let at: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].0 != name { continue }
+        if at.is_some() { fail .Corrupt }
+        at = .Some(i)
+    }
+    let i = at?
+    .Some(entries[i].1)
+}
+
+priv fn Json.value_list(j: Json, name: str) -> Vec<Value> fails { Error } {
+    if j.lend(name)? is .Some(x) && x is .Array(items) { return [v.tagged_value()? for v in items] }
+    fail .Corrupt
+}
+
+priv fn Json.clause_list(j: Json) -> Vec<FilterExpr> fails { Error } {
+    if j.lend("clauses")? is .Some(x) && x is .Array(items) { return [FilterExpr.of(c)? for c in items] }
+    fail .Corrupt
+}
+
+priv fn Json.one_value(j: Json) -> Value fails { Error } {
+    let .Some(x) = j.lend("value")? else { fail .Corrupt }
+    x.tagged_value()?
+}
 
 /// `j` must nest at most as deep as `Json.parse` allows.
 pub fn FilterExpr.of(j: Json) -> FilterExpr fails { Error } {
     let t = j.string_field("type")?
     if t == "all" { return .All }
-    if t == "and" { return .And { clauses: [FilterExpr.of(c)? for c in j.member("clauses")?.array()?] } }
-    if t == "or" { return .Or { clauses: [FilterExpr.of(c)? for c in j.member("clauses")?.array()?] } }
-    if t == "not" { return .Not { clause: FilterExpr.of(j.member("clause")?)? } }
+    if t == "and" { return .And { clauses: j.clause_list()? } }
+    if t == "or" { return .Or { clauses: j.clause_list()? } }
+    if t == "not" {
+        let .Some(x) = j.lend("clause")? else { fail .Corrupt }
+        return .Not { clause: FilterExpr.of(x)? }
+    }
     if t == "text" { return .Text { field: j.opt_text("field")?, query: j.string_field("query")?, prefix: j.flag_or_false("prefix")? } }
     let field = j.string_field("field")?
-    if t == "eq" { return .Eq { field, value: j.member("value")?.tagged_value()? } }
-    if t == "ne" { return .Ne { field, value: j.member("value")?.tagged_value()? } }
-    if t == "in" { return .In { field, values: j.member("values")?.value_list()? } }
-    if t == "notIn" { return .NotIn { field, values: j.member("values")?.value_list()? } }
+    if t == "eq" { return .Eq { field, value: j.one_value()? } }
+    if t == "ne" { return .Ne { field, value: j.one_value()? } }
+    if t == "in" { return .In { field, values: j.value_list("values")? } }
+    if t == "notIn" { return .NotIn { field, values: j.value_list("values")? } }
     if t == "range" { return .Range { field, gt: j.opt_value("gt")?, gte: j.opt_value("gte")?, lt: j.opt_value("lt")?, lte: j.opt_value("lte")? } }
     if t == "exists" { return .Exists { field } }
     if t == "prefix" { return .Prefix { field, prefix: j.string_field("prefix")? } }
@@ -196,7 +225,7 @@ impl ToJson for ScoreStats {
 pub fn QueryCursor.of(j: Json) -> QueryCursor fails { Error } {
     let out = QueryCursor {
         version: j.member("version")?.word()?, model: j.string_field("model")?, binding_hash: j.string_field("bindingHash")?,
-        sort_values: j.member("sortValues")?.value_list()?, last_id: j.string_field("lastId")?
+        sort_values: j.value_list("sortValues")?, last_id: j.string_field("lastId")?
     }
     let stats = j.member("scoreStats")?
     if !stats.is_absent() { out.score_stats = .Some(ScoreStats.of(stats)?) }
@@ -295,8 +324,7 @@ pub fn QuerySpec.from_json(data: [u8]) -> QuerySpec fails { Error } {
         model: j.string_field("model")?, distinct_by: j.opt_text("distinctBy")?, sort: sort_fields(j.member("sort")?)?,
         limit: j.opt_count("limit")?, offset: j.opt_count("offset")?, include_total: j.flag_or_false("includeTotal")?
     }
-    let filter = j.member("filter")?
-    if !filter.is_absent() { out.filter = .Some(FilterExpr.of(filter)?) }
+    if j.lend("filter")? is .Some(f) && !f.is_absent() { out.filter = .Some(FilterExpr.of(f)?) }
     let after = j.member("after")?
     if !after.is_absent() { out.after = .Some(QueryCursor.of(after)?) }
     let select = j.member("select")?
