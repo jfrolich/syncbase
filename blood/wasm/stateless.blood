@@ -1,0 +1,295 @@
+/// Exports without a state: segments by the byte, tokens, CRDTs, sync groups and migrations.
+namespace syncbase.wasm
+
+priv const SEGMENT_VERSION: u32 = 8
+
+/// A row as JS gives it to builders of segments, with its document if it has one.
+priv struct RowArg { key: syncbase.core.RowKey, row: syncbase.core.RowState, doc: Option<u64> }
+
+priv fn json_id(j: syncbase.core.Json) -> Option<u64> fails { syncbase.core.Error } { if j.is_absent() { .None } else { .Some(j.unsigned()?) } }
+priv fn json_key_of(j: syncbase.core.Json) -> syncbase.core.RowKey fails { syncbase.core.Error } { syncbase.core.RowKey { model: j.string_field("model")?, id: j.string_field("id")? } }
+
+/// `[RowKey, RowState]` or `[RowKey, RowState, docId | null]`, any number of them.
+priv fn row_args(data: [u8], needs_doc: bool) -> Vec<RowArg> fails { syncbase.core.Error } {
+    let out: Vec<RowArg> = []
+    for item in syncbase.core.Json.parse(data)?.array()? {
+        let .Array(x) = item else { fail .Corrupt }
+        if x.len() != 3 && (needs_doc || x.len() != 2) { fail .Corrupt }
+        out.push(RowArg { key: json_key_of(x[0])?, row: syncbase.core.RowState.of(x[1])?, doc: if x.len() == 3 { json_id(x[2])? } else { .None } })
+    }
+    out
+}
+
+/// Schema JSON, rows JSON, segment id, level, block size, schema version.
+priv fn build_segment(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    let _ = schema_arg(arg(mut r)?)?
+    let rows = row_args(arg(mut r)?, false) catch { _ => fail bad_json("") }
+    let id = arg_text(mut r)?
+    let options = syncbase.core.SegmentOptions { level: r.byte()? }
+    if arg_opt_u32(mut r)? is .Some(n) { options.block_size = n }
+    options.schema_version = r.word()?
+    // Of rows with one key the last counts, and the last document given for it.
+    rows.sort_by { a, b => a.key.cmp(b.key) }
+    provide { syncbase.core.BlockHost.None } { put_bytes(write_rows(id, options, rows)?) }
+}
+
+priv fn write_rows(id: str, options: syncbase.core.SegmentOptions, rows: Vec<RowArg>) -> Vec<u8> needs { syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    let w = syncbase.core.SegmentWriter.new(id, options)
+    let doc: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].doc.is_some() { doc = rows[i].doc }
+        if i + 1 < rows.len() && rows[i + 1].key == rows[i].key { continue }
+        w.push(rows[i].key, syncbase.core.Packed.encode(rows[i].row), doc) catch {
+            syncbase.core.StoreError.Invalid => fail Refused { text: "corrupt segment: a row does not fit a segment" }
+            e => fail e
+        }
+        doc = .None
+    }
+    w.finish()?.bytes
+}
+
+priv fn hex(x: u32) -> str {
+    let s: str = "0x"
+    s.push_hex_u64(x.to_u64(), 1)
+    s
+}
+
+priv fn check_crc(data: [u8], want: u32) fails { Refused } {
+    let got = std.hash.crc32(data)
+    if got != want { fail Refused { text: "checksum mismatch: expected ${hex(want)}, got ${hex(got)}" } }
+}
+
+priv fn check_version(v: u32) fails { Refused } {
+    if v == SEGMENT_VERSION { return }
+    if v < SEGMENT_VERSION { fail Refused { text: "corrupt segment: segment format v$v is no longer read: this build reads v8 segments only; rewrite the store with a build that reads v$v (a forced compaction writes v8)" } }
+    fail Refused { text: "corrupt segment: unsupported segment format v$v (newest known v8)" }
+}
+
+priv fn segment_trailer(data: [u8]) needs { Js } fails { Refused, syncbase.core.Error } {
+    if data.len() != 32 { fail Refused { text: "corrupt segment: invalid trailer length: expected 32, got ${data.len()}" } }
+    if std.bytes.cmp(data[24..], "SBSEG001") != .Equal { fail Refused { text: "corrupt segment: invalid trailer magic" } }
+    let r = syncbase.core.Input.new(data)
+    let (offset, len, crc) = (r.long()?, r.word()?, r.word()?)
+    check_version(r.word()?)?
+    let version = std.num.max(r.word()?, 1)
+    put_text("{\"footerOffset\":$offset,\"footerLen\":$len,\"footerCrc32\":$crc,\"schemaVersion\":$version}")
+}
+
+/// As Rust's `SegmentFooter` serializes.
+priv fn footer_json(f: syncbase.core.SegmentFooter) -> std.bytes.Bytes fails { syncbase.core.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", SEGMENT_VERSION.to_u64())
+    w.field_u64("min_seq", f.min_seq)
+    w.field_u64("max_seq", f.max_seq)
+    w.field_u64("row_count", f.row_count)
+    w.key("data_blocks")
+    w.begin_array()
+    for b in f.blocks {
+        w.begin_object()
+        syncbase.core.put_field(mut w, "min_key", b.first)
+        syncbase.core.put_field(mut w, "max_key", b.last)
+        w.field_u64("offset", b.offset)
+        w.field_u64("len", b.size.to_u64())
+        w.field_u64("crc32", b.crc.to_u64())
+        w.field_u64("row_count", b.rows.to_u64())
+        w.field_bool("compressed", b.compressed)
+        w.end_object()
+    }
+    w.end_array()
+    syncbase.core.put_field(mut w, "sync_groups", f.sync_groups)
+    w.field_u64("schema_version", f.schema_version.to_u64())
+    if f.bloom is .Some(b) {
+        let raw = std.bytes.Bytes.new()
+        b.encode(mut raw)
+        let r = syncbase.core.Input.new(raw)
+        w.key("key_bloom")
+        w.begin_object()
+        w.field_u64("seed", r.long()?)
+        w.key("lanes")
+        w.begin_array()
+        for _ in 0..r.word()?.to_u64() * 8 { w.u64(r.word()?.to_u64()) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.finish_bytes()
+}
+
+priv fn segment_footer_bytes(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let crc = r.word()?
+    let data = arg(mut r)?
+    check_crc(data, crc)?
+    put_text_bytes(footer_json(syncbase.core.SegmentFooter.decode(data)?)?)
+}
+
+priv fn put_text_bytes(b: [u8]) needs { Js } { Js.put(0, b) }
+
+/// Seed, model, id, and the lanes as little-endian bytes.
+priv fn bloom_probe(mut r: syncbase.core.Input) needs { Js } fails { syncbase.core.Error } {
+    let seed = r.long()?
+    let key = syncbase.core.RowKey { model: arg_text(mut r)?, id: arg_text(mut r)? }
+    let lanes = arg(mut r)?
+    if lanes.len() < 32 || lanes.len() % 32 != 0 {
+        put_flag(false)
+        return
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(seed)
+    raw.push_u32_le((lanes.len() / 32).to_u32())
+    raw.push_bytes(lanes)
+    let b = syncbase.core.Input.new(raw)
+    put_flag(b.bloom()?.may_contain(key))
+}
+
+priv fn write_block(b: syncbase.core.Block, mut w: std.json.Writer) fails { syncbase.core.Error } {
+    for i in 0..b.rows.len() {
+        w.begin_array()
+        syncbase.core.ToJson.write_json(b.key(i)?, mut w)
+        syncbase.core.ToJson.write_json(b.rows[i].row, mut w)
+        if b.rows[i].doc is .Some(id) { w.u64(id) } else { w.null() }
+        w.end_array()
+    }
+}
+
+priv fn data_block(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let crc = r.word()?
+    let packed = r.flag()?
+    let version = arg_opt_u32(mut r)?
+    let data = arg(mut r)?
+    check_crc(data, crc)?
+    if version is .Some(v) { check_version(v.to_u32())? }
+    let block = if packed { syncbase.core.decode_block(syncbase.core.unpack(data)?)? } else { syncbase.core.decode_block(data)? }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    write_block(block, mut w)?
+    w.end_array()
+    put_text_bytes(w.finish_bytes())
+}
+
+priv fn whole_segment(data: [u8], rows: bool) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
+    if data.len() < 40 { fail Refused { text: "corrupt segment: segment 'seg' too small (${data.len()} bytes)" } }
+    if std.bytes.cmp(data[data.len() - 8..], "SBSEG001") != .Equal { fail Refused { text: "corrupt segment: invalid trailer magic" } }
+    let t = syncbase.core.Input.new(data[data.len() - 16..])
+    check_version(t.word()?)?
+    provide { syncbase.core.BlockHost.None } {
+        let s = syncbase.core.Segment.read(data)?
+        if !rows {
+            put_text_bytes(footer_json(s.footer)?)
+            return
+        }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for i in 0..s.footer.blocks.len() { write_block(s.load(i)?, mut w)? }
+        w.end_array()
+        put_text_bytes(w.finish_bytes())
+    }
+}
+
+/// Schema JSON, the store that holds `in-0` and on and their number, watermark, id, level,
+/// and to migrate the schema version and migrations.
+priv fn compact_blobs(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let schema = schema_arg(arg(mut r)?)?
+    let store = r.word()?
+    let n = r.word()?
+    let ids = ["in-$i" for i in 0..n]
+    let options = syncbase.core.CompactOptions { tombstone_watermark: r.long()? }
+    let id = arg_text(mut r)?
+    let level = r.byte()?
+    if r.flag()? {
+        options.schema_version = .Some(r.word()?)
+        options.migrations = migrations_arg(arg(mut r)?)?
+    }
+    provide { JsObjects(store), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } {
+        put_bytes(syncbase.core.compact_segments(ids, schema, syncbase.core.CrdtRegistry.new(), options, id, level)?.bytes)
+    }
+}
+
+priv fn merge_crdt(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let codec = arg_text(mut r)?
+    let n = r.word()?.to_u64()
+    let known = syncbase.core.normalize_crdt_codec(codec)
+    if known != "pn_counter" && known != "lww_set" && known != "fractional_order" { fail Refused { text: "validation error: unknown built-in CRDT codec '$codec'" } }
+    let updates: Vec<Vec<u8>> = []
+    for i in 0..n { updates.push(blob_arg(i)?) }
+    for u in updates { if !u.is_empty() && !syncbase.core.is_syncbase_binary(u) { fail Refused { text: "serialization error: invalid SBW1 binary frame magic" } } }
+    put_bytes(syncbase.core.merge_builtin_crdt(codec, updates) catch { _ => fail Refused { text: "serialization error: invalid state of a CRDT of codec '$codec'" } })
+}
+
+priv fn decoded_row(data: [u8]) -> syncbase.core.RowState fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(data)
+    r.row()?
+}
+
+priv fn merge_rows(mut r: syncbase.core.Input) needs { Js } fails { syncbase.core.Error } {
+    let row = decoded_row(arg(mut r)?)?
+    row.merge_from(decoded_row(arg(mut r)?)?)?
+    put_bytes(syncbase.core.encode_row(row))
+}
+
+priv fn declarative_command(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let raw = json_arg(arg(mut r)?)?
+    let op = raw.get("op")
+    if op is .Missing { op = raw }
+    let cmd = syncbase.core.CommandOpIR.parse(op) catch { _ => fail bad_json("") }
+    // No row is no field, whatever the field.
+    let current: syncbase.core.Json = if arg_opt(mut r)? is .Some(data) { json_arg(data)? } else { .Null }
+    let payload = json_arg(arg(mut r)?)?
+    let patch = syncbase.core.eval_declarative_command(cmd, current, payload) catch { _ => fail Refused { text: "validation error: increment is not a finite number" } }
+    put_text(if patch is .Some(p) { p.encode() } else { "null" })
+}
+
+priv fn migrate_frame(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let rows = syncbase.core.decode_rows(arg(mut r)?)?
+    let (from, to) = (r.word()?, r.word()?)
+    let steps = migrations_arg(arg(mut r)?)?
+    let out = syncbase.core.migrate_rows(rows, from, to, steps) catch { _ => fail no_migration(steps, from, to) }
+    put_bytes(syncbase.core.encode_rows(out))
+}
+
+priv fn migrate_op(mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error } {
+    let op = op_arg(arg(mut r)?)?
+    let (from, to) = (r.word()?, r.word()?)
+    let steps = migrations_arg(arg(mut r)?)?
+    let out = syncbase.core.migrate_mutation_op(op, from, to, steps) catch { _ => fail no_migration(steps, from, to) }
+    put_text(if out is .Some(x) { x.to_json() } else { "null" })
+}
+
+/// Why migrations do not lead from one version to another, or that a row could not take them.
+priv fn no_migration(steps: Vec<syncbase.core.MigrationIR>, from: u32, to: u32) -> Refused {
+    if from > to { return Refused { text: "validation error: cannot downgrade schema from v$from to v$to" } }
+    let at = from
+    while at < to {
+        let next = at
+        for m in steps { if m.from_version == at && m.to_version <= to { next = std.num.max(next, m.to_version) } }
+        if next == at { return Refused { text: "validation error: no declarative migration path from schema v$from to v$to (stuck at v$at)" } }
+        at = next
+    }
+    Refused { text: core_text(.Corrupt) }
+}
+
+priv fn stateless_op(op: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match op {
+        1 => put_json(syncbase.core.tokenize_full_text(arg_text(mut r)?))
+        2 => put_count(syncbase.core.full_text_len(arg_text(mut r)?).to_u64())
+        3 => put_count(syncbase.core.subscription_hash(arg_text(mut r)?, arg_text(mut r)?, arg_text(mut r)?).to_u64())
+        4 => build_segment(mut r)?
+        5 => segment_trailer(arg(mut r)?)?
+        6 => segment_footer_bytes(mut r)?
+        7 => bloom_probe(mut r)?
+        8 => data_block(mut r)?
+        9 => whole_segment(arg(mut r)?, true)?
+        10 => whole_segment(arg(mut r)?, false)?
+        11 => compact_blobs(mut r)?
+        12 => merge_crdt(mut r)?
+        13 => merge_rows(mut r)?
+        14 => {
+            let templates = strings_arg(arg(mut r)?)?
+            put_json(syncbase.core.eval_sync_groups(templates, json_arg(arg(mut r)?)?))
+        }
+        15 => declarative_command(mut r)?
+        16 => migrate_frame(mut r)?
+        17 => migrate_op(mut r)?
+        _ => fail Refused { text: "unknown call" }
+    }
+}

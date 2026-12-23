@@ -1,0 +1,136 @@
+/// Why a query was refused, in the words of Rust's errors. The query paths answer only the
+/// kind of an error; its text is worked out here afterwards, from the query.
+namespace syncbase.wasm
+
+priv struct Refusal { text: str }
+
+priv fn invalid(text: str) -> Refusal { Refusal { text: "invalid query: $text" } }
+priv fn over(text: str) -> Refusal { Refusal { text: "query limit exceeded: $text" } }
+
+/// What is wrong with `q`, for which a query of this kind failed with `e`.
+fn query_refusal(q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, schema: syncbase.core.SchemaDescriptor, limits: syncbase.core.QueryLimits, e: syncbase.core.QueryError) -> str {
+    try { explain_refusal(q, kind, schema, limits, e)? } catch { Refusal { text } => text }
+}
+
+priv fn explain_refusal(q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, schema: syncbase.core.SchemaDescriptor, limits: syncbase.core.QueryLimits, e: syncbase.core.QueryError) -> str fails { Refusal } {
+    if q.distinct_by is .Some(f) {
+        if f.is_empty() || f == "_score" || q.aggregate.is_some() { fail invalid("distinctBy requires a field and cannot be combined with aggregation") }
+    }
+    if q.model.is_empty() { fail invalid("model name must not be empty") }
+    if q.filter is .Some(f) { refuse_filter(f, limits)? }
+    let sorts = q.sort.len() + 1
+    if sorts > limits.max_sort_fields { fail over("sort fields ($sorts including implicit _id) exceed max_sort_fields (${limits.max_sort_fields})") }
+    refuse_limit(q.limit, "limit", limits.max_limit)?
+    if q.aggregate is .Some(a) {
+        if !q.sort.is_empty() || q.after.is_some() { fail invalid("aggregate queries use aggregate.orderBy, not top-level sort or after") }
+        refuse_aggregate(a, limits)?
+        if kind == .Query { fail invalid("use execute_aggregate for queries with an aggregate specification") }
+    } else if kind == .Aggregate { fail invalid("aggregate specification is required") }
+    let .Some(model) = schema.get_model(q.model) else { return "unknown model: ${q.model}" }
+    if kind == .Query && q.after is .Some(c) {
+        if c.model != q.model || c.binding_hash != syncbase.core.query_binding_hash(q) { fail invalid("query cursor does not match query model/filter/sort binding") }
+    }
+    if q.distinct_by is .Some(name) {
+        if name != "_id" && !model.fields.any({ f => f.name == name && f.field_type != .Crdt }) { fail invalid("invalid distinctBy field: $name") }
+    }
+    match e {
+        .Limit => {
+            if q.distinct_by.is_some() { fail over("distinctBy exceeds max_distinct_groups") }
+            fail over("aggregate group count exceeds max_aggregate_groups (${limits.max_aggregate_groups})")
+        }
+        .Invalid | .UnknownModel => fail invalid("this engine keeps rows without postings (a server hot engine): query through the index reader")
+    }
+}
+
+priv fn refuse_limit(limit: Option<u64>, what: str, most: u64) fails { Refusal } {
+    let n = limit ?? 1
+    if n == 0 || n > most { fail over("$what ($n) must be between 1 and $most") }
+}
+
+priv fn refuse_filter(f: syncbase.core.FilterExpr, limits: syncbase.core.QueryLimits) fails { Refusal } {
+    let clauses: u64 = 0
+    refuse_clause(f, 0, mut clauses, limits)?
+}
+
+priv fn refuse_clause(f: syncbase.core.FilterExpr, depth: u64, mut clauses: u64, limits: syncbase.core.QueryLimits) fails { Refusal } {
+    if depth > limits.max_depth { fail over("query filter nesting depth exceeds max_depth (${limits.max_depth})") }
+    clauses += 1
+    if clauses > limits.max_clauses { fail over("query filter clause count exceeds max_clauses (${limits.max_clauses})") }
+    match f {
+        .All => {}
+        .Eq { field, value } | .Ne { field, value } => {
+            refuse_field(field)?
+            refuse_value(value)?
+        }
+        .In { field, values } | .NotIn { field, values } => {
+            refuse_field(field)?
+            if values.len() > limits.max_membership_values { fail over("membership filter has ${values.len()} values, exceeding max_membership_values (${limits.max_membership_values})") }
+            for v in values { refuse_value(v)? }
+        }
+        .Range { field, gt, gte, lt, lte } => {
+            refuse_field(field)?
+            if gt.is_some() && gte.is_some() { fail invalid("range filter cannot specify both gt and gte") }
+            if lt.is_some() && lte.is_some() { fail invalid("range filter cannot specify both lt and lte") }
+            if gt.is_none() && gte.is_none() && lt.is_none() && lte.is_none() { fail invalid("range filter must specify at least one bound") }
+            refuse_bound(gt)?
+            refuse_bound(gte)?
+            refuse_bound(lt)?
+            refuse_bound(lte)?
+        }
+        .Exists { field } => refuse_field(field)?
+        .Prefix { field, .. } => refuse_field(field)?
+        .Text { field, .. } => { if field is .Some(name) { refuse_field(name)? } }
+        .And { clauses: list } | .Or { clauses: list } => { for c in list { refuse_clause(c, depth + 1, mut clauses, limits)? } }
+        .Not { clause } => refuse_clause(clause, depth + 1, mut clauses, limits)?
+    }
+}
+
+priv fn refuse_bound(bound: Option<syncbase.core.Value>) fails { Refusal } {
+    if bound is .Some(v) {
+        if v is .Null { fail invalid("range filter bound cannot be null") }
+        refuse_value(v)?
+    }
+}
+
+priv fn refuse_field(name: str) fails { Refusal } {
+    if !name.is_empty() && !name.contains("\x00") { return }
+    let text: str = "invalid field name: "
+    syncbase.core.push_debug(mut text, name)
+    fail invalid(text)
+}
+
+priv fn refuse_value(v: syncbase.core.Value) fails { Refusal } {
+    if v is .F64(x) { if !x.is_finite() { fail invalid("query numeric value must be finite") } }
+}
+
+priv fn refuse_aggregate(a: syncbase.core.AggregateSpec, limits: syncbase.core.QueryLimits) fails { Refusal } {
+    if a.groups.len() > limits.max_aggregate_keys { fail over("aggregate has ${a.groups.len()} group keys, exceeding max_aggregate_keys (${limits.max_aggregate_keys})") }
+    if a.measures.is_empty() { fail invalid("aggregate must have at least one measure") }
+    if a.measures.len() > limits.max_aggregate_measures { fail over("aggregate has ${a.measures.len()} measures, exceeding max_aggregate_measures (${limits.max_aggregate_measures})") }
+    for g in a.groups {
+        refuse_field(g.name)?
+        refuse_field(g.field)?
+    }
+    for m in a.measures {
+        refuse_field(m.name)?
+        if m.kind != .CountAll {
+            let .Some(f) = m.field else { fail invalid("measure '${m.name}' requires a field") }
+            refuse_field(f)?
+        }
+        if m.elements && m.kind != .Count && m.kind != .Sum && m.kind != .Avg { fail invalid("measure '${m.name}': elements/unnest is only valid for count, sum, and avg") }
+    }
+    if a.having is .Some(f) { refuse_filter(f, limits)? }
+    if a.order_by.len() > limits.max_sort_fields { fail over("aggregate orderBy has ${a.order_by.len()} entries, exceeding max_sort_fields (${limits.max_sort_fields})") }
+    refuse_limit(a.limit, "aggregate limit", limits.max_aggregate_groups)?
+}
+
+test "a refused query says why" {
+    let schema = syncbase.core.SchemaDescriptor.new()
+    schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let limits = syncbase.core.QueryLimits {}
+    assert query_refusal(syncbase.core.QuerySpec { model: "x" }, .Query, schema, limits, .UnknownModel) == "unknown model: x"
+    assert query_refusal(syncbase.core.QuerySpec { model: "m", limit: .Some(0) }, .Query, schema, limits, .Limit) == "query limit exceeded: limit (0) must be between 1 and 100000"
+    assert query_refusal(syncbase.core.QuerySpec { model: "m", filter: .Some(.Exists { field: "a\0" }) }, .Count, schema, limits, .Invalid) == "invalid query: invalid field name: \"a\\0\""
+    assert query_refusal(syncbase.core.QuerySpec { model: "m" }, .Aggregate, schema, limits, .Invalid) == "invalid query: aggregate specification is required"
+    assert query_refusal(syncbase.core.QuerySpec { model: "m", distinct_by: .Some("n") }, .Query, schema, limits, .Invalid) == "invalid query: invalid distinctBy field: n"
+}

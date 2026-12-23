@@ -1,0 +1,153 @@
+/// The live queries of `WasmEngine` (RFC 0004 section 6): subscriptions by tab, and updates.
+namespace syncbase.wasm
+
+/// Rust puts the reason of a failed query and of a rejected write into the update. The engine
+/// here knows only that they failed, so the binding words the reasons.
+priv fn live_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.StepClock }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    if op == 188 {
+        put_text(fresh_result(mut s, arg(mut r)?)?)
+        return
+    }
+    if op == 189 {
+        s.live.set_max_held_rows(r.word()?.to_u64())
+        return
+    }
+    if op == 190 {
+        let x = s.live.stats
+        put_text("{\"changes\":${x.changes},\"subsAtChanges\":${x.subs_at_changes},\"marked\":${x.marked},\"reruns\":${x.reruns},\"changedResults\":${x.changed_results},\"fallbacks\":${x.fallbacks}}")
+        if r.flag()? { s.live.reset_stats() }
+        return
+    }
+    let tab = r.word()?
+    match op {
+        170 => s.live.connect(tab)
+        171 => s.live.disconnect(tab)
+        172 => {
+            let req = syncbase.core.SubscribeRequest.from_json(arg(mut r)?) catch { _ => fail bad_json("") }
+            let model = req.spec.model.clone()
+            s.live.subscribe(tab, req, s.e.schema) catch { _ => fail Refused { text: "unknown model: $model" } }
+        }
+        173 => s.live.unsubscribe(tab, r.word()?)
+        174 => put_flag(s.live.hold_remote(tab, r.word()?))
+        175 => put_flag(s.live.local_first(tab, r.word()?))
+        176 => {
+            let sub = r.word()?
+            let result = syncbase.core.SubResult.from_json(arg(mut r)?) catch { _ => fail bad_json("") }
+            let rows = syncbase.core.decode_rows(arg(mut r)?)?
+            put_flag(s.live.remote_answer(s.e, tab, sub, result, rows, mut s.caches))
+        }
+        177 => {
+            let sub = r.word()?
+            let facts = syncbase.core.SubResult.from_json(arg(mut r)?) catch { _ => fail bad_json("") }
+            put_flag(s.live.window_answer(s.e, tab, sub, facts, mut s.caches))
+        }
+        178 => s.live.go_local(tab, r.word()?)
+        179 => {
+            let which = live_view(arg_opt_text(mut r)?)
+            s.live.release(tab, which, keys_arg(arg(mut r)?)?)
+        }
+        180 => {
+            let id = r.word()?
+            let which = live_view(arg_opt_text(mut r)?)
+            s.live.read(tab, id, which, keys_arg(arg(mut r)?)?)
+        }
+        181 => live_mutate(mut s, tab, mut r)?
+        182 => take_update(mut s, tab, arg_opt_f64(mut r)?)?
+        183 => put_flag(s.live.has_update(tab))
+        184 => {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for x in s.live.held_rows(tab) {
+                w.begin_array()
+                syncbase.core.ToJson.write_json(x.0, mut w)
+                syncbase.core.ToJson.write_json(x.1, mut w)
+                w.end_array()
+            }
+            w.end_array()
+            put_text_bytes(w.finish_bytes())
+        }
+        _ => fail Refused { text: "unknown call" }
+    }
+}
+
+priv fn live_view(name: Option<str>) -> syncbase.core.LiveView {
+    let .Some(n) = name else { return .Optimistic }
+    if n == "__confirmed" { .Confirmed } else { .Overlay(n.clone()) }
+}
+
+priv fn live_mutate(mut s: Engine, tab: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost } fails { Refused, syncbase.core.Error } {
+    let seq = r.long()?
+    let id = arg_text(mut r)?
+    let change = op_arg(arg(mut r)?)?
+    let overlay = arg_opt_text(mut r)?
+    let unknown = unknown_command(s.e, change)
+    if s.live.mutate(mut s.e, tab, seq, id, change, overlay, mut s.caches) is .Some(p) {
+        put_text(pending_json(p))
+        return
+    }
+    put_none()
+    // A re-send answers nothing too, and leaves no reject that asks for the reason.
+    if unknown is .Some(name) { s.rejects.insert(id, "unknown command: $name") } else if why(0) is .Some(text) { s.rejects.insert(id, text) }
+}
+
+priv fn has_failed(s: Engine, tab: u32) -> bool {
+    let .Some(t) = s.live.tabs.get_view(tab) else { return false }
+    t.subs.any { x => if x.last is .Some(last) { last.error.is_some() } else { false } }
+}
+
+priv fn take_update(mut s: Engine, tab: u32, budget_ms: Option<f64>)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.StepClock } fails { syncbase.core.Error } {
+    let clock: Option<u64> = if budget_ms is .Some(ms) { .Some(deadline(ms)) } else { .None }
+    let .Some(frame) = s.live.take_update_within(s.e, tab, clock, mut s.caches)? else {
+        put_none()
+        return
+    }
+    if s.rejects.is_empty() && !has_failed(s, tab) {
+        put_bytes(frame)
+        return
+    }
+    let (header, rows) = syncbase.core.decode_update(frame)?
+    for x in mut header.rejects { if s.rejects.remove(x.client_event_id) is .Some(text) { x.error = text } }
+    for x in mut header.results {
+        // As it was sent: its numbers went through JSON, which is not exact to the last bit.
+        if s.live.last_result(tab, x.sub_id) is .Some(sent) { x = sent }
+        let q: Option<syncbase.core.SubscribeRequest> = .None
+        if s.live.tabs.get_view(tab) is .Some(t) { for sub in t.subs { if sub.req.sub_id == x.sub_id { q = .Some(sub.req.clone()) } } }
+        if x.error.is_some() && q is .Some(req) { reword(mut s, req, mut x) }
+    }
+    put_bytes(syncbase.core.encode_update(header, rows)?)
+}
+
+/// Run a failed query again to learn what is wrong with it.
+priv fn reword(mut s: Engine, req: syncbase.core.SubscribeRequest, mut x: syncbase.core.SubResult) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } {
+    let .Some(old) = x.error.clone() else { return }
+    if old != "query failed" && old != "count failed" && old != "aggregate failed" { return }
+    let kind: syncbase.core.QueryKind = match req.mode { .Count => .Count, .Aggregate => .Aggregate, _ => .Query }
+    let .Ok(v) = try s.e.tail_view(req.view()) else { return }
+    try {
+        match kind {
+            .Count => { let _ = v.count_query(req.spec, req.sync_filter, mut s.caches)? }
+            .Aggregate => { let _ = v.aggregate(req.spec, req.sync_filter, mut s.caches)? }
+            .Query => { let _ = v.query(req.spec, req.sync_filter, mut s.caches)? }
+        }
+    } catch {
+        syncbase.core.QueryError.Invalid => { x.error = .Some(refused_query(s.e, req.spec, kind, .Invalid).text) }
+        syncbase.core.QueryError.Limit => { x.error = .Some(refused_query(s.e, req.spec, kind, .Limit).text) }
+        syncbase.core.QueryError.UnknownModel => { x.error = .Some(refused_query(s.e, req.spec, kind, .UnknownModel).text) }
+        _ => {}
+    }
+}
+
+/// `SubResult` JSON of a fresh run.
+priv fn fresh_result(mut s: Engine, data: [u8]) -> str needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error } {
+    let req = syncbase.core.SubscribeRequest.from_json(data) catch { _ => fail bad_json("") }
+    let (result, _) = syncbase.core.run_subscription(s.e, req, mut s.caches)
+    reword(mut s, req, mut result)
+    // Only an update writes results: take this one out of an update with nothing else.
+    let text = syncbase.core.utf8(syncbase.core.UpdateHeader { results: [result] }.encode()?)?
+    let start = "{\"epoch\":0,\"appliedLocalSeq\":0,\"results\":[".len()
+    text[start..text.len() - 2].clone()
+}
