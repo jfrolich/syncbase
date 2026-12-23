@@ -4,12 +4,84 @@ priv fn elapsed(start: u64, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
     if n > 1 { std.sys.Stdio.eprintln("${std.sys.Clock.now()-start}") }
 }
 
+priv fn texts(list: Vec<str>) -> syncbase.core.Json { .Array([syncbase.core.Json.String(s.clone()) for s in list]) }
+priv fn count(n: u64) -> syncbase.core.Json { .Number(.I64(n.to_i64())) }
+priv fn field_type(t: syncbase.core.FieldType) -> str {
+    match t { .String => "string", .Number => "number", .Boolean => "boolean", .Bytes => "bytes", .Json => "json", .Crdt => "crdt" }
+}
+priv fn strategy(s: syncbase.core.LoadStrategy) -> str {
+    match s { .Instant => "instant", .Placeholder => "placeholder", .Partial => "partial", .Explicit => "explicit", .Local => "local" }
+}
+priv fn schema_json(x: syncbase.server.LoadedSchema) -> str {
+    let models: Vec<(str,syncbase.core.Json)> = []
+    x.descriptor.models.for_each { name,m =>
+        let fields: Vec<syncbase.core.Json> = []
+        for f in m.fields {
+            let crdt: syncbase.core.Json = if f.crdt_codec is .Some(c) { .String(c.clone()) } else { .Null }
+            fields.push(.Object([("name",.String(f.name.clone())),("fieldType",.String(field_type(f.field_type))),("indexed",.Bool(f.indexed)),
+                ("lazy",.Bool(f.lazy)),("crdtCodec",crdt),("fullText",.Bool(f.full_text))]))
+        }
+        let indexes: Vec<syncbase.core.Json> = []
+        for i in m.indexes { indexes.push(.Object([("name",.String(i.name.clone())),("fields",texts(i.fields))])) }
+        models.push((name.clone(),.Object([("name",.String(m.name.clone())),("loadStrategy",.String(strategy(m.load_strategy))),("fields",.Array(fields)),
+            ("indexes",.Array(indexes)),("allowedSyncGroupPrefixes",texts(m.allowed_sync_group_prefixes))])))
+    }
+    let descriptor: syncbase.core.Json = .Object([("models",.Object(models))])
+    let out: syncbase.core.Json = .Object([("descriptor",descriptor),("schemaVersion",count(x.schema_version.to_u64())),("minClientVersion",count(x.min_client_version.to_u64()))])
+    out.encode()
+}
+priv fn check(q: syncbase.core.Json) -> str fails { syncbase.core.Error } {
+    let now = match q.get("now").value() { .I64(n) => n.to_f64(), .F64(n) => n, _ => 0.0 }
+    let .Some(u) = syncbase.server.verify_token(q.string_field("token")?,q.string_field("secret")?,now) else { return "null" }
+    let out: syncbase.core.Json = .Object([("userId",.String(u.user_id)),("workspaceId",.String(u.workspace_id)),("syncGroups",texts(u.sync_groups))])
+    out.encode()
+}
+
+// One JSON request per line over one open log, as the Rust twin answers them.
+priv fn step(mut log: syncbase.server.ServerWal, line: [u8]) -> str needs { std.sys.Fs } fails { syncbase.core.Error, syncbase.core.ObjectError } {
+    let q = syncbase.core.Json.parse(line)?
+    let op = q.string_field("op")?
+    if op == "stage" {
+        log.stage_groups(q.get("seq").unsigned()?,syncbase.server.EventGroups { after: q.get("after").strings()?, removed: q.get("removed").strings()? })
+    } else if op == "append" {
+        let events: Vec<syncbase.core.CommittedEvent> = []
+        for e in q.get("events").array()? { events.push(syncbase.core.CommittedEvent.parse(e)?) }
+        log.append(events)?
+    } else if op == "sync" { log.sync()? }
+    else {
+        let items: Vec<str> = []
+        for h in log.read_history(q.get("seq").unsigned()?)? {
+            let groups = if h.groups is .Some(g) { ",\"after\":${texts(g.after).encode()},\"removed\":${texts(g.removed).encode()}" } else { "" }
+            items.push("{\"event\":${h.event.to_json()}$groups}")
+        }
+        return "[${std.text.join(items,",")}]"
+    }
+    "null"
+}
+priv fn session(mut log: syncbase.server.ServerWal) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let from: u64 = 0
+    loop {
+        while from < data.len() && data.view_of()[from] != 10 { from += 1 }
+        if from == data.len() {
+            if std.sys.Stdio.read_in(mut data)? == 0 { return }
+            continue
+        }
+        let answer: Option<str> = try step(mut log,data.view_of()[..from])
+        data.consume(from+1)
+        from = 0
+        std.sys.Stdio.write_out(if answer is .Some(v) { "{\"ok\":$v}\n" } else { "{\"error\":\"\"}\n" })?
+    }
+}
+
 priv fn run(op: str, root: str, text: str, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, syncbase.core.Error, syncbase.core.ObjectError } {
     if op == "sign" { return syncbase.core.copy_bytes(syncbase.server.sign_token(syncbase.core.Json.parse(text)?,"key")) }
     if op == "verify" {
         if syncbase.server.verify_token(text,"key",42.0) is .Some(_) { return [49] }
         return [48]
     }
+    if op == "check" { return syncbase.core.copy_bytes(check(syncbase.core.Json.parse(text)?)?) }
+    if op == "schema" { return syncbase.core.copy_bytes(schema_json(syncbase.server.load_schema(text)?)) }
     if op == "json" || op == "bin" || op == "wire" {
         let data = if op == "wire" { std.sys.Fs.read(root)? } else { syncbase.core.copy_bytes(text) }
         let out: Vec<u8> = []
@@ -24,8 +96,9 @@ priv fn run(op: str, root: str, text: str, n: u64) -> Vec<u8> needs { std.sys.Fs
             return syncbase.core.ObjectStore.get(text)?
         }
     }
-    let log = syncbase.server.ServerWal.open(root,op == "sync")?
+    let log = syncbase.server.ServerWal.open(root,op == "sync" || text == "sync")?
     defer log.close()
+    if op == "log" { session(mut log)?; return [] }
     provide { syncbase.native_store.FsWalStore(root.clone()) } {
         if op == "read" || op == "lines" {
             let out = std.bytes.Bytes.new()

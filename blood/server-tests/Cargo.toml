@@ -1,0 +1,38 @@
+# Compiles the unchanged test files of crates/syncbase-server against `src/lib.rs`, which has the
+# API they use but drives a server binary: SYNCBASE_SERVER and, for tokens, schemas and WAL files,
+# SYNCBASE_SERVER_PROBE. It lies here because one test looks for `../../examples`.
+[package]
+name = "syncbase-server-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "syncbase_server"
+doctest = false
+
+[dependencies]
+real = { package = "syncbase-server", path = "../../crates/syncbase-server" }
+syncbase-core = { path = "../../crates/syncbase-core" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+crc32fast = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = "0.26"
+
+[[test]]
+name = "server"
+path = "../../crates/syncbase-server/tests/server.rs"
+
+[[test]]
+name = "sync"
+path = "../../crates/syncbase-server/tests/sync.rs"
+
+[[test]]
+name = "wal"
+path = "../../crates/syncbase-server/tests/wal.rs"
+
+[workspace]

@@ -21,6 +21,20 @@ fn run(
         } else {
             vec![48]
         }),
+        "check" => {
+            let q: serde_json::Value = serde_json::from_str(text)?;
+            let part = |k: &str| q[k].as_str().unwrap_or_default();
+            let user = auth::verify_token(part("token"), part("secret"), q["now"].as_f64().unwrap());
+            Ok(serde_json::to_vec(&user.map(|u| {
+                serde_json::json!({"userId": u.user_id, "workspaceId": u.workspace_id, "syncGroups": u.sync_groups})
+            }))?)
+        }
+        "schema" => {
+            let x = syncbase_server::schema::load(data)?;
+            Ok(serde_json::to_vec(&serde_json::json!({"descriptor": x.descriptor,
+                "schemaVersion": x.schema_version, "minClientVersion": x.min_client_version}))?)
+        }
+        "log" => log_session(ServerWal::open(root, text == "sync")?),
         "unwire" => Ok(value::to_json(&decode_wire(&fs::read(root)?)?)),
         "json" | "bin" | "wire" => {
             let bytes = if op == "wire" {
@@ -90,6 +104,39 @@ fn run(
         }
         _ => Err("unknown operation".into()),
     }
+}
+
+/// Answers one JSON request per line over one open log.
+fn log_session(log: ServerWal) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use serde_json::{from_value, json, Value};
+    let step = |q: Value| -> syncbase_core::Result<Value> {
+        match q["op"].as_str().unwrap() {
+            "stage" => {
+                let list = |k: &str| from_value(q[k].clone()).unwrap();
+                log.stage_groups([(q["seq"].as_u64().unwrap(), EventGroups { after: list("after"), removed: list("removed") })]);
+            }
+            "append" => log.append(&from_value::<Vec<CommittedEvent>>(q["events"].clone()).unwrap())?,
+            "sync" => log.sync()?,
+            _ => {
+                let all = log.read_history(q["seq"].as_u64().unwrap())?;
+                return Ok(all
+                    .into_iter()
+                    .map(|(event, g)| match g {
+                        Some(g) => json!({"event": event, "after": g.after, "removed": g.removed}),
+                        None => json!({ "event": event }),
+                    })
+                    .collect());
+            }
+        }
+        Ok(Value::Null)
+    };
+    for line in std::io::stdin().lines() {
+        match step(serde_json::from_str(&line?)?) {
+            Ok(v) => println!("{}", json!({ "ok": v })),
+            Err(e) => println!("{}", json!({"error": e.to_string()})),
+        }
+    }
+    Ok(vec![])
 }
 
 fn main() {
