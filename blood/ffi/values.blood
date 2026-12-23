@@ -1,0 +1,91 @@
+/// Arguments and answers as UniFFI encodes them: numbers big-endian, an `i32` length before
+/// each text or list inside a buffer, and a byte before an optional value.
+namespace syncbase.ffi
+
+/// What `sbffi_run` is given besides the object.
+@derive(Copy)
+struct Given { n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8] }
+
+enum Answer {
+    Nothing,
+    Number(u64),
+    /// A whole buffer.
+    Text(str),
+    Json(std.bytes.Bytes),
+    MaybeText(Option<str>),
+    MaybeJson(Option<std.bytes.Bytes>),
+    Blob(Vec<u8>),
+    Names(Vec<str>),
+}
+
+// The hosts encode what they send, so these only trap on bytes that are not from one.
+fn length(data: [u8], at: u64) -> u64 { std.bytes.load_u32_be(data, at).to_u64() }
+
+fn text(data: [u8]) -> str fails { Failure } {
+    std.text.from_utf8_slice(data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
+}
+
+/// The contents of `Vec<u8>`.
+fn blob_in(data: [u8]) -> [u8] { data[4..4 + length(data, 0)] }
+
+/// The contents of `Option<String>`.
+fn maybe_text(data: [u8]) -> Option<[u8]> { if data[0] == 0 { .None } else { .Some(blob_in(data[1..])) } }
+
+fn maybe_owned(data: [u8]) -> Option<str> fails { Failure } {
+    let .Some(b) = maybe_text(data) else { return .None }
+    .Some(text(b)?)
+}
+
+fn maybe_u64(data: [u8]) -> Option<u64> { if data[0] == 0 { .None } else { .Some(std.bytes.load_u64_be(data, 1)) } }
+fn maybe_u32(data: [u8]) -> Option<u64> { if data[0] == 0 { .None } else { .Some(length(data, 1)) } }
+
+fn blobs_in(data: [u8]) -> Vec<Vec<u8>> {
+    let (out, at): (Vec<Vec<u8>>, u64) = ([], 4)
+    for _ in 0..length(data, 0) {
+        let b = blob_in(data[at..])
+        out.push(b.to_vec())
+        at += 4 + b.len()
+    }
+    out
+}
+
+fn names_in(data: [u8]) -> Vec<str> fails { Failure } { [text(b)? for b in blobs_in(data)] }
+
+fn path_in(data: [u8]) -> Vec<u32> { [std.bytes.load_u32_be(data, 4 + 4 * i) for i in 0..length(data, 0)] }
+
+fn send_buffer(mut out: [u64], head: [u8], body: [u8]) needs { C, std.Unsafe } {
+    let b = room(head.len() + body.len())
+    if head.len() > 0 { let _ = C.copy_in(b.data, head) }
+    if body.len() > 0 { let _ = C.copy_in(std.ffi.MutPtr.from_raw<u8>(b.data.raw() + head.len()), body) }
+    out[2] = b.capacity
+    out[3] = head.len() + body.len()
+    out[4] = b.data.raw()
+}
+
+priv fn sized(some: bool, n: u64) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    if some { w.push_byte(1) }
+    w.push_u32_be(n.to_u32())
+    w.into_vec()
+}
+
+fn Answer.send(x: Answer, mut out: [u64]) needs { C, std.Unsafe } {
+    match x {
+        .Nothing => {}
+        .Number(n) => { out[1] = n }
+        .Text(s) => send_buffer(mut out, [], s)
+        .Json(b) => send_buffer(mut out, [], b)
+        .Blob(b) => send_buffer(mut out, sized(false, b.len()), b)
+        .MaybeText(m) => { if m is .Some(s) { send_buffer(mut out, sized(true, s.len()), s) } else { send_buffer(mut out, [], [0]) } }
+        .MaybeJson(m) => { if m is .Some(b) { send_buffer(mut out, sized(true, b.len()), b) } else { send_buffer(mut out, [], [0]) } }
+        .Names(names) => {
+            let w = std.bytes.Bytes.new()
+            w.push_u32_be(names.len().to_u32())
+            for s in names {
+                w.push_u32_be(s.len().to_u32())
+                w.push_str(s)
+            }
+            send_buffer(mut out, [], w)
+        }
+    }
+}

@@ -1,0 +1,336 @@
+/// The C functions that the generated Swift and Kotlin call. Written by `generate.py`.
+namespace syncbase.ffi
+
+@export("uniffi_syncbase_ffi_fn_clone_syncbasenativeengine") pub fn clone_syncbasenativeengine(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 { provide { State } { State.object_retain(object); object } }
+@export("uniffi_syncbase_ffi_fn_free_syncbasenativeengine") pub fn free_syncbasenativeengine(object: u64, status: std.ffi.MutPtr<RustCallStatus>) { provide { State, Inner } { release(object, OP_DROP_ENGINE) } }
+@export("uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open") pub fn engine_open(move schema_json: RustBuffer, move storage_dir: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_OPEN, 0, Args { a: schema_json, b: storage_dir }, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands") pub fn engine_open_with_commands(move schema_json: RustBuffer, move storage_dir: RustBuffer, move commands_json: RustBuffer, move handled: RustBuffer, move handler: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_OPEN_WITH_COMMANDS, 0, Args { a: schema_json, b: storage_dir, c: commands_json, d: handled, e: handler }, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_in_overlay_json") pub fn engine_aggregate_in_overlay_json(object: u64, move overlay: RustBuffer, move spec_json: RustBuffer, move filter_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_AGGREGATE_IN_OVERLAY_JSON, object, Args { a: overlay, b: spec_json, c: filter_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_aggregate_json") pub fn engine_aggregate_json(object: u64, move spec_json: RustBuffer, move filter_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_AGGREGATE_JSON, object, Args { a: spec_json, b: filter_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_local") pub fn engine_apply_local(object: u64, move client_event_id: RustBuffer, move op_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_APPLY_LOCAL, object, Args { a: client_event_id, b: op_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_local_to_overlay") pub fn engine_apply_local_to_overlay(object: u64, move name: RustBuffer, move client_event_id: RustBuffer, move op_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_APPLY_LOCAL_TO_OVERLAY, object, Args { a: name, b: client_event_id, c: op_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_apply_server_batch") pub fn engine_apply_server_batch(object: u64, move batch_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_APPLY_SERVER_BATCH, object, Args { a: batch_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_compact_all") pub fn engine_compact_all(object: u64, tombstone_watermark: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_COMPACT_ALL, object, Args { n: [tombstone_watermark, 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json") pub fn engine_count_query_in_overlay_json(object: u64, move overlay: RustBuffer, move spec_json: RustBuffer, move filter_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_COUNT_QUERY_IN_OVERLAY_JSON, object, Args { a: overlay, b: spec_json, c: filter_json }, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json") pub fn engine_count_query_json(object: u64, move spec_json: RustBuffer, move filter_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_COUNT_QUERY_JSON, object, Args { a: spec_json, b: filter_json }, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_create_overlay") pub fn engine_create_overlay(object: u64, move name: RustBuffer, from_optimistic: i8, status: std.ffi.MutPtr<RustCallStatus>) {
+    provide { std.Unsafe, C, State, Inner } { let _ = call(OP_CREATE_OVERLAY, object, Args { a: name, n: [if from_optimistic != 0 { 1 } else { 0 }, 0, 0] }, status) }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_discard_overlay") pub fn engine_discard_overlay(object: u64, move name: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> i8 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DISCARD_OVERLAY, object, Args { a: name }, status).n.to_i8() }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_evict_rows") pub fn engine_evict_rows(object: u64, move keys_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_EVICT_ROWS, object, Args { a: keys_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_in_overlay_json") pub fn engine_explain_in_overlay_json(object: u64, move overlay: RustBuffer, move spec_json: RustBuffer, move filter_json: RustBuffer, analyze: i8, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_EXPLAIN_IN_OVERLAY_JSON, object, Args { a: overlay, b: spec_json, c: filter_json, n: [if analyze != 0 { 1 } else { 0 }, 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_explain_json") pub fn engine_explain_json(object: u64, move spec_json: RustBuffer, move filter_json: RustBuffer, analyze: i8, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_EXPLAIN_JSON, object, Args { a: spec_json, b: filter_json, n: [if analyze != 0 { 1 } else { 0 }, 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_flush_l0") pub fn engine_flush_l0(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_FLUSH_L0, object, Args {}, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_get") pub fn engine_get(object: u64, move model: RustBuffer, move id: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_GET, object, Args { a: model, b: id }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq") pub fn engine_head_seq(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_HEAD_SEQ, object, Args {}, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows") pub fn engine_hydrate_rows(object: u64, move rows_json: RustBuffer, move head_seq: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_HYDRATE_ROWS, object, Args { a: rows_json, b: head_seq }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_list_overlays") pub fn engine_list_overlays(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_LIST_OVERLAYS, object, Args {}, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_mutations_json") pub fn engine_pending_mutations_json(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_PENDING_MUTATIONS_JSON, object, Args {}, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_promote_overlay") pub fn engine_promote_overlay(object: u64, move name: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_PROMOTE_OVERLAY, object, Args { a: name }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_purge_unauthorized_rows") pub fn engine_purge_unauthorized_rows(object: u64, move allowed_groups: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_PURGE_UNAUTHORIZED_ROWS, object, Args { a: allowed_groups }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_in_overlay_json") pub fn engine_query_in_overlay_json(object: u64, move overlay: RustBuffer, move spec_json: RustBuffer, move filter_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_QUERY_IN_OVERLAY_JSON, object, Args { a: overlay, b: spec_json, c: filter_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json") pub fn engine_query_json(object: u64, move spec_json: RustBuffer, move filter_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_QUERY_JSON, object, Args { a: spec_json, b: filter_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index") pub fn engine_scan_index(object: u64, move model: RustBuffer, move index_name: RustBuffer, move key_value: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SCAN_INDEX, object, Args { a: model, b: index_name, c: key_value }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index_range") pub fn engine_scan_index_range(object: u64, move model: RustBuffer, move index_name: RustBuffer, move min_key: RustBuffer, move max_key: RustBuffer, inclusive_min: i8, inclusive_max: i8, move limit: RustBuffer, descending: i8, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SCAN_INDEX_RANGE, object, Args { a: model, b: index_name, c: min_key, d: max_key, e: limit, n: [if inclusive_min != 0 { 1 } else { 0 }, if inclusive_max != 0 { 1 } else { 0 }, if descending != 0 { 1 } else { 0 }] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_model") pub fn engine_scan_model(object: u64, move model: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SCAN_MODEL, object, Args { a: model }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_schema_version") pub fn engine_schema_version(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u32 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SCHEMA_VERSION, object, Args {}, status).n.to_u32() }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_search_full_text") pub fn engine_search_full_text(object: u64, move model: RustBuffer, move field_name: RustBuffer, move query: RustBuffer, move limit: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SEARCH_FULL_TEXT, object, Args { a: model, b: field_name, c: query, d: limit }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version") pub fn engine_set_schema_version(object: u64, version: u32, status: std.ffi.MutPtr<RustCallStatus>) {
+    provide { std.Unsafe, C, State, Inner } { let _ = call(OP_SET_SCHEMA_VERSION, object, Args { n: [version.to_u64(), 0, 0] }, status) }
+}
+@export("uniffi_syncbase_ffi_fn_clone_yrsdocument") pub fn clone_yrsdocument(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 { provide { State } { State.object_retain(object); object } }
+@export("uniffi_syncbase_ffi_fn_free_yrsdocument") pub fn free_yrsdocument(object: u64, status: std.ffi.MutPtr<RustCallStatus>) { provide { State, Inner } { release(object, OP_DROP_DOC) } }
+@export("uniffi_syncbase_ffi_fn_constructor_yrsdocument_from_update") pub fn doc_from_update(move update: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_FROM_UPDATE, 0, Args { a: update }, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_constructor_yrsdocument_new") pub fn doc_new(status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_NEW, 0, Args {}, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_apply_update") pub fn doc_apply_update(object: u64, move update: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) {
+    provide { std.Unsafe, C, State, Inner } { let _ = call(OP_DOC_APPLY_UPDATE, object, Args { a: update }, status) }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_client_id") pub fn doc_client_id(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_CLIENT_ID, object, Args {}, status).n }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_delete_text") pub fn doc_delete_text(object: u64, move field: RustBuffer, index: u32, len: u32, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_DELETE_TEXT, object, Args { a: field, n: [index.to_u64(), len.to_u64(), 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_encode_diff") pub fn doc_encode_diff(object: u64, move remote_state_vector: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_ENCODE_DIFF, object, Args { a: remote_state_vector }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_encode_state_as_update") pub fn doc_encode_state_as_update(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_ENCODE_STATE_AS_UPDATE, object, Args {}, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_encode_state_vector") pub fn doc_encode_state_vector(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_ENCODE_STATE_VECTOR, object, Args {}, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_get_text") pub fn doc_get_text(object: u64, move field: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_GET_TEXT, object, Args { a: field }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_json") pub fn doc_get_xml_fragment_json(object: u64, move field: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_GET_XML_FRAGMENT_JSON, object, Args { a: field }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_get_xml_fragment_plain_text") pub fn doc_get_xml_fragment_plain_text(object: u64, move field: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_GET_XML_FRAGMENT_PLAIN_TEXT, object, Args { a: field }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_insert_text") pub fn doc_insert_text(object: u64, move field: RustBuffer, index: u32, move chunk: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_INSERT_TEXT, object, Args { a: field, b: chunk, n: [index.to_u64(), 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_set_text") pub fn doc_set_text(object: u64, move field: RustBuffer, move value: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_SET_TEXT, object, Args { a: field, b: value }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_delete_children") pub fn doc_xml_delete_children(object: u64, move field: RustBuffer, move parent_path: RustBuffer, index: u32, len: u32, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_DELETE_CHILDREN, object, Args { a: field, b: parent_path, n: [index.to_u64(), len.to_u64(), 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_insert_nodes_json") pub fn doc_xml_insert_nodes_json(object: u64, move field: RustBuffer, move parent_path: RustBuffer, index: u32, move nodes_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_INSERT_NODES_JSON, object, Args { a: field, b: parent_path, c: nodes_json, n: [index.to_u64(), 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_relative_position_json") pub fn doc_xml_relative_position_json(object: u64, move field: RustBuffer, move path: RustBuffer, index: u32, assoc: i8, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_RELATIVE_POSITION_JSON, object, Args { a: field, b: path, n: [index.to_u64(), if assoc < 0 { 1 } else { 0 }, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_replace_fragment_json") pub fn doc_xml_replace_fragment_json(object: u64, move field: RustBuffer, move nodes_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_REPLACE_FRAGMENT_JSON, object, Args { a: field, b: nodes_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_resolve_relative_position_json") pub fn doc_xml_resolve_relative_position_json(object: u64, move field: RustBuffer, move rel_pos_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_RESOLVE_RELATIVE_POSITION_JSON, object, Args { a: field, b: rel_pos_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_set_element_attr") pub fn doc_xml_set_element_attr(object: u64, move field: RustBuffer, move path: RustBuffer, move key: RustBuffer, move value_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_SET_ELEMENT_ATTR, object, Args { a: field, b: path, c: key, d: value_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_delete") pub fn doc_xml_text_delete(object: u64, move field: RustBuffer, move path: RustBuffer, index: u32, len: u32, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_TEXT_DELETE, object, Args { a: field, b: path, n: [index.to_u64(), len.to_u64(), 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_format") pub fn doc_xml_text_format(object: u64, move field: RustBuffer, move path: RustBuffer, index: u32, len: u32, move marks_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_TEXT_FORMAT, object, Args { a: field, b: path, c: marks_json, n: [index.to_u64(), len.to_u64(), 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_insert") pub fn doc_xml_text_insert(object: u64, move field: RustBuffer, move path: RustBuffer, index: u32, move chunk: RustBuffer, move marks_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DOC_XML_TEXT_INSERT, object, Args { a: field, b: path, c: chunk, d: marks_json, n: [index.to_u64(), 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_client_mutations_from_engine") pub fn client_mutations_from_engine(move pending_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_CLIENT_MUTATIONS_FROM_ENGINE, 0, Args { a: pending_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_client_query_result_from_engine") pub fn client_query_result_from_engine(move result_json: RustBuffer, move model: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_CLIENT_QUERY_RESULT_FROM_ENGINE, 0, Args { a: result_json, b: model }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_client_rows_from_engine") pub fn client_rows_from_engine(move rows_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_CLIENT_ROWS_FROM_ENGINE, 0, Args { a: rows_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_decode_wire_json") pub fn decode_wire_json(move bytes: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_DECODE_WIRE_JSON, 0, Args { a: bytes }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_encode_wire_json") pub fn encode_wire_json(move json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_ENCODE_WIRE_JSON, 0, Args { a: json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_engine_batch_from_server") pub fn engine_batch_from_server(move batch_json: RustBuffer, head_seq: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_ENGINE_BATCH_FROM_SERVER, 0, Args { a: batch_json, n: [head_seq, 0, 0] }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_engine_op_from_client") pub fn engine_op_from_client(move op_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_ENGINE_OP_FROM_CLIENT, 0, Args { a: op_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_engine_query_spec_from_client") pub fn engine_query_spec_from_client(move spec_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_ENGINE_QUERY_SPEC_FROM_CLIENT, 0, Args { a: spec_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_engine_rows_from_server") pub fn engine_rows_from_server(move rows_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_ENGINE_ROWS_FROM_SERVER, 0, Args { a: rows_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_eval_declarative_command") pub fn eval_declarative_command(move cmd_ir_json: RustBuffer, move current_row_json: RustBuffer, move payload_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_EVAL_DECLARATIVE_COMMAND, 0, Args { a: cmd_ir_json, b: current_row_json, c: payload_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_eval_sync_groups") pub fn eval_sync_groups(move templates_json: RustBuffer, move row_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_EVAL_SYNC_GROUPS, 0, Args { a: templates_json, b: row_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_merge_builtin_crdt") pub fn merge_builtin_crdt(move codec_name: RustBuffer, move updates: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_MERGE_BUILTIN_CRDT, 0, Args { a: codec_name, b: updates }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_merge_yrs_updates") pub fn merge_yrs_updates(move updates: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_MERGE_YRS_UPDATES, 0, Args { a: updates }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_schema_json_from_lockfile") pub fn schema_json_from_lockfile(move lockfile_json: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SCHEMA_JSON_FROM_LOCKFILE, 0, Args { a: lockfile_json }, status).buffer }
+}
+@export("uniffi_syncbase_ffi_fn_func_subscription_hash") pub fn subscription_hash(move model: RustBuffer, move index_name: RustBuffer, move key_value: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> u32 {
+    provide { std.Unsafe, C, State, Inner } { call(OP_SUBSCRIPTION_HASH, 0, Args { a: model, b: index_name, c: key_value }, status).n.to_u32() }
+}
+
+// UniFFI's checks that the sources and the library have the same interface.
+@export("uniffi_syncbase_ffi_checksum_func_client_mutations_from_engine") pub fn sum_func_client_mutations_from_engine() -> u16 { 27379 }
+@export("uniffi_syncbase_ffi_checksum_func_client_query_result_from_engine") pub fn sum_func_client_query_result_from_engine() -> u16 { 5687 }
+@export("uniffi_syncbase_ffi_checksum_func_client_rows_from_engine") pub fn sum_func_client_rows_from_engine() -> u16 { 33564 }
+@export("uniffi_syncbase_ffi_checksum_func_decode_wire_json") pub fn sum_func_decode_wire_json() -> u16 { 45947 }
+@export("uniffi_syncbase_ffi_checksum_func_encode_wire_json") pub fn sum_func_encode_wire_json() -> u16 { 8137 }
+@export("uniffi_syncbase_ffi_checksum_func_engine_batch_from_server") pub fn sum_func_engine_batch_from_server() -> u16 { 50449 }
+@export("uniffi_syncbase_ffi_checksum_func_engine_op_from_client") pub fn sum_func_engine_op_from_client() -> u16 { 41750 }
+@export("uniffi_syncbase_ffi_checksum_func_engine_query_spec_from_client") pub fn sum_func_engine_query_spec_from_client() -> u16 { 49372 }
+@export("uniffi_syncbase_ffi_checksum_func_engine_rows_from_server") pub fn sum_func_engine_rows_from_server() -> u16 { 30476 }
+@export("uniffi_syncbase_ffi_checksum_func_eval_declarative_command") pub fn sum_func_eval_declarative_command() -> u16 { 4712 }
+@export("uniffi_syncbase_ffi_checksum_func_eval_sync_groups") pub fn sum_func_eval_sync_groups() -> u16 { 37011 }
+@export("uniffi_syncbase_ffi_checksum_func_merge_builtin_crdt") pub fn sum_func_merge_builtin_crdt() -> u16 { 42175 }
+@export("uniffi_syncbase_ffi_checksum_func_merge_yrs_updates") pub fn sum_func_merge_yrs_updates() -> u16 { 29291 }
+@export("uniffi_syncbase_ffi_checksum_func_schema_json_from_lockfile") pub fn sum_func_schema_json_from_lockfile() -> u16 { 13263 }
+@export("uniffi_syncbase_ffi_checksum_func_subscription_hash") pub fn sum_func_subscription_hash() -> u16 { 18135 }
+@export("uniffi_syncbase_ffi_checksum_method_nativecommandhandler_apply") pub fn sum_method_nativecommandhandler_apply() -> u16 { 64215 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_in_overlay_json") pub fn sum_method_syncbasenativeengine_aggregate_in_overlay_json() -> u16 { 1789 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_aggregate_json") pub fn sum_method_syncbasenativeengine_aggregate_json() -> u16 { 46408 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local") pub fn sum_method_syncbasenativeengine_apply_local() -> u16 { 55220 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_local_to_overlay") pub fn sum_method_syncbasenativeengine_apply_local_to_overlay() -> u16 { 37198 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_apply_server_batch") pub fn sum_method_syncbasenativeengine_apply_server_batch() -> u16 { 9767 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all") pub fn sum_method_syncbasenativeengine_compact_all() -> u16 { 52160 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json") pub fn sum_method_syncbasenativeengine_count_query_in_overlay_json() -> u16 { 15391 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json") pub fn sum_method_syncbasenativeengine_count_query_json() -> u16 { 4111 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_create_overlay") pub fn sum_method_syncbasenativeengine_create_overlay() -> u16 { 28003 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_discard_overlay") pub fn sum_method_syncbasenativeengine_discard_overlay() -> u16 { 17944 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_evict_rows") pub fn sum_method_syncbasenativeengine_evict_rows() -> u16 { 31129 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_in_overlay_json") pub fn sum_method_syncbasenativeengine_explain_in_overlay_json() -> u16 { 39127 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json") pub fn sum_method_syncbasenativeengine_explain_json() -> u16 { 48003 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0") pub fn sum_method_syncbasenativeengine_flush_l0() -> u16 { 45865 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_get") pub fn sum_method_syncbasenativeengine_get() -> u16 { 64673 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_head_seq") pub fn sum_method_syncbasenativeengine_head_seq() -> u16 { 15234 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows") pub fn sum_method_syncbasenativeengine_hydrate_rows() -> u16 { 52163 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays") pub fn sum_method_syncbasenativeengine_list_overlays() -> u16 { 4750 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json") pub fn sum_method_syncbasenativeengine_pending_mutations_json() -> u16 { 33901 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_promote_overlay") pub fn sum_method_syncbasenativeengine_promote_overlay() -> u16 { 41208 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_purge_unauthorized_rows") pub fn sum_method_syncbasenativeengine_purge_unauthorized_rows() -> u16 { 51409 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_in_overlay_json") pub fn sum_method_syncbasenativeengine_query_in_overlay_json() -> u16 { 63802 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json") pub fn sum_method_syncbasenativeengine_query_json() -> u16 { 33095 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index") pub fn sum_method_syncbasenativeengine_scan_index() -> u16 { 29904 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index_range") pub fn sum_method_syncbasenativeengine_scan_index_range() -> u16 { 44197 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_model") pub fn sum_method_syncbasenativeengine_scan_model() -> u16 { 139 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_schema_version") pub fn sum_method_syncbasenativeengine_schema_version() -> u16 { 29738 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text") pub fn sum_method_syncbasenativeengine_search_full_text() -> u16 { 34632 }
+@export("uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version") pub fn sum_method_syncbasenativeengine_set_schema_version() -> u16 { 47670 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update") pub fn sum_method_yrsdocument_apply_update() -> u16 { 44927 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_client_id") pub fn sum_method_yrsdocument_client_id() -> u16 { 17504 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_delete_text") pub fn sum_method_yrsdocument_delete_text() -> u16 { 7769 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_encode_diff") pub fn sum_method_yrsdocument_encode_diff() -> u16 { 32868 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_encode_state_as_update") pub fn sum_method_yrsdocument_encode_state_as_update() -> u16 { 24087 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_encode_state_vector") pub fn sum_method_yrsdocument_encode_state_vector() -> u16 { 58106 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_get_text") pub fn sum_method_yrsdocument_get_text() -> u16 { 26954 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_json") pub fn sum_method_yrsdocument_get_xml_fragment_json() -> u16 { 21858 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_get_xml_fragment_plain_text") pub fn sum_method_yrsdocument_get_xml_fragment_plain_text() -> u16 { 6410 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_insert_text") pub fn sum_method_yrsdocument_insert_text() -> u16 { 44251 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_set_text") pub fn sum_method_yrsdocument_set_text() -> u16 { 43887 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_delete_children") pub fn sum_method_yrsdocument_xml_delete_children() -> u16 { 7935 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_insert_nodes_json") pub fn sum_method_yrsdocument_xml_insert_nodes_json() -> u16 { 52282 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_relative_position_json") pub fn sum_method_yrsdocument_xml_relative_position_json() -> u16 { 56680 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_replace_fragment_json") pub fn sum_method_yrsdocument_xml_replace_fragment_json() -> u16 { 55801 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_resolve_relative_position_json") pub fn sum_method_yrsdocument_xml_resolve_relative_position_json() -> u16 { 57338 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_set_element_attr") pub fn sum_method_yrsdocument_xml_set_element_attr() -> u16 { 56801 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_delete") pub fn sum_method_yrsdocument_xml_text_delete() -> u16 { 23256 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_format") pub fn sum_method_yrsdocument_xml_text_format() -> u16 { 37455 }
+@export("uniffi_syncbase_ffi_checksum_method_yrsdocument_xml_text_insert") pub fn sum_method_yrsdocument_xml_text_insert() -> u16 { 1636 }
+@export("uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open") pub fn sum_constructor_syncbasenativeengine_open() -> u16 { 28625 }
+@export("uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open_with_commands") pub fn sum_constructor_syncbasenativeengine_open_with_commands() -> u16 { 15205 }
+@export("uniffi_syncbase_ffi_checksum_constructor_yrsdocument_from_update") pub fn sum_constructor_yrsdocument_from_update() -> u16 { 42890 }
+@export("uniffi_syncbase_ffi_checksum_constructor_yrsdocument_new") pub fn sum_constructor_yrsdocument_new() -> u16 { 58347 }
+
+// For asynchronous functions, of which there are none: nothing makes a future, so nothing calls these.
+@export("ffi_syncbase_ffi_rust_future_poll_u8") pub fn future_poll_u8(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_u8") pub fn future_cancel_u8(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_u8") pub fn future_free_u8(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_u8") pub fn future_complete_u8(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u8 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_i8") pub fn future_poll_i8(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_i8") pub fn future_cancel_i8(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_i8") pub fn future_free_i8(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_i8") pub fn future_complete_i8(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> i8 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_u16") pub fn future_poll_u16(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_u16") pub fn future_cancel_u16(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_u16") pub fn future_free_u16(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_u16") pub fn future_complete_u16(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u16 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_i16") pub fn future_poll_i16(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_i16") pub fn future_cancel_i16(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_i16") pub fn future_free_i16(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_i16") pub fn future_complete_i16(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> i16 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_u32") pub fn future_poll_u32(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_u32") pub fn future_cancel_u32(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_u32") pub fn future_free_u32(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_u32") pub fn future_complete_u32(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u32 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_i32") pub fn future_poll_i32(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_i32") pub fn future_cancel_i32(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_i32") pub fn future_free_i32(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_i32") pub fn future_complete_i32(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> i32 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_u64") pub fn future_poll_u64(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_u64") pub fn future_cancel_u64(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_u64") pub fn future_free_u64(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_u64") pub fn future_complete_u64(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_i64") pub fn future_poll_i64(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_i64") pub fn future_cancel_i64(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_i64") pub fn future_free_i64(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_i64") pub fn future_complete_i64(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> i64 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_f32") pub fn future_poll_f32(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_f32") pub fn future_cancel_f32(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_f32") pub fn future_free_f32(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_f32") pub fn future_complete_f32(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> f32 { 0.0 }
+@export("ffi_syncbase_ffi_rust_future_poll_f64") pub fn future_poll_f64(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_f64") pub fn future_cancel_f64(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_f64") pub fn future_free_f64(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_f64") pub fn future_complete_f64(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> f64 { 0.0 }
+@export("ffi_syncbase_ffi_rust_future_poll_pointer") pub fn future_poll_pointer(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_pointer") pub fn future_cancel_pointer(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_pointer") pub fn future_free_pointer(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_pointer") pub fn future_complete_pointer(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 { 0 }
+@export("ffi_syncbase_ffi_rust_future_poll_rust_buffer") pub fn future_poll_rust_buffer(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_rust_buffer") pub fn future_cancel_rust_buffer(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_rust_buffer") pub fn future_free_rust_buffer(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_rust_buffer") pub fn future_complete_rust_buffer(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer { no_buffer() }
+@export("ffi_syncbase_ffi_rust_future_poll_void") pub fn future_poll_void(handle: u64, callback: u64, data: u64) {}
+@export("ffi_syncbase_ffi_rust_future_cancel_void") pub fn future_cancel_void(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_free_void") pub fn future_free_void(handle: u64) {}
+@export("ffi_syncbase_ffi_rust_future_complete_void") pub fn future_complete_void(handle: u64, status: std.ffi.MutPtr<RustCallStatus>) {  }

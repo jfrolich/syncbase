@@ -1,0 +1,274 @@
+/// The engine's rows and batches, read straight from their text as serde reads them.
+namespace syncbase.ffi
+
+priv const ROW_FIELDS: [str; 8] = ["fields", "updated_seq", "sync_groups", "deleted_at", "recreated_seq", "sync_groups_seq", "incomplete", "partition"]
+priv const FIELD_FIELDS: [str; 2] = ["seq", "value"]
+priv const VALUE_FIELDS: [str; 2] = ["kind", "data"]
+priv const SCALAR_FIELDS: [str; 2] = ["t", "v"]
+priv const CRDT_FIELDS: [str; 3] = ["checkpoint", "updates", "checkpoint_covered_seq"]
+
+priv fn wrong(p: std.json.Pull) -> std.json.Bad { syncbase.core.refuse(p, "another value") }
+
+priv fn byte_list(mut p: std.json.Pull) -> Vec<u8> fails { std.json.Bad } {
+    let (out, inside): (Vec<u8>, bool) = ([], false)
+    while syncbase.core.json_item(mut p, mut inside)? { out.push(syncbase.core.json_u8(mut p)?) }
+    out
+}
+
+/// The place of the next value.
+priv fn place(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
+    let start = p.offset()
+    p.skip_value()?
+    (start, p.offset())
+}
+
+priv fn scalar(data: [u8]) -> syncbase.core.Value fails { std.json.Bad } {
+    let p = syncbase.core.json_pull(data)
+    let (tag, seen, content): (str, u64, (u64, u64)) = ("", 0, (0, 0))
+    p.enter_object()?
+    while syncbase.core.json_field(mut p, SCALAR_FIELDS, mut seen)? is .Some(i) {
+        if i == 0 { tag = p.read_str()? } else { content = place(mut p)? }
+    }
+    syncbase.core.json_require(p, seen, if tag == "Null" { 1 } else { 2 })?
+    if tag == "Null" && content.1 == 0 { return .Null }
+    let v = syncbase.core.json_pull(data[content.0..content.1])
+    match tag {
+        "Null" => { v.read_null()?; .Null }
+        "Bool" => .Bool(v.read_bool()?)
+        "I64" => .I64(v.read_i64()?)
+        "F64" => .F64(v.read_f64()?)
+        "String" => .String(v.read_str()?)
+        "Json" => .Json(v.read_str()?)
+        "Bytes" => .Bytes(byte_list(mut v)?)
+        _ => fail wrong(p)
+    }
+}
+
+priv fn crdt_state(data: [u8]) -> syncbase.core.CrdtFieldState fails { std.json.Bad } {
+    let (p, out, seen) = (syncbase.core.json_pull(data), syncbase.core.CrdtFieldState {}, 0u64)
+    p.enter_object()?
+    while syncbase.core.json_field(mut p, CRDT_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.checkpoint = byte_list(mut p)? }
+            1 => {
+                let inside = false
+                while syncbase.core.json_item(mut p, mut inside)? {
+                    p.enter_array()?
+                    if p.next_elem_kind()?.is_none() { fail wrong(p) }
+                    let seq = p.read_u64()?
+                    if p.next_elem_kind()?.is_none() { fail wrong(p) }
+                    let bytes = byte_list(mut p)?
+                    if p.next_elem_kind()?.is_some() { fail wrong(p) }
+                    out.updates.push(syncbase.core.Update { seq, bytes })
+                }
+            }
+            _ => { out.covered = p.read_u64()? }
+        }
+    }
+    syncbase.core.json_require(p, seen, 2)?
+    out
+}
+
+priv fn field_entry(all: [u8], mut p: std.json.Pull, move name: str) -> syncbase.core.FieldEntry fails { std.json.Bad } {
+    let (out, seen, kind, content): (syncbase.core.FieldEntry, u64, str, (u64, u64)) = (syncbase.core.FieldEntry { name, seq: 0 }, 0, "", (0, 0))
+    p.enter_object()?
+    while syncbase.core.json_field(mut p, FIELD_FIELDS, mut seen)? is .Some(i) {
+        if i == 0 { out.seq = p.read_u64()?; continue }
+        let within: u64 = 0
+        p.enter_object()?
+        // The kind may come after the data that it tells how to read.
+        while syncbase.core.json_field(mut p, VALUE_FIELDS, mut within)? is .Some(k) {
+            if k == 0 { kind = p.read_str()? } else { content = place(mut p)? }
+        }
+        syncbase.core.json_require(p, within, 2)?
+    }
+    syncbase.core.json_require(p, seen, 2)?
+    let data = all[content.0..content.1]
+    if kind == "Crdt" { out.crdt = crdt_state(data)? } else if kind == "Scalar" {
+        let w = std.bytes.Bytes.new()
+        scalar(data)?.encode(mut w)
+        out.scalar = w.into_vec()
+    } else { fail wrong(p) }
+    out
+}
+
+priv fn row_state(all: [u8], mut p: std.json.Pull) -> syncbase.core.RowState fails { std.json.Bad } {
+    let (out, seen) = (syncbase.core.RowState {}, 0u64)
+    p.enter_object()?
+    while syncbase.core.json_field(mut p, ROW_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => {
+                let (inside, ascending) = (false, true)
+                while syncbase.core.json_key(mut p, mut inside)? is .Some(name) {
+                    if !out.fields.is_empty() && out.fields[out.fields.len() - 1].name >= name { ascending = false }
+                    out.fields.push(field_entry(all, mut p, move name)?)
+                }
+                if !ascending { in_order(mut out.fields) }
+            }
+            1 => { out.updated = p.read_u64()? }
+            2 => {
+                out.groups = syncbase.core.json_strs(mut p)?
+                out.groups.sort()
+                out.groups.dedup()
+            }
+            3 => { if !syncbase.core.json_null(mut p)? { out.deleted = true; out.deleted_at = p.read_u64()? } }
+            4 => { out.recreated = p.read_u64()? }
+            5 => { out.groups_seq = p.read_u64()? }
+            6 => { out.incomplete = p.read_bool()? }
+            _ => { if !syncbase.core.json_null(mut p)? { out.partitioned = true; out.partition = p.read_str()? } }
+        }
+    }
+    syncbase.core.json_require(p, seen, 3)?
+    out
+}
+
+/// By name; the last of equal names counts.
+priv fn in_order(mut fields: Vec<syncbase.core.FieldEntry>) {
+    let by_name = std.BTreeMap.new<str, syncbase.core.FieldEntry>()
+    for f in std.mem.take(mut fields) { by_name.insert(f.name.clone(), f.clone()) }
+    while by_name.pop_first() is .Some(e) { fields.push(move e.1) }
+}
+
+/// `[[key, row]]`.
+fn rows_in(data: [u8]) -> Vec<(syncbase.core.RowKey, syncbase.core.RowState)> fails { Failure } {
+    try {
+        let (p, inside) = (syncbase.core.json_pull(data), false)
+        let out: Vec<(syncbase.core.RowKey, syncbase.core.RowState)> = []
+        while syncbase.core.json_item(mut p, mut inside)? {
+            p.enter_array()?
+            if p.next_elem_kind()?.is_none() { fail wrong(p) }
+            let key = syncbase.core.json_row_key(mut p)?
+            if p.next_elem_kind()?.is_none() { fail wrong(p) }
+            let row = row_state(data, mut p)?
+            if p.next_elem_kind()?.is_some() { fail wrong(p) }
+            out.push((move key, move row))
+        }
+        syncbase.core.json_end(p)?
+        out
+    } catch { _ => fail json_failure(data) }
+}
+
+/// `[key]`.
+fn keys_in(data: [u8]) -> Vec<syncbase.core.RowKey> fails { Failure } {
+    try {
+        let (p, inside) = (syncbase.core.json_pull(data), false)
+        let out: Vec<syncbase.core.RowKey> = []
+        while syncbase.core.json_item(mut p, mut inside)? { out.push(syncbase.core.json_row_key(mut p)?) }
+        syncbase.core.json_end(p)?
+        out
+    } catch { _ => fail json_failure(data) }
+}
+
+fn op_in(data: [u8]) -> syncbase.core.MutationOp fails { Failure } {
+    let j = parse(data)?
+    syncbase.core.MutationOp.parse(j) catch { _ => fail misshapen() }
+}
+
+fn batch_in(data: [u8]) -> syncbase.core.ServerBatch fails { Failure } {
+    let j = parse(data)?
+    let (.Some(events), .Some(head_seq)) = (list_of(member(j, "events")), count_of(member(j, "headSeq"))) else { fail misshapen() }
+    let out = syncbase.core.ServerBatch { head_seq }
+    for e in events { out.events.push(syncbase.core.CommittedEvent.parse(e) catch { _ => fail misshapen() }) }
+    if member(j, "rejected") is .Some(list) {
+        let .Some(items) = list_of(.Some(list)) else { fail misshapen() }
+        for x in items {
+            let (.Some(id), .Some(reason)) = (text_of(member(x, "clientEventId")), text_of(member(x, "reason"))) else { fail misshapen() }
+            out.rejected.push(syncbase.core.RejectedEvent { client_event_id: id.to_owned(), reason: reason.to_owned() })
+        }
+    }
+    out
+}
+
+/// An optional `SyncFilter`; no text means none either.
+fn filter_in(data: [u8]) -> Option<syncbase.core.SyncFilter> fails { Failure } {
+    let .Some(b) = maybe_text(data) else { return .None }
+    if b.is_empty() { return .None }
+    let j = parse(b)?
+    let (.Some(groups), .Some(subscriptions)) = (list_of(member(j, "syncGroups")), list_of(member(j, "subscriptions"))) else { fail misshapen() }
+    let out = syncbase.core.SyncFilter {}
+    for g in groups {
+        let .Some(s) = text_of(.Some(g)) else { fail misshapen() }
+        out.sync_groups.push(s.to_owned())
+    }
+    for h in subscriptions { out.subscriptions.push(h.word() catch { _ => fail misshapen() }) }
+    out.sync_groups.sort()
+    out.subscriptions.sort()
+    .Some(out)
+}
+
+priv fn put_affected(mut w: std.json.Writer, rows: Vec<syncbase.core.AffectedRow>, sorted: bool) {
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        if sorted { w.field_bool("deleted", r.deleted) }
+        w.key("key")
+        w.begin_object()
+        if sorted { w.field_str("id", r.key.id) }
+        w.field_str("model", r.key.model)
+        if !sorted { w.field_str("id", r.key.id) }
+        w.end_object()
+        if !sorted { w.field_bool("deleted", r.deleted) }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// `AffectedRow[]`.
+fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> Answer {
+    let w = std.json.Writer.new()
+    put_affected(mut w, rows, false)
+    .Json(w.finish_bytes())
+}
+
+fn put_pending(mut w: std.json.Writer, p: syncbase.core.PendingMutation) {
+    w.begin_object()
+    w.field_u64("localSeq", p.local_seq)
+    w.field_str("clientEventId", p.client_event_id)
+    assert (try w.field_raw("op", p.op.to_json())).is_ok()
+    w.end_object()
+}
+
+fn pending_json(list: [syncbase.core.PendingMutation]) -> Answer {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for p in list { put_pending(mut w, p) }
+    w.end_array()
+    .Json(w.finish_bytes())
+}
+
+priv fn put_pending_sorted(mut w: std.json.Writer, p: syncbase.core.PendingMutation) fails { Failure } {
+    w.begin_object()
+    w.field_str("clientEventId", p.client_event_id)
+    w.field_u64("localSeq", p.local_seq)
+    w.key("op")
+    put(mut w, parse(p.op.to_json())?)
+    w.end_object()
+}
+
+/// `{"affected", "pending"}`, all keys ascending. `one` if it is of one write.
+fn written_json(pending: Vec<syncbase.core.PendingMutation>, affected: Vec<syncbase.core.AffectedRow>, one: bool) -> Answer fails { Failure } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("affected")
+    put_affected(mut w, affected, true)
+    w.key("pending")
+    if !one { w.begin_array() }
+    for p in pending { put_pending_sorted(mut w, p)? }
+    if !one { w.end_array() }
+    w.end_object()
+    .Json(w.finish_bytes())
+}
+
+/// `[[key, row]]`.
+fn rows_json(rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)>) -> Answer {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        w.begin_array()
+        syncbase.core.RowKey.write_json(r.0, mut w)
+        syncbase.core.Packed.write_json(r.1, mut w)
+        w.end_array()
+    }
+    w.end_array()
+    .Json(w.finish_bytes())
+}

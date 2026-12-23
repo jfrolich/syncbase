@@ -1,0 +1,208 @@
+/// What serde_json says about a text it refuses. `Json.parse` only tells that it does, and an
+/// app may show the reason, so a refused text is read again here, as serde_json reads a `Value`.
+namespace syncbase.ffi
+
+priv struct Scan { data: [u8], at: u64 = 0, depth: u64 = 0, why: str = "" }
+
+/// The scan failed; `why` tells.
+@derive(Copy)
+priv struct Refused {}
+
+priv const LIST_EOF: str = "EOF while parsing a list"
+priv const OBJECT_EOF: str = "EOF while parsing an object"
+priv const STRING_EOF: str = "EOF while parsing a string"
+priv const VALUE_EOF: str = "EOF while parsing a value"
+priv const BAD_NUMBER: str = "invalid number"
+
+/// ` at line L column C` of the place after `end` bytes.
+fn json_place(data: [u8], end: u64) -> str {
+    let (line, column): (u64, u64) = (1, 0)
+    for b in data[..end] {
+        if b == '\n' { line += 1; column = 0 } else { column += 1 }
+    }
+    " at line $line column $column"
+}
+
+/// Refuse the bytes read so far.
+priv fn Scan.bad(mut s: Scan, why: str) fails { Refused } {
+    s.why = "$why${json_place(s.data, s.at)}"
+    fail Refused {}
+}
+
+/// Refuse the next byte.
+priv fn Scan.bad_next(mut s: Scan, why: str) fails { Refused } {
+    s.why = "$why${json_place(s.data, std.num.min(s.data.len(), s.at + 1))}"
+    fail Refused {}
+}
+
+priv fn Scan.peek(s: Scan) -> u8 { if s.at < s.data.len() { s.data[s.at] } else { 0 } }
+priv fn Scan.ended(s: Scan) -> bool { s.at >= s.data.len() }
+
+/// The next byte after white space.
+priv fn Scan.skip(mut s: Scan) -> u8 {
+    while s.at < s.data.len() && (s.data[s.at] == ' ' || s.data[s.at] == '\n' || s.data[s.at] == '\t' || s.data[s.at] == '\r') { s.at += 1 }
+    s.peek()
+}
+
+priv fn Scan.word(mut s: Scan, rest: str) fails { Refused } {
+    s.at += 1
+    for i in 0..rest.len() {
+        if s.ended() { s.bad(VALUE_EOF)? }
+        s.at += 1
+        if s.data[s.at - 1] != rest.byte(i) { s.bad("expected ident")? }
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn Scan.digits(mut s: Scan) { while is_digit(s.peek()) { s.at += 1 } }
+
+priv fn Scan.number(mut s: Scan) fails { Refused } {
+    let start = s.at
+    if s.peek() == '-' { s.at += 1 }
+    if s.ended() { s.bad(VALUE_EOF)? }
+    let first = s.data[s.at]
+    s.at += 1
+    if !is_digit(first) { s.bad(BAD_NUMBER)? }
+    if first == '0' && is_digit(s.peek()) { s.bad_next(BAD_NUMBER)? }
+    s.digits()
+    if s.peek() == '.' {
+        s.at += 1
+        if !is_digit(s.peek()) { s.bad_next(if s.ended() { VALUE_EOF } else { BAD_NUMBER })? }
+        s.digits()
+    }
+    if s.peek() == 'e' || s.peek() == 'E' {
+        s.at += 1
+        if s.peek() == '+' || s.peek() == '-' { s.at += 1 }
+        if s.ended() { s.bad(VALUE_EOF)? }
+        s.at += 1
+        if !is_digit(s.data[s.at - 1]) { s.bad(BAD_NUMBER)? }
+        s.digits()
+    }
+    if (try syncbase.core.Json.parse(s.data[start..s.at])).is_err() { s.bad("number out of range")? }
+}
+
+priv fn Scan.hex(mut s: Scan) -> u32 fails { Refused } {
+    if s.data.len() - s.at < 4 {
+        s.at = s.data.len()
+        s.bad(STRING_EOF)?
+    }
+    let n: u32 = 0
+    let good = true
+    for b in s.data[s.at..s.at + 4] {
+        if std.enc.hex_nibble(b) is .Some(x) { n = n * 16 + x.to_u32() } else { good = false }
+    }
+    s.at += 4
+    if !good { s.bad("invalid escape")? }
+    n
+}
+
+priv fn Scan.escape(mut s: Scan) fails { Refused } {
+    if s.ended() { s.bad(STRING_EOF)? }
+    let b = s.data[s.at]
+    s.at += 1
+    if b != 'u' {
+        if !"\"\\/bfnrt".contains(std.text.from_utf8_lossy([b])) { s.bad("invalid escape")? }
+        return
+    }
+    let n = s.hex()?
+    if n >= 0xdc00 && n <= 0xdfff { s.bad("lone leading surrogate in hex escape")? }
+    if n < 0xd800 || n > 0xdbff { return }
+    for want in b"\\u" {
+        if s.ended() { s.bad(STRING_EOF)? }
+        s.at += 1
+        if s.data[s.at - 1] != want { s.bad("unexpected end of hex escape")? }
+    }
+    let low = s.hex()?
+    if low < 0xdc00 || low > 0xdfff { s.bad("lone leading surrogate in hex escape")? }
+}
+
+priv fn Scan.string(mut s: Scan) fails { Refused } {
+    s.at += 1
+    loop {
+        if s.ended() { s.bad(STRING_EOF)? }
+        let b = s.data[s.at]
+        s.at += 1
+        if b == '"' { return }
+        if b == '\\' { s.escape()? }
+        if b < 32 { s.bad("control character (\\u0000-\\u001F) found while parsing a string")? }
+    }
+}
+
+priv fn Scan.enter(mut s: Scan) fails { Refused } {
+    if s.depth == 127 { s.bad_next("recursion limit exceeded")? }
+    s.depth += 1
+    s.at += 1
+}
+
+priv fn Scan.value(mut s: Scan) fails { Refused } {
+    let b = s.skip()
+    if s.ended() { s.bad_next(VALUE_EOF)? }
+    match b {
+        'n' => s.word("ull")?
+        't' => s.word("rue")?
+        'f' => s.word("alse")?
+        '"' => s.string()?
+        '[' => {
+            s.enter()?
+            let first = true
+            while s.skip() != ']' {
+                if s.ended() { s.bad_next(LIST_EOF)? }
+                if !first {
+                    if s.peek() != ',' { s.bad_next("expected `,` or `]`")? }
+                    s.at += 1
+                    if s.skip() == ']' { s.bad_next("trailing comma")? }
+                }
+                first = false
+                s.value()?
+            }
+            s.at += 1
+            s.depth -= 1
+        }
+        '{' => {
+            s.enter()?
+            let first = true
+            while s.skip() != '}' {
+                if s.ended() { s.bad_next(OBJECT_EOF)? }
+                if !first {
+                    if s.peek() != ',' { s.bad_next("expected `,` or `}`")? }
+                    s.at += 1
+                    if s.skip() == '}' { s.bad_next("trailing comma")? }
+                    if s.ended() { s.bad_next(VALUE_EOF)? }
+                }
+                first = false
+                if s.peek() != '"' { s.bad_next("key must be a string")? }
+                s.string()?
+                if s.skip() != ':' { s.bad_next(if s.ended() { OBJECT_EOF } else { "expected `:`" })? }
+                s.at += 1
+                s.value()?
+            }
+            s.at += 1
+            s.depth -= 1
+        }
+        _ => { if b == '-' || is_digit(b) { s.number()? } else { s.bad_next("expected value")? } }
+    }
+}
+
+/// Why serde_json refuses `data`, or none if it is JSON.
+fn json_refusal(data: [u8]) -> Option<str> {
+    let s = Scan { data }
+    try {
+        s.value()?
+        let _ = s.skip()
+        if !s.ended() { s.bad_next("trailing characters")? }
+    } catch { Refused {} => return .Some(s.why.clone()) }
+    .None
+}
+
+test "refused texts are told as serde_json tells them" {
+    let cases: [(str, str); 10] = [
+        ("{not json", "key must be a string at line 1 column 2"), ("", "EOF while parsing a value at line 1 column 0"),
+        ("[1,]", "trailing comma at line 1 column 4"), ("{\"a\"\n 1}", "expected `:` at line 2 column 2"),
+        ("nul", "EOF while parsing a value at line 1 column 3"), ("1 2", "trailing characters at line 1 column 3"),
+        ("\"\\ud800x\"", "unexpected end of hex escape at line 1 column 8"), ("1e999", "number out of range at line 1 column 5"),
+        ("01", "invalid number at line 1 column 2"), ("[1 2]", "expected `,` or `]` at line 1 column 4")
+    ]
+    for x in cases { assert json_refusal(x.0) == .Some(x.1.clone()) }
+    assert json_refusal(" {\"a\": [1.5e3, \"\\u00e9\", null]} ") == .None
+}

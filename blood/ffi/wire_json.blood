@@ -1,0 +1,100 @@
+/// JSON to and from `SBW1` frames. Object keys keep their order, whole numbers in the `i32`
+/// range are integers, and `{"$bytes": [..]}` is a byte string.
+namespace syncbase.ffi
+
+fn wire_of(j: syncbase.core.Json) -> syncbase.core.WireValue fails { Failure } {
+    match j {
+        .Missing | .Null => .Null
+        .Bool(b) => .Bool(b)
+        .String(s) => .String(s.clone())
+        .Number(n) => match n {
+            .I64(i) => if i >= -2147483648 && i <= 2147483647 { .Int(i.to_i32()) } else { .Float(i.to_f64()) }
+            .F64(f) => syncbase.core.WireValue.number(f)
+            _ => .Float((j.unsigned() ?? 0).to_f64())
+        }
+        .Array(items) => .Array([wire_of(x)? for x in items])
+        .Object(entries) => {
+            if entries.len() == 1 && entries[0].0 == "$$bytes" && entries[0].1 is .Array(_) {
+                let .Some(b) = bytes_in(.Some(j)) else { fail invalid("`$$bytes` must be an array of 0..=255") }
+                return .Bytes(b)
+            }
+            .Object([(e.0.clone(), wire_of(e.1)?) for e in entries])
+        }
+    }
+}
+
+fn put_wire(mut w: std.json.Writer, v: syncbase.core.WireValue) {
+    match v {
+        .Null | .Undefined => w.null()
+        .Bool(b) => w.bool(b)
+        .Int(i) => w.i64(i.to_i64())
+        .Float(f) => { assert (try w.raw(syncbase.core.float_text(f, true))).is_ok() }
+        .String(s) => w.str(s)
+        .Bytes(b) => put_bytes(mut w, b)
+        .Array(items) => {
+            w.begin_array()
+            for x in items { put_wire(mut w, x) }
+            w.end_array()
+        }
+        .Object(entries) => {
+            w.begin_object()
+            for e in entries {
+                w.key(e.0)
+                put_wire(mut w, e.1)
+            }
+            w.end_object()
+        }
+    }
+}
+
+priv struct WireScan { data: [u8], at: u64 = 4, why: str = "" }
+
+priv fn WireScan.take(mut s: WireScan, n: u64, what: str) -> bool {
+    if n > s.data.len() - s.at { s.why = "unexpected eof while decoding $what"; return false }
+    s.at += n
+    true
+}
+
+priv fn WireScan.size(mut s: WireScan) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..6 {
+        if !s.take(1, "SBW1") { return .None }
+        let b = s.data[s.at - 1]
+        n |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return .Some(n & 0xffff_ffff) }
+    }
+    s.why = "serialization error: varint overflow in SBW1"
+    .None
+}
+
+priv fn WireScan.sized(mut s: WireScan, what: str) -> bool { if s.size() is .Some(n) { s.take(n, what) } else { false } }
+
+priv fn WireScan.value(mut s: WireScan, depth: u64) -> bool {
+    if depth > 512 { s.why = "serialization error: SBW1 nesting too deep"; return false }
+    if !s.take(1, "SBW1") { return false }
+    let tag = s.data[s.at - 1]
+    match tag {
+        0 | 1 | 2 | 3 => true
+        4 => s.take(4, "SBW1 int32")
+        5 => s.take(8, "SBW1 float64")
+        6 => s.sized("SBW1 string")
+        7 => s.sized("SBW1 bytes")
+        8 | 9 => {
+            let .Some(n) = s.size() else { return false }
+            for _ in 0..n {
+                if tag == 9 && !s.sized("SBW1 string") { return false }
+                if !s.value(depth + 1) { return false }
+            }
+            true
+        }
+        _ => { s.why = "invalid wire tag $tag for SBW1"; false }
+    }
+}
+
+/// Why `syncbase.core.decode_wire` refuses a frame.
+fn wire_refusal(data: [u8]) -> Failure {
+    if !syncbase.core.is_syncbase_binary(data) { return .Engine("serialization error: invalid SBW1 binary frame magic") }
+    let s = WireScan { data }
+    let _ = s.value(0)
+    .Engine(s.why.clone())
+}

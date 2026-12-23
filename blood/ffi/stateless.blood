@@ -1,0 +1,49 @@
+/// The functions that need no object.
+namespace syncbase.ffi
+
+fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
+    match op {
+        OP_SUBSCRIPTION_HASH => .Number(syncbase.core.subscription_hash(text(x.a)?, text(x.b)?, text(x.c)?).to_u64())
+        OP_MERGE_BUILTIN_CRDT => {
+            let (codec, updates) = (syncbase.core.normalize_crdt_codec(text(x.a)?), blobs_in(x.b))
+            .Blob(syncbase.core.merge_builtin_crdt(codec, updates) catch { _ => fail crdt_refusal(codec, updates) })
+        }
+        OP_MERGE_YRS_UPDATES => .Blob(syncbase.yjs.merge_updates_v1(blobs_in(x.a)) catch { e => fail yjs_refusal(e) })
+        OP_ENCODE_WIRE_JSON => .Blob(syncbase.core.encode_wire(wire_of(parse(x.a)?)?))
+        OP_DECODE_WIRE_JSON => {
+            let data = blob_in(x.a)
+            let v = syncbase.core.decode_wire(data) catch { _ => fail wire_refusal(data) }
+            let w = std.json.Writer.new()
+            put_wire(mut w, v)
+            .Json(w.finish_bytes())
+        }
+        OP_EVAL_SYNC_GROUPS => {
+            let list = parse(x.a)?
+            let templates = list.strings() catch { _ => fail misshapen() }
+            .Json(syncbase.core.to_json(syncbase.core.eval_sync_groups(templates, parse(x.b)?)))
+        }
+        OP_EVAL_DECLARATIVE_COMMAND => {
+            let raw = parse(x.a)?
+            let inner = raw.get("op")
+            let cmd = syncbase.core.CommandOpIR.parse(if inner is .Missing { raw } else { inner }) catch { _ => fail misshapen() }
+            let row: syncbase.core.Json = .Missing
+            if maybe_text(x.b) is .Some(b) { row = parse(b)? }
+            .Text(eval_command(cmd, row, parse(x.c)?)?)
+        }
+        OP_SCHEMA_JSON_FROM_LOCKFILE => .Text(schema_from_lockfile(parse(x.a)?)?)
+        OP_ENGINE_ROWS_FROM_SERVER => .Text(rows_from_server(parse(x.a)?)?)
+        OP_ENGINE_BATCH_FROM_SERVER => .MaybeText(batch_from_server(parse(x.a)?, x.n[0])?)
+        OP_ENGINE_OP_FROM_CLIENT => .Text(op_from_client(parse(x.a)?)?)
+        OP_CLIENT_MUTATIONS_FROM_ENGINE => .Text(mutations_from_engine(parse(x.a)?)?)
+        OP_CLIENT_ROWS_FROM_ENGINE => .Text(rows_from_engine(parse(x.a)?)?)
+        OP_ENGINE_QUERY_SPEC_FROM_CLIENT => .Text(query_spec_from_client(parse(x.a)?)?)
+        OP_CLIENT_QUERY_RESULT_FROM_ENGINE => .Text(query_result_from_engine(parse(x.a)?, text(x.b)?)?)
+        _ => fail .Panic("no such function: $op")
+    }
+}
+
+/// The patch of a declarative command as JSON, or `null` if it has none.
+fn eval_command(cmd: syncbase.core.CommandOpIR, row: syncbase.core.Json, payload: syncbase.core.Json) -> str fails { Failure } {
+    let patch = syncbase.core.eval_declarative_command(cmd, row, payload) catch { _ => fail increment_refusal() }
+    if patch is .Some(p) { json_text(p) } else { "null" }
+}
