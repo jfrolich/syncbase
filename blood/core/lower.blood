@@ -1,0 +1,329 @@
+/// Filters as operations on sets of documents: Rust's `query/index_exec/lower.rs`.
+///
+/// Every node stands for two sets: the documents that surely match, and those that may, whose
+/// rows are then checked against the whole filter. No other document matches. What the index
+/// cannot answer (`Residual`) may match everywhere.
+namespace syncbase.core
+
+/// One end of a range of an ordered index. With `check_lossy` a row whose key equals it is
+/// checked if the key may stand for several values.
+@derive(Eq)
+pub struct OrdBound { key: str, inclusive: bool, check_lossy: bool = false }
+
+@derive(Eq)
+pub enum Leaf {
+    /// One list. If not `exact`, it also names documents that do not match.
+    Key { key: PostingKey, exact: bool },
+    /// The keys of an ordered index between two bounds. With `all_maybe` every row is checked.
+    OrdRange { index: str, lo: Option<OrdBound>, hi: Option<OrdBound>, all_maybe: bool },
+    /// Row ids, ascending: looked up in the segments.
+    Ids(Vec<str>),
+}
+
+pub enum Node {
+    All,
+    Empty,
+    /// Why the index cannot answer.
+    Residual(str),
+    /// By its place in `Lowered.leaves`.
+    Leaf(u64),
+    And(Vec<Node>),
+    Or(Vec<Node>),
+    Not(Node),
+}
+
+pub struct Lowered {
+    root: Node = .All
+    leaves: Vec<Leaf> = []
+    /// Field and token of every term that adds to the score, ascending: those of `Text`
+    /// clauses on full-text fields that are not negated.
+    score_terms: Vec<(str, str)> = []
+    /// Whether there is a `Text` clause of any kind; hits then have a score.
+    has_text: bool = false
+}
+
+/// The live rows with keys of one index between two bounds, by key and then by id. A row
+/// with several such keys counts once, at the first of them in that order.
+@derive(Eq)
+pub struct ScanSpec {
+    model: str
+    index: str
+    /// A key and whether it belongs to the range.
+    lo: Option<(str, bool)> = .None
+    hi: Option<(str, bool)> = .None
+    limit: Option<u64> = .None
+    descending: bool = false
+}
+
+/// The rows with one key.
+pub fn ScanSpec.key(model: str, index: str, key: str) -> ScanSpec {
+    ScanSpec { model: model.clone(), index: index.clone(), lo: .Some((key.clone(), true)), hi: .Some((key.clone(), true)) }
+}
+
+/// The key, if the range is one.
+pub fn ScanSpec.point(s: ScanSpec) -> Option<str> {
+    if s.lo is .Some(lo) && s.hi is .Some(hi) && lo.1 && hi.1 && lo.0 == hi.0 { .Some(lo.0.clone()) } else { .None }
+}
+
+pub fn Node.needs_universe(n: Node) -> bool {
+    match n {
+        .All | .Residual(_) | .Not(_) => true
+        .Empty | .Leaf(_) => false
+        .And(list) | .Or(list) => list.any { c => c.needs_universe() }
+    }
+}
+
+priv fn Node.add_residuals(n: Node, mut out: Vec<str>) {
+    match n {
+        .Residual(why) => out.push(why.clone())
+        .And(list) | .Or(list) => { for c in list { c.add_residuals(mut out) } }
+        .Not(c) => c.add_residuals(mut out)
+        .All | .Empty | .Leaf(_) => {}
+    }
+}
+
+/// Why the index cannot answer some clauses, in their order.
+pub fn Lowered.residuals(l: Lowered) -> Vec<str> {
+    let out: Vec<str> = []
+    l.root.add_residuals(mut out)
+    out
+}
+
+/// The filter in one line, for `explain`.
+pub fn Lowered.describe(l: Lowered) -> str {
+    let out: str = ""
+    l.describe_node(l.root, mut out)
+    out
+}
+
+priv fn Lowered.describe_all(l: Lowered, name: str, list: Vec<Node>, mut out: str) {
+    out.push(name)
+    out.push("(")
+    for i in 0..list.len() {
+        if i > 0 { out.push(", ") }
+        l.describe_node(list[i], mut out)
+    }
+    out.push(")")
+}
+
+priv fn Lowered.describe_node(l: Lowered, n: Node, mut out: str) {
+    match n {
+        .All => out.push("All")
+        .Empty => out.push("Empty")
+        .Residual(why) => out.push("Residual($why)")
+        .And(list) => l.describe_all("And", list, mut out)
+        .Or(list) => l.describe_all("Or", list, mut out)
+        .Not(c) => {
+            out.push("Not(")
+            l.describe_node(c, mut out)
+            out.push(")")
+        }
+        .Leaf(i) => match l.leaves[i] {
+            .Key { key, exact } => {
+                out.push(if exact { "List(" } else { "SupersetList(" })
+                out.push(key.index)
+                out.push("=")
+                push_debug(mut out, key.key)
+                out.push(")")
+            }
+            .OrdRange { index, lo, hi, all_maybe } => {
+                out.push(if all_maybe { "SupersetRange(" } else { "Range(" })
+                out.push(index)
+                out.push(" ")
+                if lo is .Some(b) {
+                    out.push(if b.inclusive { "[" } else { "(" })
+                    push_debug(mut out, b.key)
+                } else { out.push("-inf") }
+                out.push("..")
+                if hi is .Some(b) {
+                    push_debug(mut out, b.key)
+                    out.push(if b.inclusive { "]" } else { ")" })
+                } else { out.push("+inf") }
+                out.push(")")
+            }
+            .Ids(ids) => out.push("RowLookup(ids=${ids.len()})")
+        }
+    }
+}
+
+/// Characters and bytes of a value that an ordered key keeps.
+const ORDERED_KEY_CHARS: u64 = 1023
+const ORDERED_KEY_BYTES: u64 = 2047
+
+/// Whether an ordered key may stand for more than one value: for a longer one than it holds.
+pub fn ordered_key_is_lossy(key: str) -> bool {
+    if key.len() < 2 + ORDERED_KEY_CHARS { return false }
+    if key.starts_with("s:") || key.starts_with("z:") { return key.char_count() >= 2 + ORDERED_KEY_CHARS }
+    key.starts_with("x:") && key.len() >= 2 + 2 * ORDERED_KEY_BYTES
+}
+
+/// Below this every whole `f64` prints as an `i64` of its value does.
+const EXACT_WHOLE: f64 = 9007199254740992.0
+
+/// The key of an equality list that names every row whose value equals `v`. Numbers are only
+/// exact away from zero, which has two signs, and below 2^53.
+priv fn exact_equality_key(v: Value) -> Option<str> {
+    match v {
+        .I64(x) => if x != 0 && x < 9007199254740992 && x > -9007199254740992 { v.to_index_key() } else { .None }
+        .F64(x) => if x != 0.0 && x < EXACT_WHOLE && x > -EXACT_WHOLE { v.to_index_key() } else { .None }
+        _ => v.to_index_key()
+    }
+}
+
+priv fn is_ordered(m: ModelSchema, field: str) -> bool { m.fields.any { f => f.indexed && f.name == field } }
+
+/// An index on `field` alone that keeps equality lists.
+priv fn equality_index(m: ModelSchema, field: str) -> Option<str> {
+    for x in m.indexes { if x.fields.len() == 1 && x.fields[0] == field && m.stores_equality_list(x.name) { return .Some(x.name.clone()) } }
+    .None
+}
+
+priv fn Lowered.leaf(mut l: Lowered, move leaf: Leaf) -> Node {
+    if l.leaves.find_index({ x => x == leaf }) is .Some(i) { return .Leaf(i) }
+    l.leaves.push(leaf)
+    .Leaf(l.leaves.len() - 1)
+}
+
+priv fn Lowered.range(mut l: Lowered, field: str, move lo: Option<OrdBound>, move hi: Option<OrdBound>, all_maybe: bool = false) -> Node {
+    l.leaf(.OrdRange { index: ordered_index_name(field), lo, hi, all_maybe })
+}
+
+/// Every row with a value in `field`.
+priv fn Lowered.with_value(mut l: Lowered, field: str) -> Node { l.range(field, .None, .None) }
+
+priv fn Lowered.equal(mut l: Lowered, m: ModelSchema, field: str, v: Value) -> Node {
+    if field == "_id" { return if v is .String(id) { l.leaf(.Ids([id.clone()])) } else { .Empty } }
+    if is_ordered(m, field) {
+        let .Some(key) = encode_ordered_index_key(v) else { return .Not(l.with_value(field)) }
+        let b = OrdBound { key, inclusive: true, check_lossy: true }
+        return l.range(field, .Some(b.clone()), .Some(b))
+    }
+    if equality_index(m, field) is .Some(index) && exact_equality_key(v) is .Some(key) {
+        return l.leaf(.Key { key: PostingKey { model: m.name.clone(), index, key }, exact: false })
+    }
+    .Residual("$field is not indexed")
+}
+
+priv fn Lowered.one_of(mut l: Lowered, m: ModelSchema, field: str, values: Vec<Value>) -> Node {
+    if values.is_empty() { return .Empty }
+    if field == "_id" {
+        let ids: Vec<str> = []
+        for v in values { if v is .String(id) { ids.push(id.clone()) } }
+        if ids.is_empty() { return .Empty }
+        ids.sort()
+        ids.dedup()
+        return l.leaf(.Ids(ids))
+    }
+    let list: Vec<Node> = []
+    let residual = false
+    for v in values {
+        let n = l.equal(m, field, v)
+        if n is .Residual(_) { residual = true }
+        list.push(n)
+    }
+    if list.len() == 1 { return list.try_pop() ?? .Empty }
+    if residual { .Residual("$field is not indexed") } else { .Or(list) }
+}
+
+priv fn Lowered.text(mut l: Lowered, m: ModelSchema, field: Option<str>, query: str, prefix: bool, negated: bool) -> Node {
+    l.has_text = true
+    if field is .Some(f) && m.fields.any({ x => x.full_text && x.name == f }) {
+        let (whole, last) = full_text_query_terms(query, prefix)
+        let list: Vec<Node> = []
+        let index = full_text_index_name(f)
+        for t in whole {
+            if !negated { l.score_terms.push((f.clone(), t.clone())) }
+            list.push(l.leaf(.Key { key: PostingKey { model: m.name.clone(), index: index.clone(), key: t.clone() }, exact: true }))
+        }
+        // The word being typed stands for every word it starts.
+        if last is .Some(p) {
+            list.push(l.leaf(.OrdRange { index, lo: .Some(OrdBound { key: p.clone(), inclusive: true }), hi: .Some(OrdBound { key: prefix_successor(p), inclusive: false }), all_maybe: false }))
+        }
+        if list.is_empty() { return .All }
+        return if list.len() == 1 { list.try_pop() ?? .All } else { .And(list) }
+    }
+    let tokens: Vec<str> = []
+    if words(query, mut tokens, true).0 == 0 { return .All }
+    .Residual(if field is .Some(f) { "substring text on $f" } else { "substring text on every field" })
+}
+
+priv fn Lowered.lower(mut l: Lowered, m: ModelSchema, f: FilterExpr, negated: bool) -> Node {
+    match f {
+        .All => .All
+        .Eq { field, value } => l.equal(m, field, value)
+        .Ne { field, value } => .Not(l.equal(m, field, value))
+        .In { field, values } => l.one_of(m, field, values)
+        .NotIn { field, values } => .Not(l.one_of(m, field, values))
+        .Range { field, gt, gte, lt, lte } => {
+            if !is_ordered(m, field) { return .Residual("range on unindexed $field") }
+            let lo = if gt.is_some() { ordered_bound(gt, gte.is_some()) } else { ordered_bound(gte, true) }
+            let hi = if lt.is_some() { ordered_bound(lt, lte.is_some()) } else { ordered_bound(lte, true) }
+            l.range(field, lo, hi)
+        }
+        .Exists { field } => if field == "_id" { .All } else if is_ordered(m, field) { l.with_value(field) } else { .Residual("exists on unindexed $field") }
+        .Prefix { field, prefix } => {
+            if !is_ordered(m, field) { return .Residual("prefix on unindexed $field") }
+            let (min, max, inclusive) = ordered_prefix_range(prefix)
+            let truncated = inclusive && min == max
+            l.range(field, .Some(OrdBound { key: min, inclusive: true }), .Some(OrdBound { key: max, inclusive }), truncated)
+        }
+        .Text { field, query, prefix } => l.text(m, field, query, prefix, negated)
+        .And { clauses } => {
+            if clauses.is_empty() { return .All }
+            let list: Vec<Node> = []
+            for c in clauses { list.push(l.lower(m, c, negated)) }
+            l.add_compound_lists(m, clauses, mut list)
+            .And(list)
+        }
+        .Or { clauses } => {
+            if clauses.is_empty() { return .Empty }
+            let list: Vec<Node> = []
+            for c in clauses { list.push(l.lower(m, c, negated)) }
+            .Or(list)
+        }
+        .Not { clause } => .Not(l.lower(m, clause, true))
+    }
+}
+
+priv fn ordered_bound(v: Option<Value>, inclusive: bool) -> Option<OrdBound> {
+    if v is .Some(x) && encode_ordered_index_key(x) is .Some(key) { .Some(OrdBound { key, inclusive, check_lossy: true }) } else { .None }
+}
+
+/// The value that one of `clauses` asks `field` to equal; not null.
+pub fn bound_value(clauses: Vec<FilterExpr>, field: str) -> Option<Value> {
+    for c in clauses { if c is .Eq { field: f, value } && f == field && !(value is .Null) { return .Some(value.clone()) } }
+    .None
+}
+
+/// Lists of the compound indexes whose fields `clauses` bind, where some field has no
+/// ordered index of its own. They also name rows that do not match.
+priv fn Lowered.add_compound_lists(mut l: Lowered, m: ModelSchema, clauses: Vec<FilterExpr>, mut out: Vec<Node>) {
+    for x in m.indexes {
+        if x.fields.len() < 2 || x.fields.all({ f => is_ordered(m, f) }) { continue }
+        let values: Vec<Value> = []
+        for f in x.fields { if bound_value(clauses, f) is .Some(v) { values.push(v) } }
+        if values.len() < x.fields.len() { continue }
+        if encode_compound_ordered_key(values) is .Some(key) {
+            out.push(l.leaf(.Key { key: PostingKey { model: m.name.clone(), index: compound_ordered_index_name(x.name), key }, exact: false }))
+        }
+    }
+}
+
+/// `filter` over the lists of `model`; without one every row matches.
+pub fn lower(model: ModelSchema, filter: Option<FilterExpr>) -> Lowered {
+    let out = Lowered {}
+    if filter is .Some(f) { out.root = out.lower(model, f, false) }
+    out.score_terms.sort()
+    out.score_terms.dedup()
+    out
+}
+
+/// One list or range of lists, all of it exact.
+pub fn lower_scan(s: ScanSpec) -> Lowered {
+    let leaf: Leaf = if s.point() is .Some(key) { .Key { key: PostingKey { model: s.model.clone(), index: s.index.clone(), key }, exact: true } } else {
+        .OrdRange { index: s.index.clone(), lo: scan_bound(s.lo), hi: scan_bound(s.hi), all_maybe: false }
+    }
+    Lowered { root: .Leaf(0), leaves: [leaf] }
+}
+
+priv fn scan_bound(b: Option<(str, bool)>) -> Option<OrdBound> { if b is .Some(x) { .Some(OrdBound { key: x.0.clone(), inclusive: x.1 }) } else { .None } }

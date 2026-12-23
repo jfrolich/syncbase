@@ -32,6 +32,16 @@ priv fn tagged_hex(tag: str, x: u64) -> str {
 const COMPOUND_SEPARATOR: str = "\x00\x01"
 const COMPOUND_NUL: str = "\x00\x02"
 
+/// The key of a compound index for these values; `None` if one is null.
+pub fn encode_compound_ordered_key(values: Vec<Value>) -> Option<str> {
+    let out: str = ""
+    for i in 0..values.len() {
+        if i > 0 { out.push(COMPOUND_SEPARATOR) }
+        out.push(encode_ordered_index_key(values[i])?.replace("\x00", COMPOUND_NUL))
+    }
+    .Some(out)
+}
+
 /// The range `[lo, hi)` of the compound keys that start with `values`. `None` when a value
 /// is null, or so long that others share its key.
 pub fn compound_ordered_prefix(values: Vec<Value>) -> Option<(str, str)> {
