@@ -1,1 +1,1 @@
-Workspace { members: ["core", "trial", "yjs", "native-store", "server"] }
+Workspace { members: ["core", "trial", "yjs", "native-store", "server", "compare/server-load"] }

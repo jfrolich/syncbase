@@ -1,0 +1,5 @@
+Package {
+    name: "syncbase.server_load"
+    entry: "syncbase.server_load.main"
+    caps: [.Clock, .Scheduler, .Stdio]
+}
