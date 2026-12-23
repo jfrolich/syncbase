@@ -1,0 +1,254 @@
+namespace syncbase.yjs
+
+// A cursor names the two neighboring clocks without first splitting the
+// document. All edits are staged in a single Update, then integrated atomically.
+priv struct Cursor {
+    parent: Id
+    left: Id = Id {}
+    right: Id = Id {}
+    item: u64 = 0
+    offset: u64 = 0
+    attrs: Vec<Attr> = []
+}
+
+priv fn seek(d: YrsDocument, field: str, node: u64, index: u32) -> Cursor fails { Error } {
+    let c = Cursor { parent: d.items[node].block.id, item: children(d, field, node) }
+    let n = index.to_u64()
+    while c.item != 0 {
+        let b = d.items[c.item].block
+        if n == 0 || n < visible(b) {
+            c.offset = n
+            c.right = Id { client: b.id.client, clock: b.id.clock + n }
+            if n > 0 { c.left = Id { client: b.id.client, clock: c.right.clock - 1 } }
+            break
+        }
+        if b.kind == 6 { mark(mut c.attrs, b)? }
+        n -= visible(b)
+        c.left = Id { client: b.id.client, clock: b.end() - 1 }
+        c.item = d.items[c.item].next
+    }
+    c
+}
+
+priv fn advance(d: YrsDocument, mut c: Cursor) fails { Error } {
+    let b = d.items[c.item].block
+    if b.kind == 6 { mark(mut c.attrs, b)? }
+    c.left = Id { client: b.id.client, clock: b.end() - 1 }
+    c.item = d.items[c.item].next
+    c.right = d.items[c.item].block.id
+    c.offset = 0
+}
+
+priv fn next_id(d: YrsDocument, u: Update) -> Id {
+    let clock = if u.blocks.len() == 0 { clock_for(d.vector, d.client) } else { u.blocks[u.blocks.len() - 1].end() }
+    Id { client: d.client, clock }
+}
+
+priv fn emit(d: YrsDocument, field: str, mut u: Update, mut c: Cursor, kind: u8, move data: Vec<u8>) fails { Error } {
+    let id = next_id(d, u)
+    let size = if kind == 4 { units(data) } else { 1 }
+    if size == 0 { return }
+    if id.clock + size > 4_294_967_295 || u.blocks.len() >= 100_000 { fail .Limit }
+    let b = Block { id, kind, size, origin: c.left, right: c.right, data: move data }
+    if !c.left.present() && !c.right.present() {
+        b.parent = c.parent
+        if !b.parent.present() { b.root = field.clone() }
+    }
+    c.left = Id { client: d.client, clock: b.end() - 1 }
+    u.blocks.push(move b)
+}
+
+priv fn finish(mut d: YrsDocument, mut u: Update) -> Vec<u8> fails { Error } {
+    let data = u.encode_transaction()?
+    d.apply_update(data)?
+    data
+}
+
+priv fn attributes(value: std.json.DocNode) -> Vec<Attr> fails { Error } {
+    if !value.is_object() { fail .Invalid }
+    let attrs: Vec<Attr> = []
+    let it = value.fields()
+    while it.next(value) is .Some(f) { attrs.push(Attr { key: f.key_str(), value: text(f.value.raw_bytes())? }) }
+    attrs.sort()
+    attrs
+}
+
+priv fn get_attr(attrs: [Attr], key: str) -> str {
+    for a in attrs { if a.key == key { return a.value.clone() } }
+    "null"
+}
+
+priv fn emit_mark(d: YrsDocument, mut u: Update, mut c: Cursor, a: Attr) fails { Error } {
+    let w = std.bytes.Bytes.new()
+    blob(mut w, a.key)
+    blob(mut w, a.value)
+    emit(d, "", mut u, mut c, 6, w.into_vec())?
+}
+
+priv fn emit_text(d: YrsDocument, mut u: Update, mut c: Cursor, chunk: [u8]) fails { Error } {
+    if chunk.len() > 0 { emit(d, "", mut u, mut c, 4, chunk.to_vec())? }
+}
+
+priv fn minimize(d: YrsDocument, mut c: Cursor, mut marks: Vec<Attr>, restoring: bool) fails { Error } {
+    while c.item != 0 {
+        let b = d.items[c.item].block
+        if b.kind == 6 {
+            let r = Reader { data: b.data }
+            let key = text(r.string()?)?
+            let value = text(r.string()?)?
+            if !marks.any({ a => a.key == key && a.value == value }) { break }
+            if restoring { marks.retain { a => a.key != key } }
+        } else if b.kind > 1 { break }
+        advance(d, mut c)?
+    }
+}
+
+priv fn styled(d: YrsDocument, mut u: Update, mut c: Cursor, mut marks: Vec<Attr>, chunk: [u8], len: u64) fails { Error } {
+    if len == 0 {
+        for a in c.attrs {
+            if !marks.any({ m => m.key == a.key }) { marks.push(Attr { key: a.key.clone(), value: "null" }) }
+        }
+    }
+    minimize(d, mut c, mut marks, false)?
+    let restore: Vec<Attr> = []
+    for a in marks {
+        let value = get_attr(c.attrs, a.key)
+        if value != a.value {
+            restore.push(Attr { key: a.key.clone(), value })
+            emit_mark(d, mut u, mut c, a)?
+        }
+    }
+    if len == 0 { emit_text(d, mut u, mut c, chunk)? }
+    else {
+        let remaining = len
+        while c.item != 0 {
+            let b = d.items[c.item].block
+            if remaining == 0 && (restore.len() == 0 || visible(b) > 0) { break }
+            if b.kind == 6 {
+                let r = Reader { data: b.data }
+                let key = text(r.string()?)?
+                let value = text(r.string()?)?
+                if marks.any({ a => a.key == key }) {
+                    restore.retain { a => a.key != key }
+                    if get_attr(marks, key) != value { restore.push(Attr { key, value }) }
+                    u.deletes.push(Deletion { id: b.id, end: b.end() })
+                }
+            } else if visible(b) > 0 {
+                let available = b.size - c.offset
+                if remaining < available {
+                    c.right = Id { client: b.id.client, clock: b.id.clock + c.offset + remaining }
+                    c.left = Id { client: b.id.client, clock: c.right.clock - 1 }
+                    break
+                }
+                remaining -= available
+            }
+            advance(d, mut c)?
+        }
+    }
+    minimize(d, mut c, mut restore, true)?
+    for a in restore { emit_mark(d, mut u, mut c, a)? }
+}
+
+pub fn YrsDocument.xml_text_insert(mut d: YrsDocument, field: str, path: [u32], index: u32, chunk: str, marks_json: Option<str>) -> Vec<u8> fails { Error } {
+    let node = target(d, field, path)?
+    if xml_kind(d.items[node].block) != 6 { fail .Invalid }
+    let c = seek(d, field, node, index)?
+    let u = Update {}
+    if marks_json is .Some(json) {
+        let parsed = parse_json(json)?
+        let marks = attributes(parsed.root())?
+        styled(d, mut u, mut c, mut marks, chunk, 0)?
+    } else {
+        while c.item != 0 && d.items[c.item].block.kind <= 1 { advance(d, mut c)? }
+        emit_text(d, mut u, mut c, chunk)?
+    }
+    finish(mut d, mut u)?
+}
+
+pub fn YrsDocument.xml_text_format(mut d: YrsDocument, field: str, path: [u32], index: u32, len: u32, marks_json: str) -> Vec<u8> fails { Error } {
+    let parsed = parse_json(marks_json)?
+    let marks = attributes(parsed.root())?
+    let node = target(d, field, path)?
+    if xml_kind(d.items[node].block) != 6 { fail .Invalid }
+    let c = seek(d, field, node, index)?
+    let u = Update {}
+    let n = std.num.min(len.to_u64(), length(d, c.item) - c.offset)
+    if n > 0 { styled(d, mut u, mut c, mut marks, "", n)? }
+    finish(mut d, mut u)?
+}
+
+priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fails { Error } {
+    let todo: Vec<u64> = []
+    let remaining = len.to_u64()
+    let start = c.item
+    let initial = c.attrs.clone()
+    let partial = false
+    while remaining != 0 && c.item != 0 {
+        let b = d.items[c.item].block
+        if visible(b) > 0 {
+            let n = std.num.min(remaining, b.size - c.offset)
+            partial = c.offset + n < b.size
+            if b.kind == 7 { todo.push(c.item) }
+            else { u.deletes.push(Deletion { id: c.right, end: c.right.clock + n }) }
+            remaining -= n
+        }
+        advance(d, mut c)?
+    }
+    // Clean format transitions that no longer separate two runs. Do not
+    // consume a trailing mark past a partially deleted text block.
+    if initial.len() > 0 && len > 0 {
+        while !partial && c.item != 0 && visible(d.items[c.item].block) == 0 { advance(d, mut c)? }
+        let i = start
+        while i != 0 && i != c.item {
+            let b = d.items[i].block
+            if b.kind == 6 {
+                let r = Reader { data: b.data }
+                let key = text(r.string()?)?
+                let value = text(r.string()?)?
+                if get_attr(c.attrs, key) != value || get_attr(initial, key) == value {
+                    u.deletes.push(Deletion { id: b.id, end: b.end() })
+                }
+            }
+            i = d.items[i].next
+        }
+    }
+    todo.reverse()
+    while todo.len() != 0 {
+        let node = todo.pop() catch { NotFound { .. } => fail .Invalid }
+        let b = d.items[node].block
+        u.deletes.push(Deletion { id: b.id, end: b.end() })
+        if b.kind != 7 { continue }
+        // The binding deletes children depth-first, then map entries. The
+        // order is observable in the pre-commit transaction delete set.
+        for s in d.branches {
+            if s.parent != b.id || !s.keyed { continue }
+            let last = s.first
+            while d.items[last].next != 0 { last = d.items[last].next }
+            if d.items[last].block.kind > 1 { todo.push(last) }
+        }
+        let i = d.first("", b.id)
+        while d.items[i].next != 0 { i = d.items[i].next }
+        while i != 0 {
+            if d.items[i].block.kind > 1 { todo.push(i) }
+            i = d.items[i].prev
+        }
+    }
+}
+
+pub fn YrsDocument.xml_text_delete(mut d: YrsDocument, field: str, path: [u32], index: u32, len: u32) -> Vec<u8> fails { Error } {
+    let node = target(d, field, path)?
+    if xml_kind(d.items[node].block) != 6 { fail .Invalid }
+    let c = seek(d, field, node, index)?
+    let u = Update {}
+    remove_range(d, mut u, mut c, len)?
+    finish(mut d, mut u)?
+}
+
+pub fn YrsDocument.xml_delete_children(mut d: YrsDocument, field: str, path: [u32], index: u32, len: u32) -> Vec<u8> fails { Error } {
+    let node = target(d, field, path)?
+    if node != 0 && xml_kind(d.items[node].block) != 3 { fail .Invalid }
+    let c = seek(d, field, node, index)?
+    let u = Update {}
+    remove_range(d, mut u, mut c, len)?
+    finish(mut d, mut u)?
+}

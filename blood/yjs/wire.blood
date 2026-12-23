@@ -1,0 +1,265 @@
+namespace syncbase.yjs
+
+@derive(Copy)
+pub enum Error { Invalid, Limit }
+
+@derive(Copy)
+pub struct Reader { data: [u8], priv pos: u64 = 0 }
+
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Error } {
+    if n > r.data.len() - r.pos { fail .Invalid }
+    let at = r.pos
+    r.pos += n
+    r.data[at..r.pos]
+}
+
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Error } { r.take(1)?[0] }
+
+pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
+    let x: u64 = 0
+    for i in 0..5 {
+        let b = r.byte()?
+        if i == 4 && b > 15 { fail .Invalid }
+        x |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return x }
+    }
+    fail .Invalid
+}
+
+priv fn put(mut w: std.bytes.Bytes, n: u64) {
+    let x = n
+    while x >= 128 {
+        w.push_byte(((x & 127) | 128).to_u8())
+        x >>= 7
+    }
+    w.push_byte(x.to_u8())
+}
+
+priv fn blob(mut w: std.bytes.Bytes, data: [u8]) {
+    put(mut w, data.len())
+    w.push_bytes(data)
+}
+
+pub fn Reader.string(mut r: Reader) -> [u8] fails { Error } {
+    let n = r.num()?
+    let s = r.take(n)?
+    std.bytes.validate_utf8(s) catch { std.Malformed { .. } => fail .Invalid }
+    s
+}
+
+// Consume lib0 Any with an explicit stack of container counts. Never reserve
+// based on a wire count, even for nested arrays inside an opaque peer map.
+@derive(Copy)
+priv struct Frame { count: u64, keys: bool }
+
+priv fn Reader.any_value(mut r: Reader) fails { Error } {
+    let stack: Vec<Frame> = [Frame { count: 1, keys: false }]
+    while stack.len() > 0 {
+        let i = stack.len() - 1
+        if stack[i].count == 0 {
+            stack.truncate(i)
+            continue
+        }
+        stack[i].count -= 1
+        if stack[i].keys { let _ = r.string()? }
+        match r.byte()? {
+            127 | 126 | 121 | 120 => {}
+            125 => {
+                let n: u64 = 1
+                let b = r.byte()?
+                while b >= 128 {
+                    if n == 10 { fail .Invalid }
+                    n += 1
+                    b = r.byte()?
+                }
+                if n == 10 && b > 2 { fail .Invalid }
+            }
+            124 => { let _ = r.take(4)? }
+            123 | 122 => { let _ = r.take(8)? }
+            119 => { let _ = r.string()? }
+            116 => { let n = r.num()?; let _ = r.take(n)? }
+            kind if kind == 117 || kind == 118 => {
+                if stack.len() >= 1024 { fail .Limit }
+                stack.push(Frame { count: r.num()?, keys: kind == 118 })
+            }
+            _ => fail .Invalid
+        }
+    }
+}
+
+priv fn units(s: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    // One unit per non-continuation byte, plus one per 1111xxxx lead.
+    while s.len() - i >= 8 {
+        let x = std.bytes.load_u64_le(s, i)
+        let high: u64 = 0x8080808080808080
+        let continuation = x & ~(x << 1) & high
+        let pair = x & (x << 1) & (x << 2) & (x << 3) & high
+        n += 8 - continuation.popcount() + pair.popcount()
+        i += 8
+    }
+    for b in s[i..] {
+        if b >= 240 { n += 2 } else if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+priv fn boundary(s: [u8], offset: u64) -> u64 fails { Error } {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b >= 128 && b < 192 { continue }
+        if n == offset { return i }
+        n += if b >= 240 { 2 } else { 1 }
+    }
+    if n != offset { fail .Invalid }
+    s.len()
+}
+
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
+
+pub fn Id.present(id: Id) -> bool { id.client < 4_294_967_296 }
+pub fn Reader.id(mut r: Reader) -> Id fails { Error } { Id { client: r.num()?, clock: r.num()? } }
+pub fn Id.write(id: Id, mut w: std.bytes.Bytes) { put(mut w, id.client); put(mut w, id.clock) }
+
+pub struct Block {
+    id: Id
+    size: u64 = 1
+    kind: u8
+    origin: Id = Id {}
+    right: Id = Id {}
+    parent: Id = Id {}
+    root: str = ""
+    keyed: bool = false
+    key: str = ""
+    data: Vec<u8> = []
+}
+
+pub fn Block.end(b: Block) -> u64 { b.id.clock + b.size }
+
+priv fn text(s: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail .Invalid }
+}
+
+pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
+    let info = r.byte()?
+    let b = Block { id, kind: info & 31, keyed: (info & 32) != 0 }
+    if info == 0 || info == 10 {
+        b.size = r.num()?
+    } else {
+        if (info & 128) != 0 { b.origin = r.id()? }
+        if (info & 64) != 0 { b.right = r.id()? }
+        if (info & 192) == 0 {
+            match r.num()? {
+                0 => { b.parent = r.id()? }
+                1 => { b.root = text(r.string()?)? }
+                _ => fail .Invalid
+            }
+            if b.keyed { b.key = text(r.string()?)? }
+        }
+        // Same-client dependencies always precede the block they created.
+        // Retaining impossible self-references as pending would leak slots.
+        if (b.origin.client == id.client && b.origin.clock >= id.clock) ||
+            (b.right.client == id.client && b.right.clock >= id.clock) ||
+            (b.parent.client == id.client && b.parent.clock >= id.clock) { fail .Invalid }
+        let start = r.pos
+        match b.kind {
+            1 => { b.size = r.num()? }
+            2 | 8 => {
+                b.size = r.num()?
+                let at = r.pos
+                for _ in 0..b.size {
+                    if b.kind == 8 { r.any_value()? } else { let _ = r.string()? }
+                }
+                b.data = r.data[at..r.pos].to_vec()
+            }
+            3 => { let n = r.num()?; let _ = r.take(n)? }
+            4 => {
+                let s = r.string()?
+                b.size = units(s)
+                let bytes = std.bytes.Bytes.with_capacity(s.len())
+                bytes.push_bytes(s)
+                b.data = bytes.into_vec()
+            }
+            5 | 6 => {
+                if b.kind == 6 { let _ = r.string()? }
+                let json = r.string()?
+                if json.len() > 1_048_576 { fail .Limit }
+                let _ = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
+            }
+            7 => {
+                match r.byte()? {
+                    0 | 1 | 2 | 4 | 5 | 6 | 9 | 15 => {}
+                    3 => { let _ = r.string()? }
+                    _ => fail .Invalid
+                }
+            }
+            9 => { let _ = r.string()?; r.any_value()? }
+            11 => {
+                // yrs Move is not edited locally. Retain the signed flags and
+                // one or two sticky IDs verbatim for peers that understand it.
+                let flags = r.byte()?
+                let byte = flags
+                let n: u64 = 1
+                while byte >= 128 {
+                    if n == 5 { fail .Invalid }
+                    byte = r.byte()?
+                    n += 1
+                }
+                let _ = r.id()?
+                if (flags & 1) == 0 { let _ = r.id()? }
+            }
+            _ => fail .Invalid
+        }
+        if b.kind == 3 || (b.kind >= 5 && b.kind != 8) { b.data = r.data[start..r.pos].to_vec() }
+    }
+    if b.size == 0 || b.end() > 4_294_967_295 { fail .Invalid }
+    b
+}
+
+pub fn Block.write(b: Block, mut w: std.bytes.Bytes) {
+    let info = b.kind
+    if b.origin.present() { info |= 128 }
+    if b.right.present() { info |= 64 }
+    if b.keyed { info |= 32 }
+    w.push_byte(info)
+    if b.kind != 0 && b.kind != 10 {
+        if b.origin.present() { b.origin.write(mut w) }
+        if b.right.present() { b.right.write(mut w) }
+        if (info & 192) == 0 {
+            if b.parent.present() { w.push_byte(0); b.parent.write(mut w) }
+            else { w.push_byte(1); blob(mut w, b.root) }
+            if b.keyed { blob(mut w, b.key) }
+        }
+    }
+    match b.kind {
+        0 | 1 | 2 | 8 | 10 => { put(mut w, b.size) }
+        4 => { put(mut w, b.data.len()) }
+        _ => {}
+    }
+    w.push_bytes(b.data)
+}
+
+pub fn Block.cut(b: Block, offset: u64) -> u64 fails { Error } {
+    if b.kind == 4 { return boundary(b.data, offset)? }
+    let r = Reader { data: b.data }
+    if b.kind == 2 || b.kind == 8 {
+        for _ in 0..offset {
+            if b.kind == 8 { r.any_value()? } else { let _ = r.string()? }
+        }
+    }
+    r.pos
+}
+
+pub fn Block.suffix(b: Block, offset: u64) -> Block fails { Error } {
+    if offset == 0 || offset >= b.size { fail .Invalid }
+    let at = b.cut(offset)?
+    let part = Block { id: b.id, size: b.size, kind: b.kind, right: b.right, keyed: b.keyed }
+    part.id.clock += offset
+    part.size -= offset
+    if b.kind != 0 && b.kind != 10 { part.origin = Id { client: b.id.client, clock: part.id.clock - 1 } }
+    part.data = b.data[at..].to_vec()
+    part
+}

@@ -1,0 +1,186 @@
+namespace syncbase.yjs
+
+@derive(Copy)
+priv struct Container { remaining: u64, object: bool, first: bool = true }
+
+priv fn number_json(n: f64) -> str {
+    if n.is_finite() { std.json.encode(n) } else { "null" }
+}
+
+// Render the last value of a lib0 Any block (the active map assignment).
+priv fn attr_json(b: Block) -> str fails { Error } {
+    let r = Reader { data: b.data }
+    let stack: Vec<Container> = [Container { remaining: b.size, object: false }]
+    let out = ""
+    while stack.len() != 0 {
+        let i = stack.len() - 1
+        if stack[i].remaining == 0 {
+            if i != 0 { out.push(if stack[i].object { "}" } else { "]" }) }
+            stack.truncate(i)
+            continue
+        }
+        stack[i].remaining -= 1
+        if i == 0 { out = "" } else if !stack[i].first { out.push(",") }
+        stack[i].first = false
+        if stack[i].object { out.push(std.json.encode(text(r.string()?)?)); out.push(":") }
+        match r.byte()? {
+            127 | 126 => { out.push("null") }
+            125 => {
+                let byte = r.byte()?
+                let n = (byte & 63).to_u64()
+                if (byte & 64) != 0 { out.push("-") }
+                let shift: u64 = 6
+                while byte >= 128 {
+                    byte = r.byte()?
+                    if shift > 62 || (shift == 62 && byte > 3) { fail .Invalid }
+                    n |= (byte & 127).to_u64() << shift
+                    shift += 7
+                }
+                out.push(std.json.encode(n))
+            }
+            124 => { out.push(number_json(std.f32.from_bits(std.bytes.load_u32_be(r.take(4)?, 0)).to_f64())) }
+            123 => { out.push(number_json(std.f64.from_bits(std.bytes.load_u64_be(r.take(8)?, 0)))) }
+            122 => { out.push(std.json.encode(std.bytes.load_u64_be(r.take(8)?, 0).cast_signed())) }
+            121 => { out.push("false") }
+            120 => { out.push("true") }
+            119 => { out.push(std.json.encode(text(r.string()?)?)) }
+            kind if kind == 117 || kind == 118 => {
+                out.push(if kind == 118 { "{" } else { "[" })
+                stack.push(Container { remaining: r.num()?, object: kind == 118 })
+            }
+            116 => {
+                let n = r.num()?
+                out.push("[")
+                for k in 0..n { if k > 0 { out.push(",") }; out.push(std.json.encode(r.byte()?)) }
+                out.push("]")
+            }
+            _ => fail .Invalid
+        }
+        if out.len() > 16_777_216 { fail .Limit }
+    }
+    out
+}
+
+@derive(Eq, Ord)
+priv struct Attr { key: str, value: str }
+
+priv fn attrs_json(mut attrs: Vec<Attr>) -> str {
+    attrs.sort()
+    let out = "{"
+    for a in attrs {
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(a.key))
+        out.push(":")
+        out.push(a.value)
+    }
+    out.push("}")
+    out
+}
+
+priv fn element_attrs(d: YrsDocument, parent: Id) -> str fails { Error } {
+    let attrs: Vec<Attr> = []
+    for s in d.branches {
+        if !s.keyed || s.parent != parent { continue }
+        let i = s.first
+        while i != 0 && d.items[i].next != 0 { i = d.items[i].next }
+        if i != 0 && d.items[i].block.kind == 8 {
+            attrs.push(Attr { key: s.key.clone(), value: attr_json(d.items[i].block)? })
+        }
+    }
+    attrs_json(mut attrs)
+}
+
+priv fn mark(mut attrs: Vec<Attr>, b: Block) fails { Error } {
+    let r = Reader { data: b.data }
+    let key = text(r.string()?)?
+    let value = text(r.string()?)?
+    attrs.retain { a => a.key != key }
+    if value != "null" { attrs.push(Attr { key, value }) }
+}
+
+priv fn deltas(d: YrsDocument, parent: Id, mut out: str, mut plain: str) fails { Error } {
+    let attrs: Vec<Attr> = []
+    let i = d.first("", parent)
+    let run = ""
+    let first = true
+    loop {
+        let b = d.items[i].block
+        if i == 0 || b.kind >= 5 {
+            if run.len() > 0 {
+                if !first { out.push(",") }
+                first = false
+                out.push("{\"insert\":")
+                out.push(std.json.encode(run))
+                if attrs.len() > 0 { out.push(",\"attrs\":"); out.push(attrs_json(mut attrs)) }
+                out.push("}")
+                if out.len() > 16_777_216 { fail .Limit }
+                plain.push(run)
+                run = ""
+            }
+            if i == 0 { break }
+            if b.kind == 6 { mark(mut attrs, b)? }
+            if b.kind == 5 {
+                let r = Reader { data: b.data }
+                let parsed = parse_json(text(r.string()?)?)?
+                if parsed.root().as_str() is .Some(s) {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push("{\"insert\":")
+                    out.push(std.json.encode(s))
+                    if attrs.len() > 0 { out.push(",\"attrs\":"); out.push(attrs_json(mut attrs)) }
+                    out.push("}")
+                    plain.push(s)
+                    if out.len() > 16_777_216 { fail .Limit }
+                }
+            }
+        } else if b.kind == 4 { run.push(text(b.data)?) }
+        i = d.items[i].next
+    }
+}
+
+priv struct Level { next: u64, first: bool = true, leaf: bool = true, line: str = "" }
+
+priv fn render(d: YrsDocument, field: str, plain: bool) -> str fails { Error } {
+    let stack: Vec<Level> = [Level { next: d.first(field, Id {}), leaf: false }]
+    let out = "["
+    let lines = ""
+    while stack.len() != 0 {
+        let depth = stack.len() - 1
+        let i = stack[depth].next
+        if i == 0 {
+            if stack[depth].leaf {
+                let line = stack[depth].line.trim()
+                if line.len() > 0 { if lines.len() > 0 { lines.push("\n") }; lines.push(line) }
+            }
+            stack.truncate(depth)
+            out.push(if depth == 0 { "]" } else { "]}" })
+            continue
+        }
+        stack[depth].next = d.items[i].next
+        let b = d.items[i].block
+        let kind = xml_kind(b)
+        if kind != 3 && kind != 6 { continue }
+        if !stack[depth].first { out.push(",") }
+        stack[depth].first = false
+        if kind == 3 {
+            let r = Reader { data: b.data[1..] }
+            let tag = text(r.string()?)?
+            out.push("{\"kind\":\"element\",\"tag\":")
+            out.push(std.json.encode(tag))
+            out.push(",\"attrs\":")
+            out.push(element_attrs(d, b.id)?)
+            out.push(",\"children\":[")
+            stack[depth].leaf = false
+            stack.push(Level { next: d.first("", b.id) })
+        } else {
+            out.push("{\"kind\":\"text\",\"deltas\":[")
+            deltas(d, b.id, mut out, mut stack[depth].line)?
+            out.push("]}")
+        }
+        if out.len() > 16_777_216 { fail .Limit }
+    }
+    if plain { lines } else { out }
+}
+
+pub fn YrsDocument.get_xml_fragment_json(d: YrsDocument, field: str) -> str fails { Error } { render(d, field, false)? }
+pub fn YrsDocument.get_xml_fragment_plain_text(d: YrsDocument, field: str) -> str fails { Error } { render(d, field, true)? }

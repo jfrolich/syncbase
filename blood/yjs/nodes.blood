@@ -1,0 +1,159 @@
+namespace syncbase.yjs
+
+priv fn write_number(mut w: std.bytes.Bytes, f: f64) fails { Error } {
+    if !f.is_finite() { fail .Invalid }
+    if f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 && f.to_i64().to_f64() == f {
+        w.push_byte(125)
+        let sign: u8 = if f < 0.0 { 64 } else { 0 }
+        let n = if f < 0.0 { (-f).to_u64() } else { f.to_u64() }
+        let low = sign | (n & 63).to_u8()
+        if n < 64 { w.push_byte(low) } else { w.push_byte(low | 128); put(mut w, n >> 6) }
+    } else if f.to_f32().to_f64() == f {
+        w.push_byte(124)
+        w.push_u32_be(f.to_f32().to_bits())
+    } else {
+        w.push_byte(123)
+        w.push_u64_be(f.to_bits())
+    }
+}
+
+priv struct ValueTask { key: str = "", keyed: bool = false, json: str }
+
+priv fn any_bytes(json: str) -> Vec<u8> fails { Error } {
+    let w = std.bytes.Bytes.new()
+    let stack: Vec<ValueTask> = [ValueTask { json: json.clone() }]
+    while stack.len() != 0 {
+        let task = stack.pop() catch { NotFound { .. } => fail .Invalid }
+        if task.keyed { blob(mut w, task.key) }
+        let parsed = parse_json(task.json)?
+        let v = parsed.root()
+        if v.is_null() { w.push_byte(126) }
+        else if v.as_bool() is .Some(flag) { w.push_byte(if flag { 120 } else { 121 }) }
+        else if v.as_str() is .Some(s) { w.push_byte(119); blob(mut w, s) }
+        else if v.as_f64() is .Some(f) { write_number(mut w, f)? }
+        else if v.is_array() {
+            w.push_byte(117)
+            put(mut w, v.len())
+            let it = v.elems()
+            let values: Vec<ValueTask> = []
+            while it.next(v) is .Some(el) { values.push(ValueTask { json: text(el.raw_bytes())? }) }
+            while values.len() > 0 { stack.push(values.pop() catch { NotFound { .. } => fail .Invalid }) }
+        } else {
+            let attrs = attributes(v)?
+            w.push_byte(118)
+            put(mut w, attrs.len())
+            attrs.reverse()
+            for a in attrs { stack.push(ValueTask { key: a.key.clone(), keyed: true, json: a.value.clone() }) }
+        }
+    }
+    w.into_vec()
+}
+
+priv fn assign(d: YrsDocument, mut u: Update, parent: Id, key: str, value: str) fails { Error } {
+    let origin = Id {}
+    for s in d.branches {
+        if s.parent != parent || !s.keyed || s.key != key { continue }
+        let i = s.first
+        while i != 0 && d.items[i].next != 0 { i = d.items[i].next }
+        if i != 0 {
+            let b = d.items[i].block
+            origin = Id { client: b.id.client, clock: b.end() - 1 }
+            if b.kind > 1 { u.deletes.push(Deletion { id: b.id, end: b.end() }) }
+        }
+    }
+    let parsed = parse_json(value)?
+    if !parsed.root().is_null() {
+        let id = next_id(d, u)
+        if id.clock >= 4_294_967_295 { fail .Limit }
+        u.blocks.push(Block { id, parent, origin, kind: 8, keyed: true, key: key.clone(), data: any_bytes(value)? })
+    }
+}
+
+pub fn YrsDocument.xml_set_element_attr(mut d: YrsDocument, field: str, path: [u32], key: str, value_json: str) -> Vec<u8> fails { Error } {
+    let node = target(d, field, path)?
+    if xml_kind(d.items[node].block) != 3 { fail .Invalid }
+    let u = Update {}
+    assign(d, mut u, d.items[node].block.id, key, value_json)?
+    finish(mut d, mut u)?
+}
+
+priv fn write_deltas(d: YrsDocument, mut u: Update, parent: Id, deltas: std.json.DocNode) fails { Error } {
+    if !deltas.is_array() { fail .Invalid }
+    let it = deltas.elems()
+    let c = Cursor { parent }
+    while it.next(deltas) is .Some(delta) {
+        let .Some(insert) = delta.get("insert") else { fail .Invalid }
+        let .Some(chunk) = insert.as_str() else { fail .Invalid }
+        let marks: Vec<Attr> = []
+        if delta.get("attrs") is .Some(a) && !a.is_null() { marks = attributes(a)? }
+        if chunk.len() != 0 { styled(d, mut u, mut c, mut marks, chunk, 0)? }
+    }
+}
+
+// Keep siblings on the stack until their preceding sibling's descendants
+// have clocks. This is also the order of the native binding's transaction.
+priv struct Siblings { cursor: Cursor, nodes: Vec<str> = [] }
+
+priv fn siblings(move cursor: Cursor, value: std.json.DocNode) -> Siblings fails { Error } {
+    let group = Siblings { cursor: move cursor }
+    if value.is_array() {
+        let it = value.elems()
+        while it.next(value) is .Some(v) { group.nodes.push(text(v.raw_bytes())?) }
+        group.nodes.reverse()
+    } else { group.nodes.push(text(value.raw_bytes())?) }
+    group
+}
+
+priv fn insert_nodes(mut d: YrsDocument, field: str, path: [u32], index: u32, json: str, replace: bool) -> Vec<u8> fails { Error } {
+    if json.len() > 16_777_216 { fail .Limit }
+    let node = target(d, field, path)?
+    if node != 0 && xml_kind(d.items[node].block) != 3 { fail .Invalid }
+    let c = seek(d, field, node, index)?
+    let u = Update {}
+    if replace {
+        let old = c.clone()
+        remove_range(d, mut u, mut old, 4_294_967_295)?
+        c = Cursor { parent: Id {} }
+    }
+    let parsed = parse_json(json)?
+    let stack: Vec<Siblings> = [siblings(move c, parsed.root())?]
+    while stack.len() > 0 {
+        let i = stack.len() - 1
+        if stack[i].nodes.len() == 0 { stack.truncate(i); continue }
+        let raw = stack[i].nodes.pop() catch { NotFound { .. } => fail .Invalid }
+        let doc = parse_json(raw)?
+        let v = doc.root()
+        let .Some(k) = v.get("kind") else { fail .Invalid }
+        let .Some(kind) = k.as_str() else { fail .Invalid }
+        let id = next_id(d, u)
+        if kind == "element" {
+            let .Some(t) = v.get("tag") else { fail .Invalid }
+            let .Some(tag) = t.as_str() else { fail .Invalid }
+            let w = std.bytes.Bytes.new()
+            w.push_byte(3)
+            blob(mut w, tag)
+            emit(d, field, mut u, mut stack[i].cursor, 7, w.into_vec())?
+            if v.get("attrs") is .Some(obj) {
+                let attrs = attributes(obj)?
+                for a in attrs { assign(d, mut u, id, a.key, a.value)? }
+            }
+            if v.get("children") is .Some(kids) {
+                if !kids.is_array() { fail .Invalid }
+                stack.push(siblings(Cursor { parent: id }, kids)?)
+            }
+        } else if kind == "text" {
+            emit(d, field, mut u, mut stack[i].cursor, 7, [6])?
+            if v.get("deltas") is .Some(ds) { write_deltas(d, mut u, id, ds)? }
+        } else { fail .Invalid }
+    }
+    finish(mut d, mut u)?
+}
+
+pub fn YrsDocument.xml_insert_nodes_json(mut d: YrsDocument, field: str, path: [u32], index: u32, json: str) -> Vec<u8> fails { Error } {
+    insert_nodes(mut d, field, path, index, json, false)?
+}
+
+pub fn YrsDocument.xml_replace_fragment_json(mut d: YrsDocument, field: str, json: str) -> Vec<u8> fails { Error } {
+    let root: Vec<u32> = []
+    insert_nodes(mut d, field, root, 0, json, true)?
+}
