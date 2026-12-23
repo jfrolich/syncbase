@@ -1,0 +1,157 @@
+namespace syncbase.core
+
+@derive(Copy, Eq)
+pub enum LoadStrategy { Instant, Placeholder, Partial, Explicit, Local }
+@derive(Copy, Eq)
+pub enum FieldType { String, Number, Boolean, Bytes, Json, Crdt }
+pub struct FieldSchema {
+    name: str
+    field_type: FieldType
+    indexed: bool = false
+    lazy: bool = false
+    crdt_codec: Option<str> = .None
+    full_text: bool = false
+}
+pub struct IndexSchema { name: str, fields: Vec<str> }
+pub struct ModelSchema {
+    name: str
+    load_strategy: LoadStrategy = .Instant
+    fields: Vec<FieldSchema> = []
+    indexes: Vec<IndexSchema> = []
+    allowed_sync_group_prefixes: Vec<str> = []
+}
+pub struct SchemaDescriptor { models: std.BTreeMap<str, ModelSchema> }
+
+pub const FULL_TEXT_INDEX_PREFIX: str = "__ft:"
+pub const ORDERED_INDEX_PREFIX: str = "__ord:"
+pub const COMPOUND_ORDERED_INDEX_PREFIX: str = "__ordx:"
+pub fn full_text_index_name(name: str) -> str { std.text.concat(FULL_TEXT_INDEX_PREFIX, name) }
+pub fn ordered_index_name(name: str) -> str { std.text.concat(ORDERED_INDEX_PREFIX, name) }
+pub fn compound_ordered_index_name(name: str) -> str { std.text.concat(COMPOUND_ORDERED_INDEX_PREFIX, name) }
+
+// query/canonical.rs: numeric keys share a binary64 floor and a 16-bit residual.
+priv fn number_key(x: f64, residual: u16) -> str {
+    let bits = if x == 0.0 { 0u64 } else { x.to_bits() }
+    let sign: u64 = 0x8000000000000000
+    let floor = if x.is_nan() { std.u64.MAX } else if (bits & sign) == 0 { bits ^ sign } else { bits ^ std.u64.MAX }
+    let w = std.bytes.Bytes.new()
+    w.push_u64_be(floor)
+    w.push_u16_be(residual)
+    std.text.concat("n:", std.enc.hex_str(w))
+}
+
+priv fn truncate_key(s: str) -> view str {
+    if s.len() <= 1023 { return s }
+    let i: u64 = 0
+    for _ in 0..1023 {
+        if i == s.len() { break }
+        i += std.text.scalar_len(s.byte(i))
+    }
+    s[..i]
+}
+
+pub fn encode_ordered_index_key(v: Value) -> Option<str> {
+    match v {
+        .Null => .None
+        .Bool(x) => .Some(if x { "b:1" } else { "b:0" })
+        .String(s) => .Some(std.text.concat("s:", truncate_key(s)))
+        .Json(s) => .Some(std.text.concat("z:", truncate_key(s)))
+        .Bytes(b) => .Some(std.text.concat("x:", std.enc.hex_str(b[..std.num.min(2047u64, b.len())])))
+        .F64(x) => .Some(number_key(x, 0))
+        .I64(i) => {
+            let f = i.to_f64()
+            if f >= 9223372036854775808.0 || f.to_i64() > i {
+                let bits = f.to_bits()
+                f = std.f64.from_bits(if i < 0 { bits + 1 } else { bits - 1 })
+            }
+            .Some(number_key(f, (i - f.to_i64()).to_u16()))
+        }
+    }
+}
+
+priv fn compound_key(idx: IndexSchema, row: RowState) -> Option<str> fails { Error } {
+    let out: str = ""
+    for name in idx.fields {
+        let .Some(v) = row.scalar_field(name)? else { return .None }
+        let .Some(key) = encode_ordered_index_key(v) else { return .None }
+        if !out.is_empty() { out.push("\x00\x01") }
+        if key.contains("\x00") { out.push(key.replace("\x00", "\x00\x02")) } else { out.push(key) }
+    }
+    .Some(move out)
+}
+
+priv fn ModelSchema.is_indexed(m: ModelSchema, name: str) -> bool {
+    for f in m.fields { if f.indexed && f.name == name { return true } }
+    false
+}
+
+pub fn ModelSchema.equality_sources(m: ModelSchema, name: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if m.is_indexed(name) { out.push([name.clone()]) }
+    for idx in m.indexes { if idx.name == name && !idx.fields.is_empty() { out.push(idx.fields.clone()) } }
+    out
+}
+
+pub fn ModelSchema.stores_equality_list(m: ModelSchema, name: str) -> bool {
+    if m.is_indexed(name) { return false }
+    let found = false
+    for idx in m.indexes {
+        if idx.name != name || idx.fields.is_empty() { continue }
+        if idx.fields.len() != 1 || m.is_indexed(idx.fields[0]) { return false }
+        found = true
+    }
+    found
+}
+
+pub fn SchemaDescriptor.new() -> SchemaDescriptor { SchemaDescriptor { models: std.BTreeMap.new<str, ModelSchema>() } }
+pub fn SchemaDescriptor.add_model(mut s: SchemaDescriptor, move m: ModelSchema) {
+    let key = m.name.clone()
+    s.models.insert(move key, move m)
+}
+pub fn SchemaDescriptor.get_model(s: SchemaDescriptor, name: str) -> Option<view ModelSchema> { s.models.get_view(name) }
+
+priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, full: bool, only: Option<str>) -> Vec<(str, str)> fails { Error } {
+    let keys: Vec<(str, str)> = []
+    if row.is_deleted() { return keys }
+    let .Some(m) = s.get_model(model) else { return keys }
+    for f in m.fields {
+        if !f.indexed { continue }
+        if only is .Some(o) { if o != ordered_index_name(f.name) { continue } }
+        let .Some(v) = row.scalar_field(f.name)? else { continue }
+        if encode_ordered_index_key(v) is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
+    }
+    for idx in m.indexes {
+        if idx.fields.len() >= 2 {
+            if only is .Some(o) { if o != compound_ordered_index_name(idx.name) { continue } }
+            if compound_key(idx, row)? is .Some(k) { keys.push((compound_ordered_index_name(idx.name), k)) }
+        } else if idx.fields.len() == 1 {
+            if only is .Some(o) { if o != idx.name { continue } }
+            if !m.stores_equality_list(idx.name) { continue }
+            let .Some(v) = row.scalar_field(idx.fields[0])? else { continue }
+            if v.to_index_key() is .Some(k) { keys.push((idx.name.clone(), k)) }
+        }
+    }
+    if full {
+        for f in m.fields {
+            if !f.full_text { continue }
+            if only is .Some(o) { if o != full_text_index_name(f.name) { continue } }
+            let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
+            let name = full_text_index_name(f.name)
+            for token in move tokenize_full_text(text) { keys.push((name.clone(), move token)) }
+        }
+    }
+    keys
+}
+
+pub fn SchemaDescriptor.extract_plain_index_keys(s: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, str)> fails { Error } {
+    s.keys(model, row, false, .None)?
+}
+pub fn SchemaDescriptor.extract_index_keys(s: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, str)> fails { Error } {
+    s.keys(model, row, true, .None)?
+}
+pub fn SchemaDescriptor.extract_index_keys_for(s: SchemaDescriptor, model: str, row: RowState, name: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let keys = s.keys(model, row, true, .Some(name.clone()))?
+    for pair in move keys { out.push(move pair.1) }
+    out
+}
