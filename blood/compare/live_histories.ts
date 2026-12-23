@@ -1,7 +1,7 @@
 /** Cases of live queries that `engine.ts` runs. */
 import { type Engine, W } from "./shared";
 
-export { repeatedKey };
+export { repeatedKey, unknownInBatch };
 
 type Count = (name: string, n?: number) => void;
 const json = (x: unknown) => JSON.stringify(x);
@@ -35,5 +35,17 @@ function repeatedKey(engines: [Engine, Engine], count: Count) {
     x.drop();
   }
   count("repeatedKey");
+}
+
+/** The answer to a batch names the command in it that nobody registered. */
+function unknownInBatch(engines: [Engine, Engine], count: Count) {
+  for (const e of engines) {
+    const x = connected(e), base = { model: "m", id: "a" };
+    write(x, 1, { ...base, op: "batch", ops: [put("a", {}), { ...base, op: "batch", ops: [{ ...base, op: "command", name: "gone", payload: { t: "Null" } }] }] });
+    const error = update(x)?.rejects?.[0]?.error;
+    if (error !== "unknown command: gone") throw Error(`${e.name}: a batch with an unknown command answers ${error}`);
+    x.drop();
+  }
+  count("unknownInBatch");
 }
 

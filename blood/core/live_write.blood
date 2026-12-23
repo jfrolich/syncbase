@@ -39,6 +39,17 @@ pub fn LiveTable.apply_local(mut l: LiveTable, mut e: SyncbaseEngine, move cid: 
     l.observe(e,move probe,res.1,mut c)
     res
 }
+// The first command of `op` without a handler.
+priv fn unknown_command(r: CommandRegistry, op: MutationOp) -> Option<str> {
+    match op.action {
+        .Command(name,_) => if r.handlers.contains(name) { .None } else { .Some(name.clone()) }
+        .Batch(ops) => {
+            for inner in ops { if unknown_command(r,inner) is .Some(name) { return .Some(name.clone()) } }
+            .None
+        }
+        _ => .None
+    }
+}
 pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: u64, cid: str, move op: MutationOp, overlay: Option<str>, mut c: ReadCaches)
     -> Option<PendingMutation> needs { ObjectStore, BlockHost, CommandHost } {
     let dup = l.applied_ids.contains(cid) || e.pending_mutations().any({ p => p.client_event_id == cid })
@@ -50,7 +61,7 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
     if !dup {
         let error: str = "invalid mutation"
         if overlay is .Some(name) && !e.named.contains(name) { error = "overlay not found: $name" }
-        else if op.action is .Command(name,_) && !e.commands.handlers.contains(name) { error = "unknown command: $name" }
+        else if unknown_command(e.commands,op) is .Some(name) { error = "unknown command: $name" }
         let applied: Option<(PendingMutation,Vec<AffectedRow>)> = try l.apply_local(mut e,cid.clone(),move op,mut c,overlay)
         if move applied is .Some(pair) {
             out = .Some(move pair.0)
