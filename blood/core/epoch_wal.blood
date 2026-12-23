@@ -2,7 +2,7 @@ namespace syncbase.core
 
 pub struct ObjectEpochWalStore { prefix: str }
 pub struct Takeover {
-    manifest: Versioned<EpochRoot>, events: Vec<CommittedEvent>, head_seq: u64, next_batch_num: u64
+    manifest: Versioned<ManifestV2>, events: Vec<CommittedEvent>, head_seq: u64, next_batch_num: u64
 }
 priv enum Slot { Empty, Seal, Batch(EpochWalBatch) }
 priv struct EpochListing {

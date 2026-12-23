@@ -1,0 +1,106 @@
+namespace syncbase.core
+
+pub struct OptimisticOverlay {
+    priv next_local_seq: u64 = 1
+    pending: Vec<PendingMutation> = []
+    materialized: MemLayer = MemLayer.new()
+}
+
+pub fn OptimisticOverlay.new() -> OptimisticOverlay { OptimisticOverlay {} }
+
+pub fn OptimisticOverlay.drop_pending_where(mut ov: OptimisticOverlay, reject: |PendingMutation| -> bool) -> u64 {
+    let before = ov.pending.len()
+    ov.pending.retain { item => !reject(item) }
+    before-ov.pending.len()
+}
+
+priv fn stage_pending(mem: MemLayer, p: PendingMutation, head: u64, commands: CommandRegistry,
+    base: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost } fails { OverlayError } {
+    stage_one(p.op,head.saturating_add(p.local_seq),commands,{ key =>
+        let found = try mem.row(key)
+        match move found {
+            .Ok(row) => if row.is_some() { .Ok(move row) } else { base(key) }
+            .Err(_) => .Err(.Corrupt)
+        }
+    })?
+}
+
+priv fn commit_pending(mut mem: MemLayer, move staged: std.BTreeMap<RowKey,RowState>, schema: SchemaDescriptor) fails { Error } {
+    while staged.pop_first() is .Some(pair) { mem.upsert(pair.0,pair.1,schema)? }
+}
+
+pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event_id: str, move op: MutationOp,
+    head: u64, schema: SchemaDescriptor, commands: CommandRegistry,
+    base: |RowKey| -> Result<Option<RowState>, Error>) -> (PendingMutation,Vec<RowKey>) needs { CommandHost } fails { Error } {
+    let p = PendingMutation { local_seq: ov.next_local_seq, client_event_id, op }
+    let keys: Vec<RowKey> = []
+    if p.op.action is .Put(_) | .Patch(_) | .Delete {
+        // A primitive needs no expansion or multi-key staging map. Keep
+        // the old overlay row to update postings without a second decode.
+        let old = ov.materialized.row(p.op.key)?
+        let row = RowState {}
+        if old is .Some(held) { row = held.clone() }
+        else {
+            let .Ok(prior) = base(p.op.key) else { fail .Corrupt }
+            if move prior is .Some(found) { row = move found }
+        }
+        let _ = apply_primitive_op(mut row,head.saturating_add(p.local_seq),p.op)?
+        ov.materialized.put(p.op.key,old,row,schema)?
+        keys.push(p.op.key.clone())
+    } else {
+        let staged = stage_pending(ov.materialized,p,head,commands,base) catch { _ => fail .Corrupt }
+        keys = staged.keys_cloned()
+        commit_pending(mut ov.materialized,move staged,schema)?
+    }
+    ov.next_local_seq += 1
+    ov.pending.push(p.clone())
+    (move p,move keys)
+}
+
+// Rebuild off to the side: a read failure must leave both pending edits
+// and postings untouched. A stale command remains pending, but invisible.
+priv fn replay_pending(items: Vec<PendingMutation>, settled: std.BTreeSet<str>, head: u64,
+    schema: SchemaDescriptor, commands: CommandRegistry,
+    base: |RowKey| -> Result<Option<RowState>, Error>) -> MemLayer needs { CommandHost } fails { Error } {
+    let mem = MemLayer.new()
+    for p in items {
+        if settled.contains(p.client_event_id) { continue }
+        let result = try stage_pending(mem,p,head,commands,base)
+        match move result {
+            .Ok(staged) => commit_pending(mut mem,move staged,schema)?
+            .Err(e) => if e == .Read { fail .Corrupt }
+        }
+    }
+    mem
+}
+
+pub fn OptimisticOverlay.rebase(mut ov: OptimisticOverlay, settled: std.BTreeSet<str>, head: u64,
+    schema: SchemaDescriptor, commands: CommandRegistry,
+    base: |RowKey| -> Result<Option<RowState>, Error>) -> Vec<RowKey> needs { CommandHost } fails { Error } {
+    let rebuilt = replay_pending(ov.pending,settled,head,schema,commands,base)?
+    let touched: Vec<RowKey> = []
+    let at = ov.materialized.first()
+    while !ov.materialized.at_end(at) {
+        touched.push(ov.materialized.key_at(at))
+        at = ov.materialized.next(at)
+    }
+    at = rebuilt.first()
+    while !rebuilt.at_end(at) {
+        touched.push(rebuilt.key_at(at))
+        at = rebuilt.next(at)
+    }
+    touched.sort()
+    touched.dedup()
+    ov.pending.retain { p => !settled.contains(p.client_event_id) }
+    ov.materialized = move rebuilt
+    touched
+}
+
+pub fn OptimisticOverlay.replay_key(ov: OptimisticOverlay, key: RowKey, head: u64,
+    schema: SchemaDescriptor, commands: CommandRegistry,
+    base: |RowKey| -> Result<Option<RowState>, Error>) -> Option<RowState> needs { CommandHost } fails { Error } {
+    let rebuilt = replay_pending(ov.pending,std.BTreeSet.new<str>(),head,schema,commands,base)?
+    if rebuilt.row(key)? is .Some(row) { return .Some(move row) }
+    let .Ok(row) = base(key) else { fail .Corrupt }
+    row
+}

@@ -77,3 +77,62 @@ pub fn Packed.deleted_at(p: Packed) -> Option<u64> {
 }
 
 pub fn Packed.updated(p: Packed) -> u64 { std.bytes.load_u64_le(p.bytes, 0) }
+
+/// Go past a scalar that `Input.packed` has checked, without looking at its text again.
+priv fn Input.pass_scalar(mut r: Input) fails { Error } {
+    match r.byte()? {
+        0 => {}
+        1 => { let _ = r.take(1)? }
+        2 | 3 => { let _ = r.take(8)? }
+        _ => { let _ = r.blob()? }
+    }
+}
+
+/// Go past a CRDT field.
+priv fn Input.pass_crdt(mut r: Input) fails { Error } {
+    let _ = r.take(8)?
+    let _ = r.blob()?
+    let n = r.count(12)?
+    for _ in 0..n {
+        let _ = r.take(8)?
+        let _ = r.blob()?
+    }
+}
+
+/// A reader at the first field, and the number of fields.
+priv fn Packed.fields_reader(p: Packed) -> (Input, u64) fails { Error } {
+    let r = Input { data: p.bytes }
+    let _ = r.take(8)?
+    let flags = r.byte()?
+    if (flags & 1) != 0 { let _ = r.take(8)? }
+    if (flags & 4) != 0 { let _ = r.blob()? }
+    let _ = r.take(16)?
+    let groups = r.count(4)?
+    for _ in 0..groups { let _ = r.blob()? }
+    let n = r.count(14)?
+    (r, n)
+}
+
+/// The value of a scalar field. Fields ascend by name.
+pub fn Packed.read_field(p: Packed, name: str) -> Option<Value> fails { Error } {
+    let (r, n) = p.fields_reader()?
+    for _ in 0..n {
+        let order = std.bytes.cmp(r.blob()?, name)
+        if order == .Greater { return .None }
+        let _ = r.take(8)?
+        let crdt = r.flag()?
+        if order == .Equal { return if crdt { .None } else { .Some(r.value()?) } }
+        if crdt { r.pass_crdt()? } else { r.pass_scalar()? }
+    }
+    .None
+}
+
+/// Pass every scalar field to `f`, ascending by name.
+pub fn Packed.each_scalar(p: Packed, f: |str, Value| -> ()) fails { Error } {
+    let (r, n) = p.fields_reader()?
+    for _ in 0..n {
+        let name = r.text()?
+        let _ = r.take(8)?
+        if r.flag()? { r.pass_crdt()? } else { f(name, r.value()?) }
+    }
+}

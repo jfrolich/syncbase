@@ -1,0 +1,216 @@
+namespace syncbase.core
+
+@derive(Copy, Eq)
+priv enum EvictPhase { Scan, Removals, File, Warm, Publish }
+priv struct EvictSegment {
+    source: StoredSegment, cursor: StoredCursor = StoredCursor {}, writer: SegmentWriter, hit: bool = false
+}
+priv struct EvictJob {
+    keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>
+    replacement: Option<Vec<(RowKey,RowState)>> = .None
+    generation: u64, changes: DocChanges
+    phase: EvictPhase = .Scan
+    todo: Vec<(StoredSegment,u8)> = []
+    cache: BlockCache = BlockCache.new(0)
+    current: Option<EvictSegment> = .None
+    rewritten: Vec<(str,Option<(SegmentMeta,SegmentFooter)>)> = []
+    evicted: std.BTreeMap<RowKey,(RowState,Option<u64>)> = std.BTreeMap.new<RowKey,(RowState,Option<u64>)>()
+    touched: Vec<RowKey> = []
+    removal_at: u64 = 0
+    unsorted: u64 = 0
+    file: Option<PoolWriter> = .None
+    index_file: Option<IndexFileMeta> = .None
+    written: Vec<str> = []
+    warm: Vec<RowKey> = [], warm_blocks: Vec<(u64,u64)> = []
+}
+
+priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Option<Vec<str>>) -> Option<EvictJob>
+    needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if keys.is_empty() { return .None }
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
+    let j = EvictJob { keys: std.BTreeSet.new<RowKey>(), allowed, generation: e.manifest.generation+1,
+        changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) }
+    for meta in e.manifest.segments {
+        let s = StoredSegment.open(meta.id,e.transformer,mut j.cache)?
+        for key in keys {
+            if meta.min_key is .Some(lo) && meta.max_key is .Some(hi) && (key < lo || key > hi) { continue }
+            if s.footer.bloom is .Some(b) && !b.may_contain(key) { continue }
+            j.todo.push((move s,meta.level))
+            break
+        }
+    }
+    j.todo.reverse()
+    for key in move keys { let _ = j.keys.insert(move key) }
+    .Some(move j)
+}
+
+priv fn evict_scan(mut j: EvictJob, mut num: u64, mut budget: StepBudget) -> bool
+    needs { ObjectStore, BlockHost, StepClock } fails { Error, StoreError, ObjectError } {
+    loop {
+        if j.current.is_none() {
+            let .Ok(item) = try j.todo.pop() else { break }
+            let id = engine_object_id("seg-ev",mut num,j.generation)?
+            let opts = SegmentOptions { level: item.1, schema_version: item.0.footer.schema_version, transformer: item.0.transformer }
+            j.current = .Some(EvictSegment { source: move item.0, writer: SegmentWriter.new(id,opts) })
+        }
+        let .Some(cur) = j.current.take() else { fail Error.Corrupt }
+        while cur.cursor.fill(cur.source,mut j.cache)? {
+            let key = cur.cursor.key()?
+            let item = cur.cursor.take()
+            if j.keys.contains(key) {
+                cur.hit = true
+                let state = item.row.decode()?
+                if j.evicted.remove(key) is .Some(old) {
+                    old.0.merge_from(state)?
+                    j.evicted.insert(move key,(move old.0,larger(old.1,item.doc)))
+                } else { j.evicted.insert(move key,(move state,item.doc)) }
+            } else { cur.writer.push(key,item.row,item.doc)? }
+            if !budget.spend(1) { j.current = .Some(move cur); return false }
+        }
+        if cur.hit {
+            let out: Option<(SegmentMeta,SegmentFooter)> = .None
+            if cur.writer.row_count() != 0 {
+                if !budget.alone() { j.current = .Some(move cur); return false }
+                let file = cur.writer.finish()?
+                j.written.push(file.meta.id.clone())
+                ObjectStore.put(file.meta.id,file.bytes)?
+                out = .Some((move file.meta,move file.footer))
+            }
+            j.rewritten.push((move cur.source.id,move out))
+        }
+        if !budget.spend(1) { return false }
+    }
+    j.touched = j.evicted.keys_cloned()
+    j.phase = .Removals
+    true
+}
+
+priv fn evict_files(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudget) -> bool
+    needs { ObjectStore, BlockHost, StepClock } fails { Error, StoreError, ObjectError } {
+    if j.phase == .Scan && !evict_scan(mut j,mut e.next_segment_num,mut budget)? { return false }
+    if j.phase == .Removals {
+        while j.removal_at < j.touched.len() {
+            let key = j.touched[j.removal_at]
+            if j.evicted.get_view(key) is .Some(item) {
+                if item.0.visible() && item.1 is .Some(id) { j.changes.remove(e.schema,key,item.0,id)? }
+            }
+            j.removal_at += 1
+            if !budget.spend(1) { return false }
+        }
+        let id = engine_object_id("idx",mut e.next_segment_num,j.generation)?
+        j.unsorted = j.changes.lists()
+        j.file = j.changes.file_writer(id,e.schema,e.transformer)?
+        j.phase = .File
+        if !budget.check() { return false }
+    }
+    if j.phase == .File {
+        while j.evicted.pop_first().is_some() { if !budget.spend(1) { return false } }
+        if j.file.take() is .Some(writer) {
+            if !write_lists(mut writer,mut j.unsorted,mut budget)? || !budget.alone() { j.file = .Some(move writer); return false }
+            let file = writer.finish()?
+            let key = index_object_key(file.meta.id)
+            j.written.push(key.clone())
+            ObjectStore.put(key,file.bytes)?
+            j.index_file = .Some(move file.meta)
+        }
+        j.phase = .Warm
+        for i in 0..j.rewritten.len() {
+            if j.rewritten[i].1 is .Some(pair) {
+                for key in j.warm {
+                    let block = pair.1.seek(key)
+                    if block < pair.1.blocks.len() && pair.1.blocks[block].first <= key { j.warm_blocks.push((i,block)) }
+                }
+            }
+        }
+        j.warm_blocks.sort()
+        j.warm_blocks.dedup()
+        j.warm_blocks.reverse()
+    }
+    true
+}
+
+priv fn unauthorized(groups: Vec<str>, allowed: Vec<str>) -> bool {
+    !groups.is_empty() && !groups.any({ g => allowed.contains(g) })
+}
+priv fn op_evicts(op: MutationOp, keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>) -> bool {
+    if keys.contains(op.key) { return true }
+    if allowed is .Some(a) && op.groups is .Some(g) && unauthorized(g,a) { return true }
+    if op.action is .Batch(ops) { for child in ops { if op_evicts(child,keys,allowed) { return true } } }
+    false
+}
+priv fn op_has_command(op: MutationOp) -> bool {
+    if op.action is .Command(_,_) { return true }
+    if op.action is .Batch(ops) { for child in ops { if op_has_command(child) { return true } } }
+    false
+}
+priv fn evict_pending(mut ov: OptimisticOverlay, keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>, replacing: bool,
+    mut touched: Vec<RowKey>) -> bool {
+    let rebase = replacing
+    keys.for_each { key => if ov.materialized.contains_key(key) { touched.push(key.clone()); rebase = true } }
+    if !replacing && ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }) != 0 { rebase = true }
+    rebase || ov.pending.any({ p => op_has_command(p.op) })
+}
+
+priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>)
+    needs { ObjectStore, WalStore } fails { Error, ObjectError } {
+    if j.rewritten.is_empty() && in_mem.is_empty() && j.replacement.is_none() { return }
+    let next = e.manifest.clone()
+    if j.rewritten.is_empty() { next.generation += 1 } else {
+        let ids: Vec<str> = []
+        let adds: Vec<SegmentMeta> = []
+        for pair in j.rewritten {
+            ids.push(pair.0.clone())
+            if pair.1 is .Some(segment) { adds.push(segment.0.clone()) }
+        }
+        let gen = next.generation
+        next.apply_compaction(gen,ids,move adds,.None)?
+        add_dead_sets(mut next.index.runs,j.changes.deleted())
+        if j.index_file.take() is .Some(file) && IndexRun.new(0,[move file]) is .Some(run) { next.index.runs.push(move run) }
+        next.index.next_doc_id = j.changes.next_doc_id()
+        next.index.stats = j.changes.stats()
+    }
+    if !in_mem.is_empty() && !e.unlogged {
+        let object = engine_object_id("rep",mut e.next_segment_num,next.generation)?
+        let w = std.bytes.Bytes.new()
+        w.push_u32_le(in_mem.len().to_u32())
+        for key in in_mem { key.encode(mut w) }
+        j.written.push(object.clone())
+        ObjectStore.put(object,w)?
+        next.replay.push(ReplayRecord { seq: next.head_seq, kind: .Evict, object, count: in_mem.len() })
+    }
+    if j.replacement is .Some(rows) {
+        if !e.unlogged && !rows.is_empty() {
+            let object = engine_object_id("rep",mut e.next_segment_num,next.generation)?
+            j.written.push(object.clone())
+            ObjectStore.put(object,encode_rows(rows))?
+            next.replay.push(ReplayRecord { seq: next.head_seq, kind: .Rows, object, count: rows.len() })
+        }
+        for pair in rows { next.head_seq = std.num.max(next.head_seq,pair.1.updated) }
+    }
+    WalStore.save_manifest(next)?
+    j.written.clear()
+    e.manifest = move next
+    if !j.rewritten.is_empty() { extend_delete_sets(mut e.deleted,j.changes.deleted()) }
+}
+
+priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>) -> bool fails { Error } {
+    if !e.unlogged { e.replay_logged += in_mem.len() }
+    remove_from_memtable(mut e,in_mem)?
+    j.touched.append_cloned(in_mem)
+    let replacing = j.replacement.is_some()
+    if j.replacement.take() is .Some(rows) {
+        if !e.unlogged { e.replay_logged += rows.len() }
+        for pair in rows {
+            j.touched.push(pair.0.clone())
+            insert_base(mut e.bases,e.schema,pair.0.clone(),.None)?
+            mem_upsert(mut e,pair.0,pair.1)?
+        }
+    }
+    let rebase = evict_pending(mut e.overlay,j.keys,j.allowed,replacing,mut j.touched)
+    for name in move e.named.keys_cloned() {
+        let .Some(ov) = e.named.remove(name) else { fail .Corrupt }
+        if evict_pending(mut ov,j.keys,j.allowed,replacing,mut j.touched) { rebase = true }
+        e.named.insert(move name,move ov)
+    }
+    rebase
+}

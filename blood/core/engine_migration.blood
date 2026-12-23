@@ -1,0 +1,75 @@
+namespace syncbase.core
+
+// A schema change can share the existing segment when it is already at
+// the requested version. Otherwise assign dense document IDs while writing
+// the merged stream. In both cases the index is rebuilt, not incremented.
+priv struct RebuiltIndex {
+    next: std.BTreeMap<str,u64> = std.BTreeMap.new<str,u64>()
+    pool: PostingPool = PostingPool {}
+    rows: Vec<(RowKey,RowState)> = []
+}
+
+priv fn RebuiltIndex.add(mut b: RebuiltIndex, schema: SchemaDescriptor, key: RowKey, row: Packed,
+    keep: Option<u64>) -> Option<u64> fails { Error, StoreError } {
+    let state = row.decode()?
+    let .Some(entries) = DocEntries.of(schema,key.model,state)? else { return .None }
+    let next = b.next.get_cloned(key.model) ?? 0
+    let doc = keep ?? next
+    if doc == std.u64.MAX { fail .Corrupt }
+    b.next.insert(key.model.clone(),std.num.max(next,doc+1))
+    b.pool.add_doc(key.model,key.id,doc,entries)?
+    b.rows.push((key.clone(),move state))
+    .Some(doc)
+}
+
+priv fn RebuiltIndex.publish(move b: RebuiltIndex, schema: SchemaDescriptor, t: Transformer,
+    mut manifest: Manifest, mut num: u64) -> Vec<str> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let obsolete: Vec<str> = []
+    for run in manifest.index.runs { for f in run.files { obsolete.push(index_object_key(f.id)) } }
+    let tier = rebuild_tier(manifest.index.runs)
+    let id = engine_object_id("idx",mut num,manifest.generation)?
+    let next = IndexManifest { next_doc_id: move b.next, stats: recount_stats(schema,b.rows)? }
+    if b.pool.write(id,schema,t)? is .Some(file) {
+        ObjectStore.put(index_object_key(file.meta.id),file.bytes)?
+        if IndexRun.new(tier,[move file.meta]) is .Some(run) { next.runs.push(move run) }
+    }
+    manifest.index = move next
+    obsolete
+}
+
+priv fn reindex_keeping_ids(schema: SchemaDescriptor, t: Transformer, mut manifest: Manifest, mut num: u64) -> Vec<str>
+    needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let index = RebuiltIndex { next: manifest.index.next_doc_id.clone() }
+    let cache = BlockCache.new(0)
+    let segments: Vec<StoredSegment> = []
+    for meta in manifest.segments { segments.push(StoredSegment.open(meta.id,t,mut cache)?) }
+    let stream = SegmentMerge.new(move segments)
+    while stream.next(mut cache)? is .Some(item) {
+        if item.doc.is_some() { let _ = index.add(schema,item.key,item.row,item.doc)? }
+    }
+    index.publish(schema,t,mut manifest,mut num)?
+}
+
+priv fn rewrite_migrated(schema: SchemaDescriptor, crdts: CrdtRegistry, opts: CompactOptions,
+    mut manifest: Manifest, mut num: u64) -> (StoredSegment,Vec<str>,Vec<str>)
+    needs { ObjectStore, BlockHost, CrdtHost } fails { Error, StoreError, ObjectError } {
+    let ids: Vec<str> = [s.id.clone() for s in manifest.segments]
+    let generation = manifest.generation
+    let target = manifest.schema_version
+    let prefix = engine_object_id("seg-l1",mut num,generation+1)?
+    let id = "$prefix-v$target"
+    let merged = compact_segment_rows(ids,schema,crdts,opts)?
+    let writer = SegmentWriter.new(id,SegmentOptions { level: 1, schema_version: merged.schema_version, transformer: opts.transformer })
+    let index = RebuiltIndex {}
+    for item in merged.rows {
+        let doc = index.add(schema,item.key,item.row,.None)?
+        writer.push(item.key,item.row,doc)?
+    }
+    let out = writer.finish()?
+    ObjectStore.put(id,out.bytes)?
+    let cache = BlockCache.new(0)
+    let stored = StoredSegment.open(id,opts.transformer,mut cache)?
+    manifest.apply_compaction(generation,ids,[move out.meta],.Some(opts.tombstone_watermark))?
+    let obsolete = index.publish(schema,opts.transformer,mut manifest,mut num)?
+    (move stored,move ids,move obsolete)
+}

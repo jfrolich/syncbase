@@ -1,8 +1,10 @@
 //! The exports of `blood/trial` over `syncbase-core`: segments added as they
 //! are, a confirmed memtable, point reads and model scans through `ReadView`.
 
+mod engine;
 mod history;
 mod index;
+mod query;
 mod store;
 mod values;
 

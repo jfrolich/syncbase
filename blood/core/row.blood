@@ -201,7 +201,7 @@ pub fn RowsFrameCursor.remaining(c: RowsFrameCursor) -> u64 { c.left }
 pub fn RowsFrameCursor.next_chunk(mut c: RowsFrameCursor, max: u64) -> Vec<(RowKey, RowState)> fails { Error } {
     let r = c.input
     let n = std.num.min(max, c.left)
-    let rows: Vec<(RowKey, RowState)> = []
+    let rows = Vec.with_capacity<(RowKey,RowState)>(std.num.min(n,8192))
     for _ in 0..n { rows.push((r.key()?, r.row()?)) }
     c.input.pos = r.pos
     c.left -= n
@@ -255,6 +255,22 @@ pub fn RowState.merge_from(mut a: RowState, b: RowState) fails { Error } {
 }
 
 pub fn RowState.encode(a: RowState, mut w: std.bytes.Bytes) {
+    // Packed rows retain the allocation. Size a standalone row once so a
+    // final short field cannot double the storage of every memtable entry.
+    if w.len() == 0 {
+        let bytes: u64 = 33
+        if a.deleted { bytes += 8 }
+        if a.partitioned { bytes += 4+a.partition.len() }
+        for g in a.groups { bytes += 4+g.len() }
+        for f in a.fields {
+            bytes += 13+f.name.len()+f.scalar.len()
+            if f.scalar.is_empty() {
+                bytes += 16+f.crdt.checkpoint.len()
+                for u in f.crdt.updates { bytes += 12+u.bytes.len() }
+            }
+        }
+        w.reserve(bytes)
+    }
     w.push_u64_le(a.updated)
     let flags: u8 = 0
     if a.deleted { flags |= 1 }
@@ -285,12 +301,12 @@ pub fn Input.row(mut r: Input) -> RowState fails { Error } {
     let partition = if partitioned { r.text()? } else { "" }
     let recreated = r.long()?
     let groups_seq = r.long()?
-    let groups: Vec<str> = []
     let ng = r.count(4)?
+    let groups = Vec.with_capacity<str>(std.num.min(ng,64))
     for _ in 0..ng { groups.push(r.text()?) }
     if ng > 1 { groups.sort(); groups.dedup() }
-    let fields: Vec<FieldEntry> = []
     let nf = r.count(14)?
+    let fields = Vec.with_capacity<FieldEntry>(std.num.min(nf,64))
     let ordered = true
     for i in 0..nf {
         let f = r.field()?

@@ -13,38 +13,37 @@ pub fn CommandRegistry.execute(r: CommandRegistry, name: str, key: RowKey, row: 
     ops
 }
 priv struct Expansion {
-    source: u64
     seq: u64
     rows: std.BTreeMap<RowKey, RowState>
     out: Vec<MutationOp> = []
 }
-priv fn Expansion.lookup(e: Expansion, key: RowKey) -> Option<RowState> needs { CommandHost } fails { Error } {
+priv fn Expansion.lookup(e: Expansion, key: RowKey, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> Option<RowState> fails { Error } {
     if e.rows.get_cloned(key) is .Some(r) { return .Some(r) }
-    let .Ok(row) = CommandHost.lookup(e.source, key) else { fail .Corrupt }
+    let .Ok(row) = resolve(key) else { fail .Corrupt }
     row
 }
-priv fn Expansion.push(mut e: Expansion, move op: MutationOp) needs { CommandHost } fails { Error } {
+priv fn Expansion.push(mut e: Expansion, move op: MutationOp, resolve: |RowKey| -> Result<Option<RowState>, Error>) fails { Error } {
     let row = e.rows.remove(op.key)
-    if row.is_none() { row = e.lookup(op.key)? }
+    if row.is_none() { row = e.lookup(op.key,resolve)? }
     let base = row ?? RowState {}
     let _ = apply_primitive_op(mut base, e.seq, op)?
     e.rows.insert(op.key.clone(), move base)
     e.out.push(move op)
 }
-priv fn CommandRegistry.expand_into(r: CommandRegistry, mut e: Expansion, op: MutationOp, depth: u64) needs { CommandHost } fails { Error } {
+priv fn CommandRegistry.expand_into(r: CommandRegistry, mut e: Expansion, op: MutationOp, depth: u64, resolve: |RowKey| -> Result<Option<RowState>, Error>) needs { CommandHost } fails { Error } {
     if depth > 32 { fail .Corrupt }
     match op.action {
         .Command(name, payload) => {
-            let current = e.lookup(op.key)?
+            let current = e.lookup(op.key,resolve)?
             let ops = r.execute(name, op.key, current, payload)?
             for inner in ops {
                 if inner.action is .Command(_, _) { fail .Corrupt }
-                r.expand_into(mut e, inner, depth+1)?
+                r.expand_into(mut e, inner, depth+1,resolve)?
             }
         }
         .Batch(ops) => {
             let start = e.out.len()
-            for inner in ops { r.expand_into(mut e, inner, depth+1)? }
+            for inner in ops { r.expand_into(mut e, inner, depth+1,resolve)? }
             if op.groups is .Some(groups) {
                 let touched = std.BTreeMap.new<RowKey, bool>()
                 for i in start..e.out.len() {
@@ -57,16 +56,19 @@ priv fn CommandRegistry.expand_into(r: CommandRegistry, mut e: Expansion, op: Mu
                 if touched.contains(op.key) { targets.push(op.key.clone()) }
                 else { touched.for_each { key, explicit => if !explicit { targets.push(key.clone()) } } }
                 for key in move targets {
-                    e.push(MutationOp { key, action: .Patch([]), groups: .Some(groups.clone()) })?
+                    e.push(MutationOp { key, action: .Patch([]), groups: .Some(groups.clone()) },resolve)?
                 }
             }
         }
-        _ => e.push(op.clone())?
+        _ => e.push(op.clone(),resolve)?
     }
 }
 pub fn CommandRegistry.expand(r: CommandRegistry, op: MutationOp, seq: u64, source: u64) -> Vec<MutationOp> needs { CommandHost } fails { Error } {
+    r.expand_with(op,seq,{ key => CommandHost.lookup(source,key) })?
+}
+pub fn CommandRegistry.expand_with(r: CommandRegistry, op: MutationOp, seq: u64, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> Vec<MutationOp> needs { CommandHost } fails { Error } {
     match op.action { .Put(_) | .Patch(_) | .Delete => return [op.clone()], _ => {} }
-    let e = Expansion { source, seq, rows: std.BTreeMap.new<RowKey, RowState>() }
-    r.expand_into(mut e, op, 0)?
+    let e = Expansion { seq, rows: std.BTreeMap.new<RowKey, RowState>() }
+    r.expand_into(mut e, op, 0,resolve)?
     move e.out
 }

@@ -1,5 +1,11 @@
 namespace syncbase.core
 
+priv fn keyed_row(data: [u8]) -> Packed fails { Error } {
+    let r = Input { data }
+    let _ = r.key()?
+    r.packed()?
+}
+
 test "key and v5 partitioned scalar row match hand-derived bytes" {
     let expected: Vec<u8> = [
         1,0,0,0,109, 1,0,0,0,97,
@@ -18,10 +24,9 @@ test "key and v5 partitioned scalar row match hand-derived bytes" {
     key.encode(mut w)
     row.encode(mut w)
     assert w.into_vec() == expected
-    let e = Engine.new()
-    for i in 0..expected.len() { assert (try e.put_row(expected.view_of()[..i])).is_err() }
+    for i in 0..expected.len() { assert (try keyed_row(expected.view_of()[..i])).is_err() }
     expected[expected.len() - 1] = 2
-    assert (try e.put_row(expected)).is_err()
+    assert (try keyed_row(expected)).is_err()
 }
 
 test "packed rows canonicalize groups and keep the last duplicate field" {

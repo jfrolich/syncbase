@@ -21,15 +21,22 @@ pub struct DocEntries {
     field_lens: Vec<(str, u32)> = []
 }
 
+/// The lists without payload that hold `row`, ascending; none hold a deleted row.
+pub fn plain_entries(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<EntryKey> fails { Error } {
+    let out: Vec<EntryKey> = []
+    if row.is_deleted() { return out }
+    for k in move schema.extract_plain_index_keys(model, row)? { out.push(EntryKey { index: move k.0, key: move k.1 }) }
+    if row.groups.is_empty() { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: "" }) }
+    for g in row.groups { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: g.clone() }) }
+    out.sort()
+    out.dedup()
+    out
+}
+
 /// The entries of `row`; `None` for a deleted row.
 pub fn DocEntries.of(schema: SchemaDescriptor, model: str, row: RowState) -> Option<DocEntries> fails { Error } {
     if row.is_deleted() { return .None }
-    let e = DocEntries {}
-    for k in schema.extract_plain_index_keys(model, row)? { e.plain.push(EntryKey { index: k.0.clone(), key: k.1.clone() }) }
-    if row.groups.is_empty() { e.plain.push(EntryKey { index: SYNC_GROUP_INDEX, key: "" }) }
-    for g in row.groups { e.plain.push(EntryKey { index: SYNC_GROUP_INDEX, key: g.clone() }) }
-    e.plain.sort()
-    e.plain.dedup()
+    let e = DocEntries { plain: plain_entries(schema, model, row)? }
     if schema.get_model(model) is .Some(m) {
         for f in m.fields {
             if !f.full_text || e.field_lens.any({ x => x.0 == f.name }) { continue }
@@ -61,14 +68,11 @@ const NO_ENTRY: u32 = 0xffff_ffff
 priv struct PoolEntry { doc: u64, extra: u32, next: u32, len_code: u8 }
 
 /// A list, from its first posting to its last.
-priv struct PoolList { group: u32, key: str, first: u32, last: u32, count: u32, sorted: bool }
+@derive(Copy)
+priv struct PoolList { first: u32, last: u32, count: u32, sorted: bool }
 
 /// The lists of one index of a model, by key.
-priv struct PoolGroup { model: str, index: str, lists: Vec<std.Map<str, u32>> }
-
-/// Maps of a group. One map of all the lists of a large flush would stop to rehash them
-/// all in the middle of a step.
-const POOL_SHARDS: u64 = 16
+priv struct PoolGroup { model: str, index: str, lists: SortedMap<str, PoolList> }
 
 /// Entries of one buffer. A single one would be copied as it grows, in one long step that
 /// holds it twice.
@@ -78,7 +82,7 @@ const POOL_CHUNK: u64 = 8192
 /// of a flush cost no allocation each.
 pub struct PostingPool {
     priv groups: Vec<PoolGroup> = []
-    priv lists: Vec<PoolList> = []
+    priv count: u64 = 0
     /// Full but for the last.
     priv chunks: Vec<Vec<PoolEntry>> = []
     priv rows: Vec<str> = []
@@ -87,11 +91,11 @@ pub struct PostingPool {
 priv fn PostingPool.entry(p: PostingPool, i: u32) -> PoolEntry { p.chunks[i.to_u64() / POOL_CHUNK][i.to_u64() % POOL_CHUNK] }
 
 /// Number of lists.
-pub fn PostingPool.len(p: PostingPool) -> u64 { p.lists.len() }
+pub fn PostingPool.len(p: PostingPool) -> u64 { p.count }
 
 priv fn PostingPool.group(mut p: PostingPool, model: str, index: str) -> u64 {
     for i in 0..p.groups.len() { if p.groups[i].index == index && p.groups[i].model == model { return i } }
-    p.groups.push(PoolGroup { model: model.clone(), index: index.clone(), lists: [std.Map.new<str, u32>() for _ in 0..POOL_SHARDS] })
+    p.groups.push(PoolGroup { model: model.clone(), index: index.clone(), lists: SortedMap.new<str, PoolList>() })
     p.groups.len() - 1
 }
 
@@ -115,18 +119,18 @@ pub fn PostingPool.add(mut p: PostingPool, model: str, index: str, key: str, pos
         }
     }
     let g = p.group(model, index)
-    let shard = std.hash.wyhash(key, 0) % POOL_SHARDS
-    let n = p.lists.len().to_u32()
-    let slot = p.groups[g].lists[shard].ensure_str(key, n)
-    let list = p.groups[g].lists[shard].values_view()[slot].to_u64()
-    if list == p.lists.len() {
-        p.lists.push(PoolList { group: g.to_u32(), key: key.clone(), first: at, last: at, count: 1, sorted: true })
+    let place = p.groups[g].lists.seek(key)
+    if p.groups[g].lists.is_at(place, key) {
+        let list: PoolList = p.groups[g].lists.value(place).to_owned()
+        let last = list.last.to_u64()
+        if p.entry(list.last).doc >= e.doc { list.sorted = false }
+        p.chunks[last / POOL_CHUNK][last % POOL_CHUNK].next = at
+        list.last = at
+        list.count += 1
+        let _ = p.groups[g].lists.replace_at(place, list)
     } else {
-        let last = p.lists[list].last
-        if p.entry(last).doc >= e.doc { p.lists[list].sorted = false }
-        p.chunks[last.to_u64() / POOL_CHUNK][last.to_u64() % POOL_CHUNK].next = at
-        p.lists[list].last = at
-        p.lists[list].count += 1
+        p.groups[g].lists.insert_at(place, key.clone(), PoolList { first: at, last: at, count: 1, sorted: true })
+        p.count += 1
     }
     p.chunks[chunk].push(e)
 }
@@ -138,9 +142,6 @@ pub fn PostingPool.add_doc(mut p: PostingPool, model: str, id: str, doc: u64, e:
     for t in e.text { p.add(model, t.0.index, t.0.key, Posting { doc, payload: .FullText { tf: t.1, len_code: encode_field_len(t.2) } })? }
 }
 
-/// Lists sorted in one go, and what that counts as.
-const SORT_RUN: u64 = 512
-pub const SORT_RUN_UNITS: u64 = 8
 /// Postings of one unit of work, and of a list that should start a step.
 const LIST_UNIT_POSTINGS: u64 = 256
 const LARGE_LIST: u64 = 2048
@@ -157,93 +158,45 @@ pub enum ListPace {
 /// Writes the lists of a pool as an index file, in steps.
 pub struct PoolWriter {
     priv pool: PostingPool
-    /// The place of each group in the order of model and index.
-    priv ranks: Vec<u64> = []
-    /// List numbers, sorted in runs of `SORT_RUN` up to `sorted`.
-    priv order: Vec<u32>
-    priv sorted: u64 = 0
-    /// Where each run goes on, and a heap of the runs that are not used up, least list first.
-    priv at: Vec<u64> = []
-    priv heap: Vec<u64> = []
+    /// The groups by model and index, and the next list to write.
+    priv order: Vec<u64>
+    priv group: u64 = 0
+    priv place: Place = Place { chunk: 0, at: 0 }
     priv out: IndexWriter
     priv analyzers: std.BTreeMap<str, str>
 }
 
 pub fn PoolWriter.new(move pool: PostingPool, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> PoolWriter {
-    let by_name: Vec<u64> = [i for i in 0..pool.groups.len()]
-    by_name.sort_by { a, b => pool.groups[a].model.cmp(pool.groups[b].model).then(pool.groups[a].index.cmp(pool.groups[b].index)) }
-    let ranks: Vec<u64> = Vec.filled(by_name.len(), 0)
-    for i in 0..by_name.len() { ranks[by_name[i]] = i }
-    let order: Vec<u32> = [i.to_u32() for i in 0..pool.lists.len()]
-    PoolWriter { pool, ranks, order, out: IndexWriter.new(id, INDEX_BLOCK_BYTES, transformer), analyzers: schema_analyzers(schema) }
-}
-
-priv fn cmp_lists(pool: PostingPool, ranks: Vec<u64>, a: u32, b: u32) -> Ordering {
-    let x = pool.lists[a.to_u64()]
-    let y = pool.lists[b.to_u64()]
-    if x.group != y.group { return ranks[x.group.to_u64()].cmp(ranks[y.group.to_u64()]) }
-    x.key.cmp(y.key)
-}
-
-/// Whether the next list of run `a` comes before that of run `b`.
-priv fn PoolWriter.run_less(w: PoolWriter, a: u64, b: u64) -> bool {
-    cmp_lists(w.pool, w.ranks, w.order[w.at[a]], w.order[w.at[b]]) == .Less
-}
-
-priv fn PoolWriter.sift_down(mut w: PoolWriter, from: u64) {
-    let i = from
-    loop {
-        let least = i
-        for child in 2 * i + 1..std.num.min(2 * i + 3, w.heap.len()) {
-            if w.run_less(w.heap[child], w.heap[least]) { least = child }
-        }
-        if least == i { return }
-        w.heap.swap(i, least)
-        i = least
-    }
+    let order: Vec<u64> = [i for i in 0..pool.groups.len()]
+    order.sort_by { a, b => pool.groups[a].model.cmp(pool.groups[b].model).then(pool.groups[a].index.cmp(pool.groups[b].index)) }
+    PoolWriter { pool, order, out: IndexWriter.new(id, INDEX_BLOCK_BYTES, transformer), analyzers: schema_analyzers(schema) }
 }
 
 /// Work while `more` says so; true once every list is written.
 pub fn PoolWriter.write_while(mut w: PoolWriter, more: |ListPace| -> bool) -> bool needs { BlockHost } fails { StoreError } {
-    while w.sorted < w.order.len() {
-        let end = std.num.min(w.sorted + SORT_RUN, w.order.len())
-        let run = w.order.slice(w.sorted, end)
-        run.sort_unstable_by { a, b => cmp_lists(w.pool, w.ranks, a, b) }
-        for i in 0..run.len() { w.order[w.sorted + i] = run[i] }
-        w.heap.push(w.at.len())
-        w.at.push(w.sorted)
-        w.sorted = end
-        if end == w.order.len() {
-            let i = w.heap.len() / 2
-            while i > 0 { i -= 1; w.sift_down(i) }
+    while w.group < w.order.len() {
+        let g = w.order[w.group]
+        if w.pool.groups[g].lists.at_end(w.place) {
+            w.group += 1
+            w.place = Place { chunk: 0, at: 0 }
+            continue
         }
-        if !more(.Spent(SORT_RUN_UNITS)) { return false }
-    }
-    while !w.heap.is_empty() {
-        let run = w.heap[0]
-        let list = w.order[w.at[run]].to_u64()
-        let count = w.pool.lists[list].count.to_u64()
+        let list: PoolList = w.pool.groups[g].lists.value(w.place).to_owned()
+        let count = list.count.to_u64()
         if count >= LARGE_LIST && !more(.Large) { return false }
-        w.write_list(list)?
-        w.at[run] += 1
-        if w.at[run] % SORT_RUN == 0 || w.at[run] == w.order.len() {
-            let last = w.heap.len() - 1
-            w.heap.swap(0, last)
-            w.heap.truncate(last)
-        }
-        if !w.heap.is_empty() { w.sift_down(0) }
-        if !more(.Spent(1 + count / LIST_UNIT_POSTINGS)) { return w.heap.is_empty() }
+        w.write_list(g, list)?
+        w.place = w.pool.groups[g].lists.next(w.place)
+        if !more(.Spent(1 + count / LIST_UNIT_POSTINGS)) { return w.group + 1 == w.order.len() && w.pool.groups[g].lists.at_end(w.place) }
     }
     true
 }
 
-priv fn PoolWriter.write_list(mut w: PoolWriter, list: u64) needs { BlockHost } fails { StoreError } {
-    let g = w.pool.lists[list].group.to_u64()
-    let key = PostingKey { model: w.pool.groups[g].model.clone(), index: w.pool.groups[g].index.clone(), key: w.pool.lists[list].key.clone() }
+priv fn PoolWriter.write_list(mut w: PoolWriter, g: u64, list: PoolList) needs { BlockHost } fails { StoreError } {
+    let key = PostingKey { model: w.pool.groups[g].model.clone(), index: w.pool.groups[g].index.clone(), key: w.pool.groups[g].lists.key(w.place).to_owned() }
     let kind = ListKind.of(key.index)
     w.out.begin_list(key)?
-    let at = w.pool.lists[list].first
-    if w.pool.lists[list].sorted {
+    let at = list.first
+    if list.sorted {
         while at != NO_ENTRY {
             let e = w.pool.entry(at)
             w.pool.write_entry(e, kind, mut w.out)?
