@@ -44,6 +44,9 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
     needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_jobs()?
     if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
+    // Rust accepts an id that is taken and overwrites the rows of that object.
+    if engine_objects(e.manifest,true).contains(id) { fail Error.Corrupt }
+    release_id(mut e,id)
     let num = e.next_segment_num
     let next = e.manifest.clone()
     next.generation += 1

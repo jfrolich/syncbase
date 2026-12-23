@@ -2,7 +2,7 @@
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, flushCursor, histories, keptFooters, lateSaves };
+export { cachedReads, flushCursor, histories, keptFooters, lateSaves, reusedImport };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -268,6 +268,28 @@ function lateSaves([, e]: [Engine, Engine], count: Count) {
     x.drop();
     count(`late:${name}`);
   }
+}
+
+/** An import under an id that is taken, which Blood refuses, or that waits for its release. */
+function reusedImport([rust, e]: [Engine, Engine], count: Count) {
+  e.objects.clear();
+  let x = e.instance()!;
+  const segment = (seq: number, ...ids: string[]) => new W().bytes(rust.build(frame(ids.map((id) => titled(seq, id, `t${seq}`))), 512)).str("x").done();
+  x.step(20, new W().u8(1).done());
+  x.step(23, segment(1, "a", "b"));
+  const rows = rowsOf(x); // its blocks are in the cache now
+  if (x.step(23, segment(2, "c")) !== -1) throw Error("an import took the id of a live segment");
+  same("rows after a refused import", rows, rowsOf(x));
+  x.step(27, new W().u32(2).str("m").str("a").str("m").str("b").done());
+  if (typeof x.step(23, segment(3, "a", "c")) === "number") throw Error("an import after an eviction was refused");
+  const imported = rowsOf(x);
+  while ((x.step(21, new W().u32(1000000).done()) as Uint8Array)[0] !== 1);
+  same("rows after the release", imported, rowsOf(x));
+  x.drop();
+  x = e.instance()!;
+  same("rows of a reused id after a reopen", imported, rowsOf(x));
+  x.drop();
+  count("reusedImport");
 }
 
 /** The confirmed rows in the state of an engine without pending writes. */
