@@ -27,7 +27,7 @@ pub fn LiveTable.observe(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, aff
     observe_keys(mut l,e,move p,affected,.Local,mut c,live_affected)
 }
 pub fn LiveTable.apply_local(mut l: LiveTable, mut e: SyncbaseEngine, move cid: str, move op: MutationOp, mut c: ReadCaches, overlay: Option<str> = .None)
-    -> (PendingMutation,Vec<AffectedRow>) needs { ObjectStore, BlockHost, CommandHost } fails { Error } {
+    -> (PendingMutation,Vec<AffectedRow>) needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
     let probe = Probe { keys: .All }
     if !l.tabs.is_empty() {
         let which: LiveView = if overlay is .Some(n) { .Overlay(n.clone()) } else { .Optimistic }
@@ -51,7 +51,8 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
         let error: str = "invalid mutation"
         if overlay is .Some(name) && !e.named.contains(name) { error = "overlay not found: $name" }
         else if op.action is .Command(name,_) && !e.commands.handlers.contains(name) { error = "unknown command: $name" }
-        if (try l.apply_local(mut e,cid.clone(),move op,mut c,overlay)) is .Ok(pair) {
+        let applied: Option<(PendingMutation,Vec<AffectedRow>)> = try l.apply_local(mut e,cid.clone(),move op,mut c,overlay)
+        if move applied is .Some(pair) {
             out = .Some(move pair.0)
             if overlay.is_none() { l.origin.insert(cid.clone(),(tab,seq)) }
             if l.applied_ids.insert(cid.clone()) {
@@ -117,7 +118,7 @@ pub fn LiveTable.evict_rows(mut l: LiveTable, mut e: SyncbaseEngine, move keys: 
     out
 }
 pub fn LiveTable.promote_overlay(mut l: LiveTable, mut e: SyncbaseEngine, name: str, mut c: ReadCaches) -> (Vec<PendingMutation>,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost } fails { Error } {
+    needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
     if l.tabs.is_empty() { return e.promote_overlay(name)? }
     let set = std.BTreeSet.new<RowKey>()
     let known = predict_pending(e,e.overlay_pending_mutations(name)?,.Overlay(name.clone()),mut set,mut c)

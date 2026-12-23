@@ -28,13 +28,14 @@ priv fn step_flush(mut e: SyncbaseEngine, mut j: FlushJob, mut budget: StepBudge
     if j.phase == .Rows {
         let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
         let .Some(f) = e.frozen else { fail Error.Corrupt }
+        let broken: Option<ObjectError> = .None
         let walked = flush_rows(mut j,f,e.schema,e.transformer,mut budget,{ key =>
-            let result = flushed_lookup(e.manifest,e.transformer,mut cache,key)
+            let result = flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken)
             match move result {
                 .Err(err) => .Err(err)
                 .Ok(x) => if x.doc is .Some(doc) && move x.row is .Some(row) && row.visible() { .Ok(.Some((move row,doc))) } else { .Ok(.None) }
             }
-        }) catch { err => { e.caches = move cache; fail err } }
+        }) catch { err => { e.caches = move cache; store_failure(broken)?; fail err } }
         e.caches = move cache
         if !walked { return .None }
     }
@@ -115,6 +116,6 @@ priv fn step_evict(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudge
     }
     if !removed.is_empty() { e.garbage.push(.Segments(move removed)) }
     if evict_memory(mut e,mut j,held)? { rebase_overlays(mut e,mut j.touched,std.BTreeSet.new<str>())? }
-    let affected = affected_rows(e,e.overlay,std.mem.take(mut j.touched))?
+    let affected = affected_rows(mut e,.None,std.mem.take(mut j.touched))?
     .Some(JobDone { kind: .Evict, affected })
 }

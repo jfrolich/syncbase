@@ -64,7 +64,8 @@ priv fn raw_lookup(v: ReadView, mut caches: ReadCaches, key: RowKey) -> Result<O
         let .Ok(row) = try v.overlays[i].row(key) else { return .Err(.Corrupt) }
         if row.is_some() { return .Ok(move row) }
     }
-    confirmed_base(v.memtable,v.manifest,v.transformer,mut caches,key)
+    let broken: Option<ObjectError> = .None
+    confirmed_base(v.memtable,v.manifest,v.transformer,mut caches,key,mut broken)
 }
 pub fn SyncbaseEngine.op_row_keys(e: SyncbaseEngine, op: MutationOp, which: LiveView, mut caches: ReadCaches) -> Option<std.BTreeSet<RowKey>>
     needs { ObjectStore, BlockHost, CommandHost } {

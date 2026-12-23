@@ -1,6 +1,6 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 */
 import { arg, Engine, frame as rowsFrame, keyed, rng, type Rng, row, same, W } from "./shared";
-import { flushCursor } from "./histories";
+import { flushCursor, histories } from "./histories";
 import { misshapen } from "./programs";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
@@ -340,6 +340,7 @@ for (let seed = start; seed < start + seeds; seed++) {
   history(seed,r);
   liveHistory(seed,r);
   if (seed%4===0) flushCursor(both,count,seed);
+  histories(both,count,seed);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 

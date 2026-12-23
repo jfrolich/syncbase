@@ -14,7 +14,8 @@ pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transform
     let base = Manifest.new()
     base.segments = std.mem.take(mut m.segments)
     let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: ReadCaches.new() }
-    replay_log(mut e,{ key => flushed_lookup(base,transformer,mut caches,key) })?
+    let broken: Option<ObjectError> = .None
+    replay_log(mut e,{ key => flushed_lookup(base,transformer,mut caches,key,mut broken) }) catch { err => { store_failure(broken)?; fail err } }
     e.manifest.segments = move base.segments
     e.caches = move caches
     e
@@ -48,8 +49,9 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
     next.generation += 1
     let deleted = e.deleted.clone()
     let cache = ReadCaches.new()
+    let broken: Option<ObjectError> = .None
     let staged = stage_incoming(data,id,level,e.schema,e.transformer,mut next,mut deleted,mut num,
-        { key => flushed_lookup(e.manifest,e.transformer,mut cache,key) },{ key => e.memtable.contains_key(key) })?
+        { key => flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) },{ key => e.memtable.contains_key(key) }) catch { err => { store_failure(broken)?; fail err } }
     next.head_seq = std.num.max(next.head_seq,staged.meta.max_seq)
     next.segments.push(staged.meta.clone())
     WalStore.save_manifest(next)?
@@ -64,13 +66,14 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
     move staged.meta
 }
 
-priv fn refresh_all_bases(mut e: SyncbaseEngine) needs { ObjectStore, BlockHost } fails { Error } {
+priv fn refresh_all_bases(mut e: SyncbaseEngine) needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
     e.bases = FlushedBases {}
     let refresh: Vec<(RowKey,RowState,Option<u64>)> = []
+    let broken: Option<ObjectError> = .None
     let at = e.memtable.first()
     while !e.memtable.at_end(at) {
         let key = e.memtable.key_at(at)
-        let .Ok(found) = flushed_lookup(e.manifest,e.transformer,mut e.caches,key) else { fail .Corrupt }
+        let .Ok(found) = flushed_lookup(e.manifest,e.transformer,mut e.caches,key,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
         if move found.row is .Some(row) {
             let doc: Option<u64> = if row.visible() { found.doc } else { .None }
             refresh.push((move key,move row,doc))
