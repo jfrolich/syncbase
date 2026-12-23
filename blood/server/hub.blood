@@ -60,7 +60,7 @@ fn leave(q: std.sync.Channel<Socket>, s: Socket) needs { std.sys.Net, std.sys.Cl
 }
 
 fn publish(mut s: Socket, p: Published) {
-    if s.tx.len() > 0 { s.lagged = .Some(p.head); return }
+    if s.tx.len() >= 1048576 || s.lagged.is_some() { s.lagged = .Some(p.head); return }
     let batch = Batch { head_seq: p.head, prev_seq: .Some(s.last) }
     let keys: Vec<syncbase.core.WireValue> = []
     let seq: u64 = 0

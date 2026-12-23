@@ -5,6 +5,6 @@ Package {
     deps: [
         Dep { name: "syncbase.core", caps: [] }
         Dep { name: "syncbase.native_store", caps: [.Fs] }
-        Dep { name: "syncbase.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "syncbase.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
     ]
 }

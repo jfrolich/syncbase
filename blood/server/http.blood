@@ -128,12 +128,21 @@ priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex
     reply(result.status,result.value,binary)
 }
 
+layer Offload(opts: Options): http.WorkerHandler needs { Workspace, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let unused = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
+        defer { let _ = unused.into_inner() }
+        route(opts,req,meta.conn_id.raw(),unused)
+    }
+}
+
 layer Routes(opts: Options, sockets: std.sync.Channel<Socket>): http.Exchange, http.Ticker needs { Workspace, std.sys.Clock, std.sys.Net } {
     let pending: std.sync.Mutex<std.BTreeMap<u64,Session>> = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get,"/sync/ws",1,http.RoutePolicy { route_kind: .Upgrade })?
-        b.add(.Get,"/*path",2)?
-        b.add(.Post,"/*path",3)?
+        b.add(.Get,"/health",5)?
+        b.add_with_plan(.Get,"/*path",2,.Worker { max_bytes: .Some(67108864) })?
+        b.add_with_plan(.Post,"/*path",3,.Worker { max_bytes: .Some(67108864) })?
         b.add(.Options,"/*path",4)?
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {

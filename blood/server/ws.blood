@@ -125,7 +125,7 @@ priv fn frame(mut s: Socket, opts: Options, f: http.WsFrame) -> bool needs { Wor
     true
 }
 
-// At most one queued reply. A slow peer stops being read until its reply drains.
+// Stop reading a slow peer until its replies and queued publications drain.
 priv fn pump(mut s: Socket, opts: Options) -> bool needs { Workspace, std.sys.Net } {
     if s.sent < s.tx.len() {
         let n = std.sys.Net.send_from(s.fd,s.tx,s.sent) catch { e => return e.kind is .WouldBlock || e.is_interrupted() }
@@ -152,13 +152,17 @@ priv fn pump(mut s: Socket, opts: Options) -> bool needs { Workspace, std.sys.Ne
 }
 fn tick(q: std.sync.Channel<Socket>, opts: Options) needs { Workspace, std.sys.Net, std.sys.Clock } {
     let n = q.len()
-    let publication = Workspace.next_publication()
+    let publications: Vec<Published> = []
+    for _ in 0..64 {
+        let .Some(p) = Workspace.next_publication() else { break }
+        if n > 0 { publications.push(move p) }
+    }
     for _ in 0..n {
         match q.try_recv() {
             .Err(_) => break
             .Ok(s) => if pump(mut s,opts) {
                 if s.awareness is .Some(v) { broadcast(q,s,v); s.awareness = .None }
-                if publication is .Some(p) && !s.closing && s.user.workspace_id == p.workspace_id { publish(mut s,p) }
+                if !s.closing { for p in publications { if s.user.workspace_id == p.workspace_id { publish(mut s,p) } } }
                 enqueue(q,move s)
             } else { leave(q,s); s.close() }
         }

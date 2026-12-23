@@ -1,0 +1,106 @@
+namespace syncbase.server
+
+priv fn env_name(name: str) -> str { "SYNCBASE_${std.text.ascii_upper_str(std.text.replace(name,"-","_"))}" }
+priv fn arg(args: Vec<str>, name: str) -> Option<str> needs { std.sys.Env } {
+    let key = "--$name"
+    for i in 0..args.len() { if args[i] == key { if i+1 < args.len() { return .Some(args[i+1].clone()) }; return .None } }
+    std.sys.Env.var(env_name(name))
+}
+priv fn flag(args: Vec<str>, name: str) -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var(env_name(name)) ?? ""
+    args.contains("--$name") || v == "1" || v == "true"
+}
+priv fn number(args: Vec<str>, name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(arg(args,name) ?? "") ?? fallback
+}
+priv fn usage(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("syncbase-server: $message"); 2 }
+
+priv fn stdin_loop(stop: std.sync.Atomic<bool>) needs { Workspace, std.sys.Stdio, std.sys.Poll } {
+    let .Ok(p) = try std.sys.Poll.open() else { return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    if (try std.sys.Poll.register(mut p,0,std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))).is_err() { return }
+    let ready: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    while !stop.load(.Acquire) {
+        ready.clear()
+        let .Ok(count) = try std.sys.Poll.wait(mut p,mut ready,.Some(50000000)) else { break }
+        if count == 0 { continue }
+        let .Ok(n) = try std.sys.Stdio.read_in(mut data) else { break }
+        loop {
+            let bytes = data.view_of()
+            let i: u64 = 0
+            while i < bytes.len() && bytes[i] != 10 { i += 1 }
+            if i == bytes.len() && (n > 0 || i == 0) { break }
+            let name = std.text.trim(std.text.from_utf8_lossy(bytes[..i]))
+            data.consume(std.num.min(i+1,data.len()))
+            if name != "" { let _ = try std.sys.Stdio.write_out("$name ${Workspace.command(name,.None)}\n") }
+        }
+        if n == 0 { break }
+    }
+}
+
+priv fn run_native(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, syncs: std.sync.Channel<Group>, jobs: std.sync.Channel<u64>, live: std.sync.Channel<Published>, opts: Options, host: str, port: u16, threads: u64)
+    -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals } {
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { return false }
+    let .Ok(watcher) = try std.sys.Signals.open([.Int,.Term]) else { return false }
+    defer { let _ = try watcher.close() }
+    let cfg = http.ServerConfig { addr: ip.bits(), port, tick_ms: .Some(2), config: http.Config { max_body: 67108864, read_progress_ms: 10000 } }
+    let .Ok(pool) = try http.WorkerPool.new(http.WorkerConfig { workers: threads, max_response_bytes: 67108864 }) else { return false }
+    defer pool.release()
+    let .Ok((server,handle)) = try http.BoundServer.bind(move cfg) else { return false }
+    defer handle.release()
+    let sockets = std.sync.Channel.new<Socket>(1024)
+    defer { for s in move sockets.into_vec() { s.close() } }
+    let stop = std.sync.Atomic.new(false)
+    defer { let _ = stop.into_inner() }
+    let max_group = opts.max_group_mutations
+    provide { Native(state,writes,live), http.SseHub.None, http.PipeLane.None } {
+        provide { Offload(opts), Routes(opts,sockets), http.WorkerLane.FromPool(pool) } {
+            scope {
+                let w = fork { writer(state,writes,syncs,max_group) }
+                let sync = fork { syncer(state,syncs,jobs,live) }
+                let job = fork { job_thread(state,jobs) }
+                let worker = fork { pool.run() }
+                let input = fork { stdin_loop(stop) }
+                let _ = try std.sys.Stdio.write_out("listening http://$host:${server.port()}\n")
+                let result: Option<()> = try server.run_on_signals(watcher)
+                stop.store(true,.Release)
+                pool.close()
+                worker.join_ok(); input.join_ok()
+                writes.close()
+                w.join_ok(); sync.join_ok(); job.join_ok()
+                result.is_some()
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let args = std.os.args()
+        let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
+        let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }
+        let .Ok(loaded) = try load_schema(data) else { return usage("--schema $path: invalid schema") }
+        let secret = arg(args,"jwt-secret") ?? ""
+        let dev = flag(args,"dev-auth")
+        if dev && secret != "" { return usage("--dev-auth and a JWT secret exclude each other") }
+        if !dev && secret == "" { return usage("no authentication: pass --jwt-secret (or SYNCBASE_JWT_SECRET), or --dev-auth for local development") }
+        let fsync = arg(args,"wal-fsync") ?? "true"
+        let opts = Options { auth: if dev { .Dev } else { .Jwt(secret) }, schema: loaded.descriptor,
+            schema_version: loaded.schema_version, min_client_version: loaded.min_client_version,
+            wal_fsync: !flag(args,"no-fsync") && fsync != "false" && fsync != "off" && fsync != "0",
+            cache_bytes: number(args,"cache-mb",256) << 20, flush_rows: number(args,"flush-rows",8192),
+            compact_l0: number(args,"compact-l0",4), job_step_us: number(args,"job-step-us",500),
+            max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000) }
+        let host = arg(args,"host") ?? "127.0.0.1"
+        let port = number(args,"port",0)
+        let rt = Runtime.new(arg(args,"data-dir") ?? ".syncbase-data",opts)
+        match rt { Runtime { state, writes, syncs, jobs, live } => {
+            let ok = run_native(state,writes,syncs,jobs,live,opts,host,if port > 65535 { 0 } else { port.to_u16() },number(args,"threads",0))
+            let finished = Runtime { state, writes, syncs, jobs, live }
+            finished.close()
+            if ok { 0 } else { usage("serve failed") }
+        } }
+    }
+}
