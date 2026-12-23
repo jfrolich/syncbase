@@ -18,6 +18,15 @@ pub fn index_object_key(id: str) -> str { "index/$id.sbidx" }
 @derive(Eq)
 pub struct DocRange { model: str, first: u64, last: u64 }
 
+/// Extend the range of `model` in `ranges`, one for each model and ascending, to `first..=last`.
+priv fn widen_ranges(mut ranges: Vec<DocRange>, model: str, first: u64, last: u64) {
+    let i = ranges.view_of().partition_point { r => r.model < model }
+    if i < ranges.len() && ranges[i].model == model {
+        ranges[i].first = std.num.min(ranges[i].first, first)
+        ranges[i].last = std.num.max(ranges[i].last, last)
+    } else { assert (try ranges.insert(i, DocRange { model: model.clone(), first, last })).is_ok() }
+}
+
 /// What a manifest records of one index file.
 pub struct IndexFileMeta {
     id: str
@@ -147,6 +156,7 @@ pub fn IndexFooter.read_block(f: IndexFooter, i: u64, stored: [u8], object: str,
     let end = b.lists[b.lists.len() - 1]
     if b.lists[0].key != e.first.key || b.frames[0].header.first_doc != e.first.doc || end.key != e.last.key
         || b.frames[end.end - 1].header.last_doc != e.last.doc || b.posting_count() != e.postings.to_u64() || b.bound() != e.bound { fail .Corrupt }
+    b.stored = stored.len()
     b
 }
 

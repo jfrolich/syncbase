@@ -2,16 +2,19 @@
 //! and output are little-endian records, mirrored by `blood/trial/index.blood`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::{
-    BlockContext, BlockTransformer, BlockTransformerRef, Error, MemoryObjectStore, ObjectStore,
+    BlockContext, BlockTransformer, BlockTransformerRef, Error, FooterCache, FooterLoc, MemoryObjectStore, ObjectStore,
     Result, RowKey, RowState, SegmentBuilder, SegmentFooter, SegmentReader,
 };
 use syncbase_core::index::{
-    decode_field_len, doc_table_rows, DocSet64, IndexBytes, IndexFileBuilder, IndexFileMeta,
-    IndexReader, IndexSource, ListCursor, Payload, Posting, ScoreBound, DOC_INDEX,
+    add_dead, decode_field_len, doc_table_rows, merge_index_files_to_vec, pick_run_job,
+    runs_after_job, DeleteKeep, DeleteSets, DocSet64, IndexBytes, IndexFileBuilder, IndexFileMeta,
+    IndexFooter, IndexMergeJob, IndexMergeSpec, IndexReader, IndexRun, IndexSource, ListCursor,
+    MergeFile, MergeOptions, MergeStats, MergeStep, Payload, Posting, ScoreBound, DOC_INDEX,
 };
 use syncbase_core::query::DocSet;
 use syncbase_core::segment::{DataBlockEntry, DocRow, PostingKey, PostingRange};
@@ -83,6 +86,10 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         3 => write_index(r, w),
         4 => dump_index(r, w),
         5 => index_queries(r, w),
+        6 => run_policy(r, w),
+        7 => merge_files(r, w),
+        8 => dump_lists(r, w),
+        9 => merge_in_steps(r, w),
         _ => Err(Error::Validation("op".into())),
     }
 }
@@ -451,11 +458,249 @@ fn index_queries(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     Ok(())
 }
 
+fn read_ranges(r: &mut BinReader<'_>) -> Result<Vec<(String, [u64; 2])>> {
+    (0..r.read_u32()?).map(|_| Ok((r.read_str()?, [r.read_u64()?, r.read_u64()?]))).collect()
+}
+
+fn keep_of(ranges: Vec<(String, [u64; 2])>) -> DeleteKeep {
+    let mut out = DeleteKeep::new();
+    ranges.into_iter().for_each(|(m, r)| out.entry(m).or_default().push(r));
+    out
+}
+
+fn put_ranges<'a>(w: &mut BinWriter, ranges: impl Iterator<Item = (&'a String, &'a [u64; 2])>) {
+    let ranges: Vec<_> = ranges.collect();
+    w.write_u32(ranges.len() as u32);
+    for (m, [first, last]) in ranges {
+        w.write_str(m);
+        w.write_u64(*first);
+        w.write_u64(*last);
+    }
+}
+
+fn read_index_metas(r: &mut BinReader<'_>) -> Result<Vec<IndexFileMeta>> {
+    let meta = |r: &mut BinReader<'_>| {
+        Ok(IndexFileMeta {
+            id: r.read_str()?,
+            min_key: read_key(r)?,
+            max_key: read_key(r)?,
+            doc_ranges: read_ranges(r)?.into_iter().collect(),
+            docs: r.read_u64()?,
+            deletes: r.read_u64()?,
+            byte_size: r.read_u64()?,
+            analyzers: read_analyzers(r)?,
+            footer: FooterLoc { offset: 8, len: 1, crc32: 0 },
+        })
+    };
+    (0..r.read_u32()?).map(|_| meta(r)).collect()
+}
+
+fn put_runs(w: &mut BinWriter, runs: &[IndexRun]) {
+    for r in runs {
+        w.write_str(&r.id);
+        w.write_u8(r.tier);
+        put_ranges(w, r.doc_ranges.iter());
+        [r.docs, r.dead, r.deletes, r.byte_size].iter().for_each(|n| w.write_u64(*n));
+        w.write_bool(r.needs_reclaim());
+        r.files.iter().for_each(|f| put_index_meta(w, f));
+    }
+}
+
+fn run_policy(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let mut runs = Vec::new();
+    for _ in 0..r.read_u32()? {
+        let tier = r.read_u8()?;
+        let run = IndexRun::new(tier, read_index_metas(r)?);
+        w.write_bool(run.is_some());
+        let dead = r.read_u64()?;
+        runs.extend(run.map(|x| x.with_dead(dead)));
+    }
+    for (model, [id, probe]) in read_ranges(r)? {
+        add_dead(&mut runs, [(&model, &BTreeSet::from([id]))]);
+        runs.iter().for_each(|x| w.write_bool(x.holds(&model, probe)));
+    }
+    for _ in 0..r.read_u32()? {
+        let (fan_in, force) = (r.read_u32()? as usize, r.read_bool()?);
+        let outputs = read_index_metas(r)?;
+        put_runs(w, &runs);
+        let Some(job) = pick_run_job(&runs, fan_in, force) else {
+            w.write_u8(9);
+            continue;
+        };
+        w.write_u8(job.kind as u8);
+        w.write_u8(job.tier);
+        w.write_bool(job.whole);
+        job.inputs.iter().for_each(|r| w.write_str(&r.id));
+        put_ranges(w, job.keep_deletes.iter().flat_map(|(m, rs)| rs.iter().map(move |r| (m, r))));
+        job.analyzers().iter().flat_map(|(k, v)| [k, v]).for_each(|s| w.write_str(s));
+        runs = runs_after_job(&runs, &job, outputs);
+    }
+    put_runs(w, &runs);
+    Ok(())
+}
+
+struct Stored {
+    object: String,
+    bytes: Vec<u8>,
+    max_key: Option<PostingKey>,
+}
+
+fn read_stored(r: &mut BinReader<'_>) -> Result<Vec<Stored>> {
+    let file = |r: &mut BinReader<'_>| {
+        let (object, bytes) = (r.read_str()?, r.read_bytes()?);
+        Ok(Stored { object, bytes, max_key: if r.read_bool()? { Some(read_key(r)?) } else { None } })
+    };
+    (0..r.read_u32()?).map(|_| file(r)).collect()
+}
+
+fn read_merge_options(r: &mut BinReader<'_>) -> Result<MergeOptions> {
+    Ok(MergeOptions {
+        block_transformer: transformer(r.read_u32()?),
+        target_file_bytes: usize::try_from(r.read_u64()?).unwrap_or(usize::MAX),
+        block_size: r.read_u32()? as usize,
+        interleave: r.read_bool()?,
+        analyzers: read_analyzers(r)?,
+        keep_deletes: if r.read_bool()? { Some(keep_of(read_ranges(r)?)) } else { None },
+    })
+}
+
+fn put_outputs(w: &mut BinWriter, files: &[(Vec<u8>, IndexFileMeta)]) -> Result<()> {
+    w.write_u32(files.len() as u32);
+    for (bytes, m) in files {
+        w.write_bool(footer_matches(bytes, m)?);
+        w.write_bytes(bytes);
+        let mut meta = BinWriter::new();
+        put_index_meta(&mut meta, m);
+        w.write_bytes(meta.as_slice());
+    }
+    Ok(())
+}
+
+fn put_stats(w: &mut BinWriter, s: &MergeStats, files: u64) {
+    let counts = [s.frames_copied, s.frames_decoded, s.postings_dropped, s.deletes_dropped];
+    counts.iter().for_each(|n| w.write_u64(*n));
+    w.write_bool(s.files_written == files);
+}
+
+fn merge_files(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let opts = read_merge_options(r)?;
+    let stored = read_stored(r)?;
+    let inputs = stored
+        .iter()
+        .map(|f| IndexBytes::open_with(&f.bytes, &*f.object, &opts.block_transformer))
+        .collect::<Result<Vec<_>>>()?;
+    let mut deleted = DeleteSets::new();
+    for _ in 0..r.read_u32()? {
+        let model = r.read_str()?;
+        let ids = (0..r.read_u32()?).map(|_| r.read_u64()).collect::<Result<_>>()?;
+        deleted.insert(model, ids);
+    }
+    let inputs: Vec<&dyn IndexSource> = inputs.iter().map(|f| f as _).collect();
+    let (files, stats) = merge_index_files_to_vec(&inputs, &deleted, &opts, "m")?;
+    put_outputs(w, &files)?;
+    put_stats(w, &stats, files.len() as u64);
+    Ok(())
+}
+
+fn dump_lists(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let t = transformer(r.read_u32()?);
+    for f in read_stored(r)? {
+        for (key, postings) in IndexBytes::open_with(&f.bytes, f.object, &t)?.read_all()? {
+            put_key(w, &key);
+            put_postings(w, &postings);
+        }
+    }
+    Ok(())
+}
+
+fn merge_in_steps(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let opts = read_merge_options(r)?;
+    let stored = read_stored(r)?;
+    let mut cache = FooterCache::default();
+    let cached = r.read_u32()? as usize;
+    let mut files = Vec::new();
+    for (i, f) in stored.iter().enumerate() {
+        let n = f.bytes.len();
+        let t = IndexReader::decode_trailer(&f.bytes[n - 32..])?;
+        IndexReader::footer_range(&t, n as u64)?;
+        files.push(MergeFile {
+            key: f.object.clone(),
+            byte_size: n as u64,
+            footer: FooterLoc { offset: t.footer_offset, len: t.footer_len, crc32: t.footer_crc32 },
+            max_key: f.max_key.clone(),
+        });
+        if cached != 0 && i % cached == 0 {
+            let footer: IndexFooter = IndexBytes::open_with(&f.bytes, &*f.object, &opts.block_transformer)?.footer().clone();
+            cache.index.insert(f.object.clone(), Arc::new(footer));
+        }
+    }
+    let pick = |r: &mut BinReader<'_>| -> Result<Vec<MergeFile>> {
+        (0..r.read_u32()?).map(|_| Ok(files[r.read_u32()? as usize].clone())).collect()
+    };
+    let mut spec = IndexMergeSpec {
+        inputs: (0..r.read_u32()?).map(|_| pick(r)).collect::<Result<_>>()?,
+        delete_sources: pick(r)?,
+        models: (0..r.read_u32()?).map(|_| r.read_str()).collect::<Result<_>>()?,
+        target_file_bytes: opts.target_file_bytes as u64,
+        analyzers: opts.analyzers.clone(),
+        keep_deletes: opts.keep_deletes.clone(),
+        interleave: opts.interleave,
+        read_ahead_bytes: r.read_u64()?,
+        id_prefix: "m".into(),
+        resume_after_key: None,
+        start_output_num: 0,
+    };
+    let step_limit = r.read_u64()?;
+    let (stops, stop_every) = (r.read_u32()?, r.read_u32()?);
+    let mut out = Vec::new();
+    let mut log = BinWriter::new();
+    for i in 0..=stops {
+        let mut job = IndexMergeJob::new(spec.clone(), &cache)?
+            .with_block_transformer(opts.block_transformer.clone())
+            .with_step_limit(usize::try_from(step_limit).unwrap_or(usize::MAX));
+        let mut supplied = Vec::new();
+        let (mut done, mut outputs) = (false, 0);
+        while !done && (i == stops || outputs < stop_every) {
+            match job.step(std::mem::take(&mut supplied))? {
+                MergeStep::Need(requests) => {
+                    for q in requests {
+                        log.write_str(&q.key);
+                        log.write_u64(q.offset);
+                        log.write_u64(q.len);
+                        let f = stored.iter().find(|f| f.object == q.key).expect("a file of the job");
+                        let bytes = f.bytes[q.offset as usize..(q.offset + q.len) as usize].to_vec();
+                        supplied.push((q, bytes));
+                    }
+                }
+                MergeStep::Output(bytes, meta) => {
+                    out.push((bytes, *meta));
+                    outputs += 1;
+                }
+                MergeStep::Done(_) => done = true,
+            }
+        }
+        put_stats(&mut log, &job.stats(), outputs.into());
+        log.write_u64(job.deleted_count());
+        let io = job.io();
+        log.write_u32(io.rounds);
+        [io.requests, io.bytes, io.peak_block_bytes, job.cut_count() as u64].iter().for_each(|n| log.write_u64(*n));
+        if done {
+            break;
+        }
+        spec.resume_after_key = out.last().map(|(_, m)| m.max_key.clone());
+        spec.start_output_num = job.cut_count();
+    }
+    put_outputs(w, &out)?;
+    w.write_raw(log.as_slice());
+    Ok(())
+}
+
 /// Decoded inputs, so that a timed run does only the work it names.
 enum Bench {
     Rows(Vec<(RowKey, RowState, Vec<u8>)>),
     Lists(Vec<(PostingKey, Vec<Posting>)>),
     Walk { file: Vec<u8>, step: u64 },
+    Merge(Vec<Vec<u8>>),
 }
 
 /// # Safety
@@ -490,7 +735,8 @@ impl Bench {
                 };
                 Self::Lists((0..n).map(|_| list(r)).collect::<Result<_>>()?)
             }
-            2 | 3 => Self::Walk { file: r.read_raw(n as usize, "file")?.to_vec(), step: if op == 2 { 1 } else { 500 } },
+            2 | 3 => Self::Walk { file: r.read_bytes()?, step: if op == 2 { 1 } else { 500 } },
+            4 => Self::Merge((0..n).map(|_| r.read_bytes()).collect::<Result<_>>()?),
             _ => {
                 let row = |r: &mut BinReader<'_>| {
                     let (key, row) = (RowKey::decode(r)?, RowState::decode(r)?);
@@ -518,6 +764,44 @@ impl Bench {
                     w.add_list(key, postings.iter().cloned())?;
                 }
                 Ok(w.finish()?.1.docs)
+            }
+            Self::Merge(files) => {
+                let mut inputs = Vec::new();
+                for (i, f) in files.iter().enumerate() {
+                    let t = IndexReader::decode_trailer(&f[f.len() - 32..])?;
+                    inputs.push(MergeFile {
+                        key: format!("index/{i}.sbidx"),
+                        byte_size: f.len() as u64,
+                        footer: FooterLoc { offset: t.footer_offset, len: t.footer_len, crc32: t.footer_crc32 },
+                        max_key: None,
+                    });
+                }
+                let spec = IndexMergeSpec {
+                    delete_sources: inputs.clone(),
+                    inputs: inputs.into_iter().map(|f| vec![f]).collect(),
+                    models: vec!["Issue".into()],
+                    target_file_bytes: 16 << 20,
+                    analyzers: BTreeMap::new(),
+                    keep_deletes: Some(DeleteKeep::new()),
+                    interleave: false,
+                    read_ahead_bytes: 256 << 10,
+                    id_prefix: "m".into(),
+                    resume_after_key: None,
+                    start_output_num: 0,
+                };
+                let mut job = IndexMergeJob::new(spec, &FooterCache::default())?;
+                let mut supplied = Vec::new();
+                loop {
+                    match job.step(std::mem::take(&mut supplied))? {
+                        MergeStep::Need(requests) => supplied.extend(requests.into_iter().map(|q| {
+                            let i = usize::from(q.key.as_bytes()[6] - b'0');
+                            let bytes = files[i][q.offset as usize..(q.offset + q.len) as usize].to_vec();
+                            (q, bytes)
+                        })),
+                        MergeStep::Output(..) => {}
+                        MergeStep::Done(stats) => return Ok(stats.postings_dropped),
+                    }
+                }
             }
             Self::Walk { file, step } => {
                 let f = IndexBytes::open(file)?;

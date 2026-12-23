@@ -1,0 +1,408 @@
+/// A merge of index files that reads nothing itself: each step answers the byte ranges it
+/// needs next, or a finished file, so a host with asynchronous storage can drive it.
+///
+/// An input is read in windows of adjacent blocks, and a key is merged once every input
+/// has all of its blocks. In memory are at most two windows for each input, the blocks of
+/// that key, the delete set, and the output file being written.
+namespace syncbase.core
+
+/// Largest read-ahead window of an input.
+pub const MERGE_READ_AHEAD_BYTES: u64 = 262_144
+/// Files whose delete lists are read in one round.
+const DELETE_BATCH: u64 = 32
+/// With more files than this, a job drops the footers of files it has finished.
+const MAX_KEPT_FOOTERS: u64 = 32
+
+/// An index file to read, as its manifest entry describes it.
+pub struct MergeFile {
+    object: str
+    byte_size: u64
+    footer: FooterLoc
+    /// Its last key, if known. A resumed job then skips the file without reading it.
+    max_key: Option<PostingKey>
+}
+
+pub fn MergeFile.of(m: IndexFileMeta) -> MergeFile {
+    MergeFile { object: index_object_key(m.id), byte_size: m.byte_size, footer: m.footer, max_key: .Some(m.max_key.clone()) }
+}
+
+pub struct IndexMergeSpec {
+    /// Oldest first. Each input is the files of one run, in key order.
+    inputs: Vec<Vec<MergeFile>>
+    /// The files whose delete lists make up the delete set: every file of the index,
+    /// inputs included. Not allowed with `interleave`.
+    delete_sources: Vec<MergeFile> = []
+    /// Models whose delete lists are read.
+    models: Vec<str> = []
+    /// See `MergeOptions`.
+    target_file_bytes: u64 = INDEX_FILE_BYTES
+    analyzers: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    keep_deletes: Option<Vec<DocRange>> = .None
+    interleave: bool = false
+    read_ahead_bytes: u64 = MERGE_READ_AHEAD_BYTES
+    /// Of the inputs and the outputs.
+    transformer: Transformer = Transformer {}
+    /// Outputs are named `<id_prefix>-<n>`.
+    id_prefix: str
+    /// To resume an interrupted merge: the last key of its last output, and the number of
+    /// its outputs. Lists up to that key are skipped.
+    resume_after: Option<PostingKey> = .None
+    outputs_before: u64 = 0
+    /// Pause after about this many bytes of output, even when nothing has to be read.
+    step_limit: u64 = std.u64.MAX
+}
+
+/// A byte range of an object.
+@derive(Eq)
+pub struct BlockRequest { object: str, offset: u64, len: u64 }
+
+/// Decoded index footers by object. They never go stale, since files never change.
+pub struct FooterCache { index: std.BTreeMap<str, IndexFooter> = std.BTreeMap.new<str, IndexFooter>() }
+
+pub enum MergeStep {
+    /// Pass the bytes of every range to the next step, in this order. Empty after a pause.
+    Need { requests: Vec<BlockRequest> },
+    /// A finished file: store it, then take the next step.
+    Output { file: IndexOutput },
+    Done { stats: MergeStats },
+}
+
+/// What a job asked for, and the most block bytes it held at once.
+@derive(Copy, Eq)
+pub struct MergeIo { rounds: u32 = 0, requests: u64 = 0, bytes: u64 = 0, peak_block_bytes: u64 = 0 }
+
+/// What requested bytes are. `file` is an index into `IndexMergeJob.files`.
+@derive(Copy, Eq)
+priv enum Wanted {
+    Footer { file: u64 },
+    Delete { file: u64, block: u64 },
+    Window { chain: u64, first: u64, last: u64 },
+}
+
+@derive(Copy)
+priv struct Pending { what: Wanted, offset: u64, len: u64 }
+
+/// A file of the job. Its footer is empty unless `loaded`.
+priv struct JobFile { file: MergeFile, loaded: bool = false, footer: IndexFooter = IndexFooter { blocks: [] } }
+
+/// How far an input was read.
+priv struct Chain {
+    /// Indexes into `IndexMergeJob.files`.
+    files: Vec<u64>
+    at: u64 = 0
+    /// Whether `next_block` counts in the current file, whose footer is then loaded.
+    started: bool = false
+    next_block: u64 = 0
+}
+
+pub struct IndexMergeJob {
+    priv spec: IndexMergeSpec
+    /// Every file named in `spec`, once.
+    priv files: Vec<JobFile> = []
+    /// Drop footers of finished files.
+    priv evict: bool = false
+    priv pending: Vec<Pending> = []
+    /// Files of `delete_sources`; those before `delete_at` were read, and the blocks of
+    /// the batch there were requested if `delete_asked`.
+    priv delete_files: Vec<u64> = []
+    priv delete_at: u64 = 0
+    priv delete_asked: bool = false
+    priv deleted: std.BTreeMap<str, DocSet64> = std.BTreeMap.new<str, DocSet64>()
+    priv chains: Vec<Chain> = []
+    /// The loaded blocks of each chain.
+    priv queues: Vec<BlockQueue> = []
+    priv writer: IndexWriter
+    /// Output files cut so far, those before a resumed job included.
+    outputs: u64
+    stats: MergeStats = MergeStats {}
+    io: MergeIo = MergeIo {}
+    priv failed: bool = false
+}
+
+/// Uses footers in `cache` instead of reading them; adds none. Fails `Invalid` for a file
+/// that is too small, or that is in two places of the inputs.
+pub fn IndexMergeJob.new(move spec: IndexMergeSpec, cache: FooterCache = FooterCache {}) -> IndexMergeJob fails { StoreError } {
+    if spec.interleave && !spec.delete_sources.is_empty() { fail .Invalid }
+    let job = IndexMergeJob {
+        writer: IndexWriter.new("${spec.id_prefix}-${spec.outputs_before + 1}", INDEX_BLOCK_BYTES, spec.transformer),
+        outputs: spec.outputs_before, spec
+    }
+    let slots = std.BTreeMap.new<str, u64>()
+    let total = job.spec.delete_sources.len()
+    for input in job.spec.inputs {
+        total += input.len()
+        let chain = Chain { files: [] }
+        for f in input {
+            if slots.contains(f.object) { fail .Invalid }
+            slots.insert(f.object.clone(), job.files.len())
+            chain.files.push(job.files.len())
+            job.files.push(JobFile { file: f.clone() })
+        }
+        job.chains.push(chain)
+        job.queues.push(BlockQueue {})
+    }
+    for f in job.spec.delete_sources {
+        let slot = slots.get_cloned(f.object) ?? job.files.len()
+        if slot == job.files.len() {
+            slots.insert(f.object.clone(), slot)
+            job.files.push(JobFile { file: f.clone() })
+        }
+        job.delete_files.push(slot)
+    }
+    job.evict = total > MAX_KEPT_FOOTERS
+    for f in mut job.files {
+        if f.file.byte_size < 8 + TRAILER_BYTES { fail .Invalid }
+        if !job.evict && cache.index.get_cloned(f.file.object) is .Some(footer) {
+            f.footer = footer
+            f.loaded = true
+        }
+    }
+    for c in mut job.chains { c.skip_files(job.files, job.spec.resume_after) }
+    job
+}
+
+/// Documents in the delete set, once it is loaded.
+pub fn IndexMergeJob.deleted_count(j: IndexMergeJob) -> u64 {
+    let n: u64 = 0
+    j.deleted.for_each { _, set => n += set.len() }
+    n
+}
+
+/// Go on with the bytes of the ranges that the last step asked for, in the same order.
+/// Any failure is final.
+pub fn IndexMergeJob.step(mut j: IndexMergeJob, supplied: Vec<[u8]>) -> MergeStep needs { BlockHost } fails { Error, StoreError } {
+    if j.failed { fail StoreError.Invalid }
+    j.failed = true
+    let step = j.advance(supplied)?
+    j.failed = false
+    step
+}
+
+priv fn IndexMergeJob.advance(mut j: IndexMergeJob, supplied: Vec<[u8]>) -> MergeStep needs { BlockHost } fails { Error, StoreError } {
+    if supplied.len() != j.pending.len() { fail StoreError.Invalid }
+    for i in 0..supplied.len() { if supplied[i].len() != j.pending[i].len { fail StoreError.Invalid } }
+    let pending = std.mem.take(mut j.pending)
+    for i in 0..supplied.len() { j.absorb(pending[i], supplied[i])? }
+
+    let written: u64 = 0
+    loop {
+        while j.pending.is_empty() && j.delete_at < j.delete_files.len() { j.ask_deletes()? }
+        if j.pending.is_empty() { j.ask_footers()? }
+        if !j.pending.is_empty() { return j.need() }
+        // The block at which a resumed chain starts may hold only keys that are done.
+        for i in 0..j.chains.len() { if j.starts_below_resume(i) { j.ask_window(i, j.chains[i].next_block) } }
+        if !j.pending.is_empty() { return j.need() }
+
+        let .Some(key) = j.next_key() else { return if j.writer.is_empty() { .Done(j.stats) } else { j.cut()? } }
+        for i in 0..j.chains.len() {
+            if !j.is_at(i, key) { continue }
+            let end = j.chains[i].next_block
+            while j.has_block(i, end) && j.footer(i).blocks[end].first.key <= key { end += 1 }
+            if end > j.chains[i].next_block { j.ask_window(i, end - 1) }
+        }
+        if !j.pending.is_empty() {
+            // Chains without a block, and those that just asked for this key, read one
+            // window ahead in the same round.
+            for i in 0..j.chains.len() {
+                if j.queues[i].is_empty() && !j.is_at(i, key) && j.has_block(i, j.chains[i].next_block) { j.ask_window(i, j.chains[i].next_block) }
+            }
+            return j.need()
+        }
+
+        let before = j.writer.size()
+        merge_list(key, j.queues, j.deleted, j.spec.keep_deletes, j.spec.interleave, mut j.writer, mut j.stats)?
+        for i in 0..j.chains.len() {
+            if j.queues[i].is_at(key) {
+                j.queues[i].skip_to(key)
+                j.finish_file(i)
+            }
+        }
+        if !j.writer.is_empty() && j.writer.size() >= j.spec.target_file_bytes { return j.cut()? }
+        // The size can shrink: closed blocks are counted as they are stored.
+        written += std.num.max(j.writer.size(), before) - before
+        if written >= j.spec.step_limit { return .Need([]) }
+    }
+}
+
+/// End the output file and start the next.
+priv fn IndexMergeJob.cut(mut j: IndexMergeJob) -> MergeStep needs { BlockHost } fails { StoreError } {
+    j.outputs += 1
+    let next = IndexWriter.new("${j.spec.id_prefix}-${j.outputs + 1}", INDEX_BLOCK_BYTES, j.spec.transformer)
+    let file = std.mem.replace(mut j.writer, next).finish(j.spec.analyzers)?
+    j.stats.files_written += 1
+    .Output(file)
+}
+
+/// The step that asks for everything in `pending`.
+priv fn IndexMergeJob.need(mut j: IndexMergeJob) -> MergeStep {
+    let requests: Vec<BlockRequest> = []
+    for p in j.pending {
+        let file = match p.what {
+            .Footer(file) => file
+            .Delete { file, .. } => file
+            .Window { chain, .. } => j.chains[chain].files[j.chains[chain].at]
+        }
+        requests.push(BlockRequest { object: j.files[file].file.object.clone(), offset: p.offset, len: p.len })
+        j.io.bytes += p.len
+    }
+    j.io.rounds += 1
+    j.io.requests += requests.len()
+    .Need(requests)
+}
+
+priv fn IndexMergeJob.absorb(mut j: IndexMergeJob, p: Pending, bytes: [u8]) needs { BlockHost } fails { Error, StoreError } {
+    let t = j.spec.transformer
+    match p.what {
+        .Footer(file) => {
+            j.files[file].footer = IndexFooter.read(bytes, j.files[file].file.footer, j.files[file].file.object, t)?
+            j.files[file].loaded = true
+        }
+        .Delete { file, block } => {
+            let b = j.files[file].footer.read_block(block, bytes, j.files[file].file.object, t)?
+            let frame = Frame {}
+            for l in b.lists {
+                if l.key.index != DELETE_INDEX || !l.key.key.is_empty() || !j.spec.models.contains(l.key.model) { continue }
+                let set = j.deleted.remove(l.key.model) ?? DocSet64 {}
+                for i in l.first..l.end {
+                    frame.decode(.Plain, b.frames[i].header, b.body(i))?
+                    for doc in frame.docs { let _ = set.insert(doc) }
+                }
+                j.deleted.insert(l.key.model.clone(), set)
+            }
+        }
+        .Window { chain, first, last } => {
+            let file = j.chains[chain].files[j.chains[chain].at]
+            for i in first..=last {
+                let e = j.files[file].footer.blocks[i]
+                let at = e.offset - p.offset
+                j.queues[chain].push(j.files[file].footer.read_block(i, bytes[at..at + e.size.to_u64()], j.files[file].file.object, t)?)
+            }
+            if j.spec.resume_after is .Some(done) { j.queues[chain].skip_to(done) }
+            j.finish_file(chain)
+            let held: u64 = 0
+            for q in j.queues { held += q.stored_bytes() }
+            j.io.peak_block_bytes = std.num.max(j.io.peak_block_bytes, held)
+        }
+    }
+}
+
+/// The footer of the current file of chain `i`, which has started it.
+priv fn IndexMergeJob.footer(j: IndexMergeJob, i: u64) -> view IndexFooter { j.files[j.chains[i].files[j.chains[i].at]].footer }
+
+/// Whether chain `i` has started a file with a block `n`.
+priv fn IndexMergeJob.has_block(j: IndexMergeJob, i: u64, n: u64) -> bool { j.chains[i].started && n < j.footer(i).blocks.len() }
+
+/// The key chain `i` goes on with: of its next loaded list, or its next block.
+priv fn IndexMergeJob.chain_key(j: IndexMergeJob, i: u64) -> Option<PostingKey> {
+    let n = j.chains[i].next_block
+    if !j.queues[i].is_empty() { .Some(j.queues[i].key().to_owned()) } else if j.has_block(i, n) { .Some(j.footer(i).blocks[n].first.key.clone()) } else { .None }
+}
+
+priv fn IndexMergeJob.is_at(j: IndexMergeJob, i: u64, key: PostingKey) -> bool {
+    let n = j.chains[i].next_block
+    if j.queues[i].is_empty() { j.has_block(i, n) && j.footer(i).blocks[n].first.key == key } else { j.queues[i].is_at(key) }
+}
+
+/// The least key that a chain goes on with.
+priv fn IndexMergeJob.next_key(j: IndexMergeJob) -> Option<PostingKey> {
+    let best: Option<PostingKey> = .None
+    for i in 0..j.chains.len() {
+        let .Some(key) = j.chain_key(i) else { continue }
+        let less = if best is .Some(b) { key < b } else { true }
+        if less { best = .Some(key) }
+    }
+    best
+}
+
+priv fn IndexMergeJob.starts_below_resume(j: IndexMergeJob, i: u64) -> bool {
+    let .Some(done) = j.spec.resume_after else { return false }
+    let n = j.chains[i].next_block
+    j.queues[i].is_empty() && j.has_block(i, n) && j.footer(i).blocks[n].first.key <= done
+}
+
+/// Move past files whose last key is known to be done.
+priv fn Chain.skip_files(mut c: Chain, files: Vec<JobFile>, resume_after: Option<PostingKey>) {
+    let .Some(done) = resume_after else { return }
+    while c.at < c.files.len() {
+        let .Some(max) = files[c.files[c.at]].file.max_key else { return }
+        if max > done { return }
+        c.at += 1
+    }
+}
+
+priv fn IndexMergeJob.drop_footer(mut j: IndexMergeJob, file: u64) {
+    j.files[file].footer = IndexFooter { blocks: [] }
+    j.files[file].loaded = false
+}
+
+/// Move chain `i` to its next file, if it has used all blocks of this one.
+priv fn IndexMergeJob.finish_file(mut j: IndexMergeJob, i: u64) {
+    if !j.queues[i].is_empty() || !j.chains[i].started || j.has_block(i, j.chains[i].next_block) { return }
+    if j.evict { j.drop_footer(j.chains[i].files[j.chains[i].at]) }
+    j.chains[i].started = false
+    j.chains[i].next_block = 0
+    j.chains[i].at += 1
+    j.chains[i].skip_files(j.files, j.spec.resume_after)
+}
+
+priv fn IndexMergeJob.ask_footer(mut j: IndexMergeJob, file: u64) fails { Error } {
+    let loc = j.files[file].file.footer
+    loc.check_index(j.files[file].file.byte_size)?
+    if !j.pending.any({ p => p.what == .Footer(file) }) { j.pending.push(Pending { what: .Footer(file), offset: loc.offset, len: loc.len.to_u64() }) }
+}
+
+/// Start the current file of every chain that has none open, or ask for its footer.
+priv fn IndexMergeJob.ask_footers(mut j: IndexMergeJob) fails { Error } {
+    for i in 0..j.chains.len() {
+        while !j.chains[i].started && j.queues[i].is_empty() && j.chains[i].at < j.chains[i].files.len() {
+            let file = j.chains[i].files[j.chains[i].at]
+            if !j.files[file].loaded {
+                j.ask_footer(file)?
+                break
+            }
+            let first = if j.spec.resume_after is .Some(done) { j.files[file].footer.blocks.view_of().partition_point { b => b.last.key <= done } } else { 0 }
+            j.chains[i].started = true
+            j.chains[i].next_block = first
+            j.finish_file(i)
+        }
+    }
+}
+
+/// Ask for blocks of chain `i` from its next one to `last`, and read ahead.
+priv fn IndexMergeJob.ask_window(mut j: IndexMergeJob, i: u64, last: u64) {
+    let f = j.files[j.chains[i].files[j.chains[i].at]].footer
+    let first = j.chains[i].next_block
+    let offset = f.blocks[first].offset
+    let end = last
+    while end + 1 < f.blocks.len() && f.blocks[end + 1].offset + f.blocks[end + 1].size.to_u64() - offset <= j.spec.read_ahead_bytes { end += 1 }
+    let len = f.blocks[end].offset + f.blocks[end].size.to_u64() - offset
+    j.pending.push(Pending { what: .Window { chain: i, first, last: end }, offset, len })
+    j.chains[i].next_block = end + 1
+}
+
+/// Ask for what the next files of `delete_files` lack: footers first, then the blocks of
+/// their delete lists. Asks for nothing once a batch is done.
+priv fn IndexMergeJob.ask_deletes(mut j: IndexMergeJob) fails { Error } {
+    let end = std.num.min(j.delete_at + DELETE_BATCH, j.delete_files.len())
+    if !j.delete_asked {
+        for i in j.delete_at..end { if !j.files[j.delete_files[i]].loaded { j.ask_footer(j.delete_files[i])? } }
+        if !j.pending.is_empty() { return }
+        j.delete_asked = true
+        for i in j.delete_at..end {
+            let file = j.delete_files[i]
+            let f = j.files[file].footer
+            for model in j.spec.models {
+                let (first, last) = f.blocks_for(PostingKey { model: model.clone(), index: DELETE_INDEX, key: "" })
+                for block in first..last {
+                    let what = Wanted.Delete { file, block }
+                    // Lists of two models can share a block.
+                    if !j.pending.any({ p => p.what == what }) { j.pending.push(Pending { what, offset: f.blocks[block].offset, len: f.blocks[block].size.to_u64() }) }
+                }
+            }
+        }
+        if !j.pending.is_empty() { return }
+    }
+    if j.evict { for i in j.delete_at..end { j.drop_footer(j.delete_files[i]) } }
+    j.delete_asked = false
+    j.delete_at = end
+}

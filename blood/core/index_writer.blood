@@ -108,6 +108,13 @@ pub fn IndexWriter.push_from(mut w: IndexWriter, from: Frame, i: u64) fails { St
     w.pushed()
 }
 
+/// Append a document to the open list, which is plain.
+pub fn IndexWriter.push_doc(mut w: IndexWriter, doc: u64) fails { StoreError } {
+    w.check_next(doc)?
+    w.pending.docs.push(doc)
+    w.pushed()
+}
+
 /// Append an encoded frame of the open list's kind. Its body is copied as it is, unless
 /// postings are waiting and it fits beside them: then both become one frame. Answers
 /// whether it was copied.
@@ -146,7 +153,7 @@ pub fn IndexWriter.end_list(mut w: IndexWriter) needs { BlockHost } fails { Stor
     if n == 0 { return }
     if w.key.index == DELETE_INDEX { w.deletes += w.count } else {
         if w.key.index == DOC_INDEX { w.docs += w.count }
-        w.doc_ranges.widen(w.key.model, w.frames[0].header.first_doc, w.last_doc)
+        widen_ranges(mut w.doc_ranges, w.key.model, w.frames[0].header.first_doc, w.last_doc)
     }
     if w.min_key.is_none() { w.min_key = .Some(w.key.clone()) }
     w.max_key = w.key.clone()
@@ -251,13 +258,4 @@ pub fn IndexWriter.finish(move w: IndexWriter, analyzers: std.BTreeMap<str, str>
         docs: w.docs, deletes: w.deletes, byte_size: w.out.len(), analyzers: analyzers.clone(), footer: loc
     }
     IndexOutput { bytes: std.mem.take(mut w.out).into_vec(), meta }
-}
-
-/// Extend the range of `model` in `ranges`, one for each model and ascending, to `first..=last`.
-priv fn std.Vec.widen(mut ranges: Vec<DocRange>, model: str, first: u64, last: u64) {
-    let i = ranges.view_of().partition_point { r => r.model < model }
-    if i < ranges.len() && ranges[i].model == model {
-        ranges[i].first = std.num.min(ranges[i].first, first)
-        ranges[i].last = std.num.max(ranges[i].last, last)
-    } else { assert (try ranges.insert(i, DocRange { model: model.clone(), first, last })).is_ok() }
 }

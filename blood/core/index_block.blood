@@ -25,7 +25,13 @@ pub struct BlockList {
 ///     list  := u8 flags (1 same model, 2 same index as the list before, 4 starts here),
 ///              [model], [index], varint shared, rest of the key,
 ///              [varint postings in the file], varint frames
-pub struct IndexBlock { priv raw: std.bytes.Bytes, lists: Vec<BlockList>, frames: Vec<FrameEntry> }
+pub struct IndexBlock {
+    priv raw: std.bytes.Bytes
+    lists: Vec<BlockList>
+    frames: Vec<FrameEntry>
+    /// Its size in the file it was read from.
+    stored: u64 = 0
+}
 
 /// A varint count of items of at least `min_size` bytes each.
 priv fn Input.varint_count(mut r: Input, min_size: u64) -> u64 fails { Error } {
@@ -89,6 +95,9 @@ priv fn IndexBlock.parse_tables(raw: [u8], mut lists: Vec<BlockList>, mut frames
     if at != raw.len() - r.pos { fail .Corrupt }
     for f in mut frames { f.at += r.pos }
 }
+
+/// The key of list `i`.
+pub fn IndexBlock.key(b: IndexBlock, i: u64) -> view PostingKey { b.lists[i].key }
 
 /// The encoded body of frame `i`.
 pub fn IndexBlock.body(b: IndexBlock, i: u64) -> [u8] {

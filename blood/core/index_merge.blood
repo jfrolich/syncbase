@@ -1,0 +1,199 @@
+namespace syncbase.core
+
+pub struct MergeOptions {
+    /// An output file is cut after the list that brings it to this size.
+    target_file_bytes: u64 = INDEX_FILE_BYTES
+    block_size: u64 = INDEX_BLOCK_BYTES
+    analyzers: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    /// Delete entries to write: those in one of these ranges, or all if `None`. Only right
+    /// when the delete set holds every entry of the inputs, so that the postings of a
+    /// dropped entry are dropped too.
+    keep_deletes: Option<Vec<DocRange>> = .None
+    /// Merge the postings of a key by document, for inputs whose documents interleave.
+    interleave: bool = false
+    /// Of the outputs. The inputs carry their own.
+    transformer: Transformer = Transformer {}
+}
+
+@derive(Copy, Eq)
+pub struct MergeStats {
+    /// Frames copied as they were, and frames decoded: those with a deleted document, or
+    /// joined with their neighbour.
+    frames_copied: u64 = 0
+    frames_decoded: u64 = 0
+    /// Deleted postings, and delete entries outside `keep_deletes`.
+    postings_dropped: u64 = 0
+    deletes_dropped: u64 = 0
+    files_written: u64 = 0
+}
+
+/// Consecutive blocks of a merge input, from its next list on: list `list` of the first.
+pub struct BlockQueue { priv blocks: Vec<IndexBlock> = [], priv list: u64 = 0 }
+
+pub fn BlockQueue.push(mut q: BlockQueue, move b: IndexBlock) { q.blocks.push(b) }
+
+pub fn BlockQueue.is_empty(q: BlockQueue) -> bool { q.blocks.is_empty() }
+
+pub fn BlockQueue.stored_bytes(q: BlockQueue) -> u64 {
+    let n: u64 = 0
+    for b in q.blocks { n += b.stored }
+    n
+}
+
+/// The key of the next list. The queue must not be empty.
+pub fn BlockQueue.key(q: BlockQueue) -> view PostingKey { q.blocks[0].key(q.list) }
+
+pub fn BlockQueue.is_at(q: BlockQueue, key: PostingKey) -> bool { !q.is_empty() && q.key() == key }
+
+/// Skip every list up to and including that of `key`.
+pub fn BlockQueue.skip_to(mut q: BlockQueue, key: PostingKey) {
+    let used: u64 = 0
+    while used < q.blocks.len() {
+        while q.list < q.blocks[used].lists.len() && q.blocks[used].lists[q.list].key <= key { q.list += 1 }
+        if q.list < q.blocks[used].lists.len() { break }
+        used += 1
+        q.list = 0
+    }
+    if used > 0 { q.blocks.drop_front(used) }
+}
+
+/// Merge the lists of `key` at the front of `inputs`, which hold all of it, into `w`:
+/// delete lists as their union, others without the documents in `deleted`. The inputs'
+/// lists are concatenated, and fail `Invalid` unless documents ascend from one input to
+/// the next; frames without a deleted document are copied. With `interleave` they are
+/// merged by document, and a document in two of them fails `Invalid`.
+pub fn merge_list(
+    key: PostingKey, inputs: Vec<BlockQueue>, deleted: std.BTreeMap<str, DocSet64>, keep_deletes: Option<Vec<DocRange>>, interleave: bool,
+    mut w: IndexWriter, mut stats: MergeStats
+) needs { BlockHost } fails { Error, StoreError } {
+    let is_delete = key.index == DELETE_INDEX
+    if is_delete && keep_deletes is .Some(keep) && !keep.any({ r => r.model == key.model }) { return }
+    w.begin_list(key)?
+    if is_delete { merge_deletes(key, inputs, keep_deletes, mut w, mut stats)? } else {
+        let none = DocSet64 {}
+        let gone = deleted.get_view(key.model) ?? none
+        if interleave { interleave_lists(key, inputs, gone, mut w, mut stats)? } else { concat_lists(key, inputs, gone, mut w, mut stats)? }
+    }
+    w.end_list()?
+}
+
+priv fn merge_deletes(key: PostingKey, inputs: Vec<BlockQueue>, keep_deletes: Option<Vec<DocRange>>, mut w: IndexWriter, mut stats: MergeStats) fails { Error, StoreError } {
+    let union = DocSet64 {}
+    let frame = Frame {}
+    for q in inputs {
+        for b in q.blocks {
+            let .Some(l) = b.find(key) else { continue }
+            for i in b.lists[l].first..b.lists[l].end {
+                frame.decode(.Plain, b.frames[i].header, b.body(i))?
+                stats.frames_decoded += 1
+                for doc in frame.docs { let _ = union.insert(doc) }
+            }
+        }
+    }
+    let at = union.seek(0)
+    while union.next(mut at) is .Some(doc) {
+        let keep = if keep_deletes is .Some(ranges) { in_ranges(ranges, key.model, doc) } else { true }
+        if keep { w.push_doc(doc)? } else { stats.deletes_dropped += 1 }
+    }
+}
+
+priv fn concat_lists(key: PostingKey, inputs: Vec<BlockQueue>, gone: DocSet64, mut w: IndexWriter, mut stats: MergeStats) fails { Error, StoreError } {
+    let kind = ListKind.of(key.index)
+    let frame = Frame {}
+    let next: u64 = 0 // the least document that may follow
+    let full = false // no document may
+    for q in inputs {
+        if !q.is_at(key) { continue }
+        for b in q.blocks {
+            let .Some(l) = b.find(key) else { break }
+            for i in b.lists[l].first..b.lists[l].end {
+                let h = b.frames[i].header
+                if full || h.first_doc < next { fail StoreError.Invalid }
+                full = h.last_doc == std.u64.MAX
+                next = if full { 0 } else { h.last_doc + 1 }
+                if !gone.intersects_range(h.first_doc, h.last_doc) {
+                    if w.push_frame(h, b.body(i))? { stats.frames_copied += 1 } else { stats.frames_decoded += 1 }
+                    continue
+                }
+                frame.decode(kind, h, b.body(i))?
+                stats.frames_decoded += 1
+                // Both ascend, so walk the delete set along.
+                let at = gone.seek(h.first_doc)
+                let dead = gone.next(mut at) ?? std.u64.MAX
+                for k in 0..frame.docs.len() {
+                    while dead < frame.docs[k] { dead = gone.next(mut at) ?? std.u64.MAX }
+                    if dead == frame.docs[k] && (dead != std.u64.MAX || gone.contains(dead)) { stats.postings_dropped += 1 } else { w.push_from(frame, k)? }
+                }
+            }
+        }
+    }
+}
+
+/// The next document of an input.
+@derive(Copy, Eq, Ord)
+priv struct InputDoc { doc: u64, input: u64 }
+
+priv fn interleave_lists(key: PostingKey, inputs: Vec<BlockQueue>, gone: DocSet64, mut w: IndexWriter, mut stats: MergeStats) fails { Error, StoreError } {
+    let cursors: Vec<ListCursor> = []
+    let heap = std.BinaryHeap.new<std.Reverse<InputDoc>>()
+    for i in 0..inputs.len() {
+        let c = ListCursor.new(key, inputs[i].blocks)
+        if c.next(inputs[i].blocks)? is .Some(doc) { heap.push(std.Reverse.new(InputDoc { doc, input: i })) }
+        cursors.push(c)
+    }
+    while heap.pop() is .Some(top) {
+        let i = top.value.input
+        if gone.contains(top.value.doc) { stats.postings_dropped += 1 } else { w.push_from(cursors[i].frame, cursors[i].pos - 1)? }
+        if cursors[i].next(inputs[i].blocks)? is .Some(doc) { heap.push(std.Reverse.new(InputDoc { doc, input: i })) }
+    }
+    for c in cursors { stats.frames_decoded += c.decoded }
+}
+
+pub struct MergedFiles { files: Vec<IndexOutput>, stats: MergeStats }
+
+/// Merge whole files, oldest first, into files `<id_prefix>-1`, `-2` and so on, with
+/// disjoint key ranges. `deleted` holds the deleted documents of each model.
+/// `IndexMergeJob` does the same in steps, for files that are not in memory.
+pub fn merge_index_files(inputs: Vec<IndexFile>, deleted: std.BTreeMap<str, DocSet64>, opts: MergeOptions, id_prefix: str) -> MergedFiles needs { BlockHost } fails { Error, StoreError } {
+    let queues: Vec<BlockQueue> = [BlockQueue {} for _ in inputs]
+    let next: Vec<u64> = Vec.filled(inputs.len(), 0) // block of each input
+    let files: Vec<IndexOutput> = []
+    let stats = MergeStats {}
+    let w = IndexWriter.new("$id_prefix-1", opts.block_size, opts.transformer)
+    loop {
+        for i in 0..inputs.len() {
+            if queues[i].is_empty() && next[i] < inputs[i].footer.blocks.len() {
+                queues[i].push(inputs[i].load(next[i])?)
+                next[i] += 1
+            }
+        }
+        let .Some(key) = first_key(queues) else { break }
+        for i in 0..inputs.len() {
+            if !queues[i].is_at(key) { continue }
+            while next[i] < inputs[i].footer.blocks.len() && inputs[i].footer.blocks[next[i]].first.key == key {
+                queues[i].push(inputs[i].load(next[i])?)
+                next[i] += 1
+            }
+        }
+        merge_list(key, queues, deleted, opts.keep_deletes, opts.interleave, mut w, mut stats)?
+        for q in mut queues { q.skip_to(key) }
+        if !w.is_empty() && w.size() >= opts.target_file_bytes {
+            let done = std.mem.replace(mut w, IndexWriter.new("$id_prefix-${files.len() + 2}", opts.block_size, opts.transformer))
+            files.push(done.finish(opts.analyzers)?)
+        }
+    }
+    if !w.is_empty() { files.push(w.finish(opts.analyzers)?) }
+    stats.files_written = files.len()
+    MergedFiles { files, stats }
+}
+
+priv fn first_key(queues: Vec<BlockQueue>) -> Option<PostingKey> {
+    let best: Option<u64> = .None
+    for i in 0..queues.len() {
+        if queues[i].is_empty() { continue }
+        let less = if best is .Some(b) { queues[i].key() < queues[b].key() } else { true }
+        if less { best = .Some(i) }
+    }
+    let i = best?
+    .Some(queues[i].key().to_owned())
+}

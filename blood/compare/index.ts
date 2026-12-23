@@ -299,7 +299,154 @@ function indexFiles(r: Rng) {
   }
 }
 
-const parts = { segments, documentSets, indexFiles };
+type Run = { lo: bigint; files: { lists: List[]; bytes: Uint8Array; object: string }[] };
+const MODEL_NAMES = ["Issue", "Issue2", "É"];
+
+/** Runs of index files, oldest first, whose delete lists name documents of older runs. */
+function someRuns(r: Rng, t: number, interleave: boolean): Run[] {
+  const many = r.next() < 0.03, n = many ? 14 : r.pick([1, 2, 2, 3, 4]), width = r.pick([400n, 400n, 3000n, 70_000n]);
+  const base = r.pick([0n, (1n << 16n) - 500n, (1n << 32n) - 500n, (1n << 63n) - 500n, (1n << 64n) - (1n << 21n)]);
+  const older = new Map<string, bigint[]>(), runs: Run[] = [];
+  for (let i = 0; i < n; i++) {
+    let lo = base + (interleave ? 0n : width * BigInt(i));
+    if (!interleave && i && r.next() < 0.01) lo -= width; // documents out of order
+    const lists = someLists(r, many ? 5 : 10, lo, width).filter((l) => l.index !== "__del" || interleave);
+    if (interleave) for (const l of lists) for (const p of l.posts) p.doc = base + (p.doc - base) * BigInt(n) + (r.next() < 0.0005 ? 0n : BigInt(i));
+    if (!interleave) for (const model of MODEL_NAMES) {
+      if (r.next() < 0.4) continue;
+      const known = older.get(model) ?? [], docs = new Set([docId(r)]);
+      for (let k = r.pick([0, 1, 5, 200, known.length]); k > 0 && known.length; k--) docs.add(r.pick(known));
+      if (known.length && r.next() < 0.3) for (const d of known.slice(0, r.pick([1, 128, 129, 400]))) docs.add(d);
+      lists.push({ model, index: "__del", key: "", posts: [...docs].sort((a, b) => (a < b ? -1 : 1)).map((doc) => ({ doc, tf: 1, len: 1, row: "" })) });
+    }
+    lists.sort(byKey);
+    for (const l of lists) if (l.index !== "__del") older.set(l.model, [...(older.get(l.model) ?? []), ...l.posts.map((p) => p.doc)]);
+    const files: Run["files"] = [];
+    for (let at = 0; at < lists.length;) {
+      const end = r.next() < 0.5 ? lists.length : at + 1 + r.int(lists.length - at), id = `r${i}-${files.length}`, part = lists.slice(at, end);
+      const made = write("write merge input", 3, indexInput(part, t, r.pick([1, 300, 4096, 32768]), id)) as Uint8Array[];
+      files.push({ lists: part, bytes: r.pick(made), object: `index/${id}.sbidx` });
+      at = end;
+    }
+    if (files.length) runs.push({ lo, files });
+  }
+  return runs;
+}
+
+/** Splits the answer of a merge into its files and the account that follows them. */
+function merged(x: Uint8Array) {
+  const d = new DataView(x.buffer, x.byteOffset), files: { file: Uint8Array; meta: Uint8Array }[] = [];
+  let at = 4;
+  const blob = () => { const n = d.getUint32(at, true); at += 4 + n; return x.slice(at - n, at); };
+  for (let n = d.getUint32(0, true); n > 0; n--) {
+    if (x[at++] !== 1) throw new Error(`seed ${seed}: the manifest entry of a merged file does not match it`);
+    files.push({ file: blob(), meta: blob() });
+  }
+  return { files, account: x.slice(at) };
+}
+
+function putFiles(w: W, files: { object: string; bytes: Uint8Array; lists?: List[] }[], maxKey = () => false) {
+  w.u32(files.length);
+  for (const f of files) {
+    w.str(f.object).bytes(f.bytes);
+    const last = f.lists?.at(-1);
+    if (last && maxKey()) w.u8(1).str(last.model).str(last.index).str(last.key); else w.u8(0);
+  }
+  return w;
+}
+
+/**
+ * Has both engines merge. Where an output file is cut depends on compressed sizes: only
+ * when a file holds one list or all of them (`exact`) must files and requests be the same.
+ */
+function merge(what: string, op: number, input: Uint8Array, t: number, exact: boolean, sameAccount: boolean, hurt: boolean): number {
+  const [a, b] = engines.map((e) => e.index(op, input)) as [Answer, Answer];
+  if (typeof a === "number" || typeof b === "number") { same(`seed ${seed}: ${what}`, a, b); return a as number; }
+  const out = [merged(a), merged(b)];
+  if (sameAccount) same(`seed ${seed}: ${what}: account`, out[0]!.account, out[1]!.account);
+  if (exact) same(`seed ${seed}: ${what}: files`, out[0]!.files.length, out[1]!.files.length);
+  if (exact) out[0]!.files.forEach((f, i) => same(`seed ${seed}: ${what}: entry of file ${i}`, f.meta, out[1]!.files[i]!.meta));
+  const lists = out.map((o) => ask(`read ${what}`, 8, putFiles(new W().u32(t), o.files.map((f, i) => ({ object: `index/m-${i + 1}.sbidx`, bytes: f.file }))).done()));
+  same(`seed ${seed}: ${what}: lists`, lists[0], lists[1]);
+  // Merges copy frames without reading them, so damage in one lives on.
+  if (hurt && damaged(lists[0]!)) count("damaged frames copied");
+  else if (typeof lists[0] === "number") throw new Error(`seed ${seed}: ${what}: a merged file was rejected (${lists[0]})`);
+  const d = new DataView(out[0]!.account.buffer, out[0]!.account.byteOffset), n = out[0]!.files.length;
+  if (op === 7) ["frames copied", "frames decoded", "deleted postings dropped", "delete entries dropped"].forEach((k, i) => count(k, Number(d.getBigUint64(i * 8, true))));
+  count("merged files", n);
+  return n;
+}
+
+function merges(r: Rng) {
+  const t = r.pick([0, 0, 0, 1]), interleave = r.next() < 0.25, runs = someRuns(r, t, interleave);
+  if (!runs.length) return;
+  const keep = r.pick([0, 0, 1, 2]), target = r.pick([1, 1, 2 ** 40, 2 ** 40, 3000, 20_000]), exact = target === 1 || target === 2 ** 40;
+  const options = (w: W) => {
+    w.u32(t).u64(target).u32(r.pick([1, 500, 32768])).u8(Number(interleave)).u32(1).str("body").str("v1").u8(Number(keep > 0));
+    if (keep) {
+      const ranges = keep === 1 ? [] : MODEL_NAMES.flatMap((m) => Array.from({ length: r.int(3) }, () => ({ m, lo: r.pick(runs).lo })));
+      w.u32(ranges.length);
+      for (const { m, lo } of ranges) w.str(m).u64(lo).u64(lo + BigInt(r.int(500)));
+    }
+    return w;
+  };
+  const hurt = !t && r.next() < 0.15;
+  if (hurt) { const f = r.pick(r.pick(runs).files); f.bytes = reseal(f.bytes, r); count("merges of damaged files"); }
+  const verdict = (what: string, x: number) => count(x >= 0 ? what : x === -3 ? "merges of bad document orders" : "merges that met damage");
+
+  const flat = runs.flatMap((run) => run.files), whole = putFiles(options(new W()), flat);
+  const gone = MODEL_NAMES.map((m) => ({ m, docs: flat.flatMap((f) => f.lists.filter((l) => l.model === m && (l.index === "__del" || r.next() < 0.1)).flatMap((l) => l.posts.map((p) => p.doc))) }));
+  whole.u32(gone.length);
+  for (const { m, docs } of gone) { whole.str(m).u32(docs.length); for (const d of docs) whole.u64(d); }
+  verdict("merges", merge("merge", 7, whole.done(), t, exact, true, hurt));
+
+  // The same as a job; files of one run follow each other, and jobs stop to be resumed.
+  const number = new Map(flat.map((f, i) => [f, i])), stops = r.pick([0, 1, 2, 50]), ahead = r.pick([1, 700, 5000, 262_144]);
+  const w = putFiles(options(new W()), flat, () => r.next() < 0.7).u32(r.pick([0, 0, 1, 2])).u32(runs.length);
+  for (const run of runs) { w.u32(run.files.length); for (const f of run.files) w.u32(number.get(f)!); }
+  const sources = interleave && r.next() < 0.95 ? [] : flat.filter(() => r.next() < 0.95);
+  w.u32(sources.length);
+  for (const f of sources) w.u32(number.get(f)!);
+  const models = MODEL_NAMES.filter(() => r.next() < 0.8);
+  w.u32(models.length);
+  for (const m of models) w.str(m);
+  w.u64(ahead).u64(r.pick([1, 5000, 2 ** 40])).u32(stops).u32(r.pick([1, 1, 3]));
+  const n = merge("merge job", 9, w.done(), t, exact, exact || stops === 0, hurt);
+  verdict("merge jobs", n);
+  if (n > 1 && stops) count("interrupted jobs");
+  if (flat.length + sources.length > 32) count("jobs that drop footers");
+}
+
+function runPolicy(r: Rng) {
+  let ids = 0;
+  const metas = (w: W, i: number, n: number) => {
+    w.u32(n);
+    for (let k = 0; k < n; k++) {
+      const key = () => { w.str(r.pick(MODEL_NAMES)).str(r.pick(INDEXES)).str(`k${ids}`); };
+      w.str(`f${ids++}`); key(); key();
+      const models = MODEL_NAMES.filter(() => r.next() < 0.7);
+      w.u32(models.length);
+      for (const m of models) { const lo = i * 1000 + r.int(500); w.str(m).u64(lo).u64(lo + r.int(500)); }
+      w.u64(r.int(200)).u64(r.next() < 0.5 ? 0 : r.int(50)).u64(r.int(1e6)).u32(1).str(r.pick(["title", "body"])).str(r.pick(["v1", "v2"]));
+    }
+  };
+  const n = r.int(24), w = new W().u32(n);
+  let tier = r.pick([0, 1, 2, 3, 255]);
+  for (let i = 0; i < n; i++) {
+    if (r.next() < 0.15 && tier) tier = tier === 255 ? 3 : tier - 1;
+    w.u8(tier); metas(w, i, r.next() < 0.05 ? 0 : 1 + r.int(3)); w.u64(r.next() < 0.5 ? 0 : r.int(150));
+  }
+  const gone = r.int(20);
+  w.u32(gone);
+  for (let i = 0; i < gone; i++) w.str(r.pick(MODEL_NAMES)).u64(r.int(n * 1000 + 1)).u64(r.int(n * 1000 + 1));
+  const steps = 1 + r.int(5);
+  w.u32(steps);
+  for (let i = 0; i < steps; i++) { w.u32(r.pick([0, 2, 3, 4, 8])).u8(Number(r.next() < 0.15)); metas(w, r.int(n + 1), r.int(3)); }
+  if (typeof ask("run policy", 6, w.done()) === "number") throw new Error(`seed ${seed}: bad runs`);
+  count("compaction picks", steps);
+}
+
+const parts = { segments, documentSets, indexFiles, merges, runPolicy };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 for (seed = first; seed < first + seeds; seed++) {
@@ -321,13 +468,20 @@ if (process.argv.includes("--bench")) {
     ].filter((l) => l.posts.length).sort(byKey);
   };
   const file = (lists: List[]) => (write("bench file", 3, indexInput(lists, 0, 32768, "i")) as Uint8Array[])[0]!;
-  const long = new W().bytes(file([list("__ft:body", "the", Array.from({ length: 400_000 }, (_, i) => i * 3 + r.int(3)))])).done();
+  const long = new W().u32(1).bytes(file([list("__ft:body", "the", Array.from({ length: 400_000 }, (_, i) => i * 3 + r.int(3)))])).done();
   const total = (lists: List[]) => lists.reduce((n, l) => n + l.posts.length, 0).toLocaleString("en"), first = tracker(0);
+  // Eight consolidations, each of which replaced documents of those before.
+  const runs = Array.from({ length: 8 }, (_, i) => {
+    const lists = i ? [...tracker(i * 20_000), list("__del", "", all.filter(() => r.next() < 0.02).map((d) => d * i))] : tracker(0);
+    return file(lists.sort(byKey));
+  });
+  const many = runs.reduce((w, f) => w.bytes(f), new W().u32(runs.length)).done();
   const work: [string, number, Uint8Array][] = [
     ["write a segment, 20,000 rows", 0, frame(rows)],
     [`build an index file, ${total(first)} postings`, 1, indexInput(first, 0, 0, "").slice(16)],
     ["walk a list of 400,000", 2, long],
     ["skip through it by 500 documents", 3, long],
+    ["merge 8 index files, 2% of documents deleted", 4, many],
   ];
   const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1]!;
   for (const [name, op, input] of work) {
