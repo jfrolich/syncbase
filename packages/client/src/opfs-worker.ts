@@ -1102,6 +1102,7 @@ export class OpfsWorkerHost {
   trackLiveWrite(p: PendingMutation): Promise<void> {
     const ready = this.requireReady();
     ready.livePending.set(p.clientEventId, p);
+    this._pendingIds = "";
     return this.savePendingFile(ready);
   }
 
@@ -1118,6 +1119,7 @@ export class OpfsWorkerHost {
       ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), ...(scopeKey && { scopeKey }) });
       added = true;
     }
+    this._pendingIds = "";
     return added || this.settleLiveWrites(ready) ? this.savePendingFile(ready) : this._pendingWrite;
   }
 
@@ -1145,10 +1147,16 @@ export class OpfsWorkerHost {
     return [...this._state.livePending.values()].sort((a, b) => a.localSeq - b.localSeq);
   }
 
+  /** The engine's pending writes when `settleLiveWrites` last ran: several calls per write ask. Empty once a write was tracked. */
+  private _pendingIds = "";
+
   /** Forget live writes the engine no longer has pending (confirmed, rejected, dropped); whether any went. */
   private settleLiveWrites(ready: ReadyHost): boolean {
     if (ready.livePending.size === 0) return false;
-    const pending = new Set(JSON.parse(ready.engine.pendingClientEventIds?.() ?? "[]") as string[]);
+    const json = ready.engine.pendingClientEventIds?.() ?? "[]";
+    if (json === this._pendingIds) return false;
+    this._pendingIds = json;
+    const pending = new Set(JSON.parse(json) as string[]);
     let gone = false;
     for (const cid of ready.livePending.keys()) {
       if (!pending.has(cid)) {
