@@ -79,7 +79,8 @@ function misshapen(x: unknown, r: Rng): string {
   text(x);
   pick = r.int(at);
   at = 0;
-  return text(x);
+  // Inside a nested value serde also takes the number of a variant for its name, which Blood refuses.
+  return text(x).replace(/"(op|t|type|kind)":0\b/g, '"$1":"0"');
 }
 
 const texts = ["inf", "-inf", "+inf", "nan", "NaN", "-nan", "+nan", "infinity", "INFINITY", "infinit", "+5", "++5", ".5", "5.", ".", "-.", "+.e1", "1_0", "0x10", "1e400", "-1e400",
