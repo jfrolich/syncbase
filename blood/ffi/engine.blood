@@ -20,6 +20,8 @@ pub struct NativeEngine {
     handler: Option<u64>
     /// The `std.hot` box of the `Note`.
     note: u64
+    /// The caches of `core`, which has them itself only while it changes: a read borrows both.
+    caches: syncbase.core.ReadCaches
 }
 
 priv fn Stores.dir(root: str, name: str) -> str { if root.is_empty() || root.ends_with("/") { "$root$name" } else { "$root/$name" } }
@@ -47,16 +49,14 @@ fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
 fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_OPEN || op == OP_OPEN_WITH_COMMANDS { return open_engine(op, x)? }
     let request = Request.read(op, x)?
-    let raw = enter(this, true) catch { e => {
-        if op == OP_HEAD_SEQ { return .Number(0) }
-        if op == OP_SCHEMA_VERSION { return .Number(1) }
-        fail e
-    } }
+    let raw = enter(this, true)?
     let (lease, cell) = take(raw, ENGINE_KEY)?
     let note = cell.one[0].note
-    clear_note(note)
     let result = try with_stores(mut cell.one[0], op, x, move request)
-    let panic = panic_in(note)
+    // Only commands and files write the note.
+    let noted = result.is_err() || cell.one[0].commands.len() > 0 || cell.one[0].stores is .Files(_)
+    let panic: Option<Failure> = if noted { finish_note(note) } else { .None }
+    State.object_note(this, cell.one[0].core.head_seq(), cell.one[0].core.schema_version().to_u64())
     std.hot.box_restore(move lease, move cell)
     State.object_unlock(this, if panic.is_some() { 1 } else { 0 })
     if panic is .Some(f) { fail f }
@@ -69,12 +69,12 @@ priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Reques
     provide { AppCommands(commands, note) } {
         match e.stores {
             .Memory(objects, wal) => {
-                provide { syncbase.core.ObjectStore.Memory(objects), syncbase.core.WalStore.Memory(wal) } { serve_engine(mut e.core, note, op, x, move request)? }
+                provide { syncbase.core.ObjectStore.Memory(objects), syncbase.core.WalStore.Memory(wal) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? }
             }
             .Files(root) => {
                 let (objects, wal) = (Stores.dir(root, "objects"), Stores.dir(root, "wal"))
                 provide { NotedFs(note) } { provide { syncbase.native_store.FsObjectStore(objects), syncbase.native_store.FsWalStore(wal) } {
-                    provide { NotedObjects(note) } { serve_engine(mut e.core, note, op, x, move request)? }
+                    provide { NotedObjects(note) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? }
                 } }
             }
         }
@@ -88,7 +88,12 @@ priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, st
     let lock: Option<[u8]> = if all { maybe_text(x.c) } else { .None }
     let result = try new_engine(x, lock, handled, handler)
     match move result {
-        .Ok(e) => give(EngineCell { one: [move e] }, ENGINE_KEY)?
+        .Ok(e) => {
+            let (head, version) = (e.core.head_seq(), e.core.schema_version().to_u64())
+            let made = give(EngineCell { one: [move e] }, ENGINE_KEY)?
+            if made is .Number(p) { State.object_note(p, head, version) }
+            made
+        }
         .Err(f) => {
             free_handler(handler)
             fail f
@@ -115,7 +120,8 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
     }
     let _ = core.crdts.register("yrs", 1)
     for i in 0..named.len() { core.register_command(named[i].0, i.to_u32()) }
-    NativeEngine { core, stores, commands: named, handler, note }
+    let caches = std.mem.replace(mut core.caches, syncbase.core.ReadCaches.new(0))
+    NativeEngine { core, stores, commands: named, handler, note, caches }
 }
 
 priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, note: u64) -> syncbase.core.SyncbaseEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
@@ -163,14 +169,19 @@ priv fn Request.read(op: u32, x: Given) -> Request fails { Failure } {
     }
 }
 
-priv fn serve_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given, move request: Request) -> Answer
+priv fn serve_engine(mut e: syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given, move request: Request) -> Answer
     needs { syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_GET || (op >= OP_SCAN_MODEL && op <= OP_EXPLAIN_IN_OVERLAY_JSON) {
-        let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(0))
-        let result = try read_engine(e, mut caches, note, op, x)
-        e.caches = move caches
-        return match move result { .Ok(a) => a, .Err(f) => fail f }
+        return read_engine(e, mut caches, note, op, x)?
     }
+    std.mem.swap(mut e.caches, mut caches)
+    let result = try write_engine(mut e, note, op, x, move request)
+    std.mem.swap(mut e.caches, mut caches)
+    match move result { .Ok(a) => a, .Err(f) => fail f }
+}
+
+priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given, move request: Request) -> Answer
+    needs { syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     match move request {
         .Plain => change_engine(mut e, note, op, x)?
         .Op(m) => apply_op(mut e, note, op, x, m)?
@@ -203,8 +214,6 @@ priv fn apply_op(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Giv
 priv fn change_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given) -> Answer
     needs { syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     match op {
-        OP_HEAD_SEQ => .Number(e.head_seq())
-        OP_SCHEMA_VERSION => .Number(e.schema_version().to_u64())
         OP_SET_SCHEMA_VERSION => {
             e.set_schema_version(x.n[0].to_u32()) catch { _ => fail left(note) }
             .Nothing
@@ -244,14 +253,25 @@ priv fn segment_json(m: Option<syncbase.core.SegmentMeta>) -> Answer { if m is .
 
 priv fn read_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given) -> Answer
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Failure } {
+    if op == OP_GET { return get_row(e, mut caches, note, x)? }
     if op >= OP_QUERY_JSON { return query_engine(e, mut caches, note, op, x)? }
+    scan_engine(e, mut caches, note, op, x)?
+}
+
+priv fn get_row(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, x: Given) -> Answer
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Failure } {
+    let (model, id) = (text(x.a)?, text(x.b)?)
+    let row = e.view().get(model, id, mut caches) catch { _ => fail left(note) }
+    if row is .Some(r) { .MaybeJson(.Some(syncbase.core.to_json(r))) } else { .MaybeJson(.None) }
+}
+
+// Not inlined: a function clears its whole frame, and this one's is 4 KB.
+@inline(never)
+priv fn scan_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given) -> Answer
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Failure } {
     let model = text(x.a)?
     if op == OP_SCAN_MODEL { return rows_json(e.scan_model(model, .None, mut caches) catch { _ => fail left(note) }) }
     let name = text(x.b)?
-    if op == OP_GET {
-        let row = e.view().get(model, name, mut caches) catch { _ => fail left(note) }
-        return if row is .Some(r) { .MaybeJson(.Some(syncbase.core.to_json(r))) } else { .MaybeJson(.None) }
-    }
     if op == OP_SEARCH_FULL_TEXT {
         let q = syncbase.core.QuerySpec { model, filter: .Some(.Text { field: .Some(name), query: text(x.c)?, prefix: false }), limit: maybe_u32(x.d) }
         let found = e.view().query(q, .None, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Query))) }

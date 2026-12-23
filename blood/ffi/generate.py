@@ -82,6 +82,10 @@ for kind, name, args in found:
         else:
             numbers.append(number(k, n))
             sig.append(f"{n}: {TYPES[k]}")
+    if op in ("OP_HEAD_SEQ", "OP_SCHEMA_VERSION"):
+        n = answer(kind, f"engine_number(object, {'true' if op == 'OP_HEAD_SEQ' else 'false'})").replace(".n", "")
+        CALLS.append(f"{head}engine_{m[3]}(object: u64, {STATUS}){ret} {{ provide {{ State, Inner }} {{ {n} }} }}")
+        continue
     fields = [f"{slot}: {b}" for slot, b in zip("abcde", buffers)]
     if numbers: fields.append("n: [" + ", ".join(numbers + ["0"] * (3 - len(numbers))) + "]")
     inner = f"Args {{ {', '.join(fields)} }}" if fields else "Args {}"

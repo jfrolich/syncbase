@@ -23,25 +23,14 @@ fn new_note() -> u64 fails { Failure } {
     raw
 }
 
-// Every call does these two, so they use the key: `with_box` hashes the type each time.
-fn clear_note(note: u64) {
-    match move std.hot.try_box_lease<Note>(note, NOTE_KEY) {
-        .Claimed(pair) => {
-            let (lease, _) = move pair
-            std.hot.box_restore(move lease, Note {})
-        }
-        .Busy | .Invalid => {}
-    }
-}
-
-/// Why the host is to be told of a panic, if it is.
-fn panic_in(note: u64) -> Option<Failure> {
+/// Empty the note after a call, and answer why the host is to be told of a panic, if it is.
+fn finish_note(note: u64) -> Option<Failure> {
+    // `with_box` would hash the type each time; this is done with the key.
     match move std.hot.try_box_lease<Note>(note, NOTE_KEY) {
         .Claimed(pair) => {
             let (lease, n) = move pair
-            let why: Option<Failure> = if n.command is .Some(.Panic(_)) { n.command.clone() } else { .None }
-            std.hot.box_restore(move lease, move n)
-            why
+            std.hot.box_restore(move lease, Note {})
+            if n.command is .Some(.Panic(_)) { n.command.clone() } else { .None }
         }
         .Busy | .Invalid => .Some(.Panic("the note of an engine is not in its place"))
     }

@@ -41,6 +41,8 @@ pub extern service State {
     fn object_lock(p: u64, outside: i32) -> i32 = "sbffi_object_lock";
     fn object_value(p: u64) -> u64 = "sbffi_object_value";
     fn object_unlock(p: u64, poison: i32) = "sbffi_object_unlock";
+    fn object_note(p: u64, head_seq: u64, schema_version: u64) = "sbffi_object_note";
+    fn object_number(p: u64, head: i32) -> u64 = "sbffi_object_number";
     fn object_abandon(p: u64) = "sbffi_object_abandon";
 }
 
@@ -107,6 +109,13 @@ pub fn call(op: u32, this: u64, x: Args, status: std.ffi.MutPtr<RustCallStatus>)
     status.write(RustCallStatus { code: out[0].to_i8(), error: if done { no_buffer() } else { b } })
     if done { return Reply { n: out[1], buffer: b } }
     Reply { n: 0, buffer: no_buffer() }
+}
+
+/// `head_seq` or `schema_version`, which are read without waking the engine.
+fn engine_number(this: u64, head: bool) -> u64 needs { State, Inner } {
+    let n = State.object_number(this, if head { 1 } else { 0 })
+    release(this, OP_DROP_ENGINE)
+    n
 }
 
 fn release(this: u64, drop_op: u32) needs { State, Inner } {

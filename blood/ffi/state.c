@@ -10,7 +10,9 @@ struct object {
     _Atomic uint64_t refs;
     pthread_mutex_t lock;
     uint64_t value; // the std.hot box with the Blood value
-    int poisoned;   // guarded by `lock`
+    // Guarded by `lock`:
+    int poisoned;
+    uint64_t head_seq, schema_version; // the engine's, as the last call left them
     struct object *below;
 };
 
@@ -31,6 +33,8 @@ uint64_t sbffi_object_new(uint64_t value) {
     pthread_mutex_init(&o->lock, NULL);
     o->value = value;
     o->poisoned = 0;
+    o->head_seq = 0;
+    o->schema_version = 1;
     return (uint64_t)(uintptr_t)o;
 }
 
@@ -67,11 +71,28 @@ int32_t sbffi_object_lock(uint64_t p, int32_t outside) {
 // The value of a locked object.
 uint64_t sbffi_object_value(uint64_t p) { return ((struct object *)(uintptr_t)p)->value; }
 
+// What an engine's calls tell of it, for `sbffi_object_numbers`. The object is locked, or new.
+void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    o->head_seq = head_seq;
+    o->schema_version = schema_version;
+}
+
 void sbffi_object_unlock(uint64_t p, int32_t poison) {
     struct object *o = (struct object *)(uintptr_t)p;
     held = o->below;
     if (poison) o->poisoned = 1;
     pthread_mutex_unlock(&o->lock);
+}
+
+// Its head sequence, or else its schema version, once no other call is in it. Where the engine
+// cannot be locked these are 0 and 1.
+uint64_t sbffi_object_number(uint64_t p, int32_t head) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    if (sbffi_object_lock(p, 1)) return head ? 0 : 1;
+    uint64_t n = head ? o->head_seq : o->schema_version;
+    sbffi_object_unlock(p, 0);
+    return n;
 }
 
 // After a trap: give up the lock if this thread still has it.
