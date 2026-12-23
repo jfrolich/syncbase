@@ -3,7 +3,7 @@ import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W 
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
-const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact"];
+const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact", "declarative", "migrations"];
 const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
@@ -130,9 +130,31 @@ for (seed = 1; seed <= seeds; seed++) {
   const commands = new W().raw(b).u64(r.int(7)).u8(3);
   for (const cmd of ["append", "append", seed%17 ? "append" : "unknown"]) commands.u8(5).str(cmd).u8(4).str(r.pick(words)).u8(0);
   check(13,commands.done());
-  const compact = new W().str(seed%7 ? `\u2003${codec.toUpperCase().replaceAll("_","-")} ` : "unknown").u64(0).str("").u32(3);
+  const checkpoint = seed%2 ? wire(codec === "pn_counter" ? {p:{base:9},n:{}} : codec === "lww_set" ? {adds:{base:9},removes:{}} : {positions:{base:{key:"a0",ts:9}}}) : new Uint8Array();
+  const compact = new W().str(seed%7 ? `\u2003${codec.toUpperCase().replaceAll("_","-")} ` : "unknown").u64(0).bytes(checkpoint).u32(3);
   for (const state of states) compact.u64(r.int(3)).bytes(state);
   check(14,compact.done());
+  const kind = r.pick(["increment","append","set","setAdd","setRemove","serverOnly"]);
+  const toKind = r.pick(["string","int","float","bool"]);
+  const schema = JSON.stringify({irVersion:seed%53 ? 1 : 2, schemaVersion:3, schemaHash:"v3",
+    models:[{name:"m",loadStrategy:"instant",syncGroups:["x:{n}","{missing}","{{n}}", "汉{bad-key}"],
+      fields:[{name:"n",kind:"int",indexed:false,optional:true}],crdtFields:[{name:"f",codec}]}],
+    commands:[{name:"cmd",model:"m",payload:[],op:{kind,field:"n",byPayloadField:"value",fromPayloadField:"value"}}],
+    migrations:[{fromVersion:1,toVersion:2,steps:[
+      {kind:"addField",model:"m",field:"new",defaultValue:[id,1]},
+      {kind:"renameField",model:"m",from:"title",to:"n"},
+      {kind:"dropField",model:"m",field:"body"},
+      {kind:"castField",model:"m",field:"n",toKind},
+      {kind:"renameModel",from:"m",to:"dest"}]},
+      {fromVersion:2,toVersion:3,steps:[{kind:"reindex",model:"dest"},
+        {kind:"recomputeSyncGroups",model:"dest",templates:["t:{id}","{n}","{missing}","", "{new}"]},
+        {kind:"dropModel",model:seed%19 ? "other" : "dest"}]}]});
+  const js = ["null", "0", "1.0", "1", "-0.0", "1e20", "18446744073709551615", "true", "[]", "[1]", "[1,1.0,1,null]", "{}", '" 1.5 "', JSON.stringify(text)];
+  check(15,new W().str(schema).str(`{"n":${r.pick(js)}}`).str(seed%13 ? `{"value":${r.pick(js)}}` : "{}").done());
+  const mig = new W().str(schema).raw(a).u8(r.int(2)).str("title");
+  value(mig,r);
+  mig.u8(0).u8(3).str(r.pick(["title","body","f"])).u8(0).u8(0).bytes(bits);
+  check(16,mig.done());
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 

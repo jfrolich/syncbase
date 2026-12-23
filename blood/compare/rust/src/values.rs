@@ -312,6 +312,54 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
             BuiltInCrdtMerger::new(&s).compact("m", "f", &mut c).ok()?;
             c.encode(&mut w);
         }
+        15 | 16 => {
+            use syncbase_core::schema_ir::*;
+            let ir = SchemaIR::from_json(&r.read_str().ok()?).ok()?;
+            w.write_u32(ir.min_client_version);
+            if op == 15 {
+                let current: Json = serde_json::from_str(&r.read_str().ok()?).ok()?;
+                let payload: Json = serde_json::from_str(&r.read_str().ok()?).ok()?;
+                for g in eval_sync_groups(&ir.model("m")?.sync_groups, &current) {
+                    w.write_str(&g);
+                }
+                if let Some(patch) =
+                    eval_declarative_command(&ir.command("cmd")?.op, Some(&current), &payload)
+                        .ok()?
+                {
+                    w.write_str(&Json::Object(patch).to_string());
+                }
+            } else {
+                let row = RowState::decode(&mut r).ok()?;
+                if let Some((key, row)) = migrate_row(
+                    syncbase_core::RowKey::new("m", "id"),
+                    row,
+                    1,
+                    ir.schema_version,
+                    &ir.migrations,
+                )
+                .ok()?
+                {
+                    key.encode(&mut w);
+                    row.encode(&mut w);
+                }
+                let batch = MutationOp::Batch {
+                    model: "m".into(),
+                    id: "id".into(),
+                    sync_groups: None,
+                    ops: vec![mutation(&mut r)?, mutation(&mut r)?],
+                };
+                if let Some(op) =
+                    migrate_mutation_op(batch, 1, ir.schema_version, &ir.migrations).ok()?
+                {
+                    op.row_key().encode(&mut w);
+                    let mut target = RowState::default();
+                    for name in apply_primitive_op(&mut target, 9, &op).ok()? {
+                        w.write_str(&name);
+                    }
+                    target.encode(&mut w);
+                }
+            }
+        }
         _ => return None,
     }
     Some(w.into_bytes())

@@ -1,0 +1,157 @@
+namespace syncbase.core
+
+priv fn migration_chain(migrations: Vec<MigrationIR>, from: u32, to: u32) -> Vec<u64> fails { Error } {
+    if from > to { fail .Corrupt }
+    let chain: Vec<u64> = []
+    let cur = from
+    while cur < to {
+        let next = cur
+        for m in migrations {
+            if m.from_version == cur && m.to_version <= to { next = std.num.max(next, m.to_version) }
+        }
+        // A malformed backwards/self edge must not loop forever.
+        if next == cur { fail .Corrupt }
+        for i in 0..migrations.len() {
+            if migrations[i].from_version == cur && migrations[i].to_version == next { chain.push(i) }
+        }
+        cur = next
+    }
+    chain
+}
+priv fn row_json(key: RowKey, row: RowState) -> Json fails { Error } {
+    let fields: Vec<(str, Json)> = [("id", .String(key.id.clone()))]
+    for f in row.fields {
+        if f.scalar.is_empty() { continue }
+        let r = Input.new(f.scalar)
+        fields.push((f.name.clone(), Json.from_value(r.value()?)))
+    }
+    .Object(move fields)
+}
+priv fn scalar_bytes(v: Value) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    v.encode(mut w)
+    w.into_vec()
+}
+priv fn remove_field(mut row: RowState, name: str) -> Option<FieldEntry> fails { Error } {
+    let i = row.field_slot(name)
+    if i == row.fields.len() || row.fields[i].name != name { return .None }
+    let entry = row.fields.remove(i) catch { NotFound { .. } => fail .Corrupt }
+    .Some(move entry)
+}
+
+// Pending puts/patches use the same scalar transformations with all field
+// sequences equal, so an existing destination always wins a rename.
+@derive(Copy, Eq)
+priv enum Target { Row, Put, Patch }
+priv fn migrate_fields(mut key: RowKey, mut row: RowState, target: Target, chain: Vec<u64>, migrations: Vec<MigrationIR>) -> bool fails { Error } {
+    for index in chain {
+        for step in migrations[index].steps {
+            match step {
+                .RenameModel(a, b) => { if key.model == a { key.model = b.clone() } }
+                .DropModel(m) => { if key.model == m { return false } }
+                .AddField(m, name, d) => {
+                    if m != key.model || target == .Patch { continue }
+                    let i = row.field_slot(name)
+                    if i == row.fields.len() || row.fields[i].name != name {
+                        let entry = FieldEntry { name: name.clone(), seq: row.updated, scalar: scalar_bytes(d.value()) }
+                        row.set_entry(i, move entry)?
+                    }
+                }
+                .RenameField(m, a, b) => {
+                    if m != key.model || a == b { continue }
+                    let .Some(old) = remove_field(mut row, a)? else { continue }
+                    let i = row.field_slot(b)
+                    if i == row.fields.len() || row.fields[i].name != b || old.seq > row.fields[i].seq {
+                        old.name = b.clone()
+                        row.set_entry(i, move old)?
+                    }
+                }
+                .DropField(m, name) => {
+                    if m != key.model { continue }
+                    let _ = remove_field(mut row, name)?
+                    if target == .Patch && row.fields.is_empty() { return false }
+                }
+                .CastField(m, name, kind) => {
+                    if m != key.model { continue }
+                    if row.scalar_field(name)? is .Some(v) {
+                        let i = row.field_slot(name)
+                        row.fields[i].scalar = scalar_bytes(cast_value(v, kind))
+                    }
+                }
+                .RecomputeSyncGroups(m, templates) => {
+                    if target != .Row || m != key.model || row.is_tombstone() { continue }
+                    let groups = eval_sync_groups(templates, row_json(key, row)?)
+                    groups.retain { g => !g.is_empty() && !g.contains("undefined") }
+                    groups.sort()
+                    groups.dedup()
+                    row.groups = move groups
+                }
+                .Reindex(_) => {}
+            }
+        }
+    }
+    true
+}
+pub fn migrate_row(move key: RowKey, move row: RowState, from: u32, to: u32, migrations: Vec<MigrationIR>) -> Option<(RowKey, RowState)> fails { Error } {
+    let chain = migration_chain(migrations, from, to)?
+    if !migrate_fields(mut key, mut row, .Row, chain, migrations)? { return .None }
+    .Some((move key, move row))
+}
+pub fn migrate_rows(move rows: Vec<(RowKey, RowState)>, from: u32, to: u32, migrations: Vec<MigrationIR>) -> Vec<(RowKey, RowState)> fails { Error } {
+    if from == to { return move rows }
+    let result: Vec<(RowKey, RowState)> = []
+    for pair in move rows {
+        if pair.0.model.starts_with("__sb_") { result.push(move pair); continue }
+        if migrate_row(move pair.0, move pair.1, from, to, migrations)? is .Some(item) { result.push(move item) }
+    }
+    result
+}
+priv fn migrate_op(move op: MutationOp, chain: Vec<u64>, migrations: Vec<MigrationIR>) -> Option<MutationOp> fails { Error } {
+    let target: Target = match op.action { .Put(_) => .Put, .Patch(_) => .Patch, _ => .Row }
+    if target != .Row {
+        let row = RowState {}
+        let _ = apply_primitive_op(mut row, 0, op)?
+        if !migrate_fields(mut op.key, mut row, target, chain, migrations)? { return .None }
+        let fields: Vec<(str, Value)> = []
+        for f in move row.fields {
+            let r = Input.new(f.scalar)
+            fields.push((move f.name, r.value()?))
+        }
+        op.action = if target == .Put { .Put(move fields) } else { .Patch(move fields) }
+        return .Some(move op)
+    }
+    let field: Option<str> = match op.action {
+        .CrdtUpdate(f, _) | .CrdtCheckpoint(f, _, _) => .Some(f.clone())
+        _ => .None
+    }
+    for index in chain {
+        for step in migrations[index].steps {
+            match step {
+                .RenameModel(a, b) => { if op.key.model == a { op.key.model = b.clone() } }
+                .DropModel(m) => { if op.key.model == m { return .None } }
+                .RenameField(m, a, b) => { if field is .Some(f) { if op.key.model == m && f == a { field = .Some(b.clone()) } } }
+                .DropField(m, name) => { if field is .Some(f) { if op.key.model == m && f == name { return .None } } }
+                _ => {}
+            }
+        }
+    }
+    let action: Action = match move op.action {
+        .Batch(ops) => {
+            let out: Vec<MutationOp> = []
+            for inner in move ops {
+                if migrate_op(move inner, chain, migrations)? is .Some(item) { out.push(move item) }
+            }
+            if out.is_empty() { return .None }
+            .Batch(move out)
+        }
+        .CrdtUpdate(_, bytes) => .CrdtUpdate(field ?? "", move bytes)
+        .CrdtCheckpoint(_, bytes, seq) => .CrdtCheckpoint(field ?? "", move bytes, seq)
+        other => move other
+    }
+    op.action = move action
+    .Some(move op)
+}
+pub fn migrate_mutation_op(move op: MutationOp, from: u32, to: u32, migrations: Vec<MigrationIR>) -> Option<MutationOp> fails { Error } {
+    if from == to { return .Some(move op) }
+    migrate_op(move op, migration_chain(migrations, from, to)?, migrations)?
+}

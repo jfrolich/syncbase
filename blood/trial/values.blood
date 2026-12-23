@@ -111,6 +111,34 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
             provide { syncbase.core.CrdtHost.None } { registry.compact(s, "m", "f", mut c)? }
             c.encode(mut w)
         }
+        15 | 16 => {
+            let ir = syncbase.core.SchemaIR.from_json(r.blob()?)?
+            w.push_u32_le(ir.min_client_version)
+            if op == 15 {
+                let current = syncbase.core.Json.parse(r.blob()?)?
+                let payload = syncbase.core.Json.parse(r.blob()?)?
+                let .Some(m) = ir.model("m") else { fail .Corrupt }
+                let .Some(cmd) = ir.command("cmd") else { fail .Corrupt }
+                let groups = syncbase.core.eval_sync_groups(m.sync_groups, current)
+                for g in groups { syncbase.core.write_blob(mut w, g) }
+                if syncbase.core.eval_declarative_command(cmd.op, current, payload)? is .Some(patch) {
+                    syncbase.core.write_blob(mut w, patch.encode())
+                }
+            } else {
+                let key = syncbase.core.RowKey { model: "m", id: "id" }
+                if syncbase.core.migrate_row(key.clone(), r.row()?, 1, ir.schema_version, ir.migrations)? is .Some(pair) {
+                    pair.0.encode(mut w); pair.1.encode(mut w)
+                }
+                let batch = syncbase.core.MutationOp { key, action: .Batch([mutation(mut r)?, mutation(mut r)?]) }
+                if syncbase.core.migrate_mutation_op(move batch, 1, ir.schema_version, ir.migrations)? is .Some(result) {
+                    result.key.encode(mut w)
+                    let target = syncbase.core.RowState {}
+                    let changed = syncbase.core.apply_primitive_op(mut target, 9, result)?
+                    for name in changed { syncbase.core.write_blob(mut w, name) }
+                    target.encode(mut w)
+                }
+            }
+        }
         _ => fail .InvalidTag
     }
 }
