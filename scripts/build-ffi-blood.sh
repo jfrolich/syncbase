@@ -26,6 +26,8 @@ OUT="$(cd "$OUT" && pwd)"
 
 # Any 64-bit x86, as Rust builds for, and not only those with AVX2.
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
+# The oldest macOS of `packages/swift/Package.swift`; the default is that of the build machine.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 # build <kind> <file> [flags]: the runtime's own symbols get a prefix of ours, so that they do
 # not meet those of another Blood library in the same app.
