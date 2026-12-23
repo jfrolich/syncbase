@@ -37,6 +37,7 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
 pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str, level: u8) -> SegmentMeta
     needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_jobs()?
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
     let num = e.next_segment_num
     let next = e.manifest.clone()
     next.generation += 1
@@ -78,6 +79,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
     version: u32, move migrations: Vec<MigrationIR>, watermark: u64) -> Option<SegmentMeta>
     needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_jobs()?
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
     e.followup = .None
     e.schema = move schema
     e.memtable.reindex(e.schema)?

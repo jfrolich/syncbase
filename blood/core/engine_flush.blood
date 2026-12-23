@@ -28,9 +28,9 @@ priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
     }
     let .Some(frozen) = e.frozen else { fail .Corrupt }
     let generation = e.manifest.generation+1
-    let prefix = engine_object_id("seg-l0",mut e.next_segment_num,generation)
+    let prefix = engine_object_id("seg-l0",mut e.next_segment_num,generation)?
     let id = "$prefix-s${frozen.head}"
-    let index_id = engine_object_id("idx",mut e.next_segment_num,generation)
+    let index_id = engine_object_id("idx",mut e.next_segment_num,generation)?
     let writer = SegmentWriter.new(id,SegmentOptions { schema_version: e.manifest.schema_version, transformer: e.transformer })
     .Some(FlushJob { id, index_id, cursor: frozen.mem.first(), writer: .Some(move writer),
         changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) })

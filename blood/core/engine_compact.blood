@@ -21,7 +21,7 @@ priv fn start_compact(mut e: SyncbaseEngine, watermark: u64) -> Option<CompactJo
     let cache = BlockCache.new(0)
     let segments: Vec<StoredSegment> = []
     for id in ids { segments.push(StoredSegment.open(id,e.transformer,mut cache)?) }
-    let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)
+    let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)?
     let options = SegmentOptions { level: 1, schema_version: newest, transformer: e.transformer }
     .Some(CompactJob { remove_ids: move ids, watermark: prune, options, stream: SegmentMerge.new(move segments),
         cache, writer: .Some(SegmentWriter.new(id,options)) })
@@ -45,7 +45,7 @@ priv fn compact_walk(mut e: SyncbaseEngine, mut j: CompactJob, mut budget: StepB
         if !prune { writer.push(item.key,packed,item.doc)? }
         if writer.row_count() >= 8192 {
             seal_compact_output(mut j,move writer)?
-            let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)
+            let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)?
             j.writer = .Some(SegmentWriter.new(id,j.options))
             return false
         }

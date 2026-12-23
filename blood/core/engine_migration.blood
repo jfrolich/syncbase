@@ -27,7 +27,7 @@ priv fn RebuiltIndex.publish(move b: RebuiltIndex, schema: SchemaDescriptor, t: 
     let obsolete: Vec<str> = []
     for run in manifest.index.runs { for f in run.files { obsolete.push(index_object_key(f.id)) } }
     let tier = rebuild_tier(manifest.index.runs)
-    let id = engine_object_id("idx",mut num,manifest.generation)
+    let id = engine_object_id("idx",mut num,manifest.generation)?
     let next = IndexManifest { next_doc_id: move b.next, stats: recount_stats(schema,b.rows)? }
     if b.pool.write(id,schema,t)? is .Some(file) {
         ObjectStore.put(index_object_key(file.meta.id),file.bytes)?
@@ -56,7 +56,7 @@ priv fn rewrite_migrated(schema: SchemaDescriptor, crdts: CrdtRegistry, opts: Co
     let ids: Vec<str> = [s.id.clone() for s in manifest.segments]
     let generation = manifest.generation
     let target = manifest.schema_version
-    let prefix = engine_object_id("seg-l1",mut num,generation+1)
+    let prefix = engine_object_id("seg-l1",mut num,generation+1)?
     let id = "$prefix-v$target"
     let merged = compact_segment_rows(ids,schema,crdts,opts)?
     let writer = SegmentWriter.new(id,SegmentOptions { level: 1, schema_version: merged.schema_version, transformer: opts.transformer })

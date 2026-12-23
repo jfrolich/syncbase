@@ -2,6 +2,10 @@ namespace syncbase.core
 
 pub fn SyncbaseEngine.step_job(mut e: SyncbaseEngine, mut budget: StepBudget) -> JobStep
     needs { ObjectStore, WalStore, BlockHost, CrdtHost, CommandHost, StepClock } fails { Error, StoreError, ObjectError } {
+    if e.manifest.generation == std.u64.MAX && e.job_kind().is_some() {
+        e.abandon_job()
+        fail Error.Corrupt
+    }
     if e.checkpoint.take() is .Some(j) {
         let result = step_checkpoint(mut e,mut j,mut budget) catch { err => { delete_objects(j.written); fail err } }
         if move result is .Some(done) { return .Done(move done) }

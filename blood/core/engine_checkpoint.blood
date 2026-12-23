@@ -10,9 +10,9 @@ priv struct CheckpointJob {
     written: Vec<str> = []
 }
 
-priv fn start_checkpoint(mut e: SyncbaseEngine) -> CheckpointJob {
+priv fn start_checkpoint(mut e: SyncbaseEngine) -> CheckpointJob fails { Error } {
     let j = CheckpointJob { head: e.manifest.head_seq, records: e.manifest.replay.len(), logged: e.replay_logged,
-        object: engine_object_id("rep",mut e.next_segment_num,e.manifest.generation+1) }
+        object: engine_object_id("rep",mut e.next_segment_num,e.manifest.generation+1)? }
     j.body.push_u32_le(0)
     j
 }

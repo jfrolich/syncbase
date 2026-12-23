@@ -2,11 +2,11 @@ namespace syncbase.core
 
 priv fn publish_changes(schema: SchemaDescriptor, transformer: Transformer, mut next: Manifest,
     mut deleted: std.BTreeMap<str,DocSet64>, mut changes: DocChanges, mut num: u64)
-    needs { ObjectStore, BlockHost } fails { StoreError, ObjectError } {
+    needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let gone = changes.deleted()
     let file: Option<IndexOutput> = .None
     if changes.lists() != 0 || !gone.is_empty() {
-        let id = engine_object_id("idx",mut num,next.generation)
+        let id = engine_object_id("idx",mut num,next.generation)?
         file = changes.build_file(id,schema,transformer)?
     }
     publish_index_file(mut next.index.runs,mut deleted,move file,gone)?

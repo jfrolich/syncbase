@@ -35,10 +35,11 @@ pub fn SyncbaseEngine.due_job(e: SyncbaseEngine) -> Option<JobRequest> {
 pub fn SyncbaseEngine.start_job(mut e: SyncbaseEngine, move req: JobRequest) -> bool
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     if e.job_kind().is_some() || (e.frozen.is_some() && req != .Flush) { fail Error.Corrupt }
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
     if e.followup is .Some(next) && next == req { e.followup = .None }
     match move req {
         .Checkpoint => {
-            let j = start_checkpoint(mut e)
+            let j = start_checkpoint(mut e)?
             e.checkpoint = .Some(move j)
         }
         .Flush => if start_flush(mut e)? is .Some(j) { e.job = .Some(.Flush(move j)) }

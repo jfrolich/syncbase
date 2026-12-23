@@ -9,9 +9,9 @@ priv struct MergeJob {
     written: Vec<str> = []
 }
 
-priv fn start_merge(mut e: SyncbaseEngine, force: bool) -> Option<MergeJob> fails { StoreError } {
+priv fn start_merge(mut e: SyncbaseEngine, force: bool) -> Option<MergeJob> fails { StoreError, Error } {
     let .Some(run) = pick_run_job(e.manifest.index.runs,INDEX_FAN_IN,force) else { return .None }
-    let prefix = engine_object_id("idx",mut e.next_segment_num,e.manifest.generation+1)
+    let prefix = engine_object_id("idx",mut e.next_segment_num,e.manifest.generation+1)?
     let spec = run.merge_spec(e.manifest.index.runs,e.schema,prefix,std.u64.MAX)
     spec.read_ahead_bytes = 32*1024
     spec.step_limit = 16*1024

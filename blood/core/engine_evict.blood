@@ -27,6 +27,7 @@ priv struct EvictJob {
 priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Option<Vec<str>>) -> Option<EvictJob>
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     if keys.is_empty() { return .None }
+    if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
     let j = EvictJob { keys: std.BTreeSet.new<RowKey>(), allowed, generation: e.manifest.generation+1,
         changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) }
     for meta in e.manifest.segments {
@@ -48,7 +49,7 @@ priv fn evict_scan(mut j: EvictJob, mut num: u64, mut budget: StepBudget) -> boo
     loop {
         if j.current.is_none() {
             let .Ok(item) = try j.todo.pop() else { break }
-            let id = engine_object_id("seg-ev",mut num,j.generation)
+            let id = engine_object_id("seg-ev",mut num,j.generation)?
             let opts = SegmentOptions { level: item.1, schema_version: item.0.footer.schema_version, transformer: item.0.transformer }
             j.current = .Some(EvictSegment { source: move item.0, writer: SegmentWriter.new(id,opts) })
         }
@@ -96,7 +97,7 @@ priv fn evict_files(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudg
             j.removal_at += 1
             if !budget.spend(1) { return false }
         }
-        let id = engine_object_id("idx",mut e.next_segment_num,j.generation)
+        let id = engine_object_id("idx",mut e.next_segment_num,j.generation)?
         j.unsorted = j.changes.lists()
         j.file = j.changes.file_writer(id,e.schema,e.transformer)?
         j.phase = .File
@@ -151,7 +152,7 @@ priv fn evict_pending(mut ov: OptimisticOverlay, keys: std.BTreeSet<RowKey>, all
 }
 
 priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>)
-    needs { ObjectStore, WalStore } fails { ObjectError } {
+    needs { ObjectStore, WalStore } fails { Error, ObjectError } {
     if j.rewritten.is_empty() && in_mem.is_empty() && j.replacement.is_none() { return }
     let next = e.manifest.clone()
     if j.rewritten.is_empty() { next.generation += 1 } else {
@@ -169,7 +170,7 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
         next.index.stats = j.changes.stats()
     }
     if !in_mem.is_empty() && !e.unlogged {
-        let object = engine_object_id("rep",mut e.next_segment_num,next.generation)
+        let object = engine_object_id("rep",mut e.next_segment_num,next.generation)?
         let w = std.bytes.Bytes.new()
         w.push_u32_le(in_mem.len().to_u32())
         for key in in_mem { key.encode(mut w) }
@@ -179,7 +180,7 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
     }
     if j.replacement is .Some(rows) {
         if !e.unlogged && !rows.is_empty() {
-            let object = engine_object_id("rep",mut e.next_segment_num,next.generation)
+            let object = engine_object_id("rep",mut e.next_segment_num,next.generation)?
             j.written.push(object.clone())
             ObjectStore.put(object,encode_rows(rows))?
             next.replay.push(ReplayRecord { seq: next.head_seq, kind: .Rows, object, count: rows.len() })

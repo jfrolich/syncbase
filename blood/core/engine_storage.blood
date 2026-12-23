@@ -2,7 +2,8 @@ namespace syncbase.core
 
 // IDs need only be unique within a save: the first manifest to name an
 // object supplies the other half. Interrupted jobs leave unreferenced IDs.
-priv fn engine_object_id(prefix: str, mut number: u64, generation: u64) -> str {
+priv fn engine_object_id(prefix: str, mut number: u64, generation: u64) -> str fails { Error } {
+    if number == std.u64.MAX { fail .Corrupt }
     let id = "$prefix-${padded(number,6)}-g$generation"
     number += 1
     id
@@ -35,6 +36,7 @@ priv fn sweep_orphans(m: Manifest) needs { ObjectStore } {
 // Do not mutate the live manifest until all three writes have succeeded.
 // A crash between writes leaves a hidden store at the original head.
 priv fn reset_manifest(old: Manifest) -> Manifest needs { WalStore } fails { ObjectError } {
+    if old.generation >= std.u64.MAX-1 { fail .Storage }
     let next = Manifest.new()
     next.generation = old.generation+1
     next.schema_version = old.schema_version
