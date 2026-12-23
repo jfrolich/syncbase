@@ -647,7 +647,7 @@ A watched collection holds a server subscription (an FNV-1a hash of `(model, ind
 
 The host removes no row while the app runs, except when the server deletes it or takes away access, or when you call `store.evictRows`. The replica is trimmed once, when the app starts and no other tab is open: it keeps the 200 lists and the 1,000 followed rows used most recently. A row that a kept list holds, or that has an unsent write, always stays.
 
-A client also follows each row of a `partial` model it writes, by ID, even when no loaded slice holds the row. The server's confirmation and later changes by others then reach it. Rows you load by ID are followed too.
+A client also follows each row of a `partial` model it writes, by ID, even when no loaded slice holds the row. This includes the rows a command changes when the client runs it. The server's confirmation and later changes by others then reach it. Rows you load by ID are followed too.
 
 ## Mutations
 

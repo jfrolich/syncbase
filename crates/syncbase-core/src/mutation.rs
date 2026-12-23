@@ -187,6 +187,9 @@ pub struct PendingMutation {
     /// show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
+    /// Rows a command in `op` changed here that `op` does not name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<RowKey>,
 }
 
 /// How to find the partition of a write to a model whose writes must name one: the partition

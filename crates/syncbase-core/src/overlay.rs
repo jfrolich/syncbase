@@ -120,21 +120,24 @@ impl OptimisticOverlay {
                 )));
             }
         }
-        let pending = PendingMutation {
+        let mut pending = PendingMutation {
             local_seq,
             client_event_id,
             op,
             partition,
+            rows: Vec::new(),
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
         let at = self.pending.partition_point(|p| p.local_seq <= local_seq);
         let touched = if at == self.pending.len() {
             let staged = stage_one(&self.layer, &pending, eff_seq, schema, commands, &base_lookup)??;
+            pending.rows = unnamed_rows(&pending.op, &staged);
             self.pending.push(pending.clone());
             commit_staged(&mut self.layer, staged, schema)
         } else {
             let (below, _) = replay(&self.pending[..at], confirmed_head_seq, schema, commands, &base_lookup)?;
-            stage_one(&below, &pending, eff_seq, schema, commands, &base_lookup)??;
+            let staged = stage_one(&below, &pending, eff_seq, schema, commands, &base_lookup)??;
+            pending.rows = unnamed_rows(&pending.op, &staged);
             let mut all = self.pending.clone();
             all.insert(at, pending.clone());
             let (layer, mut touched) = replay(&all, confirmed_head_seq, schema, commands, &base_lookup)?;
@@ -209,6 +212,19 @@ impl OptimisticOverlay {
 
 /// Rows produced by applying one pending mutation.
 type Staged = BTreeMap<RowKey, RowState>;
+
+/// The rows among `staged` that `op` does not name: those a command in it changed.
+fn unnamed_rows(op: &MutationOp, staged: &Staged) -> Vec<RowKey> {
+    fn named(op: &MutationOp, out: &mut BTreeSet<RowKey>) {
+        out.insert(op.row_key());
+        if let MutationOp::Batch { ops, .. } = op {
+            ops.iter().for_each(|op| named(op, out));
+        }
+    }
+    let mut own = BTreeSet::new();
+    named(op, &mut own);
+    staged.keys().filter(|key| !own.contains(*key)).cloned().collect()
+}
 
 /// The layer `pending` gives over the confirmed rows, and the rows it wrote. A write that no
 /// longer applies to them is skipped.

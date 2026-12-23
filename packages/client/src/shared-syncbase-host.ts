@@ -888,8 +888,8 @@ export class SharedSyncbaseHost {
         // `pending.sbw1` (an update acknowledges it only once it is there) and sent upstream once
         // per connection, as the tab wrote it.
         if (pendingJson && msg.overlay === undefined) {
-          this._sync.followWrite(this._opfsHost!, msg.op);
-          const { localSeq, partition } = JSON.parse(pendingJson) as { localSeq: number; partition?: string };
+          const { localSeq, partition, rows } = JSON.parse(pendingJson) as { localSeq: number; partition?: string; rows?: RowKey[] };
+          this._sync.followWrite(this._opfsHost!, msg.op, rows);
           void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: withPartition(msg.op, partition), ...(msg.scopeKey && { scopeKey: msg.scopeKey }) });
           // Not awaited: the queue would wait for the network (queries behind it).
           void this.sendLiveWrites();
@@ -904,9 +904,9 @@ export class SharedSyncbaseHost {
         if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
         else if (msg.action === "discard") engine.discardOverlay!(msg.name);
         else {
-          const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }> };
+          const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string; rows?: RowKey[] }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
-          for (const p of promoted.pending ?? []) this._sync.followWrite(this._opfsHost!, rustJsonToOp(p.op));
+          for (const p of promoted.pending ?? []) this._sync.followWrite(this._opfsHost!, rustJsonToOp(p.op), p.rows);
           void this._opfsHost!.adoptLiveWrites(promoted.pending ?? [], msg.name);
           void this.sendLiveWrites();
         }

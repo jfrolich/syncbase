@@ -93,13 +93,13 @@ async function withServer(run: (url: string) => Promise<void>, durableReceipts =
 }
 
 /** A host-backed store whose live events (what the fan-out sent it) are recorded by row id. */
-function subject(url: string, opfs: ReturnType<typeof memoryOpfs>) {
+function subject(url: string, opfs: ReturnType<typeof memoryOpfs>, add = addIssue) {
   const transport = new WebSocketSyncTransport({ baseUrl: url, token: "alice", userId: "alice" });
   const live: string[] = [];
   transport.onServerBatch((b: ServerBatch) => {
     for (const ev of b.events) live.push(ev.op.id);
   });
-  const h = hostStore({ models: [Team, Issue], commands: [addIssue, bump], transport, opfs, userId: "alice", syncGroups: GROUPS, clientId: "alice-host" });
+  const h = hostStore({ models: [Team, Issue], commands: [add, bump], transport, opfs, userId: "alice", syncGroups: GROUPS, clientId: "alice-host" });
   return { ...h, live };
 }
 
@@ -319,9 +319,38 @@ test("more writes than a server takes in one message all commit", async () => {
   });
 }, 30_000);
 
-test("a command that changes only rows outside the sender's slices is acknowledged", async () => {
+test("a host follows the rows its command changed, also after a restart with the command still waiting", async () => {
   await withServer(async (url) => {
-    const a = subject(url, memoryOpfs());
+    const bob = writer(url);
+    await bob.store.connect();
+    await bob.team(rid("team"));
+    const opfs = memoryOpfs();
+    let a = subject(url, opfs);
+    await a.store.connect();
+    const changedByBob = async (id: string) => {
+      await until(() => a.store.pendingCount === 0, "the command to be confirmed");
+      const row = (await bob.store.load(Issue, rid(id)))!;
+      row.title = "by bob";
+      await row.save();
+      await until(() => a.confirmed("Issue", rid(id))?.fields.title?.value === "by bob", `bob's change of ${id}`);
+    };
+    await a.store.runCommand(addIssue, rid("team"), rid("added"));
+    await changedByBob("added");
+    a.store.disconnect();
+    await a.store.runCommand(addIssue, rid("team"), rid("waited"));
+    await a.settled();
+    a.dispose();
+    a = subject(url, opfs);
+    await a.store.connect();
+    await changedByBob("waited");
+    a.dispose();
+    bob.store.dispose();
+  });
+}, 30_000);
+
+test("a command that changes rows only the server knows of is acknowledged", async () => {
+  await withServer(async (url) => {
+    const a = subject(url, memoryOpfs(), defineCommand<string>({ name: "addIssue", model: "Team", serverOnly: true }));
     await a.store.connect();
     await a.store.create(Team, { name: "team" }, { id: rid("team"), syncGroups: GROUPS }).save();
     await a.store.runCommand(addIssue, rid("team"), rid("added"));

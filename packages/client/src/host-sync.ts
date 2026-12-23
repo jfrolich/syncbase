@@ -50,7 +50,7 @@ import {
   modelSubscriptionHash,
   subscriptionHash,
 } from "./types.ts";
-import { opToRustJson } from "./engine-binding.ts";
+import { opToRustJson, rustJsonToOp } from "./engine-binding.ts";
 import { encodeCompositeIndexKey, indexKeyFields } from "./query-types.ts";
 import type { HostTrace } from "./host-trace.ts";
 
@@ -909,7 +909,7 @@ export class HostSync {
       this._kept.set(sliceKey(slice), { slice, hash: this.hashOf(host, slice), rows, facts: new Map(Object.entries(facts ?? {})) });
     }
     host.saveSlicesFrom(() => this.savedSlices());
-    for (const m of host.liveWrites()) this.followWrite(host, m.op);
+    for (const p of pendingInEngine(host)) this.followWrite(host, p.op, p.rows);
     if (trim) this.trim(host);
   }
 
@@ -937,7 +937,7 @@ export class HostSync {
     const engine = host.engine!;
     const kept = [...this._kept.values()];
     const waiting = new Set<string>();
-    for (const m of host.liveWrites()) eachOp(m.op, (op) => waiting.add(rowKey(op)));
+    for (const p of pendingInEngine(host)) for (const key of rowsOf(p.op, p.rows)) waiting.add(rowKey(key));
     const ids = kept.filter(({ slice: s }) => s.indexName === "id" && !waiting.has(rowKey({ model: s.model, id: s.keyValue })));
     const lists = kept.filter(({ slice: s }) => s.indexName !== "id");
     const dropped = [...ids.slice(0, -ROWS_KEPT), ...lists.slice(0, -LISTS_KEPT)];
@@ -989,20 +989,21 @@ export class HostSync {
   }
 
   /**
-   * Follow the rows a write of this host changes by their ids. The server sends a connection
+   * Follow the rows a write of this host changes by their ids: those `op` names, and those a
+   * command in it changed (`rows`, as the engine reports them). The server sends a connection
    * only the events it subscribes to, its own included, and a row of a partial model may be in
    * no slice kept here (or another client moves it out of one before the write commits). It
    * stays followed once the write settled, so it does not go stale.
    */
-  followWrite(host: OpfsWorkerHost, op: MutationOp): void {
+  followWrite(host: OpfsWorkerHost, op: MutationOp, rows?: RowKey[]): void {
     this.restoreSlices(host);
-    eachOp(op, ({ model, id }) => {
+    for (const { model, id } of rowsOf(op, rows)) {
       const m = this.schema(host)?.models[model];
-      if (m?.loadStrategy !== "partial" || m.scope) return;
+      if (m?.loadStrategy !== "partial" || m.scope) continue;
       const s = { model, indexName: "id", keyValue: id };
       if (!this._kept.has(sliceKey(s))) this._followedAnew = true;
       this.keep(host, s, "part");
-    });
+    }
   }
 
   /** The connection was not told yet of rows this host wrote (`followWrite`). */
@@ -1959,10 +1960,15 @@ function rowKey({ model, id }: { model: string; id: string }): string {
   return `${model}\0${id}`;
 }
 
-/** Every write of an op, a batch's one by one. */
-function eachOp(op: MutationOp, visit: (op: Exclude<MutationOp, { op: "batch" }>) => void): void {
-  if (op.op === "batch") for (const child of op.ops) eachOp(child, visit);
-  else visit(op);
+/** The rows a write changes: those `op` names, and those a command in it changed (`rows`). */
+function rowsOf(op: MutationOp, rows: RowKey[] = []): RowKey[] {
+  return op.op === "batch" ? [...op.ops.flatMap((child) => rowsOf(child)), ...rows] : [op, ...rows];
+}
+
+/** The unconfirmed writes of the default view, as the engine reports them. */
+function pendingInEngine(host: OpfsWorkerHost): Array<{ op: MutationOp; rows?: RowKey[] }> {
+  return (JSON.parse(host.engine!.pendingMutations!()) as Array<{ op: Record<string, any>; rows?: RowKey[] }>)
+    .map((p) => ({ op: rustJsonToOp(p.op), rows: p.rows }));
 }
 
 export function sliceKey(s: SliceKey): string {

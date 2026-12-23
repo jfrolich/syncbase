@@ -1003,6 +1003,7 @@ export class SyncedStore {
     for (const check of this.scopeWaiters) check();
     this._hostHead = st.headSeq;
     runInTransition(() => {
+      this._pendingCount.set(st.pending);
       if (st.upgradeRequired && !this._upgradeRequired.peek()) {
         this._upgradeRequired.set(st.upgradeRequired);
         this._onUpgradeRequired?.(st.upgradeRequired);
@@ -1309,9 +1310,9 @@ export class SyncedStore {
     const cache = this._cache;
     const meta = getModelMeta(ModelCtor);
     const slice = this._sliceOf(ModelCtor, indexName, keyValue);
-    const keyOf = (limit: number): LiveQueryKey => ({
     const parts = indexKeyFields(this.schema, meta.name, indexName, keyValue).map(([field, value]): FilterExpr => ({ type: "eq", field, value }));
     const filter = parts.length === 1 ? parts[0]! : { type: "and" as const, clauses: parts };
+    const keyOf = (limit: number): LiveQueryKey => ({
       spec: { model: meta.name, filter, ...(sort ? { sort: [sort] } : {}), limit, includeTotal: true },
       mode: "rows",
       ...(slice ? { slice } : {}),
