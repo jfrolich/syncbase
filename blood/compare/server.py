@@ -42,6 +42,19 @@ def event(seq):
         op="delete", model="m", id=str(rng.randrange(500)), sync_groups=None)), separators=(",", ":"))
 
 
+def mixed_event(seq):
+    row = dict(model="m", id=str(rng.randrange(10)), sync_groups=["a", "b"])
+    fields = dict(a=dict(t="I64", v=rng.randrange(-500, 500)), b=dict(t="String", v="🎲"))
+    data = list(rng.randbytes(7))
+    choices = [dict(op="delete", **row), dict(op="put", fields=fields, **row),
+               dict(op="patch", fields=fields, **row), dict(op="crdtUpdate", field="x", update=data, **row),
+               dict(op="crdtCheckpoint", field="x", checkpoint=data, covered_seq=seq-1, **row),
+               dict(op="command", name="c", payload=dict(t="Bytes", v=data), **row)]
+    choices.append(dict(op="batch", ops=rng.sample(choices, 2), **row))
+    return json.dumps(dict(seq=seq, clientEventId=str(seq), op=choices[(seq-1)%7],
+                           syncGroups=["g"], partitionId="p", coalescedClientEventIds=["a", "b"]))
+
+
 def stores(root):
     for n in range(24):
         key = "" if not n else "../%🎲" + str(rng.randrange(100000))
@@ -53,7 +66,7 @@ def stores(root):
         dirs = [root / (append + str(i)) for i in range(2)]
         history = []
         for seq in range(1, 17):
-            text = event(seq)
+            text = mixed_event(seq) if seq < 16 else event(seq)
             history.append(json.loads(text))
             files = []
             for i, exe in enumerate((rust, blood)):
@@ -80,6 +93,20 @@ def stores(root):
     batch = ("[" + event(1) + "]").encode()
     (old / "1.wal").write_bytes(len(batch).to_bytes(4, "little") + zlib.crc32(batch).to_bytes(4, "little") + batch)
     assert compare("read", old.parent) == batch
+    for op, n, size in [("sync", 1, 4 << 20), ("append", 300, None)]:
+        text = event(1).replace('"m"', '"' + "m" * (60000 if size is None else 1) + '"')
+        dirs = [root / f"{op}-large-{i}" for i in range(2)]
+        for exe, d in zip([rust, blood], dirs):
+            assert invoke(exe, op, d, text, n) is not None
+        paths = sorted((dirs[0] / "wal").iterdir())
+        assert len(paths) == (1 if size else 2)
+        for path in paths:
+            if size:
+                assert path.stat().st_size == size
+            assert path.read_bytes() == (dirs[1] / "wal" / path.name).read_bytes()
+        events = invoke(blood, "read", dirs[0])
+        assert events is not None and events == invoke(rust, "read", dirs[1])
+        counts["preallocated" if size else "rotated"] += 1
 
 
 def tokens(root):
