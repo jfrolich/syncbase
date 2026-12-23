@@ -113,6 +113,7 @@ priv fn insert_nodes(mut d: YrsDocument, field: str, path: [u32], index: u32, js
     if replace {
         let old = c.clone()
         remove_range(d, mut u, mut old, 4_294_967_295)?
+        c = Cursor { parent: Id {} }
     }
     let parsed = parse_json(json)?
     let stack: Vec<Siblings> = [siblings(move c, parsed.root())?]

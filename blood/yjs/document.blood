@@ -16,7 +16,14 @@ pub struct YrsDocument {
     priv branches: Vec<Sequence> = []
     priv vector: Vec<Id> = []
     priv pending: Update = Update {}
-    priv budget: u64 = 16_777_216
+    priv retained: u64 = 0
+    priv work: u64 = 0
+}
+
+// Charge expensive scans and split copies separately from the retained data.
+priv fn YrsDocument.charge(mut d: YrsDocument, amount: u64) fails { Error } {
+    if amount > d.work { fail .Limit }
+    d.work -= amount
 }
 
 pub fn YrsDocument.new(client: u32) -> YrsDocument {
@@ -62,6 +69,8 @@ priv fn YrsDocument.split(mut d: YrsDocument, i: u64, offset: u64) -> u64 fails 
     if offset == 0 { return i }
     if offset == d.items[i].block.size { return d.items[i].next }
     if offset > d.items[i].block.size { fail .Invalid }
+    let bytes = d.items[i].block.data.len()
+    d.charge(bytes)?
     let part = d.items[i].block.suffix(offset)?
     let at = d.items[i].block.data.len() - part.data.len()
     let seq = d.items[i].seq
@@ -86,6 +95,8 @@ priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 {
 // YATA: order equal origins by client. An intervening descendant follows its
 // origin only when that origin is before the current conflict interval.
 priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error } {
+    let scans = d.items.len() + d.branches.len()
+    d.charge(scans)?
     let left = d.lookup(b.origin)
     if left != 0 {
         let n = b.origin.clock + 1 - d.items[left].block.id.clock
@@ -102,6 +113,7 @@ priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error }
     let seen: Vec<u64> = []
     let accepted: u64 = 0
     while cur != 0 && cur != right {
+        d.charge(scans)?
         seen.push(cur)
         let other = d.items[cur].block
         if other.origin == b.origin {
@@ -130,14 +142,21 @@ priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error }
     d.link(seq, left, move b)?
 }
 
-priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion) fails { Error } {
+priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion, retry: bool) fails { Error } {
     let id = range.id
     while id.clock < range.end {
+        let scans = d.items.len()
+        d.charge(scans)?
         let i = d.lookup(id)
         if i == 0 { break }
         let offset = id.clock - d.items[i].block.id.clock
         i = d.split(i, offset)?
         let n = std.num.min(range.end - id.clock, d.items[i].block.size)
+        // A shortened pending range in yrs can end inside a surrogate. Its
+        // splice drops the whole scalar but emits a zero-length string. Keep
+        // the same visible result without creating an invalid zero-size item.
+        if retry && n < d.items[i].block.size && d.items[i].block.kind == 4 &&
+            (try d.items[i].block.cut(n)).is_err() { n += 1 }
         let _ = d.split(i, n)?
         if d.items[i].block.kind != 0 {
             d.items[i].block.kind = 1
@@ -151,16 +170,16 @@ priv fn YrsDocument.ready(d: YrsDocument, id: Id) -> bool {
     !id.present() || clock_for(d.vector, id.client) > id.clock
 }
 
-priv fn YrsDocument.drain(mut d: YrsDocument) fails { Error } {
-    let work: u64 = 0
+priv fn YrsDocument.drain(mut d: YrsDocument, retries: u64) fails { Error } {
+    d.work = 134_217_728
     loop {
         let before = d.pending.blocks.len()
         let wait: Vec<Block> = []
         d.pending.blocks.reverse()
         for _ in 0..before {
             let b = d.pending.blocks.pop() catch { NotFound { .. } => fail .Invalid }
-            work += 1
-            if work > 1_000_000 { fail .Limit }
+            let scans = d.vector.len() + 128
+            d.charge(scans)?
             let clock = clock_for(d.vector, b.id.client)
             if b.end() <= clock { continue }
             if b.id.clock > clock || !d.ready(b.origin) || !d.ready(b.right) || !d.ready(b.parent) {
@@ -173,23 +192,58 @@ priv fn YrsDocument.drain(mut d: YrsDocument) fails { Error } {
         d.pending.blocks = move wait
         if d.pending.blocks.len() == before { break }
     }
-    normalize(mut d.pending.deletes)
     let rest: Vec<Deletion> = []
     for i in 0..d.pending.deletes.len() {
         let r = d.pending.deletes[i]
-        d.erase(r)?
+        d.erase(r, i < retries)?
         let clock = clock_for(d.vector, r.id.client)
-        if clock < r.end { rest.push(Deletion { id: Id { client: r.id.client, clock: std.num.max(clock, r.id.clock) }, end: r.end }) }
+        // Match yrs 0.21.3 TransactionMut::apply_delete: no client store means
+        // no pending range. For partial coverage it retains the original start
+        // with the remaining length (not Yjs's suffix starting at `clock`).
+        if clock > 0 && clock < r.end {
+            let covered = std.num.max(clock, r.id.clock) - r.id.clock
+            rest.push(Deletion { id: r.id, end: r.end - covered })
+        }
     }
+    normalize(mut rest)
     d.pending.deletes = move rest
+    // Parent types always integrate before their children, so a single pass
+    // in branch creation order collects entire deleted subtrees. The deleted
+    // type itself stays as a tombstone in its still-live parent sequence.
+    for seq in 0..d.branches.len() {
+        let parent = d.branches[seq].parent
+        let owner = d.lookup(parent)
+        let gc = owner != 0 && d.items[owner].block.kind <= 1
+        if !gc && !d.branches[seq].keyed { continue }
+        let i = d.branches[seq].first
+        while i != 0 {
+            let next = d.items[i].next
+            if gc {
+                let id = d.items[i].block.id
+                let size = d.items[i].block.size
+                d.items[i].block = Block { id, size, kind: 0 }
+            } else if next != 0 && d.items[i].block.kind > 1 {
+                d.items[i].block.kind = 1
+                d.items[i].block.data = []
+            }
+            i = next
+        }
+    }
 }
 
 pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } {
-    if data.len() > d.budget { fail .Limit }
+    if data.len() > 16_777_216 { fail .Limit }
     let next = d.clone()
     next.pending.read(data)?
-    next.drain()?
-    next.budget -= data.len()
+    next.drain(d.pending.deletes.len())?
+    // Repeated delivery must not exhaust a document's byte allowance. Count
+    // only stored payloads; metadata has separate block and range limits.
+    let retained: u64 = 0
+    for item in next.items { retained += item.block.data.len() + item.block.root.len() + item.block.key.len() }
+    for b in next.pending.blocks { retained += b.data.len() + b.root.len() + b.key.len() }
+    for s in next.branches { retained += s.name.len() + s.key.len() }
+    if retained > 16_777_216 { fail .Limit }
+    next.retained = retained
     d = move next
 }
 
@@ -202,6 +256,7 @@ pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> {
 
 priv fn YrsDocument.encode(d: YrsDocument, remote: [Id], full: bool) -> Vec<u8> fails { Error } {
     let u = if full { d.pending.clone() } else { Update {} }
+    let garbage: Vec<Deletion> = []
     for s in d.branches {
         let i = s.first
         while i != 0 {
@@ -216,10 +271,15 @@ priv fn YrsDocument.encode(d: YrsDocument, remote: [Id], full: bool) -> Vec<u8> 
             }
             if b.kind <= 1 { u.deletes.push(Deletion { id: b.id, end: b.end() }) }
             let clock = clock_for(remote, b.id.client)
-            if clock <= b.id.clock { u.blocks.push(move b) }
+            if b.kind == 0 && clock < b.end() {
+                let id = Id { client: b.id.client, clock: std.num.max(clock, b.id.clock) }
+                garbage.push(Deletion { id, end: b.end() })
+            } else if clock <= b.id.clock { u.blocks.push(move b) }
             else if clock < b.end() { u.blocks.push(b.suffix(clock - b.id.clock)?) }
         }
     }
+    normalize(mut garbage)
+    for g in garbage { u.blocks.push(Block { id: g.id, size: g.end - g.id.clock, kind: 0 }) }
     u.encode()?
 }
 
@@ -264,7 +324,7 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
     let right = Id {}
     while i != 0 {
         let b = d.items[i].block
-        let count = if b.kind <= 1 || b.kind == 6 { 0 } else { b.size }
+        let count = visible(b)
         if skip >= count {
             skip -= count
             left = Id { client: b.id.client, clock: b.end() - 1 }
@@ -298,8 +358,8 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
         d.pending.blocks.len() == 0 && d.pending.deletes.len() == 0 && left.clock + 1 == u.blocks[0].id.clock {
         let tail = d.lookup(left)
         if tail != 0 && d.items[tail].block.kind == 4 && !d.items[tail].block.right.present() {
-            if bytes.len() > d.budget { fail .Limit }
-            d.budget -= bytes.len()
+            if chunk.len() > 16_777_216 - d.retained { fail .Limit }
+            d.retained += chunk.len()
             d.items[tail].block.data.append_copy(u.blocks[0].data)
             d.items[tail].block.size += u.blocks[0].size
             for v in 0..d.vector.len() {

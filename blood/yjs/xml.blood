@@ -119,6 +119,20 @@ priv fn deltas(d: YrsDocument, parent: Id, mut out: str, mut plain: str) fails {
             }
             if i == 0 { break }
             if b.kind == 6 { mark(mut attrs, b)? }
+            if b.kind == 5 {
+                let r = Reader { data: b.data }
+                let parsed = parse_json(text(r.string()?)?)?
+                if parsed.root().as_str() is .Some(s) {
+                    if !first { out.push(",") }
+                    first = false
+                    out.push("{\"insert\":")
+                    out.push(std.json.encode(s))
+                    if attrs.len() > 0 { out.push(",\"attrs\":"); out.push(attrs_json(mut attrs)) }
+                    out.push("}")
+                    plain.push(s)
+                    if out.len() > 16_777_216 { fail .Limit }
+                }
+            }
         } else if b.kind == 4 { run.push(text(b.data)?) }
         i = d.items[i].next
     }

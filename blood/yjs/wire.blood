@@ -66,10 +66,13 @@ priv fn Reader.any_value(mut r: Reader) fails { Error } {
             127 | 126 | 121 | 120 => {}
             125 => {
                 let n: u64 = 1
-                while r.byte()? >= 128 {
+                let b = r.byte()?
+                while b >= 128 {
                     if n == 10 { fail .Invalid }
                     n += 1
+                    b = r.byte()?
                 }
+                if n == 10 && b > 2 { fail .Invalid }
             }
             124 => { let _ = r.take(4)? }
             123 | 122 => { let _ = r.take(8)? }
@@ -156,6 +159,11 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
             }
             if b.keyed { b.key = text(r.string()?)? }
         }
+        // Same-client dependencies always precede the block they created.
+        // Retaining impossible self-references as pending would leak slots.
+        if (b.origin.client == id.client && b.origin.clock >= id.clock) ||
+            (b.right.client == id.client && b.right.clock >= id.clock) ||
+            (b.parent.client == id.client && b.parent.clock >= id.clock) { fail .Invalid }
         let start = r.pos
         match b.kind {
             1 => { b.size = r.num()? }
@@ -178,16 +186,31 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
             5 | 6 => {
                 if b.kind == 6 { let _ = r.string()? }
                 let json = r.string()?
+                if json.len() > 1_048_576 { fail .Limit }
                 let _ = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
             }
             7 => {
                 match r.byte()? {
-                    0 | 1 | 2 | 4 | 6 | 9 | 15 => {}
-                    3 | 5 => { let _ = r.string()? }
+                    0 | 1 | 2 | 4 | 5 | 6 | 9 | 15 => {}
+                    3 => { let _ = r.string()? }
                     _ => fail .Invalid
                 }
             }
             9 => { let _ = r.string()?; r.any_value()? }
+            11 => {
+                // yrs Move is not edited locally. Retain the signed flags and
+                // one or two sticky IDs verbatim for peers that understand it.
+                let flags = r.byte()?
+                let byte = flags
+                let n: u64 = 1
+                while byte >= 128 {
+                    if n == 5 { fail .Invalid }
+                    byte = r.byte()?
+                    n += 1
+                }
+                let _ = r.id()?
+                if (flags & 1) == 0 { let _ = r.id()? }
+            }
             _ => fail .Invalid
         }
         if b.kind == 3 || (b.kind >= 5 && b.kind != 8) { b.data = r.data[start..r.pos].to_vec() }
@@ -231,6 +254,7 @@ pub fn Block.cut(b: Block, offset: u64) -> u64 fails { Error } {
 }
 
 pub fn Block.suffix(b: Block, offset: u64) -> Block fails { Error } {
+    if offset == 0 || offset >= b.size { fail .Invalid }
     let at = b.cut(offset)?
     let part = Block { id: b.id, size: b.size, kind: b.kind, right: b.right, keyed: b.keyed }
     part.id.clock += offset

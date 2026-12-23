@@ -10,7 +10,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
     for _ in 0..r.num()? {
         let count = r.num()?
         let id = r.id()?
-        if count > 100_000 - u.blocks.len() { fail .Limit }
+        if count + u.blocks.len() > 100_000 { fail .Limit }
         for _ in 0..count {
             let b = r.block(id)?
             id.clock = b.end()
@@ -20,7 +20,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
     for _ in 0..r.num()? {
         let client = r.num()?
         let count = r.num()?
-        if count > 100_000 - u.deletes.len() { fail .Limit }
+        if count + u.deletes.len() > 100_000 { fail .Limit }
         for _ in 0..count {
             let clock = r.num()?
             let end = clock + r.num()?
@@ -67,6 +67,14 @@ pub fn Update.encode_transaction(mut u: Update) -> Vec<u8> fails { Error } {
         } else { u.deletes[n] = r; n += 1 }
     }
     u.deletes.truncate(n)
+    // IdRange::encode squashes only unordered or overlapping fragments,
+    // retaining adjacent ones if already in order.
+    for i in 1..n {
+        if u.deletes[i].id.client == u.deletes[i - 1].id.client && u.deletes[i].id.clock < u.deletes[i - 1].end {
+            normalize(mut u.deletes)
+            break
+        }
+    }
     u.write()?
 }
 

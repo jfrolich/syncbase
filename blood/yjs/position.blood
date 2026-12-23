@@ -1,7 +1,7 @@
 namespace syncbase.yjs
 
 priv fn visible(b: Block) -> u64 {
-    if b.kind <= 1 || b.kind == 6 { 0 } else { b.size }
+    if b.kind <= 1 || b.kind == 6 || b.kind == 11 { 0 } else { b.size }
 }
 
 priv fn xml_kind(b: Block) -> u8 {
@@ -20,7 +20,9 @@ priv fn target(d: YrsDocument, field: str, path: [u32]) -> u64 fails { Error } {
             n -= len
             child = d.items[child].next
         }
-        if child == 0 || xml_kind(d.items[child].block) == 0 { fail .Invalid }
+        if child == 0 { fail .Invalid }
+        let kind = xml_kind(d.items[child].block)
+        if kind != 3 && kind != 4 && kind != 6 { fail .Invalid }
         i = child
         child = d.first("", d.items[i].block.id)
     }

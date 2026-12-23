@@ -180,15 +180,37 @@ pub fn YrsDocument.xml_text_format(mut d: YrsDocument, field: str, path: [u32], 
 priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fails { Error } {
     let todo: Vec<u64> = []
     let remaining = len.to_u64()
+    let start = c.item
+    let initial = c.attrs.clone()
+    let partial = false
     while remaining != 0 && c.item != 0 {
         let b = d.items[c.item].block
         if visible(b) > 0 {
             let n = std.num.min(remaining, b.size - c.offset)
+            partial = c.offset + n < b.size
             if b.kind == 7 { todo.push(c.item) }
             else { u.deletes.push(Deletion { id: c.right, end: c.right.clock + n }) }
             remaining -= n
         }
         advance(d, mut c)?
+    }
+    // Clean format transitions that no longer separate two runs. Do not
+    // consume a trailing mark past a partially deleted text block.
+    if initial.len() > 0 && len > 0 {
+        while !partial && c.item != 0 && visible(d.items[c.item].block) == 0 { advance(d, mut c)? }
+        let i = start
+        while i != 0 && i != c.item {
+            let b = d.items[i].block
+            if b.kind == 6 {
+                let r = Reader { data: b.data }
+                let key = text(r.string()?)?
+                let value = text(r.string()?)?
+                if get_attr(c.attrs, key) != value || get_attr(initial, key) == value {
+                    u.deletes.push(Deletion { id: b.id, end: b.end() })
+                }
+            }
+            i = d.items[i].next
+        }
     }
     todo.reverse()
     while todo.len() != 0 {

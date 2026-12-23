@@ -109,7 +109,7 @@ class Replica {
 }
 
 const json = (x: unknown) => enc.encode(JSON.stringify(x));
-let xml = 0, positions = 0;
+let xml = 0, positions = 0, pendingDifferences = 0, brokenSplits = 0;
 function rich(random: (n: number) => number) {
   const author = new Y.Doc();
   author.clientID = 81;
@@ -120,9 +120,16 @@ function rich(random: (n: number) => number) {
   t.insert(0, `a😀bcde\u0301${random(100)}`);
   t.format(1, 4, {bold: {}});
   t.format(3, 3, {italic: {}});
+  author.getMap("metadata").set("opaque", {enabled:true, values:[1, 1.25, null, "😀"]});
+  author.getArray("binary").push([Uint8Array.of(0, 128, 255)]);
   const peer = new Replica(82);
   peer.apply(Y.encodeStateAsUpdate(author));
   const path = json([0, 0, 0]);
+  const relay = new Y.Doc();
+  Y.applyUpdate(relay, blood.call(peer.b, Op.Full));
+  same("opaque map", JSON.stringify(relay.getMap("metadata").toJSON()), JSON.stringify(author.getMap("metadata").toJSON()));
+  same("opaque bytes", relay.getArray("binary").get(0), author.getArray("binary").get(0));
+  relay.destroy();
   function compare(op: Op, data: Uint8Array = empty, index = 0, n = 0) {
     const b = blood.call(peer.b, op, data, index, n);
     const r = rust.call(peer.r, op, data, index, n);
@@ -181,6 +188,15 @@ function rich(random: (n: number) => number) {
   change(Op.XmlDelete, json([0,0]), 2, 1);
   change(Op.Nodes, json(["[]", JSON.stringify(paragraph)]), 1);
   change(Op.Children, json([]), 1, 1);
+  same("GC checkpoint", blood.call(editor.b, Op.Full), rust.call(editor.r, Op.Full));
+  change(Op.XmlInsert, json(["[0,0]", "e\u0301"]), 99);
+  change(Op.Attr, json(["[0]", "level", "null"]));
+  change(Op.Replace, json(paragraph));
+  const from = [0, 1, 2, 3, 5, 6][random(6)]!;
+  const to = 7 + random(5);
+  change(Op.Format, json(["[0,0]", '{"italic":{}}']), from, to - from);
+  change(Op.Format, json(["[0,0]", '{"bold":null}']), 5, 3);
+  change(Op.XmlDelete, json([0,0]), 2, 7);
   editor.close(); doc.destroy();
 }
 
@@ -220,7 +236,23 @@ for (seed = 1; seed <= seeds; seed++) {
   for (let i = 0; i < peers.length; i++) {
     const peer = peers[i]!;
     const j = 2 + 2 * ((i + 1) % peers.length);
+    const prior = Y.decodeStateVector(Y.encodeStateVector(peer.js));
+    const earlyDelete = [...Y.decodeUpdate(log[j]!).ds.clients].some(([client, ranges]) =>
+      ranges.some(r => r.clock + r.len > (prior.get(client) ?? 0)));
     peer.apply(log[j]!); peer.apply(log[j]!); peer.apply(log[j - 1]!);
+    const intermediate = dec.decode(rust.call(peer.r, Op.Text));
+    same("early delivery vs yrs", dec.decode(blood.call(peer.b, Op.Text)), intermediate);
+    const clocks = vector(Y.encodeStateVector(peer.js));
+    same("intermediate clocks", vector(blood.call(peer.b, Op.Vector)), clocks);
+    if (earlyDelete && Y.decodeUpdate(rust.call(peer.r, Op.Full)).structs.some(s => s.length === 0)) {
+      // yrs 0.21.3 shortens partial pending deletes from the wrong side.
+      // A split inside an emoji leaves an empty string and loses one clock.
+      brokenSplits++;
+    } else if (earlyDelete && intermediate !== peer.js.getText("body").toString()) {
+      same("pending clocks", vector(rust.call(peer.r, Op.Vector)), clocks);
+      pendingDifferences++;
+    }
+    else peer.check();
     peer.apply(all[i]!);
     peer.check();
     same("convergence", peer.js.getText("body"), a.js.getText("body"));
@@ -231,6 +263,12 @@ for (seed = 1; seed <= seeds; seed++) {
   same("checkpoint", fresh.js.getText("body"), a.js.getText("body"));
   const sv = Y.encodeStateVector(fresh.js);
   fresh.apply(blood.call(a.b, Op.Diff, sv));
+  const behind = new Replica(79);
+  behind.apply(base[0]!);
+  behind.apply(blood.call(a.b, Op.Diff, rust.call(behind.r, Op.Vector)));
+  behind.check();
+  same("diff replay", behind.js.getText("body"), a.js.getText("body"));
+  behind.close();
   const rf = rust.call(a.r, Op.Full), bf = blood.call(a.b, Op.Full);
   // After concurrent deletes the two engines can squash adjacent tombstones
   // differently. Replay each checkpoint alone, not over an already synced doc.
@@ -246,12 +284,15 @@ for (seed = 1; seed <= seeds; seed++) {
   fresh.check();
   const bad = merged.slice(0, random(merged.length));
   for (const [impl, h] of [[blood, fresh.b], [rust, fresh.r]] as const) impl.call(h, Op.Apply, bad, 0, 0, true);
+  let rejected = false;
+  try { Y.decodeUpdate(bad); } catch { rejected = true; }
+  same("JS truncation", rejected, true);
   damaged++;
   fresh.close();
   for (const peer of peers) peer.close();
   if (seed % 10 === 1) rich(random);
 }
-console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} damaged=${damaged} xml=${xml} positions=${positions}`);
+console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} damaged=${damaged} xml=${xml} positions=${positions} yrsPendingDifferences=${pendingDifferences} yrsZeroLengthSplits=${brokenSplits}`);
 
 if (process.argv.includes("--bench")) {
   const source = rust.open(31);
