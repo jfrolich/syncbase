@@ -21,7 +21,7 @@ test "the engine recovers grouped server events, persists the flush and remember
             let s = Space.open(tmp.path(),"a/b",opts)?
             defer s.close()
             assert s.recent.with({ mut r => r.head }) == 1 && s.known.with({ mut k => k.ids.contains("a") })
-            assert s.delta(0,["g"],0)?.events.len() == 1 && s.delta(0,["b"],0)?.events.is_empty()
+            assert s.delta(0,["g"],0,opts)?.events.len() == 1 && s.delta(0,["b"],0,opts)?.events.is_empty()
             let force = true
             while s.step(opts,mut force) ?? false {}
             assert s.engine.read({ e => e.memtable_len() }) == 0

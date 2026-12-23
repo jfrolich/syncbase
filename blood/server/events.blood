@@ -1,7 +1,25 @@
 namespace syncbase.server
 
 pub struct EventGroups { after: Vec<str> = [], removed: Vec<str> = [] }
-pub struct History { event: syncbase.core.CommittedEvent, groups: Option<EventGroups> = .None }
+pub struct History {
+    event: syncbase.core.CommittedEvent
+    groups: Option<EventGroups> = .None
+    /// As logged, and it may have moved the row to groups that did not have it: their clients
+    /// need the whole row.
+    moved: bool = false
+}
+
+/// Find the events of a log, or its end, that may have moved a row to other groups.
+fn mark_moves(mut events: Vec<History>) {
+    let last = std.BTreeMap.new<syncbase.core.RowKey,Vec<str>>()
+    for h in mut events {
+        let g = h.groups.clone() ?? EventGroups {}
+        if h.event.op.action is .Delete { last.insert(h.event.op.key.clone(),g.after); continue }
+        h.moved = if last.get_cloned(h.event.op.key) is .Some(old) { !old.is_empty() && (g.after.is_empty() || g.after.any({ x => !old.contains(x) })) }
+            else { h.event.op.groups is .Some(_) }
+        last.insert(h.event.op.key.clone(),g.after)
+    }
+}
 
 priv fn strings(mut w: std.bytes.Bytes, list: Vec<str>) {
     syncbase.core.write_varint(mut w, list.len())

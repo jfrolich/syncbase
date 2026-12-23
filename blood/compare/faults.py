@@ -308,6 +308,23 @@ def a_connection_misses_nothing_while_it_joins(exe, d, probe):
 
 
 @case
+def a_row_that_moves_to_a_client_comes_whole(exe, d, probe):
+    """Also when the event comes from the log: a patch alone would leave the client a part of the row."""
+    def change(s, kind, key, groups, **fields):
+        op = dict(op=kind, model='Issue', id=key, fields=fields, syncGroups=groups)
+        return dict(clientEventId=f'{kind}{key}{groups}', op=op)
+    with Server(exe, d) as s:
+        s.call('mutate', dict(mutations=[change(s, 'put', 'i', ['b'], title='one', priority=1)]))
+        s.call('mutate', dict(mutations=[change(s, 'patch', 'i', ['a'], priority=2)]))
+        s.kill()
+    with Server(exe, d) as s:
+        r = s.call('delta', dict(lastSeq=1), groups='a')
+        fields = r['events'][0]['op']['fields']
+        assert not s.call('delta', dict(lastSeq=1), groups='b')['events']
+    return blood_only(exe, fields == dict(title='one', priority=2), fields)
+
+
+@case
 def a_row_that_comes_back_is_not_evicted(exe, d, probe):
     """One commit takes two rows from a client and brings one of them back. The client hears of both
     in one frame, or it could break off between them and never hear of the second."""

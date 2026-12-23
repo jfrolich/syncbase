@@ -78,7 +78,7 @@ fn Runtime.commit(rt: Runtime, move commit: Commit, move reply: Reply) needs { s
 fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { std.sys.Fs } {
     if s.failed.load(.Acquire) { return error_answer() }
     let value: Option<syncbase.core.WireValue> = match call {
-        .Delta(after,limit) => { let batch: Option<Batch> = try s.delta(after,user.sync_groups,limit); if batch is .Some(b) { .Some(server_batch(b)) } else { .None } }
+        .Delta(after,limit) => { let batch: Option<Batch> = try s.delta(after,user.sync_groups,limit,opts); if batch is .Some(b) { .Some(server_batch(b)) } else { .None } }
         .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
             s.look { e,mut c => { let v: Option<syncbase.core.WireValue> = try bootstrap(e,mut c,models,user.sync_groups,opts.schema_version); v } }
         }
