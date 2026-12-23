@@ -3675,6 +3675,7 @@ mod tests {
             // The browser host keeps the cursors itself and logs nothing: it only flushes.
             for (host, restarts) in (0..27u32).map(|r| (false, r)).chain((0..27).map(|r| (true, r))) {
                 let at = |i: u32| restarts / 3u32.pow(i) % 3;
+                if host && (0..3).any(|i| at(i) > 1) { continue; } // The same run as its flush.
                 let mut e = replica_engine();
                 e.set_unlogged(host);
                 let mut next = [0, 0];
