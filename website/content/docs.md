@@ -703,6 +703,8 @@ Local edits on `controller.doc` are captured automatically (via the codec's `onL
 
 **Built-in codecs** (also understood by the Rust compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible via `yrs`), `FractionalOrderCrdtCodec` (ordering a small set, see [Ordering lists](#ordering-lists)), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.
 
+The experimental Blood package `syncbase.yjs` is separate from the default Rust engine. `validate_yrs_v1_update` checks v1 framing and `merge_updates_v1` merges a log without opening a document. They reject trailing data, invalid UTF-8, zero-length blocks and clock overflow. A merge accepts up to 16 MiB of input, 100,000 blocks and 100,000 deletion ranges. Nested lib0 values have a 1,024-frame decoding limit.
+
 **Custom codecs** implement:
 
 ```ts

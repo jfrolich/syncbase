@@ -1,0 +1,10 @@
+namespace syncbase.yjs
+
+test "hostile wire counts and clocks fail before allocation or arithmetic overflow" {
+    let max_count: Vec<u8> = [1,255,255,255,255,15,1,0]
+    let late_count: Vec<u8> = [1,1,1,0,8,1,0,255,255,255,255,15,0]
+    let overflow: Vec<u8> = [0,1,1,1,255,255,255,255,15,1]
+    assert (try validate_yrs_v1_update(max_count)).is_err()
+    assert (try validate_yrs_v1_update(late_count)).is_err()
+    assert (try validate_yrs_v1_update(overflow)).is_err()
+}

@@ -1,0 +1,127 @@
+namespace syncbase.yjs
+
+@derive(Copy, Eq, Ord)
+pub struct Deletion { id: Id, end: u64 }
+
+pub struct Update { blocks: Vec<Block> = [], deletes: Vec<Deletion> = [] }
+
+pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
+    let r = Reader { data }
+    for _ in 0..r.num()? {
+        let count = r.num()?
+        let id = r.id()?
+        if count > 100_000 - u.blocks.len() { fail .Limit }
+        for _ in 0..count {
+            let b = r.block(id)?
+            id.clock = b.end()
+            if b.kind != 10 { u.blocks.push(move b) }
+        }
+    }
+    for _ in 0..r.num()? {
+        let client = r.num()?
+        let count = r.num()?
+        if count > 100_000 - u.deletes.len() { fail .Limit }
+        for _ in 0..count {
+            let clock = r.num()?
+            let end = clock + r.num()?
+            if end <= clock || end > 4_294_967_295 { fail .Invalid }
+            u.deletes.push(Deletion { id: Id { client, clock }, end })
+        }
+    }
+    if r.pos != data.len() { fail .Invalid }
+}
+
+priv fn normalize(mut ds: Vec<Deletion>) {
+    ds.sort()
+    let n: u64 = 0
+    for i in 0..ds.len() {
+        let d = ds[i]
+        if n > 0 && ds[n - 1].id.client == d.id.client && d.id.clock <= ds[n - 1].end {
+            let end = std.num.max(ds[n - 1].end, d.end)
+            ds[n - 1].end = end
+        } else {
+            ds[n] = d
+            n += 1
+        }
+    }
+    ds.truncate(n)
+}
+
+pub fn Update.encode(mut u: Update) -> Vec<u8> fails { Error } {
+    u.blocks.sort_by { a, b =>
+        if a.id.client == b.id.client { a.id.clock.cmp(b.id.clock) }
+        else { b.id.client.cmp(a.id.client) }
+    }
+    normalize(mut u.deletes)
+    let w = std.bytes.Bytes.new()
+    let clients: u64 = 0
+    for i in 0..u.blocks.len() {
+        if i == 0 || u.blocks[i].id.client != u.blocks[i - 1].id.client { clients += 1 }
+    }
+    put(mut w, clients)
+    let start: u64 = 0
+    while start < u.blocks.len() {
+        let id = u.blocks[start].id
+        let end = start
+        let count: u64 = 0
+        let clock = id.clock
+        while end < u.blocks.len() && u.blocks[end].id.client == id.client {
+            let b = u.blocks[end]
+            if b.id.clock > clock { count += 1 }
+            if b.end() > clock { count += 1; clock = b.end() }
+            end += 1
+        }
+        put(mut w, count)
+        id.write(mut w)
+        clock = id.clock
+        for i in start..end {
+            let b = u.blocks[i]
+            if b.end() <= clock { continue }
+            if b.id.clock > clock {
+                w.push_byte(10)
+                put(mut w, b.id.clock - clock)
+            }
+            if b.id.clock < clock { b.suffix(clock - b.id.clock)?.write(mut w) }
+            else { b.write(mut w) }
+            clock = b.end()
+        }
+        start = end
+    }
+    clients = 0
+    for i in 0..u.deletes.len() {
+        if i == 0 || u.deletes[i].id.client != u.deletes[i - 1].id.client { clients += 1 }
+    }
+    put(mut w, clients)
+    start = 0
+    while start < u.deletes.len() {
+        let client = u.deletes[start].id.client
+        let end = start + 1
+        while end < u.deletes.len() && u.deletes[end].id.client == client { end += 1 }
+        put(mut w, client)
+        put(mut w, end - start)
+        for i in start..end {
+            let d = u.deletes[i]
+            put(mut w, d.id.clock)
+            put(mut w, d.end - d.id.clock)
+        }
+        start = end
+    }
+    w.into_vec()
+}
+
+pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
+    let u = Update {}
+    let remaining: u64 = 16_777_216
+    for data in inputs {
+        if data.len() > remaining { fail .Limit }
+        remaining -= data.len()
+        u.read(data)?
+    }
+    u.encode()?
+}
+
+pub fn validate_yrs_v1_update(data: [u8]) fails { Error } {
+    if data.len() > 16_777_216 { fail .Limit }
+    let u = Update {}
+    u.read(data)?
+}
