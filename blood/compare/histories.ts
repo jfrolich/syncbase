@@ -2,7 +2,7 @@
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { flushCursor, histories };
+export { cachedReads, flushCursor, histories };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -241,4 +241,31 @@ function flushCursor(engines: [Engine, Engine], count: Count, seed: number) {
   });
   same(`flush cursor ${seed}: ${many} rows ${down ? "down" : "up"}, stop after ${at}`, states[0], states[1]);
   count("flushCursor");
+}
+
+/** Reads of the store by calls whose footers and blocks the engine holds. */
+function cachedReads(engines: [Engine, Engine], count: Count) {
+  const calls: [string, number, W][] = [
+    ["evict", 13, new W().str("m").str("zz")], ["fork", 5, new W().str("d").u8(0)],
+    ["local", 1, new W().str("w").str(JSON.stringify({ model: "m", id: "a1", op: "patch", fields: { title: { t: "String", v: "y" } } }))],
+    ["draft", 6, new W().str("d").str("v").str(JSON.stringify({ model: "m", id: "a2", op: "patch", fields: { title: { t: "String", v: "y" } } }))],
+    ["reject", 2, json({ events: [], headSeq: 2, rejected: [{ clientEventId: "w", reason: "no" }] })],
+    ["promote", 7, new W().str("d")], ["compact", 16, new W().u8(2).u64(0)],
+  ];
+  const reads = engines.map((e) => {
+    e.objects.clear();
+    const x = e.instance()!;
+    for (let i = 1; i < 3; i++) { x.step(3, new W().bytes(frame([titled(i, `a${i}`, "x")])).u64(i).done()); x.step(11); }
+    const counted = calls.map(([name, code, data]) => {
+      let n = 0;
+      e.fault = (op) => { if (op === 1) n++; return undefined; };
+      if (typeof x.step(code, data.done()) === "number") throw Error(`${name} failed`);
+      delete e.fault;
+      return `${name} ${n}`;
+    });
+    x.drop();
+    return counted.join();
+  });
+  same("reads of what is cached", reads[0], reads[1]);
+  count("cachedReads");
 }

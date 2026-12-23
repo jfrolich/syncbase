@@ -26,6 +26,14 @@ pub fn StoredSegment.open(id: str, transformer: Transformer, mut cache: BlockCac
     StoredSegment { id: id.clone(), footer, transformer, number }
 }
 
+/// The same with the footer from `footers` if it is there.
+pub fn StoredSegment.open_kept(id: str, transformer: Transformer, footers: FooterCache, mut cache: BlockCache) -> StoredSegment needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let .Some(kept) = footers.segments.get_view(id) else { return StoredSegment.open(id, transformer, mut cache)? }
+    let footer = kept.to_owned()
+    let number = cache.add_segment(footer.blocks.len())
+    StoredSegment { id: id.clone(), footer, transformer, number }
+}
+
 /// Read block `i` from the store.
 pub fn StoredSegment.load(s: StoredSegment, i: u64) -> Block needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let e = s.footer.blocks[i]

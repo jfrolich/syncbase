@@ -31,7 +31,7 @@ priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Opt
     let j = EvictJob { keys: std.BTreeSet.new<RowKey>(), allowed, generation: e.manifest.generation+1,
         changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) }
     for meta in e.manifest.segments {
-        let s = StoredSegment.open(meta.id,e.transformer,mut j.cache)?
+        let s = StoredSegment.open_kept(meta.id,e.transformer,e.caches.footers,mut j.cache)?
         for key in keys {
             if meta.min_key is .Some(lo) && meta.max_key is .Some(hi) && (key < lo || key > hi) { continue }
             if s.footer.bloom is .Some(b) && !b.may_contain(key) { continue }

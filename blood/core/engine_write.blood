@@ -65,8 +65,10 @@ priv fn confirmed_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCa
 /// Whether each touched row is gone from the optimistic view, or from the overlay `name`.
 priv fn affected_rows(mut e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowKey>) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
-    let cache = ReadCaches.new()
-    affected_in(e,name,move touched,mut cache)?
+    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
+    let rows = affected_in(e,name,move touched,mut cache) catch { err => { e.caches = move cache; fail err } }
+    e.caches = move cache
+    rows
 }
 priv fn affected_in(e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowKey>, mut cache: ReadCaches) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError } {

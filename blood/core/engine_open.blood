@@ -48,10 +48,11 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
     let next = e.manifest.clone()
     next.generation += 1
     let deleted = e.deleted.clone()
-    let cache = ReadCaches.new()
+    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let broken: Option<ObjectError> = .None
     let staged = stage_incoming(data,id,level,e.schema,e.transformer,mut next,mut deleted,mut num,
-        { key => flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) },{ key => e.memtable.contains_key(key) }) catch { err => { store_failure(broken)?; fail err } }
+        { key => flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) },{ key => e.memtable.contains_key(key) }) catch { err => { e.caches = move cache; store_failure(broken)?; fail err } }
+    e.caches = move cache
     next.head_seq = std.num.max(next.head_seq,staged.meta.max_seq)
     next.segments.push(staged.meta.clone())
     WalStore.save_manifest(next)?
@@ -105,7 +106,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
     let num = e.next_segment_num
     if next.segments.len() < 2 && !next.segments.any({ s => s.schema_version < target }) {
         next.generation += 1
-        let obsolete = reindex_keeping_ids(e.schema,e.transformer,mut next,mut num)?
+        let obsolete = reindex_keeping_ids(e.schema,e.transformer,e.caches.footers,mut next,mut num)?
         WalStore.save_manifest(next)?
         e.manifest = move next
         e.next_segment_num = num
