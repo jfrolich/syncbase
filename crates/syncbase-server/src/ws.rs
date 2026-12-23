@@ -51,6 +51,10 @@ use crate::http::{self, respond};
 use crate::value::{self, Batch};
 use crate::workspace::{filter_prefix, has, Published, Workspace};
 
+/// Events in one live frame. A client applies a frame in one go, which blocks its queries: a
+/// commit group of 5,000 writes took it about 100 ms as one frame, and 500 take about 10.
+const MAX_FRAME_EVENTS: usize = 500;
+
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
     awareness: broadcast::Sender<Arc<Awareness>>,
@@ -587,25 +591,24 @@ impl Conn {
                 },
             )];
         }
-        let delta = filter_prefix(
-            &p.records,
-            p.head_seq,
-            &self.user.sync_groups,
-            &self.subscriptions,
-            0,
-        );
-        if delta.events.is_empty() && delta.evicted.is_empty() {
-            return vec![];
+        let mut frames = Vec::new();
+        for records in p.records.chunks(MAX_FRAME_EVENTS) {
+            let head = records.last().map_or(p.head_seq, |r| r.event.seq);
+            let delta = filter_prefix(records, head, &self.user.sync_groups, &self.subscriptions, 0);
+            if delta.events.is_empty() && delta.evicted.is_empty() {
+                continue;
+            }
+            let prev = self.last_sent;
+            self.last_sent = prev.max(head);
+            frames.push(batch_frame(
+                self.binary,
+                &Batch {
+                    prev_seq: Some(prev),
+                    evicted: &delta.evicted,
+                    ..Batch::new(&delta.events, head)
+                },
+            ));
         }
-        let prev = self.last_sent;
-        self.last_sent = prev.max(p.head_seq);
-        vec![batch_frame(
-            self.binary,
-            &Batch {
-                prev_seq: Some(prev),
-                evicted: &delta.evicted,
-                ..Batch::new(&delta.events, p.head_seq)
-            },
-        )]
+        frames
     }
 }

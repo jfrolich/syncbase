@@ -840,6 +840,34 @@ async fn drain(ws: &mut Ws, ms: u64) -> Vec<WireValue> {
     out
 }
 
+/// A client applies a frame in one go, so a large commit group must not come as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_commit_group_reaches_a_socket_in_frames_that_follow_each_other() {
+    let dir = TempDir::new("frames");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let (mut b, _) = connect_async(format!("ws://{addr}/sync/ws?workspace=w&user=ub&groups=a&clientId=cb&lastSeq=0")).await.unwrap();
+    send_json(&mut b, json!({"type": "hello", "lastSeq": 0})).await;
+    next(&mut b).await;
+    // Rows 400 to 1049 are not B's: the second frame has none of them and is not sent.
+    let mutations: Vec<_> = (0..1_200)
+        .map(|i| put(&format!("m{i}"), "Issue", &format!("r{i}"), json!({"title": "t"}), &[if (400..1_050).contains(&i) { "b" } else { "a" }]))
+        .collect();
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let (status, _) = call(&mut conn, "POST", "/sync/mutate", "ua", "a,b", json!({"mutations": mutations})).await;
+    assert_eq!(status, 200);
+    let mut got = Vec::new();
+    let mut frames = Vec::new();
+    while got.len() < 550 {
+        let frame = next(&mut b).await;
+        let batch = frame.get("batch").unwrap();
+        frames.push((num(batch.get("prevSeq")), num(batch.get("headSeq"))));
+        got.extend(event_ids(batch));
+    }
+    assert_eq!(frames, vec![(0.0, 500.0), (500.0, 1_200.0)]);
+    assert_eq!(got, (0..400).chain(1_050..1_200).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    server.close();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
