@@ -1,0 +1,69 @@
+//! What a whole process sees, so apart from the other tests: its memory, and all of Blood's places.
+#![cfg(target_os = "linux")]
+
+use serde_json::{json, Value as Json};
+use std::sync::Arc;
+use syncbase_ffi_compare::*;
+
+fn schema() -> String {
+    json!({ "models": { "Issue": { "name": "Issue", "fields": [
+        { "name": "title", "fieldType": "string", "fullText": true }, { "name": "teamId", "fieldType": "string", "indexed": true }] } } }).to_string()
+}
+
+fn put(id: &str, title: &str, team: &str) -> Json {
+    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
+}
+
+fn run(what: Json) -> String {
+    json!({ "op": "command", "name": "run", "model": "Issue", "id": "x", "payload": { "t": "Json", "v": what.to_string() } }).to_string()
+}
+
+fn with_handler(h: Arc<dyn NativeCommandHandler>) -> Arc<SyncbaseNativeEngine> {
+    let commands = json!([{ "name": "run", "op": { "kind": "serverOnly" } }]).to_string();
+    SyncbaseNativeEngine::open_with_commands(schema(), None, Some(commands), vec!["run".into()], Some(h)).unwrap()
+}
+
+struct Echoes;
+impl NativeCommandHandler for Echoes {
+    fn apply(&self, _: String, _: String, _: String, _: Option<String>, payload: String) -> String { json!({ "error": payload }).to_string() }
+}
+
+/// Each way through the interface with a megabyte, whose buffer is freed once by whoever got it.
+#[test]
+fn buffers_are_freed() {
+    let used = || std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4 / 1024;
+    let big = "x".repeat(1 << 20);
+    let list = format!("[\"{big}\"]");
+    let (e, d) = (with_handler(Arc::new(Echoes)), YrsDocument::new());
+    d.set_text("t".into(), big.clone());
+    let steps: [(&str, &dyn Fn()); 6] = [
+        ("an argument and an error", &|| assert!(e.query_json(list.clone(), None).is_err())),
+        ("an answer", &|| assert_eq!(d.get_text("t".into()).len(), big.len())),
+        ("a list and bytes", &|| { let _ = merge_yrs_updates(vec![vec![255; 1 << 20]]).is_err(); }),
+        ("an optional argument", &|| assert!(e.query_json("{}".into(), Some(list.clone())).is_err())),
+        ("a function's answer", &|| assert_eq!(eval_sync_groups(list.clone(), "{}".into()).unwrap().len(), list.len())),
+        ("a handler", &|| assert!(shown(&e.try_apply_local("a:1".into(), run(json!(big)))).len() > big.len())),
+    ];
+    for (what, f) in steps {
+        for _ in 0..5 { f() }
+        let before = used();
+        for _ in 0..300 { f() }
+        let more = used().saturating_sub(before);
+        assert!(more < 150, "{what}: {more} MB more after 300 calls");
+    }
+}
+
+/// Blood keeps every object in a table of 65,536 places. What does not fit is refused, and
+/// room comes back.
+#[test]
+#[ignore = "takes all the places, so run it alone"]
+fn more_objects_than_blood_has_places() {
+    let mut docs = vec![];
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (0..70_000).for_each(|_| docs.push(YrsDocument::new()))));
+    eprintln!("{} documents: {:?}", docs.len(), refused.err().map(|e| e.downcast_ref::<String>().cloned()));
+    assert!(docs.len() > 60_000);
+    docs.truncate(docs.len() - 10);
+    let e = SyncbaseNativeEngine::open(schema(), None).unwrap();
+    e.apply_local("a:1".into(), put("x", "x", "x").to_string()).unwrap();
+    docs.iter().for_each(|d| { d.insert_text("t".into(), 0, "x".into()); });
+}

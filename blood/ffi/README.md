@@ -20,6 +20,7 @@ cd blood/compare/ffi
 export SYNCBASE_FFI_LIB=/path/to/libsyncbase_ffi.so
 cargo test --lib            # the crate's own tests.rs, unchanged
 cargo test --test stress    # threads, handlers that throw, objects let go of in use
+cargo test --test process   # memory that is not given back
 SYNCBASE_FFI_RUST=/path/to/rust/libsyncbase_ffi.so cargo test --test compare
 cargo run --release --example bench -- <Rust library> <Blood library>
 ```
