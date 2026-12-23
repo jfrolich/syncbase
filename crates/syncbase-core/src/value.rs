@@ -773,52 +773,17 @@ pub fn encode_row(row: &RowState) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// `JSON.stringify` of a number: `Number.prototype.toString` of finite
-/// numbers (shortest round-trip digits; plain notation for exponents from
-/// -7 to 20), `null` otherwise.
+/// `JSON.stringify` of a number: `Number.prototype.toString` of finite numbers, `null` otherwise.
+/// Rust's own formatter will not do: of two equally short spellings of a number JavaScript takes
+/// the closer one, or the even one, and Rust may take the other.
 pub fn write_number(out: &mut String, x: f64) {
     use std::fmt::Write;
-    if !x.is_finite() {
-        out.push_str("null");
-        return;
-    }
-    if x == 0.0 {
-        out.push('0');
-        return;
-    }
     if x.fract() == 0.0 && x.abs() < 1e15 {
         let _ = write!(out, "{}", x as i64);
-        return;
-    }
-    // Shortest digits `d1.d2d3...` and exponent `e` of `x = d1.d2d3... * 10^e`.
-    let sci = format!("{:e}", x.abs());
-    let (mantissa, exp) = sci.split_once('e').expect("LowerExp writes an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let k = digits.len() as i32;
-    let n = exp.parse::<i32>().expect("an integer exponent") + 1;
-    if x < 0.0 {
-        out.push('-');
-    }
-    if k <= n && n <= 21 {
-        out.push_str(&digits);
-        out.extend(std::iter::repeat_n('0', (n - k) as usize));
-    } else if 0 < n && n <= 21 {
-        out.push_str(&digits[..n as usize]);
-        out.push('.');
-        out.push_str(&digits[n as usize..]);
-    } else if -6 < n && n <= 0 {
-        out.push_str("0.");
-        out.extend(std::iter::repeat_n('0', (-n) as usize));
-        out.push_str(&digits);
+    } else if x.is_finite() {
+        out.push_str(ryu_js::Buffer::new().format_finite(x));
     } else {
-        out.push_str(&digits[..1]);
-        if k > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        out.push(if n > 0 { '+' } else { '-' });
-        let _ = write!(out, "{}", (n - 1).unsigned_abs());
+        out.push_str("null");
     }
 }
 

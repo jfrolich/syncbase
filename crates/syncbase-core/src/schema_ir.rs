@@ -244,10 +244,10 @@ fn js_number_string(n: f64) -> String {
         "NaN".into()
     } else if n.is_infinite() {
         if n > 0.0 { "Infinity" } else { "-Infinity" }.into()
-    } else if n == n.trunc() && n.abs() < 1e21 {
-        format!("{}", n as i128)
     } else {
-        format!("{n}")
+        let mut out = String::new();
+        crate::value::write_number(&mut out, n);
+        out
     }
 }
 

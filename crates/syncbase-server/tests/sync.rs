@@ -636,6 +636,8 @@ async fn a_slice_keyed_by_a_number_uses_its_javascript_spelling() {
         (json!(1e20), "100000000000000000000"),
         (json!(1e21), "1e+21"),
         (json!(9007199254740993_i64), "9007199254740992"),
+        // Two spellings of 17 digits are equally close; Rust prints `.13`.
+        (json!(100000000000000.13), "100000000000000.12"),
         (json!(-7), "-7"),
     ];
     for (i, (priority, key)) in keys.iter().enumerate() {
