@@ -171,8 +171,8 @@ pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Optio
     let result = try stage_event(mut staged,ev,e.commands,e.manifest.replica,{ key => resolve_write(mem,e.manifest,e.transformer,mut cache,key) })
     e.caches = move cache
     if result.is_err() { fail Error.Corrupt }
-    let log: Vec<WalRecord> = []
-    if !e.unlogged { log.push(logged_event(ev)) }
+    let log: Vec<CommittedEvent> = []
+    if !e.unlogged { log.push(ev.clone()) }
     save_head(mut e.manifest,ev.seq,log,mut e.replay_logged)?
     let _ = commit_staged(mut e,move staged)?
     ev

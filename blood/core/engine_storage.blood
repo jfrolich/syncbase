@@ -67,9 +67,9 @@ priv fn logged_event(ev: CommittedEvent) -> WalRecord {
 
 // Appending to the WAL and saving the head are separate write boundaries.
 // A failed save rolls the in-memory head back but not the durable append.
-priv fn save_head(mut m: Manifest, head: u64, events: Vec<WalRecord>, mut logged: u64) needs { WalStore } fails { ObjectError } {
+priv fn save_head(mut m: Manifest, head: u64, events: Vec<CommittedEvent>, mut logged: u64) needs { WalStore } fails { ObjectError } {
     if !events.is_empty() {
-        WalStore.append(events)?
+        WalStore.append_events(events)?
         logged += events.len()
     }
     let old = m.head_seq

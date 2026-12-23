@@ -1,0 +1,361 @@
+"""Run in blood/: python compare/faults.py BLOOD_SERVER RUST_SERVER [CASE...].
+What hostile, unlucky or slow clients must not be able to do. Each case runs on both servers.
+"""
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.argv, wanted = sys.argv[:3], sys.argv[3:]
+SCHEMA = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', Path('../crates/syncbase-server/tests/sync.rs').read_text(), re.S)[1]
+
+
+class Server:
+    def __init__(self, exe, directory, *args, descriptor=SCHEMA, env=None):
+        self.exe, self.directory = exe, Path(directory)
+        path = self.directory.parent/(self.directory.name+'.schema.json')
+        path.write_text(descriptor)
+        self.p = subprocess.Popen([exe, '--schema', path, '--dev-auth', '--data-dir', directory, *args],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        line = self.p.stdout.readline()
+        assert line.startswith(b'listening '), (line, self.p.stderr.read())
+        self.port = int(line.rsplit(b':', 1)[1])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *failure):
+        if self.p.poll() is None:
+            self.p.terminate()
+        try:
+            _, err = self.p.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+            raise
+        if not failure[0]:
+            assert self.p.returncode in (0, -9) and not err, (self.p.returncode, err[:2000])
+
+    def kill(self):
+        self.p.kill()
+        self.p.wait()
+
+    def raw(self, route, body, kind='application/json', groups='a,b', workspace='default', timeout=10, method='POST'):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+        try:
+            c.request(method, route if route.startswith('/') else '/sync/'+route, body,
+                      {'x-user': 'u', 'x-groups': groups, 'x-workspace': workspace, 'content-type': kind})
+            r = c.getresponse()
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def call(self, route, body=None, **kw):
+        status, raw = self.raw(route, json.dumps(body or {}), **kw)
+        assert status == 200, (route, status, raw[:300])
+        return json.loads(raw)
+
+    def put(self, key, workspace='default', **fields):
+        op = dict(op='put', model='Team', id=key, fields=dict(name='team '+key, **fields), syncGroups=['a'])
+        r = self.call('mutate', dict(mutations=[dict(clientEventId='e'+key, op=op)]), workspace=workspace)
+        assert not r['rejected'], r
+        return r['headSeq']
+
+    def ids(self, workspace='default'):
+        return {r['key']['id'] for r in self.call('bootstrap', workspace=workspace)['rows']}
+
+    def describe(self, workspace='default'):
+        return json.loads(self.raw('/_admin/describe', None, method='GET', workspace=workspace)[1])['result']
+
+
+class Peer:
+    """A WebSocket client."""
+    def __init__(self, server, name='w', after=0, groups='a', timeout=10, rcvbuf=None):
+        self.s = socket.socket()
+        if rcvbuf:
+            self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        self.s.settimeout(timeout)
+        self.s.connect(('127.0.0.1', server.port))
+        self.f = self.s.makefile('rb')
+        self.s.sendall(f'GET /sync/ws?user={name}&clientId=c{name}&groups={groups}&lastSeq={after} HTTP/1.1\r\nHost: x\r\n'
+                       'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                       'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'.encode())
+        assert self.f.readline().split()[1] == b'101'
+        while self.f.readline().strip():
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.f.close()
+        self.s.close()
+
+    def frame(self, raw, op=1, fin=True):
+        n = len(raw)
+        size = bytes([128+n]) if n < 126 else b'\xfe'+n.to_bytes(2, 'big') if n < 65536 else b'\xff'+n.to_bytes(8, 'big')
+        self.s.sendall(bytes([(128 if fin else 0)+op])+size+bytes(4)+raw)
+
+    def send(self, **msg):
+        self.frame(json.dumps(msg).encode())
+
+    def recv(self):
+        head = self.f.read(2)
+        if len(head) < 2:
+            return None
+        op, n = head
+        if n >= 126:
+            n = int.from_bytes(self.f.read(2 if n == 126 else 8), 'big')
+        raw = self.f.read(n)
+        return dict(type='close') if op == 136 else dict(type='pong') if op == 138 else json.loads(raw)
+
+    def until(self, kind):
+        while (m := self.recv()) and m['type'] != kind:
+            pass
+        return m
+
+
+def text(s):
+    return struct.pack('<I', len(s))+s
+
+
+def wait(check, seconds=10):
+    end = time.time()+seconds
+    while not (x := check()):
+        assert time.time() < end, 'timeout'
+        time.sleep(.02)
+    return x
+
+
+CASES = {}
+
+
+def case(f):
+    CASES[f.__name__] = f
+    return f
+
+
+@case
+def odd_values_do_not_stop_a_workspace(exe, d, probe):
+    """Deep batches and values without a JSON form are refused or stored; other writes go on."""
+    with Server(exe, d) as s:
+        s.put('1')
+        answers = []
+        for depth in (20, 60, 100, 120):
+            op = dict(op='put', model='Team', id='deep', fields=dict(name='x'), syncGroups=['a'])
+            for _ in range(depth):
+                op = dict(op='batch', model='Team', id='deep', ops=[op])
+            status, raw = s.raw('mutate', json.dumps(dict(mutations=[dict(clientEventId=f'deep{depth}', op=op)])))
+            b = json.loads(raw)
+            answers.append((depth, status, len(b.get('events', [])), len(b.get('rejected', []))))
+        # NaN and infinity only exist in SBW1: patch the bytes of 1.5.
+        for name, bits in [('nan', b'\0\0\0\0\0\0\xf8\x7f'), ('inf', b'\0\0\0\0\0\0\xf0\x7f')]:
+            op = dict(op='put', model='Issue', id=name, fields=dict(priority=1.5, title='t'), syncGroups=['a'])
+            raw = subprocess.check_output([probe, 'bin', '/tmp', json.dumps(dict(mutations=[dict(clientEventId=name, op=op)])), '1'])
+            assert raw.count(struct.pack('<d', 1.5)) == 1
+            status, _ = s.raw('mutate', raw.replace(struct.pack('<d', 1.5), bits), 'application/x-syncbase-bin')
+            answers.append((name, status))
+        s.put('2')
+        assert s.ids() >= {'1', '2'}
+        rows = {h['id'] for h in s.call('query', dict(model='Issue'))['hits']}
+        s.kill()
+    with Server(exe, d) as s:
+        assert s.ids() >= {'1', '2'}
+        s.put('3')
+        assert {h['id'] for h in s.call('query', dict(model='Issue'))['hits']} == rows
+        s.call('/_admin/flush')
+        assert {h['id'] for h in s.call('query', dict(model='Issue'))['hits']} == rows
+    return answers, sorted(rows)
+
+
+@case
+def jobs_go_on_under_steady_writes(exe, d, probe):
+    """Commits without a pause must not keep the memtable from being flushed."""
+    with Server(exe, d, '--flush-rows', '64') as s:
+        stop = time.time()+3
+        def work(c):
+            n = 0
+            conn = http.client.HTTPConnection('127.0.0.1', s.port, timeout=20)
+            while time.time() < stop:
+                op = dict(op='put', model='Team', id=f'{c}-{n}', fields=dict(name='x'), syncGroups=['a'])
+                conn.request('POST', '/sync/mutate', json.dumps(dict(mutations=[dict(clientEventId=f'{c}-{n}', op=op)])),
+                             {'x-user': 'u', 'x-groups': 'a', 'content-type': 'application/json'})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200, r.status
+                n += 1
+            return n
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            tasks = [pool.submit(work, c) for c in range(16)]
+            time.sleep(1.5)
+            most = 0
+            while time.time() < stop-.1:
+                most = max(most, int(s.describe().split()[0]))
+                time.sleep(.05)
+            total = sum(t.result() for t in tasks)
+        assert most < total/3, f'{most} of {total} rows unflushed under load'
+    return 'ok'
+
+
+@case
+def flush_ends_under_steady_writes(exe, d, probe):
+    with Server(exe, d) as s:
+        stop = threading.Event()
+        def work(c):
+            n = 0
+            while not stop.is_set():
+                s.put(f'{c}-{n}')
+                n += 1
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            tasks = [pool.submit(work, c) for c in range(8)]
+            time.sleep(.3)
+            try:
+                for _ in range(3):
+                    assert s.call('/_admin/flush', timeout=4)['result'] == 'ok'
+            finally:
+                stop.set()
+            for t in tasks:
+                t.result()
+    return 'ok'
+
+
+@case
+def many_clients_at_once_are_served(exe, d, probe):
+    """More requests in flight than any pool has threads."""
+    with Server(exe, d) as s:
+        with concurrent.futures.ThreadPoolExecutor(200) as pool:
+            heads = list(pool.map(lambda i: s.put(str(i)), range(600)))
+        assert sorted(heads)[-1] == 600 and len(s.ids()) == 600
+    return 'ok'
+
+
+@case
+def malformed_frames_close_only_their_socket(exe, d, probe):
+    answers = []
+    with Server(exe, d) as s, Peer(s, 'ok') as ok:
+        frames = [
+            b'\x81\x05hello',                     # not masked
+            b'\xf1\x80'+bytes(4),                 # reserved bits
+            b'\x83\x80'+bytes(4),                 # an unknown opcode
+            b'\x80\x80'+bytes(4),                 # a continuation of nothing
+            b'\x09\x80'+bytes(4),                 # a fragmented ping
+            b'\x89\xfe\x00\x7e'+bytes(4+126),     # a ping over 125 bytes
+            b'\x81\xff'+b'\xff'*8+bytes(4),       # a length past 2^63
+            b'\x81\xff'+(1 << 40).to_bytes(8, 'big')+bytes(4),
+            b'\x01\x81'+bytes(4)+b'a'+b'\x81\x81'+bytes(4)+b'b',  # text inside a fragmented text
+        ]
+        for raw in frames:
+            with Peer(s, 'bad', timeout=5) as p:
+                p.s.sendall(raw)
+                try:
+                    m = p.recv()
+                    while m and m['type'] == 'awareness':
+                        m = p.recv()
+                    answers.append(m is None or m['type'] == 'close')
+                except (ConnectionResetError, TimeoutError) as e:
+                    answers.append(isinstance(e, ConnectionResetError))
+        ok.send(type='ping', id=1)
+        assert ok.until('pong')['id'] == 1
+    return answers
+
+
+@case
+def bad_messages_are_ignored(exe, d, probe):
+    """Text that is no message, extreme numbers and wrong types leave the socket open."""
+    with Server(exe, d) as s, Peer(s) as p:
+        for raw in ['{', '[]', '1', '"x"', '{"type":1}', '['*5000, '{"type":"hello","lastSeq":1e308,"subscriptions":[1e308,-1e308,-1,4294967296,0.5,"a"]}',
+                    '{"type":"subscribe","subscriptions":[-9223372036854775808,9223372036854775807]}',
+                    '{"type":"hello","lastSeq":-5,"schemaVersion":1e300}', '{"type":"awareness","frame":{"payload":[1e308,-7,300]}}',
+                    '{"type":"delta","lastSeq":-1}', '{"type":"delta","lastSeq":1e300,"limit":1e300}', '{"type":"mutate","mutations":7}',
+                    '{"type":"query","spec":{"model":"Team","limit":1e300}}', '{"type":"query","spec":{"model":"Team","limit":-1}}']:
+            p.frame(raw.encode())
+        p.frame(b'\xff\xfe', op=2)
+        p.send(type='ping', id='end')
+        answers = []
+        while (m := p.recv())['type'] != 'pong':
+            answers.append((m['type'], m.get('status')))
+    return answers
+
+
+@case
+def a_silent_reader_is_told_to_catch_up(exe, d, probe):
+    """A socket that never reads costs bounded memory and later learns of the gap."""
+    with Server(exe, d) as s, Peer(s, 'slow', rcvbuf=4096, timeout=20) as p:
+        rss = lambda: int(re.search(r'VmRSS:\s+(\d+)', Path(f'/proc/{s.p.pid}/status').read_text())[1])//1024
+        def push(base):
+            for i in range(60):
+                ops = [dict(clientEventId=f'{base}-{i}-{k}', op=dict(op='put', model='Team', id=f'{k}', fields=dict(name='y'*20000), syncGroups=['a'])) for k in range(20)]
+                s.call('mutate', dict(mutations=ops))
+        push('a')
+        first = rss()
+        push('b')
+        push('c')
+        grown = rss()-first
+        s.put('last')
+        cursor, gap = 0, False
+        while cursor < 3601:
+            b = p.recv()
+            if b['type'] != 'delta':
+                continue
+            b = b['batch']
+            if b['prevSeq'] > cursor:
+                gap = True
+                cursor = b['prevSeq']
+            cursor = max(cursor, b['headSeq'])
+    return 'gap' if gap else 'all', 'memory bounded' if grown < 150 else f'{grown} MB'
+
+
+@case
+def shutdown_answers_what_it_took(exe, d, probe):
+    """Every acknowledged write is there after a SIGTERM under load, and it ends soon."""
+    acked = set()
+    s = Server(exe, d)
+    with s, Peer(s, 'open'):
+        def work(c):
+            for n in range(100000):
+                try:
+                    s.put(f'{c}-{n}')
+                except (OSError, http.client.HTTPException, AssertionError):
+                    return
+                acked.add(f'{c}-{n}')
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            tasks = [pool.submit(work, c) for c in range(8)]
+            time.sleep(.5)
+            t = time.time()
+            s.p.terminate()
+            code = s.p.wait(15)
+            took = time.time()-t
+            for x in tasks:
+                x.result()
+        assert code == 0
+    with Server(exe, d) as s:
+        assert acked <= s.ids(), acked-s.ids()
+    return 'ok' if took < 8 else took
+
+
+if __name__ == '__main__':
+    probe = str(Path(sys.argv[2]).with_name('syncbase-server-probe'))
+    failed = 0
+    with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
+        for name, f in CASES.items():
+            if wanted and name not in wanted:
+                continue
+            for label, exe in [('rust', sys.argv[2]), ('blood', sys.argv[1])]:
+                t = time.time()
+                try:
+                    out = f(exe, Path(tmp)/f'{label}-{name}', probe)
+                except Exception as e:
+                    failed += label == 'blood'
+                    out = f'FAILED {type(e).__name__}: {str(e)[:300]}'
+                print(f'{name}: {label}: {out} ({time.time()-t:.1f} s)', flush=True)
+    print('PASS' if not failed else f'{failed} FAILED')
+    sys.exit(bool(failed))

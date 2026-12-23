@@ -242,6 +242,16 @@ pub service WalStore {
     fn append(records: Vec<WalRecord>) fails { ObjectError };
     /// The records above `seq`, in the order they were appended.
     fn read_from(seq: u64) -> Vec<WalRecord> fails { ObjectError };
+    /// What the engine calls. A log with an encoding of its own takes the events as they are,
+    /// which also keeps numbers that JSON has no form for.
+    fn append_events(events: Vec<CommittedEvent>) fails { ObjectError } {
+        WalStore.append([logged_event(e) for e in events])?
+    }
+    fn read_events(seq: u64) -> Vec<CommittedEvent> fails { ObjectError, Error } {
+        let out: Vec<CommittedEvent> = []
+        for r in WalStore.read_from(seq)? { out.push(CommittedEvent.parse(Json.parse(r.event)?)?) }
+        out
+    }
     /// Drop the records up to and including `seq`.
     fn trim_up_to(seq: u64) fails { ObjectError };
     /// The last manifest saved, or `Manifest.new()`.

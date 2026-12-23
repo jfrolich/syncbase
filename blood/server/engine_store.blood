@@ -1,7 +1,7 @@
 namespace syncbase.server
 
-// The kernel stores portable event JSON in WalRecord. Decode only at this
-// boundary: the server log on disk remains the binary grouped WAL.
+// The log on disk is the binary grouped WAL: events pass to and from the
+// engine as they are, never through JSON.
 layer EngineWal(log: std.sync.Mutex<ServerWal>): syncbase.core.WalStore needs { std.sys.Fs } {
     fn append(records: Vec<syncbase.core.WalRecord>) fails { syncbase.core.ObjectError } {
         let events: Vec<syncbase.core.CommittedEvent> = []
@@ -12,6 +12,17 @@ layer EngineWal(log: std.sync.Mutex<ServerWal>): syncbase.core.WalStore needs { 
         }
         let result = log.with { mut w => try w.append(events) }
         if result is .Err(e) { fail e }
+    }
+    fn append_events(events: Vec<syncbase.core.CommittedEvent>) fails { syncbase.core.ObjectError } {
+        let result = log.with { mut w => try w.append(events) }
+        if result is .Err(e) { fail e }
+    }
+    fn read_events(seq: u64) -> Vec<syncbase.core.CommittedEvent> fails { syncbase.core.ObjectError, syncbase.core.Error } {
+        let result = log.with { mut w => try w.read_history(seq) }
+        let .Ok(history) = move result else { fail syncbase.core.ObjectError.Storage }
+        let out: Vec<syncbase.core.CommittedEvent> = []
+        for h in move history { out.push(move h.event) }
+        out
     }
     fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } {
         let result = log.with { mut w => try w.read_history(seq) }

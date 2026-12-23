@@ -62,7 +62,7 @@ pub struct StagedBatch {
     changes: StagedRows = StagedRows {}
     head: u64
     settled: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    log: Vec<WalRecord> = []
+    log: Vec<CommittedEvent> = []
 }
 
 // Even a duplicate event acknowledges the client IDs it carries. Advance
@@ -76,7 +76,7 @@ pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, comma
         if event.seq <= out.head { continue }
         stage_event(mut out.changes,event,commands,manifest.replica,lookup)?
         out.head = event.seq
-        if !unlogged { out.log.push(logged_event(event)) }
+        if !unlogged { out.log.push(event.clone()) }
     }
     out.head = std.num.max(out.head,batch.head_seq)
     out

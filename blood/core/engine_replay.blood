@@ -30,12 +30,11 @@ priv fn replay_record(mut e: SyncbaseEngine, record: ReplayRecord, lookup: |RowK
 // a flush proves that their rows have already been recovered.
 priv fn replay_log(mut e: SyncbaseEngine, lookup: |RowKey| -> Result<ResolvedRow,Error>)
     needs { ObjectStore, WalStore, CommandHost } fails { ObjectError, Error } {
-    let events = WalStore.read_from(e.manifest.replay_from())?
+    let events = WalStore.read_events(e.manifest.replay_from())?
     e.replay_logged = events.len()
     let records = std.mem.take(mut e.manifest.replay)
     let at: u64 = 0
-    for record in events {
-        let event = CommittedEvent.parse(Json.parse(record.event)?)?
+    for event in events {
         while at < records.len() && records[at].seq < event.seq {
             replay_record(mut e,records[at],lookup)?
             at += 1
