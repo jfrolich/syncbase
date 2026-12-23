@@ -230,7 +230,7 @@ A browser replica is saved with a hash of its schema. One saved under another sc
 | --- | --- | --- | --- |
 | `name` | `string` | class name | Stable model name on the wire and in storage. Set it explicitly; minifiers rename classes. |
 | `loadStrategy` | `"instant" \| "partial" \| "placeholder" \| "explicit" \| "local"` | `"instant"` | When rows are loaded. See below. |
-| `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra indexes over one or more fields. `GET /sync/partial` loads one of its slices by key (`encodeCompositeIndexKey([…])`), and live updates follow that slice like one of an indexed field. |
+| `indexes` | `{ name: string; fields: string[] }[]` | `[]` | Extra indexes over one or more fields. `store.where(Model, name, encodeCompositeIndexKey([…]))` and `GET /sync/partial` read one of its slices by key, a value per field, and live updates follow that slice like one of an indexed field. |
 | `syncGroups` | `(row) => string[]` | — | Computes the sync groups a row belongs to. Authorization and routing derive from this. |
 | `syncGroupTemplates` | `string[]` | `[]` | Declarative form, e.g. `["team:{teamId}"]`. Used by schema extraction and diffing. |
 | `allowedSyncGroupPrefixes` | `string[]` | `[]` | Restrict which group prefixes a row may carry. |

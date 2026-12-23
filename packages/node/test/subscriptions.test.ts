@@ -255,6 +255,10 @@ test.each(["live", "after a reconnect"])("a slice of a declared index follows ro
     expect(rest).toEqual({ enters: ["enters", "t1", false], changes: ["still in", "t1", false], outside: undefined,
       elsewhere: ["renamed", "t2", false], new: ["new", "t1", false] });
     expect(leaves?.[2]).not.toBe(false);
+    const titles = async (index: string, key: string) => (await a.store.where(Issue, index, key, { orderBy: "title" }).load()).map((row) => row.title);
+    expect(await titles("team_state", encodeCompositeIndexKey(["t1", false]))).toEqual(["enters", "new", "still in"]);
+    expect(await titles("team_state", encodeCompositeIndexKey(["t1", true]))).toEqual(["leaves", "never sent"]);
+    expect(await titles("byTitle", "renamed")).toEqual(["renamed"]);
     a.dispose();
     bob.store.dispose();
   });

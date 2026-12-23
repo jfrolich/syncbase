@@ -24,6 +24,7 @@ import {
   DEFAULT_QUERY_LIMITS,
   fromWireAggregateResult,
   fromWireExplainReport,
+  indexKeyFields,
   toWireQuerySpec,
 } from "./query-types.ts";
 import { checkedSyncGroups, type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
@@ -619,6 +620,8 @@ export class SyncedStore {
    * Return a cached, Suspense-ready `ReactiveCollection<T>` for an indexed
    * equality slice `(ModelCtor, indexName, keyValue)`: a page of its rows (`options.pageSize`,
    * in `options.orderBy` order) that `loadMore()` grows. One collection per slice and options.
+   * `indexName` is an indexed field or a declared index; the key of one with several fields is
+   * `encodeCompositeIndexKey([...])`, a value per field.
    */
   where<T extends Model>(
     ModelCtor: ModelClass<T>,
@@ -769,7 +772,8 @@ export class SyncedStore {
     const own = this._collectionPages.get(col)?.reset() ?? [];
     const ids = new Set(own.flatMap((e) => e.result?.ids ?? []));
     // Its entries may have gone already (retention).
-    for (const m of this._pool.get(col.modelName)?.values() ?? []) if ((m as unknown as Record<string, unknown>)[col.indexName] === col.keyValue) ids.add(m.id);
+    const key = indexKeyFields(this.schema, col.modelName, col.indexName, col.keyValue);
+    for (const m of this._pool.get(col.modelName)?.values() ?? []) if (key.every(([field, value]) => (m as unknown as Record<string, unknown>)[field] === value)) ids.add(m.id);
     for (const e of own) if (e.watchers === 0 && e.holds === 0) this._cache.drop(e);
     const released = this._cache.releaseUnused(col.modelName, [...ids]);
     col.notifyChanged();
@@ -1287,7 +1291,8 @@ export class SyncedStore {
   private readonly _collectionPages = new WeakMap<ReactiveCollection<any>, { reset(): LiveEntry[] }>();
 
   /**
-   * A collection is a page of its slice's rows: the query `index = key` with the collection's
+   * A collection is a page of its slice's rows: the query `index = key` (each field of the
+   * index equal to its part of the key) with the collection's
    * order, a limit (`pageSize`, more after each `loadMore`) and the total. Its query has a
    * limit, so a partial model's slice is never downloaded for it (RFC 0004 section 6.8): the
    * server answers the page, and the host keeps its rows.
@@ -1305,7 +1310,9 @@ export class SyncedStore {
     const meta = getModelMeta(ModelCtor);
     const slice = this._sliceOf(ModelCtor, indexName, keyValue);
     const keyOf = (limit: number): LiveQueryKey => ({
-      spec: { model: meta.name, filter: { type: "eq", field: indexName, value: keyValue }, ...(sort ? { sort: [sort] } : {}), limit, includeTotal: true },
+    const parts = indexKeyFields(this.schema, meta.name, indexName, keyValue).map(([field, value]): FilterExpr => ({ type: "eq", field, value }));
+    const filter = parts.length === 1 ? parts[0]! : { type: "and" as const, clauses: parts };
+      spec: { model: meta.name, filter, ...(sort ? { sort: [sort] } : {}), limit, includeTotal: true },
       mode: "rows",
       ...(slice ? { slice } : {}),
     });
