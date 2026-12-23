@@ -1,0 +1,231 @@
+/// Values as query keys and as times: Rust's `query/canonical.rs`. The order of values is
+/// in `codec.blood`, the keys of ordered indexes in `schema.blood`.
+namespace syncbase.core
+
+/// A string whose byte order is the order of values of one type; `None` for null and for
+/// numbers that are not finite.
+pub fn encode_canonical_value(v: Value) -> Option<str> {
+    let sign: u64 = 1 << 63
+    match v {
+        .Null => .None
+        .Bool(x) => .Some(if x { "b:1" } else { "b:0" })
+        .I64(x) => .Some(tagged_hex("i:", x.to_u64() ^ sign))
+        .F64(x) => {
+            if !x.is_finite() { return .None }
+            let bits = if x == 0.0 { 0 } else { x.to_bits() }
+            .Some(tagged_hex("f:", if bits & sign == 0 { bits ^ sign } else { ~bits }))
+        }
+        .String(s) => .Some("s:$s")
+        .Bytes(b) => .Some("x:${std.enc.hex_str(b)}")
+        .Json(s) => .Some("j:$s")
+    }
+}
+
+priv fn tagged_hex(tag: str, x: u64) -> str {
+    let out = tag.clone()
+    out.push_hex_u64(x, 16)
+    out
+}
+
+/// Between the parts of a compound key. A NUL in a part is written as the second, which
+/// sorts after it, so keys sort as the tuples of their parts do.
+const COMPOUND_SEPARATOR: str = "\x00\x01"
+const COMPOUND_NUL: str = "\x00\x02"
+
+/// The range `[lo, hi)` of the compound keys that start with `values`. `None` when a value
+/// is null, or so long that others share its key.
+pub fn compound_ordered_prefix(values: Vec<Value>) -> Option<(str, str)> {
+    let lo: str = ""
+    for v in values {
+        let k = encode_ordered_index_key(v)?
+        let long = match v { .String(_) | .Json(_) => k.char_count() >= 2 + 1023, .Bytes(b) => b.len() >= 2047, _ => false }
+        if long { return .None }
+        lo.push(k.replace("\x00", COMPOUND_NUL))
+        lo.push(COMPOUND_SEPARATOR)
+    }
+    if lo.is_empty() { return .None }
+    // The last character plus one is past every continuation of the prefix.
+    let hi = "${lo[..lo.len() - 1]}\x02"
+    .Some((lo, hi))
+}
+
+/// The ordered keys of the strings that start with `prefix`: from the first to the second,
+/// which belongs to them if the third says so.
+pub fn ordered_prefix_range(prefix: str) -> (str, str, bool) {
+    let min = encode_ordered_index_key(.String(prefix.clone())) ?? "s:"
+    if min.len() < 2 + prefix.len() { return (min.clone(), min, true) }
+    let end = prefix_successor(min)
+    (min, end, false)
+}
+
+/// The least string above every string that starts with `s`.
+pub fn prefix_successor(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && s.byte(start) & 0xc0 == 0x80 { start -= 1 }
+        let c = std.text.decode_char_bounded(s, start, s.len()).c
+        if c < 0x10ffff {
+            let out: str = ""
+            out.push(s[..start])
+            out.push_scalar(if c == 0xd7ff { 0xe000 } else { c + 1 })
+            return out
+        }
+        end = start
+    }
+    let out: str = ""
+    out.push_scalar(0x10ffff)
+    out
+}
+
+/// A finite number.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v { .I64(x) => .Some(x.to_f64()), .F64(x) => if x.is_finite() { .Some(x) } else { .None }, _ => .None }
+}
+
+/// Milliseconds since 1970 in UTC: a number of them, or an ISO 8601 date or time.
+pub fn Value.as_timestamp_ms(v: Value) -> Option<i64> {
+    match v {
+        .I64(x) => .Some(x)
+        .F64(x) => {
+            if !x.is_finite() { return .None }
+            .Some(if x >= 9223372036854775808.0 { std.i64.MAX } else if x < -9223372036854775808.0 { std.i64.MIN } else { x.to_i64() })
+        }
+        .String(s) => parse_iso8601_utc_ms(s)
+        _ => .None
+    }
+}
+
+/// `n` bytes from `at` as a number. As in Rust a sign may take the first place.
+priv fn digits(s: [u8], at: u64, n: u64, signed: bool = false) -> Option<i64> {
+    let sign = s[at]
+    let first = if sign == '+' || (signed && sign == '-') { at + 1 } else { at }
+    let v: i64 = 0
+    for i in first..at + n {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        v = v * 10 + (s[i] - '0').to_i64()
+    }
+    .Some(if sign == '-' { -v } else { v })
+}
+
+/// `YYYY-MM-DD`, or that with `THH:MM:SS`, a fraction and a zone, of which only UTC may be
+/// left out. Rust traps on a character that lies across the end of the day or the second.
+pub fn parse_iso8601_utc_ms(text: str) -> Option<i64> {
+    let s: [u8] = text
+    let n = s.len()
+    if n < 10 || s[4] != '-' || s[7] != '-' { return .None }
+    let (year, month, day) = (digits(s, 0, 4, true)?, digits(s, 5, 2)?, digits(s, 8, 2)?)
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return .None }
+    let midnight = days_from_civil(year, month, day) * DAY_MS
+    if n == 10 { return .Some(midnight) }
+    if n < 19 || !(s[10] == 'T' || s[10] == 't' || s[10] == ' ') || s[13] != ':' || s[16] != ':' { return .None }
+    let (hour, min, sec) = (digits(s, 11, 2)?, digits(s, 14, 2)?, digits(s, 17, 2)?)
+    if hour > 23 || min > 59 || sec > 59 { return .None }
+    let at: u64 = 19
+    let ms: i64 = 0
+    if at < n && s[at] == '.' {
+        at += 1
+        let scale: i64 = 100
+        let start = at
+        while at < n && s[at] >= '0' && s[at] <= '9' {
+            ms += (s[at] - '0').to_i64() * scale // digits after the third count nothing
+            scale /= 10
+            at += 1
+        }
+        if at == start { return .None }
+    }
+    let offset: i64 = 0 // of the zone, in minutes
+    if at + 6 == n && (s[at] == '+' || s[at] == '-') && s[at + 3] == ':' {
+        let (h, m) = (digits(s, at + 1, 2, true)?, digits(s, at + 4, 2, true)?)
+        if h > 14 || m > 59 || (h == 14 && m != 0) { return .None }
+        offset = if s[at] == '-' { -(h * 60 + m) } else { h * 60 + m }
+    } else if at != n && !(at + 1 == n && (s[at] == 'Z' || s[at] == 'z')) { return .None }
+    .Some(midnight + (hour * 3600 + min * 60 + sec - offset * 60) * 1000 + ms)
+}
+
+const HOUR_MS: i64 = 3_600_000
+const DAY_MS: i64 = 86_400_000
+
+@derive(Copy, Eq)
+pub enum TimeBucket { Hour, Day, Week, Month }
+
+/// `a / b` rounded down, for `b > 0`.
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+/// The start of the UTC hour, day, week (from Monday) or month that `ms` is in. `None` when
+/// that is before the first time an `i64` holds, where Rust wraps around.
+pub fn date_trunc_utc_ms(ms: i64, bucket: TimeBucket) -> Option<i64> {
+    let days = floor_div(ms, DAY_MS)
+    let (start, unit) = match bucket {
+        .Hour => (floor_div(ms, HOUR_MS), HOUR_MS)
+        .Day => (days, DAY_MS)
+        // 1970 began on a Thursday.
+        .Week => (floor_div(days + 3, 7) * 7 - 3, DAY_MS)
+        .Month => {
+            let (year, month, _) = civil_from_days(days)
+            (days_from_civil(year, month, 1), DAY_MS)
+        }
+    }
+    try std.i64.checked_mul(start, unit)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`, with milliseconds when there are any.
+pub fn format_iso8601_utc_ms(ms: i64) -> str {
+    let days = floor_div(ms, DAY_MS)
+    // As `ms - days * DAY_MS`, which may not fit.
+    let rest = (ms % DAY_MS + DAY_MS) % DAY_MS
+    let (year, month, day) = civil_from_days(days)
+    let out: str = if year < 0 { "-" } else { "" }
+    push_padded(mut out, if year < 0 { -year } else { year }, if year < 0 { 3 } else { 4 })
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push("T")
+    push_padded(mut out, rest / HOUR_MS, 2)
+    out.push(":")
+    push_padded(mut out, rest / 60_000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, rest / 1000 % 60, 2)
+    if rest % 1000 != 0 {
+        out.push(".")
+        push_padded(mut out, rest % 1000, 3)
+    }
+    out.push("Z")
+    out
+}
+
+priv fn push_padded(mut out: str, x: i64, width: u64) {
+    let s = "$x"
+    for _ in s.len()..std.num.max(width, s.len()) { out.push("0") }
+    out.push(s)
+}
+
+// Howard Hinnant's algorithms; days count from 1970-01-01.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let d = z - era * 146_097
+    let of_era = (d - d / 1460 + d / 36_524 - d / 146_096) / 365
+    let of_year = d - (365 * of_era + of_era / 4 - of_era / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = of_era + era * 400
+    (if month <= 2 { year + 1 } else { year }, month, of_year - (153 * m + 2) / 5 + 1)
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}

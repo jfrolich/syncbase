@@ -9,7 +9,7 @@ import { arg, Engine, rng, type Rng, same, utf8, W } from "./shared";
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const engines = [rust, blood];
 const seen: Record<string, number> = {};
-const count = (what: string, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
+const tally = (what: string, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
 let seed = 0;
 
 type Answer = Uint8Array | number;
@@ -49,9 +49,9 @@ function objects(r: Rng) {
     const [a, b] = engines.map((e) => [...e.objects].map(([k, v]) => `${k}=${sha(v)}`).sort().join()) as [string, string];
     same(`seed ${seed}: what the host holds`, a, b);
     // Rust and Blood agree; so must the host, which may be the one to compute an etag.
-    for (const v of data.values()) if (Buffer.from(x).includes(utf8(sha(v)))) count("content etags the host computes too");
+    for (const v of data.values()) if (Buffer.from(x).includes(utf8(sha(v)))) tally("content etags the host computes too");
   }
-  count(host ? "calls of a host store" : "calls of a memory store", n);
+  tally(host ? "calls of a host store" : "calls of a memory store", n);
 }
 
 function log(r: Rng) {
@@ -63,7 +63,7 @@ function log(r: Rng) {
     if (code === 0) next += BigInt(k + r.int(2));
   }
   if (typeof ask("log", 2, w.done()) === "number") throw new Error(`seed ${seed}: bad log program`);
-  count("log calls", n);
+  tally("log calls", n);
 }
 
 type Json = null | boolean | number | bigint | string | Json[] | { [k: string]: Json };
@@ -143,12 +143,12 @@ function manifests(r: Rng) {
   const f = shapes(r);
   for (const [op, make] of [[3, f.manifest], [4, f.v2]] as const) {
     let s = text(make());
-    if (r.next() < 0.6) { s = twist(s, r); count("unusual manifests"); }
+    if (r.next() < 0.6) { s = twist(s, r); tally("unusual manifests"); }
     // What a TypeScript host stores after reading it: large integers are rounded.
-    else if (r.next() < 0.3) { s = JSON.stringify(JSON.parse(s)); count("manifests through a TypeScript host"); }
+    else if (r.next() < 0.3) { s = JSON.stringify(JSON.parse(s)); tally("manifests through a TypeScript host"); }
     const x = ask(`manifest ${s}`, op, new W().bytes(utf8(s)).done());
-    if (typeof x === "number") { count("manifests refused"); continue; }
-    count("manifests");
+    if (typeof x === "number") { tally("manifests refused"); continue; }
+    tally("manifests");
     // Each reads its own (the same) output back to the same text, and so does a host if it keeps the numbers.
     same(`seed ${seed}: manifest again`, x, ask("manifest again", op, new W().bytes(x).done()));
     JSON.parse(Buffer.from(x).toString());
@@ -164,10 +164,74 @@ function manifests(r: Rng) {
     for (const g of gone) names.str(g);
     w.bytes(names.done()).u64(r.int(6));
   }
-  if (typeof ask("manifest program", 5, w.done()) !== "number") count("manifest changes", n);
+  if (typeof ask("manifest program", 5, w.done()) !== "number") tally("manifest changes", n);
 }
 
-const parts = { objects, log, manifests };
+const tagged = (r: Rng): Json => r.pick<() => Json>([
+  () => ({ t: "Null" }), () => ({ t: "Bool", v: r.next() < 0.5 }), () => ({ t: "I64", v: r.pick([0, -1, 7, 2n ** 63n - 1n, -(2n ** 63n), 2 ** 53]) }),
+  () => ({ t: "F64", v: r.pick([0, 1.5, -2.25e-7, 1e21, 5e-324, 1e16, 3, 2n ** 64n - 1n]) }), () => ({ t: "String", v: r.pick(["", "x", "é\n", "\u{1F600}"]) }),
+  () => ({ t: "Bytes", v: Array.from({ length: r.int(4) }, () => r.int(256)) }), () => ({ t: "Json", v: '{"a":1}' }),
+])();
+
+/** Queries as clients send them: `store` answers what was read, and whether it is valid. */
+function queries(r: Rng) {
+  const name = () => r.pick(["title", "status", "teamId", "_id", "_score", "é", "", "a\0b", "title", "status"]), list = <T>(n: number, f: () => T) => Array.from({ length: r.int(n) }, f);
+  const most = (x: { [k: string]: Json | undefined }) => Object.fromEntries(Object.entries(x).filter(([, v]) => v !== undefined)) as Json;
+  const maybe = <T>(f: () => T, p = 0.5) => (r.next() < p ? f() : r.next() < 0.3 ? null : undefined), some = <T>(f: () => T, p = 0.5) => (r.next() < p ? f() : undefined);
+  const filter = (d: number): Json => {
+    const type = r.pick(["all", "eq", "eq", "ne", "in", "notIn", "range", "range", "exists", "prefix", "text", ...(d < 6 ? ["and", "or", "not", "and"] : [])]), field = name(), v = () => tagged(r);
+    if (type === "and" || type === "or") return { type, clauses: list(4, () => filter(d + 1)) };
+    if (type === "not") return { clause: filter(d + 1), type };
+    if (type === "eq" || type === "ne") return { type, field, value: v() };
+    if (type === "in" || type === "notIn") return { type, field, values: list(6, v) };
+    if (type === "range") return most({ type, field, gt: maybe(v, 0.4), gte: maybe(v, 0.2), lt: maybe(v, 0.4), lte: maybe(v, 0.2) });
+    if (type === "text") return most({ type, field: maybe(name), query: "some wor", prefix: some(() => r.next() < 0.5) });
+    return type === "prefix" ? { type, field, prefix: "ab" } : type === "exists" ? { type, field } : { type, extra: [1] };
+  };
+  const sort = () => most({ field: name(), direction: some(() => r.pick(["asc", "desc"])), nulls: some(() => r.pick(["first", "last"])) });
+  const stats = (): Json => most({ fields: some(() => ({ title: { docs: 3, tokens: 2n ** 60n } })), df: some(() => ({ title: { b: 1, a: 2 }, "": {} })) });
+  const cursor = (): Json => most({ version: 1, model: "Issue", bindingHash: "h", sortValues: list(3, () => tagged(r)), lastId: "i", scoreStats: maybe(stats), partitionScoreStats: some(() => ({ p1: stats(), p0: stats() })) });
+  const count = () => r.pick([0, 1, 100, 1001, 100_001, 2 ** 32 - 1]);
+  const group = () => ({ name: name(), field: name(), ...r.pick<{ [k: string]: Json }>([{ form: "value" }, { form: "expand" }, { form: "bucket", bucket: r.pick(["hour", "day", "week", "month"]) }]) });
+  const measure = () => most({ name: name(), kind: r.pick(["countAll", "count", "sum", "avg", "min", "max"]), field: maybe(name, 0.8), elements: some(() => r.next() < 0.3) });
+  const spec = most({
+    model: r.pick(["Issue", "Issue", "Issue", ""]), distinctBy: maybe(name, 0.1), filter: maybe(() => filter(0), 0.8), sort: some(() => list(4, sort)), limit: maybe(count), offset: maybe(count),
+    after: maybe(cursor, 0.2), includeTotal: some(() => r.next() < 0.5), select: maybe(() => list(3, name)),
+    aggregate: maybe(() => most({ groups: some(() => list(4, group)), measures: list(5, measure), having: maybe(() => filter(1)), orderBy: some(() => list(3, sort)), limit: maybe(count) }), 0.3),
+  });
+  let s = text(spec);
+  if (r.next() < 0.3) s = s.replace(r.pick([/"t":"\w+"/g, /"type":"\w+"/g, /"v":[^,}]*/g, /"(asc|last|value|sum)"/g, /"field":/g, /null/g]), (m) => (r.next() < 0.5 ? m : r.pick(['"t":"I64"', '"t":"F64"', '"type":"all"', '"v":1', '"v":null', '"x"', '"Field":', "[]"])));
+  const x = ask(`query ${s}`, 6, new W().bytes(utf8(s)).done());
+  if (typeof x === "number") { tally("queries refused"); return; }
+  tally(["", "valid queries", "senseless queries", "queries over a limit"][x[x.length - 1]!]!);
+}
+
+function values(r: Rng) {
+  const two = (n: number) => String(n).padStart(2, "0");
+  const time = () => {
+    const y = r.pick(["1970", "2024", "2000", "1900", "0000", "9999", "+202", "-001", "20x4"]), date = `${y}-${two(r.int(14))}-${two(r.pick([0, 1, 28, 29, 30, 31, 32]))}`;
+    if (r.next() < 0.2) return date;
+    const s = `${date}${r.pick(["T", "T", "t", " ", "x"])}${two(r.int(25))}:${two(r.int(61))}:${two(r.int(61))}`;
+    const all = s + r.pick(["", "", ".", ".5", ".12", ".1239", ".999999999999999999999999"]) + r.pick(["", "Z", "z", "+02:00", "-14:00", "+14:01", "+-1:30", "+1:300", "Zz", "é"]);
+    return r.next() < 0.1 ? all.slice(0, r.int(all.length)) + r.pick(["é", "+", ""]) + all.slice(r.int(all.length)) : all;
+  };
+  const w = new W(), n = 1 + r.int(4), str = (s: string) => { w.u8(r.pick([4, 4, 4, 6])).str(s); };
+  w.u32(n);
+  for (let i = 0; i < n; i++) {
+    const k = r.int(6);
+    if (k < 2) str(time());
+    else if (k === 2) str(r.pick(["", "a\0b", "\0", "é".repeat(1022), "\u{1F600}".repeat(1023), "x".repeat(1024), "plain"]));
+    else if (k === 3) w.u8(5).bytes(new Uint8Array(r.pick([0, 3, 2046, 2047, 2048])));
+    else if (k === 4) w.u8(2).num(8, (d, a) => d.setBigInt64(a, r.pick([0n, -1n, 2n ** 53n + 1n, -(2n ** 63n), 2n ** 63n - 1n]), true));
+    else w.u8(3).num(8, (d, a) => d.setFloat64(a, r.pick([0, -0, 1.5, NaN, Infinity, -Infinity, 1e300, -1e300, 2 ** 63, 5e-324]), true));
+  }
+  w.str(r.pick(["", "a", "a\u{10FFFF}", "\uD7FF", "\u{10FFFF}\u{10FFFF}", "é".repeat(1023), "é".repeat(1024), "x".repeat(1023) + "y", "\x7f"]));
+  const ms = r.pick([0n, BigInt(r.int(2 ** 31)) * BigInt(r.int(2 ** 31)) - 2n ** 60n, BigInt(r.int(2 ** 31)) * 1000n, -(2n ** 63n) + BigInt(r.int(2 ** 31)), 2n ** 63n - 1n, -1n, -62167219200001n]);
+  if (typeof ask("canonical values", 7, w.num(8, (d, a) => d.setBigInt64(a, ms, true)).done()) === "number") throw new Error(`seed ${seed}: bad values`);
+  tally("canonical values", n);
+}
+
+const parts = { objects, log, manifests, queries, values };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 for (seed = first; seed < first + seeds; seed++) {

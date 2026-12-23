@@ -88,6 +88,15 @@ priv fn store_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) ne
         3 => w.push_bytes(syncbase.core.to_json(syncbase.core.Manifest.from_json(r.blob()?)?))
         4 => w.push_bytes(syncbase.core.to_json(syncbase.core.ManifestV2.from_json(r.blob()?)?))
         5 => manifest_program(mut r, mut w)?
+        6 => {
+            let q = syncbase.core.QuerySpec.from_json(r.blob()?)?
+            syncbase.core.write_blob(mut w, syncbase.core.to_json(q))
+            let limits = syncbase.core.QueryLimits { max_depth: 4, max_clauses: 12, max_membership_values: 3, max_sort_fields: 3, max_limit: 1000, max_aggregate_keys: 2, max_aggregate_measures: 3, max_aggregate_groups: 100 }
+            for strict in [false, true] {
+                try { q.validate(if strict { limits.clone() } else { syncbase.core.QueryLimits {} })?; w.push_byte(1) } catch { syncbase.core.QueryError.Invalid => w.push_byte(2), syncbase.core.QueryError.Limit => w.push_byte(3) }
+            }
+        }
+        7 => canonical(mut r, mut w)?
         _ => fail syncbase.core.StoreError.Invalid
     }
 }
@@ -95,6 +104,43 @@ priv fn store_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) ne
 priv fn segments_of(data: [u8]) -> Vec<syncbase.core.SegmentMeta> fails { syncbase.core.Error } {
     let p = syncbase.core.json_pull(data)
     syncbase.core.json_segment_metas(mut p) catch { _ => fail .Corrupt }
+}
+
+priv fn put_opt(mut w: std.bytes.Bytes, s: Option<str>) {
+    w.push_byte(if s.is_some() { 1 } else { 0 })
+    if s is .Some(x) { put_str(mut w, x) }
+}
+
+priv fn put_time(mut w: std.bytes.Bytes, ms: Option<i64>) {
+    w.push_byte(if ms.is_some() { 1 } else { 0 })
+    w.push_u64_le((ms ?? 0).to_u64())
+}
+
+/// What a query does with values, strings and times.
+priv fn canonical(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let values: Vec<syncbase.core.Value> = []
+    let n = r.word()?
+    for _ in 0..n {
+        let v = r.value()?
+        put_opt(mut w, syncbase.core.encode_canonical_value(v))
+        w.push_u64_le((v.as_f64() ?? -1.5).to_bits())
+        put_time(mut w, v.as_timestamp_ms())
+        values.push(v)
+        if syncbase.core.compound_ordered_prefix(values) is .Some(range) {
+            put_str(mut w, range.0)
+            put_str(mut w, range.1)
+        } else { w.push_byte(0) }
+    }
+    let (min, max, inclusive) = syncbase.core.ordered_prefix_range(r.text()?)
+    put_str(mut w, min)
+    put_str(mut w, max)
+    w.push_byte(if inclusive { 1 } else { 0 })
+    let ms = r.long()?.to_i64()
+    put_str(mut w, syncbase.core.format_iso8601_utc_ms(ms))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Hour))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Day))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Week))
+    put_time(mut w, syncbase.core.date_trunc_utc_ms(ms, .Month))
 }
 
 /// Flushes and compactions of a manifest, then what a reader asks of it.

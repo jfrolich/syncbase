@@ -4,6 +4,11 @@
 use serde::de::DeserializeOwned;
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::manifest::{Manifest, ManifestV2, SegmentMeta};
+use syncbase_core::query::canonical::{
+    compound_ordered_prefix, date_trunc_utc_ms, encode_canonical_value, format_iso8601_utc_ms, ordered_prefix_range, value_as_f64, value_as_timestamp_ms,
+};
+use syncbase_core::query::{QueryLimits, QuerySpec, TimeBucket};
+use syncbase_core::Value;
 use syncbase_core::{
     CommittedEvent, ConditionalGetResult, Error, MemoryObjectStore, MemoryWalStore, MutationOp, ObjectStore, PutCondition, Result, WalStore,
 };
@@ -101,12 +106,68 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
             Ok(())
         }
         5 => manifest_program(r, w),
+        6 => {
+            let q: QuerySpec = json(r)?;
+            w.write_bytes(&serde_json::to_vec(&q).unwrap());
+            let strict = QueryLimits {
+                max_depth: 4, max_clauses: 12, max_membership_values: 3, max_sort_fields: 3, max_limit: 1000,
+                max_aggregate_keys: 2, max_aggregate_measures: 3, max_aggregate_groups: 100, ..QueryLimits::default()
+            };
+            for limits in [QueryLimits::default(), strict] {
+                w.write_u8(match q.validate(&limits) { Ok(()) => 1, Err(Error::InvalidQuery(_)) => 2, Err(_) => 3 });
+            }
+            Ok(())
+        }
+        7 => canonical(r, w),
         _ => Err(Error::Validation("op".into())),
     }
 }
 
 fn json<T: DeserializeOwned>(r: &mut BinReader<'_>) -> Result<T> {
     serde_json::from_slice(&r.read_bytes()?).map_err(|e| Error::Serialization(e.to_string()))
+}
+
+fn put_opt(w: &mut BinWriter, s: Option<String>) {
+    w.write_bool(s.is_some());
+    if let Some(s) = s { w.write_str(&s) }
+}
+
+fn put_time(w: &mut BinWriter, ms: Option<i64>) {
+    w.write_bool(ms.is_some());
+    w.write_i64(ms.unwrap_or(0));
+}
+
+/// Rust traps on a character across the end of the day or the second.
+fn time_of(v: &Value) -> Option<i64> {
+    if let Value::String(s) = v {
+        if [10, 19].iter().any(|&i| i < s.len() && !s.is_char_boundary(i)) { return None }
+    }
+    value_as_timestamp_ms(v)
+}
+
+fn canonical(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let values = (0..r.read_u32()?).map(|_| Value::decode(r)).collect::<Result<Vec<_>>>()?;
+    for (i, v) in values.iter().enumerate() {
+        put_opt(w, encode_canonical_value(v));
+        w.write_f64(value_as_f64(v).unwrap_or(-1.5));
+        put_time(w, time_of(v));
+        match compound_ordered_prefix(&values[..=i].iter().collect::<Vec<_>>()) {
+            Some((lo, hi)) => { w.write_str(&lo); w.write_str(&hi) }
+            None => w.write_u8(0),
+        }
+    }
+    let (min, max, inclusive) = ordered_prefix_range(&r.read_str()?);
+    w.write_str(&min);
+    w.write_str(&max);
+    w.write_bool(inclusive);
+    let ms = r.read_i64()?;
+    w.write_str(&format_iso8601_utc_ms(ms));
+    for bucket in [TimeBucket::Hour, TimeBucket::Day, TimeBucket::Week, TimeBucket::Month] {
+        // Near the least time Rust wraps around to a later one.
+        let t = date_trunc_utc_ms(ms, bucket);
+        put_time(w, (t <= ms).then_some(t));
+    }
+    Ok(())
 }
 
 fn manifest_program(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
