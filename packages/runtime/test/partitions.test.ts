@@ -340,3 +340,22 @@ test("saved writes keep their partition, and one the host refuses is reported on
     warn.mockRestore();
   }
 });
+
+test("an app's schema migration leaves rows in their partition", async () => {
+  const ws = await workspace(byTeam);
+  await ws.write("team:b", task("held", "b", "held"));
+  const before = ws.open();
+  await before.store.connect();
+  await before.settled();
+  await before.host.opfsHost!.flushL0();
+  before.close();
+  const after = ws.open([vote], { schemaVersion: 2, migrations: [{ fromVersion: 1, toVersion: 2,
+    up: row => ({ ...row, partition: undefined }) }] });
+  await after.store.connect();
+  const held = await after.store.load(Task, "held");
+  held!.title = "edited";
+  await held!.save();
+  await after.settled();
+  expect(await ws.stored("team:b", "held")).toMatchObject({ title: "edited" });
+  after.close();
+});

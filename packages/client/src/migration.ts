@@ -239,8 +239,10 @@ export class MigrationRegistry {
           }
           const res = up(item.row, item.key);
           if (res === null) continue;
-          if ("key" in res && "row" in res) out.push({ key: res.key, row: res.row });
-          else out.push({ key: item.key, row: res });
+          const next = "key" in res && "row" in res ? { key: res.key, row: res.row } : { key: item.key, row: res };
+          // The row stays in its partition, which a migration need not know about.
+          if (item.row.partition !== undefined && next.row.partition === undefined) next.row = { ...next.row, partition: item.row.partition };
+          out.push(next);
         }
         nextRows = out;
       }
