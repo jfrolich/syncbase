@@ -58,3 +58,19 @@ test "a new directory is synced in the one that holds it, up to one that was the
     } } }
     assert parent("/a/b//") == "/a" && parent("a") == "." && parent("/a") == "/"
 }
+test "whichever write of an append to the JSONL log fails, none of it stays" {
+    let text = "{\"seq\":1,\"clientEventId\":null,\"op\":{\"op\":\"delete\",\"model\":\"m\",\"id\":\"a\",\"sync_groups\":null}}"
+    let failed: u64 = 0
+    for at in 1..8 { for short in [true,false] { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        provide { FsWalStore(open("/w")?) } {
+            std.sim.Disk.faults(if short { std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: at } } else { std.sim.SimFsFaults { eio_at: at, space: 0 } })
+            let next: u64 = 1
+            for _ in 0..3 {
+                let two = [syncbase.core.WalRecord { seq: n, event: syncbase.core.copy_bytes(std.text.replace(text,"\"seq\":1","\"seq\":$n")) } for n in next..next+2]
+                match (try syncbase.core.WalStore.append(two)) { .Ok(_) => next += 2, .Err(_) => failed += 1 }
+            }
+            assert [r.seq for r in syncbase.core.WalStore.read_from(0)?] == [n for n in 1..next]
+        }
+    } } } }
+    assert failed > 2
+}

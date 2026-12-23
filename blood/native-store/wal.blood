@@ -76,12 +76,16 @@ pub layer FsWalStore(root: str): syncbase.core.WalStore needs { std.sys.Fs } {
         let guard = exclusive(root)?
         defer std.sys.Fs.close_quiet(move guard)
         let path = "$root/wal.jsonl"
-        let exists = std.sys.Fs.exists(path) catch { _ => fail .Storage }
         let fd = std.sys.Fs.open(path, .Append) catch { _ => fail .Storage }
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, bytes) catch { _ => fail .Storage }
-        std.sys.Fs.sync(fd, .Stable) catch { _ => fail .Storage }
-        if !exists { sync_dir(root)? }
+        let end = std.sys.Fs.size(fd) catch { _ => fail .Storage }
+        // An empty one may be new, or its maker may have failed to sync its name.
+        if end == 0 { sync_dir(root)? }
+        try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, .Stable)? } catch { _ => {
+            // The caller may append these again: leave neither whole records nor a torn one.
+            std.sys.Fs.truncate(fd, end) catch { _ => fail .Storage }
+            fail .Storage
+        } }
     }
     fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } {
         let guard = exclusive(root)?
