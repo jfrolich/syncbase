@@ -272,6 +272,108 @@ def reads(exe, directory):
     return results
 
 
+def wire(exe, directory):
+    section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn http_contract_in_json_and_sbw1')[1]
+    def fixture(name):
+        return re.search(r'let '+name+r' = br#"(.*?)"#;',section,re.S)[1].encode()
+
+    def binary(json_bytes):
+        probe = Path(rust).with_name('syncbase-server-probe')
+        return subprocess.check_output([probe,'bin',directory,json_bytes,'1'])
+
+    responses = []
+    with running(exe,directory) as (_,port):
+        c = http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+        def post(route, body, sbw=False, status=200):
+            mime = 'application/x-syncbase-bin' if sbw else 'application/json'
+            headers = {'x-user':'u','x-groups':'a,b','accept':mime,'content-type':mime}
+            c.request('POST','/sync/'+route,binary(body) if sbw else body,headers)
+            r = c.getresponse()
+            raw = r.read()
+            assert r.status == status, raw
+            responses.append(raw)
+            return raw
+
+        b = json.loads(post('mutate',fixture('body')))
+        assert b['headSeq'] == 2 and len(b['events']) == 2 and b['rejected'][0]['clientEventId'] == 'c3'
+        for route, body in [('query',fixture('spec')),('aggregate',fixture('narrowed')),('delta',b'{"lastSeq":0,"limit":1}')]:
+            raw = post(route,body)
+            # Round-trip SBW1, not JSON: reparsing the JSON score with
+            # serde_json can change its low bit. Compare both raw formats
+            # across the servers separately below.
+            frame = post(route,body,True)
+            path = directory.parent/'frame'
+            path.write_bytes(frame)
+            assert subprocess.check_output([Path(rust).with_name('syncbase-server-probe'),'wire',path,'','1']) == frame
+            if route == 'query':
+                q = json.loads(raw)
+                assert q['total'] == 2 and q['hasNext'] and q['hits'][0]['id'] == 'i2' and q['nextCursor']
+        assert b'requires spec.aggregate' in post('aggregate',b'{"spec":{"model":"Issue"}}',status=400)
+        post('query',b'{"model":"Nope"}',status=400)
+        c.close()
+    return responses
+
+
+def segments(exe, other, directory):
+    section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn flush_and_compaction_read_segments_and_tail_together')[1].split('ws.close();')[0]
+    patch, delete, *specs = [json.loads(raw) for raw in re.findall(r'r#"(\{.*?\})"#',section)]
+    def check(port):
+        results = [call(port,'query',spec) for spec in specs]
+        assert results[0]['total'] == 250
+        expected = [f'r{i:03}' for i in range(250) if i%7 == 3 and i not in (10,11)]
+        assert [[h['id'] for h in r['hits']] for r in results[1:]] == [
+            ['r010','r999'],['r010','r999'],expected,['r999','r249','r248']]
+        counts['segment_reads'] += len(results)
+
+    def issue(i):
+        group = 'a' if i%2 == 0 else 'b'
+        fields = dict(teamId=group,status='open',priority=i,title=f'word{i%7} common')
+        return dict(clientEventId=f'c{i}',op=dict(op='put',model='Issue',id=f'r{i:03}',fields=fields,syncGroups=[group]))
+
+    with running(exe,directory,'--flush-rows','40','--compact-l0','3') as (p,port):
+        def describe():
+            p.stdin.write(b'describe\n')
+            p.stdin.flush()
+            assert select.select([p.stdout],[],[],5)[0]
+            return p.stdout.readline()
+
+        for batch in range(10):
+            ops = [issue(i) for i in range(batch*25,batch*25+25)]
+            assert not call(port,'mutate',dict(mutations=ops))['rejected']
+            assert call(port,'/_admin/settle')['result'] == 'ok'
+        assert b'L1' in describe()
+        new = issue(999)
+        new['clientEventId'] = 'u3'
+        new['op'].update(syncGroups=['a'],fields=dict(teamId='a',status='done',priority=999,title='fresh'))
+        ops = [dict(clientEventId='u1',op=patch),dict(clientEventId='u2',op=delete),new]
+        assert not call(port,'mutate',dict(mutations=ops))['rejected']
+        check(port)
+        assert call(port,'/_admin/flush')['result'] == 'ok'
+        assert b'0 unflushed rows' in describe()
+        check(port)
+    with running(other,directory) as (_,port):
+        check(port)
+
+
+def retries(exe, directory):
+    with running(exe, directory,'--max-group-mutations','4') as (_,port):
+        def issue(n):
+            i = n%64
+            group = 'b' if i%2 else 'a'
+            fields = dict(teamId=group,status='open',priority=i,title='t')
+            op = dict(op='put',model='Issue',id=f'r{i:02}',fields=fields,syncGroups=[group])
+            return call(port,'mutate',dict(mutations=[dict(clientEventId=f'c{i}',op=op)]))
+
+        with concurrent.futures.ThreadPoolExecutor(32) as pool:
+            responses = list(pool.map(issue,range(128)))
+        assert not any(r['rejected'] for r in responses)
+        assert sum(len(r.get('ackedClientEventIds',[])) for r in responses) == 64
+        assert sorted(e['seq'] for r in responses for e in r['events']) == list(range(1,65))
+        assert call(port,'query',dict(model='Issue',limit=1,includeTotal=True))['total'] == 64
+        assert [e['seq'] for e in call(port,'delta')['events']] == list(range(1,65))
+        counts['retry'] += 64
+
+
 def live(exe, directory):
     with running(exe, directory) as (_, port):
         with peer(port, 'a', 'a,b') as (send, sender), peer(port, 'b', 'a') as (reply, receiver):
@@ -458,7 +560,12 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
     for i, (a,b) in enumerate(zip(reads(blood,root/'read-b'), reads(rust,root/'read-r'), strict=True)):
         assert a == b, (i,a,b)
         counts['read'] += 1
+    for i, (a,b) in enumerate(zip(wire(blood,root/'wire-b'), wire(rust,root/'wire-r'), strict=True)):
+        assert a == b, (i,a,b)
+        counts['wire'] += 1
     for name, exe in [('blood',blood), ('rust',rust)]:
+        segments(exe, rust if exe == blood else blood, root/('segments-'+name))
+        retries(exe, root/('retry-'+name))
         authentication(exe, root/('auth-'+name))
         torn(rust if exe == blood else blood, exe, root/('torn-'+name))
         live(exe, root/('live-'+name))

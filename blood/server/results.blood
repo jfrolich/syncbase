@@ -93,13 +93,25 @@ pub fn row_state(row: syncbase.core.RowState) -> syncbase.core.WireValue fails {
         ("recreatedSeq",seq(row.recreated)),("syncGroupsSeq",seq(row.groups_seq)),("syncGroups",names(row.groups)),("updatedSeq",seq(row.updated))])
 }
 
+// Rust passes score statistics through serde_json::Value, whose object
+// keys are ordered even when the struct declares fields before df.
+priv fn ordered_stats(move v: syncbase.core.WireValue) -> syncbase.core.WireValue {
+    let .Object(entries) = move v else { return .Null }
+    entries.sort_by_key { pair => pair.0.clone() }
+    .Object(move entries)
+}
 pub fn cursor_js(c: syncbase.core.QueryCursor) -> syncbase.core.WireValue fails { syncbase.core.Error } {
     let items: Vec<syncbase.core.WireValue> = []
     for v in c.sort_values { items.push(js_of(v)) }
     let out: Vec<(str,syncbase.core.WireValue)> = [("version",seq(c.version.to_u64())),("model",.String(c.model.clone())),
         ("bindingHash",.String(c.binding_hash.clone())),("sortValues",.Array(items)),("lastId",.String(c.last_id.clone()))]
-    if c.score_stats is .Some(s) { out.push(("scoreStats",parse_json(syncbase.core.to_json(s).view_of())?)) }
-    if !c.partition_score_stats.is_empty() { out.push(("partitionScoreStats",parse_json(syncbase.core.to_json(c.partition_score_stats).view_of())?)) }
+    if c.score_stats is .Some(s) { out.push(("scoreStats",ordered_stats(parse_json(syncbase.core.to_json(s).view_of())?))) }
+    if !c.partition_score_stats.is_empty() {
+        let .Object(parts) = parse_json(syncbase.core.to_json(c.partition_score_stats).view_of())? else { fail .Corrupt }
+        let stats: Vec<(str,syncbase.core.WireValue)> = []
+        for pair in move parts { stats.push((pair.0,ordered_stats(move pair.1))) }
+        out.push(("partitionScoreStats",.Object(move stats)))
+    }
     .Object(move out)
 }
 
