@@ -1,0 +1,86 @@
+/// BM25, bit for bit as Rust computes it in `query/index_exec/score.rs`: clients and servers
+/// page by score, so an engine must not disagree with another in the last bit. Only `+ - * /`
+/// are used, in the order written here.
+namespace syncbase.core
+
+const BM25_K1: f64 = 1.2
+const BM25_B: f64 = 0.75
+
+pub fn ScoreStats.field(s: ScoreStats, field: str) -> FieldStats { s.fields.get_cloned(field) ?? FieldStats {} }
+
+/// The documents that have `token` in `field`.
+pub fn ScoreStats.df_of(s: ScoreStats, field: str, token: str) -> u64 {
+    let .Some(tokens) = s.df.get_view(field) else { return 0 }
+    tokens.get_cloned(token) ?? 0
+}
+
+/// A field length as the index keeps it.
+pub fn quantized_len(len: u32) -> u32 { decode_field_len(encode_field_len(len)) }
+
+pub fn idf(df: u64, docs: u64) -> f64 {
+    let n = docs.to_f64()
+    let d = std.num.min(df, docs).to_f64()
+    det_ln(1.0 + (n - d + 0.5) / (d + 0.5))
+}
+
+pub fn avg_len(s: FieldStats) -> f64 { if s.docs == 0 { 1.0 } else { s.tokens.to_f64() / s.docs.to_f64() } }
+
+/// What a term that is `tf` times in a field of `len` tokens adds to the score. `len` is
+/// quantized.
+@inline(always)
+pub fn term_score(tf: u32, len: u32, idf: f64, avg_len: f64) -> f64 {
+    let t = tf.to_f64()
+    let norm = BM25_K1 * ((1.0 - BM25_B) + BM25_B * (len.to_f64() / avg_len))
+    idf * ((t * (BM25_K1 + 1.0)) / (t + norm))
+}
+
+const LN2_HI: f64 = 6.93147180369123816490e-01
+const LN2_LO: f64 = 1.90821492927058770002e-10
+const TWO54: f64 = 18014398509481984.0
+const LG1: f64 = 6.666666666666735130e-01
+const LG2: f64 = 3.999999999940941908e-01
+const LG3: f64 = 2.857142874366239149e-01
+const LG4: f64 = 2.222219843214978396e-01
+const LG5: f64 = 1.818357216161805012e-01
+const LG6: f64 = 1.531383769920937332e-01
+const LG7: f64 = 1.479819860511658591e-01
+
+/// The natural logarithm as fdlibm computes it (`__ieee754_log`). `log` of a platform or of a
+/// JavaScript engine can differ in the last bit.
+pub fn det_ln(v: f64) -> f64 {
+    let x = v
+    let low: u64 = 0xffff_ffff
+    let hx = (x.to_bits() >> 32).to_u32().to_i32()
+    let k: i32 = 0
+    if hx < 0x0010_0000 {
+        if x == 0.0 { return -std.f64.INFINITY }
+        if hx < 0 { return std.f64.NAN }
+        k = -54
+        x *= TWO54
+        hx = (x.to_bits() >> 32).to_u32().to_i32()
+    }
+    if hx >= 0x7ff0_0000 { return x + x }
+    k += (hx >> 20) - 1023
+    hx &= 0x000f_ffff
+    let i = (hx + 0x95f64) & 0x0010_0000
+    x = std.f64.from_bits(((hx | (i ^ 0x3ff0_0000)).to_u64() << 32) | (x.to_bits() & low))
+    k += i >> 20
+    let f = x - 1.0
+    let dk = k.to_f64()
+    if (0x000f_ffff & (2 + hx)) < 3 {
+        if f == 0.0 { return if k == 0 { 0.0 } else { dk * LN2_HI + dk * LN2_LO } }
+        let r = f * f * (0.5 - 0.33333333333333333 * f)
+        return if k == 0 { f - r } else { dk * LN2_HI - ((r - dk * LN2_LO) - f) }
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (LG2 + w * (LG4 + w * LG6))
+    let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
+    let r = t2 + t1
+    if ((hx - 0x6147a) | (0x6b851 - hx)) > 0 {
+        let hfsq = 0.5 * f * f
+        return if k == 0 { f - (hfsq - s * (hfsq + r)) } else { dk * LN2_HI - ((hfsq - (s * (hfsq + r) + dk * LN2_LO)) - f) }
+    }
+    if k == 0 { f - s * (f - r) } else { dk * LN2_HI - ((s * (f - r) - dk * LN2_LO) - f) }
+}
