@@ -572,6 +572,15 @@ pub fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {
     0
 }
 
+/// The runs of the text that `get_text` joins.
+pub fn YrsDocument.each_text(d: YrsDocument, field: str, f: |[u8]|) {
+    let i = d.first(field, Id {})
+    while i != 0 {
+        if d.items[i].block.kind == 4 { f(d.items[i].block.data) }
+        i = d.items[i].next
+    }
+}
+
 pub fn YrsDocument.get_text(d: YrsDocument, field: str) -> str {
     let i = d.first(field, Id {})
     let w = std.bytes.Bytes.new()

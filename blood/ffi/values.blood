@@ -15,6 +15,8 @@ enum Answer {
     MaybeText(Option<str>),
     MaybeJson(Option<std.bytes.Bytes>),
     Blob(Vec<u8>),
+    /// A buffer that is ready to be sent.
+    Ready(RustBuffer),
     Names(Vec<str>),
 }
 
@@ -57,8 +59,13 @@ fn send_buffer(mut out: [u64], head: [u8], body: [u8]) needs { C, std.Unsafe } {
     let b = room(head.len() + body.len())
     if head.len() > 0 { let _ = C.copy_in(b.data, head) }
     if body.len() > 0 { let _ = C.copy_in(std.ffi.MutPtr.from_raw<u8>(b.data.raw() + head.len()), body) }
+    b.len = head.len() + body.len()
+    put_buffer(mut out, b)
+}
+
+priv fn put_buffer(mut out: [u64], b: RustBuffer) {
     out[2] = b.capacity
-    out[3] = head.len() + body.len()
+    out[3] = b.len
     out[4] = b.data.raw()
 }
 
@@ -76,6 +83,7 @@ fn Answer.send(x: Answer, mut out: [u64]) needs { C, std.Unsafe } {
         .Text(s) => send_buffer(mut out, [], s)
         .Json(b) => send_buffer(mut out, [], b)
         .Blob(b) => send_buffer(mut out, sized(false, b.len()), b)
+        .Ready(b) => put_buffer(mut out, b)
         .MaybeText(m) => { if m is .Some(s) { send_buffer(mut out, sized(true, s.len()), s) } else { send_buffer(mut out, [], [0]) } }
         .MaybeJson(m) => { if m is .Some(b) { send_buffer(mut out, sized(true, b.len()), b) } else { send_buffer(mut out, [], [0]) } }
         .Names(names) => {
