@@ -7,6 +7,8 @@ export interface MockS3Quirks {
   ignoreIfNoneMatch?: boolean;
   /** A PUT with `If-Match` succeeds whatever the stored etag. */
   ignoreIfMatch?: boolean;
+  /** A DELETE with `If-Match` removes the object whatever its etag. */
+  ignoreIfMatchOnDelete?: boolean;
   /** A GET with `Range` answers 200 with the whole object. */
   ignoreRange?: boolean;
 }
@@ -16,8 +18,8 @@ const xmlEscape = (s: string) =>
 
 /**
  * In-process S3 endpoint with the conditional-request behavior of AWS S3:
- * `If-None-Match: *` and `If-Match` on PUT (412), `If-None-Match` on GET
- * (304), `Content-Range` on range reads, and ListObjectsV2 with `prefix`,
+ * `If-None-Match: *` and `If-Match` on PUT (412), `If-Match` on DELETE (412),
+ * `If-None-Match` on GET (304), `Content-Range` on range reads, and ListObjectsV2 with `prefix`,
  * `start-after` and `max-keys`. Every request is recorded in `requests`, and
  * one without an AWS SigV4 `Authorization` header is refused.
  *
@@ -91,6 +93,10 @@ export function startMockS3(bucket: string, initialQuirks: MockS3Quirks = {}) {
       }
 
       if (req.method === "DELETE") {
+        const ifMatch = quirks.ignoreIfMatchOnDelete ? undefined : headers["if-match"]?.replace(/"/g, "");
+        if (ifMatch !== undefined && !(await mem.deleteIfMatch(key, ifMatch))) {
+          return new Response("<Error/>", { status: (await mem.head(key)) ? 412 : 404 });
+        }
         await mem.delete(key);
         return new Response(null, { status: 204 });
       }

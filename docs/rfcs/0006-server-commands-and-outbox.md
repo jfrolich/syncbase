@@ -392,7 +392,7 @@ else await ctx.storage.deleteAlarm();
   - *Write-ahead invariant:* Before any transaction commits work requiring an earlier wake than the source's currently durable `_sb_work/` marker, the owner must durably install/advance the marker with `{ epoch, rev, nextWakeAt }` (where `rev` is a monotonic nonce preventing identical-content ETags) via conditional `ObjectStoreLike` writes (`If-None-Match` / `If-Match`).
   - *Serialized transitions & fencing:* Marker writes serialize per owner and retain the last successful ETag; an ETag conflict treats the owner as fenced (never blindly refreshing and overwriting a replacement owner's marker).
   - *Safe idle transition:* An owner may write `{ epoch, rev, idle: true }` (or delete via GC after grace) only under `inFlightAdmissions === 0` after confirming zero nonterminal due/future work.
-  - *Bounded scan cost:* Encode the coarse wake bucket or clean up idle markers after a short GC grace period (checking ETag before delete so a reactivated marker is never deleted) so `reconcileWork()` does not accumulate unbounded GETs per historical source. Isolate per-marker errors during sweep.
+  - *Bounded scan cost:* Encode the coarse wake bucket or clean up idle markers after a short GC grace period (a conditional delete, so a reactivated marker is never deleted; on a store that ignores `If-Match` on DELETE, which the S3 client checks once, the marker stays) so `reconcileWork()` does not accumulate unbounded GETs per historical source. Isolate per-marker errors during sweep.
 
 ### 4.4 `destroyScope()` and operator APIs
 

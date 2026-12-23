@@ -1349,6 +1349,8 @@ The bucket must implement, and actually enforce:
 
 Some S3-compatible stores accept the conditional headers and silently ignore them. On such a store two replicas both win an ownership claim and one manifest swap overwrites another, with no error anywhere, so acknowledged writes are lost.
 
+`If-Match` on `DELETE` is optional. The cluster uses it to remove the `_sb_work/` markers of sources without outbox work. On a store that ignores it, the markers stay: one small object for each source that ever had a job.
+
 | Use | Stores |
 | --- | --- |
 | Production | **AWS S3**, **Cloudflare R2**, **Tigris**: managed stores that document conditional writes. |
