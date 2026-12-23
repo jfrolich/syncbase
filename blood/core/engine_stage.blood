@@ -2,11 +2,11 @@ namespace syncbase.core
 
 // One event can expand into writes to several keys. Keep its changes
 // separate until every command, read and primitive has succeeded.
-priv struct StagedRows {
+pub struct StagedRows {
     rows: std.BTreeMap<RowKey,RowState> = std.BTreeMap.new<RowKey,RowState>()
     bases: std.BTreeMap<RowKey,Option<(RowState,u64)>> = std.BTreeMap.new<RowKey,Option<(RowState,u64)>>()
 }
-priv struct ResolvedRow { row: Option<RowState>, flushed: bool = false, doc: Option<u64> = .None }
+pub struct ResolvedRow { row: Option<RowState>, flushed: bool = false, doc: Option<u64> = .None }
 priv fn ResolvedRow.indexed_base(x: ResolvedRow) -> Option<(RowState,u64)> {
     if x.doc is .Some(id) && x.row is .Some(r) && r.visible() { return .Some((r.clone(),id)) }
     .None
@@ -56,4 +56,28 @@ priv fn StagedRows.stage(mut staged: StagedRows, ev: CommittedEvent, commands: C
         staged.rows.insert(move pair.0,move pair.1)
     }
     while local.bases.pop_first() is .Some(pair) { staged.bases.insert(move pair.0,move pair.1) }
+}
+
+pub struct StagedBatch {
+    changes: StagedRows = StagedRows {}
+    head: u64
+    settled: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    log: Vec<WalRecord> = []
+}
+
+// Even a duplicate event acknowledges the client IDs it carries. Advance
+// the watermark as each event is staged, not just at the end of the batch.
+pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, commands: CommandRegistry,
+    lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost } fails { Error } {
+    let out = StagedBatch { head: manifest.head_seq }
+    for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
+    for event in batch.events {
+        for id in move event.confirmed_client_ids() { let _ = out.settled.insert(move id) }
+        if event.seq <= out.head { continue }
+        out.changes.stage(event,commands,manifest.replica,lookup)?
+        out.head = event.seq
+        if !unlogged { out.log.push(logged_event(event)) }
+    }
+    out.head = std.num.max(out.head,batch.head_seq)
+    out
 }

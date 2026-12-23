@@ -32,7 +32,7 @@ fn put_json<T: Serialize>(w: &mut BinWriter, x: &T) {
     w.write_bytes(&serde_json::to_vec(x).unwrap());
 }
 
-fn read_schema(r: &mut BinReader<'_>) -> Result<SchemaDescriptor> {
+pub(crate) fn read_schema(r: &mut BinReader<'_>) -> Result<SchemaDescriptor> {
     let mut s = SchemaDescriptor::new();
     for _ in 0..r.read_u32()? {
         let name = r.read_str()?;

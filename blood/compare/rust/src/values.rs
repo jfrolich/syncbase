@@ -4,7 +4,7 @@ use syncbase_core::mutation::*;
 use syncbase_core::schema::*;
 use syncbase_core::{query::compare_values, RowsFrameCursor, Value};
 
-struct Append;
+pub(crate) struct Append;
 impl CommandHandler for Append {
     fn execute(
         &self,

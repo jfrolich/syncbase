@@ -14,6 +14,7 @@ priv fn engine_call(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbas
         return
     }
     let r = syncbase.core.Input.new(data)
+    if op == 3 { provide { Commands } { staged_batches(mut r,mut w)? }; return }
     let n = r.byte()?.to_u64()
     let b = if r.flag()? { syncbase.core.StepBudget.timed(n) } else { syncbase.core.StepBudget.units(n) }
     let calls = std.hot.box_new<u64>(0)
