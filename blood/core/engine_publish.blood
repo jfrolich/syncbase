@@ -51,11 +51,22 @@ priv fn step_flush(mut e: SyncbaseEngine, mut j: FlushJob, mut budget: StepBudge
         j.phase = .Lists
     }
     if j.phase == .Lists {
-        if !j.planned && j.index_footer.take() is .Some(footer) {
-            e.caches.footers.index.insert(index_object_key(j.index_id),move footer)
-            j.planned = true
-            if !budget.check() { return .None }
+        if j.index_file is .Some(meta) && j.index_footer is .Some(footer) {
+            if !j.planned {
+                if !j.warm_specs.is_empty() {
+                    let planned = e.manifest.clone()
+                    if IndexRun.new(0,[meta.clone()]) is .Some(run) { planned.index.runs.push(move run) }
+                    j.lists = ListWarm.plan(e.schema,planned,meta,footer,j.warm_specs,e.caches)
+                }
+                j.planned = true
+                if !budget.check() { return .None }
+            }
+            while (try j.lists.pop()) is .Ok(w) {
+                if w.step(meta,footer,e.transformer,mut e.caches)? { j.lists.push(move w) }
+                if !budget.check() { return .None }
+            }
         }
+        if j.index_footer.take() is .Some(footer) { e.caches.footers.index.insert(index_object_key(j.index_id),move footer) }
         j.phase = .Publish
     }
     if !budget.alone() { return .None }
