@@ -1,0 +1,162 @@
+namespace syncbase.server
+
+priv struct Previous { groups: Vec<str> = [], deleted: bool = false, exists: bool = false, hashes: Vec<u32> = [] }
+priv struct Plan { groups: EventGroups, hashes: Vec<u32>, materialize: bool, request: u64 }
+struct Commit { user: User, mutations: Vec<Mutation> }
+struct Applied { answers: Vec<Batch>, publication: Published }
+
+priv fn indexed(mut hashes: Vec<u32>, model: str, field: str, v: syncbase.core.Value) {
+    let text = match v {
+        .Null => return
+        .String(s) | .Json(s) => s.clone()
+        .I64(n) => "$n"
+        .Bool(b) => if b { "true" } else { "false" }
+        .F64(n) => syncbase.core.float_text(n,false)
+        .Bytes(b) => { let parts: Vec<str> = []; for x in b { parts.push("$x") }; std.text.join(parts,",") }
+    }
+    let h = syncbase.core.subscription_hash(model,field,text)
+    if !hashes.contains(h) { hashes.push(h) }
+}
+priv fn op_hashes(mut hashes: Vec<u32>, model: syncbase.core.ModelSchema, op: syncbase.core.MutationOp) {
+    match op.action {
+        .Batch(ops) => for child in ops { op_hashes(mut hashes,model,child) }
+        .Put(fields) | .Patch(fields) => for f in model.fields {
+            if f.indexed { for (k,v) in fields { if k == f.name { indexed(mut hashes,op.key.model,k,v); break } } }
+        }
+        _ => {}
+    }
+}
+priv fn previous(model: syncbase.core.ModelSchema, k: syncbase.core.RowKey, row: Option<syncbase.core.RowState>) -> Previous fails { syncbase.core.Error } {
+    let prev = Previous { hashes: [syncbase.core.subscription_hash(k.model,"*",""),syncbase.core.subscription_hash(k.model,"id",k.id)] }
+    if row is .Some(r) {
+        prev.exists = true
+        prev.deleted = r.is_deleted()
+        prev.groups = r.groups.clone()
+        if !prev.deleted {
+            for f in model.fields { if f.indexed && r.scalar_field(f.name)? is .Some(v) { indexed(mut prev.hashes,k.model,f.name,v) } }
+        }
+    }
+    prev
+}
+priv fn refusal(model: syncbase.core.ModelSchema, op: syncbase.core.MutationOp, prev: Previous, allowed: Vec<str>) -> Option<str> {
+    let filter = syncbase.core.SyncFilter { sync_groups: allowed.clone() }
+    if prev.exists && !prev.deleted && !filter.allows_sync_groups(prev.groups) { return .Some("forbidden: user lacks sync group access to target row") }
+    if op.groups is .Some(target) {
+        for g in target { if !allowed.contains(g) { return .Some("forbidden: user lacks sync group access to target sync groups") } }
+        if !model.allowed_sync_group_prefixes.is_empty() {
+            for g in target {
+                if !model.allowed_sync_group_prefixes.any({ p => g.starts_with(p) }) {
+                    let names = std.text.join(model.allowed_sync_group_prefixes,", ")
+                    return .Some("forbidden: target sync groups must match allowed prefixes ($names)")
+                }
+            }
+        }
+    }
+    if prev.deleted && (op.action is .Patch(_) || op.action is .CrdtUpdate(_,_)) { return .Some("conflict: cannot patch or update a deleted row") }
+    .None
+}
+priv fn reject(mut b: Batch, ids: Vec<str>, reason: str) { for id in ids { b.rejected.push((id.clone(),reason.clone())) } }
+
+priv fn full_row(k: syncbase.core.RowKey, row: syncbase.core.RowState, groups: Vec<str>) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    let fields: Vec<(str,syncbase.core.Value)> = []
+    let opt: Option<Vec<str>> = if groups.is_empty() { .None } else { .Some(groups.clone()) }
+    let children: Vec<syncbase.core.MutationOp> = []
+    for f in row.fields {
+        if !f.scalar.is_empty() {
+            let r = syncbase.core.Input.new(f.scalar)
+            fields.push((f.name.clone(),r.value()?))
+        } else {
+            if !f.crdt.checkpoint.is_empty() { children.push(syncbase.core.MutationOp { key: k.clone(), groups: opt.clone(), action: .CrdtUpdate(f.name.clone(),f.crdt.checkpoint.clone()) }) }
+            for u in f.crdt.updates { children.push(syncbase.core.MutationOp { key: k.clone(), groups: opt.clone(), action: .CrdtUpdate(f.name.clone(),u.bytes.clone()) }) }
+        }
+    }
+    let put = syncbase.core.MutationOp { key: k.clone(), groups: .Some(groups.clone()), action: .Put(fields) }
+    if children.is_empty() { return put }
+    let ops: Vec<syncbase.core.MutationOp> = [put]
+    for child in move children { ops.push(move child) }
+    syncbase.core.MutationOp { key: k.clone(), groups: opt, action: .Batch(ops) }
+}
+
+priv fn plan(mut s: Space, requests: Vec<Commit>, mut answers: Vec<Batch>, mut plans: Vec<Plan>) -> syncbase.core.ServerBatch
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    let batch = syncbase.core.ServerBatch { head_seq: s.engine.head_seq() }
+    let staged = std.BTreeMap.new<syncbase.core.RowKey,Previous>()
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..requests.len() {
+        answers.push(Batch { head_seq: batch.head_seq })
+        for m in requests[i].mutations {
+            let ids: Vec<str> = [m.client_event_id.clone()]
+            for c in m.coalesced { if c != m.client_event_id { ids.push(c.clone()) } }
+            let models: Vec<str> = [m.op.key.model.clone()]
+            if m.op.action is .Batch(children) { for c in children { models.push(c.key.model.clone()) } }
+            if models.any({ name => name.starts_with("__sb_") }) { reject(mut answers[i],ids,"forbidden: reserved system model"); continue }
+            if !ids.any({ id => !s.ids.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
+            let unknown: Option<str> = .None
+            for name in models { if s.engine.schema.get_model(name) is .None { unknown = .Some(name.clone()); break } }
+            if unknown is .Some(name) { reject(mut answers[i],ids,"unknown model: $name"); continue }
+            if m.op.action is .Command(name,_) { reject(mut answers[i],ids,"unknown command '$name'"); continue }
+            let k = m.op.row_key()
+            let .Some(model) = s.engine.schema.get_model(k.model) else { fail syncbase.core.Error.Corrupt }
+            let prev = staged.get_cloned(k) ?? previous(model,k,s.engine.get_raw_confirmed(k.model,k.id,mut s.reads)?)?
+            if refusal(model,m.op,prev,requests[i].user.sync_groups) is .Some(reason) { reject(mut answers[i],ids,reason); continue }
+            let after = prev.groups.clone()
+            if m.op.groups is .Some(target) && !target.is_empty() && !(m.op.action is .Delete) { after = target.clone(); after.sort(); after.dedup() }
+            let deleted = if m.op.action is .Delete { true } else if m.op.action is .Put(_) { false } else { prev.deleted }
+            let removed: Vec<str> = [g.clone() for g in prev.groups if !after.contains(g)]
+            let materialize = prev.exists && !deleted && (prev.deleted || (!prev.groups.is_empty() && (after.is_empty() || after.any({ g => !prev.groups.contains(g) }))))
+            op_hashes(mut prev.hashes,model,m.op)
+            staged.insert(k,Previous { groups: after.clone(), deleted, exists: true, hashes: prev.hashes.clone() })
+            plans.push(Plan { groups: EventGroups { after, removed }, hashes: prev.hashes, materialize, request: i })
+            if batch.head_seq == std.u64.MAX { fail syncbase.core.Error.Corrupt }
+            batch.head_seq += 1
+            for id in ids { seen.insert(id.clone()) }
+            let ev = syncbase.core.CommittedEvent.new(batch.head_seq,.Some(m.client_event_id.clone()),m.op.clone())
+            if ids.len() > 1 { ev.coalesced_client_event_ids = .Some(ids) }
+            batch.events.push(ev)
+        }
+    }
+    batch
+}
+
+priv fn apply_events(log: std.sync.Mutex<ServerWal>, mut engine: syncbase.core.SyncbaseEngine, batch: syncbase.core.ServerBatch) -> bool
+    needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.ObjectError } {
+    provide { EngineWal(log), NoCommands } {
+        try { let _ = engine.apply_server_batch(batch)?; true } catch {
+            syncbase.core.Error.Corrupt | syncbase.core.Error.InvalidTag | syncbase.core.Error.Eof | syncbase.core.Error.Checksum => false
+            _ => ?
+        }
+    }
+}
+fn Space.apply(mut s: Space, requests: Vec<Commit>) -> Applied
+    needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    let answers: Vec<Batch> = []
+    let plans: Vec<Plan> = []
+    let batch = plan(mut s,requests,mut answers,mut plans)?
+    let records: Vec<(History,Vec<u32>)> = []
+    if !plans.is_empty() {
+        s.log.with { mut w => for i in 0..plans.len() { w.stage_groups(batch.events[i].seq,plans[i].groups.clone()) } }
+        let applied = apply_events(s.log,mut s.engine,batch)?
+        if !applied { s.log.with { mut w => w.clear_staged() } }
+        for i in 0..plans.len() {
+            let p = plans[i].clone()
+            let ev = batch.events[i].clone()
+            if !applied {
+                ev.seq = s.engine.head_seq()+1
+                s.log.with { mut w => w.stage_groups(ev.seq,p.groups.clone()) }
+                let one = syncbase.core.ServerBatch { head_seq: ev.seq, events: [ev.clone()] }
+                if !apply_events(s.log,mut s.engine,one)? {
+                    s.log.with { mut w => w.clear_staged() }
+                    reject(mut answers[p.request],ev.coalesced_client_event_ids.clone() ?? ev.confirmed_client_ids(),"invalid mutation: corrupt data")
+                    continue
+                }
+            }
+            if p.materialize && s.engine.get_raw_confirmed(ev.op.key.model,ev.op.key.id,mut s.reads)? is .Some(row) { ev.op = full_row(ev.op.key,row,p.groups.after)? }
+            let h = History { event: ev, groups: .Some(p.groups) }
+            answers[p.request].events.push(h.clone())
+            records.push((h,p.hashes))
+        }
+    }
+    let head = s.engine.head_seq()
+    for a in mut answers { a.head_seq = head }
+    Applied { answers, publication: Published { workspace_id: s.id.clone(), head, records } }
+}

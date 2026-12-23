@@ -1,7 +1,19 @@
 namespace syncbase.server
 
 pub const BINARY_MIME: str = "application/x-syncbase-bin"
-pub struct Options { auth: Auth, schema_version: u32 = 1, min_client_version: u32 = 1, schema: syncbase.core.SchemaDescriptor = syncbase.core.SchemaDescriptor.new() }
+pub struct Options {
+    auth: Auth
+    schema_version: u32 = 1
+    min_client_version: u32 = 1
+    schema: syncbase.core.SchemaDescriptor = syncbase.core.SchemaDescriptor.new()
+    cache_bytes: u64 = 268435456
+    flush_rows: u64 = 8192
+    compact_l0: u64 = 4
+    job_step_us: u64 = 500
+    max_group_mutations: u64 = 20000
+    wal_fsync: bool = true
+    delta_retain: u64 = 50000
+}
 pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
 pub service Workspace {
     fn command(name: str, workspace: Option<str>) -> str from {};

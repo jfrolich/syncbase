@@ -1,0 +1,40 @@
+namespace syncbase.server
+
+layer Deadline: syncbase.core.StepClock needs { std.sys.Clock } {
+    fn expired(id: u64) -> bool { std.sys.Clock.now() >= id }
+}
+
+priv fn next_job(e: syncbase.core.SyncbaseEngine, opts: Options, force: bool) -> Option<syncbase.core.JobRequest> {
+    if e.due_job() is .Some(req) { return .Some(req) }
+    if e.memtable_len() > 0 && (force || e.memtable_len() >= opts.flush_rows) { return .Some(.Flush) }
+    let l0: u64 = 0
+    for seg in e.manifest.segments { if seg.level == 0 { l0 += 1 } }
+    if l0 >= std.num.max(1u64,opts.compact_l0) { return .Some(.Compact(0)) }
+    .None
+}
+
+priv fn slice(log: std.sync.Mutex<ServerWal>, mut e: syncbase.core.SyncbaseEngine, opts: Options, force: bool) -> bool
+    needs { std.sys.Clock, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost }
+    fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    if e.job_kind() is .None {
+        let .Some(req) = next_job(e,opts,force) else { return false }
+        if !e.start_job(move req)? { return false }
+    }
+    let now = std.sys.Clock.now()
+    let end = now+std.num.min((std.u64.MAX-now)/1000,std.num.max(opts.job_step_us,1u64))*1000
+    let budget = syncbase.core.StepBudget.timed(end)
+    provide { EngineWal(log), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline } {
+        let _ = e.step_job(mut budget)?
+    }
+    true
+}
+
+fn Space.step(mut s: Space, opts: Options, force: bool) -> bool needs { std.sys.Clock, std.sys.Fs }
+    fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    let generation = s.engine.manifest.generation
+    let active = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        slice(s.log,mut s.engine,opts,force)?
+    }
+    if s.engine.manifest.generation != generation { s.reads.clear() }
+    active
+}
