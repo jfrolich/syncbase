@@ -1,41 +1,40 @@
 namespace syncbase.server
 
-priv fn json(mut out: str, v: syncbase.core.WireValue) {
+priv fn json(mut out: std.json.Writer, v: syncbase.core.WireValue) {
     match v {
-        .Null | .Undefined => out.push("null")
-        .Bool(b) => out.push(if b { "true" } else { "false" })
-        .Int(n) => out.push_i64(n.to_i64())
+        .Null | .Undefined => out.null()
+        .Bool(b) => out.bool(b)
+        .Int(n) => out.i64(n.to_i64())
         .Float(x) => {
-            if !x.is_finite() { out.push("null") }
-            else if x == 0.0 { out.push("0") }
-            else { out.push(syncbase.core.float_text(x,false)) }
+            if !x.is_finite() { out.null() }
+            else if x == 0.0 { out.i64(0) }
+            else { out.raw(syncbase.core.float_text(x,false)) catch { std.json.Bad { .. } => out.null() } }
         }
-        .String(s) => out.push(std.json.encode(s))
-        .Bytes(b) => { out.push("{\"__u8\":"); out.push(std.json.encode(b)); out.push("}") }
+        .String(s) => out.str(s)
+        .Bytes(b) => { out.begin_object(); out.key("__u8"); out.value(b); out.end_object() }
         .Array(items) => {
-            out.push("[")
-            for i in 0..items.len() { if i > 0 { out.push(",") }; json(mut out,items[i]) }
-            out.push("]")
+            out.begin_array()
+            for item in items { json(mut out,item) }
+            out.end_array()
         }
         .Object(items) => {
-            out.push("{")
-            let comma = false
+            out.begin_object()
             for pair in items {
                 if pair.1 is .Undefined { continue }
-                if comma { out.push(",") }
-                comma = true
-                out.push(std.json.encode(pair.0)); out.push(":"); json(mut out,pair.1)
+                out.key(pair.0); json(mut out,pair.1)
             }
-            out.push("}")
+            out.end_object()
         }
     }
 }
 pub fn to_json(v: syncbase.core.WireValue) -> str {
-    let out = ""
+    let out = std.json.Writer.new()
     json(mut out,v)
-    out
+    out.finish()
 }
 pub fn emit(v: syncbase.core.WireValue, binary: bool) -> Vec<u8> {
     if binary { return syncbase.core.encode_wire(v) }
-    syncbase.core.copy_bytes(to_json(v))
+    let out = std.json.Writer.new()
+    json(mut out,v)
+    out.finish_bytes().into_vec()
 }

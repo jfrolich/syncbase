@@ -11,6 +11,7 @@ pub linear struct ServerWal {
     priv used: u64 = 0
     priv allocated: u64 = 0
     priv last: u64 = 0
+    priv record: std.bytes.Bytes = std.bytes.Bytes.new()
     priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<Vec<u8>> = .None
 }
@@ -55,12 +56,14 @@ priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fa
 
 pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedEvent>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     if events.len() == 0 { return }
-    let w = std.bytes.Bytes.zeroed(8)
-    encode_events(mut w, events, mut log.pending) catch { _ => fail .Storage }
-    if w.len()-8 > 4294967295 { fail .Storage }
-    let crc = std.hash.crc32(w.view_of()[8..])
-    w.put_u32_le(0,(w.len()-8).to_u32())
-    w.put_u32_le(4,crc)
+    log.record.clear()
+    log.record.push_u64_le(0)
+    encode_events(mut log.record, events, mut log.pending) catch { _ => fail .Storage }
+    let len = log.record.len()-8
+    if len > 4294967295 { fail .Storage }
+    let crc = std.hash.crc32(log.record.view_of()[8..])
+    log.record.put_u32_le(0,len.to_u32())
+    log.record.put_u32_le(4,crc)
     if log.used >= ROTATE_BYTES && log.current is .Some(fd) {
         std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage }
         close_file(std.mem.replace(mut log.current,.None))
@@ -79,7 +82,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
         log.allocated = 0
     }
     let .Some(fd) = log.current else { fail .Storage }
-    let end = log.used + w.len()
+    let end = log.used + log.record.len()
     if log.fsync && end > log.allocated {
         let zeros = std.bytes.Bytes.zeroed(1048576)
         let to = ((end-1)/PREALLOC_BYTES+1)*PREALLOC_BYTES
@@ -88,7 +91,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
             log.allocated += zeros.len()
         }
     }
-    write_all_at(fd,log.used,w.view_of())?
+    write_all_at(fd,log.used,log.record.view_of())?
     log.used = end
     log.last = std.num.max(log.last,events[events.len()-1].seq)
 }

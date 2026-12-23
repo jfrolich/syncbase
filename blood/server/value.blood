@@ -1,34 +1,48 @@
 namespace syncbase.server
 
-priv fn from_json(j: syncbase.core.Json) -> syncbase.core.WireValue fails { syncbase.core.Error } {
-    match j {
-        .Null | .Missing => .Null
-        .Bool(b) => .Bool(b)
-        .Number(_) => js_of(j.value())
-        .String(s) => .String(s.clone())
-        .Array(items) => {
-            let out: Vec<syncbase.core.WireValue> = []
-            for item in items { out.push(from_json(item)?) }
-            .Array(out)
+priv fn read_value(mut p: std.json.Pull, depth: u64) -> syncbase.core.WireValue fails { syncbase.core.Error, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; .Null }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => {
+            let x = p.read_f64()?
+            if !x.is_finite() { fail syncbase.core.Error.Corrupt }
+            syncbase.core.WireValue.number(x)
         }
-        .Object(entries) => {
+        .Str => .String(p.read_str()?)
+        .Array => {
+            if depth >= 127 { fail syncbase.core.Error.Corrupt }
+            p.enter_array()?
+            let out: Vec<syncbase.core.WireValue> = []
+            while p.next_elem_kind()?.is_some() { out.push(read_value(mut p,depth+1)?) }
+            .Array(move out)
+        }
+        .Object => {
+            if depth >= 127 { fail syncbase.core.Error.Corrupt }
+            p.enter_object()?
+            let entries: Vec<(str,syncbase.core.WireValue)> = []
+            while p.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                entries.push((name,read_value(mut p,depth+1)?))
+            }
             if entries.len() == 1 && entries[0].0 == "__u8" && entries[0].1 is .Array(items) {
                 let bytes: Vec<u8> = []
                 for item in items {
-                    let .Int(b) = from_json(item)? else { fail .Corrupt }
-                    if b < 0 || b > 255 { fail .Corrupt }
+                    let .Int(b) = item else { fail syncbase.core.Error.Corrupt }
+                    if b < 0 || b > 255 { fail syncbase.core.Error.Corrupt }
                     bytes.push(b.to_u8())
                 }
                 return .Bytes(bytes)
             }
-            let out: Vec<(str,syncbase.core.WireValue)> = []
-            for pair in entries { out.push((pair.0.clone(),from_json(pair.1)?)) }
-            .Object(out)
+            .Object(move entries)
         }
     }
 }
 pub fn parse_json(data: [u8]) -> syncbase.core.WireValue fails { syncbase.core.Error } {
-    from_json(syncbase.core.Json.parse(data)?)?
+    let p = std.json.Pull.with_surrogates(data,.Reject)
+    let result = read_value(mut p,0) catch { _ => fail .Corrupt }
+    if !p.at_end() { fail .Corrupt }
+    result
 }
 pub fn parse_body(data: [u8], binary: bool) -> syncbase.core.WireValue fails { syncbase.core.Error } {
     if binary { return syncbase.core.decode_wire(data)? }
