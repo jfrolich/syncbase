@@ -1,8 +1,8 @@
-/** Inputs that `values.ts` runs beside its own: random programs over the epoch log, and JSON
- * of the wrong shape. */
+/** Inputs that `values.ts` runs beside its own: random programs over the epoch log, JSON of the
+ * wrong shape, and numbers as text. */
 import { rng, type Rng, W } from "./shared";
 
-export { epochProgram, misshapen };
+export { epochProgram, misshapen, numberTexts };
 
 const digits = (n: number) => String(n).padStart(10, "0");
 
@@ -80,4 +80,25 @@ function misshapen(x: unknown, r: Rng): string {
   pick = r.int(at);
   at = 0;
   return text(x);
+}
+
+const texts = ["inf", "-inf", "+inf", "nan", "NaN", "-nan", "+nan", "infinity", "INFINITY", "infinit", "+5", "++5", ".5", "5.", ".", "-.", "+.e1", "1_0", "0x10", "1e400", "-1e400",
+  "1e-400", "1e", "1e+", "1e+5", "1E5", "00012", " 7\u2003", "\ufeff7", "\u00a07", "\u20287", "1e99999999999999999999", "0e99999999999999999999", "9223372036854775807",
+  "9223372036854775808", `1${"0".repeat(400)}`, `0.${"0".repeat(400)}1`, "٣", "1,5", "TRUE", "False", " FALSE ", "-0", "\u0130"];
+
+/** Casts of texts and numbers by a migration, for op 16, and as the payload of a command, for op 15. */
+function* numberTexts(): Generator<[number, Uint8Array]> {
+  const schema = (kind: string, toKind: string) => JSON.stringify({ irVersion: 1, schemaVersion: 3, schemaHash: "v3",
+    models: [{ name: "m", loadStrategy: "instant", syncGroups: ["x:{n}"], fields: [{ name: "n", kind: "int", indexed: false, optional: true }], crdtFields: [] }],
+    commands: [{ name: "cmd", model: "m", payload: [], op: { kind, field: "n", byPayloadField: "value", fromPayloadField: "value" } }],
+    migrations: [{ fromVersion: 1, toVersion: 2, steps: [{ kind: "castField", model: "m", field: "title", toKind }] }, { fromVersion: 2, toVersion: 3, steps: [{ kind: "reindex", model: "m" }] }] });
+  const cast = (toKind: string, value: (w: W) => W) => value(new W().str(schema("set", toKind)).u64(1).u8(0).u64(1).u64(1).u32(0).u32(1).str("title").u64(1).u8(0))
+    .u8(0).str("title").u8(0).u8(0).u8(3).str("title").u8(0).u8(0).bytes(new Uint8Array()).done();
+  for (const kind of ["string", "int", "float", "bool"]) {
+    for (const t of texts) yield [16, cast(kind, (w) => w.u8(4).str(t))];
+    for (const x of [NaN, Infinity, -Infinity, 1e21, -1e21, 1e20, 9.3e18, -9.3e18, 1.7e38, 1e300, 5e-324, 0.1, -0, 123456789.5, 2 ** 53 + 2]) yield [16, cast(kind, (w) => w.u8(3).num(8, (d, a) => d.setFloat64(a, x, true)))];
+    for (const j of ['{"a":[1,2]}', "[1.0]", "not json", "", "[1", "null", '"x"', "1e999", "[".repeat(201)]) yield [16, cast(kind, (w) => w.u8(6).str(j))];
+  }
+  for (const kind of ["increment", "append", "set", "setAdd", "setRemove"]) for (const t of texts) for (const value of [t, [t], [[t]], [null], [t, t]])
+    yield [15, new W().str(schema(kind, "int")).str('{"n":1}').str(JSON.stringify({ value })).done()];
 }

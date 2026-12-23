@@ -1,6 +1,6 @@
 /** bun blood/compare/values.ts --rust <rust.wasm> --blood <blood.wasm> --seeds 20000 */
 import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W } from "./shared";
-import { epochProgram, misshapen } from "./programs";
+import { epochProgram, misshapen, numberTexts } from "./programs";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
@@ -32,6 +32,7 @@ for (const s of json) {
 }
 for (const x of special) check(0, new W().u8(3).num(8, (d, a) => d.setFloat64(a, x, true)).u8(2).u64(1).done());
 
+for (const [op, data] of numberTexts()) check(op, data);
 const words = ["lower", "MiXeD", "İstanbul", "ΟΔΟΣ", "ΣΣ", "Σ́Σ", "中文", "𐐀", "😀", "\0", "123", "\ue000"];
 for (let cp = 0; cp < 0x110000; cp += 4096) {
   let s = "";
