@@ -1,0 +1,120 @@
+namespace syncbase.core
+
+@derive(Eq, Ord)
+pub enum LiveView { Optimistic, Confirmed, Overlay(str) }
+pub fn LiveView.name(v: LiveView) -> Option<str> {
+    match v { .Optimistic => .None, .Confirmed => .Some("__confirmed"), .Overlay(s) => .Some(s.clone()) }
+}
+@derive(Copy, Eq)
+pub enum SubMode { Rows, Ids, Count, Aggregate, Get }
+pub struct SubscribeRequest {
+    sub_id: u32, spec: QuerySpec, mode: SubMode, overlay: Option<str> = .None,
+    confirmed: bool = false, ids: Vec<str> = [], sync_filter: Option<SyncFilter> = .None
+}
+pub fn SubscribeRequest.view(r: SubscribeRequest) -> LiveView {
+    if r.overlay is .Some(s) { return .Overlay(s.clone()) }
+    if r.confirmed { .Confirmed } else { .Optimistic }
+}
+pub struct SubResult {
+    sub_id: u32, ids: Vec<str> = [], total: Option<u64> = .None, has_next: bool = false,
+    next_cursor: Option<QueryCursor> = .None, scores: Option<Vec<Option<f64>>> = .None,
+    count: Option<u64> = .None, aggregate: Option<str> = .None, error: Option<str> = .None
+}
+pub struct LiveReject { local_seq: u64, client_event_id: str, error: str }
+pub struct RowViewRange { view: Option<str> = .None, count: u32 }
+pub struct RemovedRow { view: Option<str> = .None, model: str, id: str }
+pub struct ReadAnswer { req_id: u32, found: Vec<RowKey> }
+pub struct CrdtDelta { view: Option<str> = .None, model: str, id: str, fields: Vec<CrdtFieldDelta> }
+pub struct CrdtFieldDelta { field: str, drop: Vec<u32> = [] }
+pub struct UpdateHeader {
+    epoch: u64 = 0, applied_local_seq: u64 = 0, rejects: Vec<LiveReject> = [], confirmed: Vec<u64> = [],
+    results: Vec<SubResult> = [], removed: Vec<RemovedRow> = [], reads: Vec<ReadAnswer> = [],
+    row_views: Vec<RowViewRange> = [], crdt_deltas: Vec<CrdtDelta> = []
+}
+priv fn live_items<T: ToJson>(mut w: std.json.Writer, name: str, items: Vec<T>) {
+    if !items.is_empty() { put_field(mut w,name,items) }
+}
+impl ToJson for LiveReject {
+    fn write_json(x: LiveReject, mut w: std.json.Writer) {
+        w.begin_object(); w.field_u64("localSeq",x.local_seq); w.field_str("clientEventId",x.client_event_id)
+        w.field_str("error",x.error); w.end_object()
+    }
+}
+impl ToJson for RowViewRange {
+    fn write_json(x: RowViewRange, mut w: std.json.Writer) {
+        w.begin_object()
+        if x.view is .Some(v) { w.field_str("view",v) }
+        put_field(mut w,"count",x.count); w.end_object()
+    }
+}
+impl ToJson for RemovedRow {
+    fn write_json(x: RemovedRow, mut w: std.json.Writer) {
+        w.begin_object()
+        if x.view is .Some(v) { w.field_str("view",v) }
+        w.field_str("model",x.model); w.field_str("id",x.id); w.end_object()
+    }
+}
+impl ToJson for ReadAnswer {
+    fn write_json(x: ReadAnswer, mut w: std.json.Writer) {
+        w.begin_object(); put_field(mut w,"reqId",x.req_id); put_field(mut w,"found",x.found); w.end_object()
+    }
+}
+impl ToJson for CrdtFieldDelta {
+    fn write_json(x: CrdtFieldDelta, mut w: std.json.Writer) {
+        w.begin_object(); w.field_str("field",x.field); live_items(mut w,"drop",x.drop); w.end_object()
+    }
+}
+impl ToJson for CrdtDelta {
+    fn write_json(x: CrdtDelta, mut w: std.json.Writer) {
+        w.begin_object()
+        if x.view is .Some(v) { w.field_str("view",v) }
+        w.field_str("model",x.model); w.field_str("id",x.id); put_field(mut w,"fields",x.fields); w.end_object()
+    }
+}
+priv fn write_result(x: SubResult, mut w: std.json.Writer) fails { std.json.Bad } {
+    w.begin_object(); put_field(mut w,"subId",x.sub_id)
+    live_items(mut w,"ids",x.ids)
+    if x.total.is_some() { put_field(mut w,"total",x.total) }
+    if x.has_next { put_field(mut w,"hasNext",true) }
+    if x.next_cursor.is_some() { put_field(mut w,"nextCursor",x.next_cursor) }
+    if x.scores is .Some(scores) {
+        w.key("scores"); w.begin_array()
+        for score in scores { if score is .Some(f) { w.raw(float_text(f,true))? } else { w.null() } }
+        w.end_array()
+    }
+    if x.count.is_some() { put_field(mut w,"count",x.count) }
+    if x.aggregate is .Some(json) { w.field_raw("aggregate",json)? }
+    if x.error.is_some() { put_field(mut w,"error",x.error) }
+    w.end_object()
+}
+pub fn UpdateHeader.encode(x: UpdateHeader) -> std.bytes.Bytes fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object(); w.field_u64("epoch",x.epoch); w.field_u64("appliedLocalSeq",x.applied_local_seq)
+    live_items(mut w,"rejects",x.rejects); live_items(mut w,"confirmed",x.confirmed)
+    if !x.results.is_empty() {
+        w.key("results"); w.begin_array()
+        for result in x.results { write_result(result,mut w) catch { _ => fail .Corrupt } }
+        w.end_array()
+    }
+    live_items(mut w,"removed",x.removed); live_items(mut w,"reads",x.reads)
+    live_items(mut w,"rowViews",x.row_views); live_items(mut w,"crdtDeltas",x.crdt_deltas)
+    w.end_object(); w.finish_bytes()
+}
+
+// Offsets are relative to the first row byte, not the start of the frame.
+pub fn encode_update(header: UpdateHeader, rows: Vec<(RowKey,RowState)>) -> Vec<u8> fails { Error } {
+    let json = header.encode()?
+    if json.len() > std.u32.MAX.to_u64() || rows.len() > std.u32.MAX.to_u64() { fail .Corrupt }
+    let w = std.bytes.Bytes.new()
+    write_blob(mut w,json); w.push_u32_le(rows.len().to_u32())
+    let table = w.len()
+    let base = table + 4*rows.len()
+    w.resize(base,0)
+    for i in 0..rows.len() {
+        let offset = w.len()-base
+        if offset > std.u32.MAX.to_u64() { fail .Corrupt }
+        w.put_u32_le(table+4*i,offset.to_u32())
+        rows[i].0.encode(mut w); rows[i].1.encode(mut w)
+    }
+    w.into_vec()
+}

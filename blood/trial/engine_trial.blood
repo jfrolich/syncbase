@@ -1,0 +1,37 @@
+namespace syncbase.trial
+
+layer TrialClock(calls: u64): syncbase.core.StepClock {
+    fn expired(id: u64) -> bool {
+        let n = std.hot.box_take<u64>(calls)+1
+        std.hot.box_put(calls,n)
+        n >= id
+    }
+}
+priv fn engine_call(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    if op == 1 {
+        let frame = syncbase.core.decode_update(data)?
+        w.push_bytes(syncbase.core.encode_update(frame.0,frame.1)?)
+        return
+    }
+    let r = syncbase.core.Input.new(data)
+    let n = r.byte()?.to_u64()
+    let b = if r.flag()? { syncbase.core.StepBudget.timed(n) } else { syncbase.core.StepBudget.units(n) }
+    let calls = std.hot.box_new<u64>(0)
+    defer std.hot.box_drop<u64>(calls)
+    provide { TrialClock(calls) } {
+        for _ in 0..r.byte()?.to_u64() {
+            let more = match r.byte()? { 0 => b.check(), 1 => b.alone(), 2 => b.exhausted(), x => b.spend((x-3).to_u64()) }
+            w.push_byte(if more { 1 } else { 0 })
+        }
+    }
+    let total = std.hot.box_take<u64>(calls)
+    std.hot.box_put(calls,total)
+    w.push_byte(total.to_u8())
+}
+@export("sb_engine")
+pub fn sb_engine(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    let w = std.bytes.Bytes.new()
+    if (try engine_call(op,data,mut w)).is_err() { return -1 }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out,w) }
+    w.len().to_i64()
+}

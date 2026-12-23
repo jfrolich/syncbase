@@ -131,6 +131,7 @@ class Engine {
   indexLen(op: number, data: Uint8Array) { return this.call("sb_index", [op], [data], [this.out, OUT]); }
   index(op: number, data: Uint8Array) { return this.result(this.indexLen(op, data)); }
   store(op: number, data: Uint8Array) { return this.result(this.call("sb_store", [op], [data], [this.out, OUT])); }
+  engine(op: number, data: Uint8Array) { return this.result(this.call("sb_engine", [op], [data], [this.out, OUT])); }
   values(op: number, data: Uint8Array) { return this.result(this.call("sb_values", [op], [data], [this.out, OUT])); }
   /** Loads the input of a timed run; `run` answers a number that depends on the result. */
   bench(op: number, data: Uint8Array) {
