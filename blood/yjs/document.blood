@@ -470,14 +470,16 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
     while i != 0 {
         let b = d.items[i].block
         let count = visible(b)
+        skip = local_offset(b, skip)
         if skip >= count {
             skip -= count
             left = Id { client: b.id.client, clock: b.end() - 1 }
         } else if remove > 0 {
-            let n = std.num.min(remove, count - skip)
+            let requested = std.num.min(remove, count - skip)
+            let n = local_offset(b, skip + requested) - skip
             let id = Id { client: b.id.client, clock: b.id.clock + skip }
             u.deletes.push(Deletion { id, end: id.clock + n })
-            remove -= n
+            remove -= requested
             skip = 0
             left = Id { client: id.client, clock: id.clock + n - 1 }
             if id.clock + n < b.end() { right = Id { client: id.client, clock: id.clock + n }; break }

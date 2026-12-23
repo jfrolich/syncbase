@@ -138,6 +138,15 @@ pub struct Block {
 
 pub fn Block.end(b: Block) -> u64 { b.id.clock + b.size }
 
+// yrs::split_str walks whole scalars until reaching the requested UTF-16
+// offset. Round the *clock* too, not just the UTF-8 byte offset: otherwise
+// the following block starts one clock early and edits can disappear on sync.
+priv fn local_offset(b: Block, offset: u64) -> u64 {
+    if offset != 0 && offset < b.size && b.kind == 4 && b.size != b.data.len() &&
+        (try boundary(b.data, offset)).is_err() { return offset + 1 }
+    offset
+}
+
 priv fn text(s: [u8]) -> str fails { Error } {
     std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail .Invalid }
 }
@@ -160,7 +169,8 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
         }
         // Same-client dependencies always precede the block they created.
         // Retaining impossible self-references as pending would leak slots.
-        if (b.origin.client == id.client && b.origin.clock >= id.clock) ||
+        if (b.origin.present() && b.origin == b.right) ||
+            (b.origin.client == id.client && b.origin.clock >= id.clock) ||
             (b.right.client == id.client && b.right.clock >= id.clock) ||
             (b.parent.client == id.client && b.parent.clock >= id.clock) { fail .Invalid }
         let start = r.pos

@@ -16,6 +16,7 @@ priv fn seek(d: YrsDocument, field: str, node: u64, index: u32) -> Cursor fails 
     let n = index.to_u64()
     while c.item != 0 {
         let b = d.items[c.item].block
+        n = local_offset(b, n)
         if n == 0 || n < visible(b) {
             c.offset = n
             c.right = Id { client: b.id.client, clock: b.id.clock + n }
@@ -135,6 +136,7 @@ priv fn styled(d: YrsDocument, mut u: Update, mut c: Cursor, mut marks: Vec<Attr
                 }
             } else if visible(b) > 0 {
                 let available = b.size - c.offset
+                if remaining < available { remaining = local_offset(b, c.offset + remaining) - c.offset }
                 if remaining < available {
                     c.right = Id { client: b.id.client, clock: b.id.clock + c.offset + remaining }
                     c.left = Id { client: b.id.client, clock: c.right.clock - 1 }
@@ -186,11 +188,12 @@ priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fai
     while remaining != 0 && c.item != 0 {
         let b = d.items[c.item].block
         if visible(b) > 0 {
-            let n = std.num.min(remaining, b.size - c.offset)
+            let requested = std.num.min(remaining, b.size - c.offset)
+            let n = local_offset(b, c.offset + requested) - c.offset
             partial = c.offset + n < b.size
             if b.kind == 7 { todo.push(c.item) }
             else { u.deletes.push(Deletion { id: c.right, end: c.right.clock + n }) }
-            remaining -= n
+            remaining -= requested
         }
         advance(d, mut c)?
     }

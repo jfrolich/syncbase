@@ -258,6 +258,63 @@ function rich(random: (n: number) => number) {
   editor.close(); doc.destroy();
 }
 
+// yrs walks over the whole scalar but keeps the requested half-clock in its
+// store. Compare the local result and check Blood's update on a fresh replica;
+// replaying yrs's empty insert update would lose the inserted character.
+function surrogateEdits() {
+  for (const [op, index, len] of [[Op.Insert,2,0], [Op.XmlInsert,2,0], [Op.Format,1,1], [Op.Format,2,1],
+    [Op.Delete,1,1], [Op.Delete,2,1], [Op.XmlDelete,1,1], [Op.XmlDelete,2,1]] as const) {
+    const b = blood.open(11), r = rust.open(11), replica = rust.open(12);
+    const xml = op >= Op.XmlDelete;
+    const initial = xml ? json([{kind:"text",deltas:[{insert:"a😀bc"}]}]) : enc.encode("a😀bc");
+    const base = blood.call(b, xml ? Op.Replace : Op.Set, initial);
+    rust.call(replica, Op.Apply, base);
+    const args = op === Op.Format ? json(["[0]",'{"bold":{}}']) : op === Op.XmlInsert ? json(["[0]","x"]) : op === Op.XmlDelete ? json([0]) : enc.encode("x");
+    const u = blood.call(b, op, args, index, len);
+    rust.call(replica, Op.Apply, u);
+    const read = xml ? Op.Xml : Op.Text;
+    same("surrogate replay", blood.call(b, read), rust.call(replica, read));
+    if (op === Op.Delete || op === Op.XmlDelete) {
+      // yrs 0.21.3 traps on the half-surrogate delete, even on its own text.
+      const value = dec.decode(blood.call(b, read));
+      same("rounded delete", xml ? JSON.parse(value)[0].deltas[0].insert : value, index === 1 ? "abc" : "a😀c");
+    } else {
+      rust.call(r, xml ? Op.Replace : Op.Set, initial);
+      rust.call(r, op, args, index, len);
+      same("surrogate visible result", blood.call(b, read), rust.call(r, read));
+    }
+    blood.close(b); rust.close(r); rust.close(replica);
+  }
+}
+
+function rejectUnchanged(h: bigint, data: Uint8Array) {
+  const before = [Op.Full, Op.Vector, Op.Text].map(op => blood.call(h, op));
+  blood.call(h, Op.Apply, data, 0, 0, true);
+  for (const [i, op] of [Op.Full, Op.Vector, Op.Text].entries()) same(`rollback ${Op[op]}`, blood.call(h, op), before[i]);
+  damaged++;
+}
+function hostile() {
+  const h = blood.open(91);
+  blood.call(h, Op.Set, enc.encode("abcd"));
+  const max = [255,255,255,255,15];
+  const prefix = [1,2,93,0,196,91,0,91,1,1,33]; // split and insert before the bad parent
+  for (const data of [
+    [...prefix,4,0,91,0,1,33,0], // parent is text content, not a type
+    [...prefix,4,1,1,97,1,33,1,91,2,0,1,1,0], // fails after creating a second root
+    [1,1,93,0,196,91,0,91,0,1,33,0], // identical left and right
+    [1,1,93,0,132,93,0,1,33,0], // self origin
+    [1,1,93,0,68,93,1,1,33,0], // future right origin
+    [1,1,93,0,4,0,93,0,1,33,0], // self parent
+    [1,1,93,...max,4,1,0,1,33,0], // impossible next clock
+    [0,1,91,1,...max,1], [1,...max,93,0], [0,1,91,...max],
+    [1,1,93,0,8,1,0,1,117,...max,0], [1,1,93,0,8,1,0,1,118,...max,0],
+  ]) rejectUnchanged(h, Uint8Array.from(data));
+  blood.call(h, Op.Apply, Uint8Array.from([1,1,93,0,...prefix.slice(4),0]));
+  same("edit after rollback", dec.decode(blood.call(h, Op.Text)), "a!bcd");
+  blood.close(h);
+}
+surrogateEdits();
+hostile();
 const seeds = Number(arg("seeds", "100"));
 for (seed = 1; seed <= seeds; seed++) {
   let state = seed;
@@ -348,6 +405,21 @@ for (seed = 1; seed <= seeds; seed++) {
   try { Y.decodeUpdate(bad); } catch { rejected = true; }
   same("JS truncation", rejected, true);
   damaged++;
+  // Mutate the first transaction after all seeded draws, keeping the original
+  // operation sequence stable. Changed payload bytes may still be legal.
+  const changed = base[0]!.slice();
+  const mutation = seed % 6;
+  if (mutation === 0) changed[1] = 127;
+  else if (mutation === 1) changed[11] = 127;
+  else if (mutation === 2) changed[4] = 31;
+  else if (mutation === 3) changed[12] = 255;
+  else if (mutation === 4) changed[0] = 2;
+  else changed[12] = 65 + (seed % 26);
+  if (mutation !== 5) rejectUnchanged(fresh.b, changed);
+  else {
+    const mutated = new Replica(99);
+    mutated.apply(changed); mutated.check(); mutated.close(); damaged++;
+  }
   fresh.close();
   for (const peer of peers) peer.close();
   if (seed % 10 === 1) rich(random);
@@ -355,6 +427,12 @@ for (seed = 1; seed <= seeds; seed++) {
 console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} exactFull=${exactFull} splitDifferences=${splitDifferences} splits=${JSON.stringify(splits)} damaged=${damaged} xml=${xml} positions=${positions} yrsPendingDifferences=${pendingDifferences} yrsZeroLengthSplits=${brokenSplits}`);
 
 if (process.argv.includes("--bench")) {
+  const big = enc.encode("x".repeat((16 << 20) + 1));
+  const writer = rust.open(37), reader = blood.open(38);
+  const snapshot = rust.call(writer, Op.Set, big);
+  blood.call(reader, Op.Apply, snapshot);
+  if (!Buffer.from(blood.call(reader, Op.Full)).equals(Buffer.from(snapshot))) throw Error("16 MiB checkpoint");
+  rust.close(writer); blood.close(reader);
   const source = rust.open(31);
   const large = rust.call(source, Op.Set, enc.encode("abcdefgh😀".repeat(100000)));
   const x = enc.encode("x");
