@@ -11,12 +11,17 @@ pub struct StoredSegment {
     number: u64
 }
 
-/// Read the trailer and the footer. For reads without a cache, give one of budget 0.
-pub fn StoredSegment.open(id: str, transformer: Transformer, mut cache: BlockCache) -> StoredSegment needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+/// Read the trailer and the footer of the segment `id`.
+pub fn read_segment_footer(id: str, t: Transformer) -> SegmentFooter needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let size = ObjectStore.size(id)?
     if size < 8 + TRAILER_BYTES { fail Error.Corrupt }
     let loc = segment_footer_loc(ObjectStore.get_range(id, size - TRAILER_BYTES, TRAILER_BYTES)?, size)?
-    let footer = SegmentFooter.read(ObjectStore.get_range(id, loc.offset, loc.len.to_u64())?, loc, id, transformer)?
+    SegmentFooter.read(ObjectStore.get_range(id, loc.offset, loc.len.to_u64())?, loc, id, t)?
+}
+
+/// For reads without a cache, give one of budget 0.
+pub fn StoredSegment.open(id: str, transformer: Transformer, mut cache: BlockCache) -> StoredSegment needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let footer = read_segment_footer(id, transformer)?
     let number = cache.add_segment(footer.blocks.len())
     StoredSegment { id: id.clone(), footer, transformer, number }
 }

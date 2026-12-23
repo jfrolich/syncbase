@@ -1,42 +1,114 @@
+/// Point reads and scans of a few segments under a memtable, for `compare/compare.ts`.
+/// Mirrored by `compare/rust/src/lib.rs`.
 namespace syncbase.trial
 
-@export("sb_open")
-pub fn sb_open() -> u64 {
-    std.hot.box_new<syncbase.core.Engine>(syncbase.core.Engine.new())
+pub struct TrialStore {
+    /// A handle of `MemoryObjects`.
+    priv objects: u64
+    priv schema: syncbase.core.SchemaDescriptor
+    priv manifest: syncbase.core.Manifest
+    priv memtable: syncbase.core.MemLayer
+    priv caches: syncbase.core.ReadCaches
 }
 
+pub fn TrialStore.new() -> TrialStore {
+    TrialStore {
+        objects: std.hot.box_new<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new()), schema: syncbase.core.SchemaDescriptor.new(),
+        manifest: syncbase.core.Manifest.new(), memtable: syncbase.core.MemLayer.new(), caches: syncbase.core.ReadCaches.new()
+    }
+}
+
+pub fn TrialStore.close(s: TrialStore) { std.hot.box_drop<syncbase.core.MemoryObjects>(s.objects) }
+
+pub fn TrialStore.add_segment(mut s: TrialStore, bytes: [u8]) fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    provide { syncbase.core.BlockHost.None, syncbase.core.ObjectStore.Memory(s.objects) } {
+        let n = s.manifest.segments.len()
+        let id = "s$n"
+        syncbase.core.ObjectStore.put(id, bytes)?
+        let f = syncbase.core.read_segment_footer(id, syncbase.core.Transformer {})?
+        let ends: Option<(syncbase.core.RowKey, syncbase.core.RowKey)> = if f.blocks.is_empty() { .None } else { .Some((f.blocks[0].first.clone(), f.blocks[f.blocks.len() - 1].last.clone())) }
+        s.manifest.segments.push(syncbase.core.SegmentMeta {
+            id: id.clone(), level: 0, min_seq: n + 1, max_seq: n + 1, min_key: if ends is .Some(e) { .Some(e.0.clone()) } else { .None }, max_key: if ends is .Some(e) { .Some(e.1.clone()) } else { .None },
+            byte_size: bytes.len(), row_count: 0, sync_groups: [], schema_version: f.schema_version, footer: syncbase.core.FooterLoc { offset: 0, len: 0, crc32: 0 }
+        })
+        s.caches.keep_segment(id, f)
+    }
+}
+
+pub fn TrialStore.put_row(mut s: TrialStore, bytes: [u8]) fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(bytes)
+    let key = r.key()?
+    let row = r.row()?
+    if r.remaining() != 0 { fail .Corrupt }
+    let old = s.memtable.row(key)?
+    if old is .Some(o) { row.merge_from(o)? }
+    s.memtable.put(key, old, row, s.schema)?
+}
+
+/// Copies `bytes` to `out` if they fit, and answers their number.
+priv fn deliver(bytes: [u8], mut out: [u8]) -> i64 {
+    if bytes.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    bytes.len().to_i64()
+}
+
+/// -1 without such a row.
+pub fn TrialStore.get(mut s: TrialStore, model: [u8], id: [u8], mut out: [u8]) -> i64 fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    provide { syncbase.core.BlockHost.None, syncbase.core.ObjectStore.Memory(s.objects) } {
+        let v = syncbase.core.ReadView { schema: s.schema, manifest: s.manifest, memtable: syncbase.core.MemStack.new(.None, s.memtable) }
+        let .Some(row) = v.get(syncbase.core.utf8(model)?, syncbase.core.utf8(id)?, mut s.caches)? else { return -1 }
+        deliver(row.bytes, mut out)
+    }
+}
+
+/// The rows above `after`, or all if that is empty.
+pub fn TrialStore.scan(mut s: TrialStore, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> i64 fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    provide { syncbase.core.BlockHost.None, syncbase.core.ObjectStore.Memory(s.objects) } {
+        let v = syncbase.core.ReadView { schema: s.schema, manifest: s.manifest, memtable: syncbase.core.MemStack.new(.None, s.memtable) }
+        // The least id above `after` is that with a NUL behind it.
+        let start: Option<str> = if after.len() == 0 { .None } else { .Some("${syncbase.core.utf8(after)?}\0") }
+        deliver(v.scan_range_frame(syncbase.core.utf8(model)?, start, .None, .Some(limit.to_u64()), .None, mut s.caches)?, mut out)
+    }
+}
+
+@export("sb_open")
+pub fn sb_open() -> u64 { std.hot.box_new<TrialStore>(TrialStore.new()) }
+
 @export("sb_close")
-pub fn sb_close(h: u64) { std.hot.box_drop<syncbase.core.Engine>(h) }
+pub fn sb_close(h: u64) {
+    let s = std.hot.box_take<TrialStore>(h)
+    s.close()
+    std.hot.box_put(h, move s)
+    std.hot.box_drop<TrialStore>(h)
+}
 
 @export("sb_add_segment")
 pub fn sb_add_segment(h: u64, bytes: [u8]) -> i64 {
-    let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let done: Option<()> = provide { syncbase.core.BlockHost.None } { try e.add_segment(bytes) }
-    let result: i64 = if done.is_some() { 0 } else { -1 }
-    std.hot.box_put(h, move e)
-    result
+    let s = std.hot.box_take<TrialStore>(h)
+    let done: Option<()> = try s.add_segment(bytes)
+    std.hot.box_put(h, move s)
+    if done.is_some() { 0 } else { -1 }
 }
 
 @export("sb_put_row")
 pub fn sb_put_row(h: u64, bytes: [u8]) -> i64 {
-    let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let result: i64 = if (try e.put_row(bytes)).is_ok() { 0 } else { -1 }
-    std.hot.box_put(h, move e)
-    result
+    let s = std.hot.box_take<TrialStore>(h)
+    let done = (try s.put_row(bytes)).is_ok()
+    std.hot.box_put(h, move s)
+    if done { 0 } else { -1 }
 }
 
 @export("sb_get")
 pub fn sb_get(h: u64, model: [u8], id: [u8], mut out: [u8]) -> i64 {
-    let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let result = provide { syncbase.core.BlockHost.None } { e.get(model, id, mut out) ?? -2 }
-    std.hot.box_put(h, move e)
-    result
+    let s = std.hot.box_take<TrialStore>(h)
+    let n = s.get(model, id, mut out) ?? -2
+    std.hot.box_put(h, move s)
+    n
 }
 
 @export("sb_scan")
 pub fn sb_scan(h: u64, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> i64 {
-    let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let result = provide { syncbase.core.BlockHost.None } { e.scan(model, after, limit, mut out) ?? -2 }
-    std.hot.box_put(h, move e)
-    result
+    let s = std.hot.box_take<TrialStore>(h)
+    let n = s.scan(model, after, limit, mut out) ?? -2
+    std.hot.box_put(h, move s)
+    n
 }

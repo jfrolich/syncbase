@@ -57,9 +57,6 @@ pub struct IndexMergeSpec {
 @derive(Eq)
 pub struct BlockRequest { object: str, offset: u64, len: u64 }
 
-/// Decoded index footers by object. They never go stale, since files never change.
-pub struct FooterCache { index: std.BTreeMap<str, IndexFooter> = std.BTreeMap.new<str, IndexFooter>() }
-
 pub enum MergeStep {
     /// Pass the bytes of every range to the next step, in this order. Empty after a pause.
     Need { requests: Vec<BlockRequest> },
