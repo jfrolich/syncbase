@@ -12,9 +12,15 @@ fn handshake(req: http.Request, id: u64) -> http.Outcome {
     .Upgrade { head: final_head, flight: http.FlightId.new(id) }
 }
 
+struct Session { user: User, client_id: str, last: u64 }
 linear struct Socket {
     fd: std.os.Fd
     user: User
+    client_id: str
+    last: u64
+    subscriptions: std.BTreeMap<u32,bool> = std.BTreeMap.new<u32,bool>()
+    awareness: Option<syncbase.core.WireValue> = .None
+    lagged: Option<u64> = .None
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
     sent: u64 = 0
@@ -23,9 +29,9 @@ linear struct Socket {
     binary: bool = false
     closing: bool = false
 }
-fn Socket.new(move detached: http.DetachedConn, move user: User) -> Socket {
+fn Socket.new(move detached: http.DetachedConn, move session: Session) -> Socket {
     let (fd,rx) = detached.into_fd()
-    Socket { fd, user, rx }
+    Socket { fd, user: session.user, client_id: session.client_id, last: session.last, rx }
 }
 fn Socket.close(move s: Socket) needs { std.sys.Net } {
     match s { Socket { fd, .. } => std.sys.Net.close_quiet(move fd) }
@@ -36,7 +42,7 @@ fn enqueue(q: std.sync.Channel<Socket>, move s: Socket) needs { std.sys.Net } {
         .Err(error) => match error { .Full { item } => item.close(), .Closed { item } => item.close() }
     }
 }
-priv fn send(mut s: Socket, v: syncbase.core.WireValue) {
+fn send(mut s: Socket, v: syncbase.core.WireValue) {
     http.ws_encode_frame_into(mut s.tx,true,if s.binary { 2 } else { 1 },emit(v,s.binary),.None)
 }
 priv fn on_message(mut s: Socket, opts: Options, msg: syncbase.core.WireValue) needs { Workspace } {
@@ -58,8 +64,25 @@ priv fn on_message(mut s: Socket, opts: Options, msg: syncbase.core.WireValue) n
         s.closing = true
         return
     }
-    if (kind == "hello" || kind == "subscribe" || kind == "unsubscribe") && msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
-        send(mut s,.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
+    if kind == "awareness" {
+        if msg.get("frame") is .Some(v) { s.awareness = awareness(s.user.user_id,s.client_id,v.to_owned()) }
+        return
+    }
+    if kind == "hello" || kind == "subscribe" || kind == "unsubscribe" {
+        if kind == "hello" && msg.get("lastSeq") is .Some(seq) && seq.as_f64() is .Some(n) { s.last = count_of(n) }
+        if msg.get("subscriptions") is .Some(v) && v is .Array(items) {
+            if kind != "unsubscribe" { s.subscriptions = std.BTreeMap.new<u32,bool>() }
+            for item in items {
+                if item.as_f64() is .Some(x) && x.is_finite() {
+                    let h = if x >= 9223372036854775808.0 { std.u32.MAX } else if x < -9223372036854775808.0 { 0u32 } else { x.to_i64().to_u32() }
+                    if kind == "unsubscribe" { let _ = s.subscriptions.remove(h) } else { s.subscriptions.insert(h,true) }
+                }
+            }
+        }
+        if msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
+            send(mut s,.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
+        }
+        return
     }
     if kind != "mutate" && kind != "query" && kind != "aggregate" && kind != "explain" && kind != "delta" { return }
     let answer = dispatch(opts,s.user,kind.clone(),[],msg)
@@ -112,6 +135,12 @@ priv fn pump(mut s: Socket, opts: Options) -> bool needs { Workspace, std.sys.Ne
         s.tx.clear(); s.sent = 0
     }
     if s.closing { return false }
+    if s.lagged is .Some(head) {
+        s.last = std.num.max(s.last,head)
+        send(mut s,.Object([("type",.String("delta")),("batch",server_batch(Batch { head_seq: 0, prev_seq: .Some(head) }))]))
+        s.lagged = .None
+        return true
+    }
     match http.ws_decode_frame(s.rx.view_of(),16777216) {
         .Incomplete => {
             let n = std.sys.Net.recv(s.fd,mut s.rx) catch { e => return e.kind is .WouldBlock || e.is_interrupted() }
@@ -121,12 +150,17 @@ priv fn pump(mut s: Socket, opts: Options) -> bool needs { Workspace, std.sys.Ne
         _ => false
     }
 }
-fn tick(q: std.sync.Channel<Socket>, opts: Options) needs { Workspace, std.sys.Net } {
+fn tick(q: std.sync.Channel<Socket>, opts: Options) needs { Workspace, std.sys.Net, std.sys.Clock } {
     let n = q.len()
+    let publication = Workspace.next_publication()
     for _ in 0..n {
         match q.try_recv() {
             .Err(_) => break
-            .Ok(s) => if pump(mut s,opts) { enqueue(q,move s) } else { s.close() }
+            .Ok(s) => if pump(mut s,opts) {
+                if s.awareness is .Some(v) { broadcast(q,s,v); s.awareness = .None }
+                if publication is .Some(p) && !s.closing && s.user.workspace_id == p.workspace_id { publish(mut s,p) }
+                enqueue(q,move s)
+            } else { leave(q,s); s.close() }
         }
     }
 }

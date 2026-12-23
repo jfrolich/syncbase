@@ -164,8 +164,36 @@ async def bench_http(port):
     return (time.perf_counter()-start)*1e9/9600
 
 
+def presence(port):
+    def open_ws(s, user):
+        s.sendall(f"GET /sync/ws?user={user}&clientId=c{user}&groups=g HTTP/1.1\r\nHost: x\r\n"
+                  "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
+        f = s.makefile("rb")
+        assert b"101" in f.readline()
+        while f.readline().strip():
+            pass
+        return f
+
+    def receive(f):
+        opcode, n = f.read(2)
+        assert opcode == 129 and n <= 126
+        return f.read(n if n < 126 else int.from_bytes(f.read(2), "big"))
+
+    with connect(port) as first, connect(port) as second:
+        with open_ws(second, "b") as peer, open_ws(first, "a"):
+            raw = b'{"type":"awareness","frame":{"kind":"here","userId":"spoof","payload":[3,8]}}'
+            first.sendall(bytes([129,128+len(raw)]) + bytes(4) + raw)
+            frame = receive(peer)
+            assert json.loads(frame)["frame"]["userId"] == "a"
+            first.sendall(b"\x88\x80" + bytes(4))
+            gone = json.loads(receive(peer))["frame"]
+            assert gone["kind"] == "gone" and gone.pop("timestampMs") > 0
+            return frame, gone
+
+
 def network(root, bench):
     results = []
+    peers = []
     posts = []
     for route, body in [("delta", {}), ("delta", {"afterSeq": -1}), ("bootstrap", {}), ("bootstrap", {"models": ["bad"]}),
                         ("partial", {}), ("partial-batch", {}), ("mutate", {}), ("mutate", {"mutations": [{}]}),
@@ -197,12 +225,15 @@ def network(root, bench):
                 bad.sendall(b"GET / HTTP/1.1\r\ninvalid header\r\n\r\n")
                 assert b"400" in bad.recv(1024)
             results.append(replies)
+            peers.append(presence(port))
             if bench:
                 print(exe, "health req/s", round(1e9/statistics.median(asyncio.run(bench_http(port)) for _ in range(3))))
         finally:
             p.terminate()
             err = p.communicate(timeout=10)[1]
             assert not err and (exe != blood or p.returncode == 0), (p.returncode, err)
+    assert peers[0] == peers[1], peers
+    counts["ws"] += 2
     for a, b in zip(*results):
         assert a == b, (a,b)
         counts["http"] += 1

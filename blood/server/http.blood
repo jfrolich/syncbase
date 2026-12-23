@@ -6,9 +6,11 @@ pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
 pub service Workspace {
     fn command(name: str, workspace: Option<str>) -> str from {};
     fn request(user: User, call: Call) -> Answer from {};
+    fn next_publication() -> Option<Published> from {};
 }
 
 pub layer Stub: Workspace {
+    fn next_publication() -> Option<Published> { .None }
     fn command(name: str, workspace: Option<str>) -> str { "ok" }
     fn request(user: User, call: Call) -> Answer {
         let value: syncbase.core.WireValue = match call {
@@ -66,7 +68,7 @@ fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.Wir
         ("reason",.String(reason))]))
 }
 
-priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex<std.BTreeMap<u64,User>>) -> http.Outcome needs { Workspace, std.sys.Clock } {
+priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex<std.BTreeMap<u64,Session>>) -> http.Outcome needs { Workspace, std.sys.Clock } {
     if req.method() is .Options {
         return .Reply(http.Response.no_content().with_header("access-control-allow-origin","*")
             .with_header("access-control-allow-methods","GET, POST, OPTIONS")
@@ -93,7 +95,11 @@ priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex
     if (try std.num.parse_f64(version)) is .Ok(v) && upgrade_required(opts,v,false) is .Some(reason) { return reply(426,reason,binary) }
     if get && path == "/sync/ws" {
         let upgrade = handshake(req,id)
-        if upgrade is .Upgrade { .. } { pending.with { mut map => map.insert(id,user.clone()) } }
+        if upgrade is .Upgrade { .. } {
+            let client_id = first(query,"clientId") ?? "conn-${std.sys.Clock.wall().ns/1000000}"
+            let last = count_of(std.num.parse_f64(first(query,"lastSeq") ?? "") ?? 0.0)
+            pending.with { mut map => map.insert(id,Session { user: user.clone(), client_id: client_id.clone(), last }) }
+        }
         return upgrade
     }
     let is_bin = (req.header("content-type") ?? "").contains(BINARY_MIME)
@@ -111,7 +117,7 @@ priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex
 }
 
 layer Routes(opts: Options, sockets: std.sync.Channel<Socket>): http.Exchange, http.Ticker needs { Workspace, std.sys.Clock, std.sys.Net } {
-    let pending: std.sync.Mutex<std.BTreeMap<u64,User>> = std.sync.Mutex.new(std.BTreeMap.new<u64,User>())
+    let pending: std.sync.Mutex<std.BTreeMap<u64,Session>> = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get,"/sync/ws",1,http.RoutePolicy { route_kind: .Upgrade })?
         b.add(.Get,"/*path",2)?
