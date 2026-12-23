@@ -39,11 +39,12 @@ fn main() {
     let only = args.get(3).cloned().unwrap_or_default();
     println!("| Call | Rust µs | Blood µs | Blood / Rust |\n| --- | ---: | ---: | ---: |");
     // The middle time of a call over rounds that change from one library to the other.
+    let rounds = std::env::var("ROUNDS").map_or(15, |n| n.parse().unwrap());
     let bench = |name: &str, calls: usize, setup: &dyn Fn() -> Box<dyn FnMut(usize)>| {
         if !name.contains(&only) { return }
         let mut fs = libs.map(|l| with_lib(l, setup));
         let mut times = [vec![], vec![]];
-        for round in 0..15 {
+        for round in 0..rounds {
             for k in 0..2 {
                 with_lib(libs[k], || {
                     let start = Instant::now();
@@ -56,8 +57,8 @@ fn main() {
         let [a, b] = times.map(|t| t[t.len() / 2]);
         println!("| {name} | {a:.2} | {b:.2} | {:.2} |", b / a);
     };
-    let engines = libs.map(|l| with_lib(l, || filled(None)));
-    let engine = || engines[(!std::ptr::eq(lib(), libs[0])) as usize].clone();
+    let engines = libs.map(|_| std::cell::OnceCell::new());
+    let engine = || engines[(!std::ptr::eq(lib(), libs[0])) as usize].get_or_init(|| filled(None)).clone();
     let on = |name: &str, calls: usize, f: &'static dyn Fn(&SyncbaseNativeEngine, usize)| bench(name, calls, &|| { let e = engine(); Box::new(move |i| f(&e, i)) });
 
     on("headSeq", 20_000, &|e, _| { e.head_seq(); });

@@ -45,19 +45,25 @@ struct HandlerTable {
 pub struct Lib {
     lib: libloading::Library,
     symbols: Mutex<HashMap<&'static str, usize>>,
+    /// 0 or 1: a process loads at most two.
+    number: usize,
 }
 
 impl Lib {
     pub fn load(path: &str) -> &'static Lib {
         let lib = unsafe { libloading::Library::new(path) }.unwrap_or_else(|e| panic!("{path}: {e}"));
-        let lib: &'static Lib = Box::leak(Box::new(Lib { lib, symbols: Mutex::default() }));
+        let mut instances = INSTANCES.lock().unwrap();
+        let number = instances.len();
+        assert!(number < 2, "a third library");
+        let lib: &'static Lib = Box::leak(Box::new(Lib { lib, symbols: Mutex::default(), number }));
         type Init = unsafe extern "C" fn(*const HandlerTable);
         let init: Init = unsafe { std::mem::transmute(lib.symbol("uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler")) };
         let table = Box::leak(Box::new(HandlerTable {
-            apply: if INSTANCES.lock().unwrap().is_empty() { apply::<0> } else { apply::<1> },
+            apply: if number == 0 { apply::<0> } else { apply::<1> },
             free: free_handler,
         }));
-        INSTANCES.lock().unwrap().push(lib);
+        instances.push(lib);
+        drop(instances);
         unsafe { init(table) };
         lib
     }
@@ -126,13 +132,13 @@ impl Lib {
     }
 }
 
-/// The address of a symbol of `$lib`, looked up once per place for a process with one library.
+/// The address of a symbol of `$lib`, looked up once per place and library, so that a benchmark
+/// of two libraries does not charge the second for looking up.
 macro_rules! cached {
     ($lib:expr, $name:literal) => {{
-        static AT: OnceLock<(usize, usize)> = OnceLock::new();
+        static AT: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
         let lib: &Lib = $lib;
-        let (owner, at) = *AT.get_or_init(|| (lib as *const Lib as usize, lib.symbol($name)));
-        if owner == lib as *const Lib as usize { at } else { lib.symbol($name) }
+        *AT[lib.number].get_or_init(|| lib.symbol($name))
     }};
 }
 use cached;
