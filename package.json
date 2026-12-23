@@ -11,6 +11,7 @@
     "test:fuzz": "bun run test:fuzz:ts && bun run test:fuzz:rust",
     "test:fuzz:ts": "bun scripts/run-fuzz.ts",
     "test:fuzz:rust": "cargo test --workspace --release -- --ignored",
+    "test:blood": "bun scripts/compare-blood.ts",
     "test:formal": "bun scripts/run-formal.ts",
     "test:all": "bun run test && bun run test:rust && bun run test:fuzz && bun run test:formal",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
