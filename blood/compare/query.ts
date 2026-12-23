@@ -118,7 +118,7 @@ const VALUES: Record<string, (r: Rng) => Scalar> = {
   n: (r) => r.pick([...[1n, 2n, 3n, 4n, 5n, 1n, 2n], 0, -0, 0n, 1.5, 2, 5, 1e300, NaN, Infinity, -Infinity, 2n ** 53n + 1n, 2 ** 53, -(2n ** 63n), 2n ** 63n - 1n, 2 ** 63, "5", true]),
   rank: (r) => BigInt(r.int(200)),
   done: (r) => r.next() < 0.5,
-  title: (r) => words(r, 6), body: (r) => (r.next() < 0.05 ? 7n : words(r, 40)),
+  title: (r) => words(r, 6), body: (r) => (r.next() < 0.05 ? 7n : words(r, r.pick([40, 40, 40, 400]))), // the index rounds long lengths
   tags: (r) => (r.next() < 0.1 ? "tag" : { json: r.pick(['["a","b"]', '["a","a",null]', "[]", "[1,2.5,true]", '[{"b":1},[2]]', '{"a":1}', "[bad", '"a"', "3"]) }),
   data: (r) => Uint8Array.from({ length: r.int(3) }, () => r.pick([0, 1, 0xab, 0xff])),
   at: (r) => r.pick(TIMES),
