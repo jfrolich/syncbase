@@ -13,31 +13,14 @@ pub struct Options {
     max_group_mutations: u64 = 20000
     wal_fsync: bool = true
     delta_retain: u64 = 50000
+    /// Sets of caches per workspace: that many reads run at once.
+    readers: u64 = 4
+    /// Groups of threads that write and run jobs, each for a share of the workspaces.
+    lanes: u64 = 4
+    /// Threads that answer requests.
+    workers: u64 = 8
 }
 pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
-pub shareable service Workspace {
-    fn command(name: str, workspace: Option<str>) -> str from {};
-    fn request(user: User, call: Call) -> Answer from {};
-    fn broadcast_head(workspace: str) -> u64 from {};
-    fn next_publication() -> Option<Published> from {};
-}
-
-pub layer Stub: Workspace {
-    fn broadcast_head(workspace: str) -> u64 { 0 }
-    fn next_publication() -> Option<Published> { .None }
-    fn command(name: str, workspace: Option<str>) -> str { "ok" }
-    fn request(user: User, call: Call) -> Answer {
-        let value: syncbase.core.WireValue = match call {
-            .Delta(_,_) => server_batch(Batch { head_seq: 0, delta: .Some((false,false)) })
-            .Commit(_) => server_batch(Batch { head_seq: 0 })
-            .Bootstrap(_) => .Object([("rows",.Array([])),("headSeq",.Int(0)),("schemaVersion",.Int(1))])
-            .Partial(_) | .Point(_,_) => .Object([("rows",.Array([])),("firstSeq",.Int(0)),("schemaVersion",.Int(1))])
-            .Read(_,_) => .Object([])
-        }
-        Answer { value }
-    }
-}
-
 priv fn decode(data: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -69,7 +52,7 @@ priv fn response(status: u16, move bytes: Vec<u8>, mime: str) -> http.Outcome {
     .Reply(http.Response.bytes(status,move bytes).with_content_type(mime).with_header("access-control-allow-origin","*"))
 }
 fn plain(status: u16, text: str) -> http.Outcome { response(status,syncbase.core.copy_bytes(text),"text/plain") }
-priv fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome {
+fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome {
     response(status,emit(v,binary),if binary { BINARY_MIME } else { "application/json" })
 }
 fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.WireValue> {
@@ -82,64 +65,61 @@ fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.Wir
         ("reason",.String(reason))]))
 }
 
-priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex<std.BTreeMap<u64,Session>>) -> http.Outcome needs { Workspace, std.sys.Clock } {
-    if req.method() is .Options {
-        return .Reply(http.Response.no_content().with_header("access-control-allow-origin","*")
-            .with_header("access-control-allow-methods","GET, POST, OPTIONS")
-            .with_header("access-control-allow-headers","content-type, authorization, accept, x-user, x-syncbase-schema-version"))
-    }
-    let get = req.method() is .Get
-    let post = req.method() is .Post
-    let path = std.text.from_utf8_lossy(req.path())
-    if get && path == "/health" { return response(200,syncbase.core.copy_bytes("{\"ok\":true}"),"application/json") }
-    let binary = (req.header("accept") ?? "").contains(BINARY_MIME)
-    if (post && (path == "/_admin/flush" || path == "/_admin/settle")) || (get && path == "/_admin/describe") {
-        let result = Workspace.command(path[8..].clone(),req.header("x-workspace"))
-        return reply(200,.Object([("result",.String(result))]),binary)
-    }
-    if !path.starts_with("/sync/") { return plain(404,"Not Found") }
-    let query = query_pairs(req.query())
+/// The answer to a request, or the commit that will answer it and whether in binary.
+enum Routed { Done(http.Outcome), Commit(User,Vec<Mutation>,bool) }
+
+priv fn who(opts: Options, req: http.Request) -> Option<User> needs { std.sys.Clock } {
     let headers: Vec<(str,str)> = []
     for name in ["authorization","x-user","x-groups","x-workspace"] {
         if req.header(name) is .Some(s) { headers.push((name.clone(),s.clone())) }
     }
-    let now = std.num.max(0i64,std.sys.Clock.wall().ns/1000000000).to_f64()
-    let .Some(user) = opts.auth.authenticate(headers,query,now) else { return plain(401,"Unauthorized") }
+    opts.auth.authenticate(headers,query_pairs(req.query()),std.num.max(0i64,std.sys.Clock.wall().ns/1000000000).to_f64())
+}
+priv fn outdated(opts: Options, req: http.Request, query: Vec<(str,str)>) -> Option<syncbase.core.WireValue> {
     let version = req.header("x-syncbase-schema-version") ?? (first(query,"schemaVersion") ?? "")
-    if (try std.num.parse_f64(version)) is .Ok(v) && upgrade_required(opts,v,false) is .Some(reason) { return reply(426,reason,binary) }
-    if get && path == "/sync/ws" {
-        let upgrade = handshake(req,id)
-        if upgrade is .Upgrade { .. } {
-            let client_id = first(query,"clientId") ?? "conn-${std.sys.Clock.wall().ns/1000000}"
-            let last = count_of(std.num.parse_f64(first(query,"lastSeq") ?? "") ?? 0.0)
-            let joined = Workspace.broadcast_head(user.workspace_id)
-            pending.with { mut map => map.insert(id,Session { user: user.clone(), client_id: client_id.clone(), last, joined }) }
-        }
-        return upgrade
+    let .Ok(v) = try std.num.parse_f64(version) else { return .None }
+    upgrade_required(opts,v,false)
+}
+priv fn wants_binary(req: http.Request) -> bool { (req.header("accept") ?? "").contains(BINARY_MIME) }
+
+/// Answer a request on a thread that may wait.
+fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.Clock } {
+    let get = req.method() is .Get
+    let post = req.method() is .Post
+    let path = std.text.from_utf8_lossy(req.path())
+    let binary = wants_binary(req)
+    if (post && (path == "/_admin/flush" || path == "/_admin/settle")) || (get && path == "/_admin/describe") {
+        let result = rt.command(path[8..].clone(),req.header("x-workspace"))
+        return .Done(reply(200,.Object([("result",.String(result))]),binary))
     }
+    if !path.starts_with("/sync/") { return .Done(plain(404,"Not Found")) }
+    let .Some(user) = who(rt.opts,req) else { return .Done(plain(401,"Unauthorized")) }
+    let query = query_pairs(req.query())
+    if outdated(rt.opts,req,query) is .Some(reason) { return .Done(reply(426,reason,binary)) }
     let is_bin = (req.header("content-type") ?? "").contains(BINARY_MIME)
     let body: syncbase.core.WireValue = .Object([])
     if req.body_bytes().len() > 0 {
-        let .Ok(parsed) = try parse_body(req.body_bytes(),is_bin) else { return reply(400,.Object([("error",.String("invalid request body"))]),binary) }
+        let .Ok(parsed) = try parse_body(req.body_bytes(),is_bin) else { return .Done(reply(400,.Object([("error",.String("invalid request body"))]),binary)) }
         body = move parsed
     }
     let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
     let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
-    if !(post && (read || write)) && !(get && read) { return plain(404,"Not Found") }
-    let result = dispatch(opts,user,path[6..].clone(),query,body)
-    if result.status == 400 && result.value is .String(text) { return plain(400,text) }
-    reply(result.status,result.value,binary)
-}
-
-layer Offload(opts: Options): http.WorkerHandler needs { Workspace, std.sys.Clock } {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let unused = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
-        defer { let _ = unused.into_inner() }
-        route(opts,req,meta.conn_id.raw(),unused)
+    if !(post && (read || write)) && !(get && read) { return .Done(plain(404,"Not Found")) }
+    match dispatch(rt,user,path[6..].clone(),query,body) {
+        .Commit(mutations) => .Commit(user,mutations,binary)
+        .Answer(a) => {
+            if a.status == 400 && a.value is .String(text) { return .Done(plain(400,text)) }
+            .Done(reply(a.status,a.value,binary))
+        }
     }
 }
 
-layer Routes(opts: Options, sockets: std.sync.Channel<Socket>): http.Exchange, http.Ticker needs { Workspace, std.sys.Clock, std.sys.Net } {
+/// Bodies longer than this are read only for callers who may send them.
+priv const FREE_BODY: u64 = 65536
+/// Handshakes whose connection has yet to arrive.
+priv const MOST_PENDING: u64 = 4096
+
+layer Routes(rt: Runtime): http.Exchange needs { std.sys.Clock, std.sys.Net } {
     let pending: std.sync.Mutex<std.BTreeMap<u64,Session>> = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get,"/sync/ws",1,http.RoutePolicy { route_kind: .Upgrade })?
@@ -148,20 +128,39 @@ layer Routes(opts: Options, sockets: std.sync.Channel<Socket>): http.Exchange, h
         b.add_with_plan(.Post,"/*path",3,.Worker { max_bytes: .Some(67108864) })?
         b.add(.Options,"/*path",4)?
     }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !(req.method() is .Post) { return .Proceed }
+        let n: Option<u64> = try std.num.parse_u64(req.header("content-length") ?? "")
+        if (n ?? std.u64.MAX) <= FREE_BODY || who(rt.opts,req).is_some() { return .Proceed }
+        .Reply(http.Response.bytes(401,syncbase.core.copy_bytes("Unauthorized")).with_content_type("text/plain").with_header("access-control-allow-origin","*"))
+    }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        route(opts,req,meta.conn_id.raw(),pending)
+        if req.method() is .Options {
+            return .Reply(http.Response.no_content().with_header("access-control-allow-origin","*")
+                .with_header("access-control-allow-methods","GET, POST, OPTIONS")
+                .with_header("access-control-allow-headers","content-type, authorization, accept, x-user, x-syncbase-schema-version"))
+        }
+        let path = std.text.from_utf8_lossy(req.path())
+        if !(req.method() is .Get) || (path != "/health" && path != "/sync/ws") { return plain(404,"Not Found") }
+        if path == "/health" { return response(200,syncbase.core.copy_bytes("{\"ok\":true}"),"application/json") }
+        let .Some(user) = who(rt.opts,req) else { return plain(401,"Unauthorized") }
+        let query = query_pairs(req.query())
+        if outdated(rt.opts,req,query) is .Some(reason) { return reply(426,reason,wants_binary(req)) }
+        let id = meta.conn_id.raw()
+        let upgrade = handshake(req,id)
+        if upgrade is .Upgrade { .. } {
+            let client_id = first(query,"clientId") ?? "conn-${std.sys.Clock.wall().ns/1000000}"
+            let last = count_of(std.num.parse_f64(first(query,"lastSeq") ?? "") ?? 0.0)
+            pending.with { mut map =>
+                if map.len() >= MOST_PENDING { let _ = map.pop_first() }
+                map.insert(id,Session { user: user.clone(), client_id: client_id.clone(), last })
+            }
+        }
+        upgrade
     }
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
-        let user = pending.with { mut map => map.remove(flight.raw()) }
-        let .Some(u) = user else { return .Some(move detached) }
-        enqueue(sockets,Socket.new(move detached,move u))
+        let .Some(s) = pending.with { mut map => map.remove(flight.raw()) } else { return .Some(move detached) }
+        rt.post.add(Socket.new(move detached,move s))
         .None
-    }
-    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
-        let _ = pending.with { mut map => map.remove(meta.conn_id.raw()) }
-    }
-    fn on_tick(now_ms: u64) -> http.TickAction {
-        tick(sockets,opts)
-        .Continue
     }
 }

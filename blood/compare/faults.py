@@ -139,6 +139,12 @@ def wait(check, seconds=10):
 CASES = {}
 
 
+def blood_only(exe, ok, what):
+    """Rust's server fails here; `review.md` lists it."""
+    assert ok or exe != sys.argv[1], what
+    return what
+
+
 def case(f):
     CASES[f.__name__] = f
     return f
@@ -221,6 +227,18 @@ def jobs_go_on_under_steady_writes(exe, d, probe):
 
 
 @case
+def jobs_start_after_a_reopen(exe, d, probe):
+    with Server(exe, d, '--flush-rows', '1000') as s:
+        for i in range(40):
+            s.put(str(i))
+        s.kill()
+    with Server(exe, d, '--flush-rows', '16') as s:
+        assert len(s.ids()) == 40
+        wait(lambda: s.describe().startswith('0 unflushed'), 5)
+    return 'ok'
+
+
+@case
 def flush_ends_under_steady_writes(exe, d, probe):
     with Server(exe, d) as s:
         stop = threading.Event()
@@ -250,6 +268,81 @@ def many_clients_at_once_are_served(exe, d, probe):
             heads = list(pool.map(lambda i: s.put(str(i)), range(600)))
         assert sorted(heads)[-1] == 600 and len(s.ids()) == 600
     return 'ok'
+
+
+@case
+def a_connection_misses_nothing_while_it_joins(exe, d, probe):
+    """Every commit reaches a new connection live or shows up as a gap or in its catch-up."""
+    with Server(exe, d) as s:
+        stop = threading.Event()
+        def work(c):
+            n = 0
+            while not stop.is_set():
+                s.put(f'{c}-{n}')
+                n += 1
+        lost = 0
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            tasks = [pool.submit(work, c) for c in range(4)]
+            for i in range(150):
+                # A client that comes back with the head it has just heard of.
+                after = s.call('delta', dict(lastSeq=1 << 50))['headSeq']
+                with Peer(s, after=after) as p:
+                    p.send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=1)
+                    cursor, gap = after, False
+                    seen = set()
+                    for _ in range(3):
+                        m = p.recv()
+                        assert m['type'] == 'delta'
+                        b = m['batch']
+                        if b['prevSeq'] > cursor:
+                            gap = True
+                            break
+                        seen |= {e['seq'] for e in b['events']}
+                        cursor = max(cursor, b['headSeq'])
+                    if not gap and seen != set(range(after+1, cursor+1)):
+                        lost += 1
+            stop.set()
+            for t in tasks:
+                t.result()
+    return blood_only(exe, lost == 0, f'{lost} of 150 lost')
+
+
+@case
+def a_slow_disk_does_not_stop_the_sockets(exe, d, probe):
+    """Pings are answered while mutations of other sockets wait for the disk."""
+    with Server(exe, d) as s:
+        with Peer(s, 'a') as a, Peer(s, 'b', groups='z') as b:
+            n = 300
+            for i in range(n):
+                op = dict(op='put', model='Team', id=str(i), fields=dict(name='x'*2000), syncGroups=['a'])
+                a.send(type='mutate', id=i, mutations=[dict(clientEventId=str(i), op=op)])
+            waits = []
+            for i in range(50):
+                t = time.perf_counter()
+                b.send(type='ping', id=i)
+                assert b.until('pong')['id'] == i
+                waits.append(time.perf_counter()-t)
+            got = set()
+            while len(got) < n:
+                m = a.recv()
+                if m['type'] == 'result':
+                    got.add(m['id'])
+    p90 = round(sorted(waits)[45]*1000, 1)
+    return blood_only(exe, p90 < 50, p90)
+
+
+@case
+def bodies_without_a_token_are_not_read(exe, d, probe):
+    s = Server(exe, d)
+    with s:
+        with socket.create_connection(('127.0.0.1', s.port), timeout=5) as c:
+            c.sendall(b'POST /sync/mutate HTTP/1.1\r\nHost: x\r\nContent-Length: 60000000\r\n\r\n')
+            c.settimeout(3)
+            try:
+                got = c.recv(100).split(b'\r\n')[0].decode()
+            except TimeoutError:
+                got = 'waits for the body'
+            return blood_only(exe, '401' in got, got)
 
 
 @case
@@ -354,6 +447,33 @@ def shutdown_answers_what_it_took(exe, d, probe):
     with Server(exe, d) as s:
         assert acked <= s.ids(), acked-s.ids()
     return 'ok' if took < 8 else took
+
+
+@case
+def workspaces_do_not_wait_for_each_other(exe, d, probe):
+    """A long scan of one workspace leaves another's point reads fast."""
+    with Server(exe, d) as s:
+        for b in range(10):
+            ops = [dict(clientEventId=f'{b}-{k}', op=dict(op='put', model='Team', id=f'{b}-{k}', fields=dict(name=f'n{k} '*20), syncGroups=['a'])) for k in range(4000)]
+            s.call('mutate', dict(mutations=ops), workspace='big')
+        s.put('1', workspace='small')
+        stop = threading.Event()
+        def scan():
+            while not stop.is_set():
+                s.raw('bootstrap', '{}', workspace='big', timeout=60)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            tasks = [pool.submit(scan) for _ in range(2)]
+            time.sleep(.3)
+            waits = []
+            for _ in range(60):
+                t = time.perf_counter()
+                s.call('partial?model=Team&index=id&value=1', workspace='small', timeout=60)
+                waits.append(time.perf_counter()-t)
+            stop.set()
+            for t in tasks:
+                t.result()
+    p90 = round(sorted(waits)[54]*1000, 1)
+    return blood_only(exe, p90 < 50, p90)
 
 
 if __name__ == '__main__':

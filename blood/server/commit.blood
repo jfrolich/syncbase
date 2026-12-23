@@ -77,9 +77,9 @@ priv fn full_row(k: syncbase.core.RowKey, row: syncbase.core.RowState, groups: V
     syncbase.core.MutationOp { key: k.clone(), groups: opt, action: .Batch(ops) }
 }
 
-priv fn plan(mut s: Space, requests: Vec<Commit>, mut answers: Vec<Batch>, mut plans: Vec<Plan>) -> syncbase.core.ServerBatch
+priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, known: Known, requests: Vec<Commit>, mut answers: Vec<Batch>, mut plans: Vec<Plan>) -> syncbase.core.ServerBatch
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
-    let batch = syncbase.core.ServerBatch { head_seq: s.engine.head_seq() }
+    let batch = syncbase.core.ServerBatch { head_seq: e.head_seq() }
     let staged = std.BTreeMap.new<syncbase.core.RowKey,Previous>()
     let seen = std.BTreeSet.new<str>()
     for i in 0..requests.len() {
@@ -87,19 +87,19 @@ priv fn plan(mut s: Space, requests: Vec<Commit>, mut answers: Vec<Batch>, mut p
         for m in requests[i].mutations {
             let ids: Vec<str> = [m.client_event_id.clone()]
             for c in m.coalesced { if c != m.client_event_id { ids.push(c.clone()) } }
-            if m.op is .Err(e) { reject(mut answers[i],ids,"invalid mutation: ${e.reason}"); continue }
+            if m.op is .Err(bad) { reject(mut answers[i],ids,"invalid mutation: ${bad.reason}"); continue }
             let .Ok(op) = m.op else { fail syncbase.core.Error.Corrupt }
             let models: Vec<str> = [op.key.model.clone()]
             if op.action is .Batch(children) { for c in children { models.push(c.key.model.clone()) } }
             if models.any({ name => name.starts_with("__sb_") }) { reject(mut answers[i],ids,"forbidden: reserved system model"); continue }
-            if !ids.any({ id => !s.ids.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
+            if !ids.any({ id => !known.ids.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
             let unknown: Option<str> = .None
-            for name in models { if s.engine.schema.get_model(name) is .None { unknown = .Some(name.clone()); break } }
+            for name in models { if e.schema.get_model(name) is .None { unknown = .Some(name.clone()); break } }
             if unknown is .Some(name) { reject(mut answers[i],ids,"unknown model: $name"); continue }
             if op.action is .Command(name,_) { reject(mut answers[i],ids,"unknown command '$name'"); continue }
             let k = op.row_key()
-            let .Some(model) = s.engine.schema.get_model(k.model) else { fail syncbase.core.Error.Corrupt }
-            let prev = staged.get_cloned(k) ?? previous(model,k,s.engine.get_raw_confirmed(k.model,k.id,mut s.reads)?)?
+            let .Some(model) = e.schema.get_model(k.model) else { fail syncbase.core.Error.Corrupt }
+            let prev = staged.get_cloned(k) ?? previous(model,k,e.get_raw_confirmed(k.model,k.id,mut c)?)?
             if refusal(model,op,prev,requests[i].user.sync_groups) is .Some(reason) { reject(mut answers[i],ids,reason); continue }
             let after = prev.groups.clone()
             if op.groups is .Some(target) && !target.is_empty() && !(op.action is .Delete) { after = target.clone(); after.sort(); after.dedup() }
@@ -120,45 +120,101 @@ priv fn plan(mut s: Space, requests: Vec<Commit>, mut answers: Vec<Batch>, mut p
     batch
 }
 
+/// Apply a batch: `false` if the engine refuses it and nothing changed.
 priv fn apply_events(log: std.sync.Mutex<ServerWal>, mut engine: syncbase.core.SyncbaseEngine, batch: syncbase.core.ServerBatch) -> bool
     needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.ObjectError } {
-    provide { EngineWal(log), NoCommands } {
-        try { let _ = engine.apply_server_batch(batch)?; true } catch {
-            syncbase.core.Error.Corrupt | syncbase.core.Error.InvalidTag | syncbase.core.Error.Eof | syncbase.core.Error.Checksum => false
-            _ => ?
+    let result = provide { EngineWal(log), NoCommands } {
+        try { let _ = engine.apply_server_batch(batch)?; Result<bool,syncbase.core.ObjectError>.Ok(true) } catch {
+            syncbase.core.Error.Corrupt | syncbase.core.Error.InvalidTag | syncbase.core.Error.Eof | syncbase.core.Error.Checksum => Result<bool,syncbase.core.ObjectError>.Ok(false)
+            _ => Result<bool,syncbase.core.ObjectError>.Err(.Storage)
         }
     }
+    let ok = result is .Ok(true)
+    if !ok { log.with { mut w => w.clear_staged() } }
+    if move result is .Err(e) { fail e }
+    ok
 }
-fn Space.apply(mut s: Space, requests: Vec<Commit>) -> Applied
-    needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+
+/// What a group did to the engine: the plans and events that it took, and those that it refused.
+priv struct Outcome { kept: Vec<(u64,syncbase.core.CommittedEvent)> = [], refused: Vec<(u64,syncbase.core.CommittedEvent)> = [], due: bool = false, broken: bool = false }
+
+priv fn change(log: std.sync.Mutex<ServerWal>, mut e: syncbase.core.SyncbaseEngine, plans: Vec<Plan>, batch: syncbase.core.ServerBatch, opts: Options) -> Outcome
+    needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } {
+    let out = Outcome {}
+    log.with { mut w => for i in 0..plans.len() { w.stage_groups(batch.events[i].seq,plans[i].groups.clone()) } }
+    let all = try apply_events(log,mut e,batch)
+    if all is .Err(_) { out.broken = true; return out }
+    let whole = all is .Ok(true)
+    for i in 0..plans.len() {
+        let ev = batch.events[i].clone()
+        if !whole {
+            // Without the events that the engine refuses, the others move up.
+            ev.seq = e.head_seq()+1
+            log.with { mut w => w.stage_groups(ev.seq,plans[i].groups.clone()) }
+            let one = try apply_events(log,mut e,syncbase.core.ServerBatch { head_seq: ev.seq, events: [ev.clone()] })
+            if one is .Err(_) { out.broken = true; break }
+            if one is .Ok(false) { out.refused.push((i,move ev)); continue }
+        }
+        out.kept.push((i,move ev))
+    }
+    out.due = e.job_kind().is_none() && next_job(e,opts,false).is_some()
+    out
+}
+
+priv fn Space.prepare(s: Space, known: Known, requests: Vec<Commit>, mut answers: Vec<Batch>, mut plans: Vec<Plan>) -> Option<syncbase.core.ServerBatch>
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } {
+    s.warm.with { mut c => s.look_with(mut c,{ e,mut reads =>
+        let result: Option<syncbase.core.ServerBatch> = try plan(e,mut reads,known,requests,mut answers,mut plans)
+        result
+    }) }
+}
+/// The row as the group left it: only the thread that asks changes rows.
+priv fn Space.after_group(s: Space, k: syncbase.core.RowKey) -> Option<Option<syncbase.core.RowState>> needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } {
+    s.warm.with { mut c => s.look_with(mut c,{ e,mut reads =>
+        let row: Option<Option<syncbase.core.RowState>> = try e.get_raw_confirmed(k.model,k.id,mut reads)
+        row
+    }) }
+}
+
+/// Apply commits as one group, in the log but not yet synced. `None` if none of it was applied.
+fn Space.apply(s: Space, requests: Vec<Commit>, opts: Options) -> Option<(Applied,bool)>
+    needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } {
     let answers: Vec<Batch> = []
     let plans: Vec<Plan> = []
-    let batch = plan(mut s,requests,mut answers,mut plans)?
+    let planned = s.known.with { mut known => s.prepare(known,requests,mut answers,mut plans) }
+    let .Some(batch) = move planned else { return .None }
+    let head = if plans.is_empty() { batch.head_seq } else { 0 }
     let records: Vec<(History,Vec<u32>)> = []
+    let due = false
     if !plans.is_empty() {
-        s.log.with { mut w => for i in 0..plans.len() { w.stage_groups(batch.events[i].seq,plans[i].groups.clone()) } }
-        let applied = apply_events(s.log,mut s.engine,batch)?
-        if !applied { s.log.with { mut w => w.clear_staged() } }
-        for i in 0..plans.len() {
+        let done = s.engine.write { mut e => change(s.log,mut e,plans,batch,opts) }
+        due = done.due
+        if done.broken {
+            // Clients would miss what the engine has of this group.
+            if !done.kept.is_empty() { s.failed.store(true,.Release) }
+            return .None
+        }
+        for (i,ev) in done.refused {
+            reject(mut answers[plans[i].request],ev.coalesced_client_event_ids.clone() ?? ev.confirmed_client_ids(),"invalid mutation: corrupt data")
+        }
+        s.known.with { mut known => for (_,ev) in done.kept { known.add(ev) } }
+        for (i,taken) in done.kept {
             let p = plans[i].clone()
-            let ev = batch.events[i].clone()
-            if !applied {
-                ev.seq = s.engine.head_seq()+1
-                s.log.with { mut w => w.stage_groups(ev.seq,p.groups.clone()) }
-                let one = syncbase.core.ServerBatch { head_seq: ev.seq, events: [ev.clone()] }
-                if !apply_events(s.log,mut s.engine,one)? {
-                    s.log.with { mut w => w.clear_staged() }
-                    reject(mut answers[p.request],ev.coalesced_client_event_ids.clone() ?? ev.confirmed_client_ids(),"invalid mutation: corrupt data")
-                    continue
+            let ev = taken.clone()
+            if p.materialize {
+                let op: Option<syncbase.core.MutationOp> = .None
+                if s.after_group(ev.op.key) is .Some(row) {
+                    if move row is .Some(r) { op = try full_row(ev.op.key,r,p.groups.after) } else { op = .Some(ev.op.clone()) }
                 }
+                let .Some(all) = move op else { s.failed.store(true,.Release); return .None }
+                ev.op = all
             }
-            if p.materialize && s.engine.get_raw_confirmed(ev.op.key.model,ev.op.key.id,mut s.reads)? is .Some(row) { ev.op = full_row(ev.op.key,row,p.groups.after)? }
             let h = History { event: ev, groups: .Some(p.groups) }
             answers[p.request].events.push(h.clone())
             records.push((h,p.hashes))
         }
+        head = s.engine.read { e => e.head_seq() }
     }
-    let head = s.engine.head_seq()
     for a in mut answers { a.head_seq = head }
-    Applied { answers, publication: Published { workspace_id: s.id.clone(), head, records } }
+    .Some((Applied { answers, publication: Published { workspace_id: s.id.clone(), head, records } },due))
 }

@@ -131,6 +131,11 @@ def ids(port):
     return keys
 
 
+def says_gap(frame, after):
+    batch = frame.get('batch', {})
+    return frame['type'] == 'delta' and not batch['events'] and batch['headSeq'] == 0 and batch['prevSeq'] > after
+
+
 @contextlib.contextmanager
 def peer(port, name, groups, after=0, token='', status=101, binary=False, version=1, ping=True):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as s, s.makefile('rb') as f:
@@ -177,6 +182,9 @@ def peer(port, name, groups, after=0, token='', status=101, binary=False, versio
         # watcher upgrades. Never consume a delta here, even on reconnect.
         while name == 'watch' and frame['type'] == 'awareness':
             assert frame['frame']['kind'] == 'gone' and frame['frame']['userId'] in ('a','b')
+            frame = recv()
+        # Blood says at once that the cursor is behind the head; Rust only with the next commit.
+        if says_gap(frame, after):
             frame = recv()
         assert frame['type'] == 'pong', frame
         yield send, recv
@@ -510,7 +518,8 @@ def live(exe, directory):
                 heard = []
                 while len(heard) < 32:
                     batch = recv()['batch']
-                    assert batch['prevSeq'] == pushed, batch
+                    # Blood announced the head when the peer said hello.
+                    assert batch['prevSeq'] == pushed or not heard and batch['prevSeq'] == pushed+1, batch
                     for e in batch['events']:
                         cursor += 1
                         assert e['seq'] == cursor == written[e['op']['id']]

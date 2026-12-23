@@ -6,24 +6,24 @@ priv fn columns(map: std.BTreeMap<str,syncbase.core.Value>) -> Vec<(str,syncbase
     items
 }
 
-priv fn execute(mut s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32) -> syncbase.core.WireValue
+priv fn execute(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32) -> syncbase.core.WireValue
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError, syncbase.core.QueryError } {
-    let v = s.engine.confirmed_view()
-    let head = s.engine.head_seq()
+    let v = e.confirmed_view()
+    let head = e.head_seq()
     let filter = syncbase.core.SyncFilter { sync_groups: groups.clone() }
     if kind == "explain" {
-        let x = v.explain(spec,.Some(filter),analyze,mut s.reads)?
+        let x = v.explain(spec,.Some(filter),analyze,mut c)?
         let .Object(entries) = parse_json(x.to_host_json().view_of())? else { fail syncbase.core.Error.Corrupt }
         entries.push(("headSeq",syncbase.core.WireValue.number(head.to_f64())))
         return .Object(move entries)
     }
     if kind == "aggregate" {
-        let x = v.aggregate(spec,.Some(filter),mut s.reads)?
+        let x = v.aggregate(spec,.Some(filter),mut c)?
         let rows: Vec<Vec<(str,syncbase.core.Value)>> = []
         for g in x.groups { rows.push(columns(g.columns)) }
         return aggregate_result(rows,x.total_groups,x.has_next,head)
     }
-    let x = v.query(spec,.Some(filter),mut s.reads)?
+    let x = v.query(spec,.Some(filter),mut c)?
     if kind == "partial" {
         let rows: Vec<(syncbase.core.RowKey,syncbase.core.RowState)> = []
         for h in x.hits {
@@ -45,13 +45,13 @@ priv fn execute(mut s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: 
     query_result(hits,x.has_next,x.total,x.next_cursor,head)?
 }
 
-fn Space.read(mut s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32) -> Answer needs { std.sys.Fs } {
+fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32) -> Answer needs { std.sys.Fs } {
     provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
-        try { Answer { value: execute(mut s,kind,spec,groups,analyze,version)? } } catch {
+        s.look { e,mut c => try { Answer { value: execute(e,mut c,kind,spec,groups,analyze,version)? } } catch {
             syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => Answer { status: 400, value: .Object([("error",.String("invalid query"))]) }
             syncbase.core.Error.Corrupt | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Checksum |
             syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage |
             syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform => Answer { status: 500, value: .Object([("error",.String("storage error"))]) }
-        }
+        } }
     }
 }

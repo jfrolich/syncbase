@@ -11,9 +11,11 @@ pub linear struct ServerWal {
     priv used: u64 = 0
     priv allocated: u64 = 0
     priv last: u64 = 0
+    /// A write failed: what follows `used` is not zero.
+    priv torn: bool = false
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
     priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
-    priv saved: Option<Vec<u8>> = .None
+    priv saved: Option<syncbase.core.Manifest> = .None
 }
 
 pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -68,6 +70,11 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
     let crc = std.hash.crc32(log.record.view_of()[8..])
     log.record.put_u32_le(0,len.to_u32())
     log.record.put_u32_le(4,crc)
+    if log.torn && log.current is .Some(fd) {
+        std.sys.Fs.truncate(fd,log.used) catch { _ => fail .Storage }
+        log.allocated = log.used
+        log.torn = false
+    }
     if log.used >= ROTATE_BYTES && log.current is .Some(fd) {
         std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage }
         close_file(std.mem.replace(mut log.current,.None))
@@ -84,8 +91,10 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
         close_file(std.mem.replace(mut log.current,.Some(move file)))
         log.used = 0
         log.allocated = 0
+        log.torn = false
     }
     let .Some(fd) = log.current else { fail .Storage }
+    log.torn = true
     let end = log.used + log.record.len()
     if log.fsync && end > log.allocated {
         let zeros = std.bytes.Bytes.zeroed(1048576)
@@ -96,6 +105,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
         }
     }
     write_all_at(fd,log.used,log.record.view_of())?
+    log.torn = false
     log.used = end
     log.last = std.num.max(log.last,events[events.len()-1].seq)
 }
@@ -137,6 +147,24 @@ pub fn ServerWal.read_history(mut log: ServerWal, after: u64) -> Vec<History> ne
     out
 }
 
+/// The files that may hold events after `after`, to read without the lock of the log.
+fn ServerWal.files_after(log: ServerWal, after: u64) -> Vec<(u64,str)> {
+    let out: Vec<(u64,str)> = []
+    for i in 0..log.files.len() {
+        if i+1 < log.files.len() && log.files[i+1].0 <= after+1 { continue }
+        out.push(log.files[i].clone())
+    }
+    out
+}
+fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let out: Vec<History> = []
+    // The writer may have added to the last one, or begun another, since.
+    for i in 0..files.len() { scan(files[i].1,i+1 == files.len(),false,after,mut out)? }
+    out
+}
+/// The newest event the log holds.
+fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
+
 pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let removed: u64 = 0
     defer {
@@ -153,19 +181,20 @@ pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } f
     }
 }
 
-priv fn comparable(m: syncbase.core.Manifest) -> Vec<u8> {
-    let copy = m.clone()
-    copy.head_seq = 0
-    syncbase.core.to_json(copy).into_vec()
-}
 pub fn ServerWal.load_manifest(mut log: ServerWal) -> syncbase.core.Manifest needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let m = provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.load_manifest()? }
-    log.saved = .Some(comparable(m))
+    log.saved = .Some(m.clone())
     m
 }
+/// Whether two manifests differ in nothing but the head.
+priv fn same(a: syncbase.core.Manifest, b: syncbase.core.Manifest) -> bool {
+    a.generation == b.generation && a.flushed_seq == b.flushed_seq && a.tombstone_watermark == b.tombstone_watermark &&
+        a.schema_version == b.schema_version && a.replica == b.replica && a.replay == b.replay &&
+        a.segments == b.segments && a.index == b.index
+}
 pub fn ServerWal.save_manifest(mut log: ServerWal, m: syncbase.core.Manifest) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
-    let bytes = comparable(m)
-    if log.saved is .Some(old) && old == bytes { return }
+    // The log gives the head after a restart: a commit alone saves nothing.
+    if log.saved is .Some(old) && same(old,m) { return }
     provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.save_manifest(m)? }
-    log.saved = .Some(move bytes)
+    log.saved = .Some(m.clone())
 }

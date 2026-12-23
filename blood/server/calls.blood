@@ -1,0 +1,150 @@
+namespace syncbase.server
+
+/// A message of a WebSocket, long ones not yet parsed.
+enum Words { Raw(Vec<u8>), Parsed(syncbase.core.WireValue) }
+/// What a call on a WebSocket's answer needs: the id in it, and whether it is binary.
+struct Ask { id: Option<syncbase.core.WireValue>, binary: bool }
+
+/// Work for the request threads.
+linear enum Work {
+    /// An HTTP request whose body is here.
+    Http(http.OffloadJob<http.Outcome>,http.Request)
+    /// A message on a WebSocket that needs the engine, or that is long.
+    Message(u64,User,Words,bool,bool)
+    /// Open the workspace of a new WebSocket and tell it the head.
+    Join(u64,str)
+}
+/// Requests on their way to the request threads and back to the reactor.
+struct Calls {
+    work: std.sync.Channel<Work> = std.sync.Channel.new<Work>(0)
+    /// Requests that a reactor waits for, while one runs, and which reactor that is.
+    done: std.sync.Mutex<(u64,Option<http.OffloadQueue<http.Outcome>>)>
+}
+fn Calls.new() -> Calls { Calls { done: std.sync.Mutex.new<(u64,Option<http.OffloadQueue<http.Outcome>>)>((0u64,.None)) } }
+fn Calls.close(move c: Calls) {
+    match c { Calls { work, done } => {
+        for w in move work.into_vec() { w.drop() }
+        let pair = done.into_inner()
+        if move pair.1 is .Some(q) { q.release() }
+    } }
+}
+priv fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
+fn Calls.send(c: Calls, move w: Work) {
+    match c.work.send(move w) {
+        .Ok(_) => {}
+        .Err(e) => match e { .Full { item } | .Closed { item } => item.drop() }
+    }
+}
+
+/// News for the thread of the WebSockets, in one queue: what is published before a commit's
+/// answer arrives before it.
+enum Note {
+    Published(Published), Joined(u64,Option<u64>), Light(u64,syncbase.core.WireValue)
+    /// The message is dealt with, the next may come. `true`: a commit's answer follows.
+    Ready(u64,bool)
+    Frames(u64,Vec<u8>), Committed(u64,Vec<u8>)
+}
+struct Post {
+    notes: std.sync.Channel<Note> = std.sync.Channel.new<Note>(0)
+    sockets: std.sync.Channel<Socket> = std.sync.Channel.new<Socket>(0)
+    bell: std.sync.Mutex<Option<std.sys.Waker>> = std.sync.Mutex.new(Option<std.sys.Waker>.None)
+}
+fn Post.send(p: Post, move n: Note) { if p.notes.send(move n).is_ok() { p.ring() } }
+fn Post.add(p: Post, move s: Socket) needs { std.sys.Net } {
+    match p.sockets.send(move s) {
+        .Ok(_) => p.ring()
+        .Err(e) => match e { .Full { item } | .Closed { item } => item.close() }
+    }
+}
+fn Post.hang(p: Post, move w: std.sys.Waker) {
+    let next: Option<std.sys.Waker> = .Some(move w)
+    let old = p.bell.with { mut b => std.mem.replace(mut b,std.mem.replace(mut next,.None)) }
+    if move next is .Some(x) { x.release() }
+    if move old is .Some(x) { x.release() }
+}
+fn Post.ring(p: Post) { p.bell.with { mut b => if b is .Some(w) { w.wake() } } }
+fn Post.close(move p: Post) needs { std.sys.Net } {
+    match p { Post { notes, sockets, bell } => {
+        notes.release()
+        for s in move sockets.into_vec() { s.close() }
+        if move bell.into_inner() is .Some(w) { w.release() }
+    } }
+}
+
+/// The request threads in the place of the HTTP package's pool: a commit's answer comes from
+/// whoever syncs the log, so no thread waits for the disk.
+layer FromCalls(rt: Runtime): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { rt.calls.work.is_closed() }
+    // The limit is per connection, and an answer is in memory by then anyway.
+    fn max_response_bytes() -> u64 { 1099511627776 }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        rt.calls.done.with { mut d =>
+            if d.1.is_some() { wake.release(); return false }
+            d.0 = id
+            let old = std.mem.replace(mut d.1,.Some(http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: MAX_CALLS },move wake)))
+            if move old is .Some(q) { q.release() }
+            true
+        }
+    }
+    fn release_reactor(id: u64) {
+        let old = rt.calls.done.with { mut d => if d.0 == id { std.mem.replace(mut d.1,.None) } else { Option<http.OffloadQueue<http.Outcome>>.None } }
+        if move old is .Some(q) { q.release() }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(),(http.Overloaded,http.Request)> {
+        let job: Result<http.OffloadJob<http.Outcome>,http.Overloaded> = rt.calls.done.with { mut d =>
+            if d.1 is .Some(q) { try { .Ok(q.try_submit(conn)?) } catch { e => .Err(e) } } else { .Err(http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None }) }
+        }
+        match job {
+            .Err(e) => .Err((e,move req))
+            .Ok(j) => { rt.calls.send(.Http(move j,move req)); .Ok(()) }
+        }
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        rt.calls.done.with { mut d => if d.1 is .Some(q) { q.drain_into(mut out) } else { 0 } }
+    }
+    fn in_flight() -> u64 { rt.calls.done.with { mut d => if d.1 is .Some(q) { q.in_flight() } else { 0 } } }
+}
+/// More than the reactor takes connections, each with one request at a time.
+priv const MAX_CALLS: u64 = 65536
+
+priv fn on_words(rt: Runtime, peer: u64, user: User, words: Words, binary: bool, answer: bool) needs { std.sys.Fs } {
+    let msg: syncbase.core.WireValue = .Null
+    match words {
+        .Parsed(v) => msg = v.clone()
+        .Raw(b) => { let .Ok(v) = try parse_body(b,binary) else { rt.post.send(.Ready(peer,false)); return }; msg = move v }
+    }
+    let kind = kind_of(msg)
+    if !needs_engine(kind) { rt.post.send(.Light(peer,msg)); rt.post.send(.Ready(peer,false)); return }
+    let ask = Ask { id: if msg.get("id") is .Some(v) { .Some(v.to_owned()) } else { .None }, binary: answer }
+    match dispatch(rt,user,kind,[],msg) {
+        .Commit(mutations) => {
+            // In this order the peer's next commit cannot overtake this one.
+            rt.commit(Commit { user: user.clone(), mutations },.Peer(peer,ask))
+            rt.post.send(.Ready(peer,true))
+        }
+        .Answer(a) => {
+            rt.post.send(.Frames(peer,answer_frames(kind,ask,move a)))
+            rt.post.send(.Ready(peer,false))
+        }
+    }
+}
+fn worker(rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        match (try rt.calls.work.recv()) {
+            .Err(_) => { return }
+            .Ok(w) => match w {
+                .Http(job,req) => match route(rt,req) {
+                    .Done(out) => { let _ = job.complete(move out) }
+                    .Commit(user,mutations,binary) => rt.commit(Commit { user, mutations },.Http(move job,binary))
+                }
+                .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,words,binary,answer)
+                .Join(peer,id) => {
+                    let head: Option<u64> = .None
+                    if rt.space(id) is .Some(s) { head = .Some(s.with({ x => x.head() })); let_go(move s) }
+                    rt.post.send(.Joined(peer,head))
+                }
+            }
+        }
+    }
+}

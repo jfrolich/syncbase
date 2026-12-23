@@ -140,10 +140,11 @@ pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
         let args = std.os.args()
         if args.len() >= 1 && args[0] == "serve" {
-            provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live, syncbase.server.Stub } {
-                let ok: Option<()> = try syncbase.server.serve(19451,syncbase.server.Options { auth: .Dev })
-                if ok is .None { return 1 }
-                return 0
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+                let rt = syncbase.server.Runtime.new(args[1],syncbase.server.Options { auth: .Dev })
+                let ok = syncbase.server.serve(rt,"127.0.0.1",19451)
+                rt.close()
+                return if ok { 0 } else { 1 }
             }
         }
         if args.len() != 4 { return 2 }

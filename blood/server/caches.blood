@@ -1,0 +1,36 @@
+namespace syncbase.server
+
+/// The caches of one reader, and the segments they may hold blocks of.
+struct Cached { reads: syncbase.core.ReadCaches, bytes: u64, generation: u64 = 0, segments: Vec<str> = [] }
+fn Cached.new(bytes: u64) -> Cached { Cached { reads: syncbase.core.ReadCaches.pooled(bytes), bytes } }
+
+/// Forget the segments that left the store since these caches were last used.
+fn Cached.settle(mut c: Cached, m: syncbase.core.Manifest) {
+    if m.generation == c.generation { return }
+    // A read that failed may have left entries pinned.
+    if c.reads.pinned() > 0 { c = Cached.new(c.bytes) }
+    let live: Vec<str> = [s.id.clone() for s in m.segments]
+    for id in c.segments { if !live.contains(id) { let _ = c.reads.forget_segment(id) } }
+    c.reads.footers.prune(m)
+    c.segments = live
+    c.generation = m.generation
+}
+
+/// A set of caches for each of a few readers, the one used last first: a lone client then finds
+/// its blocks again, and more readers than there are sets wait for one.
+struct Caches { free: std.sync.Mutex<Vec<Cached>>, seats: std.sync.Semaphore }
+fn Caches.new(readers: u64, bytes: u64) -> Caches {
+    let free: Vec<Cached> = []
+    for _ in 0..readers { free.push(Cached.new(bytes/readers)) }
+    Caches { free: std.sync.Mutex.new(move free), seats: std.sync.Semaphore.new(readers) }
+}
+fn Caches.close(move c: Caches) { match c { Caches { free, .. } => { let _ = free.into_inner() } } }
+priv fn Caches.back(c: Caches, move x: Cached) { let one: Vec<Cached> = [move x]; c.free.with { mut v => v.append_move(move one) } }
+fn Caches.lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> R {
+    c.seats.acquire(1)
+    let mine = c.free.with { mut v => v.try_pop() ?? Cached.new(0) }
+    let r = f(mut mine)
+    c.back(move mine)
+    c.seats.release(1)
+    r
+}

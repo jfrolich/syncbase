@@ -1,0 +1,161 @@
+namespace syncbase.server
+
+/// Who waits for a commit: an HTTP request, or a call on a WebSocket.
+linear enum Reply { Http(http.OffloadJob<http.Outcome>,bool), Peer(u64,Ask) }
+
+linear struct Ticket { space: std.sync.Shared<Space>, commit: Commit, reply: Reply }
+/// A group in the log and the file to sync for it. Without `applied` it failed as a whole.
+linear struct Group { space: std.sync.Shared<Space>, replies: Vec<Reply>, applied: Option<Applied>, path: Option<str> }
+
+/// The three threads that a share of the workspaces have in common: one applies commits, one
+/// syncs the log and one runs jobs. Workspaces open at any time, and Blood starts threads only
+/// in a scope, so they cannot each have their own as in Rust.
+struct Lane {
+    writes: std.sync.Channel<Ticket> = std.sync.Channel.new<Ticket>(0)
+    syncs: std.sync.Channel<Group> = std.sync.Channel.new<Group>(64)
+    jobs: std.sync.Channel<std.sync.Shared<Space>> = std.sync.Channel.new<std.sync.Shared<Space>>(0)
+}
+fn Lane.close(move l: Lane, post: Post) needs { std.sys.Fs } {
+    match l { Lane { writes, syncs, jobs } => {
+        for t in move writes.into_vec() { t.refuse(post) }
+        for g in move syncs.into_vec() { match g { Group { space, replies, .. } => { let_go(move space); for r in move replies { r.answer(post,.None) } } } }
+        for s in move jobs.into_vec() { let_go(move s) }
+    } }
+}
+fn Ticket.refuse(move t: Ticket, post: Post) needs { std.sys.Fs } {
+    match t { Ticket { space, reply, .. } => { let_go(move space); reply.answer(post,.None) } }
+}
+fn Reply.answer(move r: Reply, post: Post, move b: Option<Batch>) {
+    match r {
+        .Http(job,binary) => {
+            let a = if b is .Some(x) { Answer { value: server_batch(x) } } else { error_answer() }
+            let _ = job.complete(reply(a.status,a.value,binary))
+        }
+        .Peer(peer,ask) => post.send(.Committed(peer,commit_frames(ask,b)))
+    }
+}
+
+/// Have the job thread look at a workspace.
+fn Lane.nudge(l: Lane, s: std.sync.Shared<Space>) needs { std.sys.Fs } {
+    if s.with({ x => x.due.swap(true,.AcqRel) }) { return }
+    match l.jobs.send(s.share()) {
+        .Ok(_) => {}
+        .Err(e) => match e { .Full { item } | .Closed { item } => let_go(move item) }
+    }
+}
+
+/// Take the commits for the workspace of `first`, up to a limit, and leave the others.
+priv fn take_group(move first: Ticket, mut queue: Vec<Ticket>, most: u64) -> (std.sync.Shared<Space>,Vec<Commit>,Vec<Reply>) needs { std.sys.Fs } {
+    match first { Ticket { space, commit, reply } => {
+        let n = commit.mutations.len()
+        let requests: Vec<Commit> = [move commit]
+        let replies: Vec<Reply> = [move reply]
+        for t in move std.mem.replace(mut queue,[]) {
+            if n >= most || t.commit.user.workspace_id != requests[0].user.workspace_id { queue.push(move t); continue }
+            match t { Ticket { space: again, commit: c, reply: r } => {
+                let_go(move again)
+                n += c.mutations.len(); requests.push(move c); replies.push(move r)
+            } }
+        }
+        (move space,move requests,move replies)
+    } }
+}
+
+fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
+    defer l.syncs.close()
+    let queue: Vec<Ticket> = []
+    loop {
+        if queue.is_empty() { match (try l.writes.recv()) { .Ok(t) => queue.push(move t), .Err(_) => break } }
+        let .Some(first) = queue.try_remove(0) else { break }
+        for _ in 0..l.writes.len() { match l.writes.try_recv() { .Ok(t) => queue.push(move t), .Err(_) => break } }
+        let (space,requests,replies) = take_group(move first,mut queue,opts.max_group_mutations)
+        let (applied,path,due) = space.with { s => write_group(s,requests,opts) }
+        if due { l.nudge(space) }
+        let group = Group { space, replies, applied, path }
+        // With nothing else to do, sync here: that saves a switch to the other thread.
+        if group.space.with({ s => s.syncing.load(.Acquire) }) == 0 && (group.path.is_none() || (queue.is_empty() && l.writes.len() == 0)) {
+            let good = if group.path is .Some(p) { barrier(p) } else { true }
+            group.finish(post,opts,good)
+            continue
+        }
+        group.space.with { s => { let _ = s.syncing.fetch_add(1,.AcqRel) } }
+        match l.syncs.send(move group) {
+            .Ok(_) => {}
+            .Err(e) => match e { .Full { item } | .Closed { item } => item.finish(post,opts,false) }
+        }
+    }
+    for t in move queue { t.refuse(post) }
+}
+priv fn write_group(s: Space, requests: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<str>,bool) needs { std.sys.Fs } {
+    if s.failed.load(.Acquire) { return (.None,.None,false) }
+    s.urgent.store(true,.Release)
+    let result = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(requests,opts) }
+    s.urgent.store(false,.Release)
+    let .Some((applied,due)) = move result else { return (.None,.None,false) }
+    let path: Option<str> = if applied.publication.records.is_empty() { .None } else { s.log.with { mut w => w.sync_path() } }
+    (.Some(applied),path,due)
+}
+
+/// Make a file of the log durable. A closed file was synced when the next began, and a file that
+/// is gone held only events that a flush had made durable.
+priv fn barrier(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path,.Read)) {
+        .Err(e) => e.kind is .NotFound
+        .Ok(fd) => {
+            let ok = (try std.sys.Fs.sync(fd,.Ordered)).is_ok()
+            std.sys.Fs.close_quiet(move fd)
+            ok
+        }
+    }
+}
+/// Answer a group once it is durable, after clients that catch up can see it.
+priv fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { std.sys.Fs } {
+    match g { Group { space, replies, applied, .. } => {
+        let ok = space.with { s =>
+            // After a failed sync the kernel may have dropped the pages: a later sync that
+            // succeeds would say nothing about them.
+            if !good { s.failed.store(true,.Release) }
+            !s.failed.load(.Acquire)
+        }
+        let answers: Vec<Batch> = []
+        if ok && move applied is .Some(a) {
+            let Applied { answers: list, publication } = move a
+            answers = move list
+            if !publication.records.is_empty() {
+                space.with { s => s.remember(publication,opts.delta_retain) }
+                post.send(.Published(move publication))
+            }
+        }
+        let_go(move space)
+        let i: u64 = 0
+        for r in move replies { r.answer(post,if i < answers.len() { .Some(answers[i].clone()) } else { .None }); i += 1 }
+    } }
+}
+fn syncer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
+    while (try l.syncs.recv()) is .Ok(first) {
+        let groups: Vec<Group> = []
+        groups.push(move first)
+        for _ in 0..l.syncs.len() { match l.syncs.try_recv() { .Ok(next) => groups.push(move next), .Err(_) => break } }
+        let synced = std.BTreeMap.new<str,bool>()
+        for g in groups { if g.path is .Some(p) && !synced.contains(p) { synced.insert(p.clone(),barrier(p)) } }
+        for g in move groups {
+            let good = if g.path is .Some(p) { synced.get_cloned(p) ?? false } else { true }
+            let space = g.space.share()
+            g.finish(post,opts,good)
+            space.with { s => { let _ = s.syncing.fetch_sub(1,.AcqRel) } }
+            let_go(move space)
+        }
+    }
+}
+fn job_thread(l: Lane, opts: Options, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } {
+    while (try l.jobs.recv()) is .Ok(space) {
+        space.with { s =>
+            s.due.store(false,.Release)
+            let force = false
+            // The other workspaces of the lane get their turn between slices.
+            while !stop.load(.Acquire) && !s.failed.load(.Acquire) && (s.step(opts,mut force) ?? false) { if l.jobs.len() > 0 { s.due.store(true,.Release); break } }
+        }
+        if space.with({ s => s.due.swap(false,.AcqRel) }) { l.nudge(space) }
+        let_go(move space)
+    }
+}

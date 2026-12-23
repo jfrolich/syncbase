@@ -15,13 +15,13 @@ priv fn number(args: Vec<str>, name: str, fallback: u64) -> u64 needs { std.sys.
 }
 priv fn usage(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("syncbase-server: $message"); 2 }
 
-priv fn stdin_loop(stop: std.sync.Atomic<bool>) needs { Workspace, std.sys.Stdio, std.sys.Poll } {
+priv fn stdin_loop(rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
     let .Ok(p) = try std.sys.Poll.open() else { return }
     defer { let _ = try std.sys.Poll.close(mut p) }
     if (try std.sys.Poll.register(mut p,0,std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))).is_err() { return }
     let ready: Vec<std.sys.PollEvent> = []
     let data = std.bytes.Bytes.new()
-    while !stop.load(.Acquire) {
+    while !rt.stop.load(.Acquire) {
         ready.clear()
         let .Ok(count) = try std.sys.Poll.wait(mut p,mut ready,.Some(50000000)) else { break }
         if count == 0 { continue }
@@ -33,47 +33,51 @@ priv fn stdin_loop(stop: std.sync.Atomic<bool>) needs { Workspace, std.sys.Stdio
             if i == bytes.len() && (n > 0 || i == 0) { break }
             let name = std.text.trim(std.text.from_utf8_lossy(bytes[..i]))
             data.consume(std.num.min(i+1,data.len()))
-            if name != "" { let _ = try std.sys.Stdio.write_out("$name ${Workspace.command(name,.None)}\n") }
+            if name != "" { let _ = try std.sys.Stdio.write_out("$name ${rt.command(name,.None)}\n") }
         }
         if n == 0 { break }
     }
 }
+/// The thread of the WebSockets, which owns their poller.
+priv fn sockets(rt: Runtime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(p) = try std.sys.Poll.open() else { return }
+    match (try p.waker(std.sys.WAKE_TOKEN)) {
+        .Err(_) => {}
+        .Ok(w) => { rt.post.hang(move w); attend(rt,mut p) }
+    }
+    let _ = try std.sys.Poll.close(mut p)
+}
 
-priv fn run_native(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, syncs: std.sync.Channel<Group>, jobs: std.sync.Channel<u64>, live: std.sync.Channel<Published>, opts: Options, host: str, port: u16, threads: u64)
-    -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals } {
+/// Serve until a signal: `false` if the port or a thread is not to be had.
+pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals } {
     let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { return false }
     let .Ok(watcher) = try std.sys.Signals.open([.Int,.Term]) else { return false }
     defer { let _ = try watcher.close() }
-    let cfg = http.ServerConfig { addr: ip.bits(), port, tick_ms: .Some(2), config: http.Config { max_body: 67108864, read_progress_ms: 10000 } }
-    // A commit occupies a worker while the log syncs. Leave enough workers
-    // to assemble the following group and serve reads during that barrier.
-    let workers = if threads == 0 { std.num.min(8u64,http.WorkerPool.max_workers()) } else { threads }
-    let .Ok(pool) = try http.WorkerPool.new(http.WorkerConfig { workers, max_response_bytes: 67108864 }) else { return false }
-    defer pool.release()
+    let cfg = http.ServerConfig { addr: ip.bits(), port, config: http.Config { max_body: 67108864, read_progress_ms: 10000 } }
     let .Ok((server,handle)) = try http.BoundServer.bind(move cfg) else { return false }
     defer handle.release()
-    let sockets = std.sync.Channel.new<Socket>(1024)
-    defer { for s in move sockets.into_vec() { s.close() } }
-    let stop = std.sync.Atomic.new(false)
-    defer { let _ = stop.into_inner() }
-    let max_group = opts.max_group_mutations
-    provide { Native(state,writes,live), http.SseHub.None, http.PipeLane.None } {
-        provide { Offload(opts), Routes(opts,sockets), http.WorkerLane.FromPool(pool) } {
-            scope {
-                let w = fork { writer(state,writes,syncs,max_group) }
-                let sync = fork { syncer(state,syncs,jobs,live) }
-                let job = fork { job_thread(state,jobs) }
-                let worker = fork { pool.run() }
-                let input = fork { stdin_loop(stop) }
-                let _ = try std.sys.Stdio.write_out("listening http://$host:${server.port()}\n")
-                let result: Option<()> = try server.run_on_signals(watcher)
-                stop.store(true,.Release)
-                pool.close()
-                worker.join_ok(); input.join_ok()
-                writes.close()
-                w.join_ok(); sync.join_ok(); job.join_ok()
-                result.is_some()
+    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, FromCalls(rt), Routes(rt) } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+            let workers: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+            for i in 0..rt.lanes.len() {
+                tasks.push_linear(fork { writer(rt.lanes[i],rt.post,rt.opts) })
+                tasks.push_linear(fork { syncer(rt.lanes[i],rt.post,rt.opts) })
+                tasks.push_linear(fork { job_thread(rt.lanes[i],rt.opts,rt.stop) })
             }
+            for _ in 0..std.num.max(rt.opts.workers,1) { workers.push_linear(fork { worker(rt) }) }
+            workers.push_linear(fork { stdin_loop(rt) })
+            tasks.push_linear(fork { sockets(rt) })
+            let _ = try std.sys.Stdio.write_out("listening http://$host:${server.port()}\n")
+            let result: Option<()> = try server.run_on_signals(watcher)
+            // Each kind of thread ends when it has done what those before it left.
+            rt.stop.store(true,.Release)
+            rt.calls.work.close()
+            for t in move workers { t.join_ok() }
+            for l in rt.lanes { l.writes.close(); l.jobs.close() }
+            rt.post.ring()
+            for t in move tasks { t.join_ok() }
+            result.is_some()
         }
     }
 }
@@ -98,12 +102,13 @@ pub fn main() -> u8 {
             max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000) }
         let host = arg(args,"host") ?? "127.0.0.1"
         let port = number(args,"port",0)
+        opts.lanes = number(args,"lanes",4)
+        let threads = number(args,"threads",0)
+        opts.workers = if threads == 0 { 8 } else { std.num.min(threads,256) }
+        opts.readers = std.num.max(2,std.num.min(std.tasks.Tasks.width(),16))
         let rt = Runtime.new(arg(args,"data-dir") ?? ".syncbase-data",opts)
-        match rt { Runtime { state, writes, syncs, jobs, live } => {
-            let ok = run_native(state,writes,syncs,jobs,live,opts,host,if port > 65535 { 0 } else { port.to_u16() },number(args,"threads",0))
-            let finished = Runtime { state, writes, syncs, jobs, live }
-            finished.close()
-            if ok { 0 } else { usage("serve failed") }
-        } }
+        let ok = serve(rt,host,if port > 65535 { 0 } else { port.to_u16() })
+        rt.close()
+        if ok { 0 } else { usage("serve failed") }
     }
 }
