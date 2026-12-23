@@ -845,6 +845,15 @@ export class WasmEngine {
         }
     }
     /**
+     * The host asks the server for the subscription again: its page gets no
+     * shorter by a server's change until the answer, or `liveUnanswered`.
+     * @param {number} tab
+     * @param {number} sub_id
+     */
+    liveAsked(tab, sub_id) {
+        wasm.wasmengine_liveAsked(this.__wbg_ptr, tab, sub_id);
+    }
+    /**
      * Connect tab `tab` (a port); a known id starts over.
      * @param {number} tab
      */
@@ -907,6 +916,19 @@ export class WasmEngine {
      */
     liveHoldRemote(tab, sub_id) {
         const ret = wasm.wasmengine_liveHoldRemote(this.__wbg_ptr, tab, sub_id);
+        return ret !== 0;
+    }
+    /**
+     * The tab shows a result for the subscription already, from the host
+     * before this one: it keeps that until an answer, `liveGoLocal`, or a
+     * write that changes the result. Returns whether it does (point reads
+     * and named overlays never do).
+     * @param {number} tab
+     * @param {number} sub_id
+     * @returns {boolean}
+     */
+    liveKeep(tab, sub_id) {
+        const ret = wasm.wasmengine_liveKeep(this.__wbg_ptr, tab, sub_id);
         return ret !== 0;
     }
     /**
@@ -1133,6 +1155,14 @@ export class WasmEngine {
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
         return v1;
+    }
+    /**
+     * The server did not answer: the subscription shows what the engine gives.
+     * @param {number} tab
+     * @param {number} sub_id
+     */
+    liveUnanswered(tab, sub_id) {
+        wasm.wasmengine_liveUnanswered(this.__wbg_ptr, tab, sub_id);
     }
     /**
      * @param {number} tab

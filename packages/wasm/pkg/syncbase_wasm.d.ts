@@ -116,6 +116,11 @@ export class WasmEngine {
     jobKind(): string | undefined;
     listOverlays(): string;
     /**
+     * The host asks the server for the subscription again: its page gets no
+     * shorter by a server's change until the answer, or `liveUnanswered`.
+     */
+    liveAsked(tab: number, sub_id: number): void;
+    /**
      * Connect tab `tab` (a port); a known id starts over.
      */
     liveConnect(tab: number): void;
@@ -138,6 +143,13 @@ export class WasmEngine {
      * whether it waits (point reads and named overlays never do).
      */
     liveHoldRemote(tab: number, sub_id: number): boolean;
+    /**
+     * The tab shows a result for the subscription already, from the host
+     * before this one: it keeps that until an answer, `liveGoLocal`, or a
+     * write that changes the result. Returns whether it does (point reads
+     * and named overlays never do).
+     */
+    liveKeep(tab: number, sub_id: number): boolean;
     /**
      * The replica holds a part of the rows the subscription reads and the
      * server has not answered it yet: the engine runs it on that part, and
@@ -191,6 +203,10 @@ export class WasmEngine {
      * and `liveHasUpdate(tab)` says another part follows.
      */
     liveTakeUpdate(tab: number, budget_ms?: number | null): Uint8Array | undefined;
+    /**
+     * The server did not answer: the subscription shows what the engine gives.
+     */
+    liveUnanswered(tab: number, sub_id: number): void;
     liveUnsubscribe(tab: number, sub_id: number): void;
     /**
      * The rows of the server's answer are in the replica, which holds a
@@ -802,12 +818,14 @@ export interface InitOutput {
     readonly wasmengine_isPartialLoaded: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly wasmengine_jobKind: (a: number) => [number, number];
     readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
+    readonly wasmengine_liveAsked: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveConnect: (a: number, b: number) => void;
     readonly wasmengine_liveDisconnect: (a: number, b: number) => void;
     readonly wasmengine_liveGoLocal: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveHasUpdate: (a: number, b: number) => number;
     readonly wasmengine_liveHeldRows: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_liveHoldRemote: (a: number, b: number, c: number) => number;
+    readonly wasmengine_liveKeep: (a: number, b: number, c: number) => number;
     readonly wasmengine_liveLocalFirst: (a: number, b: number, c: number) => number;
     readonly wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
@@ -818,6 +836,7 @@ export interface InitOutput {
     readonly wasmengine_liveStats: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_liveSubscribe: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmengine_liveTakeUpdate: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly wasmengine_liveUnanswered: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveUnsubscribe: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveWindowAnswer: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmengine_manifestJson: (a: number) => [number, number, number, number];

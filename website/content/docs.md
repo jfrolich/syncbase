@@ -584,6 +584,8 @@ For ordinary row queries, the host merges the answer's full rows into the local 
 
 The host follows the first indexed string-equality slice, or the model if the query names no slice. When it receives a server batch, it asks again if rows were added, deleted or evicted, or a patch touches a filter or sort field. An aggregate refreshes for any change to its model; text search without a field can also refresh for any field change. Other patches update local row values without re-fetching the answer. Server answers are re-fetched, not incrementally maintained views.
 
+A list never gets shorter or empty while an answer is on its way. The client asks for five rows more than the page shows, so when a row leaves, the next one usually moves up at once. When more rows leave, the page keeps its rows until the server sent the ones that follow, for at most two seconds. After that, or offline, the page is short. Your own edits and deletes always show at once.
+
 Until the first answer, a query stays pending unless it can show saved rows. Model-wide row queries and text searches may show local matches first, except when requesting a total or sorting by `_score`. A named-overlay query or a query with its own sync filter runs only on local rows. `store.aggregate(...)` does not attach the builder's partial-model subscription, so it does not request missing rows itself. A fully loaded slice also runs locally. Custom transports without server-query support fall back to loading named slices; they do not load an entire model for a model-wide query.
 
 ### Ordering lists

@@ -590,48 +590,50 @@ export class HostSync {
   private readonly _basesAsked = new Set<string>();
 
   /**
-   * The confirmed rows of this host's pending writes to `model` that the replica lacks (it
-   * holds a part of a partial model's rows; a rebootstrap cleared them): fetched by id, once
-   * per write. A write that moves a row out of a list is then counted as one row less, not
-   * as none. A command's writes to rows other than its own are not covered.
+   * The confirmed rows of this host's pending writes to `model` (every model without one) that
+   * the replica lacks (it holds a part of a partial model's rows; a rebootstrap, or a host that
+   * went before it saved them, lost them): fetched by id. A write that moves a row out of a list
+   * is then counted as one row less, not as none (with `model`: asked once per write), and a row
+   * whose edit waits shows (without: a put brings its own row). A command's writes to rows other
+   * than its own are not covered.
    */
-  private async fetchPendingBases(host: OpfsWorkerHost, model: string): Promise<void> {
+  private async fetchPendingBases(host: OpfsWorkerHost, model?: string): Promise<void> {
     const transport = this._deps.transport();
     const pending = host.liveWrites();
     if (this._basesAsked.size > 0) {
       const live = new Set(pending.map((m) => m.clientEventId));
       for (const cid of this._basesAsked) if (!live.has(cid)) this._basesAsked.delete(cid);
     }
-    if (!transport || pending.length === 0 || this.instantModels(host).includes(model)) return;
+    if (!transport || pending.length === 0) return;
     const engine = host.engine!;
-    const ids = new Set<string>();
+    const models = this.schema(host)?.models;
+    const rows = new Map<string, RowKey>();
     const visit = (op: MutationOp): void => {
       if (op.op === "batch") for (const o of op.ops) visit(o);
-      else if ((op as { model?: string }).model === model && typeof (op as { id?: unknown }).id === "string") {
-        const id = (op as { id: string }).id;
-        if (!engine.getRawConfirmed?.(model, id)) ids.add(id);
+      else if ((model === undefined ? op.op !== "put" : op.model === model) && models?.[op.model]?.loadStrategy === "partial" && !engine.getRawConfirmed?.(op.model, op.id)) {
+        rows.set(rowKey(op), { model: op.model, id: op.id });
       }
     };
     for (const m of pending) {
       if (m.scopeKey || this._basesAsked.has(m.clientEventId)) continue;
-      this._basesAsked.add(m.clientEventId);
+      if (model !== undefined) this._basesAsked.add(m.clientEventId);
       visit(m.op);
     }
-    if (ids.size === 0) return;
+    if (rows.size === 0) return;
     const p = this.defaultParams();
-    const reqs: PartialLoadRequest[] = [...ids].map((id) => ({ model, indexName: "id", keyValue: id, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
-    let results: PartialLoadResult[];
+    const reqs: PartialLoadRequest[] = [...rows.values()].map((k) => ({ model: k.model, indexName: "id", keyValue: k.id, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
+    const epoch = this.readEpoch;
+    const results: PartialLoadResult[] = [];
     const signal = this.fetchSignal();
     try {
-      results = await readPartials(transport, reqs, signal);
+      for (let i = 0; i < reqs.length; i += REFETCH_BATCH) results.push(...await readPartials(transport, reqs.slice(i, i + REFETCH_BATCH), signal));
       signal.throwIfAborted();
     } catch {
       // Asked again with the next answer.
       for (const m of pending) this._basesAsked.delete(m.clientEventId);
       return;
     }
-    const rows = results.flatMap((r) => r.rows);
-    if (rows.length > 0) await this.write(() => host.hydrateRows([encodeRows(rows)]));
+    await this.hydrateResults(host, results, epoch, signal);
   }
 
   /**
@@ -1225,6 +1227,8 @@ export class HostSync {
     else if (!hasCursor) await this.bootstrap(host, signal);
     signal.throwIfAborted();
     this._bootstrapped = true;
+    await this.fetchPendingBases(host);
+    signal.throwIfAborted();
     host.markSynced();
     this.pushStatus();
   }
@@ -1498,6 +1502,8 @@ export class HostSync {
       }
       if (batchJson) engine.applyServerBatch(batchJson, completions);
       advance();
+      // In the same turn: no update goes out before the lists it changes are asked for.
+      if (!scope) this._deps.batchApplied?.(b);
     }));
     if (refused.length) {
       await host.liveDurable();
@@ -1509,7 +1515,6 @@ export class HostSync {
     if (tracks) this.advanceDurable(b.durableSeq!);
     else if (this._durableSeq !== null && !b.partitionId && !b.partitionSeqs && b.headSeq > 0) this.advanceDurable(b.headSeq);
     if (this._durableSeq !== null) host.setProvisional(this.hasProvisionalState(), [...this._provisional.values()].map(v => v.mutation));
-    this._deps.batchApplied?.(b);
     this.pushStatus();
   }
 

@@ -275,7 +275,8 @@ export class ScriptedServer {
         next[ev.partitionId] = ev.seq;
         const shown = shownTo(ev, allowed);
         if (shown) events.push(shown);
-        if (!visibleTo(ev.groups, allowed) && visibleTo(ev.before, allowed)) evicted.push({ ...ev.key, partitionId: ev.partitionId, seq: ev.seq });
+        if (visibleTo(ev.groups, allowed)) giveBack(evicted, ev);
+        else if (visibleTo(ev.before, allowed)) evicted.push({ ...ev.key, partitionId: ev.partitionId, seq: ev.seq });
       }
       const more = this.log.some((ev) => ev.partitionId && ev.seq > (next[ev.partitionId] ?? 0));
       for (const p of this.partitions) if (!more) next[p] = this.partitionSeqs[p]!;
@@ -285,7 +286,11 @@ export class ScriptedServer {
     const after = this.log.filter((ev) => ev.seq > lastSeq);
     const page = after.slice(0, limit);
     const events = page.map((ev) => shownTo(ev, allowed)).filter((ev): ev is CommittedEvent => ev !== null);
-    const evicted = page.filter((ev) => !visibleTo(ev.groups, allowed) && visibleTo(ev.before, allowed)).map((ev) => ev.key);
+    const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
+    for (const ev of page) {
+      if (visibleTo(ev.groups, allowed)) giveBack(evicted, ev);
+      else if (visibleTo(ev.before, allowed)) evicted.push(ev.key);
+    }
     const hasMore = after.length > page.length;
     const head = hasMore ? page[page.length - 1]!.seq : this.seq;
     return { events, rejected: [], headSeq: head, hasMore, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
@@ -330,6 +335,12 @@ function entering(ev: LogEvent, wasVisible: boolean): CommittedEvent {
     return { ...strip(ev), op: { ...ev.op, ops: [ev.whole, ...rest] } as MutationOp };
   }
   return { ...strip(ev), op: ev.whole };
+}
+
+/** A row a page took away and gave back is not evicted (`DeltaFold` in the runtime). */
+function giveBack(evicted: NonNullable<ServerBatch["evictedKeys"]>, { key, partitionId }: LogEvent): void {
+  const at = evicted.findIndex((k) => k.model === key.model && k.id === key.id && k.partitionId === partitionId);
+  if (at >= 0) evicted.splice(at, 1);
 }
 
 /**
@@ -562,7 +573,8 @@ export class ScriptedTransport implements SyncTransport {
       if (!shown && !wasVisible) continue;
       if (ev.partitionId) touched.add(ev.partitionId);
       last = Math.max(last, ev.seq);
-      if (!visible && wasVisible) evicted.push(ev.partitionId ? { ...ev.key, partitionId: ev.partitionId, seq: ev.seq } : ev.key);
+      if (visible) giveBack(evicted, ev);
+      else if (wasVisible) evicted.push(ev.partitionId ? { ...ev.key, partitionId: ev.partitionId, seq: ev.seq } : ev.key);
       if (shown) events.push(shown);
     }
     if (events.length === 0 && evicted.length === 0) return null;

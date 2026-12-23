@@ -69,6 +69,7 @@ import {
   encodeRows,
   field,
   decodeRow,
+  fromWireAggregateResult,
   isRowDeleted,
   model,
   opToRustJson,
@@ -703,7 +704,7 @@ type CacheAction = (typeof CACHE_ACTIONS)[number];
 /** Actions that make one change: a mounted view may only go from its old value to its new one. */
 const ONE_CHANGE = new Set<CacheAction>(["server", "confirm", "reject", "local", "localHeld", "command", "crdt", "overlayWrite", "hydrate", "evict", "rebootstrapAtomic", "mount", "unmount", "remount", "strictMount", "expire", "cacheEvict", "load"]);
 const cacheCovered = new Map<CacheAction, number>();
-const cacheStats = { flickerChecks: 0, heldChecks: 0, partsSeen: 0, released: 0, remountsWithoutRoundTrip: 0 };
+const cacheStats = { flickerChecks: 0, heldChecks: 0, partsSeen: 0, truthsShown: 0, released: 0, remountsWithoutRoundTrip: 0 };
 
 /** A port whose incoming messages can be held (a tab whose host update is not delivered yet). */
 function gatedPort(port: SharedPortLike) {
@@ -773,6 +774,10 @@ interface Mount {
    * later, or at going local (RFC 0004 sections 6.5 and 6.8).
    */
   project?: (v: unknown) => unknown;
+  /** Its query and (projected) value: what the engine gives for it is right while the replica holds its model or slice whole. */
+  query?: { req: Omit<LiveSubscribeRequest, "subId">; value: (r: LiveResult) => unknown };
+  /** What the query gave before the first write of this step and after each one, in order. */
+  truths?: string[];
 }
 
 class CacheWorld extends World {
@@ -870,6 +875,17 @@ class CacheWorld extends World {
                   }
                 : () => store.where(Issue, "status", status).current.map((i) => i.id);
       m = { store: si, label: `${kind}${kind === "get" ? `:${id}` : ""}`, read, values: [], stop: null };
+      const { filter, limit: _l, offset: _o, includeTotal: _t, ...rest } = spec;
+      const over = req.overlay ? { overlay: req.overlay } : {};
+      const matching = { model: rest.model, ...(filter ? { filter } : {}) };
+      if (kind === "page") m.query = { req: { spec, mode: "rows", ...over }, value: (x) => ({ ids: x.ids ?? [], total: x.total, hasNext: x.hasNext ?? false }) };
+      else if (kind === "count") m.query = { req: { spec: matching, mode: "count", ...over }, value: (x) => x.count };
+      else if (kind === "aggregate") {
+        const aggregate = { groups: [{ name: "s", field: "status", form: "value" }], measures: [{ name: "n", kind: "countAll" }] };
+        m.query = { req: { spec: { ...matching, aggregate } as QuerySpec, mode: "aggregate", ...over }, value: (x) => JSON.stringify(fromWireAggregateResult(x.aggregate as never)) };
+      } else if (kind === "where") {
+        m.query = { req: { spec: { model: "Issue", filter: { type: "eq", field: "status", value: status }, sort: [{ field: "id", direction: "asc" }] } as QuerySpec, mode: "rows" }, value: (x) => x.ids ?? [] };
+      }
       if (kind === "get") void store.load(Issue, id);
       this.mounts.push(m);
     }
@@ -886,6 +902,42 @@ class CacheWorld extends World {
       mm.values.push(v);
     });
     return mm;
+  }
+
+  /** The host was open when this step began: one that just opened may be empty or behind. */
+  private noting = false;
+
+  /** Note what the views show by rights around each write: a step may hold several (a tab's write, then a catch-up). */
+  override async open(): Promise<void> {
+    this.noting = false;
+    for (const m of this.mounts) m.truths = undefined;
+    await super.open();
+    const e = this.wasmEngine;
+    const host = this.host.host;
+    const note = (first: boolean) => {
+      // Inside a replace, tabs are not to see the states in between.
+      if (!this.noting || host.opfsHost?.replacing) return;
+      for (const m of this.mounts) {
+        if (!m.stop || !m.query || (first && m.truths)) continue;
+        if (m.slice !== undefined && !host.sync.sliceLoaded(host.opfsHost!, { model: "Comment", indexName: "issueId", keyValue: m.slice })) continue;
+        const r = JSON.parse(e.liveRunFresh!(JSON.stringify({ ...m.query.req, subId: 0, spec: toWireQuerySpec(m.query.req.spec) }))) as LiveResult;
+        (m.truths ??= []).push(r.error ? "error" : JSON.stringify(m.query.value(r)));
+      }
+    };
+    const noted = <A extends unknown[], R>(write: (...a: A) => R) => (...a: A): R => {
+      note(true);
+      const out = write(...a);
+      note(false);
+      return out;
+    };
+    const opfsHost = host.opfsHost!;
+    const beginReplace = opfsHost.beginReplace.bind(opfsHost);
+    opfsHost.beginReplace = () => {
+      note(true);
+      beginReplace();
+    };
+    e.applyServerBatch = noted(e.applyServerBatch!.bind(e));
+    e.liveMutate = noted(e.liveMutate!.bind(e));
   }
 
   async settleAll(): Promise<void> {
@@ -1146,6 +1198,7 @@ class CacheWorld extends World {
   async checkCache(ctx: string, action: string | null): Promise<void> {
     const before = this.mounts.map((m) => m.values.length);
     await this.settleAll();
+    this.noting = true;
     await this.check(ctx);
     const e = this.wasmEngine;
     for (const [si, store] of this.stores.entries()) {
@@ -1200,14 +1253,25 @@ class CacheWorld extends World {
       // the result oracle, not as one change.
       const remoteFirst = m.fresh === true && m.slice !== undefined;
       m.fresh = false;
+      const truths = m.truths;
+      m.truths = undefined;
       // A view of the whole partial model shows the replica's part, then the server's answer: two changes by design.
       if (action && !remoteFirst && !m.model && (ONE_CHANGE.has(action as CacheAction) || ONE_CHANGE_SYNC.has(action as SyncAction) || ONE_CHANGE_SLICE.has(action as SliceAction))) {
         cacheStats.flickerChecks++;
         const seen = m.values.slice(Math.max(0, before[mi]! - 1)).map((v) => (m.project ? m.project(v) : v));
         const prev = seen[0];
         const last = seen.at(-1);
+        let after = 0;
         for (const v of seen.slice(1, -1)) {
-          const ok = JSON.stringify(v) === JSON.stringify(prev) || JSON.stringify(v) === JSON.stringify(last);
+          let ok = JSON.stringify(v) === JSON.stringify(prev) || JSON.stringify(v) === JSON.stringify(last);
+          if (!ok) {
+            const at = (truths ?? []).indexOf(JSON.stringify(v), after);
+            ok = at >= 0;
+            if (ok) {
+              after = at + 1;
+              cacheStats.truthsShown++;
+            }
+          }
           expect(ok, `${ctx} mount ${m.label} flickered: ${JSON.stringify(seen)}`).toBe(true);
         }
       }
@@ -1771,17 +1835,17 @@ class SyncWorld extends CacheWorld {
    */
   override mayLackRow(ti: number, req: Omit<LiveSubscribeRequest, "subId">, view: string | undefined, key: RowKey): boolean {
     if (!req.slice) return false;
-    if (this.sliceIn(req.slice)) return !this.host.host.caughtUp && this.expectedHeldRow(ti, view, key) === undefined;
+    if (this.sliceIn(req.slice) && this.host.host.caughtUp) return false;
     const want = this.expectedHeldRow(ti, view, key);
     return want === undefined || want === "unchecked";
   }
 
-  /** Whether a subscription of the tab whose slice is out names the row in the result it shows. */
+  /** Whether a subscription of the tab whose slice is out, or that waits for its new host to catch up, names the row in the result it shows. */
   heldNames(ti: number, key: RowKey): boolean {
     const t = this.tabs[ti]!;
     return t.subscriptions().some((subId) => {
       const req = t.request(subId)!;
-      return req.slice !== undefined && req.spec.model === key.model && !this.sliceIn(req.slice) && (t.result(subId)?.ids ?? []).includes(key.id);
+      return req.slice !== undefined && req.spec.model === key.model && !(this.sliceIn(req.slice) && this.host.host.caughtUp) && (t.result(subId)?.ids ?? []).includes(key.id);
     });
   }
 
@@ -1810,7 +1874,17 @@ class SyncWorld extends CacheWorld {
       if (v && typeof v === "object" && "rows" in v) return { ids: (v as { rows: Array<[string, string]> }).rows.map((x) => x[0]), total: (v as { total?: number }).total };
       return v;
     };
-    const m: Mount = { store: si, label: `comments-${kind}:${issue}`, read, values: [], stop: null, slice: issue, fresh: true, project: ids };
+    const spec = {
+      model: "Comment",
+      filter: { type: "eq", field: "issueId", value: issue },
+      ...(kind === "count" ? {} : { sort: [...(kind === "page" ? [{ field: "text" }] : []), { field: "id" }], limit: limit !== null && kind === "page" ? limit : 100 }),
+      ...(kind === "page" && total ? { includeTotal: true } : {}),
+    } as QuerySpec;
+    const query: Mount["query"] = {
+      req: { spec, mode: kind === "count" ? "count" : "rows" },
+      value: (x) => (kind === "count" ? x.count : kind === "page" ? { ids: x.ids ?? [], total: x.total } : (x.ids ?? [])),
+    };
+    const m: Mount = { store: si, label: `comments-${kind}:${issue}`, read, values: [], stop: null, slice: issue, fresh: true, project: ids, query };
     this.mounts.push(m);
     return this.mount(si, m);
   }
@@ -2045,10 +2119,12 @@ class SyncWorld extends CacheWorld {
       this.everPending.add(p.clientEventId);
     }
     const host = this.hostRows();
+    const reported = new Set(this.host.host.opfsHost!.droppedWrites.map((d) => d.clientEventId));
     for (const [cid, key] of this.lastPending) {
       if (pending.has(cid) || this.srv.committed.has(cid) || this.srv.rejected.has(cid)) continue;
-      // Dropped by the engine: only when its row went (an eviction or a purge).
-      expect(host.has(rowKey(key.model, key.id)), `${ctx}: pending write ${cid} left the host, unsettled, its row still there`).toBe(false);
+      // Dropped by the engine: only when its row went (an eviction or a purge). A rebootstrap in the
+      // same step may bring the row back, as the server has it: then the host says it dropped the write.
+      if (!reported.has(cid)) expect(host.has(rowKey(key.model, key.id)), `${ctx}: pending write ${cid} left the host, unsettled, its row still there`).toBe(false);
       this.dropped.add(cid);
     }
     this.lastPending = pending;
@@ -2224,7 +2300,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
   }
 
   // Randomized sync seeds with partial-slice views (RFC 0004 section 6.8) that found a bug.
-  const sliceRegressions: Array<[number, string]> = [
+  const sliceRegressions: Array<[number, string, "with offline edits"?]> = [
     [1708435346, "a write was acknowledged with the first part of a split update, so its patch went before its effect"],
     [673306703, "a server answer's items kept a row the host removed since"],
     [2065216702, "a view kept across a host change went local before its catch-up, or on a slice a rebootstrap had just cleared"],
@@ -2250,11 +2326,23 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [214053472, "a pending write moved a page's row past the end of the server's page: the page was empty until the server took the write"],
     [195033490, "the same for a view of the whole model, whose rows two pending writes had moved past the end of the server's page"],
     [55446, "unloading a slice evicted rows a view of the whole model showed"],
+    [308854, "a page was one row short between a row's delete and the server's answer", "with offline edits"],
+    [2743911632, "a view showed an empty page when its host was killed, before the next one had an answer", "with offline edits"],
+    [2563011959, "the same for a collection, while its store was offline", "with offline edits"],
+    [2752723963, "a row entered a page one update before the total counted it"],
+    [2915367852, "a row with a waiting edit left its list on a new host, whose rebootstrap fetched it only after the clear"],
+    [926536, "(oracle) a catch-up while a view mounts is a change of its own", "with offline edits"],
+    [1175140, "(oracle) the same after a tab's write", "with offline edits"],
+    [3380729271, "(oracle) two partitions a reconnect catches up on are two changes", "with offline edits"],
+    [1283078731, "(oracle) a row deleted meanwhile stays in a view that waits for its new host to catch up"],
+    [848735545, "(oracle) the same for a row its own tab deleted"],
+    [1827718737, "a waiting view lost a row with a pending edit when a rebootstrap cleared the replica"],
+    [961741071, "(oracle) a store left a group, which dropped a write into it, and a rebootstrap brought the row back"],
     [269259, "a partitioned page finished a running eviction, and the tabs kept the rows it removed"],
   ];
-  for (const [seed, found] of sliceRegressions) {
+  for (const [seed, found, edits] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {
-      await runSyncSeed(seed, 3, 90);
+      await runSyncSeed(seed, 3, 90, { offlineEdits: edits !== undefined });
     }, 180_000);
   }
 

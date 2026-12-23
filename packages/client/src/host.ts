@@ -52,12 +52,10 @@ export interface LiveSubscribeRequest {
    */
   slice?: { model: string; indexName: string; keyValue: string };
   /**
-   * The tab shows a result for this query already (a resubscribe after its host changed): if
-   * the new host holds it for its slice, the view keeps that result until the replica answers;
-   * the server is not asked (its answer would be a second change, and one without the writes
-   * the new host restored).
+   * The rows of the result the tab shows for this query already (a resubscribe after its host
+   * changed): the view keeps that result until the new host has one at least as new.
    */
-  shown?: boolean;
+  shown?: string[];
 }
 
 /** A subscription's result (Rust `SubResult`). */
@@ -524,7 +522,8 @@ export class LiveHostClient {
     this._unanswered.clear();
     for (const req of this._requests.values()) {
       this._unanswered.add(req.subId);
-      this.send({ kind: "subscribe", req: this._results.has(req.subId) ? { ...req, shown: true } : req });
+      const result = this._results.get(req.subId);
+      this.send({ kind: "subscribe", req: result ? { ...req, shown: result.ids ?? [] } : req });
     }
     const resend = [...this._forwarded.values(), ...this._unacked].sort((a, b) => a.localSeq - b.localSeq);
     for (const w of resend) this.send({ kind: "mutate", ...w });

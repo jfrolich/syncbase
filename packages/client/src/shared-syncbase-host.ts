@@ -22,7 +22,7 @@ import {
 } from "./transport.ts";
 import { OpfsWorkerHost, withPartition, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
 import { rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
-import { jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
+import { DEFAULT_QUERY_LIMITS, jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
 import { encodeRows } from "./row-codec.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
 import type { LiveSubscribeRequest, LiveTabMessage } from "./host.ts";
@@ -241,6 +241,8 @@ const MAX_WINDOW_ASKS = 12;
 /** A window query whose request failed is asked again after this long, doubled per failure up to `WINDOW_RETRY_MAX_MS`. */
 const WINDOW_RETRY_MS = 300;
 const WINDOW_RETRY_MAX_MS = 15_000;
+/** How long a view waits for the server's answer before it shows what the replica gives. */
+const ANSWER_WAIT_MS = 2_000;
 
 /**
  * A live query of a slice the replica does not hold whole (RFC 0004 section 6.8): waiting for a
@@ -258,6 +260,8 @@ interface WaitingSub {
   again?: boolean;
   /** The server was not asked when it should have been (offline, or the request failed): asked on the next connect. */
   due?: boolean;
+  /** Runs `ANSWER_WAIT_MS` after a change no answer has shown yet. */
+  late?: ReturnType<typeof setTimeout>;
   /** Requests of this query that failed in a row: the next one waits longer (`WINDOW_RETRY_MS`). */
   failures?: number;
   /** The transport has no server queries: the host loads the slice. */
@@ -934,31 +938,33 @@ export class SharedSyncbaseHost {
    * engine's alone. Without them a query of the model runs on the rows the replica holds.
    */
   private subscribeLive(tab: TabSession, engine: RustWasmEngineInstance, req: LiveSubscribeRequest): void {
-    const { slice, shown, ...rest } = req;
+    const { slice, ...rest } = req;
     tab.liveSubs.set(req.subId, req);
     for (const s of slicesOf(req)) this._sync.used(s);
     engine.liveSubscribe!(tab.liveTab!, JSON.stringify({ ...rest, spec: toWireQuerySpec(req.spec) }));
     if (!slice || !this._transport || !this._opfsHost) return;
     const loaded = this._sync.sliceLoaded(this._opfsHost, slice);
-    // A view that shows a result already (a resubscribe after its host changed) keeps it, until
-    // its slice is in and, while online, this host caught up once.
-    const catchUp = shown === true && !this._caughtUp && this.wantsOnline();
+    // A view that shows a result already (a resubscribe after its host changed) keeps it until
+    // this host has one at least as new: it caught up once, and the slice is in or the server
+    // answered.
+    const shown = req.shown !== undefined;
+    const catchUp = shown && !this._caughtUp;
     if (loaded && !catchUp) return;
     const loads = loadsSlice(req, this._transport);
     // The slice loads whether or not the engine holds the query for it (a named overlay's runs on).
     if (!loaded && loads) this.loadSlice(slice, tab);
     // A query of a named overlay that the server cannot answer runs on the rows the replica holds.
     else if (!loaded && !windowEligible(req, this._transport)) return;
-    const facts = loaded || loads || catchUp || byScore(req) ? null : this._sync.windowFacts(this._opfsHost, slice, windowQueryKey(req));
+    const tabId = tab.liveTab!;
+    const facts = loaded || loads || byScore(req) ? null : this._sync.windowFacts(this._opfsHost, slice, windowQueryKey(req));
     if (facts) {
-      if (!engine.liveWindowAnswer?.(tab.liveTab!, req.subId, JSON.stringify({ ...facts, subId: req.subId }))) return;
-    } else {
+      if (!engine.liveWindowAnswer?.(tabId, req.subId, JSON.stringify({ ...facts, subId: req.subId }))) return;
+    } else if (!loaded) {
       // Held for the server's answer, unless its rows show from the replica until then.
-      const tabId = tab.liveTab!;
-      const taken = !catchUp && localFirst(req) ? engine.liveLocalFirst?.(tabId, req.subId) : engine.liveHoldRemote?.(tabId, req.subId);
-      if (!taken) return;
+      if (!(localFirst(req) ? engine.liveLocalFirst?.(tabId, req.subId) : engine.liveHoldRemote?.(tabId, req.subId))) return;
     }
-    const w: WaitingSub = { req, slice, answered: shown === true || facts !== null, asking: null, catchUp, loads };
+    if (shown && !engine.liveKeep?.(tabId, req.subId)) return;
+    const w: WaitingSub = { req, slice, answered: shown || facts !== null, asking: null, catchUp, loads };
     tab.remoteSubs.set(req.subId, w);
     if (!loaded && !catchUp) this.askWindow(tab, w, true);
   }
@@ -993,7 +999,10 @@ export class SharedSyncbaseHost {
     if (!this.wantsOnline()) return;
     void this._sync.loadPartial([slice]).then(
       () => this.slicesReady([slice]),
-      () => {},
+      () => {
+        for (const [subId, w] of tab.remoteSubs) if (w.loads && tab.liveTab !== undefined) this._opfsHost?.engine?.liveUnanswered?.(tab.liveTab, subId);
+        this.scheduleLiveFlush();
+      },
     );
   }
 
@@ -1010,20 +1019,35 @@ export class SharedSyncbaseHost {
     const host = this._opfsHost;
     const req = w.req;
     if (!transport || !host || w.catchUp) return;
-    if (this._schema?.models[req.spec.model]?.scope) return;
     if (this._sync.sliceLoaded(host, w.slice)) return;
+    // The view shows what the replica gives instead of waiting for an answer.
+    const unanswered = () => {
+      if (tab.remoteSubs.get(req.subId) === w && tab.liveTab !== undefined) host.engine?.liveUnanswered?.(tab.liveTab, req.subId);
+      this.scheduleLiveFlush();
+    };
+    if (this._schema?.models[req.spec.model]?.scope) return unanswered();
     if (!this.wantsOnline()) {
       w.due = true;
-      return;
+      return unanswered();
     }
     if (w.loads) return this.loadSlice(w.slice, tab);
-    if (!transport.remoteQuery) return;
+    if (!transport.remoteQuery) return unanswered();
+    host.engine?.liveAsked?.(tab.liveTab!, req.subId);
+    // Counted from the first change an answer has not shown: changes may keep coming.
+    w.late ??= setTimeout(() => {
+      w.late = undefined;
+      unanswered();
+    }, ANSWER_WAIT_MS);
     if (w.asking) {
       w.again = true;
       return;
     }
     w.again = false;
     w.due = false;
+    const answered = () => {
+      clearTimeout(w.late);
+      w.late = undefined;
+    };
     const t0 = this.trace.now();
     const current = () => tab.remoteSubs.get(req.subId) === w && tab.liveTab !== undefined;
     const epoch = this._sync.readEpoch;
@@ -1068,6 +1092,7 @@ export class SharedSyncbaseHost {
           return;
         }
         if (!engine.liveWindowAnswer?.(tab.liveTab!, req.subId, JSON.stringify({ ...answer.facts, subId: req.subId }))) return;
+        answered();
         w.answered = true;
         w.failures = 0;
         w.page = answer.page;
@@ -1092,7 +1117,9 @@ export class SharedSyncbaseHost {
       .finally(() => {
         this._asks.delete(asking);
         w.asking = null;
-        if ((w.again || epoch !== this._sync.readEpoch) && current()) this.askWindow(tab, w);
+        if ((w.again || epoch !== this._sync.readEpoch) && current()) return this.askWindow(tab, w);
+        answered();
+        unanswered();
       });
     const asking = w.asking;
     this._asks.add(asking);
@@ -1215,7 +1242,7 @@ export class SharedSyncbaseHost {
     }).then(() => this.scheduleLiveFlush());
   }
 
-  /** The server's answers still due for queries waiting for `slices` (at most 2 s). */
+  /** The server's answers still due for queries waiting for `slices` (at most `ANSWER_WAIT_MS`). */
   private async remoteAnswersFor(slices: SliceKey[]): Promise<void> {
     const keys = new Set(slices.map(sliceKey));
     const due: Promise<void>[] = [];
@@ -1224,7 +1251,7 @@ export class SharedSyncbaseHost {
     }
     if (due.length === 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([Promise.allSettled(due), new Promise<void>((r) => (timer = setTimeout(r, 2_000)))]);
+    await Promise.race([Promise.allSettled(due), new Promise<void>((r) => (timer = setTimeout(r, ANSWER_WAIT_MS)))]);
     clearTimeout(timer);
   }
 
@@ -1628,7 +1655,8 @@ function touches(touched: Map<string, Set<string> | null>, req: LiveSubscribeReq
   return false;
 }
 
-/** Rows more than its limit a page asks the server for at most (`remoteAnswer`). */
+/** Rows a page asks the server for on top of its limit (`remoteAnswer`): always, and for the rows of pending writes, at most. */
+const SPARE_ROWS = 5;
 const MAX_PENDING_ROWS = 100;
 
 /** How many rows of `model` this host's pending writes name (a command: its own row). */
@@ -1683,8 +1711,10 @@ async function remoteAnswer(
     };
     return { facts: { aggregate }, rows: [], headSeq: r.headSeq };
   }
-  const more = spec.limit != null && !byScore(req) ? Math.min(pending, MAX_PENDING_ROWS) : 0;
-  const asked = base ? { ...spec, after: base.next, limit: Math.max(1, spec.limit! - base.rows + more) } : more > 0 ? { ...spec, limit: spec.limit! + more } : spec;
+  // Spare rows move up when rows leave the page, before the server was asked for the next ones.
+  const wanted = spec.limit == null || byScore(req) ? spec.limit
+    : Math.min(spec.limit + Math.min(spec.limit, SPARE_ROWS) + Math.min(pending, MAX_PENDING_ROWS), DEFAULT_QUERY_LIMITS.maxLimit);
+  const asked = base ? { ...spec, after: base.next, limit: Math.max(1, wanted! - base.rows) } : { ...spec, limit: wanted };
   const r = await transport.remoteQuery!(asked, schemaVersion, opts);
   const rows = r.hits.flatMap((h) => (h.row ? [{ key: { model: spec.model, id: h.id }, row: h.row }] : []));
   const facts: WindowFacts = {

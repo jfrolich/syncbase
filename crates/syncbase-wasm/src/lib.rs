@@ -1216,6 +1216,28 @@ impl WasmEngine {
         self.live.local_first(tab, sub_id)
     }
 
+    /// The tab shows a result for the subscription already, from the host
+    /// before this one: it keeps that until an answer, `liveGoLocal`, or a
+    /// write that changes the result. Returns whether it does (point reads
+    /// and named overlays never do).
+    #[wasm_bindgen(js_name = liveKeep)]
+    pub fn live_keep(&mut self, tab: u32, sub_id: u32) -> bool {
+        self.live.keep(tab, sub_id)
+    }
+
+    /// The host asks the server for the subscription again: its page gets no
+    /// shorter by a server's change until the answer, or `liveUnanswered`.
+    #[wasm_bindgen(js_name = liveAsked)]
+    pub fn live_asked(&mut self, tab: u32, sub_id: u32) {
+        self.live.asked(tab, sub_id);
+    }
+
+    /// The server did not answer: the subscription shows what the engine gives.
+    #[wasm_bindgen(js_name = liveUnanswered)]
+    pub fn live_unanswered(&mut self, tab: u32, sub_id: u32) {
+        self.live.unanswered(tab, sub_id);
+    }
+
     /// The server's answer for a waiting subscription: `resultJson` a
     /// `SubResult` (wire), `rows` a rows frame of the rows it names.
     /// Returns whether it was taken (`false`: gone, or local already).

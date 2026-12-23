@@ -121,6 +121,8 @@ const serverEng = (srv: ScriptedServer, limit = 10) =>
     .sort((a, b) => a.prio - b.prio || (a.id < b.id ? -1 : 1))
     .slice(0, limit)
     .map((r) => `${r.id}:${r.prio}:${r.title}`);
+/** Rows a page asks for after its own, for when some leave (`SPARE_ROWS` in the host). */
+const SPARE = 5;
 const shown = (view: { values: unknown[] }) => view.values.filter((v) => v !== "pending") as string[][];
 
 describe("views of partial models never download their slice (RFC 0004 section 6.8)", () => {
@@ -467,9 +469,9 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     await quiet();
     expect(page.values.at(-1)).toBe(`20:true:${serverEng(srv).at(-1)!.split(":")[0]}`);
     page.stop();
-    // No slice was fetched; the replica has the page's 10 rows of the team's 20.
+    // No slice was fetched; the replica has the page's 10 rows of the team's 20, and the spare ones.
     expect(transport.calls.partial).toBe(0);
-    expect(held("eng").sort()).toEqual(serverEng(srv).map((s) => s.split(":")[0]!).sort());
+    expect(held("eng").sort()).toEqual(serverEng(srv, 10 + SPARE).map((s) => s.split(":")[0]!).sort());
     expect(host.host.sync.slices()).toEqual([]);
     view.stop();
     close();
@@ -549,6 +551,69 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     count.stop();
     close();
   }, 60_000);
+
+  test("a page keeps its rows until the server sends the ones that follow, but for a row this tab deletes", async () => {
+    const { srv, transport, store, quiet, close } = setup();
+    await store.connect();
+    const view = watch(engView(store));
+    await quiet();
+    const [mine, ...rows] = shown(view)[0]!.map((r) => r.split(":")[0]!);
+    const gone = (ids: string[]) => srv.commit(ids.map((id) => ({ op: { op: "delete", model: "Issue", id } })));
+    // This tab's own delete shows at once, and the next row moves up with it.
+    transport.holdQueries = true;
+    await store.get(Issue, mine!)!.delete();
+    await quiet();
+    expect(shown(view).at(-1)).toEqual(serverEng(srv, 11).slice(1));
+    const from = shown(view).length - 1;
+    // A slow server: another client deletes one row, then more than the page has spare rows for.
+    for (const ids of [rows.slice(0, 1), rows.slice(1, 7)]) {
+      transport.holdQueries = true;
+      gone(ids);
+      await quiet();
+      transport.releaseQueries();
+      await quiet();
+    }
+    srv.process(() => "commit");
+    await quiet();
+    expect(shown(view).slice(from).filter((v) => v.length !== 10)).toEqual([]);
+    expect(shown(view).at(-1)).toEqual(serverEng(srv));
+    view.stop();
+    close();
+  });
+
+  test.each(["online", "offline"])("a new host shows nothing older than what the tab shows (%s)", async (how) => {
+    // The host before this one goes without saving its last rows.
+    const first = setup();
+    await first.store.connect();
+    await first.store.where(Issue, "teamId", "other").load();
+    await first.host.host.opfsHost!.flushL0();
+    const views = [
+      watch(engView(first.store)),
+      watch(() => first.store.where(Issue, "teamId", "des").current.map((i) => i.id)),
+      watch(() => first.store.query(Issue).orderBy("prio").limit(4).page({ suspend: true }).items.map((i) => i.id)),
+      watch(() => first.store.where(Issue, "teamId", "other").current.map((i) => i.id)),
+    ];
+    await first.quiet();
+    // An edit the server has not taken, which moves a row into a list the replica holds whole.
+    const edited = first.store.where(Issue, "teamId", "des").current[0]!;
+    edited.teamId = "other";
+    await edited.save();
+    await first.quiet();
+    expect(views[3]!.values.at(-1)).toEqual([edited.id]);
+    if (how === "offline") first.store.disconnect();
+    const before = views.map((v) => v.values.length);
+    first.host.host.dispose();
+    const next = open(first.srv, first.opfs);
+    first.store._rebindHost(next.host.connect());
+    for (let i = 0; i < 3; i++) {
+      await next.quiet();
+      await first.store.settled();
+    }
+    for (const [i, v] of views.entries()) for (const now of v.values.slice(before[i]! - 1)) expect(now).toEqual(v.values[before[i]! - 1]);
+    for (const v of views) v.stop();
+    first.close();
+    next.close();
+  });
 
   test("the tab's own writes move rows and counts at once, before the server has taken them", async () => {
     const { srv, store, quiet, close } = setup();
@@ -632,9 +697,8 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     // Another view of the team brought rows from the far end of this order.
     const far = watch(engView(store));
     await quiet();
-    expect(held("eng").length).toBe(15);
-    // A row of the top page leaves: the page is one short until the server answers, then whole;
-    // the far rows never move up over the rows the replica lacks.
+    expect(held("eng").length).toBe(15 + 2 * SPARE);
+    // A row of the top page leaves: the far rows never move up over the rows the replica lacks.
     const gone = (top.values.at(-1) as string[])[1]!;
     const allowed = new Set(srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "prio") === 3));
     srv.commit([{ op: { op: "delete", model: "Issue", id: gone, syncGroups: ["g:1"] } as MutationOp }]);
@@ -666,12 +730,12 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const larger = watch(q(25));
     await quiet();
     expect(larger.values.at(-1)).toEqual(ids(25));
-    // The first page from its first row; the larger one, the 15 rows after the first page's last.
+    // The first page from its first row; the larger one, the rows after the first answer's last.
     expect(asked).toEqual([
-      { limit: 10, after: undefined },
-      { limit: 15, after: ids(10).at(-1) },
+      { limit: 10 + SPARE, after: undefined },
+      { limit: 15, after: ids(10 + SPARE).at(-1) },
     ]);
-    expect(held("eng").sort()).toEqual(ids(25).sort());
+    expect(held("eng").sort()).toEqual(ids(25 + SPARE).sort());
 
     // A row the replica never held moves to the top: both pages are asked again from their first
     // row (the rows after a cursor would not include it), and show it.
@@ -690,14 +754,14 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const largest = watch(q(40));
     await quiet();
     expect(largest.values.at(-1)).toEqual(ids(40));
-    expect(asked).toEqual([{ limit: 15, after: ids(25).at(-1) }]);
+    expect(asked).toEqual([{ limit: 15, after: ids(25 + SPARE).at(-1) }]);
 
     // A page larger than the team: the rows that are left, and nothing follows them.
     asked.length = 0;
     const all = watch(q(100));
     await quiet();
     expect(all.values.at(-1)).toEqual(ids(60));
-    expect(asked).toEqual([{ limit: 60, after: ids(40).at(-1) }]);
+    expect(asked).toEqual([{ limit: 60, after: ids(40 + SPARE).at(-1) }]);
     expect(transport.calls.partial).toBe(0);
     for (const v of [small, larger, largest, all]) v.stop();
     close();
@@ -720,7 +784,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     await quiet();
     expect(view.values.at(-1)).toBe(`${eng.slice(0, DEFAULT_PAGE_SIZE).join(",")}|true`);
     expect(all.values.at(-1)).toBe(DEFAULT_PAGE_SIZE);
-    expect(held("eng").length).toBe(DEFAULT_PAGE_SIZE);
+    expect(held("eng").length).toBe(DEFAULT_PAGE_SIZE + SPARE);
     expect(transport.calls.partial).toBe(0);
     // A JS predicate filters that page, and says rows follow that it did not see.
     const odd = (id: string) => Number(id.slice(1)) % 2 === 1;
@@ -730,7 +794,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     });
     await quiet();
     expect(filtered.values.at(-1)).toBe(`${eng.slice(0, DEFAULT_PAGE_SIZE).filter(odd).join(",")}|true`);
-    expect(held("eng").length).toBe(DEFAULT_PAGE_SIZE);
+    expect(held("eng").length).toBe(DEFAULT_PAGE_SIZE + SPARE);
     expect(transport.calls.partial).toBe(0);
     console.warn = warn;
     for (const v of [view, all, filtered]) v.stop();
@@ -742,10 +806,10 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     let subscribed: number[] = [];
     (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (subscribed = hashes);
     await store.connect();
-    // The replica holds the ten rows a view of one team showed.
+    // The replica holds the rows of a view of one team.
     const team = watch(engView(store));
     await quiet();
-    const heldRows = serverEng(srv);
+    const heldRows = serverEng(srv, 10 + SPARE);
     const top = (n: number) =>
       srv
         .rowIds("Issue")
@@ -798,9 +862,9 @@ describe("views of partial models never download their slice (RFC 0004 section 6
 
   test("a search of a slice shows the matches the replica holds at once, then the server's page; its count waits", async () => {
     const { srv, transport, store, quiet, close } = setup();
-    // Titles the search finds: three of them among the ten rows the team's view holds, two not.
+    // Titles the search finds: three of them among the rows the team's view holds, two not.
     const eng = srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "teamId") === "eng");
-    const heldIds = serverEng(srv).map((r) => r.split(":")[0]!);
+    const heldIds = serverEng(srv, 10 + SPARE).map((r) => r.split(":")[0]!);
     const others = eng.filter((id) => !heldIds.includes(id));
     const named = [heldIds[1]!, heldIds[4]!, heldIds[7]!, others[0]!, others[3]!];
     srv.commit(named.map((id) => put(id, "eng", srv.field("Issue", id, "prio") as number, `crash ${id}`)));
@@ -861,13 +925,13 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const all = serverEng(srv, 100).map((x) => x.split(":")[0]!);
     expect(all.length).toBe(20);
     expect(seen.values.at(-1)).toBe(`${all.slice(0, 6).join(",")}|20|true`);
-    expect(held("eng").length).toBe(6);
+    expect(held("eng").length).toBe(6 + SPARE);
     // The next page: the rows shown stay while it loads (no pending, no shorter list).
     const from = seen.values.length;
     await col.loadMore();
     await quiet();
     expect(seen.values.slice(from)).toEqual([`${all.slice(0, 12).join(",")}|20|true`]);
-    expect(held("eng").length).toBe(12);
+    expect(held("eng").length).toBe(12 + SPARE);
     // Another client adds a row after the loaded ones: the count follows, the rows do not.
     srv.commit([put(rid("zzz"), "eng", 9)]);
     await quiet();
@@ -938,7 +1002,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
       await quiet();
     }
     expect(cache.entries()).toHaveLength(0);
-    expect(held("eng").length).toBe(10);
+    expect(held("eng").length).toBe(10 + SPARE);
     // Held back, the server has no say in the first value the returning view shows.
     transport.holdQueries = true;
     const again = watch(engView(store));

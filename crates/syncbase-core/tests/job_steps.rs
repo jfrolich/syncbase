@@ -159,6 +159,7 @@ fn a_flush_keeps_the_blocks_of_the_rows_tabs_show_warm() {
             confirmed: false,
             ids: Vec::new(),
             sync_filter: None,
+            shown: vec![],
         },
         &schema,
     )
@@ -237,6 +238,7 @@ fn an_eviction_keeps_the_blocks_of_the_rows_tabs_show_warm() {
             confirmed: false,
             ids: Vec::new(),
             sync_filter: None,
+            shown: vec![],
         },
         &schema,
     )

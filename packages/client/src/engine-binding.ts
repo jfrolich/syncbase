@@ -124,6 +124,14 @@ export interface RustWasmEngineInstance {
   liveRemoteAnswer?(tab: number, subId: number, resultJson: string, rows: Uint8Array): boolean;
   liveGoLocal?(tab: number, subId: number): void;
   /**
+   * RFC 0004 section 6.8, "What a view keeps": the tab keeps the result of the host before this
+   * one (`liveKeep`), and a page that a server's change makes shorter (`liveAsked`), until the
+   * server's answer, `liveGoLocal`, a write that changes the result, or `liveUnanswered`.
+   */
+  liveKeep?(tab: number, subId: number): boolean;
+  liveAsked?(tab: number, subId: number): void;
+  liveUnanswered?(tab: number, subId: number): void;
+  /**
    * RFC 0004 section 6.8, windows: the replica holds a part of the rows the query reads (the
    * server's answer among them), so the engine runs it, with the server's facts (`SubResult`
    * JSON: `count`, `aggregate`, `total`, `hasNext`, `nextCursor`).

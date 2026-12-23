@@ -88,6 +88,7 @@ fn request(mode: SubMode) -> SubscribeRequest {
         confirmed: false,
         ids: vec![],
         sync_filter: None,
+        shown: vec![],
     }
 }
 
@@ -629,6 +630,21 @@ fn a_window_held_again_keeps_its_result_until_the_next_answer() {
     w.assert_shows_the_servers().unwrap();
 }
 
+#[test]
+fn a_waiting_view_keeps_a_row_with_a_pending_edit_when_the_replica_is_cleared() {
+    let mut w = World::new(&[(true, 1); IDS], SubMode::Rows);
+    w.host.set_replica(true).unwrap();
+    w.window_sync();
+    w.live.apply_local(&mut w.host, "edit", patch_prio(2, 1)).unwrap();
+    w.live.apply_local(&mut w.host, "gone", delete(3)).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 2, 4]));
+    w.live.apply_unpredicted(&mut w.host, |e| e.reset_confirmed_state()).unwrap();
+    assert!(w.live.hold_remote(0, 1));
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 2, 4]));
+}
+
 /// A world whose query is not held: it runs on the replica's rows until the server answers.
 fn local_first(seed: &[(bool, i64)]) -> World {
     let mut w = World::new(seed, SubMode::Rows);
@@ -787,4 +803,129 @@ fn a_window_does_not_show_rows_past_the_servers_page_with_rows_missing_in_betwee
     w.take();
     w.assert_shows_the_servers().unwrap();
     assert_eq!(w.result.as_ref().unwrap().ids, [0, 1, 3, 4, 5].map(id).to_vec());
+}
+
+// -- what a view keeps (RFC 0004 section 6.8) ---------------------------------------
+
+fn delete(i: usize) -> MutationOp {
+    MutationOp::Delete { model: "Issue".into(), id: id(i), sync_groups: None }
+}
+
+fn ids(w: &World) -> Vec<String> {
+    w.shown().into_iter().filter(|(_, row)| row.is_some()).map(|(id, _)| id).collect()
+}
+
+fn page(ids: &[usize]) -> Vec<String> {
+    ids.iter().copied().map(id).collect()
+}
+
+/// A window of the first five rows, whose host asks the server for its next answer.
+fn asked_window() -> World {
+    let mut w = World::new(&[(true, 1); IDS], SubMode::Rows);
+    w.window_sync();
+    w.take();
+    w.live.asked(0, 1);
+    w
+}
+
+#[test]
+fn a_page_a_row_leaves_stays_full_until_the_answer_it_is_asked_for() {
+    let mut w = asked_window();
+    w.commit(delete(2), true);
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 2, 3, 4]));
+    // Another change meanwhile is part of the same wait.
+    w.commit(delete(3), true);
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 2, 3, 4]));
+    w.window_sync();
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 4, 5, 6]));
+    assert_eq!(w.rows.len(), 5, "no row of the old page stays in the tab");
+}
+
+#[test]
+fn a_page_the_server_does_not_answer_for_shows_what_the_replica_has() {
+    let mut w = asked_window();
+    w.commit(delete(2), true);
+    w.take();
+    w.live.unanswered(0, 1);
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 3, 4]));
+    assert_eq!(w.rows.len(), 4);
+}
+
+#[test]
+fn a_row_that_enters_a_page_waits_for_the_total_that_has_it() {
+    // The replica lacks the row, so only the server knows whether its total had it.
+    let mut w = asked_window();
+    let before = w.result.clone();
+    w.commit(put(IDS - 1, "eng", 0, "first now"), true);
+    w.take();
+    assert_eq!(w.result, before);
+    w.window_sync();
+    w.take();
+    w.assert_shows_the_servers().unwrap();
+}
+
+#[test]
+fn a_tabs_own_write_shows_in_a_page_that_waits() {
+    let mut w = asked_window();
+    w.commit(delete(2), true);
+    w.take();
+    w.live.apply_local(&mut w.host, "mine", delete(0)).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[1, 3, 4]));
+}
+
+#[test]
+fn a_row_the_server_takes_away_leaves_a_page_that_waits() {
+    let mut w = asked_window();
+    w.commit(delete(2), true);
+    w.seq += 1;
+    let evicted = ServerBatch {
+        head_seq: w.seq,
+        evicted_keys: vec![syncbase_core::Eviction { key: RowKey::new("Issue", id(4)), partition_id: None, seq: Some(w.seq) }],
+        ..Default::default()
+    };
+    w.live.apply_server_batch(&mut w.host, &evicted).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 2, 3]));
+}
+
+/// The tab of `w` on a new host, whose replica holds `rows` of the server's.
+fn rebound(w: &mut World, rows: &[usize]) {
+    w.host = SyncbaseEngine::open(schema(), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    w.live = LiveTable::new();
+    w.live.connect(0);
+    let shown = w.result.as_ref().unwrap().ids.clone();
+    w.live.subscribe(0, SubscribeRequest { shown, ..request(w.mode) }, &schema()).unwrap();
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|i| RowKey::new("Issue", id(*i)))
+        .map(|k| (k.clone(), w.server.confirmed_view().get_raw(&k).unwrap().unwrap()))
+        .collect();
+    w.live.hydrate_rows(&mut w.host, &rows, None).unwrap();
+    assert!(w.live.keep(0, 1));
+}
+
+#[test]
+fn a_view_of_a_new_host_keeps_its_result_until_the_host_has_a_newer_one() {
+    let mut w = asked_window();
+    rebound(&mut w, &[0]);
+    assert!(!w.take(), "nothing shows before an answer");
+    w.commit(delete(1), true);
+    assert!(!w.take());
+    w.window_sync();
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 2, 3, 4, 5]));
+}
+
+#[test]
+fn a_tabs_own_write_shows_in_a_view_kept_from_the_host_before() {
+    let mut w = asked_window();
+    rebound(&mut w, &[0, 1, 2, 3, 4]);
+    w.live.apply_local(&mut w.host, "mine", delete(0)).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[1, 2, 3, 4]));
 }
