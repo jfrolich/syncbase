@@ -592,7 +592,8 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       // Written by the host (its own queue, restored into its engine; section 6.5 of RFC 0004).
       { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: rid("offline-1"), fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
     ];
-    opfs.files.set("syncbase-pre-v8/pending.sbw1", encodeWire(unsent));
+    const saved = encodeWire({ schemaVersion: 1, writes: unsent });
+    opfs.files.set("syncbase-pre-v8/pending.sbw1", saved);
 
     // An older build wrote the segments: the trailer names format v7.
     for (const k of segs) {
@@ -607,7 +608,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     await second.store.restoreLocal();
     expect(second.store.headSeq).toBe(0);
     expect(Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"))).toEqual([]);
-    expect(opfs.files.get("syncbase-pre-v8/pending.sbw1")).toEqual(encodeWire(unsent));
+    expect(opfs.files.get("syncbase-pre-v8/pending.sbw1")).toEqual(saved);
     expect((await second.store.load(Card, rid("offline-1")))?.title).toBe("Offline");
     expect(second.store.pendingCount).toBe(1);
     await second.store.connect();

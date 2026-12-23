@@ -281,6 +281,54 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     expect(rows.map((r) => r.key.id)).toEqual(["n-1"]);
   });
 
+  test("a host opens on full storage, and a saved write it drops is reported once the file is saved without it", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const opfs = createSyncAccessOpfs();
+    const open = async (schemaVersion: number) => {
+      const host = new OpfsWorkerHost(wasm, {
+        getOpfsRoot: async () => opfs.root,
+        idleFlushMs: 0,
+        schemaVersion,
+        // Version 2 refuses the row ID the write to `bad` gets here.
+        migrations: [{ fromVersion: 1, toVersion: 2, up: (row) => row, upOp: (op) => op.op !== "put" ? op :
+          op.id === rid("bad") ? { ...op, id: "bad" } : { ...op, fields: { ...op.fields, title: `${op.fields.title} (v2)` } } }],
+      });
+      await host.init(SCHEMA_JSON, "full-db");
+      const write = async (id: string) => {
+        const p = { ...makePending(rid(id), id), localSeq: 9 };
+        host.engine!.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
+        await host.trackLiveWrite(p);
+      };
+      const titles = () => host.liveWrites().map((p) => (p.op as { fields?: { title?: unknown } }).fields?.title);
+      return { host, write, titles };
+    };
+    const full = (key: string, op: string) => {
+      if (key.includes("pending.sbw1") && op === "write") throw new DOMException("Disk full", "QuotaExceededError");
+    };
+    const v1 = await open(1);
+    await v1.write("good");
+    await v1.write("bad");
+
+    for (let i = 0; i < 2; i++) {
+      opfs.setFault(full);
+      const v2 = await open(2);
+      expect(v2.titles()).toEqual(["good (v2)"]);
+      expect(v2.host.droppedWrites).toEqual([]);
+    }
+    opfs.setFault(null);
+    const v2 = await open(2);
+    expect(v2.host.droppedWrites).toMatchObject([{ clientEventId: `ce-${rid("bad")}` }]);
+    // The primary file is torn, and then nothing can be saved at all: the backup stays.
+    opfs.setFault((key, op) => { if (!key.endsWith(".bak")) full(key, op); });
+    await v2.write("later");
+    opfs.setFault(full);
+    await v2.write("last");
+    opfs.setFault(null);
+    const reopened = await open(2);
+    expect(reopened.titles().sort()).toEqual(["good (v2)", "later"]);
+    expect(reopened.host.droppedWrites).toEqual([]);
+  });
+
   test("corrupted OPFS segment wipes confirmed cache safely without losing offline pending queue", async () => {
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const opfs = createSyncAccessOpfs();

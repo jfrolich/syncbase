@@ -304,7 +304,7 @@ test("saved writes keep their partition, and one the host refuses is reported on
     await before.settled();
     before.close();
     const file = [...ws.opfs.files.keys()].find(k => k.endsWith("pending.sbw1"))!;
-    const saved = () => [file, `${file}.bak`].map(name => decodeWire<PendingMutation[]>(ws.opfs.files.get(name)!).map(m => [m.op.id, m.op.partition]));
+    const saved = () => [file, `${file}.bak`].map(name => decodeWire<{ writes: PendingMutation[] }>(ws.opfs.files.get(name)!).writes.map(m => [m.op.id, m.op.partition]));
     expect(saved()[0]).toEqual([[rid("held"), "team:b"], [rid("far"), "team:b"]]);
 
     // A build without the command cannot run it again.

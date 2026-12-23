@@ -49,6 +49,12 @@ export interface OpfsDirectoryHandleLike {
   keys?(): AsyncIterable<string>;
 }
 
+/** What `pending.sbw1` holds. */
+interface SavedPending {
+  schemaVersion: number;
+  writes: PendingMutation[];
+}
+
 interface OpfsDirs {
   dbDir: OpfsDirectoryHandleLike;
   /** The engine's stored objects: segments and index files. */
@@ -660,7 +666,7 @@ export class OpfsWorkerHost {
       const tDirs = this._trace?.now() ?? 0;
       const dirs = await this.openOpfs(dbName);
       this._trace?.add("open.dirs", tDirs);
-      let pendingBytes: Uint8Array | null = null;
+      let writes: PendingMutation[] = [];
       let slicesJson = "[]";
       let partitionSeqs: PartitionCursorMap = {};
       this.progress = emptyProgress();
@@ -696,16 +702,17 @@ export class OpfsWorkerHost {
         // removed in the background. This session's files have their own prefix (`_fileNonce`),
         // so none of them is a candidate.
         this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(objectsOnDisk.values()));
-        pendingBytes = await this.readCrashSafePending(dirs.dbDir);
-        if (restored?.schemaVersion === null && pendingBytes && pendingBytes.length > 0) {
-          // No replica, but unsent writes: `schema.json` names the version that wrote them
-          // (none: a build before it, version 1).
-          const file = await this.readOpfsFile(dirs.dbDir, "schema.json");
-          let v = 1;
-          try {
-            if (file) v = Number((JSON.parse(new TextDecoder().decode(file)) as { schemaVersion?: number }).schemaVersion ?? 1);
-          } catch {}
-          savedVersion = v;
+        const saved = await this.readPending(dirs.dbDir);
+        if (saved) {
+          writes = saved.writes;
+          // No replica: the file names the version this browser was last used with.
+          if (restored?.schemaVersion === null) savedVersion = saved.schemaVersion;
+          if (saved.schemaVersion !== this._schemaVersion) {
+            const canMigrate = saved.schemaVersion < this._schemaVersion && this._migrations.canMigrate(saved.schemaVersion, this._schemaVersion);
+            writes = canMigrate ? this._migrations.migratePendingMutations(writes, saved.schemaVersion, this._schemaVersion) : [];
+            // Not saved (the storage is full): the next open migrates the file again.
+            await this.writePending(dirs, writes).catch(() => {});
+          }
         }
         if (savedVersion === this._schemaVersion && engine && !savedUnderThisSchema) {
           // Same version, another schema: the rows stand, the indexes are this schema's only
@@ -739,46 +746,25 @@ export class OpfsWorkerHost {
             syncGroups = null;
             synced = false;
           }
-          if (pendingBytes && pendingBytes.length > 0) {
-            const all = decodeWire<PendingMutation[]>(pendingBytes);
-            const kept = canMigrate ? this._migrations.migratePendingMutations(all, savedVersion, this._schemaVersion) : [];
-            pendingBytes = kept.length > 0 ? encodeWire(kept) : null;
-            await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", pendingBytes ?? encodeWire([]));
-          }
           this._openedReplica = { savedVersion, outcome: canMigrate ? "migrated" : "discarded" };
         } else {
           this._openedReplica = { savedVersion, outcome: "same" };
-        }
-        // Everything on disk is now at this version, and so is every pending write it saves from
-        // now on: `schema.json` names it whenever it named another (an empty replica opened by a
-        // newer build kept the old version there, so its later pending writes were migrated
-        // again on the next open: `sync loop, regression seed 173854067`).
-        const schemaFile = await this.readOpfsFile(dirs.dbDir, "schema.json");
-        let fileVersion: number | null = null;
-        try {
-          if (schemaFile) fileVersion = Number((JSON.parse(new TextDecoder().decode(schemaFile)) as { schemaVersion?: number }).schemaVersion ?? 1);
-        } catch {}
-        if (fileVersion !== this._schemaVersion) {
-          await this.writeOpfsFile(dirs.dbDir, "schema.json", new TextEncoder().encode(JSON.stringify({ schemaVersion: this._schemaVersion })));
         }
       }
       engine ??= this.newEngine(schemaJson);
       // The pending writes go back into the engine (commands are registered).
       const livePending = new Map<string, PendingMutation>();
-      if (pendingBytes && pendingBytes.length > 0) {
-        const dropped: DroppedWrite[] = [];
-        for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
-          const refused = this.restoreWrite(engine, p);
-          if (refused) dropped.push(refused);
-          else {
-            livePending.set(p.clientEventId, p);
-            this._restored.add(p.clientEventId);
-          }
+      for (const p of writes.sort((a, b) => a.localSeq - b.localSeq)) {
+        const refused = this.restoreWrite(engine, p);
+        if (refused) this._unsavedDrops.push(refused);
+        else {
+          livePending.set(p.clientEventId, p);
+          this._restored.add(p.clientEventId);
         }
-        // Saved before anything reports a drop: a later open could take the write and send it.
-        if (dirs && dropped.length) await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire([...livePending.values()]));
-        this.reportDropped(dropped);
       }
+      // Reported once the file no longer lists them, or a later open could take one and send it.
+      // When the storage is full, a later save reports them, or the next open drops them again.
+      if (dirs && this._unsavedDrops.length) await this.writePending(dirs, [...livePending.values()]).catch(() => {});
       // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
       engine.setDeferJobs(true);
       this.savedProgress = structuredClone(this.progress);
@@ -998,6 +984,9 @@ export class OpfsWorkerHost {
       return p ? [{ clientEventId, op: p.op, error: reason }] : [];
     });
   }
+
+  /** Writes dropped while opening that `pending.sbw1` still lists. */
+  private readonly _unsavedDrops: DroppedWrite[] = [];
 
   /** Report writes that were dropped, once `pending.sbw1` no longer lists them. */
   reportDropped(dropped: DroppedWrite[]): void {
@@ -1232,26 +1221,34 @@ export class OpfsWorkerHost {
     if (!ready.dirs) return;
     const pending = new Map(ready.livePending);
     for (const m of this.heldWrites) pending.set(m.clientEventId, m);
-    const bytes = encodeWire([...pending.values()].sort((a, b) => a.localSeq - b.localSeq));
     try {
-      await this.writeCrashSafeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
+      await this.writePending(ready.dirs, [...pending.values()].sort((a, b) => a.localSeq - b.localSeq));
     } catch {}
+  }
+
+  /** Save `pending.sbw1`: the unsent writes, and the schema version they are written for. */
+  private async writePending(dirs: OpfsDirs, writes: PendingMutation[]): Promise<void> {
+    await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire({ schemaVersion: this._schemaVersion, writes } satisfies SavedPending));
+    if (this._unsavedDrops.length === 0) return;
+    this.reportDropped(this._unsavedDrops.splice(0));
+    this._onNotice?.();
   }
 
   /**
    * Read `pending.sbw1`, falling back to `pending.sbw1.bak` if the primary file
    * was truncated or corrupted by a mid-write crash or `QuotaExceededError`.
    */
-  private async readCrashSafePending(dbDir: OpfsDirectoryHandleLike): Promise<Uint8Array | null> {
+  private async readPending(dbDir: OpfsDirectoryHandleLike): Promise<SavedPending | null> {
     for (const name of ["pending.sbw1", "pending.sbw1.bak"] as const) {
       const bytes = await this.readOpfsFile(dbDir, name);
-      if (!bytes || bytes.length === 0) continue;
       try {
-        const decoded = decodeWire<PendingMutation[]>(bytes);
-        if (Array.isArray(decoded)) return bytes;
+        if (!bytes?.length) throw new Error("no file");
+        const saved = decodeWire<SavedPending>(bytes);
+        if (Array.isArray(saved.writes)) return saved;
       } catch {
         // Try backup slot
       }
+      this._torn.add("pending.sbw1");
     }
     return null;
   }
@@ -1576,16 +1573,26 @@ export class OpfsWorkerHost {
    * `pending.sbw1`): writes `${name}.bak` first and flushes it before writing
    * `${name}`. A mid-write tab/worker kill or `QuotaExceededError` after
    * `truncate(0)` on either slot always leaves the other slot holding a
-   * complete, parseable version.
+   * complete, parseable version. After a write that left `${name}` torn, only the backup is
+   * complete: the next one writes `${name}` first.
    */
   private async writeCrashSafeOpfsFile(
     dir: OpfsDirectoryHandleLike,
     name: string,
     bytes: Uint8Array,
   ): Promise<void> {
+    const primary = async () => {
+      this._torn.add(name);
+      await this.writeOpfsFile(dir, name, bytes);
+      this._torn.delete(name);
+    };
+    if (this._torn.has(name)) await primary();
     await this.writeOpfsFile(dir, `${name}.bak`, bytes);
-    await this.writeOpfsFile(dir, name, bytes);
+    await primary();
   }
+
+  /** Files whose primary slot a failed write left incomplete (`writeCrashSafeOpfsFile`). */
+  private readonly _torn = new Set<string>();
 
   private async writeOpfsFile(
     dir: OpfsDirectoryHandleLike,

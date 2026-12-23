@@ -1682,8 +1682,8 @@ class SyncWorld extends CacheWorld {
         await this.settleAll();
         this.noteRebind(this.stores.map((_, i) => i));
         this.host.host.dispose();
-        // A replica cleared as `clearOpfs(keepPending)` does: `schema.json` names the version of the writes kept.
-        for (const k of [...this.opfsKeys()]) if (!k.endsWith("pending.sbw1") && !k.endsWith("schema.json")) this.opfsDelete(k);
+        // A replica cleared as `clearOpfs(keepPending)` does.
+        for (const k of [...this.opfsKeys()]) if (!k.endsWith("pending.sbw1")) this.opfsDelete(k);
         this.locallyEvicted.clear();
         await this.open();
         for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
@@ -2289,7 +2289,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
   // Randomized sync seeds with `reopen` that found a bug, kept as they ran.
   const reopenRegressions: Array<[number, string]> = [
     [331756567, "groups that grew while offline were saved before their rows came, so a host restart never rebootstrapped them"],
-    [173854067, "schema.json kept an older version, so pending writes were migrated twice"],
+    [173854067, "the version saved for the pending writes was an older one, so they were migrated twice"],
     [637379022, "a partitioned batch's eviction compared the partition seq with the engine's"],
     [1300514237, "an expanded command patched instant-model rows outside the host's groups (partial rows)"],
   ];
