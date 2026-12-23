@@ -1,4 +1,6 @@
-"""Run in blood/: python compare/workspace.py BLOOD_SERVER RUST_SERVER [--bench]."""
+"""Run in blood/: python compare/workspace.py BLOOD_SERVER RUST_SERVER [--bench].
+Build compare/server-rust in the same target directory as the Rust server.
+"""
 import asyncio
 import ast
 import base64
@@ -21,6 +23,7 @@ import time
 
 
 blood, rust = sys.argv[1:3]
+probe = Path(rust).with_name('syncbase-server-probe')
 counts = collections.Counter()
 rng = random.Random(64001)
 sync = Path('../crates/syncbase-server/tests/sync.rs').read_text()
@@ -129,7 +132,7 @@ def ids(port):
 
 
 @contextlib.contextmanager
-def peer(port, name, groups, after=0, token='', status=101):
+def peer(port, name, groups, after=0, token='', status=101, binary=False, version=1):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as s, s.makefile('rb') as f:
         s.sendall(f'GET /sync/ws?workspace=default&user={name}&clientId=c{name}&groups={groups}&lastSeq={after}&token={token} HTTP/1.1\r\nHost: x\r\n'
                   'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
@@ -143,18 +146,31 @@ def peer(port, name, groups, after=0, token='', status=101):
 
         def send(**msg):
             raw = json.dumps(msg).encode()
+            if binary:
+                raw = subprocess.check_output([probe,'bin',root,raw,'1'])
             n = len(raw)
             length = bytes([128+n]) if n < 126 else b'\xfe'+n.to_bytes(2, 'big')
-            s.sendall(b'\x81'+length+bytes(4)+raw)
+            s.sendall(bytes([130 if binary else 129])+length+bytes(4)+raw)
 
         def recv():
             op, n = f.read(2)
-            assert op == 129 and n <= 127, (op, n)
+            assert op in (136, 130 if binary else 129) and n <= 127, (op, n)
             if n >= 126:
                 n = int.from_bytes(f.read(2 if n == 126 else 8), 'big')
-            return json.loads(f.read(n))
+            raw = f.read(n)
+            if op == 136:
+                return dict(type='close',code=int.from_bytes(raw[:2],'big'))
+            if binary:
+                path = root/'ws-frame'
+                path.write_bytes(raw)
+                raw = subprocess.check_output([probe,'unwire',path,'','1'])
+                counts['binary_ws'] += 1
+            return json.loads(raw)
 
-        send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=1)
+        send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=version)
+        if version == 0:
+            yield send, recv
+            return
         send(type='ping')
         assert recv()['type'] == 'pong'
         yield send, recv
@@ -205,6 +221,22 @@ def authentication(exe, directory):
                     assert result['schemaVersion'] == 3
                 counts['lock'] += 1
             c.close()
+            with peer(port,'old','a',version=0) as (_,recv):
+                reason = recv()
+                assert reason['type'] == 'upgrade_required' and reason['minClientSchemaVersion'] == 2
+                assert recv() == dict(type='close',code=4426)
+            with peer(port,'b','a',version=2) as (ping,recv), peer(port,'c','other',version=2) as (check,outsider):
+                with peer(port,'a','a',version=2) as (send,_):
+                    send(type='awareness',frame=dict(kind='state',userId='admin',clientId='tab1',channel='doc',connectionId='x',payload=[1,2,3],timestampMs=5))
+                    frame = recv()['frame']
+                    assert (frame['userId'],frame['connectionId'],frame['channel'],frame['payload']) == ('a','ca','doc',{'__u8':[1,2,3]})
+                    send(type='awareness',frame=dict(kind='gone',userId='b',clientId='',channel='',payload=[],timestampMs=5))
+                gone = recv()['frame']
+                assert (gone['kind'],gone['userId'],gone['connectionId']) == ('gone','a','ca')
+                ping(type='ping')
+                check(type='ping')
+                assert recv()['type'] == outsider()['type'] == 'pong'
+                counts['presence'] += 1
 
 
 def reads(exe, directory):
@@ -278,7 +310,6 @@ def wire(exe, directory):
         return re.search(r'let '+name+r' = br#"(.*?)"#;',section,re.S)[1].encode()
 
     def binary(json_bytes):
-        probe = Path(rust).with_name('syncbase-server-probe')
         return subprocess.check_output([probe,'bin',directory,json_bytes,'1'])
 
     responses = []
@@ -304,7 +335,8 @@ def wire(exe, directory):
             frame = post(route,body,True)
             path = directory.parent/'frame'
             path.write_bytes(frame)
-            assert subprocess.check_output([Path(rust).with_name('syncbase-server-probe'),'wire',path,'','1']) == frame
+            assert subprocess.check_output([probe,'wire',path,'','1']) == frame
+            assert subprocess.check_output([probe,'unwire',path,'','1']) == raw
             if route == 'query':
                 q = json.loads(raw)
                 assert q['total'] == 2 and q['hasNext'] and q['hits'][0]['id'] == 'i2' and q['nextCursor']
@@ -376,7 +408,7 @@ def retries(exe, directory):
 
 def live(exe, directory):
     with running(exe, directory) as (_, port):
-        with peer(port, 'a', 'a,b') as (send, sender), peer(port, 'b', 'a') as (reply, receiver):
+        with peer(port, 'a', 'a,b', binary=True) as (send, sender), peer(port, 'b', 'a') as (reply, receiver):
             send(type='mutate', mutations=[mutation('m1','x1',groups=['a']),mutation('m2','x2',groups=['b'])])
             assert [e['op']['id'] for e in sender()['batch']['events']] == ['x1','x2']
             b = receiver()['batch']
@@ -390,7 +422,27 @@ def live(exe, directory):
             reply(type='mutate', mutations=[mutation('m5','x4',groups=['b'])])
             b = receiver()['batch']
             assert b['headSeq'] == 0 and b['rejected'][0]['clientEventId'] == 'm5'
-        cursor = 4
+            h = 0x811c9dc5
+            for byte in b'Issue\x1fteamId\x1ft-a':
+                h = ((h ^ byte)*0x01000193) & 0xffffffff
+            reply(type='subscribe', subscriptions=[h & 0x3fffffff], ackId=7)
+            ack = receiver()
+            assert (ack['type'],ack['ackId']) == ('subscribed',7)
+            def issue(key, team, action='put'):
+                op = dict(op=action,model='Issue',id=key,fields=dict(teamId=team),syncGroups=['a'])
+                return dict(clientEventId=action+key,op=op)
+            send(type='mutate',mutations=[issue('y1','t-a'),issue('y2','t-z')])
+            assert [e['op']['id'] for e in receiver()['batch']['events']] == ['y1']
+            send(type='mutate',mutations=[issue('y2','t-a','patch')])
+            assert [e['op']['id'] for e in receiver()['batch']['events']] == ['y2']
+            reply(type='query',id=1,spec=dict(model='Issue',sort=[dict(field='_id')]))
+            assert [hit['id'] for hit in receiver()['result']['hits']] == ['y1','y2']
+            reply(type='delta',lastSeq=0)
+            assert receiver()['batch']['evictedKeys'] == [dict(model='Team',id='x1')]
+            reply(type='mutate',id='w1',mutations=[issue('z1','t-a')])
+            event,result = sorted([receiver(),receiver()],key=lambda x:x['type'])
+            assert result['result']['headSeq'] == 8 and event['batch']['events'][0]['op']['id'] == 'z1'
+        cursor = 8
         for epoch in range(3):
             put(port, epoch)
             with peer(port, 'watch', 'a,b', cursor) as (request, recv):

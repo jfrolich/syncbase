@@ -21,6 +21,7 @@ fn run(
         } else {
             vec![48]
         }),
+        "unwire" => Ok(value::to_json(&decode_wire(&fs::read(root)?)?)),
         "json" | "bin" | "wire" => {
             let bytes = if op == "wire" {
                 fs::read(root)?
