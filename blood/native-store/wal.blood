@@ -1,0 +1,104 @@
+namespace syncbase.native_store
+
+// WalRecord.event carries the same CommittedEvent JSON as the epoch store.
+pub fn event(data: [u8]) -> syncbase.core.CommittedEvent fails { syncbase.core.ObjectError } {
+    try { syncbase.core.CommittedEvent.parse(syncbase.core.Json.parse(data)?)? } catch { _ => fail .Storage }
+}
+
+priv fn line(raw: [u8]) -> syncbase.core.WalRecord fails { syncbase.core.ObjectError } {
+    let start: u64 = 0
+    if raw[0] == 33 {
+        if raw.len() < 10 || raw[9] != 32 { fail .Storage }
+        let sum: u32 = 0
+        for b in raw[1..9] {
+            let .Some(n) = std.enc.hex_nibble(b) else { fail .Storage }
+            sum = (sum << 4) | n.to_u32()
+        }
+        if sum != std.hash.crc32(raw[10..]) { fail .Storage }
+        start = 10
+    }
+    let e = event(raw[start..])?
+    syncbase.core.WalRecord { seq: e.seq, event: syncbase.core.copy_bytes(e.to_json()) }
+}
+
+priv fn frame(records: Vec<syncbase.core.WalRecord>) -> Vec<u8> fails { syncbase.core.ObjectError } {
+    let out = std.bytes.Bytes.new()
+    for record in records {
+        let e = event(record.event)?
+        if e.seq != record.seq { fail .Storage }
+        let text = e.to_json()
+        let header = "!"
+        header.push_hex_u64(std.hash.crc32(text).to_u64(), 8)
+        out.push_bytes(header)
+        out.push_byte(32)
+        out.push_bytes(text)
+        out.push_byte(10)
+    }
+    out.into_vec()
+}
+
+priv fn read_log(root: str, after: u64) -> Vec<syncbase.core.WalRecord> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let path = "$root/wal.jsonl"
+    let .Some(data) = read_optional(path)? else { return [] }
+    let out: Vec<syncbase.core.WalRecord> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end = pos
+        let blank = true
+        while end < data.len() && data[end] != 10 {
+            let b = data[end]
+            if b != 32 && b != 9 && b != 12 && b != 13 { blank = false }
+            end += 1
+        }
+        if blank { pos = end + 1; continue }
+        if end == data.len() { break }
+        let last = if data[end-1] == 13 { end - 1 } else { end }
+        let record = line(data.view_of()[pos..last]) catch { _ => {
+            if end + 1 == data.len() { break }
+            fail .Storage
+        } }
+        if record.seq > after { out.push(move record) }
+        pos = end + 1
+    }
+    if pos < data.len() {
+        let fd = std.sys.Fs.open(path, .WriteOnly) catch { _ => fail .Storage }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, pos) catch { _ => fail .Storage }
+        std.sys.Fs.sync(fd, .Stable) catch { _ => fail .Storage }
+    }
+    out
+}
+
+pub layer FsWalStore(root: str): syncbase.core.WalStore needs { std.sys.Fs } {
+    fn append(records: Vec<syncbase.core.WalRecord>) fails { syncbase.core.ObjectError } {
+        if records.len() == 0 { return }
+        let bytes = frame(records)?
+        let guard = exclusive(root)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let path = "$root/wal.jsonl"
+        let exists = std.sys.Fs.exists(path) catch { _ => fail .Storage }
+        let fd = std.sys.Fs.open(path, .Append) catch { _ => fail .Storage }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes) catch { _ => fail .Storage }
+        std.sys.Fs.sync(fd, .Stable) catch { _ => fail .Storage }
+        if !exists { sync_dir(root)? }
+    }
+    fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } {
+        let guard = exclusive(root)?
+        defer std.sys.Fs.close_quiet(move guard)
+        read_log(root, seq)?
+    }
+    fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } {
+        let guard = exclusive(root)?
+        defer std.sys.Fs.close_quiet(move guard)
+        replace(root, "wal.jsonl", frame(read_log(root, seq)?)?)?
+    }
+    fn load_manifest() -> syncbase.core.Manifest fails { syncbase.core.ObjectError } {
+        let .Some(data) = read_optional("$root/manifest.json")? else { return syncbase.core.Manifest.new() }
+        syncbase.core.Manifest.from_json(data) catch { _ => fail .Storage }
+    }
+    fn save_manifest(m: syncbase.core.Manifest) fails { syncbase.core.ObjectError } {
+        let bytes = syncbase.core.to_json(m)
+        replace(root, "manifest.json", bytes.view_of())?
+    }
+}
