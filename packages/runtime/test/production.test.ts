@@ -193,7 +193,7 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     const registry = new FanoutShardRegistry();
     registry.register({
       shardKey: "ws-1:shard-0",
-      broadcastDelta: (b, h) => fanout.broadcastDelta(b, h),
+      broadcastDelta: (b) => fanout.broadcastDelta(b),
       revokeSyncGroups: async (u, g) => {
         await fanout.revokeSyncGroups(u, g);
       },
@@ -205,7 +205,7 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
       },
     });
 
-    await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 }, {});
+    await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 });
     expect(registry.activeShardKeys()).toEqual(["ws-1:shard-0"]);
     // An empty cold broadcast cannot certify sequence 1. Repair before advancing.
     expect(decodeWire(received.shift() as Uint8Array)).toMatchObject({ type: "delta", batch: { prevSeq: 1, headSeq: 1 } });
@@ -214,14 +214,5 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     expect(received.length).toBe(1);
     const frame = decodeWire<{ type: string; removedGroups: string[] }>(received[0] as Uint8Array);
     expect(frame).toEqual({ type: "revoke", removedGroups: ["team:secret"] });
-  });
-
-  test("FanoutShardRegistry passes a batch's row evictions to every shard", async () => {
-    const got: unknown[] = [];
-    const registry = new FanoutShardRegistry();
-    registry.register({ shardKey: "ws-1:shard-0", broadcastDelta: async (_b, _h, evictions) => void got.push(evictions) });
-    const evictions = { 1: [{ key: { model: "Doc", id: rid("d1") }, removedFromGroups: ["team:eng"], keptGroups: ["team:ops"] }] };
-    await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 }, {}, evictions);
-    expect(got).toEqual([evictions]);
   });
 });

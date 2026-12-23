@@ -848,7 +848,7 @@ const text = message.body.doc.getText("body");
 for await (const token of llm.stream(prompt)) text.insert(text.length, token);
 ```
 
-Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, relayed peer-to-peer through the fan-out DO with no sequencer round trip, and later sequenced and compacted into checkpoints. The server rejects a CRDT update or checkpoint for a field the schema does not declare with `@crdtField` (`invalid CRDT field`).
+Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, committed like any other write, and compacted into checkpoints. The server rejects a CRDT update or checkpoint for a field the schema does not declare with `@crdtField` (`invalid CRDT field`).
 
 A plain write never replaces a document. The server rejects a `put` or `patch` that names a CRDT field, also with `null` (`invalid write`). A `put` that leaves the field out keeps the document. Both checks also cover what batches, commands, `beforeWrite` and trusted writes produce. The client throws before it shows such a write, so create the row first and then edit `controller.doc`.
 
@@ -1121,7 +1121,7 @@ The server is a stateless Worker, an R2 bucket and three Durable Object classes.
 | Component | Role |
 | --- | --- |
 | Edge Worker | Authenticates, serves bootstrap, partial loads and declarative queries / aggregates / explain over R2 segments + hot rows through cached range reads, routes sockets. |
-| `WorkspaceFanout` DO | Hibernated WebSockets, sync-group and subscription filtering, presence, CRDT relay, cross-user write batching. |
+| `WorkspaceFanout` DO | Hibernated WebSockets, sync-group and subscription filtering, presence, cross-user write batching. |
 | `WorkspaceSequencer` DO | One per workspace. Manifest + hot WAL in DO SQLite, validation, commands, `seq`, flushes L0 segments to R2. |
 | `ScopedRoomDO` | One `ScopedSyncRoom` per scope with an independent owner, log and sockets. |
 | Compactor | Cron. Merges segments, folds CRDT updates, prunes tombstones, atomically swaps the manifest. |
@@ -1462,7 +1462,7 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/sync/ws` | GET (upgrade) | Live socket: mutations up; batches, presence, CRDT relay, revocations down. |
+| `/sync/ws` | GET (upgrade) | Live socket: mutations up; batches, presence, revocations down. |
 | `/sync/bootstrap` | GET | Initial load of `instant` models for the caller's groups, from R2 segments + hot rows. |
 | `/sync/partial` | GET | Load one indexed slice `(model, index, key)`. |
 | `/sync/partial-batch` | POST | Load multiple indexed slices coalesced within one microtask tick. |

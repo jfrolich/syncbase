@@ -172,6 +172,7 @@ async function seedCleanWorkspace(store: ObjectStoreLike, workspaceId = "ws-veri
       seq: 1,
       clientEventId: "e1",
       syncGroups: ["team:a"],
+      routes: [{ model: "Issue", id: rid("i-1"), before: null, after: { groups: ["team:a"], hashes: [] } }],
       op: {
         op: "put",
         model: "Issue",

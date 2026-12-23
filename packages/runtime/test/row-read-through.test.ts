@@ -21,7 +21,6 @@ import {
   MemoryObjectStore,
   MemorySegmentBlockCache,
   type RangeReadableSegmentCodec,
-  type RowEviction,
   RowSource,
   type SegmentMeta,
   type SqlStorageLike,

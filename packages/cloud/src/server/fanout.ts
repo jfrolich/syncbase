@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { WorkspaceFanout, responseJson, type CommitBatchEntry, type HibernatableWebSocket, type RowEviction } from "@syncbase/cf";
+import { WorkspaceFanout, responseJson, type CommitBatchEntry, type HibernatableWebSocket } from "@syncbase/cf";
 import { decodeWire, encodeWire, isSyncbaseBinary, type DeltaOptions } from "@syncbase/client";
 import type { Connection, ServerBatch } from "../shared/types.ts";
 import { check, found, id, permit } from "./http.ts";
@@ -82,7 +82,7 @@ export class FanoutDO extends DurableObject {
     if (!identity.trusted) batch.events = batch.events.filter(e => !e.syncGroups?.length || e.syncGroups.some(g => groups.has(g)));
     return batch;
   }
-  async broadcast(c: EngineConfig, batch: ServerBatch, hashes: Record<number, number[]>, evictions?: Record<number, RowEviction[]>) {
+  async broadcast(c: EngineConfig, batch: ServerBatch) {
     this.configure(c);
     const pid = batch.partitionId ?? "";
     if (batch.events[0]?.seq !== (this.heads.get(pid) ?? 0) + 1) this.complete = false;
@@ -91,7 +91,7 @@ export class FanoutDO extends DurableObject {
       try { ws.send(responseJson({ type: "delta", workspaceId: c.workspaceId, batch })); }
       catch { ws.close(1011, "Stream interrupted"); }
     }
-    await this.get().broadcastDelta(batch, hashes, evictions);
+    await this.get().broadcastDelta(batch);
   }
   delta(after: number, groups: string[], opts: DeltaOptions) {
     if (!this.fanout || !this.complete) return { hit: false };

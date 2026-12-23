@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use syncbase_core::{CommittedEvent, MutationOp, Value, WalStore};
-use syncbase_server::wal::{EventGroups, ServerWal, EVENTS_MAGIC};
+use syncbase_server::wal::{Audience, EventGroups, Route, ServerWal, EVENTS_MAGIC};
 
 mod common;
 
@@ -104,14 +104,23 @@ fn every_kind() -> Vec<CommittedEvent> {
 fn binary_records_round_trip_every_op_and_their_groups() {
     let dir = TempDir::new("roundtrip");
     let events = every_kind();
+    let audience = |group: &str, hash| Audience {
+        groups: vec![group.into()],
+        hashes: vec![hash],
+    };
+    let route = Route {
+        key: events[1].op.row_key(),
+        before: Some(audience("a", 1)),
+        after: audience("b", 2),
+        full: Some(events[0].op.clone()),
+    };
     {
         let wal = ServerWal::open(&dir.0, true).unwrap();
         wal.stage_groups([(
             2,
             EventGroups {
                 after: vec!["b".into()],
-                removed: vec!["a".into()],
-            routes: vec![],
+                routes: vec![route.clone()],
             },
         )]);
         wal.append(&events[..3]).unwrap();
@@ -127,8 +136,7 @@ fn binary_records_round_trip_every_op_and_their_groups() {
         history[1].1,
         Some(EventGroups {
             after: vec!["b".into()],
-            removed: vec!["a".into()],
-            routes: vec![],
+            routes: vec![route],
         })
     );
     assert_eq!(history[0].1, Some(EventGroups::default()));

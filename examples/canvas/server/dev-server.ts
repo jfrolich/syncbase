@@ -55,7 +55,7 @@ const sequencer = new WorkspaceSequencer({
   commands: CANVAS_COMMANDS,
   // Dragging writes many small patches: flush them to a segment in larger batches.
   flushThresholdEvents: 200,
-  fanoutTargets: [{ broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes) }],
+  fanoutTargets: [{ broadcastDelta: (batch) => fanout.broadcastDelta(batch) }],
 });
 fanout = new WorkspaceFanout(doState, sequencer);
 

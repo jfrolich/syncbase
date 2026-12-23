@@ -6,7 +6,6 @@
  *   - `WorkspaceSequencer` (DO SQLite WAL, commits, L0 flushes, delta packs)
  *   - `WorkspaceFanout` (hibernated WebSockets, >2 KB DO SQLite attachment
  *     overflow, dynamic `syncGroups` revocation, broadcast filtering)
- *   - `DocumentCrdtCoalescer` (burst coalescing across virtual timers)
  *   - `compactLeveled` + `compactIndexOnce` (tiered row + search-index merges)
  *   - `runGc` under bounded forward clock skew
  *   - Stateless Edge Worker manifest snapshot readers
@@ -178,7 +177,7 @@ describe("Unified virtual-time DST (Sequencer + Fanout + Compaction + Index + GC
             expectedHeadSeq = batch.headSeq;
 
             const prevDelivered = deliveredToUser.length;
-            await fanout.broadcastDelta(batch, {});
+            await fanout.broadcastDelta(batch);
             // Invariant: ZERO events from revoked groups ever reach the socket!
             for (const rec of deliveredToUser.slice(prevDelivered)) {
               for (const g of rec.groups) {

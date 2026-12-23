@@ -7,7 +7,7 @@
  * 3. Replaying User A's `QueryCursor` as restricted User B
  * 4. Shared Edge Worker footer & block caches between Admin and restricted User B
  * 5. Spoofing unauthorized `syncGroups` on `Put`/`Patch` and `allowedSyncGroupPrefixes`
- * 6. Row `syncGroups` shrinkage (`evictionsBySeq`) removing access from previously authorized users
+ * 6. Row `syncGroups` shrinkage (an event's `routes`) removing access from previously authorized users
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
@@ -214,8 +214,8 @@ describe("Adversarial syncGroups isolation & revocation", () => {
       segmentCodec: codec,
       fanoutTargets: [
         {
-          broadcastDelta: async (batch, hashes, evictions) => {
-            await fanout.broadcastDelta(batch, hashes, evictions);
+          broadcastDelta: async (batch) => {
+            await fanout.broadcastDelta(batch);
           },
         },
       ],
@@ -354,12 +354,12 @@ describe("Adversarial syncGroups isolation & revocation", () => {
               syncGroups: ["org:alpha"],
             },
             syncGroups: ["org:alpha"],
+            routes: [{ model: "SecretDoc", id: "post-revoke-alpha", before: null, after: { groups: ["org:alpha"], hashes: [] } }],
           },
         ],
         rejected: [],
         headSeq: 99,
       },
-      {},
     );
     expect(JSON.stringify(sockAlpha.sent)).not.toContain("EYES ONLY AFTER REVOKE");
   });

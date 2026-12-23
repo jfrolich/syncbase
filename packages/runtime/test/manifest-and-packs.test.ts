@@ -56,13 +56,14 @@ function seg(id: string, level: number, minId?: string, maxId?: string, groups: 
   };
 }
 
-function ev(seq: number, id: string, groups: string[], extra: Partial<CommittedEvent> = {}): CommittedEvent {
+/** A patch of a row now in `groups` that was in `before`. */
+function ev(seq: number, id: string, groups: string[], before: string[] = groups): CommittedEvent {
   return {
     seq,
     clientEventId: `c-${seq}`,
     op: { op: "patch", model: "Issue", id, fields: { title: `title at ${seq} ${"x".repeat(40)}` } },
     ...(groups.length > 0 ? { syncGroups: groups } : {}),
-    ...extra,
+    routes: [{ model: "Issue", id, before: { groups: before, hashes: [] }, after: { groups, hashes: [] } }],
   };
 }
 
@@ -320,7 +321,7 @@ describe("RFC 0002 Phase 3: delta packs", () => {
         clientEventId: "c-2",
         op: { op: "crdtUpdate", model: "Issue", id: rid("i-2"), field: "notes", update: new Uint8Array([1, 2, 250, 0]) },
         syncGroups: ["team:b"],
-        removedSyncGroups: ["team:a"],
+        routes: [{ model: "Issue", id: rid("i-2"), before: { groups: ["team:a"], hashes: [] }, after: { groups: ["team:b"], hashes: [] } }],
         coalescedClientEventIds: ["c-2", "c-2b"],
       },
     ];
@@ -332,9 +333,9 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     expect(decoded.footer.blocks.length).toBeGreaterThan(1);
     const crdt = decoded.events[1]!;
     expect(crdt.op.op === "crdtUpdate" && Array.from(crdt.op.update)).toEqual([1, 2, 250, 0]);
-    expect(crdt.removedSyncGroups).toEqual(["team:a"]);
+    expect(crdt.routes).toEqual(events[2]!.routes);
     expect(crdt.coalescedClientEventIds).toEqual(["c-2", "c-2b"]);
-    // Block index: a public event makes its block unskippable, removed groups are indexed.
+    // Block index: a public event makes its block unskippable, groups a row left are indexed.
     const blockOf = (seq: number) => decoded.footer.blocks.find((b) => b.firstSeq <= seq && b.lastSeq >= seq)!;
     expect(blockOf(1).syncGroups).toEqual([]);
     expect(blockOf(2).syncGroups.sort()).toEqual(["team:a", "team:b"]);
@@ -353,7 +354,7 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     for (let seq = 1; seq <= 600; seq++) {
       events.push(ev(seq, rid(`i-${pad(seq)}`), [seq <= 300 ? "team:a" : "team:b"]));
     }
-    const bytes = encodeDeltaPack(events, { blockTargetBytes: 2048 });
+    const bytes = encodeDeltaPack(events, { blockTargetBytes: 4096 });
     const key = packObjectKey("workspaces/ws", 1, 600);
     await store.put(key, bytes);
     const footer = await readPackFooter(store, key);
@@ -395,10 +396,10 @@ describe("RFC 0002 Phase 3: delta packs", () => {
       ev(1, "stays", ["team:a"]),
       ev(2, "leaves", ["team:a"]),
       ev(3, "returns", ["team:a"]),
-      ev(4, "leaves", ["team:b"], { removedSyncGroups: ["team:a"] }),
-      ev(5, "returns", ["team:b"], { removedSyncGroups: ["team:a"] }),
+      ev(4, "leaves", ["team:b"], ["team:a"]),
+      ev(5, "returns", ["team:b"], ["team:a"]),
       ev(6, "other", ["team:b"]),
-      ev(7, "returns", ["team:a"], { removedSyncGroups: ["team:b"] }),
+      ev(7, "returns", ["team:a"], ["team:b"]),
     ];
     const key = packObjectKey("workspaces/ws", 1, 7);
     await store.put(key, encodeDeltaPack(events, { blockTargetBytes: 1 }));
@@ -428,7 +429,7 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 
     // A public reader cannot skip a block that only restricts a formerly public row.
     const restricted = packObjectKey("workspaces/ws", 8, 8);
-    await store.put(restricted, encodeDeltaPack([ev(8, "public", ["team:b"], { removedSyncGroups: [] })]));
+    await store.put(restricted, encodeDeltaPack([ev(8, "public", ["team:b"], [])]));
     const guest = await readPackEventsRange(store, restricted, 7, []);
     expect(guest.events).toEqual([]);
     expect(guest.evictedKeys).toEqual([{ model: "Issue", id: "public" }]);
@@ -725,7 +726,7 @@ describe("authorized page prefixes", () => {
     mirror.acceptClient(socket, { clientId: "c", userId: "u", syncGroups: ALL_GROUPS, subscriptions: [] });
     await mirror.onWebSocketMessage(socket, JSON.stringify({ type: "hello", syncGroups: groups }));
     const batch = await seq.commitBatch(entry("history", [put(rid("x"), {}, groups), patch(rid("x"), { title: "hidden" }, ["team:b"]), put(rid("y"), {}, groups)]));
-    await mirror.broadcastDelta(batch, {});
+    await mirror.broadcastDelta(batch);
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => seq });
     const options = { partitionSeqs: { [partitionId]: 0 } };
     const pages = [frames.at(-1)!.batch, mirror.readDelta(0, groups, options).batch!, await router.readDelta(0, groups, options)];
@@ -883,12 +884,12 @@ describe("authorized page prefixes", () => {
     mirror.acceptClient(socket, { clientId: "reader", userId: "u", syncGroups: groups, subscriptions });
     const seed = await seq.commitBatch(entry("seed", [put(rid("one"), { title: "one", teamId: "eng" }, groups),
       put(rid("two"), { title: "two", teamId: "eng" }, groups), put(rid("three"), { title: "three", teamId: "other" }, groups)]));
-    await mirror.broadcastDelta(seed, {});
+    await mirror.broadcastDelta(seed);
     const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: rid("one"), ops: [
       patch(rid("one"), { title: "updated" }), patch(rid("two"), { title: "secret" }, ["team:b"]), patch(rid("three"), { title: "outside" }),
     ] }]));
     expect(moved.rejected).toEqual([]);
-    await mirror.broadcastDelta(moved, {});
+    await mirror.broadcastDelta(moved);
     mirror.onWebSocketClose(socket);
     expect(seen.map(f => f.type)).toEqual(["delta", "delta"]);
     const last = seen.at(-1).batch;
@@ -899,7 +900,7 @@ describe("authorized page prefixes", () => {
     expect(fresh.rows.filter(r => r.row.fields.teamId?.value === "eng").map(r => r.key.id)).toEqual([rid("one")]);
     expect((await seq.readDelta(last.headSeq, groups, { subscriptions })).events).toEqual([]);
     const changes = await seq.commitBatch(entry("slice", [patch(rid("one"), { teamId: "other" }), patch(rid("three"), { teamId: "eng" }), patch(rid("one"), { teamId: "eng" })]));
-    await mirror.broadcastDelta(changes, {});
+    await mirror.broadcastDelta(changes);
     const reopened = v2Sequencer(store, sql, { catchUpFactor: Infinity });
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => reopened });
     const check = async (read: (cursor: number, limit: number) => Promise<ServerBatch>) => {
@@ -949,19 +950,6 @@ describe("authorized page prefixes", () => {
     expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("secondary") }]);
   });
 
-  test("legacy WAL and packs cannot certify a filtered cursor", async () => {
-    const store = new MemoryObjectStore();
-    const sql = bunSqlite();
-    await v2Sequencer(store, sql).commitBatch(entry("old", [put(rid("legacy"), { title: "unknown" }, groups)]));
-    sql.exec("UPDATE sb_wal SET op_json = json_remove(op_json, '$.routes')");
-    const reopened = v2Sequencer(store, sql, { catchUpFactor: Infinity });
-    const options = { subscriptions: [subscriptionHash("Issue", "teamId", "eng")] };
-    expect(await reopened.readDelta(0, groups, options)).toMatchObject({ rebootstrapRequired: true, events: [] });
-    await reopened.flushL0ToR2();
-    const page = await new EdgeSegmentReader(store, codec).readDeltaFromPacks("ws", 0, groups, { ...options, factor: Infinity });
-    expect(page).toMatchObject({ rebootstrapRequired: true, events: [] });
-  });
-
   test("1,3,2 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
@@ -969,7 +957,7 @@ describe("authorized page prefixes", () => {
     const mirror = new WorkspaceFanout({}, seq);
     for (const i of [0, 2, 1]) {
       const e = all.events[i]!;
-      await mirror.broadcastDelta({ events: [e], headSeq: e.seq, rejected: [] }, {});
+      await mirror.broadcastDelta({ events: [e], headSeq: e.seq, rejected: [] });
     }
     expect(mirror.readDelta(1, groups).hit).toBeFalse();
     const worker = createSyncbaseWorker<object>({ schema, getR2: () => store, getSequencer: () => seq, getFanout: () => mirror,

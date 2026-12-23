@@ -32,7 +32,6 @@ import {
   type CommitBatchEntry,
   type CommitPipelineContext,
   type ServerCommandDefinition,
-  type RowEviction,
   type SyncbaseMetricEvent,
   mutationOpRowKeys,
   planTransaction,
@@ -132,17 +131,13 @@ export { type CrdtMergeFn, compactRowCrdtFields } from "./crdt-row-compaction.ts
 export type {
   BeforeWriteHook,
   CommitBatchEntry,
-  RowEviction,
   SyncbaseMetricEvent,
   WriteHookContext,
 } from "./commit-pipeline.ts";
 
 export interface FanoutTarget {
-  broadcastDelta(
-    batch: ServerBatch,
-    eventSubHashes: Record<number, number[]>,
-    evictionsBySeq?: Record<number, RowEviction[]>,
-  ): Promise<void>;
+  /** `batch.events` carry their `routes`. */
+  broadcastDelta(batch: ServerBatch): Promise<void>;
 }
 
 
@@ -1712,7 +1707,7 @@ export class WorkspaceSequencer {
     } finally {
       unlock();
     }
-    const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
+    const { events: committed, rejected, ackedClientEventIds } = plan;
 
     const partitionFields = this.partitionId
       ? {
@@ -1738,22 +1733,11 @@ export class WorkspaceSequencer {
         headSeq: committedHeadSeq,
         ...partitionFields,
       };
-      const hasEvictions = Object.keys(evictionsBySeq).length > 0;
       if (this._fanoutMode === "background") {
-        this.enqueueBackgroundFanout(
-          broadcastBatch,
-          subHashesBySeq,
-          hasEvictions ? evictionsBySeq : undefined,
-        );
+        this.enqueueBackgroundFanout(broadcastBatch);
       } else {
         const send = this._fanoutQueue.then(() => Promise.all(
-          this._fanoutTargets.map((t) =>
-            t.broadcastDelta(
-              broadcastBatch,
-              subHashesBySeq,
-              hasEvictions ? evictionsBySeq : undefined,
-            ),
-          ),
+          this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch)),
         )).then(() => {});
         this._fanoutQueue = send.catch(() => {});
         await this._fanoutQueue;
@@ -1898,11 +1882,10 @@ export class WorkspaceSequencer {
         if (this._manifest.headSeq !== headBefore) this.failWal(err);
         throw err;
       }
-      const { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq } = plan;
+      const { events: committed, rejected, ackedClientEventIds } = plan;
       committedCount = committed.length;
       acked = ackedClientEventIds.length > 0;
       const headSeq = plan.replayHead ?? committed.at(-1)?.seq ?? this._manifest.headSeq;
-      const hasEvictions = Object.keys(evictionsBySeq).length > 0;
       const partitionFields = this.partitionId
         ? { partitionId: this.partitionId, partitionSeqs: { [this.partitionId]: headSeq } }
         : {};
@@ -1922,8 +1905,6 @@ export class WorkspaceSequencer {
           firstSeq: committed[0]?.seq ?? 0,
           lastSeq: committed.at(-1)?.seq ?? 0,
           events: committed,
-          ...(Object.keys(subHashesBySeq).length > 0 ? { subHashesBySeq } : {}),
-          ...(hasEvictions ? { evictionsBySeq } : {}),
         };
         durability = wal.append(this._ownerEpoch, batchNum, walBatch).then((res) => {
           if (res === "fenced") throw new WalFencedError();
@@ -1948,8 +1929,6 @@ export class WorkspaceSequencer {
           if (batch && committed.length) {
             await this.fanOutCommitted(
               { events: committed, rejected: [], headSeq, ...partitionFields, ...stamp },
-              subHashesBySeq,
-              hasEvictions ? evictionsBySeq : undefined,
               batch,
             ).catch(() => {});
           }
@@ -2019,25 +1998,23 @@ export class WorkspaceSequencer {
   /** Push a committed batch to the fan-out targets and the fan-out bus. */
   private async fanOutCommitted(
     broadcastBatch: ServerBatch,
-    subHashesBySeq: Record<number, number[]>,
-    evictionsBySeq: Record<number, RowEviction[]> | undefined,
     walBatch: WalBatch,
   ): Promise<void> {
     if (this._fanoutBus) {
       this.publishToBus({
         workspaceKey: this.r2Prefix(),
         batch: { batchId: walBatch.batchId, epoch: walBatch.epoch, batchNum: walBatch.batchNum,
-          firstSeq: walBatch.firstSeq, lastSeq: walBatch.lastSeq, events: walBatch.events, subHashesBySeq, evictionsBySeq },
+          firstSeq: walBatch.firstSeq, lastSeq: walBatch.lastSeq, events: walBatch.events },
         ...(this.options.scopeAcl && { scopeAcl: this.options.scopeAcl() }),
         ...(broadcastBatch.durableSeq !== undefined ? { durableSeq: broadcastBatch.durableSeq } : {}),
       });
     }
     if (this._fanoutTargets.length === 0) return;
     if (this._fanoutMode === "background") {
-      this.enqueueBackgroundFanout(broadcastBatch, subHashesBySeq, evictionsBySeq);
+      this.enqueueBackgroundFanout(broadcastBatch);
     } else {
       await Promise.all(
-        this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch, subHashesBySeq, evictionsBySeq)),
+        this._fanoutTargets.map((t) => t.broadcastDelta(broadcastBatch)),
       );
     }
   }
@@ -2092,7 +2069,7 @@ export class WorkspaceSequencer {
           durableSeq,
         });
       }
-      await Promise.allSettled(this._fanoutTargets.map((t) => t.broadcastDelta(watermark, {})));
+      await Promise.allSettled(this._fanoutTargets.map((t) => t.broadcastDelta(watermark)));
     });
     this._fanoutQueue = send.catch(() => {});
     this._waitUntil?.(send);
@@ -2143,16 +2120,12 @@ export class WorkspaceSequencer {
     }
   }
 
-  private enqueueBackgroundFanout(
-    broadcastBatch: ServerBatch,
-    subHashesBySeq: Record<number, number[]>,
-    evictionsBySeq?: Record<number, RowEviction[]>,
-  ): void {
+  private enqueueBackgroundFanout(broadcastBatch: ServerBatch): void {
     const deliverWithRetry = async (target: FanoutTarget) => {
       let lastErr: unknown;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          await target.broadcastDelta(broadcastBatch, subHashesBySeq, evictionsBySeq);
+          await target.broadcastDelta(broadcastBatch);
           return;
         } catch (err) {
           lastErr = err;
@@ -2686,10 +2659,6 @@ export class WorkspaceSequencer {
       if (fold.full) break;
       if (ev.seq <= visibleHead) fold.push(ev);
     }
-    if (fold.unrouted) return {
-      events: [], rejected: [], headSeq: afterSeq, rebootstrapRequired: true, hasMore: false,
-      ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
-    };
     const evictedKeys = fold.evictions(this.partitionId ?? options?.evictionPartition);
     const hasMore = fold.full && fold.lastSeq < visibleHead;
     const covered = hasMore ? fold.lastSeq : visibleHead;

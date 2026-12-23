@@ -20,7 +20,6 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { hostStore, memoryOpfs } from "./host-helpers.ts";
 import {
   type CommitBatchEntry,
-  DocumentCrdtRoom,
   type DurableObjectStateLike,
   type HibernatableWebSocket,
   MemoryR2Bucket,
@@ -113,7 +112,7 @@ class MockSocket implements HibernatableWebSocket {
   }
 }
 
-describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRDT coalescing, #3 partitioned sequencers)", () => {
+describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 partitioned sequencers)", () => {
   test("#1a: Fan-out coalesces concurrent writes across multiple users & HTTP into ONE commitMultiUserBatch RPC", async () => {
     const r2 = new MemoryR2Bucket();
     const doState: DurableObjectStateLike = {
@@ -130,7 +129,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
         return { ok: true };
       },
       fanoutTargets: [
-        { broadcastDelta: (b, h) => fanout.broadcastDelta(b, h) },
+        { broadcastDelta: (b) => fanout.broadcastDelta(b) },
       ],
     });
 
@@ -428,7 +427,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       schema,
       r2,
       flushThresholdEvents: 100,
-      fanoutTargets: [{ broadcastDelta: (b, h) => fanout.broadcastDelta(b, h) }],
+      fanoutTargets: [{ broadcastDelta: (b) => fanout.broadcastDelta(b) }],
     });
     fanout = new WorkspaceFanout(
       { storage: { sql: createInstrumentedBunSqlite().sql } },
@@ -502,157 +501,6 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
     const bootBody = (await bootRes.json()) as { rows: Array<{ key: { id: string } }> };
     expect(bootBody.rows.map((r) => r.key.id).sort()).toEqual([rid("i1"), rid("i2")]);
     expect(seqReadHotRowsCalls).toBe(0);
-  });
-
-  test("#2: Pre-Sequencer CRDT coalescing relays immediately to peers, collapses 20 keystrokes into 1 Sequencer RPC, and confirms all IDs in TS & Rust WASM", async () => {
-    const r2 = new MemoryR2Bucket();
-    const doState: DurableObjectStateLike = {
-      storage: { sql: createInstrumentedBunSqlite().sql },
-    };
-
-    let fanout!: WorkspaceFanout;
-    const seq = new WorkspaceSequencer({
-      workspaceId: "ws-crdt",
-      schema,
-      r2,
-      crdtCompactors: {
-        "Issue.body": (updates) => SimpleTextCrdtCodec.mergeUpdates(updates),
-      },
-      fanoutTargets: [{ broadcastDelta: (b, h) => fanout.broadcastDelta(b, h) }],
-    });
-
-    fanout = new WorkspaceFanout(doState, seq, {
-      crdtCoalescing: {
-        compactors: { "Issue.body": (updates) => SimpleTextCrdtCodec.mergeUpdates(updates) },
-        flushIntervalMs: 5_000, // manual flush in test for determinism
-        maxBufferedUpdates: 50,
-        relayPeersImmediately: true,
-      },
-    });
-
-    const wsAlice = new MockSocket();
-    const wsBob = new MockSocket();
-    fanout.acceptClient(wsAlice, { clientId: "c-alice", userId: "alice", syncGroups: ["team:eng"], subscriptions: [] });
-    fanout.acceptClient(wsBob, { clientId: "c-bob", userId: "bob", syncGroups: ["team:eng"], subscriptions: [] });
-
-    // Alice's local engine (the Rust engine) queues her pending ops.
-    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
-    const wasmEngine = new RustEngine(wasm, schema);
-
-    const aliceDoc = SimpleTextCrdtCodec.createDoc();
-    const bobDoc = SimpleTextCrdtCodec.createDoc();
-
-    // Alice types 10 chars, Bob types 10 chars -> 20 raw CRDT updates!
-    for (let i = 0; i < 10; i++) {
-      const uA = aliceDoc.append("alice", `a${i}`);
-      const idA = `alice-k-${i}`;
-      const opA = { op: "crdtUpdate" as const, model: "Issue", id: rid("doc-1"), field: "body", update: uA, syncGroups: ["team:eng"] };
-      await wasmEngine.applyLocal(idA, opA);
-      await fanout.onWebSocketMessage(
-        wsAlice,
-        JSON.stringify({
-          type: "mutate",
-          mutations: [{ localSeq: i + 1, clientEventId: idA, op: { ...opA, update: Array.from(uA) } }],
-        }),
-      );
-
-      const uB = bobDoc.append("bob", `b${i}`);
-      const idB = `bob-k-${i}`;
-      await fanout.onWebSocketMessage(
-        wsBob,
-        JSON.stringify({
-          type: "mutate",
-          mutations: [
-            {
-              localSeq: i + 1,
-              clientEventId: idB,
-              op: { op: "crdtUpdate", model: "Issue", id: rid("doc-1"), field: "body", update: Array.from(uB), syncGroups: ["team:eng"] },
-            },
-          ],
-        }),
-      );
-    }
-
-    // Before flush: 0 Sequencer RPCs fired, yet Bob already received all 10 live crdtRelay frames from Alice!
-    expect(fanout.sequencerRpcCount).toBe(0);
-    const bobRelays = wsBob.parsedMessages().filter((m) => m.type === "crdtRelay");
-    expect(bobRelays.length).toBe(10);
-
-    // Flush CRDT buffer -> all 20 keystrokes collapse into ONE Sequencer RPC and ONE committed event!
-    await fanout.flushCrdtBuffers();
-    expect(fanout.sequencerRpcCount).toBe(1);
-    expect(fanout.crdtStats?.rawUpdatesReceived).toBe(20);
-    expect(fanout.crdtStats?.mergedUpdatesEmitted).toBe(1);
-    expect(seq.manifest.headSeq).toBe(1);
-
-    // Apply the single authoritative delta to Alice's engine:
-    // all 10 of Alice's pending mutations confirm and clear cleanly!
-    const deltaMsg = wsAlice.parsedMessages().find((m) => m.type === "delta");
-    expect(deltaMsg).toBeDefined();
-    const serverBatch = {
-      ...deltaMsg.batch,
-      events: deltaMsg.batch.events.map((e: any) => ({
-        ...e,
-        op: { ...e.op, update: new Uint8Array(e.op.update) },
-      })),
-    };
-    expect(serverBatch.events[0].coalescedClientEventIds.length).toBe(20);
-    // The event confirms every write merged into it: none is acknowledged on its own as well.
-    expect([wsAlice, wsBob].flatMap((ws) => ws.parsedMessages().flatMap((m) => m.batch?.ackedClientEventIds ?? []))).toEqual([]);
-
-    await wasmEngine.applyServerBatch(serverBatch);
-    expect(wasmEngine.pendingMutations().length).toBe(0);
-
-    // Reconstruct CRDT text from confirmed engine state: contains all 20 edits from Alice & Bob!
-    const verifyDocText = (row: ReturnType<typeof wasmEngine.get>) => {
-      const entry = row?.fields.body;
-      expect(entry?.kind).toBe("crdt");
-      const d = SimpleTextCrdtCodec.createDoc();
-      if (entry?.kind === "crdt") {
-        if (entry.value.checkpoint.length > 0) SimpleTextCrdtCodec.applyUpdate(d, entry.value.checkpoint);
-        for (const u of entry.value.updates) SimpleTextCrdtCodec.applyUpdate(d, u.bytes);
-      }
-      return d.toString();
-    };
-    const wasmText = verifyDocText(wasmEngine.get("Issue", rid("doc-1")));
-    for (let i = 0; i < 10; i++) {
-      expect(wasmText).toContain(`a${i}`);
-      expect(wasmText).toContain(`b${i}`);
-    }
-
-    fanout.dispose();
-
-    // Standalone per-document DO (`DocumentCrdtRoom`) auto-flushes when last peer disconnects.
-    const roomSeq = new WorkspaceSequencer({ workspaceId: "ws-room", schema, r2: new MemoryR2Bucket() });
-    const room = new DocumentCrdtRoom(
-      "ws-room:Issue:doc-99",
-      { storage: { sql: createInstrumentedBunSqlite().sql } },
-      roomSeq,
-      { compactors: { "*": (u) => SimpleTextCrdtCodec.mergeUpdates(u) }, flushIntervalMs: 5_000 },
-    );
-    const s1 = new MockSocket();
-    const s2 = new MockSocket();
-    room.acceptClient(s1, { clientId: "c1", userId: "alice", syncGroups: ["team:eng"] });
-    room.acceptClient(s2, { clientId: "c2", userId: "bob", syncGroups: ["team:eng"] });
-    const rd = SimpleTextCrdtCodec.createDoc();
-    for (let i = 0; i < 5; i++) {
-      const u = rd.append("alice", `r${i}`);
-      await room.onWebSocketMessage(
-        s1,
-        JSON.stringify({
-          type: "mutate",
-          mutations: [{ localSeq: i + 1, clientEventId: `rm-${i}`, op: { op: "crdtUpdate", model: "Issue", id: rid("doc-99"), field: "body", update: Array.from(u), syncGroups: ["team:eng"] } }],
-        }),
-      );
-    }
-    expect(s2.parsedMessages().filter((m) => m.type === "crdtRelay").length).toBe(5);
-    expect(room.sequencerRpcCount).toBe(0);
-    await room.onWebSocketClose(s1);
-    expect(room.sequencerRpcCount).toBe(0);
-    await room.onWebSocketClose(s2); // last client leaves -> auto-flushes!
-    expect(room.sequencerRpcCount).toBe(1);
-    expect(roomSeq.manifest.headSeq).toBe(1);
-    room.dispose();
   });
 
   test("#3: Partitioned workspace sequencers scale horizontally with per-partition seqs, vector-clock catchup, R2 reads, Rust WASM dedup, and immutable partition keys", async () => {

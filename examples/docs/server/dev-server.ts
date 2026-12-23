@@ -58,7 +58,7 @@ const sequencer = new WorkspaceSequencer({
     const verdict = docsWriteCheck(userId, op);
     return verdict === true ? { ok: true } : { ok: false, reason: `forbidden: ${verdict}` };
   },
-  fanoutTargets: [{ broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes) }],
+  fanoutTargets: [{ broadcastDelta: (batch) => fanout.broadcastDelta(batch) }],
 });
 fanout = new WorkspaceFanout(doState, sequencer);
 

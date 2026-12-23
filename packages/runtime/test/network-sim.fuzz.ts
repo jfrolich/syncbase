@@ -229,7 +229,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       },
       fanoutTargets: [
         {
-          broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev),
+          broadcastDelta: (b) => fanout.broadcastDelta(b),
         },
       ],
     });
@@ -246,14 +246,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       },
       {
         schema: simSchema,
-        crdtCoalescing: {
-          flushIntervalMs: 5,
-          maxBufferedUpdates: 3,
-          compactors: {
-            "SimIssue.counter": (updates) => PnCounterCrdtCodec.mergeUpdates!(updates),
-          },
-          relayPeersImmediately: false,
-        },
       },
     );
 
@@ -572,7 +564,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     } else if (action === 8) {
       // Fan-out DO hibernation (preserves socket attachment incl. lastSentSeq) or crash/restart (clients reconnect).
       const isCrash = rng.chance(0.5);
-      await fanout.flushCrdtBuffers();
       fanout.dispose();
       fanout = makeFanout();
       for (const n of nodes) {
@@ -603,13 +594,11 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       }).catch(() => null); // manifest generation conflict during race is benign
     }
 
-    await fanout.flushCrdtBuffers();
     await deliverDueFrames(false);
     checkAuthorizationInvariantEveryTick();
   }
 
   // --- Quiescence phase: reconnect everyone, drain frames, flush pending, catch up! ---
-  await fanout.flushCrdtBuffers();
   for (const n of nodes) {
     if (!n.online) {
       n.online = true;
@@ -631,7 +620,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       for (const l of n.reconnectListeners) l();
       await n.tab.settled();
     }
-    await fanout.flushCrdtBuffers();
     await sequencer.waitForBackgroundWork();
     await deliverDueFrames(true);
     // Allow any async reconnect catchups to finish

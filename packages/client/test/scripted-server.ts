@@ -334,7 +334,7 @@ function entering(ev: LogEvent, wasVisible: boolean): CommittedEvent {
 
 /**
  * The event as a client allowed `allowed` gets it (`null`: not at all), as the runtime's
- * `eventForGroups` sends it: a command's ops on other rows go only where those rows are visible
+ * `DeltaFold` sends it: a command's ops on other rows go only where those rows are visible
  * (a client that sees only such a row gets those ops alone), and the command's own row as
  * `entering` says.
  */

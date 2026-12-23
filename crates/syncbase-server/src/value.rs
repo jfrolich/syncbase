@@ -327,15 +327,12 @@ pub fn mutation_op(v: &WireValue) -> Result<MutationOp, String> {
 }
 
 /// A committed event as clients read it (`syncGroups`: the row's groups
-/// after it, `removedSyncGroups`: the ones it lost), written straight from
-/// the record.
+/// after it), written straight from the record.
 pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
     let ev = &r.event;
-    let (after, removed) = (&r.groups.after, &r.groups.removed);
+    let after = &r.groups.after;
     e.obj(
-        3 + usize::from(!after.is_empty())
-            + usize::from(ev.coalesced_client_event_ids.is_some())
-            + usize::from(!removed.is_empty()),
+        3 + usize::from(!after.is_empty()) + usize::from(ev.coalesced_client_event_ids.is_some()),
     );
     e.key("seq");
     seq(e, ev.seq);
@@ -353,10 +350,6 @@ pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
     if let Some(c) = &ev.coalesced_client_event_ids {
         e.key("coalescedClientEventIds");
         str_array(e, c);
-    }
-    if !removed.is_empty() {
-        e.key("removedSyncGroups");
-        str_array(e, removed);
     }
     e.end();
 }
@@ -1132,11 +1125,10 @@ mod tests {
         ev.coalesced_client_event_ids = Some(vec!["c1".into(), "c0".into()]);
         let groups = crate::wal::EventGroups {
             after: vec!["t:2".into()],
-            removed: vec!["t:1".into()],
             routes: vec![],
         };
         let r = Record::new(ev, groups);
-        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"],"coalescedClientEventIds":["c1","c0"],"removedSyncGroups":["t:1"]}"#;
+        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"],"coalescedClientEventIds":["c1","c0"]}"#;
         let mut json = Json::default();
         record(&mut json, &r);
         assert_eq!(String::from_utf8(json.finish()).unwrap(), expected);

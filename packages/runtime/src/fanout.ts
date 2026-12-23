@@ -1,7 +1,6 @@
 import {
   type AwarenessFrame,
   type CommittedEvent,
-  type CrdtRelayFrame,
   type PartitionCursorMap,
   type PendingMutation,
   type RowKey,
@@ -18,12 +17,7 @@ import type { DurableObjectStateLike, HibernatableWebSocket } from "./bindings.t
 import { RustEngine } from "./rust-engine.ts";
 import { loadDefaultWasmModule } from "./wasm-codec.ts";
 import type { FanoutBus } from "./host-adapters.ts";
-import {
-  type CrdtCoalescerOptions,
-  type CrdtCoalescerStats,
-  DocumentCrdtCoalescer,
-} from "./crdt-coalescer.ts";
-import type { CommitBatchEntry, FanoutTarget, RowEviction } from "./sequencer.ts";
+import type { CommitBatchEntry, FanoutTarget } from "./sequencer.ts";
 import type { RequestResult } from "./commit-pipeline.ts";
 import { DeltaFold } from "./pack.ts";
 import { resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
@@ -60,14 +54,6 @@ export interface SequencerRpcClient {
   commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
 }
 
-export interface FanoutCrdtCoalescingOptions extends CrdtCoalescerOptions {
-  /**
-   * Relay raw CRDT deltas immediately to peer sockets on this Fan-out DO for 0 ms
-   * collaborative typing before the coalesced delta commits on the Sequencer (default: true).
-   */
-  relayPeersImmediately?: boolean;
-}
-
 export interface WorkspaceFanoutOptions {
   scope?: {
     key: string;
@@ -91,8 +77,6 @@ export interface WorkspaceFanoutOptions {
   schema?: SchemaDescriptor;
   /** The WASM module of the hot-row mirror's engine (default: loaded once, `loadDefaultWasmModule`). */
   wasm?: RustWasmModule;
-  /** Optional pre-Sequencer CRDT delta coalescing + immediate peer relay. */
-  crdtCoalescing?: FanoutCrdtCoalescingOptions;
   /** Server schema version advertised during WebSocket handshake (default: 1). */
   schemaVersion?: number;
   /** Minimum client schema version permitted on WebSockets (default: 1). */
@@ -119,7 +103,6 @@ interface HttpWaiter {
 
 interface BufferedWrite {
   socket?: HibernatableWebSocket;
-  ownersByEventId?: Map<string, HibernatableWebSocket>;
   httpWaiter?: HttpWaiter;
   userId: string;
   syncGroups: string[];
@@ -141,13 +124,11 @@ interface HotTailStream {
  * Responsibilities:
  * 1. Filters incoming delta batches from Sequencer by each socket's `syncGroups`
  *    and active FNV-1a 30-bit `subscriptions`.
- * 2. Relays ephemeral awareness frames (and optional immediate `crdtRelay` deltas)
- *    between sockets without touching the Sequencer or WAL.
+ * 2. Relays ephemeral awareness frames between sockets without touching the Sequencer or WAL.
  * 3. Cross-user adaptive write batching: forwards mutations immediately when idle
  *    (0 ms added latency) and coalesces concurrent writes across ALL active users
  *    (both WebSocket & HTTP `submitMutations`) into a single `commitMultiUserBatch` RPC.
- * 4. Optional pre-Sequencer CRDT coalescing collapsing typing bursts 10–100x.
- * 5. Hot-tail delta & hot-row mirror offloading `/sync/delta` and hot overlays from
+ * 4. Hot-tail delta & hot-row mirror offloading `/sync/delta` and hot overlays from
  *    the Sequencer DO.
  */
 export class WorkspaceFanout implements FanoutTarget {
@@ -158,10 +139,8 @@ export class WorkspaceFanout implements FanoutTarget {
   private readonly _adaptiveLingerMs: number;
   private readonly _maxBatchMutations: number;
   private readonly _hotTailMaxEvents: number;
-  private readonly _relayCrdtImmediately: boolean;
   private readonly _schemaVersion: number;
   private readonly _minClientSchemaVersion: number;
-  private readonly _crdtCoalescer?: DocumentCrdtCoalescer<HibernatableWebSocket>;
   /**
    * The hot-row mirror: rows-only Rust engines (no postings; they serve no queries) that fold
    * every relayed batch, each opened with its first one. One per partition ("" without any), so
@@ -212,7 +191,6 @@ export class WorkspaceFanout implements FanoutTarget {
     this._adaptiveLingerMs = Math.max(0, options?.adaptiveLingerMs ?? 0);
     this._maxBatchMutations = Math.max(1, options?.maxBatchMutations ?? 500);
     this._hotTailMaxEvents = Math.max(0, options?.hotTailMaxEvents ?? 2000);
-    this._relayCrdtImmediately = options?.crdtCoalescing?.relayPeersImmediately ?? true;
     this._schemaVersion = Math.max(1, options?.schemaVersion ?? 1);
     this._minClientSchemaVersion = Math.max(
       1,
@@ -221,25 +199,6 @@ export class WorkspaceFanout implements FanoutTarget {
 
     this._hotRowSchema = options?.schema;
     this._hotRowWasm = options?.wasm;
-
-    if (options?.crdtCoalescing) {
-      this._crdtCoalescer = new DocumentCrdtCoalescer<HibernatableWebSocket>(
-        options.crdtCoalescing,
-        async (commit) => {
-          this.enqueueWrite({
-            ownersByEventId: commit.ownersByEventId,
-            userId: commit.userId,
-            syncGroups: commit.syncGroups,
-            mutations: [commit.mutation],
-          });
-          await this.schedulePump();
-        },
-      );
-    }
-  }
-
-  get crdtStats(): CrdtCoalescerStats | null {
-    return this._crdtCoalescer ? this._crdtCoalescer.stats : null;
   }
 
   acceptClient(ws: HibernatableWebSocket, initialAttachment: SocketAttachment): void {
@@ -481,63 +440,21 @@ export class WorkspaceFanout implements FanoutTarget {
         return m;
       });
 
-      const directMutations: PendingMutation[] = [];
-      for (const mut of normalized) {
-        if (
-          this._crdtCoalescer &&
-          mut.op.op === "crdtUpdate" &&
-          this._crdtCoalescer.canCoalesce(mut.op)
-        ) {
-          if (this._relayCrdtImmediately) {
-            this.relayCrdtToPeers(ws, att, {
-              model: mut.op.model,
-              id: mut.op.id,
-              field: mut.op.field,
-              update: mut.op.update,
-              clientId: att.clientId,
-              userId: att.userId,
-              syncGroups: mut.op.syncGroups,
-              timestampMs: Date.now(),
-            });
-          }
-          this._crdtCoalescer.enqueue({
-            userId: att.userId,
-            syncGroups: att.syncGroups,
-            mutation: mut,
-            owner: ws,
-          });
-        } else {
-          directMutations.push(mut);
-        }
-      }
-
-      if (directMutations.length > 0) {
-        this.enqueueWrite({
-          socket: ws,
-          userId: att.userId,
-          syncGroups: att.syncGroups,
-          mutations: directMutations,
-          clientSchemaVersion: att.schemaVersion,
-        });
-        await this.schedulePump();
-      }
+      this.enqueueWrite({
+        socket: ws,
+        userId: att.userId,
+        syncGroups: att.syncGroups,
+        mutations: normalized,
+        clientSchemaVersion: att.schemaVersion,
+      });
+      await this.schedulePump();
     }
   }
 
-  /** Flush any buffered CRDT deltas immediately into the Sequencer write queue and await commit. */
-  async flushCrdtBuffers(): Promise<void> {
-    if (!this._crdtCoalescer) return;
-    await this._crdtCoalescer.flushAll();
-    if (this._writeQueue.length > 0) {
-      await this.pumpWriteQueue();
-    }
-  }
-
-  /** Cancel timers (adaptive linger & CRDT flush timers) cleanly. */
+  /** Cancel the adaptive linger timer cleanly. */
   dispose(): void {
     // Cut a linger short so its queued writes still commit and HTTP waiters settle.
     if (this._pump.status === "lingering") this._pump.wake();
-    this._crdtCoalescer?.dispose();
   }
 
   /**
@@ -564,11 +481,7 @@ export class WorkspaceFanout implements FanoutTarget {
   }
 
   /** Called by the Sequencer DO when new events are committed. */
-  async broadcastDelta(
-    batch: ServerBatch,
-    eventSubHashes: Record<number, number[]>,
-    evictionsBySeq?: Record<number, RowEviction[]>,
-  ): Promise<void> {
+  async broadcastDelta(batch: ServerBatch): Promise<void> {
     if (batch.events.length === 0 && batch.durableSeq !== undefined) {
       this.broadcastDurableSeq(batch.durableSeq);
       return;
@@ -598,12 +511,7 @@ export class WorkspaceFanout implements FanoutTarget {
         const pid = ev.partitionId ?? batch.partitionId ?? "";
         let fold = folds.get(pid);
         if (!fold) folds.set(pid, fold = new DeltaFold(att.allSyncGroups ? undefined : att.syncGroups, 0, att));
-        if (!ev.routes) {
-          const eviction = evictionsBySeq?.[ev.seq]?.[0];
-          const hashes = eventSubHashes[ev.seq];
-          if (!eviction && att.subscriptions.length && hashes?.length && !hashes.some(h => att.subscriptions.includes(h))) continue;
-          fold.push(eviction ? { ...ev, removedSyncGroups: eviction.removedFromGroups } : ev);
-        } else fold.push(ev);
+        fold.push(ev);
       }
       for (const [pid, fold] of folds) {
         matching.push(...fold.events);
@@ -729,8 +637,6 @@ export class WorkspaceFanout implements FanoutTarget {
             ...(partitionId ? { partitionId, partitionSeqs: { [partitionId]: batch.lastSeq } } : {}),
             ...(message.durableSeq !== undefined ? { durableSeq: message.durableSeq } : {}),
           },
-          batch.subHashesBySeq ?? {},
-          batch.evictionsBySeq,
         ),
       );
       tail = run.catch(() => {});
@@ -839,7 +745,6 @@ export class WorkspaceFanout implements FanoutTarget {
         if (fold.full) break;
         fold.push(ev);
       }
-      if (fold.unrouted) return { hit: false };
       events.push(...fold.events);
       evictedKeys.push(...fold.evictions(pid));
       headSeq = fold.lastSeq;
@@ -1033,34 +938,6 @@ export class WorkspaceFanout implements FanoutTarget {
     }
   }
 
-  private relayCrdtToPeers(
-    sender: HibernatableWebSocket,
-    senderAtt: SocketAttachment,
-    frame: CrdtRelayFrame,
-  ): void {
-    const groups = new Set(frame.syncGroups?.length ? frame.syncGroups : senderAtt.syncGroups);
-    let cachedBin: Uint8Array | null = null;
-    let cachedJson: string | null = null;
-
-    for (const peer of this.allSockets()) {
-      if (peer === sender) continue;
-      const peerAtt = this.readAttachment(peer);
-      if (groups.size > 0 && !peerAtt.syncGroups.some((g) => groups.has(g))) {
-        continue;
-      }
-      if (peerAtt.binary) {
-        cachedBin ??= encodeWire({ type: "crdtRelay", frame });
-        peer.send(cachedBin);
-      } else {
-        cachedJson ??= JSON.stringify({
-          type: "crdtRelay",
-          frame: { ...frame, update: Array.from(frame.update) },
-        });
-        peer.send(cachedJson);
-      }
-    }
-  }
-
   private enqueueWrite(item: BufferedWrite): void {
     this._writeQueue.push(item);
     this._queuedMutationCount += item.mutations.length;
@@ -1139,7 +1016,6 @@ export class WorkspaceFanout implements FanoutTarget {
           for (const item of pending) {
             item.httpWaiter?.reject(err);
             if (item.socket) failed.add(item.socket);
-            for (const socket of item.ownersByEventId?.values() ?? []) failed.add(socket);
           }
           for (const socket of failed) {
             try { socket.close(1012, "commit failed"); } catch { /* disconnected */ }
@@ -1153,7 +1029,7 @@ export class WorkspaceFanout implements FanoutTarget {
 
   private routeSubmission(item: BufferedWrite, requestId: string, res: ServerBatch & { requestResults?: RequestResult[] }) {
     const results = res.requestResults?.filter(r => r.requestId === requestId);
-    const owners = new Map(item.ownersByEventId);
+    const owners = new Map<string, HibernatableWebSocket>();
     if (item.socket) for (const m of item.mutations) {
       for (const id of [m.clientEventId, ...m.coalescedClientEventIds ?? []]) owners.set(id, item.socket);
     }
@@ -1169,7 +1045,7 @@ export class WorkspaceFanout implements FanoutTarget {
     const folds = new Map<HibernatableWebSocket, Map<string, DeltaFold>>();
     return (ws: HibernatableWebSocket, ev: CommittedEvent): boolean => {
       const att = this.readAttachment(ws);
-      if (att.scopeAuthorized || !ev.routes) return false;
+      if (att.scopeAuthorized) return false;
       let own = folds.get(ws);
       if (!own) folds.set(ws, own = new Map());
       const pid = ev.partitionId ?? "";

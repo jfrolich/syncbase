@@ -63,7 +63,7 @@ function binaryBatch(batchId: string, seq: number): WalBatch {
     ev(seq, {
       op: { op: "crdtUpdate", model: "Issue", id: `i${seq}`, field: "notes", update: new Uint8Array([0, 7, 255]) },
       syncGroups: ["team:a"],
-      removedSyncGroups: ["team:b"],
+      routes: [{ model: "Issue", id: `i${seq}`, before: { groups: ["team:b"], hashes: [11] }, after: { groups: ["team:a"], hashes: [22] } }],
     }),
   ];
   return batch;

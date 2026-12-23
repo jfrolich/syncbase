@@ -28,7 +28,6 @@ export { parseScopeKey, type StreamRelayFrame } from "@syncbase/client";
 export * from "./scoped-room.ts";
 export * from "./scope-state.ts";
 export * from "./search-projection.ts";
-export * from "./crdt-coalescer.ts";
 export * from "./fanout.ts";
 export * from "./partitioned-sequencer.ts";
 export {

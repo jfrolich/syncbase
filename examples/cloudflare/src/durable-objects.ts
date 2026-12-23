@@ -29,7 +29,6 @@ import {
   type CompactionSliceCheckpoint,
   type HibernatableWebSocket,
   MANIFEST_FORMAT_VERSION,
-  type RowEviction,
   type TailSnapshot,
   WorkspaceFanout,
   WorkspaceSequencer,
@@ -265,12 +264,12 @@ export class RoomSequencerDO {
       },
       fanoutTargets: [
         {
-          broadcastDelta: async (batch, hashes, evictions) => {
+          broadcastDelta: async (batch) => {
             this.counters.broadcasts++;
             const res = await fanout.fetch("https://fanout/broadcast", {
               method: "POST",
               headers: { "content-type": SYNCBASE_BINARY_MIME, [ROOM_HEADER]: id.name },
-              body: encodeWire({ batch, hashes, evictions }),
+              body: encodeWire({ batch }),
             });
             if (!res.ok) throw new Error(`fan-out broadcast failed: ${res.status}`);
           },
@@ -599,13 +598,11 @@ export class RoomFanoutDO {
 
     if (url.pathname === "/broadcast" && request.method === "POST") {
       this.counters.broadcasts++;
-      const { batch, hashes, evictions } = await readWire<{
+      const { batch } = await readWire<{
         batch: ServerBatch;
-        hashes: Record<number, number[]>;
-        evictions?: Record<number, RowEviction[]>;
       }>(request);
       // Only pushes to sockets and records the hot tail: it never calls the sequencer back.
-      await fanout.broadcastDelta(batch, hashes, evictions);
+      await fanout.broadcastDelta(batch);
       return new Response("ok");
     }
     if (url.pathname === "/close-all" && request.method === "POST") {

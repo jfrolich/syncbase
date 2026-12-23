@@ -206,11 +206,9 @@ export interface CommittedEvent {
   op: MutationOp;
   /** Effective row sync groups after applying `op` (used for Fan-out & delta auth filtering). */
   syncGroups?: string[];
-  /** Groups that lost access. An explicit [] means the row was public and became restricted. */
-  removedSyncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;
-  /** Additional clientEventIds merged into this event (e.g. by Fan-out CRDT coalescing). */
+  /** Additional clientEventIds merged into this event. */
   coalescedClientEventIds?: string[];
 }
 

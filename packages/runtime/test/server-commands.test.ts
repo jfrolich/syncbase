@@ -75,7 +75,7 @@ test("caller-qualified receipts settle invisible commands, rejections and duplic
     return { mutations: [put(rid("b"), { teamId: "b" }, ["team:b"])] };
   } });
   const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
-    serverCommands: [redirect], fanoutTargets: [{ broadcastDelta: async (...args) => fanout.broadcastDelta(...args) }] });
+    serverCommands: [redirect], fanoutTargets: [{ broadcastDelta: async (batch) => fanout.broadcastDelta(batch) }] });
   const fanout: WorkspaceFanout = new WorkspaceFanout({}, { commitBatch: e => seq.commitBatch(e),
     async commitMultiUserBatch(entries) {
       if (entries[0]?.userId === "block") { start.resolve(); await release.promise; }

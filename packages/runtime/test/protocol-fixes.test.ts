@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
+  type CommittedEvent,
   type RustWasmModule,
   createInProcessHost,
   type RowKey,
@@ -86,6 +87,14 @@ function makeMockSocket() {
   return { ws, sent };
 }
 
+/** A committed put of a new row, as the sequencer hands it to the fan-out. */
+const putEvent = (seq: number, id: string, syncGroups: string[], hashes: number[]): CommittedEvent => ({
+  seq,
+  clientEventId: null,
+  op: { op: "put", model: "Issue", id, fields: {}, syncGroups },
+  routes: [{ model: "Issue", id, before: null, after: { groups: syncGroups, hashes } }],
+});
+
 describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () => {
   test("hello samples the owner after installing subscriptions, without rewinding a concurrent broadcast", async () => {
     const head = Promise.withResolvers<{ headSeq: number }>();
@@ -96,9 +105,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     const { sent, ws } = makeMockSocket();
     fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
     const handshake = fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 2, subscriptions: [3] }));
-    const push = (seq: number) => fanout.broadcastDelta({ headSeq: seq, rejected: [], events: [{ seq,
-      clientEventId: null, op: { op: "put", model: "Issue", id: "i", fields: {}, syncGroups: [] },
-    }] }, { [seq]: [3] });
+    const push = (seq: number) => fanout.broadcastDelta({ headSeq: seq, rejected: [], events: [putEvent(seq, "i", [], [3])] });
     await push(5);
     head.resolve({ headSeq: 4 });
     await handshake;
@@ -134,13 +141,12 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       const { sent, ws } = makeMockSocket();
       fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
       await fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 0, subscriptions: [3] }));
-      await fanout.broadcastDelta({ headSeq: 2, rejected: [], events: [{ seq: 2, clientEventId: null,
-        op: { op: "put", model: "Issue", id: "i", fields: {}, syncGroups: [] } }] }, { 2: [visible ? 3 : 4] });
+      await fanout.broadcastDelta({ headSeq: 2, rejected: [], events: [putEvent(2, "i", [], [visible ? 3 : 4])] });
       expect(sent[1].batch.prevSeq).toBe(1);
       expect(sent[1].batch.events).toHaveLength(visible ? 1 : 0);
       await fanout.broadcastDelta({ headSeq: 2, partitionId: "B", partitionSeqs: { B: 2 }, rejected: [],
-        events: [{ seq: 2, clientEventId: null, op: { op: "put", model: "Issue", id: "b", fields: {}, syncGroups: [] } }],
-      }, { 2: [4] });
+        events: [putEvent(2, "b", [], [4])],
+      });
       expect(sent[2].batch).toMatchObject({ prevPartitionSeqs: { B: 1 }, events: [] });
     }
   });
@@ -164,9 +170,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     }, { hotTailMaxEvents: 0 });
     const { sent, ws } = makeMockSocket();
     fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: ["team:a"], subscriptions: [] });
-    await fanout.broadcastDelta({ headSeq: 3, prevSeq: 2, rejected: [], events: [{
-      seq: 3, clientEventId: null, op: { op: "put", model: "Issue", id: "i", fields: {}, syncGroups: ["team:b"] },
-    }] }, {});
+    await fanout.broadcastDelta({ headSeq: 3, prevSeq: 2, rejected: [], events: [putEvent(3, "i", ["team:b"], [])] });
     expect(sent).toEqual([{ type: "delta", batch: { prevSeq: 2, headSeq: 3, events: [], rejected: [] } }]);
   });
 
@@ -378,7 +382,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       schema,
       sql: bunSqlite(),
       r2: new MemoryR2Bucket(),
-      fanoutTargets: [{ broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev) }],
+      fanoutTargets: [{ broadcastDelta: (b) => fanout.broadcastDelta(b) }],
     });
     fanout = new WorkspaceFanout(doState, seq);
     const closing = makeMockSocket();
@@ -416,7 +420,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       r2,
       fanoutTargets: [
         {
-          broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev),
+          broadcastDelta: (b) => fanout.broadcastDelta(b),
         },
       ],
     });
@@ -549,7 +553,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       sql: bunSqlite(),
       r2,
       fanoutTargets: [
-        { broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev) },
+        { broadcastDelta: (b) => fanout.broadcastDelta(b) },
       ],
     });
     fanout = new WorkspaceFanout(doState, seq);

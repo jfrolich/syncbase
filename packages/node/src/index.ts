@@ -449,7 +449,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     rateLimitPerSec: options.rateLimitPerSec,
     onMetric: options.onMetric,
     fanoutTargets: [
-      { broadcastDelta: (batch, hashes, evictions) => fanout.broadcastDelta(batch, hashes, evictions) },
+      { broadcastDelta: (batch) => fanout.broadcastDelta(batch) },
     ],
   });
   let sequencer = openWorkspace();

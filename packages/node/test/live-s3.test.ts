@@ -625,6 +625,7 @@ describe.skipIf(!ENDPOINT)(`live S3 at ${ENDPOINT ?? "(SYNCBASE_LIVE_S3_ENDPOINT
         clientEventId: `e-${seq}`,
         op: { op: "put", model: "Memo", id: `memo-${seq}`, fields: { text: `pack smoke ${seq} ${"x".repeat(96)}` }, syncGroups: GROUPS },
         syncGroups: GROUPS,
+        routes: [{ model: "Memo", id: `memo-${seq}`, before: null, after: { groups: GROUPS, hashes: [] } }],
       });
       // Written newest first: the listing order must come from the keys, not from the order of the writes.
       for (let p = PACKS - 1; p >= 0; p--) {

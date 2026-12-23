@@ -17,7 +17,6 @@ import {
   EdgeSegmentReader,
   MemoryObjectStore,
   type RangeReadableSegmentCodec,
-  type RowEviction,
   type SqlStorageLike,
   WorkspaceSequencer,
   compactWorkspaceR2,
@@ -234,7 +233,7 @@ interface Harness {
   sql: SqlStorageLike;
   codec: RangeReadableSegmentCodec;
   seq: WorkspaceSequencer;
-  broadcasts: Array<{ batch: ServerBatch; hashes: Record<number, number[]>; evictions?: Record<number, RowEviction[]> }>;
+  broadcasts: ServerBatch[];
   open(): Promise<void>;
 }
 
@@ -263,8 +262,8 @@ async function makeHarness(
         rowCacheSize: caps.rowCacheSize,
         fanoutTargets: [
           {
-            broadcastDelta: async (batch, hashes, evictions) => {
-              h.broadcasts.push({ batch, hashes, evictions });
+            broadcastDelta: async (batch) => {
+              h.broadcasts.push(batch);
             },
           },
         ],
@@ -337,8 +336,10 @@ describe("RFC 0002 Phase 2: cold restarts and aggressive eviction match an in-me
 
       expect(cold.broadcasts).toEqual(warm.broadcasts);
       for (const b of warm.broadcasts) {
-        seen.evictions += Object.keys(b.evictions ?? {}).length;
-        for (const ev of b.batch.events) if (ev.op.op === "put") seen.resurrections++;
+        for (const ev of b.events) {
+          if (ev.routes!.some(r => r.before?.groups.some(g => !r.after.groups.includes(g)))) seen.evictions++;
+          if (ev.op.op === "put") seen.resurrections++;
+        }
       }
 
       for (const h of [warm, cold]) {

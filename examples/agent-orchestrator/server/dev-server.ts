@@ -69,7 +69,7 @@ const sequencer = new WorkspaceSequencer({
   commands: ORCHESTRATOR_COMMANDS,
   flushThresholdEvents: 60,
   fanoutTargets: [
-    { broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes) },
+    { broadcastDelta: (batch) => fanout.broadcastDelta(batch) },
   ],
 });
 fanout = new WorkspaceFanout(doState, sequencer);

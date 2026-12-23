@@ -908,14 +908,6 @@ impl Workspace {
                     let full = gain.then(|| full_row_op(&key, &row, &after.groups));
                     if key == op.row_key() {
                         groups.after.clone_from(&after.groups);
-                        if let Some(old) = &before {
-                            groups.removed = old
-                                .groups
-                                .iter()
-                                .filter(|g| !has(&after.groups, g))
-                                .cloned()
-                                .collect();
-                        }
                     }
                     staged.insert(key.clone(), row);
                     groups.routes.push(Route {

@@ -455,7 +455,6 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     assert_eq!(s(op.get("op")), "put");
     assert_eq!(s(op.get("fields").and_then(|f| f.get("title"))), "first");
     assert_eq!(s(op.get("fields").and_then(|f| f.get("status"))), "moved");
-    assert!(ev.get("removedSyncGroups").is_none());
     assert!(d.get("evictedKeys").is_none());
     // From the start, a sees i1 arrive and leave.
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0", "ua", "a", json!(null)).await;

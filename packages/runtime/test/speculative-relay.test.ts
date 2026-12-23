@@ -125,7 +125,7 @@ function makeOwner(
     walStore: new ObjectEpochWalStore(store, PREFIX, { retryBaseDelayMs: 1 }),
     ownerEpoch: epoch,
     speculativeRelay: true,
-    fanoutTargets: [{ broadcastDelta: (b, h, e) => owner.fanout.broadcastDelta(b, h, e) }],
+    fanoutTargets: [{ broadcastDelta: (b) => owner.fanout.broadcastDelta(b) }],
     onFenced: () => {
       owner.fencedCalls++;
     },
@@ -424,9 +424,9 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     // The author's connection drops between the relay and the watermark, but the PUT made it.
     const seq = server.current.sequencer;
     const origBroadcast = server.current.fanout.broadcastDelta.bind(server.current.fanout);
-    server.current.fanout.broadcastDelta = async (batch, hashes, evictions) => {
+    server.current.fanout.broadcastDelta = async (batch) => {
       if (batch.events.length === 0) return; // the watermark is lost with the connection
-      await origBroadcast(batch, hashes, evictions);
+      await origBroadcast(batch);
     };
     await author.store.create(Note, { text: "two" }, { id: rid("n2"), syncGroups: GROUPS }).save();
     await until(() => seq.durableSeq === 2, "n2 durable on the old owner");

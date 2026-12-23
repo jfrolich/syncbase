@@ -36,7 +36,6 @@ import {
   type ObjectRange,
   type R2BucketLike,
   type R2GetOptionsLike,
-  type RowEviction,
   SqlPageCache,
   type SyncbaseIndexWasm,
   type TailSnapshot,
@@ -280,11 +279,11 @@ export class TestSequencerDO {
           waitUntil: (p) => this.ctx.waitUntil(p),
           fanoutTargets: [
             {
-              broadcastDelta: async (batch, hashes, evictions) => {
+              broadcastDelta: async (batch) => {
                 await fanout.fetch("https://fanout/broadcast", {
                   method: "POST",
                   headers: { "content-type": SYNCBASE_BINARY_MIME, [WS_HEADER]: wsId },
-                  body: encodeWire({ batch, hashes, evictions }),
+                  body: encodeWire({ batch }),
                 });
               },
             },
@@ -611,12 +610,10 @@ export class TestFanoutDO {
     }
     if (url.pathname === "/broadcast" && request.method === "POST") {
       const fanout = this.getFanout(request);
-      const { batch, hashes, evictions } = decodeWire<{
+      const { batch } = decodeWire<{
         batch: ServerBatch;
-        hashes: Record<number, number[]>;
-        evictions?: Record<number, RowEviction[]>;
       }>(new Uint8Array(await request.arrayBuffer()));
-      await fanout.broadcastDelta(batch, hashes, evictions);
+      await fanout.broadcastDelta(batch);
       return new Response("ok");
     }
     if (url.pathname === "/ws") {

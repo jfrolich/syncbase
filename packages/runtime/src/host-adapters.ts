@@ -7,7 +7,6 @@
 
 import type { CommittedEvent, MutationOp } from "@syncbase/client";
 import type { SegmentMeta, SqlStorageLike, WorkspaceManifest } from "./bindings.ts";
-import type { RowEviction } from "./commit-pipeline.ts";
 import type { OutboxWalOp, StoredJob } from "./outbox.ts";
 
 // -----------------------------------------------------------------------------
@@ -47,8 +46,6 @@ export interface WalBatch {
   firstSeq: number;
   lastSeq: number;
   events: CommittedEvent[];
-  subHashesBySeq?: Record<number, number[]>;
-  evictionsBySeq?: Record<number, RowEviction[]>;
   createdAtMs?: number;
 }
 
@@ -364,16 +361,14 @@ function deserializeOpValue(raw: RawOp): MutationOp {
 export function serializeWalPayload(
   op: MutationOp,
   syncGroups?: string[],
-  removedSyncGroups?: string[],
   routes?: CommittedEvent["routes"],
 ): string {
-  if (routes || syncGroups?.length || removedSyncGroups) {
+  if (routes || syncGroups?.length) {
     return JSON.stringify({
       __sbEv: 1,
       routes: routes?.map(r => r.full ? { ...r, full: serializeOpValue(r.full) } : r),
       op: serializeOpValue(op),
       ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
-      removedSyncGroups,
     });
   }
   return JSON.stringify(serializeOpValue(op));
@@ -383,10 +378,9 @@ export function deserializeWalPayload(json: string): {
   op: MutationOp;
   routes?: CommittedEvent["routes"];
   syncGroups?: string[];
-  removedSyncGroups?: string[];
 } {
   const raw = JSON.parse(json) as
-    | ({ __sbEv: 1; op: RawOp } & Pick<CommittedEvent, "routes" | "syncGroups" | "removedSyncGroups">)
+    | ({ __sbEv: 1; op: RawOp } & Pick<CommittedEvent, "routes" | "syncGroups">)
     | RawOp;
   if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
     return {
@@ -394,9 +388,6 @@ export function deserializeWalPayload(json: string): {
       ...(raw.routes ? { routes: raw.routes.map(r => r.full ? { ...r, full: deserializeOpValue(r.full as RawOp) } : r) } : {}),
       ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
         ? { syncGroups: raw.syncGroups }
-        : {}),
-      ...(Array.isArray(raw.removedSyncGroups)
-        ? { removedSyncGroups: raw.removedSyncGroups }
         : {}),
     };
   }
@@ -541,7 +532,7 @@ export class DoSqliteWalStore implements WalStore {
         params.push(
           ev.seq,
           ev.clientEventId,
-          serializeWalPayload(ev.op, ev.syncGroups, ev.removedSyncGroups, ev.routes),
+          serializeWalPayload(ev.op, ev.syncGroups, ev.routes),
         );
       }
       sql.exec(

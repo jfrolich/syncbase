@@ -668,7 +668,7 @@ describe("edge reader: an ID two partitions use", () => {
       const commit = async (group: string, ops: MutationOp[]) => {
         const batch = await p.commit(group, ops);
         expect(batch.rejected).toEqual([]);
-        await fanout.broadcastDelta({ ...batch, partitionId: group, headSeq: batch.partitionSeqs![group]! }, {});
+        await fanout.broadcastDelta({ ...batch, partitionId: group, headSeq: batch.partitionSeqs![group]! });
       };
       const flush = async () => {
         for (const f of flushes) await p.parts.get(`team:${f}`)!.flushL0ToR2();

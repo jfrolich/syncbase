@@ -66,13 +66,6 @@ export type BeforeWriteHook = (
   ctx: WriteHookContext,
 ) => Promise<{ ok: true; op?: MutationOp } | { ok: false; reason: string }> | { ok: true; op?: MutationOp } | { ok: false; reason: string };
 
-export interface RowEviction {
-  key: RowKey;
-  /** Empty when the row used to be public. */
-  removedFromGroups: string[];
-  keptGroups: string[];
-}
-
 export interface CommitBatchEntry {
   /** Internal RPC correlation only. Never a client identity or a receipt key. */
   requestId?: string;
@@ -295,10 +288,6 @@ export interface CommitPlan {
   rejected: RejectedEvent[];
   /** Retried client event ids that were committed earlier and are only acknowledged. */
   ackedClientEventIds: string[];
-  /** FNV-1a subscription hashes per committed seq, for fan-out filtering. */
-  subHashesBySeq: Record<number, number[]>;
-  /** Rows that left sync groups, per committed seq. */
-  evictionsBySeq: Record<number, RowEviction[]>;
 }
 
 export interface RequestResult {
@@ -324,7 +313,7 @@ interface TransactionPlan extends CommitPlan {
 /** A command's entire expansion is validated before its one event enters the staged view. */
 export async function planTransaction(ctx: CommitPipelineContext, entries: CommitBatchEntry[],
   position: number, prior: ReadonlyMap<string, CommandReceipt>, durable: boolean): Promise<TransactionPlan> {
-  const plan: CommitPlan = { events: [], rejected: [], ackedClientEventIds: [], subHashesBySeq: {}, evictionsBySeq: {} };
+  const plan: CommitPlan = { events: [], rejected: [], ackedClientEventIds: [] };
   const staged = new Map<string, CommandReceipt>();
   const requestResults: RequestResult[] = [];
   for (const entry of entries) {
@@ -370,8 +359,6 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       plan.events.push(...part.events);
       plan.rejected.push(...part.rejected);
       plan.ackedClientEventIds.push(...part.ackedClientEventIds);
-      Object.assign(plan.subHashesBySeq, part.subHashesBySeq);
-      Object.assign(plan.evictionsBySeq, part.evictionsBySeq);
     }
     if (entry.requestId) requestResults.push({ requestId: entry.requestId, partitionId: ctx.partitionId,
       rejected: plan.rejected.slice(rejected), ackedClientEventIds: plan.ackedClientEventIds.slice(acked),
@@ -414,8 +401,6 @@ export async function planCommit(
   const committed: CommittedEvent[] = [];
   const rejected: RejectedEvent[] = [];
   const ackedClientEventIds: string[] = [];
-  const subHashesBySeq: Record<number, number[]> = {};
-  const evictionsBySeq: Record<number, RowEviction[]> = {};
 
   // Events planned but not applied yet: single-row ops on distinct rows, applied together
   // (`applyEvents`) before anything reads one of their rows, their ids, or the view as a whole.
@@ -438,7 +423,6 @@ export async function planCommit(
   const finishEvent = ({ ev, allEventIds, rows }: PendingEvent) => {
     const primary = ev.op;
     const ops: MutationOp[] = [];
-    const hashes = new Set<number>();
     ev.routes = [];
     for (const { model, id, prev, primitives } of rows.values()) {
       const raw = view.getRawRow(model, id);
@@ -449,17 +433,8 @@ export async function planCommit(
       const groups = live?.syncGroups ?? before?.groups ?? raw?.syncGroups ?? extractOpSyncGroups(primitives[0]!);
       const after = { groups, hashes: computeRowSubHashes(ctx.schema, model, id, live ?? prev) };
       ev.routes.push({ model, id, before, after });
-      for (const h of before?.hashes ?? []) hashes.add(h);
-      for (const h of after.hashes) hashes.add(h);
       const own = model === primary.model && id === primary.id;
       if (own && groups.length) ev.syncGroups = groups;
-      if (before && groups.length) {
-        const removed = before.groups.filter(g => !groups.includes(g));
-        if (removed.length || !before.groups.length) {
-          if (own) ev.removedSyncGroups = removed;
-          (evictionsBySeq[ev.seq] ??= []).push({ key: { model, id }, removedFromGroups: removed, keptGroups: groups });
-        }
-      }
       const gainedHash = before && after.hashes.some(h => !before.hashes.includes(h));
       const gained = prev && (!before || (before.groups.length && (!groups.length || groups.some(g => !before.groups.includes(g)))));
       if (!scoped && live && gainedHash && !gained) {
@@ -479,7 +454,6 @@ export async function planCommit(
     };
     view.recordCommitted(ev, allEventIds);
     committed.push(ev);
-    subHashesBySeq[ev.seq] = scoped ? [] : [...hashes];
   };
 
   for (const entry of entries) {
@@ -888,7 +862,7 @@ export async function planCommit(
   }
 
   await flush();
-  return { events: committed, rejected, ackedClientEventIds, subHashesBySeq, evictionsBySeq };
+  return { events: committed, rejected, ackedClientEventIds };
 }
 
 /** An event `planCommit` planned, with what it read before applying it. */

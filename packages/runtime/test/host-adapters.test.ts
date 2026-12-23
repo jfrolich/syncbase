@@ -194,11 +194,11 @@ describe("DoSqliteWalStore", () => {
     const crdt = ev(3, {
       op: { op: "crdtUpdate", model: "Issue", id: rid("i3"), field: "notes", update: new Uint8Array([1, 2, 255]) },
       syncGroups: ["team:a"],
-      removedSyncGroups: ["team:b"],
+      routes: [{ model: "Issue", id: rid("i3"), before: { groups: ["team:b"], hashes: [11] }, after: { groups: ["team:a"], hashes: [22] } }],
     });
     // More rows than one multi-row INSERT may bind (33 WAL rows, 50 dedup rows).
     const many = Array.from({ length: 120 }, (_, i) => ev(4 + i, { coalescedClientEventIds: [`c-${4 + i}`, `co-${4 + i}`] }));
-    const restricted = ev(2, { syncGroups: ["team:a"], removedSyncGroups: [] });
+    const restricted = ev(2, { syncGroups: ["team:a"], routes: [{ model: "Issue", id: rid("i2"), before: { groups: [], hashes: [] }, after: { groups: ["team:a"], hashes: [] } }] });
     expect(await wal.append(0, 1, batch(1, [ev(1), restricted, crdt]))).toBe("ok");
     expect(await wal.append(0, 2, batch(2, many))).toBe("ok");
 
@@ -275,10 +275,10 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
     expect(plan.rejected.map((r) => r.clientEventId)).toEqual(["c2", "c3"]);
     expect(plan.events[0]!.syncGroups).toEqual(["team:a"]);
     // The model's hash, the row id's, and the indexed teamId's.
-    expect(plan.subHashesBySeq[1]).toHaveLength(3);
+    expect(plan.events[0]!.routes![0]!.after.hashes).toHaveLength(3);
     expect(log).toEqual(plan.events);
 
-    // A user in both groups moves the row: the plan carries the eviction for fan-out.
+    // A user in both groups moves the row: its event carries both groups for fan-out.
     const move = await planCommit(ctx, [
       {
         userId: "root",
@@ -286,9 +286,8 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
         mutations: [{ localSeq: 1, clientEventId: "c4", op: { op: "patch", model: "Issue", id: rid("i1"), fields: { teamId: "c" }, syncGroups: ["team:c"] } }],
       },
     ]);
-    expect(move.events[0]!.removedSyncGroups).toEqual(["team:a"]);
-    expect(move.evictionsBySeq[2]).toEqual([
-      { key: { model: "Issue", id: rid("i1") }, removedFromGroups: ["team:a"], keptGroups: ["team:c"] },
+    expect(move.events[0]!.routes).toMatchObject([
+      { model: "Issue", id: rid("i1"), before: { groups: ["team:a"] }, after: { groups: ["team:c"] } },
     ]);
 
     // A retry is acknowledged and changes nothing.

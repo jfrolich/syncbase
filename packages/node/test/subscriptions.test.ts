@@ -484,10 +484,10 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
       expect(alice.seen).toEqual([[`patch:${rid("t-g1")}`]]);
       expect(carol.seen).toEqual([[`patch:${rid("t-g2")}`]]);
       // carol does not see the command's own row: nothing of it reaches her (its fields, its
-      // groups, removed groups) but its model and id, which name the batch.
+      // groups, the groups it left) but its model and id, which name the batch.
       const ev = carol.events[0]!;
       expect(ev.syncGroups).toBeUndefined();
-      expect(ev.removedSyncGroups).toBeUndefined();
+      expect(ev.routes).toBeUndefined();
       expect(ev.op).toMatchObject({ op: "batch", model: "Team", id: rid("t-g1") });
       expect((ev.op as { syncGroups?: string[] }).syncGroups).toBeUndefined();
       expect(carol.wire.join("")).not.toContain('"g1"');

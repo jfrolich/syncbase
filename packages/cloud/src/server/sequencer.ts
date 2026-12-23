@@ -43,7 +43,7 @@ export class SequencerDO extends DurableObject {
     // Every shard is also an active delta mirror, even without a socket.
     for (const shardKey of shardNames(c)) registry.register({
       shardKey,
-      broadcastDelta: (batch, hashes, evictions) => this.env.FANOUT.getByName(shardKey).broadcast(c, batch, hashes, evictions),
+      broadcastDelta: (batch) => this.env.FANOUT.getByName(shardKey).broadcast(c, batch),
     });
     const hooks = compile(c);
     const sql = this.ctx.storage.sql;

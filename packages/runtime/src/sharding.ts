@@ -1,5 +1,4 @@
 import type { ServerBatch } from "@syncbase/client";
-import type { RowEviction } from "./commit-pipeline.ts";
 import type { FanoutTarget } from "./sequencer.ts";
 
 /**
@@ -36,17 +35,13 @@ export class FanoutShardRegistry implements FanoutTarget {
     return Array.from(this._shards.keys());
   }
 
-  async broadcastDelta(
-    batch: ServerBatch,
-    eventSubHashes: Record<number, number[]>,
-    evictionsBySeq?: Record<number, RowEviction[]>,
-  ): Promise<void> {
+  async broadcastDelta(batch: ServerBatch): Promise<void> {
     this.pruneStale();
     const entries = Array.from(this._shards.entries());
     await Promise.all(
       entries.map(async ([key, entry]) => {
         try {
-          await entry.target.broadcastDelta(batch, eventSubHashes, evictionsBySeq);
+          await entry.target.broadcastDelta(batch);
           entry.lastSeenMs = Date.now();
         } catch {
           // Prune unreachable shard; it will re-register on next client connection.

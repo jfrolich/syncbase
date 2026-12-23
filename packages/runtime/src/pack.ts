@@ -26,7 +26,6 @@
 
 import { type CommittedEvent, type RowKey, decodeWire, encodeWire } from "@syncbase/client";
 import type { SegmentMeta } from "./bindings.ts";
-import { extractOpSyncGroups } from "./commit-pipeline.ts";
 import { type ObjectStoreLike, type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
 import { isDedupOnlySegment } from "./row-source.ts";
 
@@ -58,7 +57,6 @@ function packCrc32(bytes: Uint8Array): number {
 }
 
 export interface PackBlockIndexEntry {
-  routed?: boolean;
   firstSeq: number;
   lastSeq: number;
   offset: number;
@@ -117,33 +115,6 @@ export function parsePackKey(key: string): { firstSeq: number; lastSeq: number }
 // -----------------------------------------------------------------------------
 // Encoding
 // -----------------------------------------------------------------------------
-
-/** Sync groups an event is visible to, as `readDelta` computes them (`[]`: public). */
-export function eventSyncGroups(ev: CommittedEvent): string[] {
-  return ev.syncGroups && ev.syncGroups.length > 0 ? ev.syncGroups : extractOpSyncGroups(ev.op);
-}
-
-/**
- * The event as a connection allowed `allowed` sees it (`null`: not at all). An expanded command's
- * ops on other rows than its own carry those rows' groups (the commit pipeline stamps them), and
- * each goes only where its row is visible: a connection that sees the command's row gets the
- * event without the ops on rows it may not see, and one that sees only some other row gets those
- * ops alone (RFC 0004 section 10.9). An op without groups is on a public row.
- */
-export function eventForGroups(ev: CommittedEvent, allowed: ReadonlySet<string>): CommittedEvent | null {
-  const sees = (groups: string[]) => groups.length === 0 || groups.some((g) => allowed.has(g));
-  const own = sees(eventSyncGroups(ev));
-  if (ev.op.op !== "batch") return own ? ev : null;
-  const primary = ev.op;
-  const ops = primary.ops.filter((o) => (o.model === primary.model && o.id === primary.id ? own : sees(extractOpSyncGroups(o))));
-  if (ops.length === primary.ops.length && own) return ev;
-  if (!own && ops.length === 0) return null;
-  if (own) return { ...ev, op: { ...primary, ops } };
-  // The command's own row is not visible here: neither are its groups.
-  const { syncGroups: _own, removedSyncGroups: _removed, ...rest } = ev;
-  const { syncGroups: _ownOp, ...batch } = primary;
-  return { ...rest, op: { ...batch, ops } };
-}
 
 /** Rough serialized size of a value, cheap enough to run per committed event. */
 export function approxBytes(value: unknown): number {
@@ -213,24 +184,14 @@ export function encodeDeltaPack(
     const groups = new Set<string>();
     let unskippable = false;
     for (const ev of current) {
-      for (const { before, after } of ev.routes ?? []) {
+      // The groups before count too: a client that lost access must see the event to evict the row.
+      for (const { before, after } of ev.routes!) {
         if (before?.groups.length === 0 || !after.groups.length) unskippable = true;
         for (const g of before?.groups ?? []) groups.add(g);
         for (const g of after.groups) groups.add(g);
       }
-      // A command's ops on other rows are visible by those rows' groups (`eventForGroups`).
-      const op = ev.op;
-      const others = op.op === "batch" ? op.ops.filter((o) => o.model !== op.model || o.id !== op.id).map(extractOpSyncGroups) : [];
-      for (const visible of [eventSyncGroups(ev), ...others]) {
-        if (visible.length === 0) unskippable = true;
-        for (const g of visible) groups.add(g);
-      }
-      // A client that lost access must still see the event to evict the row.
-      if (ev.removedSyncGroups?.length === 0) unskippable = true;
-      for (const g of ev.removedSyncGroups ?? []) groups.add(g);
     }
     blocks.push({
-      routed: current.every(e => e.routes !== undefined),
       firstSeq: current[0]!.seq,
       lastSeq: current[current.length - 1]!.seq,
       offset,
@@ -308,12 +269,11 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
 /**
  * Folds committed events, in seq order, into what one client may see: the
  * events visible to its sync groups, plus the keys of rows that left them
- * (`removedSyncGroups`) and were not made visible again by a later event.
+ * (by the event's `routes`) and were not made visible again by a later event.
  * This is the filter `WorkspaceSequencer.readDelta` applies to the hot WAL.
  * Seqs at or below the last one pushed are skipped, which dedups overlapping packs.
  */
 export class DeltaFold {
-  unrouted = false;
   private readonly subscriptions: Set<number>;
   private readonly limit: number;
   readonly events: CommittedEvent[] = [];
@@ -357,50 +317,33 @@ export class DeltaFold {
   push(ev: CommittedEvent): boolean {
     if (ev.seq <= this._lastSeq || this.full) return false;
     this._lastSeq = ev.seq;
-    if (ev.routes) {
-      const { routes, removedSyncGroups: _, syncGroups, op, ...rest } = ev;
-      const visible = new Set<string>();
-      const gains = new Map<string, CommittedEvent["op"]>();
-      const primaryVisibleKey = JSON.stringify([op.model, op.id]);
-      for (const { model, id, before, after, full } of routes) {
-        const key = JSON.stringify([model, id]);
-        if (this.sees(after)) {
-          visible.add(key);
-          if (full && (!before || !this.sees(before))) gains.set(key, full);
-          this._evicted.delete(key);
-        } else if (before && this.sees(before)) this._evicted.set(key, { model, id, seq: ev.seq });
-      }
-      const primaryVisible = visible.has(primaryVisibleKey);
-      const shown = (k: RowKey) => visible.has(JSON.stringify([k.model, k.id]));
-      const ops = (op.op === "batch" ? op.ops : [op]).flatMap(inner => {
-        if (!shown(inner)) return [];
-        const key = JSON.stringify([inner.model, inner.id]);
-        const full = gains.get(key);
-        if (!full) return [inner];
-        visible.delete(key);
-        return full.op === "batch" ? full.ops : [full];
-      });
-      if (ops.length) {
-        const groups = primaryVisible && syncGroups ? { syncGroups } : {};
-        const filtered = op.op !== "batch" && ops.length === 1 ? ops[0]! :
-          { op: "batch" as const, model: op.model, id: op.id, ops, ...groups };
-        this.events.push({ ...rest, ...groups, op: filtered });
-      }
-      return true;
+    const { routes, syncGroups, op, ...rest } = ev;
+    const visible = new Set<string>();
+    const gains = new Map<string, CommittedEvent["op"]>();
+    const primaryVisibleKey = JSON.stringify([op.model, op.id]);
+    for (const { model, id, before, after, full } of routes!) {
+      const key = JSON.stringify([model, id]);
+      if (this.sees(after)) {
+        visible.add(key);
+        if (full && (!before || !this.sees(before))) gains.set(key, full);
+        this._evicted.delete(key);
+      } else if (before && this.sees(before)) this._evicted.set(key, { model, id, seq: ev.seq });
     }
-    this.unrouted = true;
-    if (this._unfiltered) {
-      this.events.push(ev);
-      return true;
-    }
-    const groups = eventSyncGroups(ev);
-    const k = `${ev.op.model}\x1f${ev.op.id}`;
-    const shown = eventForGroups(ev, this._allowed);
-    if (shown) this.events.push(shown);
-    if (groups.length === 0 || groups.some((g) => this._allowed.has(g))) {
-      this._evicted.delete(k);
-    } else if (ev.removedSyncGroups?.length === 0 || ev.removedSyncGroups?.some((g) => this._allowed.has(g))) {
-      this._evicted.set(k, { model: ev.op.model, id: ev.op.id, seq: ev.seq });
+    const primaryVisible = visible.has(primaryVisibleKey);
+    const shown = (k: RowKey) => visible.has(JSON.stringify([k.model, k.id]));
+    const ops = (op.op === "batch" ? op.ops : [op]).flatMap(inner => {
+      if (!shown(inner)) return [];
+      const key = JSON.stringify([inner.model, inner.id]);
+      const full = gains.get(key);
+      if (!full) return [inner];
+      visible.delete(key);
+      return full.op === "batch" ? full.ops : [full];
+    });
+    if (ops.length) {
+      const groups = primaryVisible && syncGroups ? { syncGroups } : {};
+      const filtered = op.op !== "batch" && ops.length === 1 ? ops[0]! :
+        { op: "batch" as const, model: op.model, id: op.id, ops, ...groups };
+      this.events.push({ ...rest, ...groups, op: filtered });
     }
     return true;
   }
@@ -492,8 +435,6 @@ export async function foldPackEvents(
   const footer = await readPackFooter(store, key, options.cache);
   const allowed = new Set(syncGroups);
   const afterSeq = fold.lastSeq;
-  // Without routes, the block index may omit a secondary row's removed groups, even if we skip the block.
-  if (footer.blocks.some(b => b.lastSeq > afterSeq && !b.routed)) fold.unrouted = true;
   const upToSeq = options.upToSeq ?? Number.MAX_SAFE_INTEGER;
   const wanted = footer.blocks.filter(
     (b) =>

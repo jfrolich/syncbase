@@ -383,7 +383,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
       },
       fanoutTargets: [
         {
-          broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes),
+          broadcastDelta: (batch) => fanout.broadcastDelta(batch),
         },
       ],
     });

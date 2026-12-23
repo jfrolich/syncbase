@@ -438,7 +438,6 @@ export async function readDeltaFromPacksAt(
     fold = caughtUp.fold;
   }
 
-  if (fold.unrouted) return rebootstrap(flushedSeq);
   let headSeq = Math.max(flushedSeq, fold.lastSeq);
   const events: CommittedEvent[] = fold.events;
   const evicted = new Map(fold.evictions(ctx.partitionId).map((k) => [`${k.model}\x1f${k.id}`, k]));

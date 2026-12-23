@@ -41,12 +41,11 @@ const HEADER: usize = 8;
 pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x02";
 
 /// What the server knows of a committed event beyond the event: the row's
-/// sync groups after it and the groups it lost. Kept in the WAL record, so
+/// sync groups after it, and each row's audience before and after. Kept in the WAL record, so
 /// `/sync/delta` read back from the WAL still filters and evicts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventGroups {
     pub after: Vec<String>,
-    pub removed: Vec<String>,
     pub routes: Vec<Route>,
 }
 
@@ -312,7 +311,6 @@ pub fn encode_events(
         opt_str(w, ev.partition_id.as_deref());
         let g = groups(ev.seq).unwrap_or_default();
         strs(w, &g.after);
-        strs(w, &g.removed);
         w.write_varint(g.routes.len() as u64);
         for route in &g.routes {
             w.write_str(&route.key.model);
@@ -346,7 +344,6 @@ fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
         ev.coalesced_client_event_ids = read_opt_strs(&mut r)?;
         ev.partition_id = read_opt_str(&mut r)?;
         let after = read_strs(&mut r)?;
-        let removed = read_strs(&mut r)?;
         let mut routes = Vec::new();
         for _ in 0..r.read_varint()? {
             let key = RowKey::new(r.read_str()?, r.read_str()?);
@@ -360,14 +357,7 @@ fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
                 full,
             });
         }
-        out.push((
-            ev,
-            EventGroups {
-                after,
-                removed,
-                routes,
-            },
-        ));
+        out.push((ev, EventGroups { after, routes }));
     }
     if r.remaining() != 0 {
         return Err(Error::CorruptSegment(
