@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { PnCounterCrdtCodec, defineCommand, subscriptionHash, type MutationOp, type ServerBatch } from "@syncbase/client";
+import { PnCounterCrdtCodec, defineCommand, subscriptionHash, type MutationOp, type RowState, type ServerBatch } from "@syncbase/client";
 import {
   EdgeSegmentReader, FollowerWalStore, InMemoryFollowerTransport, MemoryObjectStore, NodeWalBundler,
   PartitionedWorkspaceSequencer, syncGroupPartitionResolver,
@@ -172,6 +172,23 @@ test("a CRDT write never replaces a plain field, whoever produced it", async () 
   expect((await seq.commitTrusted(entry("trusted", [write("teamId"), write("counter")]))).rejected).toHaveLength(1);
   const fields = (await seq.getAuthoritativeRow("Issue", "a"))!.fields;
   expect([fields.teamId, fields.votes, fields.counter]).toMatchObject([{ value: "a" }, { value: 1 }, { kind: "crdt" }]);
+});
+
+test("an older client's edit of a renamed CRDT field is checked after the migration", async () => {
+  const update = PnCounterCrdtCodec.createDoc().increment("alice", 4);
+  const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: "a", field, update });
+  for (const migration of [
+    { fromVersion: 1, toVersion: 2, steps: [{ kind: "renameField" as const, model: "Issue", from: "tally", to: "counter" }] },
+    { fromVersion: 1, toVersion: 2, up: (row: RowState) => row, upOp: (op: MutationOp) => op.op === "crdtUpdate" && op.field === "tally" ? { ...op, field: "counter" } : op },
+  ]) {
+    const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+      schemaVersion: 2, minClientSchemaVersion: 1, migrations: [migration] });
+    await seq.commitBatch(entry("create", [put("a", { title: "x" }, ["team:a"])]));
+    const old = await seq.commitBatch({ ...entry("old", [write("tally"), write("votes")]), clientSchemaVersion: 1 });
+    expect(old.events.map(e => e.op)).toEqual([write("counter")]);
+    expect(old.rejected.map(r => r.reason)).toEqual(["invalid CRDT field: 'Issue.votes' is not one"]);
+    expect((await seq.commitBatch(entry("new", [write("tally")]))).rejected).toHaveLength(1);
+  }
 });
 
 test("a receipt committed during snapshot upload stays dirty and never enters the domain bus", async () => {

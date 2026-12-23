@@ -146,7 +146,8 @@ function hasPrivateMetadata(value: object) {
     "outboxAck" in value || "leaseToken" in value;
 }
 
-function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false): string | undefined {
+/** Why `op` is malformed, whatever the schema: a client's write comes in its own schema version. */
+function shapeError(op: MutationOp, inner = false): string | undefined {
   if (!op || typeof op.id !== "string" || typeof op.model !== "string" ||
       !["put", "patch", "delete", "crdtUpdate", "crdtCheckpoint", "batch", "command"].includes(op.op)) return "invalid mutation";
   if (hasPrivateMetadata(op)) return "forbidden: private metadata";
@@ -156,11 +157,19 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
   if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && typeof op.field !== "string") return "invalid CRDT field";
   if (op.op === "crdtUpdate" && !(op.update instanceof Uint8Array)) return "invalid CRDT update";
   if (op.op === "crdtCheckpoint" && (!(op.checkpoint instanceof Uint8Array) || !Number.isSafeInteger(op.coveredSeq) || op.coveredSeq < 0)) return "invalid CRDT checkpoint";
+  if (isSystemModel(op.model)) return "forbidden: reserved system model";
+  if (inner && (op.op === "batch" || op.op === "command")) return "expected primitive batch operation";
+  if (op.op === "batch") return firstError(op.ops, child => shapeError(child, true));
+}
+
+/** Why this source does not take `op`, which is in the source's own schema version. */
+function sourceError(ctx: CommitPipelineContext, op: MutationOp): string | undefined {
+  const shape = shapeError(op);
+  if (shape) return shape;
   const model = ctx.schema.models[op.model];
   // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
   if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") &&
       model?.fields.find(f => f.name === op.field)?.fieldType !== "crdt") return `invalid CRDT field: '${op.model}.${op.field}' is not one`;
-  if (isSystemModel(op.model)) return "forbidden: reserved system model";
   if (model?.syncMode === "query-only" && !ctx.allowQueryOnlyWrites) return "forbidden: query-only model";
   if (ctx.authMode === "scope") {
     const { kind, id } = parseScopeKey(ctx.scopeKey!);
@@ -169,12 +178,13 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
     if (op.op === "put" && op.fields[fk] !== id) return "scope foreign key mismatch";
     if (op.op === "patch" && fk in op.fields && op.fields[fk] !== id) return "scope foreign key is immutable";
   } else if (model?.scope) return "forbidden: scoped model must be written to its scope room";
-  if (inner && (op.op === "batch" || op.op === "command")) return "expected primitive batch operation";
-  if (op.op === "batch") {
-    for (const child of op.ops) {
-      const error = sourceError(ctx, child, true);
-      if (error) return error;
-    }
+  if (op.op === "batch") return firstError(op.ops, child => sourceError(ctx, child));
+}
+
+function firstError(ops: MutationOp[], check: (op: MutationOp) => string | undefined): string | undefined {
+  for (const op of ops) {
+    const error = check(op);
+    if (error) return error;
   }
 }
 
@@ -475,7 +485,7 @@ export async function planCommit(
       // `__sb_*` models are engine-internal (e.g. `__sb_dedup`): no client may write them.
       const denied = scoped && (!ctx.scopeAcl || (!ctx.trusted && !scopeAclAllows(ctx.scopeAcl, entry.syncGroups)));
       const initialError = invalidGroups ? "invalid sync groups" : denied ? "forbidden: caller does not have access to scope" :
-        hasPrivateMetadata(mut) ? "forbidden: private metadata" : sourceError(ctx, mut.op);
+        hasPrivateMetadata(mut) ? "forbidden: private metadata" : shapeError(mut.op);
       if (initialError) {
         for (const cid of allEventIds) {
           rejected.push({
