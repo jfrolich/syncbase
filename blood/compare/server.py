@@ -1,0 +1,211 @@
+"""Run from blood/: python compare/server.py BLOOD_EXE RUST_EXE [--bench]."""
+
+import asyncio
+import base64
+import collections
+import hmac
+import json
+import random
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+
+blood, rust = sys.argv[1:3]
+rng = random.Random(19451)
+counts = collections.Counter()
+
+
+def invoke(exe, op, path, text="", count=1):
+    p = subprocess.run([exe, op, path, text, str(count)], capture_output=True, timeout=8)
+    assert p.returncode in (0, 1) and (not p.stderr or count > 1), (op, p.returncode, p.stderr)
+    if count > 1:
+        assert p.returncode == 0
+        return int(p.stderr) / count
+    return p.stdout if p.returncode == 0 else None
+
+
+def compare(op, path, text=""):
+    a, b = [invoke(exe, op, path, text) for exe in (rust, blood)]
+    assert a == b, (op, a, b)
+    counts[op] += 1
+    return a
+
+
+def event(seq):
+    return json.dumps(dict(seq=seq, clientEventId=str(seq), op=dict(
+        op="delete", model="m", id=str(rng.randrange(500)), sync_groups=None)), separators=(",", ":"))
+
+
+def stores(root):
+    for n in range(24):
+        key = "" if not n else "../%🎲" + str(rng.randrange(100000))
+        writer, reader = (rust, blood) if n % 2 else (blood, rust)
+        assert invoke(writer, "put", root / "objects", key) == key.encode()
+        assert invoke(reader, "get", root / "objects", key) == key.encode()
+        counts["object"] += 1
+    for append, read in [("append", "read"), ("jsonl", "lines")]:
+        dirs = [root / (append + str(i)) for i in range(2)]
+        history = []
+        for seq in range(1, 17):
+            text = event(seq)
+            history.append(json.loads(text))
+            files = []
+            for i, exe in enumerate((rust, blood)):
+                d = dirs[i]
+                assert invoke(exe, append, d, text) == b""
+                files.append(d / (f"wal/{seq:020}.wal" if read == "read" else "wal.jsonl"))
+                assert json.loads(invoke((blood, rust)[i], read, d)) == history
+            assert files[0].read_bytes() == files[1].read_bytes()
+            counts["reopens"] += 2
+        data = files[0].read_bytes()
+        offset = 0 if read == "read" else data.rfind(b"\n", 0, -1) + 1
+        for cut in range(offset, len(data)):
+            for i, exe in enumerate((blood, rust)):
+                files[i].write_bytes(data[:cut])
+                assert json.loads(invoke(exe, read, dirs[i])) == history[:-1]
+                assert files[i].read_bytes() == data[:offset]
+                counts["cuts"] += 1
+        for i, exe in enumerate((blood, rust)):
+            files[i].write_bytes(data[:offset] + bytes([data[offset] ^ 64]) + data[offset+1:])
+            assert json.loads(invoke(exe, read, dirs[i])) == history[:-1]
+            counts["corrupt_tail"] += 1
+    old = root / "old" / "wal"
+    old.mkdir(parents=True)
+    batch = ("[" + event(1) + "]").encode()
+    (old / "1.wal").write_bytes(len(batch).to_bytes(4, "little") + zlib.crc32(batch).to_bytes(4, "little") + batch)
+    assert compare("read", old.parent) == batch
+
+
+def tokens(root):
+    def enc(b):
+        return base64.urlsafe_b64encode(b).rstrip(b"=")
+
+    for alg in ["HS256", "none", "HS512", "RS256", None]:
+        for exp in [41, 42, 43, None, "42", False]:
+            body = dict(sub="a", workspaceId="w", syncGroups=["g"], exp=exp)
+            data = enc(json.dumps(dict(alg=alg)).encode()) + b"." + enc(json.dumps(body).encode())
+            token = (data + b"." + enc(hmac.digest(b"key", data, "sha256"))).decode()
+            for t in [token, token + "=", token + ".", token[1:], token[:-2] + "!"]:
+                compare("verify", root, t)
+
+
+def codecs(root):
+    path = root / "wire"
+    for text in ["", "[", "null true", '{"__u8":[-1]}', '{"__u8":[0.5]}', '"\\ud800"', "[" * 200 + "]" * 200]:
+        assert compare("json", path, text) is None
+    for _ in range(80):
+        text = json.dumps({"x": [rng.randint(-100000, 100000), None, False, "🎲\n", rng.randint(1,300)/8],
+                           "data": {"__u8": list(rng.randbytes(12))}}, ensure_ascii=False)
+        assert compare("json", path, text)
+        data = compare("bin", path, text)
+        for raw in [data, data[:rng.randrange(len(data))], b"SBW1\xff", data + b"!"]:
+            path.write_bytes(raw)
+            compare("wire", path)
+
+
+def connect(port):
+    return socket.create_connection(("127.0.0.1", port), timeout=2)
+
+
+def exchange(port, data):
+    with connect(port) as s:
+        s.sendall(data)
+        f = s.makefile("rb")
+        status = int(f.readline().split()[1])
+        headers = {}
+        while (line := f.readline().strip()):
+            k, v = line.split(b":", 1)
+            if k.lower() not in (b"date", b"content-length", b"connection"):
+                headers[k.lower()] = v.strip()
+            if k.lower() == b"content-length":
+                length = int(v)
+        body = f.read(length) if status not in (101,204) else b""
+        if status == 101:
+            s.sendall(b"\x89\x82abcd\x00\x00")
+            state = f.read(4)
+            assert state == b"\x8a\x02ab", state
+        else:
+            s.sendall(health)
+            state = f.readline().strip()
+        return status, headers, body, state
+
+
+health = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+async def bench_http(port):
+    async def worker():
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        for _ in range(150):
+            w.write(health)
+            await w.drain()
+            assert (await r.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+            assert await r.readexactly(11) == b'{"ok":true}'
+        w.close()
+        await w.wait_closed()
+    start = time.perf_counter()
+    await asyncio.gather(*(worker() for _ in range(64)))
+    return (time.perf_counter()-start)*1e9/9600
+
+
+def network(root, bench):
+    results = []
+    for exe, port in [(rust,19452), (blood,19451)]:
+        p = subprocess.Popen([exe, "serve", root], stderr=subprocess.PIPE)
+        try:
+            for _ in range(100):
+                try:
+                    connect(port).close()
+                    break
+                except OSError:
+                    time.sleep(.02)
+            with connect(port) as slow:
+                slow.sendall(b"GET /health HTTP/1.1\r\nHost:")
+                replies = [exchange(port, request + b" HTTP/1.1\r\nHost: x\r\n" + headers + b"\r\n") for request, headers in [
+                    (b"GET /health", b""), (b"GET /bad", b""), (b"OPTIONS /sync/query", b""),
+                    (b"GET /sync/delta", b""), (b"GET /sync/delta?user=a&schemaVersion=0", b""),
+                    (b"GET /sync/ws?user=u", b""),
+                    (b"GET /sync/ws?user=u", b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")]]
+                slow.sendall(b" x\r\n\r\n")
+                assert b"200 OK" in slow.recv(1024)
+            with connect(port) as bad:
+                bad.sendall(b"GET / HTTP/1.1\r\ninvalid header\r\n\r\n")
+                assert b"400" in bad.recv(1024)
+            results.append(replies)
+            if bench:
+                print(exe, "health req/s", round(1e9/statistics.median(asyncio.run(bench_http(port)) for _ in range(3))))
+        finally:
+            p.terminate()
+            err = p.communicate(timeout=10)[1]
+            assert not err and (exe != blood or p.returncode == 0), (p.returncode, err)
+    for a, b in zip(*results):
+        assert a == b, (a,b)
+        counts["http"] += 1
+
+
+def benchmark(root):
+    data = event(1)
+    wire = root / "bench-wire"
+    wire.write_bytes(compare("bin", root, data))
+    for op, n in [("append",10000), ("sync",100), ("json",10000), ("wire",10000)]:
+        path = wire if op == "wire" else root / op
+        times = [statistics.median(invoke(exe,op,path,data,n) for _ in range(3)) for exe in [rust,blood]]
+        print(op, "ns/op Rust Blood ratio", *(round(t,2) for t in times), round(times[1]/times[0],2))
+
+
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    bench = "--bench" in sys.argv
+    stores(root)
+    tokens(root)
+    codecs(root)
+    if bench:
+        benchmark(root)
+    network(root, bench)
+    print("PASS", dict(counts))

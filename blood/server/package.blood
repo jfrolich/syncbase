@@ -1,6 +1,10 @@
 Package {
     name: "syncbase.server"
-    caps: [.Fs]
+    caps: [.Fs, .Net, .Clock, .Scheduler, .Process, .Random]
     test_caps: [.Fs, .Env]
-    deps: [Dep { name: "syncbase.core", caps: [] }, Dep { name: "syncbase.native_store", caps: [.Fs] }]
+    deps: [
+        Dep { name: "syncbase.core", caps: [] }
+        Dep { name: "syncbase.native_store", caps: [.Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
 }

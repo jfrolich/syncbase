@@ -1,0 +1,18 @@
+namespace syncbase.server
+
+priv fn shutdown(move sockets: std.sync.Channel<Socket>) needs { std.sys.Net } {
+    for s in move sockets.into_vec() { s.close() }
+}
+
+pub fn serve(port: u16, opts: Options) needs { Workspace, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Poll } fails { std.sys.IoError, http.RouteConflict } {
+    let watcher = std.sys.Signals.open([.Int,.Term])?
+    defer { let _ = try watcher.close() }
+    let sockets = std.sync.Channel.new<Socket>(1024)
+    defer shutdown(move sockets)
+    let config = http.ServerConfig { port, tick_ms: .Some(2), config: http.Config { max_body: 67108864, read_progress_ms: 10000 } }
+    let (server,handle) = http.BoundServer.bind(move config)?
+    defer handle.release()
+    provide { Routes(opts,sockets), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run_on_signals(watcher)?
+    }
+}
