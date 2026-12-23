@@ -390,6 +390,9 @@ export class OpfsWorkerHost {
   // A speculative prefix may disappear on failover. Keep its original writes in
   // pending.sbw1 and the last durable manifest and its objects intact until then.
   private provisional = false;
+  // A hydration does not wait for a running job, and a row of it that replaces one of another
+  // partition takes that one out of the segments: no save until a flush has written the new one.
+  private segmentsBehind = false;
   private heldWrites: PendingMutation[] = [];
 
   setProvisional(active: boolean, held: PendingMutation[]) {
@@ -523,7 +526,7 @@ export class OpfsWorkerHost {
       const done = await this.runJob(ready, "compact", Number(tombstoneWatermark));
       await this.runDueJobs(ready);
       if (!done?.segment) return null;
-      await this.persistManifest(ready);
+      await this.flushNow(ready, true);
       await this.removeReplacedObjects(ready);
       return done.segment;
     });
@@ -558,7 +561,7 @@ export class OpfsWorkerHost {
       const done = await this.runJob(ready, "evict", undefined, JSON.stringify(kept));
       await this.runDueJobs(ready);
       if (done) {
-        await this.persistManifest(ready);
+        await this.flushNow(ready, true);
         await this.removeReplacedObjects(ready);
       }
       return done?.affectedCount ?? 0;
@@ -806,42 +809,51 @@ export class OpfsWorkerHost {
   }
 
   private flushL0Internal(ready: ReadyHost, forceManifest = false): Promise<{ id: string } | null> {
-    return this.serialized(async () => {
-      if (this.provisional) return null;
-      if (this._idleTimer) {
-        clearTimeout(this._idleTimer);
-        this._idleTimer = null;
-      }
-      ready.dirtySinceFlush = 0;
-      const tFlush = this._trace?.now() ?? 0;
-      const rowsBefore = ready.engine.memtableRows();
-      // The flush job freezes the memtable as it starts (same tick): every row the current
-      // markers cover is in the frozen memtable, and batches applied while the job steps and
-      // the writes below are in flight go to the new memtable, not covered by this cursor.
-      const headSeq = Number(ready.engine.headSeq());
-      const slicesJson = this.slicesJson;
-      const partitionSeqs = { ...ready.partitionSeqs };
-      const progress = structuredClone(this.progress);
-      const done = await this.runJob(ready, "flush");
-      const changed =
-        JSON.stringify(this.savedProgress) !== JSON.stringify(progress) ||
-        ready.persistedSlicesJson !== slicesJson ||
-        ready.persistedHeadSeq !== headSeq ||
-        JSON.stringify(ready.persistedPartitionSeqs) !== JSON.stringify(partitionSeqs);
-      ready.persistedSlicesJson = slicesJson;
-      ready.persistedPartitionSeqs = partitionSeqs;
-      this.savedProgress = progress;
-      ready.persistedHeadSeq = headSeq;
-      // The pending file first: a manifest whose state settled a write never sits next to a
-      // file that still lists it (a reopen would send it again). Then the new objects, the
-      // manifest last: a crash at any await leaves the previous manifest naming complete files.
-      if (this.settleLiveWrites(ready)) await this.savePendingFile(ready);
-      await this.persistManifest(ready, forceManifest || changed);
-      this._trace?.add("flush", tFlush, { n: rowsBefore });
-      await this.runDueJobs(ready);
-      await this.compactIfNeeded(ready);
-      return done?.segment ?? null;
-    });
+    return this.serialized(() => this.flushNow(ready, forceManifest));
+  }
+
+  /**
+   * `flushL0Internal` for a caller that holds the `serialized` chain. No manifest is saved without
+   * it: a page or scope snapshot takes the rows it changes out of the segments, and the engine
+   * then holds them in memory only, so the segments alone lack rows the saved cursor covers.
+   */
+  private async flushNow(ready: ReadyHost, forceManifest: boolean): Promise<{ id: string } | null> {
+    if (this.provisional) return null;
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    ready.dirtySinceFlush = 0;
+    const tFlush = this._trace?.now() ?? 0;
+    const rowsBefore = ready.engine.memtableRows();
+    // The flush job freezes the memtable as it starts (same tick): every row the current
+    // markers cover is in the frozen memtable, and batches applied while the job steps and
+    // the writes below are in flight go to the new memtable, not covered by this cursor.
+    const headSeq = Number(ready.engine.headSeq());
+    const slicesJson = this.slicesJson;
+    const partitionSeqs = { ...ready.partitionSeqs };
+    const progress = structuredClone(this.progress);
+    this.segmentsBehind = false;
+    const done = await this.runJob(ready, "flush");
+    const changed =
+      JSON.stringify(this.savedProgress) !== JSON.stringify(progress) ||
+      ready.persistedSlicesJson !== slicesJson ||
+      ready.persistedHeadSeq !== headSeq ||
+      JSON.stringify(ready.persistedPartitionSeqs) !== JSON.stringify(partitionSeqs);
+    ready.persistedSlicesJson = slicesJson;
+    ready.persistedPartitionSeqs = partitionSeqs;
+    this.savedProgress = progress;
+    ready.persistedHeadSeq = headSeq;
+    // The pending file first: a manifest whose state settled a write never sits next to a
+    // file that still lists it (a reopen would send it again). Then the new objects, the
+    // manifest last: a crash at any await leaves the previous manifest naming complete files.
+    if (this.settleLiveWrites(ready)) await this.savePendingFile(ready);
+    await this.persistManifest(ready, forceManifest || changed);
+    this._trace?.add("flush", tFlush, { n: rowsBefore });
+    await this.runDueJobs(ready);
+    await this.compactIfNeeded(ready);
+    if (this.segmentsBehind) return this.flushNow(ready, true);
+    return done?.segment ?? null;
   }
 
   /**
@@ -926,8 +938,8 @@ export class OpfsWorkerHost {
               out = engine.ingestStep(this._stepBudgetMs, this._ingestSlice);
               busy += performance.now() - s;
               steps++;
+              this.afterWrite(ready);
             }, 1);
-            this.afterWrite(ready);
           }
           total += out;
         }
@@ -999,6 +1011,7 @@ export class OpfsWorkerHost {
   private takeIdClashes(ready: ReadyHost): void {
     const json = ready.engine.takeIdClashes?.();
     if (!json) return;
+    this.segmentsBehind = true;
     let found = false;
     for (const clash of JSON.parse(json) as IdClash[]) {
       const id = `${clash.key.model}\0${clash.key.id}`;
@@ -1304,7 +1317,10 @@ export class OpfsWorkerHost {
     }, this._idleFlushMs);
   }
 
-  /** Idle flushes and partial loads leave many small segments: merge them and delete the replaced files. */
+  /**
+   * Idle flushes and partial loads leave many small segments: merge them and delete the replaced
+   * files. Part of a flush (`flushNow`): no page came in since, so the segments can be saved.
+   */
   private async compactIfNeeded(ready: ReadyHost): Promise<void> {
     if (!ready.dirs || this.segmentRuns(ready) < this._compactAtSegments) return;
     const done = await this.runJob(ready, "compact", 0);
@@ -1316,7 +1332,7 @@ export class OpfsWorkerHost {
 
   /** Delete the files of objects the engine no longer names (after the manifest that drops them). */
   private async removeReplacedObjects(ready: ReadyHost): Promise<void> {
-    if (this.provisional || !ready.dirs) return;
+    if (this.provisional || this.segmentsBehind || !ready.dirs) return;
     const live = new Set(this.storedKeys(ready));
     for (const [key, file] of Array.from(ready.objectsOnDisk)) {
       if (live.has(key)) continue;
@@ -1546,7 +1562,7 @@ export class OpfsWorkerHost {
    */
   private async persistManifest(ready: ReadyHost, force = true): Promise<boolean> {
     const { engine, dirs, persistedPartitionSeqs, syncGroups, objectsOnDisk } = ready;
-    if (this.provisional || !dirs) return false;
+    if (this.provisional || this.segmentsBehind || !dirs) return false;
     const stored = JSON.parse(engine.storedManifestJson!()) as unknown;
     const keys = this.storedKeys(ready);
     const missing = keys.filter((k) => !objectsOnDisk.has(k)).map((k) => [k, engine.exportObject!(k)] as const);

@@ -2338,6 +2338,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [848735545, "(oracle) the same for a row its own tab deleted"],
     [1827718737, "a waiting view lost a row with a pending edit when a rebootstrap cleared the replica"],
     [961741071, "(oracle) a store left a group, which dropped a write into it, and a rebootstrap brought the row back"],
+    [1413005872, "a compaction saved the segments without the rows a page had changed since the last flush, and the host was killed", "with offline edits"],
     [269259, "a partitioned page finished a running eviction, and the tabs kept the rows it removed"],
   ];
   for (const [seed, found, edits] of sliceRegressions) {

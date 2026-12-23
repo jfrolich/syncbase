@@ -10,7 +10,7 @@
  * - Bit-rot inside a persisted `.sbseg` segment (clean wipe of confirmed state while preserving offline pending writes)
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { opToRustJson } from "../src/engine-binding.ts";
 import {
@@ -18,6 +18,7 @@ import {
   OpfsWorkerHost,
   buildSchemaDescriptor,
   decodeRows,
+  encodeRows,
   field,
   model,
   type OpfsDirectoryHandleLike,
@@ -279,6 +280,73 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     expect(await host2.orphansSwept()).toBeGreaterThanOrEqual(1);
     const rows = decodeRows(host2.engine!.exportConfirmedRows!(false));
     expect(rows.map((r) => r.key.id)).toEqual(["n-1"]);
+  });
+
+  test("a host killed after a compaction or eviction keeps the rows that changed since the last flush", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const cases = {
+      compact: (host: OpfsWorkerHost) => host.compactAll(0),
+      evict: (host: OpfsWorkerHost) => host.evictRows([{ model: "Note", id: rid("other") }]),
+    };
+    for (const [name, job] of Object.entries(cases)) {
+      const opfs = createSyncAccessOpfs();
+      const open = async () => {
+        const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => opfs.root, idleFlushMs: 0 });
+        return { host, headSeq: (await host.init(SCHEMA_JSON, name)).headSeq };
+      };
+      const { host } = await open();
+      for (const [i, id] of ["edited", "leaves", "other", "stays"].entries()) {
+        await host.applyServerBatch(makeBatch(i + 1, rid(id), id));
+        await host.flushL0();
+      }
+      // A page that evicts one row and patches another.
+      const page = JSON.parse(makeBatch(5, rid("edited"), "edited again"));
+      page.events[0].op = opToRustJson({ op: "patch", model: "Note", id: rid("edited"), fields: { title: "edited again" } });
+      await host.applySyncPage((engine) => {
+        engine.applyServerBatch(JSON.stringify({ ...page, evictedKeys: [{ model: "Note", id: rid("leaves"), seq: 5 }] }));
+      });
+      await job(host);
+
+      const reopened = await open();
+      const row = decodeRows(reopened.host.engine!.exportConfirmedRows!(false)).find((r) => r.key.id === rid("edited"))?.row;
+      // Whole, and as new as the saved cursor.
+      expect({ name, body: row?.fields.body?.value }).toEqual({ name, body: "body-1" });
+      expect([row!.updatedSeq, reopened.headSeq]).toEqual([5, 5]);
+    }
+  });
+
+  test("a host killed after a flush keeps a row that a clashing one replaced while the flush ran", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const open = async (root: OpfsDirectoryHandleLike, onStep = () => {}) => {
+        const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => root, idleFlushMs: 0, scheduleStep: async (step) => { onStep(); step(); } });
+        await host.init(SCHEMA_JSON, "clash");
+        return host;
+      };
+      const from = (partitionId: string, seq: number, id: string) => {
+        const batch = JSON.parse(makeBatch(seq, id, partitionId));
+        return JSON.stringify({ ...batch, partitionId, events: [{ ...batch.events[0], partitionId }] });
+      };
+      const rows = (host: OpfsWorkerHost) => decodeRows(host.engine!.exportConfirmedRows!(false));
+      const other = await open(createSyncAccessOpfs().root);
+      await other.applyServerBatch(from("a", 1, rid("x")));
+      const replacing = encodeRows(rows(other));
+
+      const { root } = createSyncAccessOpfs();
+      let during: (() => void) | null = null;
+      const host = await open(root, () => { const run = during; during = null; run?.(); });
+      await host.applyServerBatch(from("b", 1, rid("x")));
+      await host.flushL0();
+      await host.applyServerBatch(from("b", 2, rid("y")));
+      during = () => void host.hydrateRows(replacing);
+      await host.flushL0();
+
+      const saved = rows(await open(root)).map(({ key, row }) => [key.id, row.partition]).sort();
+      expect(saved).toEqual([[rid("x"), "a"], [rid("y"), "b"]]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("a host opens on full storage, and a saved write it drops is reported once the file is saved without it", async () => {
