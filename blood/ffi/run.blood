@@ -1,0 +1,34 @@
+/// The inner export, which does the work of every call. Its outcome is in `out`: the status
+/// code, a number, and a buffer as capacity, length and address. A trap leaves `out` as it was.
+namespace syncbase.ffi
+
+/// Stands in until an engine's own commands and stores take over, as `provide` wants.
+layer NoCommands: syncbase.core.CommandHost {
+    fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
+    fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> { .Err(.Corrupt) }
+}
+
+@export("sbffi_run")
+pub fn run(op: u32, this: u64, n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8], mut out: [u64]) {
+    provide { std.Unsafe } { provide { C, State, Host, std.sys.Random.Live, std.sys.SystemFs, App.Foreign, NoCommands, syncbase.core.BlockHost.None, syncbase.core.CrdtHost.Yjs, syncbase.core.ObjectStore.Memory(0), syncbase.core.WalStore.Memory(0) } {
+        let result = try serve(op, this, Given { n, a, b, c, d, e })
+        match move result {
+            .Ok(x) => {
+                x.send(mut out)
+                out[0] = 0
+            }
+            .Err(e) => {
+                let (code, bytes) = e.encode()
+                send_buffer(mut out, [], bytes)
+                out[0] = code
+            }
+        }
+    } }
+}
+
+priv fn serve(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Random, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+    if op == OP_DROP_DOC { let _ = std.hot.try_box_drop<syncbase.yjs.YrsDocument>(this); return .Nothing }
+    if op == OP_DROP_ENGINE { drop_engine(this); return .Nothing }
+    if op < FIRST_DOC_OP { return stateless(op, x)? }
+    if op < FIRST_ENGINE_OP { on_document(op, this, x)? } else { on_engine(op, this, x)? }
+}

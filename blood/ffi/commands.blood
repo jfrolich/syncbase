@@ -1,0 +1,152 @@
+/// The app's commands. The server runs the app's JS for every command and sends what it
+/// expanded to, so a client's run only predicts the result.
+namespace syncbase.ffi
+
+pub enum AppCommand {
+    /// The app's handler runs the command of this name.
+    Foreign(str, u64),
+    Declarative(syncbase.core.CommandOpIR),
+    /// The server alone runs it: it is queued and changes nothing here.
+    Queued,
+}
+
+/// The commands to register, by name: those that `handled` names if there is a handler, and
+/// the lockfile's others.
+fn app_commands(lock: Option<[u8]>, handled: Vec<str>, handler: Option<u64>) -> Vec<(str, AppCommand)> fails { Failure } {
+    let out: Vec<(str, AppCommand)> = []
+    if handler is .Some(h) { for name in handled { out.push((name.clone(), .Foreign(name.clone(), h))) } }
+    let .Some(data) = lock else { return out }
+    if text(data)?.trim().is_empty() { return out }
+    let .Array(items) = parse(data)? else { fail misshapen() }
+    for c in items {
+        let name = c.string_field("name") catch { _ => fail misshapen() }
+        let op = syncbase.core.CommandOpIR.parse(c.get("op")) catch { _ => fail misshapen() }
+        if handler.is_some() && handled.contains(name) { continue }
+        out.push((name, if op.kind == .ServerOnly { .Queued } else { .Declarative(op) }))
+    }
+    out
+}
+
+/// The app's handler, called with a row (if there is one) and a payload in JSON.
+service App { fn apply(handler: u64, name: str, key: syncbase.core.RowKey, row: Option<str>, payload: [u8]) -> Result<Vec<u8>, Failure>; }
+
+layer App.Foreign: App needs { C, State, Host, std.Unsafe } {
+    fn apply(handler: u64, name: str, key: syncbase.core.RowKey, row: Option<str>, payload: [u8]) -> Result<Vec<u8>, Failure> { try call_handler(handler, name, key, row, payload) }
+}
+
+/// Runs the engine's commands by their places in `commands`. The core's errors carry no text,
+/// so why one failed is left in `note`.
+layer AppCommands(commands: view Vec<(str, AppCommand)>, note: u64): syncbase.core.CommandHost needs { App } {
+    fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
+    fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> {
+        // Where Rust panics it leaves the engine at once: call the app no more.
+        if std.hot.with_box<Note, bool>(note, { n => n.command is .Some(.Panic(_)) }) { return .Err(.Corrupt) }
+        let result = try run_command(commands[handler.to_u64()].1, key, current, payload)
+        match move result {
+            .Ok(ops) => {
+                // An op may be a batch with commands, of which the core will say only that it failed.
+                for op in ops {
+                    if stray_command(op, commands) is .Some(name) { std.hot.with_box_mut<Note, ()>(note, { mut n => n.stray = .Some(.Engine("unknown command: $name")) }) }
+                }
+                .Ok(move ops)
+            }
+            .Err(e) => {
+                std.hot.with_box_mut<Note, ()>(note, { mut n => n.command = .Some(e.clone()) })
+                .Err(.Corrupt)
+            }
+        }
+    }
+}
+
+/// The first command in `op` that is not registered.
+priv fn stray_command(op: syncbase.core.MutationOp, known: Vec<(str, AppCommand)>) -> Option<str> {
+    match op.action {
+        .Command(name, _) => if known.any({ c => c.0 == name }) { .None } else { .Some(name.clone()) }
+        .Batch(ops) => {
+            for x in ops { if stray_command(x, known) is .Some(name) { return .Some(name) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Why the command on `key` failed.
+priv fn refused(key: syncbase.core.RowKey, why: str) -> Failure { .Engine("validation error: command on ${key.model}/${key.id}: $why") }
+
+priv fn run_command(c: AppCommand, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Vec<syncbase.core.MutationOp> needs { App } fails { Failure } {
+    let w = std.json.Writer.new()
+    match c {
+        .Queued => return []
+        .Declarative(op) => {
+            put_plain(mut w, payload) catch { e => fail refused(key, e.message()) }
+            let input = parse(w.finish_bytes()) catch { e => fail refused(key, e.message()) }
+            let row: syncbase.core.Json = .Missing
+            if current is .Some(r) && r.visible() {
+                let f = std.json.Writer.new()
+                put_scalars(mut f, r) catch { e => fail refused(key, e.message()) }
+                row = parse(f.finish_bytes())?
+            }
+            let patch = syncbase.core.eval_declarative_command(op, row, input) catch { _ => fail increment_refusal() }
+            let .Some(fields) = patch else { return [] }
+            let id: syncbase.core.Json = .String(key.id.clone())
+            let ops: syncbase.core.Json = .Object([("op", .String("patch")), ("model", .String(key.model.clone())), ("id", move id), ("fields", move fields)])
+            [engine_op(key, ops)?]
+        }
+        .Foreign(name, handler) => {
+            let row: Option<str> = .None
+            if current is .Some(r) && r.visible() { row = .Some(app_row(key, r) catch { e => fail refused(key, e.message()) }) }
+            put_plain(mut w, payload) catch { e => fail refused(key, e.message()) }
+            let answer = match App.apply(handler, name, key, row, w.finish_bytes()) { .Ok(b) => b, .Err(e) => fail e }
+            let j = syncbase.core.Json.parse(answer) catch { _ => fail refused(key, json_refusal(answer) ?? "JSON of the wrong shape") }
+            if member(j, "error") is .Some(why) {
+                if text_of(.Some(why)) is .Some(s) { fail refused(key, s) }
+                fail refused(key, json_text(why))
+            }
+            let .Some(ops) = list_of(member(j, "ops")) else { fail refused(key, "handler returned neither ops nor error") }
+            let out: Vec<syncbase.core.MutationOp> = []
+            for x in ops { out.push(engine_op(key, x)?) }
+            for op in out {
+                if op.action is .Command(inner, _) { fail .Engine("validation error: command '$name' returned nested command '$inner'") }
+            }
+            out
+        }
+    }
+}
+
+/// A client's op as the engine's.
+priv fn engine_op(key: syncbase.core.RowKey, x: view syncbase.core.Json) -> syncbase.core.MutationOp fails { Failure } {
+    let text = op_from_client(x) catch { e => fail refused(key, e.message()) }
+    let j = parse(text)?
+    syncbase.core.MutationOp.parse(j) catch { _ => fail refused(key, "JSON of the wrong shape") }
+}
+
+/// Call the app. It owns the buffers it is given, and the answer is ours to free.
+priv fn call_handler(handler: u64, name: str, key: syncbase.core.RowKey, row: Option<str>, payload: [u8]) -> Vec<u8> needs { C, State, Host, std.Unsafe } fails { Failure } {
+    let table = std.ffi.Ptr.from_raw<HandlerTable>(State.handlers()).read()
+    let cell = C.malloc(std.ffi.CSize.from_u64(56))
+    assert !cell.is_null()
+    let out = std.ffi.MutPtr.from_raw<RustBuffer>(cell.raw())
+    let status = std.ffi.MutPtr.from_raw<RustCallStatus>(cell.raw() + 24)
+    out.write(no_buffer())
+    status.write(RustCallStatus { code: 0, error: no_buffer() })
+    let current: [u64; 5] = [0, 0, 0, 0, 0]
+    Answer.MaybeText(row.clone()).send(mut current)
+    State.handler_scope(1)
+    Host.apply(table.apply, handler, buffer(name), buffer(key.model), buffer(key.id), RustBuffer { capacity: current[2], len: current[3], data: std.ffi.MutPtr.from_raw<u8>(current[4]) }, buffer(payload), out, status)
+    State.handler_scope(0)
+    let (answer, end) = (out.read(), status.read())
+    C.free(cell)
+    if end.code == 0 { return taken(answer) }
+    let why = taken(end.error)
+    if end.code == 1 { fail .Panic("Callback interface method returned unexpected error") }
+    let reason = ""
+    syncbase.core.push_debug(mut reason, text(why)?)
+    fail .Panic("Callback interface failure: UnexpectedUniFFICallbackError(reason: $reason)")
+}
+
+priv fn taken(b: RustBuffer) -> Vec<u8> needs { C, State } {
+    let bytes: Vec<u8> = Vec.filled(b.len, 0)
+    if b.len > 0 { State.copy_out(mut bytes[..], b.data) }
+    free_buffer(b)
+    bytes
+}

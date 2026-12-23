@@ -1,0 +1,143 @@
+/// The core's errors say little: they have no text and no names. What goes wrong below it, in
+/// the app's commands and in the files, leaves its reason here for the call that fails of it.
+namespace syncbase.ffi
+
+struct Note {
+    command: Option<Failure> = .None
+    /// Why a command that a command answered cannot be run.
+    stray: Option<Failure> = .None
+    /// The last file that could not be used, and why.
+    io: Option<std.sys.IoKind> = .None
+    at: str = ""
+    /// The last object that was not there. That may be as it should.
+    missing: Option<str> = .None
+    damage: str = ""
+    /// The last file opened: reads and writes only know its descriptor.
+    file: str = ""
+}
+
+priv const NOTE_KEY: std.hot.BoxKey<Note> = std.hot.box_key<Note>()
+
+fn new_note() -> u64 fails { Failure } {
+    let .Ok(raw) = std.hot.try_box_new_shared_with_key<Note>(Note {}, NOTE_KEY) else { fail Failure.Panic("no room for another object") }
+    raw
+}
+
+// Every call does these two, so they use the key: `with_box` hashes the type each time.
+fn clear_note(note: u64) {
+    match move std.hot.try_box_lease<Note>(note, NOTE_KEY) {
+        .Claimed(pair) => {
+            let (lease, _) = move pair
+            std.hot.box_restore(move lease, Note {})
+        }
+        .Busy | .Invalid => {}
+    }
+}
+
+/// Why the host is to be told of a panic, if it is.
+fn panic_in(note: u64) -> Option<Failure> {
+    match move std.hot.try_box_lease<Note>(note, NOTE_KEY) {
+        .Claimed(pair) => {
+            let (lease, n) = move pair
+            let why: Option<Failure> = if n.command is .Some(.Panic(_)) { n.command.clone() } else { .None }
+            std.hot.box_restore(move lease, move n)
+            why
+        }
+        .Busy | .Invalid => .Some(.Panic("the note of an engine is not in its place"))
+    }
+}
+
+/// Why a call failed: what was left here, or `other`, which the caller found out.
+fn Note.failure(n: Note, other: Option<Failure>) -> Failure {
+    if n.io is .Some(kind) { return .Engine("storage error: ${n.at}: ${os_text(kind)}") }
+    if !n.damage.is_empty() { return .Engine(n.damage.clone()) }
+    if n.command is .Some(f) { return f.clone() }
+    if other is .Some(f) { return f.clone() }
+    if n.stray is .Some(f) { return f.clone() }
+    if n.missing is .Some(key) { return .Engine("object not found: $key") }
+    .Engine("corrupt segment: stored data cannot be read")
+}
+
+/// As Rust shows an `io::Error`.
+priv fn os_text(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+        .UnexpectedEof => return "failed to fill whole buffer"
+    }
+    "${kind.message()} (os error $code)"
+}
+
+/// Remember that `path` failed. A file that is replaced is written beside it, as `path%t..`.
+priv fn leave(note: u64, e: std.sys.IoError, path: str) -> std.sys.IoError {
+    std.hot.with_box_mut<Note, ()>(note, { mut n =>
+        let at = if path.is_empty() { n.file.clone() } else { path.clone() }
+        if (try at.rfind("%t")) is .Ok(i) { at = at[..i].clone() }
+        if e.kind is .NotFound { n.missing = .Some(at) } else {
+            n.at = at
+            n.io = .Some(e.kind)
+        }
+    })
+    e.clone()
+}
+
+/// The same where it may be that there is no such file.
+priv fn leave_present(note: u64, e: std.sys.IoError, path: str) -> std.sys.IoError { if e.kind is .NotFound { e.clone() } else { leave(note, e, path) } }
+
+/// The files, with every failure noted.
+layer NotedFs(note: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path) catch { e => fail leave_present(note, e, path) } }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(dir) catch { e => fail leave(note, e, dir) } }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path) catch { e => fail leave_present(note, e, path) } }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to) catch { e => fail leave(note, e, to) } }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path) catch { e => fail leave_present(note, e, path) } }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(path) catch { e => {
+            // A file stands where a directory above is wanted.
+            if e.kind is .Exists && !(std.sys.Fs.exists(path) ?? true) { fail leave(note, std.sys.IoError { kind: .NotDir, path: e.path.clone() }, path) }
+            fail leave(note, e, path)
+        } }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.hot.with_box_mut<Note, ()>(note, { mut n => n.file = path.clone() })
+        std.sys.Fs.open(path, how) catch { e => fail leave(note, e, path) }
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes) catch { e => fail leave(note, e, "") } }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how) catch { e => fail leave(note, e, "") } }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how) catch { e => fail leave(note, e, "") } }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd) catch { e => fail leave(note, e, "") } }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into) catch { e => fail leave(note, e, "") } }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len) catch { e => fail leave(note, e, "") } }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path) catch { e => fail leave(note, e, e.path) } }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir) catch { e => fail leave(note, e, e.path) } }
+    ..
+}
+
+/// Name the object of a failed read by its key.
+priv fn blame(note: u64, e: syncbase.core.ObjectError, key: str) -> syncbase.core.ObjectError {
+    std.hot.with_box_mut<Note, ()>(note, { mut n =>
+        match e {
+            .NotFound => { n.missing = .Some(key.clone()) }
+            .Range => { n.damage = "corrupt segment: range out of bounds for '$key'" }
+            _ => { n.at = key.clone() }
+        }
+    })
+    e
+}
+
+layer NotedObjects(note: u64): syncbase.core.ObjectStore needs { syncbase.core.ObjectStore } {
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } { syncbase.core.ObjectStore.get(key) catch { e => fail blame(note, e, key) } }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } { syncbase.core.ObjectStore.get_range(key, offset, len) catch { e => fail blame(note, e, key) } }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } { syncbase.core.ObjectStore.size(key) catch { e => fail blame(note, e, key) } }
+    fn delete(key: str) fails { syncbase.core.ObjectError } { syncbase.core.ObjectStore.delete(key) catch { e => fail blame(note, e, key) } }
+    ..
+}
