@@ -63,6 +63,9 @@ function withoutNaN(bytes: Uint8Array) {
   return bytes;
 }
 
+/** `q` without what only one engine reads: Rust takes an array for a struct, and on wasm32 no limit or offset above 32 bits. */
+const readAlike = (q: string) => q.replace('"sort":[["a"]]', '"sort":[]').replace(/"(limit|offset)":(4294967296|18446744073709551615)/, '"$1":4294967295');
+
 type Live = NonNullable<ReturnType<Engine["instance"]>>;
 const put = (id: string, fields: object) => ({ op: "put", model: "m", id, fields });
 function connected(e: Engine): Live { e.objects.clear(); const x = e.instance(SCHEMA)!; x.step(30, new W().u32(1).done()); return x; }
@@ -199,7 +202,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
         const q = { subId: sub(), mode, spec: spec(r, ids, mode, cursors.at(-1)), ...(mode === "get" ? { ids: ids.filter(() => r.int(3) === 0) } : {}), ...(r.int(4) === 0 ? { confirmed: true } : {}),
           ...(r.int(4) === 0 ? { overlay: r.pick(overlays) } : {}), ...(r.int(5) === 0 ? { syncFilter: { syncGroups: ["g"], subscriptions: [] } } : {}) };
         const bad = r.int(12) === 0;
-        const answer = run(bad ? "subscribe~" : "subscribe", 32, new W().u32(t).str(bad ? misshapen(q, r).replace('"sort":[["a"]]', '"sort":[]') : json(q)) /* Rust reads an array as a struct */);
+        const answer = run(bad ? "subscribe~" : "subscribe", 32, new W().u32(t).str(bad ? readAlike(misshapen(q, r)) : json(q)));
         if (!bad && answer instanceof Uint8Array) subs.set(`${t}/${q.subId}`, q);
         break;
       }
