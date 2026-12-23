@@ -1,0 +1,195 @@
+namespace syncbase.server
+
+// Space indices never change. This lock covers the engine, both cache sets,
+// durable history and pending identities. No network or sync wait under it.
+linear struct Registry { spaces: Vec<Space> = [], root: str, opts: Options }
+linear struct Ticket { commit: Commit, reply: std.sync.Sink<Answer> }
+linear struct Group { index: u64, replies: Vec<std.sync.Sink<Answer>>, applied: Applied, path: Option<str> }
+linear struct Runtime {
+    state: std.sync.Mutex<Registry>
+    writes: std.sync.Channel<Ticket> = std.sync.Channel.new<Ticket>(1024)
+    syncs: std.sync.Channel<Group> = std.sync.Channel.new<Group>(64)
+    jobs: std.sync.Channel<u64> = std.sync.Channel.new<u64>(0)
+    live: std.sync.Channel<Published> = std.sync.Channel.new<Published>(0)
+}
+fn Runtime.new(root: str, opts: Options) -> Runtime from {} {
+    Runtime { state: std.sync.Mutex.new(Registry { root: root.clone(), opts: opts.clone() }) }
+}
+fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
+    match rt { Runtime { state, writes, syncs, jobs, live } => {
+        for ticket in move writes.into_vec() { match ticket { Ticket { reply, .. } => reply.release() } }
+        for group in move syncs.into_vec() { match group { Group { replies, .. } => for sink in move replies { sink.release() } } }
+        jobs.release(); live.release()
+        match state.into_inner() { Registry { spaces, .. } => for s in move spaces { s.close() } }
+    } }
+}
+priv fn index(mut db: Registry, id: str) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..db.spaces.len() { if db.spaces[i].id == id { return .Some(i) } }
+    let .Ok(s) = try Space.open(db.root,id,db.opts) else { return .None }
+    db.spaces.push(move s)
+    .Some(db.spaces.len()-1)
+}
+priv fn error_answer() -> Answer { Answer { status: 500, value: .Object([("error",.String("storage error"))]) } }
+priv fn respond_all(move replies: Vec<std.sync.Sink<Answer>>, answers: Vec<Batch>, ok: bool) {
+    let i: u64 = 0
+    for sink in move replies {
+        let answer = if ok { Answer { value: server_batch(answers[i]) } } else { error_answer() }
+        let _ = sink.send(move answer)
+        sink.release()
+        i += 1
+    }
+}
+priv fn write_group(mut db: Registry, requests: Vec<Commit>) -> Option<(u64,Applied,Option<str>)> needs { std.sys.Fs } {
+    let .Some(i) = index(mut db,requests[0].user.workspace_id) else { return .None }
+    if db.spaces[i].failed { return .None }
+    let applied = provide { syncbase.native_store.FsObjectStore(db.spaces[i].objects.clone()), syncbase.core.BlockHost.None } {
+        let result: Option<Applied> = try db.spaces[i].apply(requests)
+        result
+    }
+    let .Some(group) = move applied else { db.spaces[i].failed = true; return .None }
+    for pair in group.publication.records { db.spaces[i].reserve(pair.0) }
+    db.spaces[i].syncing += 1
+    let path: Option<str> = if group.publication.records.is_empty() { .None } else { db.spaces[i].log.with { mut w => w.sync_path() } }
+    .Some((i,group,path))
+}
+fn writer(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, syncs: std.sync.Channel<Group>, max_mutations: u64) needs { std.sys.Fs } {
+    defer syncs.close()
+    let carry: Vec<Ticket> = []
+    loop {
+        let requests: Vec<Commit> = []
+        let replies: Vec<std.sync.Sink<Answer>> = []
+        let n: u64 = 0
+        loop {
+            let ticket: Option<Ticket> = if !carry.is_empty() { carry.try_pop() }
+                else if requests.is_empty() { let t: Option<Ticket> = try writes.recv(); move t }
+                else { match writes.try_recv() { .Ok(t) => .Some(move t), .Err(_) => .None } }
+            let .Some(t) = move ticket else { break }
+            if !requests.is_empty() && requests[0].user.workspace_id != t.commit.user.workspace_id { carry.push(move t); break }
+            match t { Ticket { commit, reply } => { n += commit.mutations.len(); requests.push(move commit); replies.push(move reply) } }
+            if n >= max_mutations || requests.len() >= 1024 { break }
+        }
+        if requests.is_empty() { respond_all(move replies,[],false); break }
+        let result = state.with { mut db => write_group(mut db,requests) }
+        let .Some((i,applied,path)) = move result else { respond_all(move replies,[],false); continue }
+        match syncs.send(Group { index: i, replies, applied, path }) {
+            .Ok(_) => {}
+            .Err(e) => match e { .Full { item } | .Closed { item } => match item { Group { replies: sinks, .. } => respond_all(move sinks,[],false) } }
+        }
+    }
+    for t in move carry { match t { Ticket { reply, .. } => reply.release() } }
+}
+
+// Rotation syncs the previous file. Jobs cannot trim a workspace while it
+// has outstanding groups, so this handle stays valid until the barrier.
+priv fn barrier(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path,.Read) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.sync(fd,.Ordered)).is_ok()
+}
+fn syncer(state: std.sync.Mutex<Registry>, syncs: std.sync.Channel<Group>, jobs: std.sync.Channel<u64>, live: std.sync.Channel<Published>) needs { std.sys.Fs } {
+    defer jobs.close()
+    while (try syncs.recv()) is .Ok(first) {
+        let groups: Vec<Group> = []
+        groups.push(move first)
+        for _ in 0..syncs.len() { if syncs.try_recv() is .Ok(next) { groups.push(move next) } }
+        let synced = std.BTreeMap.new<str,bool>()
+        for g in groups { if g.path is .Some(p) && !synced.contains(p) { synced.insert(p.clone(),barrier(p)) } }
+        for g in move groups {
+            match g { Group { index: i, replies, applied, path } => {
+                let good = if path is .Some(p) { synced.get_cloned(p) ?? false } else { true }
+                let ok = state.with { mut db =>
+                    db.spaces[i].syncing -= 1
+                    if !good { db.spaces[i].failed = true }
+                    if !db.spaces[i].failed { for pair in applied.publication.records { db.spaces[i].remember(pair.0,db.opts.delta_retain) } }
+                    !db.spaces[i].failed
+                }
+                if ok && !applied.publication.records.is_empty() {
+                    let _ = live.send(applied.publication.clone())
+                    let _ = jobs.send(i)
+                }
+                respond_all(move replies,applied.answers,ok)
+            } }
+        }
+    }
+}
+fn job_thread(state: std.sync.Mutex<Registry>, jobs: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(i) {
+        loop {
+            let active = state.with { mut db =>
+                if db.spaces[i].failed || db.spaces[i].syncing > 0 { return false }
+                let result: Option<bool> = try db.spaces[i].step(db.opts,false)
+                if result is .None { db.spaces[i].failed = true }
+                result ?? false
+            }
+            if !active { break }
+        }
+    }
+}
+
+priv fn submit(writes: std.sync.Channel<Ticket>, user: User, mutations: Vec<Mutation>) -> Answer {
+    let channel = std.sync.Channel.new<Answer>(1)
+    defer channel.release()
+    let ticket = Ticket { commit: Commit { user: user.clone(), mutations: mutations.clone() }, reply: channel.sink() }
+    match writes.send(move ticket) {
+        .Ok(_) => channel.recv() ?? error_answer()
+        .Err(e) => match e { .Full { item } | .Closed { item } => match item { Ticket { reply, .. } => { reply.release(); error_answer() } } }
+    }
+}
+priv fn read_call(mut db: Registry, user: User, call: Call) -> Answer needs { std.sys.Fs } {
+    let .Some(i) = index(mut db,user.workspace_id) else { return error_answer() }
+    if db.spaces[i].failed { return error_answer() }
+    let value: syncbase.core.WireValue = match call {
+        .Delta(after,limit) => {
+            let .Ok(batch) = try db.spaces[i].delta(after,user.sync_groups,limit) else { return error_answer() }
+            server_batch(batch)
+        }
+        .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(db.spaces[i].objects.clone()), syncbase.core.BlockHost.None } {
+            let result: Option<syncbase.core.WireValue> = try db.spaces[i].bootstrap(models,user.sync_groups,db.opts.schema_version)
+            let .Some(v) = move result else { return error_answer() }
+            v
+        }
+        _ => return Answer { status: 501, value: .Object([("error",.String("query executor unavailable"))]) }
+    }
+    Answer { value }
+}
+fn command_all(state: std.sync.Mutex<Registry>, name: str, workspace: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let indices = state.with { mut db =>
+        let list: Vec<u64> = []
+        if workspace is .Some(id) { if index(mut db,id) is .Some(i) { list.push(i) } }
+        else { for i in 0..db.spaces.len() { list.push(i) } }
+        list
+    }
+    if workspace.is_some() && indices.is_empty() { return "error: storage error" }
+    if name == "describe" {
+        if indices.is_empty() { return "workspace not loaded" }
+        return state.with { mut db =>
+            let descriptions: Vec<str> = []
+            for i in indices { descriptions.push(db.spaces[i].describe()) }
+            std.text.join(descriptions,"; ")
+        }
+    }
+    if name != "flush" && name != "settle" { return "unknown command" }
+    for i in indices {
+        loop {
+            let active: Option<bool> = state.with { mut db =>
+                if db.spaces[i].failed { return .None }
+                if db.spaces[i].syncing > 0 { return .Some(true) }
+                let ok: Option<bool> = try db.spaces[i].step(db.opts,name == "flush")
+                ok
+            }
+            let .Some(more) = active else { return "error: storage error" }
+            if !more { break }
+        }
+    }
+    "ok"
+}
+layer Native(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, live: std.sync.Channel<Published>): Workspace needs { std.sys.Fs, std.sys.Clock } {
+    fn command(name: str, workspace: Option<str>) -> str { command_all(state,name,workspace) }
+    fn request(user: User, call: Call) -> Answer {
+        if call is .Commit(mutations) { return submit(writes,user,mutations) }
+        state.with { mut db => read_call(mut db,user,call) }
+    }
+    fn next_publication() -> Option<Published> {
+        match live.try_recv() { .Ok(p) => .Some(move p), .Err(_) => .None }
+    }
+}

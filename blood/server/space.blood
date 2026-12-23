@@ -7,6 +7,8 @@ linear struct Space {
     engine: syncbase.core.SyncbaseEngine
     reads: syncbase.core.ReadCaches
     head: u64
+    failed: bool = false
+    syncing: u64 = 0
     covered: u64
     recent: std.BTreeMap<u64,History> = std.BTreeMap.new<u64,History>()
     ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
@@ -14,7 +16,7 @@ linear struct Space {
     next: u64 = 0
 }
 
-fn Space.remember(mut s: Space, h: History, retain: u64) {
+fn Space.reserve(mut s: Space, h: History) {
     for id in h.event.confirmed_client_ids() {
         if s.ids.contains(id) { continue }
         s.ids.insert(id.clone())
@@ -22,6 +24,8 @@ fn Space.remember(mut s: Space, h: History, retain: u64) {
         s.next += 1
         if s.order.len() > 1048576 && s.order.pop_first() is .Some(old) { let _ = s.ids.remove(old.1) }
     }
+}
+fn Space.remember(mut s: Space, h: History, retain: u64) {
     s.head = std.num.max(s.head,h.event.seq)
     s.recent.insert(h.event.seq,h.clone())
     if s.recent.len() > retain && s.recent.pop_first() is .Some(old) { s.covered = old.0 }
@@ -48,7 +52,7 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     let head = engine.head_seq()
     let covered = if events.is_empty() { head } else { events[0].event.seq-1 }
     let s = Space { id: id.clone(), objects, log, engine, reads: syncbase.core.ReadCaches.new(opts.cache_bytes), head, covered }
-    for h in events { s.remember(h,opts.delta_retain) }
+    for h in events { s.reserve(h); s.remember(h,opts.delta_retain) }
     move s
 }
 fn Space.close(move s: Space) needs { std.sys.Fs } {

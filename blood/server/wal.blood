@@ -38,6 +38,10 @@ pub fn ServerWal.close(move log: ServerWal) needs { std.sys.Fs } {
 pub fn ServerWal.sync(log: ServerWal) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     if log.fsync && log.current is .Some(fd) { std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage } }
 }
+fn ServerWal.sync_path(log: ServerWal) -> Option<str> {
+    if log.fsync && log.current.is_some() { return .Some(log.files[log.files.len()-1].1.clone()) }
+    .None
+}
 pub fn ServerWal.first_seq(log: ServerWal) -> Option<u64> {
     if log.files.len() == 0 { return .None }
     .Some(log.files[0].0)
