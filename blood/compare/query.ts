@@ -169,8 +169,9 @@ class Files {
     return new In(x);
   }
   id() { const n = this.r.int(this.ids); return this.ids > 100 ? `r${n}` : ["", "a", "a\0", "b", "é", "\u{1F600}", "\uFFFD"][n] ?? `r${n}`; }
-  /** A write to a row, over `old`. */
-  change(old: Row | undefined, seq: number): Row {
+  /** A write to a row, over `old` and newer: of two versions as new it is not the later that counts. */
+  change(old: Row | undefined, at: number): Row {
+    const seq = Math.max(at, (old?.seq ?? 0) + 1);
     const r = this.r, fields = Object.fromEntries(NAMES.filter(() => r.next() < (old ? 0.5 : 0.85)).map((f) => [f, r.next() < 0.08 ? null : VALUES[f]!(r)]));
     const deleted = r.next() < 0.12, incomplete = !deleted && r.next() < 0.03;
     return { seq, deleted, incomplete, crdt: old?.crdt ?? (r.next() < 0.1 ? seq : undefined), groups: r.next() < 0.3 ? [] : ["g1", "g2", "g\x1f"].filter(() => r.next() < 0.5), fields: { ...old?.fields, ...fields } };
