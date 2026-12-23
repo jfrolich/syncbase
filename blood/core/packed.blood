@@ -2,12 +2,13 @@ namespace syncbase.core
 
 // Validated canonical RowState. Only joins and noncanonical input require
 // materializing the field tree. Visibility depends solely on the header.
-pub struct Packed { bytes: Vec<u8>, visible: bool }
+// `crdts` tells whether a field holds a CRDT, which compaction has to fold.
+pub struct Packed { bytes: Vec<u8>, visible: bool, crdts: bool }
 
 pub fn Packed.encode(row: RowState) -> Packed {
     let w = std.bytes.Bytes.new()
     row.encode(mut w)
-    Packed { bytes: w.into_vec(), visible: row.visible() }
+    Packed { bytes: w.into_vec(), visible: row.visible(), crdts: row.fields.any { f => f.scalar.is_empty() } }
 }
 
 pub fn Packed.decode(p: Packed) -> RowState fails { Error } {
@@ -20,7 +21,7 @@ priv fn Input.skip_text(mut r: Input) fails { Error } {
     std.bytes.validate_utf8(b) catch { std.Malformed { .. } => fail .Corrupt }
 }
 
-priv fn Input.ordered_names(mut r: Input, fields: bool) -> bool fails { Error } {
+priv fn Input.ordered_names(mut r: Input, fields: bool, mut crdts: bool) -> bool fails { Error } {
     let n = r.count(if fields { 14 } else { 4 })?
     let canonical = true
     let prev: u64 = 0
@@ -34,6 +35,7 @@ priv fn Input.ordered_names(mut r: Input, fields: bool) -> bool fails { Error } 
         if fields {
             let _ = r.take(8)?
             if r.flag()? {
+                crdts = true
                 let _ = r.take(8)?
                 let _ = r.blob()?
                 let count = r.count(12)?
@@ -57,12 +59,21 @@ pub fn Input.packed(mut r: Input) -> Packed fails { Error } {
     if (flags & 4) != 0 { r.skip_text()? }
     let recreated = r.long()?
     let _ = r.take(8)?
-    let groups = r.ordered_names(false)?
-    let fields = r.ordered_names(true)?
+    let crdts = false
+    let groups = r.ordered_names(false, mut crdts)?
+    let fields = r.ordered_names(true, mut crdts)?
     let data = r.data[start..r.pos]
     if !groups || !fields {
         let full = Input { data }
         return Packed.encode(full.row()?)
     }
-    Packed { bytes: copy_bytes(data), visible: (flags & 2) == 0 && (!deleted || at < recreated) }
+    Packed { bytes: copy_bytes(data), visible: (flags & 2) == 0 && (!deleted || at < recreated), crdts }
 }
+
+/// When the row was deleted, if it is not visible and says so.
+pub fn Packed.deleted_at(p: Packed) -> Option<u64> {
+    if p.visible || p.bytes[8] & 1 == 0 { return .None }
+    .Some(std.bytes.load_u64_le(p.bytes, 9))
+}
+
+pub fn Packed.updated(p: Packed) -> u64 { std.bytes.load_u64_le(p.bytes, 0) }

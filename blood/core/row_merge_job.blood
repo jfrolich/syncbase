@@ -1,0 +1,426 @@
+/// A merge of segments that reads nothing itself: each step answers the byte ranges it needs
+/// next, or a finished segment, so a host with asynchronous storage can drive it.
+///
+/// In memory are, for each input chain, the footer of its current file, one window of stored
+/// blocks and one decoded block, and the segment being written. After an `Output` the writer
+/// is empty and every key up to that segment's last one is done: a new job with `resume_after`
+/// set to that key goes on from there, without reading the files and blocks before it.
+namespace syncbase.core
+
+/// Largest read-ahead window of a chain.
+pub const ROW_MERGE_READ_AHEAD_BYTES: u64 = 262_144
+/// Most sync groups a manifest lists for one segment.
+pub const ROW_MERGE_MAX_SYNC_GROUPS: u64 = 64
+/// Models of the server's own rows, which have no documents and get segments of their own.
+pub const SYSTEM_MODEL_PREFIX: str = "__sb_"
+/// The model of the rows that name the client events already committed.
+const DEDUP_MODEL: str = "__sb_dedup"
+
+pub fn is_system_model(model: str) -> bool { model.starts_with(SYSTEM_MODEL_PREFIX) }
+
+/// Keys from `first` to `last`.
+pub struct KeyRange { first: RowKey, last: RowKey }
+
+/// A segment to read, as its manifest entry describes it.
+pub struct RowMergeFile {
+    object: str
+    byte_size: u64
+    /// Where its footer lies; without it the job reads the trailer first.
+    footer: Option<FooterLoc> = .None
+    /// Its last key, if known. A resumed job then skips the file without reading it.
+    max_key: Option<RowKey> = .None
+}
+
+pub struct RowMergeSpec {
+    /// Older versions first: the deeper level, then the level above it. Each chain is
+    /// segments with disjoint, ascending keys.
+    inputs: Vec<Vec<RowMergeFile>>
+    /// Of the outputs, which are named `<id_prefix>-0000`, `-0001` and so on. An output is
+    /// cut before the row that could take it past `max_segment_bytes`.
+    options: SegmentOptions = SegmentOptions {}
+    id_prefix: str
+    max_segment_bytes: u64
+    read_ahead_bytes: u64 = ROW_MERGE_READ_AHEAD_BYTES
+    max_sync_groups: u64 = ROW_MERGE_MAX_SYNC_GROUPS
+    /// Drop tombstones up to this sequence number, but for keys in `deeper`: the ranges of
+    /// segments below the output's level, which may hold what they delete.
+    tombstone_watermark: Option<u64> = .None
+    deeper: Vec<KeyRange> = []
+    /// Drop dedup rows of events up to this number, or created before this time.
+    dedup_before_seq: Option<u64> = .None
+    dedup_before_ms: Option<u64> = .None
+    /// Fold the updates of CRDT fields, by the codecs this schema names.
+    fold_crdts: Option<SchemaDescriptor> = .None
+    crdts: CrdtRegistry = CrdtRegistry.new()
+    /// To resume an interrupted merge: the last key of its last output, and the number of
+    /// its outputs.
+    resume_after: Option<RowKey> = .None
+    outputs_before: u64 = 0
+}
+
+/// What a manifest records of an output. Its sync groups include those of tombstones, but
+/// are left out when there are too many or a row is public: readers then expect any group.
+pub struct RowMergeMeta { segment: SegmentMeta, system: bool }
+
+impl ToJson for RowMergeMeta {
+    fn write_json(x: RowMergeMeta, mut w: std.json.Writer) {
+        w.begin_object()
+        put_field(mut w, "id", x.segment.id)
+        put_field(mut w, "level", x.segment.level)
+        put_field(mut w, "minSeq", x.segment.min_seq)
+        put_field(mut w, "maxSeq", x.segment.max_seq)
+        put_field(mut w, "byteSize", x.segment.byte_size)
+        put_field(mut w, "rowCount", x.segment.row_count)
+        put_field(mut w, "syncGroups", x.segment.sync_groups)
+        put_field(mut w, "schemaVersion", x.segment.schema_version)
+        if x.segment.min_key is .Some(k) { put_field(mut w, "minKey", k) }
+        if x.segment.max_key is .Some(k) { put_field(mut w, "maxKey", k) }
+        if x.system {
+            if x.segment.min_key is .Some(k) { put_field(mut w, "dedupMinKey", k) }
+            if x.segment.max_key is .Some(k) { put_field(mut w, "dedupMaxKey", k) }
+        }
+        put_field(mut w, "footer", x.segment.footer)
+        w.end_object()
+    }
+}
+
+/// What a job asked for, and the most bytes of stored blocks it held at once.
+@derive(Copy, Eq)
+pub struct RowMergeIo { rounds: u32 = 0, requests: u64 = 0, bytes: u64 = 0, peak_window_bytes: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct RowMergeStats {
+    rows_in: u64 = 0
+    rows_out: u64 = 0
+    pruned_tombstones: u64 = 0
+    expired_dedups: u64 = 0
+    segments_written: u64 = 0
+}
+
+pub enum RowMergeStep {
+    /// Pass the bytes of every range to the next step, in this order.
+    Need { requests: Vec<BlockRequest> },
+    /// A finished segment: store it, then take the next step.
+    Output { bytes: Vec<u8>, meta: RowMergeMeta },
+    Done { stats: RowMergeStats },
+}
+
+/// What a chain asked for.
+@derive(Copy, Eq)
+priv enum RowWanted { Trailer, Footer(FooterLoc), Window { first: u64, end: u64 } }
+
+@derive(Copy)
+priv struct RowPending { chain: u64, what: RowWanted, offset: u64, len: u64 }
+
+/// How far an input was read.
+priv struct RowChain {
+    files: Vec<RowMergeFile>
+    at: u64 = 0
+    /// Of the current file, if they were read.
+    loc: Option<FooterLoc> = .None
+    footer: Option<SegmentFooter> = .None
+    /// The next block to ask for.
+    next_block: u64 = 0
+    /// Stored blocks, of which `ahead..ahead_end` are not decoded yet.
+    window: Vec<u8> = []
+    window_offset: u64 = 0
+    ahead: u64 = 0
+    ahead_end: u64 = 0
+    /// The rows from `pos` on, and the key of the first of them.
+    current: Block = Block {}
+    pos: u64 = 0
+    head: Option<RowKey> = .None
+}
+
+pub struct RowMergeJob {
+    priv spec: RowMergeSpec
+    priv chains: Vec<RowChain> = []
+    priv pending: Vec<RowPending> = []
+    priv writer: Option<SegmentWriter> = .None
+    /// Sync groups of the rows in `writer`, ascending, and whether one has none.
+    priv groups: Vec<str> = []
+    priv public: bool = false
+    /// The row that did not fit the last output.
+    priv held: Option<MergedRow> = .None
+    priv last: Option<RowKey> = .None
+    /// Outputs so far, those before a resumed job included.
+    outputs: u64
+    stats: RowMergeStats = RowMergeStats {}
+    io: RowMergeIo = RowMergeIo {}
+    priv finished: bool = false
+    priv failed: bool = false
+}
+
+pub fn RowMergeJob.new(move spec: RowMergeSpec) -> RowMergeJob {
+    let job = RowMergeJob { outputs: spec.outputs_before, spec }
+    for files in job.spec.inputs {
+        let c = RowChain { files: files.clone() }
+        c.skip_files(job.spec.resume_after)
+        job.chains.push(c)
+    }
+    job
+}
+
+/// Move past files whose last key is known to be done.
+priv fn RowChain.skip_files(mut c: RowChain, resume_after: Option<RowKey>) {
+    let .Some(done) = resume_after else { return }
+    while c.at < c.files.len() {
+        let .Some(max) = c.files[c.at].max_key else { return }
+        if max > done { return }
+        c.at += 1
+    }
+}
+
+/// Go on with the bytes of the ranges that the last step asked for, in the same order. The
+/// job keeps them until their blocks are decoded. Any failure is final.
+pub fn RowMergeJob.step(mut j: RowMergeJob, move supplied: Vec<Vec<u8>>) -> RowMergeStep needs { BlockHost, CrdtHost } fails { Error, StoreError } {
+    if j.failed { fail StoreError.Invalid }
+    j.failed = true
+    let step = j.advance(supplied)?
+    j.failed = false
+    step
+}
+
+priv fn RowMergeJob.advance(mut j: RowMergeJob, move supplied: Vec<Vec<u8>>) -> RowMergeStep needs { BlockHost, CrdtHost } fails { Error, StoreError } {
+    if supplied.len() != j.pending.len() { fail StoreError.Invalid }
+    for i in 0..supplied.len() { if supplied[i].len() != j.pending[i].len { fail StoreError.Invalid } }
+    let pending = std.mem.take(mut j.pending)
+    let i: u64 = 0
+    for bytes in move supplied {
+        j.absorb(pending[i], bytes)?
+        i += 1
+    }
+    if std.mem.take(mut j.held) is .Some(r) { j.push(r)? }
+    if j.finished { return .Done(j.stats) }
+    loop {
+        for i in 0..j.chains.len() { j.prepare(i)? }
+        if !j.pending.is_empty() { return j.need() }
+        let first: Option<u64> = .None // the chain with the least key
+        for i in 0..j.chains.len() {
+            let .Some(key) = j.chains[i].head else { continue }
+            let less = if first is .Some(f) && j.chains[f].head is .Some(least) { key < least } else { true }
+            if less { first = .Some(i) }
+        }
+        let .Some(f) = first else {
+            j.finished = true
+            return if j.writer.is_some() { j.cut()? } else { .Done(j.stats) }
+        }
+        let .Some(r) = j.merge_from(f)? else { continue }
+        let full = if j.writer is .Some(w) {
+            is_system_model(w.first_model() ?? "") != is_system_model(r.key.model) || w.size_bound(r.key, r.row)? > j.spec.max_segment_bytes
+        } else { false }
+        if full {
+            j.held = .Some(r)
+            return j.cut()?
+        }
+        j.push(r)?
+    }
+}
+
+/// Take the least key, which chain `f` is at, from every chain, and merge its versions.
+/// `None` when the merge drops the row.
+priv fn RowMergeJob.merge_from(mut j: RowMergeJob, f: u64) -> Option<MergedRow> needs { CrdtHost } fails { Error, StoreError } {
+    let key = std.mem.take(mut j.chains[f].head) ?? RowKey { model: "", id: "" }
+    if j.last is .Some(last) && key <= last { fail StoreError.Invalid }
+    let r = j.chains[f].take()?
+    let (row, doc) = (r.row, r.doc)
+    j.stats.rows_in += 1
+    let merged: Option<RowState> = .None
+    for i in f + 1..j.chains.len() {
+        let same = if j.chains[i].head is .Some(k) { k == key } else { false }
+        if !same { continue }
+        let other = j.chains[i].take()?
+        let full = std.mem.take(mut merged) ?? row.decode()?
+        full.merge_from(other.row.decode()?)?
+        doc = larger(doc, other.doc)
+        merged = .Some(full)
+        j.stats.rows_in += 1
+    }
+    if merged is .Some(full) { row = Packed.encode(full) }
+    j.last = .Some(key.clone())
+    if j.spec.is_expired(key, row)? {
+        j.stats.expired_dedups += 1
+        return .None
+    }
+    if row.deleted_at() is .Some(at) && j.spec.tombstone_watermark is .Some(mark) && at <= mark && !j.spec.deeper.any({ d => d.first <= key && key <= d.last }) {
+        j.stats.pruned_tombstones += 1
+        return .None
+    }
+    if j.spec.fold_crdts is .Some(schema) { row = compact_packed(key, row, schema, j.spec.crdts)? }
+    .Some(MergedRow { key, row, doc })
+}
+
+/// A count or time as the server writes it: an integer, or a float that is one.
+priv fn unsigned_field(row: Packed, name: str) -> Option<u64> fails { Error } {
+    match row.scalar_field(name)? {
+        .Some(.I64(n)) if n >= 0 => .Some(n.to_u64())
+        .Some(.F64(x)) if x.is_finite() && x >= 0.0 => .Some(if x >= 18446744073709551616.0 { std.u64.MAX } else { x.to_u64() })
+        _ => .None
+    }
+}
+
+priv fn RowMergeSpec.is_expired(s: RowMergeSpec, key: RowKey, row: Packed) -> bool fails { Error } {
+    if key.model != DEDUP_MODEL { return false }
+    if s.dedup_before_seq is .Some(most) && (unsigned_field(row, "seq")? ?? row.updated()) <= most { return true }
+    if s.dedup_before_ms is .Some(time) { (unsigned_field(row, "createdAt")? ?? 0) < time } else { false }
+}
+
+priv fn RowMergeJob.push(mut j: RowMergeJob, r: MergedRow) needs { BlockHost } fails { Error, StoreError } {
+    let w = std.mem.take(mut j.writer) ?? SegmentWriter.new(j.output_id(), j.spec.options)
+    w.push(r.key, r.row, r.doc)?
+    j.writer = .Some(w)
+    let groups = groups_at(r.row.bytes)?
+    let n = groups.count(4)?
+    if n == 0 && !is_system_model(r.key.model) { j.public = true }
+    for _ in 0..n {
+        let g = groups.blob()?
+        let (at, found) = find_group(j.groups, g)
+        if !found {
+            let group = utf8(g)?
+            j.groups.insert(at, group) catch { NotFound { .. } => fail Error.Corrupt }
+        }
+    }
+    j.stats.rows_out += 1
+}
+
+priv fn RowMergeJob.output_id(j: RowMergeJob) -> str {
+    let id = "${j.spec.id_prefix}-"
+    id.push_u64_pad_start(j.outputs, 4, std.text.Char('0'))
+    id
+}
+
+/// End the output segment, which holds a row.
+priv fn RowMergeJob.cut(mut j: RowMergeJob) -> RowMergeStep needs { BlockHost } fails { StoreError } {
+    let .Some(w) = std.mem.take(mut j.writer) else { fail .Invalid }
+    let system = is_system_model(w.first_model() ?? "")
+    let file = w.finish()?
+    let groups = std.mem.take(mut j.groups)
+    if j.public || groups.len() > j.spec.max_sync_groups { groups.clear() }
+    j.public = false
+    j.outputs += 1
+    j.stats.segments_written += 1
+    let segment = file.meta
+    segment.sync_groups = groups
+    .Output { bytes: file.bytes, meta: RowMergeMeta { segment, system } }
+}
+
+/// The step that asks for everything in `pending`.
+priv fn RowMergeJob.need(mut j: RowMergeJob) -> RowMergeStep {
+    let requests: Vec<BlockRequest> = []
+    for p in j.pending {
+        requests.push(BlockRequest { object: j.chains[p.chain].files[j.chains[p.chain].at].object.clone(), offset: p.offset, len: p.len })
+        j.io.bytes += p.len
+    }
+    j.io.rounds += 1
+    j.io.requests += requests.len()
+    .Need(requests)
+}
+
+priv fn RowMergeJob.absorb(mut j: RowMergeJob, p: RowPending, move bytes: Vec<u8>) needs { BlockHost } fails { Error, StoreError } {
+    let c = p.chain
+    let at = j.chains[c].at
+    match p.what {
+        .Trailer => { j.chains[c].loc = .Some(segment_footer_loc(bytes, j.chains[c].files[at].byte_size)?) }
+        .Footer(loc) => {
+            let f = SegmentFooter.read(bytes, loc, j.chains[c].files[at].object, j.spec.options.transformer)?
+            f.check_layout(loc.offset)?
+            j.chains[c].next_block = if j.spec.resume_after is .Some(done) { f.blocks.view_of().partition_point { b => b.last <= done } } else { 0 }
+            j.chains[c].footer = .Some(f)
+        }
+        .Window { first, end } => {
+            j.chains[c].window = bytes
+            j.chains[c].window_offset = p.offset
+            j.chains[c].ahead = first
+            j.chains[c].ahead_end = end
+            let held: u64 = 0
+            for x in j.chains { held += x.window.len() }
+            j.io.peak_window_bytes = std.num.max(j.io.peak_window_bytes, held)
+        }
+    }
+}
+
+/// Check that blocks follow each other in the file, up to its footer at `end`: windows are
+/// read and taken apart by their offsets.
+pub fn SegmentFooter.check_layout(f: SegmentFooter, end: u64) fails { Error } {
+    let at: u64 = 8
+    for b in f.blocks {
+        if b.offset < at || b.offset > end || b.size.to_u64() > end - b.offset { fail .Corrupt }
+        at = b.offset + b.size.to_u64()
+    }
+}
+
+/// Give chain `i` a row at its head, or ask for what it has to read first. A chain with
+/// neither is at its end.
+priv fn RowMergeJob.prepare(mut j: RowMergeJob, i: u64) needs { BlockHost } fails { Error, StoreError } {
+    while j.chains[i].head.is_none() {
+        if j.chains[i].pos < j.chains[i].current.rows.len() {
+            j.chains[i].head = .Some(j.chains[i].current.key(j.chains[i].pos)?)
+            return
+        }
+        if j.chains[i].ahead < j.chains[i].ahead_end {
+            j.chains[i].decode_next(j.spec)?
+            continue
+        }
+        let at = j.chains[i].at
+        if at >= j.chains[i].files.len() { return }
+        let blocks: u64 = 0
+        if j.chains[i].footer is .Some(f) { blocks = f.blocks.len() } else {
+            let known: Option<FooterLoc> = if j.chains[i].files[at].footer is .Some(loc) { .Some(loc) } else { j.chains[i].loc }
+            if known is .Some(loc) {
+                j.pending.push(RowPending { chain: i, what: .Footer(loc), offset: loc.offset, len: loc.len.to_u64() })
+                return
+            }
+            let size = j.chains[i].files[at].byte_size
+            if size < TRAILER_BYTES { fail Error.Corrupt }
+            j.pending.push(RowPending { chain: i, what: .Trailer, offset: size - TRAILER_BYTES, len: TRAILER_BYTES })
+            return
+        }
+        if j.chains[i].next_block >= blocks {
+            j.chains[i].footer = .None
+            j.chains[i].loc = .None
+            j.chains[i].next_block = 0
+            j.chains[i].at += 1
+            j.chains[i].skip_files(j.spec.resume_after)
+            continue
+        }
+        j.ask_rows(i)
+        return
+    }
+}
+
+/// Ask for the next blocks of chain `i`: one, and those after it that fit the window.
+priv fn RowMergeJob.ask_rows(mut j: RowMergeJob, i: u64) {
+    let .Some(f) = j.chains[i].footer else { return }
+    let first = j.chains[i].next_block
+    let offset = f.blocks[first].offset
+    let end = first + 1
+    while end < f.blocks.len() && f.blocks[end].offset + f.blocks[end].size.to_u64() - offset <= j.spec.read_ahead_bytes { end += 1 }
+    let len = f.blocks[end - 1].offset + f.blocks[end - 1].size.to_u64() - offset
+    j.pending.push(RowPending { chain: i, what: .Window { first, end }, offset, len })
+    j.chains[i].next_block = end
+}
+
+/// Decode the next block of the window, and free the window after its last.
+priv fn RowChain.decode_next(mut c: RowChain, spec: RowMergeSpec) needs { BlockHost } fails { Error, StoreError } {
+    let .Some(f) = c.footer else { fail Error.Corrupt }
+    let e = f.blocks[c.ahead]
+    let from = e.offset - c.window_offset
+    let b = f.read_block(c.ahead, c.window.view_range(from, from + e.size.to_u64()), c.files[c.at].object, spec.options.transformer)?
+    c.pos = 0
+    if spec.resume_after is .Some(done) {
+        c.pos = b.lower(done)?
+        if c.pos < b.rows.len() && b.compare(c.pos, done)? == .Equal { c.pos += 1 }
+    }
+    c.current = b
+    c.ahead += 1
+    if c.ahead == c.ahead_end { c.window = [] }
+}
+
+/// Take the row at the head out.
+priv fn RowChain.take(mut c: RowChain) -> StoredRow fails { Error } {
+    let r = c.current.take_row(c.pos)
+    c.head = .None
+    c.pos += 1
+    if c.pos < c.current.rows.len() { c.head = .Some(c.current.key(c.pos)?) }
+    r
+}

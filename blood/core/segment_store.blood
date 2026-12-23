@@ -1,0 +1,96 @@
+/// Segments in the object store, read a footer first and then block by block. A segment's
+/// id is the key of its object, and the name its blocks are bound to.
+namespace syncbase.core
+
+/// What is kept of an open segment: all but its blocks, which the cache holds.
+pub struct StoredSegment {
+    id: str
+    footer: SegmentFooter
+    transformer: Transformer
+    /// Names it in the block cache it was opened with.
+    number: u64
+}
+
+/// Read the trailer and the footer. For reads without a cache, give one of budget 0.
+pub fn StoredSegment.open(id: str, transformer: Transformer, mut cache: BlockCache) -> StoredSegment needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let size = ObjectStore.size(id)?
+    if size < 8 + TRAILER_BYTES { fail Error.Corrupt }
+    let loc = segment_footer_loc(ObjectStore.get_range(id, size - TRAILER_BYTES, TRAILER_BYTES)?, size)?
+    let footer = SegmentFooter.read(ObjectStore.get_range(id, loc.offset, loc.len.to_u64())?, loc, id, transformer)?
+    let number = cache.add_segment(footer.blocks.len())
+    StoredSegment { id: id.clone(), footer, transformer, number }
+}
+
+/// Read block `i` from the store.
+pub fn StoredSegment.load(s: StoredSegment, i: u64) -> Block needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let e = s.footer.blocks[i]
+    s.footer.read_block(i, ObjectStore.get_range(s.id, e.offset, e.size.to_u64())?, s.id, s.transformer)?
+}
+
+/// The cache slot of block `i`, read from the store if it is not cached.
+pub fn StoredSegment.slot(s: StoredSegment, i: u64, mut cache: BlockCache, role: CacheRole) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if cache.get(role, s.number, i) is .Some(slot) { return slot }
+    let block = s.load(i)?
+    cache.insert(role, s.number, i, block)
+}
+
+/// A version of a row, and the document id stored with it.
+pub struct StoredRow { row: Packed, doc: Option<u64> }
+
+pub fn StoredSegment.get(s: StoredSegment, key: RowKey, mut cache: BlockCache, role: CacheRole = .Main) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let .Some(i) = s.footer.block_for(key) else { return .None }
+    let slot = s.slot(i, mut cache, role)?
+    let b = cache.slots[slot].block
+    let pos = b.lower(key)?
+    if pos == b.rows.len() || b.compare(pos, key)? != .Equal { return .None }
+    .Some(StoredRow { row: b.rows[pos].row.clone(), doc: b.rows[pos].doc })
+}
+
+/// The rows of `model` with ids from `start` up to but without `end`.
+pub fn StoredSegment.scan(s: StoredSegment, model: str, start: Option<str>, end: Option<str>, mut cache: BlockCache, role: CacheRole = .Main) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let out: Vec<(RowKey, Packed)> = []
+    let from = RowKey { model: model.clone(), id: start.clone() ?? "" }
+    for i in s.footer.seek(from)..s.footer.blocks.len() {
+        // A block past the range is not read.
+        let first = s.footer.blocks[i].first
+        if first.model != model || (if end is .Some(e) { first.id >= e } else { false }) { if first > from { break } }
+        let slot = s.slot(i, mut cache, role)?
+        let b = cache.slots[slot].block
+        for pos in b.lower(from)?..b.rows.len() {
+            let key = b.key(pos)?
+            if key.model != model || (if end is .Some(e) { key.id >= e } else { false }) { return out }
+            out.push((key, b.rows[pos].row.clone()))
+        }
+    }
+    out
+}
+
+/// Walks all rows of a stored segment in key order, for jobs that read it once: cached
+/// blocks are used, but the cache stays as it is. It owns the block it is in, so a job can
+/// keep it between steps: `while c.fill(s, mut cache)? { .. c.key()? .. c.take() .. }`
+pub struct StoredCursor { priv next: u64 = 0, priv pos: u64 = 0, priv current: Block = Block {} }
+
+/// Load the next block when the current one is used up; false at the end.
+pub fn StoredCursor.fill(mut c: StoredCursor, s: StoredSegment, mut cache: BlockCache) -> bool needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    while c.pos >= c.current.rows.len() {
+        if c.next >= s.footer.blocks.len() { return false }
+        c.current = if cache.get(.Compactor, s.number, c.next) is .Some(slot) { cache.slots[slot].block.clone() } else { s.load(c.next)? }
+        c.next += 1
+        c.pos = 0
+    }
+    true
+}
+
+/// The key of the row the cursor is at, after `fill` answered true.
+pub fn StoredCursor.key(c: StoredCursor) -> RowKey fails { Error } { c.current.key(c.pos)? }
+
+/// Take that row out and move on.
+pub fn StoredCursor.take(mut c: StoredCursor) -> StoredRow {
+    c.pos += 1
+    c.current.take_row(c.pos - 1)
+}
+
+/// Move a row out of a block that is read once.
+pub fn Block.take_row(mut b: Block, pos: u64) -> StoredRow {
+    StoredRow { row: std.mem.replace(mut b.rows[pos].row, Packed { bytes: [], visible: false, crdts: false }), doc: b.rows[pos].doc }
+}
