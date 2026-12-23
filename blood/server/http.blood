@@ -114,6 +114,23 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
     }
 }
 
+/// The answer to a point read if nothing makes it wait, neither a lock nor the disk: `None` leaves
+/// the request, or what is wrong with it, to the request threads.
+fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    if req.body_bytes().len() > 2 || std.text.from_utf8_lossy(req.path()) != "/sync/partial" { return .None }
+    let query = query_pairs(req.query())
+    let (model,id) = (first(query,"model")?,first(query,"value")?)
+    let index = first(query,"index")?
+    if (index != "id" && index != "_id") || first(query,"limit").is_some() || first(query,"cursor").is_some() || rt.opts.schema.get_model(model) is .None { return .None }
+    if req.body_bytes().len() > 0 && std.text.from_utf8_lossy(req.body_bytes()) != "{}" { return .None }
+    let user = who(rt.opts,req)?
+    if outdated(rt.opts,req,query).is_some() { return .None }
+    let space = rt.spaces.find(user.workspace_id)?
+    let value = space.with { s => s.point_here(model,id,user.sync_groups,rt.opts.schema_version) }
+    let_go(move space)
+    .Some(reply(200,value?,wants_binary(req)))
+}
+
 /// Bodies longer than this are read only for callers who may send them.
 priv const FREE_BODY: u64 = 65536
 /// Handshakes whose connection has yet to arrive.

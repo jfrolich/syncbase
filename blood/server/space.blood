@@ -69,6 +69,7 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     engine.set_block_cache_bytes(opts.cache_bytes/4)
     let replayed = log.with { mut w => try w.read_history(0) }
     let .Ok(events) = move replayed else { fail .Storage }
+    mark_moves(mut events)
     let head = engine.head_seq()
     let recent = Recent { head, covered: if events.is_empty() { head } else { events[0].event.seq-1 } }
     let known = Known {}
@@ -102,6 +103,16 @@ fn Space.remember(s: Space, p: Published, retain: u64) {
     s.recent.with { mut r => for pair in p.records { r.remember(pair.0,retain) } }
 }
 fn Space.head(s: Space) -> u64 { s.recent.with { mut r => r.head } }
+/// Wait until the log has on disk what a reader of the engine saw: a client that keeps rows and a
+/// head that a power loss takes back would take other commits with those numbers for known. `false`
+/// if that will not be.
+fn Space.durable(s: Space, head: u64) -> bool needs { std.sys.Clock } {
+    while s.head() < head {
+        if s.failed.load(.Acquire) { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000 })
+    }
+    true
+}
 
 /// Events between a cursor and the durable head, copied a few at a time so that commits go on.
 priv fn Space.events_after(s: Space, after: u64, head: u64) -> Option<Vec<History>> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -119,6 +130,7 @@ priv fn Space.events_after(s: Space, after: u64, head: u64) -> Option<Vec<Histor
         let files = s.log.with { mut w => w.files_after(pos) }
         if files.is_empty() || files[0].0 > pos+1 { return .None }
         let older = read_files(files,pos)?
+        mark_moves(mut older)
         // A trim deletes the oldest files first: what it left must still reach the cursor.
         let first = s.log.with { mut w => w.first_seq() }
         if !(first is .Some(seq) && seq <= pos+1) { return .None }
@@ -127,7 +139,28 @@ priv fn Space.events_after(s: Space, after: u64, head: u64) -> Option<Vec<Histor
     }
     .Some(items)
 }
-fn Space.delta(s: Space, after: u64, groups: Vec<str>, limit: u64) -> Batch needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+/// Give the whole row where an event as logged may have moved it to the caller. The row can be
+/// newer than the event: what changed it since follows. If it is deleted or no longer the caller's,
+/// that follows too, and the event stays as it is.
+priv fn Space.complete(s: Space, mut out: Batch, allowed: syncbase.core.SyncFilter, opts: Options) needs { std.sys.Fs, std.sys.Clock } fails { syncbase.core.ObjectError } {
+    let seen: u64 = 0
+    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        for h in mut out.events {
+            let g = h.groups.clone() ?? EventGroups {}
+            let key = h.event.op.key.clone()
+            let model = opts.schema.get_model(key.model)
+            let whole = h.event.op.action is .Put(_) && !(model is .Some(m) && m.fields.any({ f => f.field_type is .Crdt }))
+            if !h.moved || whole || (!g.removed.is_empty() && allowed.allows_sync_groups(g.removed)) { continue }
+            let found = s.look { e,mut c => { let row: Option<Option<syncbase.core.RowState>> = try e.get_raw_confirmed(key.model,key.id,mut c); seen = std.num.max(seen,e.head_seq()); row } }
+            let .Some(row) = move found else { fail .Storage }
+            if move row is .Some(r) && !r.is_deleted() && allowed.allows_sync_groups(r.groups) {
+                h.event.op = full_row(key,r,g.after) catch { _ => fail .Storage }
+            }
+        }
+    }
+    if !s.durable(seen) { fail .Storage }
+}
+fn Space.delta(s: Space, after: u64, groups: Vec<str>, limit: u64, opts: Options) -> Batch needs { std.sys.Fs, std.sys.Clock } fails { syncbase.core.ObjectError } {
     let out = Batch { head_seq: s.head(), delta: .Some((false,false)) }
     if after >= out.head_seq { return out }
     let .Some(items) = s.events_after(after,out.head_seq)? else { out.delta = .Some((true,false)); return out }
@@ -146,6 +179,7 @@ fn Space.delta(s: Space, after: u64, groups: Vec<str>, limit: u64) -> Batch need
     evicted.for_each { k,n => lost.push((n,k.clone())) }
     lost.sort_by_key { pair => pair.0 }
     for pair in lost { out.evicted.push(pair.1.clone()) }
+    s.complete(mut out,allowed,opts)?
     out
 }
 

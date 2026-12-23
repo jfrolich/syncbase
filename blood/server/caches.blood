@@ -26,6 +26,15 @@ fn Caches.new(readers: u64, bytes: u64) -> Caches {
 }
 fn Caches.close(move c: Caches) { match c { Caches { free, .. } => { let _ = free.into_inner() } } }
 priv fn Caches.back(c: Caches, move x: Cached) { let one: Vec<Cached> = [move x]; c.free.with { mut v => v.append_move(move one) } }
+/// The same if a set is free.
+fn Caches.try_lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> Option<R> {
+    if !c.seats.try_acquire(1) { return .None }
+    let mine = c.free.with { mut v => v.try_pop() ?? Cached.new(0) }
+    let r = f(mut mine)
+    c.back(move mine)
+    c.seats.release(1)
+    .Some(move r)
+}
 fn Caches.lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> R {
     c.seats.acquire(1)
     let mine = c.free.with { mut v => v.try_pop() ?? Cached.new(0) }

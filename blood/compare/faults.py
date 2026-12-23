@@ -308,6 +308,64 @@ def a_connection_misses_nothing_while_it_joins(exe, d, probe):
 
 
 @case
+def a_row_that_moves_to_a_client_comes_whole(exe, d, probe):
+    """Also when the event comes from the log: a patch alone would leave the client a part of the row."""
+    def change(s, kind, key, groups, **fields):
+        op = dict(op=kind, model='Issue', id=key, fields=fields, syncGroups=groups)
+        return dict(clientEventId=f'{kind}{key}{groups}', op=op)
+    with Server(exe, d) as s:
+        s.call('mutate', dict(mutations=[change(s, 'put', 'i', ['b'], title='one', priority=1)]))
+        s.call('mutate', dict(mutations=[change(s, 'patch', 'i', ['a'], priority=2)]))
+        s.kill()
+    with Server(exe, d) as s:
+        r = s.call('delta', dict(lastSeq=1), groups='a')
+        fields = r['events'][0]['op']['fields']
+        assert not s.call('delta', dict(lastSeq=1), groups='b')['events']
+    return blood_only(exe, fields == dict(title='one', priority=2), fields)
+
+
+@case
+def a_row_that_comes_back_is_not_evicted(exe, d, probe):
+    """One commit takes two rows from a client and brings one of them back. The client hears of both
+    in one frame, or it could break off between them and never hear of the second."""
+    with Server(exe, d) as s:
+        def move(key, group, n):
+            return dict(clientEventId=f'{key}{n}', op=dict(op='put', model='Team', id=key, fields=dict(name=f'{n}'), syncGroups=[group]))
+        s.call('mutate', dict(mutations=[move('x', 'a', 1), move('y', 'a', 2)]))
+        with Peer(s, after=2) as p:
+            p.send(type='hello', subscriptions=[], lastSeq=2, schemaVersion=1, ackId=1)
+            p.until('subscribed')
+            s.call('mutate', dict(mutations=[move('x', 'b', 3), move('x', 'a', 4), move('y', 'b', 5)]))
+            batch = p.recv()['batch']
+            assert [e['seq'] for e in batch['events']] == [4]
+            keys = [k['id'] for k in batch.get('evictedKeys') or [dict(id='in another frame'), *p.until('evict')['keys']]]
+    return blood_only(exe, keys == ['y'], keys)
+
+
+@case
+def reads_show_no_commit_that_can_be_lost(exe, d, probe):
+    """A head that a client got from a read is in the log: `/sync/delta` knows it too."""
+    with Server(exe, d) as s:
+        stop = threading.Event()
+        def work(c):
+            n = 0
+            while not stop.is_set():
+                s.put(f'{c}-{n}')
+                n += 1
+        early = 0
+        reads = [('bootstrap', None), ('query', dict(model='Team', limit=1)), ('partial?model=Team&index=id&value=0-0', None)]
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            tasks = [pool.submit(work, c) for c in range(4)]
+            for i in range(300):
+                r = s.call(*reads[i % 3])
+                early += s.call('delta', dict(lastSeq=1 << 50))['headSeq'] < r.get('headSeq', r.get('firstSeq'))
+            stop.set()
+            for t in tasks:
+                t.result()
+    return blood_only(exe, early == 0, f'{early} of 300 too early')
+
+
+@case
 def a_slow_disk_does_not_stop_the_sockets(exe, d, probe):
     """Pings are answered while mutations of other sockets wait for the disk."""
     with Server(exe, d) as s:

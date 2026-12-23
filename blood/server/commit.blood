@@ -57,7 +57,7 @@ priv fn refusal(model: syncbase.core.ModelSchema, op: syncbase.core.MutationOp, 
 }
 priv fn reject(mut b: Batch, ids: Vec<str>, reason: str) { for id in ids { b.rejected.push((id.clone(),reason.clone())) } }
 
-priv fn full_row(k: syncbase.core.RowKey, row: syncbase.core.RowState, groups: Vec<str>) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+fn full_row(k: syncbase.core.RowKey, row: syncbase.core.RowState, groups: Vec<str>) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
     let fields: Vec<(str,syncbase.core.Value)> = []
     let opt: Option<Vec<str>> = if groups.is_empty() { .None } else { .Some(groups.clone()) }
     let children: Vec<syncbase.core.MutationOp> = []
