@@ -34,3 +34,29 @@ test "group recovery, zero fill, torn tail and fresh file on reopen" {
         assert log.read_history(0)?.len() == 1
     }
 }
+
+priv fn event_of(seq: u64) -> syncbase.core.CommittedEvent {
+    syncbase.core.CommittedEvent { seq, op: syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "a row with a name of some length" }, action: .Delete } }
+}
+test "what a failed write left is gone when the log goes on in another file" {
+    for at in 1..6 { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        {
+            let log = ServerWal.open("/w",false)?
+            defer log.close()
+            log.rotate = 1
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: at })
+            let seq: u64 = 1
+            for _ in 0..6 {
+                // A long one fails, a short one takes its place.
+                let more = [event_of(n) for n in seq..seq+4]
+                if (try log.append(more)).is_ok() { seq += 4 } else { log.append([event_of(seq)])?; seq += 1 }
+            }
+            assert log.files.len() > 1
+        }
+        let log = ServerWal.open("/w",false)?
+        defer log.close()
+        let next: u64 = 1
+        for h in log.read_history(0)? { assert h.event.seq == next; next += 1 }
+        assert next == 22
+    } } }
+}

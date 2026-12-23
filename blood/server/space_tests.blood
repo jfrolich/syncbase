@@ -73,3 +73,36 @@ test "a commit is published before its answer and a retry is acknowledged" {
         assert frames[0].contains("\"events\":[{") && frames[1].contains("\"ackedClientEventIds\":[\"a\"]")
     }
 }
+
+priv fn put(s: Space, id: str, opts: Options) -> bool needs { std.sys.Fs } {
+    let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: id.clone() }, action: .Put([]) }
+    let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+    write_group(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0.is_some()
+}
+test "a failed write fails its commit, and stops the workspace if the log has it" {
+    let opts = Options { auth: .Dev, wal_fsync: false }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (failed,stopped): (u64,u64) = (0,0)
+    for at in 1..16 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        let acked: Vec<str> = []
+        {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            for id in ["a","b","c","d"] {
+                // This commit saves the manifest too, after the append.
+                if id == "c" { s.log.with { mut w => w.saved = .None } }
+                if put(s,id,opts) { acked.push(id.clone()) } else { failed += 1 }
+            }
+            if s.failed.load(.Acquire) { stopped += 1; assert !put(s,"e",opts) }
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        let last: u64 = 0
+        for h in s.log.with({ mut w => try w.read_history(0) })? { assert h.event.seq == last+1; last += 1 }
+        for id in acked { assert s.known.with({ mut k => k.ids.contains(id) }) }
+        assert put(s,"f",opts)
+    } } }
+    assert failed > 0 && stopped > 0
+}

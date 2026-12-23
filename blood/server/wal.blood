@@ -1,7 +1,6 @@
 namespace syncbase.server
 
 pub const PREALLOC_BYTES: u64 = 4194304
-priv const ROTATE_BYTES: u64 = 16777216
 
 pub linear struct ServerWal {
     priv root: str
@@ -13,6 +12,8 @@ pub linear struct ServerWal {
     priv last: u64 = 0
     /// A write failed: what follows `used` is not zero.
     priv torn: bool = false
+    /// Begin another file once this many bytes are used.
+    priv rotate: u64 = 16777216
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
     priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
@@ -75,7 +76,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
         log.allocated = log.used
         log.torn = false
     }
-    if log.used >= ROTATE_BYTES && log.current is .Some(fd) {
+    if log.used >= log.rotate && log.current is .Some(fd) {
         std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage }
         close_file(std.mem.replace(mut log.current,.None))
     }

@@ -123,6 +123,7 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
 /// Apply a batch: `false` if the engine refuses it and nothing changed.
 priv fn apply_events(log: std.sync.Mutex<ServerWal>, mut engine: syncbase.core.SyncbaseEngine, batch: syncbase.core.ServerBatch) -> bool
     needs { std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.ObjectError } {
+    let before = log.with { mut w => w.last_seq() }
     let result = provide { EngineWal(log), NoCommands } {
         try { let _ = engine.apply_server_batch(batch)?; Result<bool,syncbase.core.ObjectError>.Ok(true) } catch {
             syncbase.core.Error.Corrupt | syncbase.core.Error.InvalidTag | syncbase.core.Error.Eof | syncbase.core.Error.Checksum => Result<bool,syncbase.core.ObjectError>.Ok(false)
@@ -132,6 +133,8 @@ priv fn apply_events(log: std.sync.Mutex<ServerWal>, mut engine: syncbase.core.S
     let ok = result is .Ok(true)
     if !ok { log.with { mut w => w.clear_staged() } }
     if move result is .Err(e) { fail e }
+    // The log has the events, so their numbers are taken: that is no refusal.
+    if !ok && log.with({ mut w => w.last_seq() }) != before { fail .Storage }
     ok
 }
 
@@ -187,11 +190,12 @@ fn Space.apply(s: Space, requests: Vec<Commit>, opts: Options) -> Option<(Applie
     let records: Vec<(History,Vec<u32>)> = []
     let due = false
     if !plans.is_empty() {
+        let before = s.log.with { mut w => w.last_seq() }
         let done = s.engine.write { mut e => change(s.log,mut e,plans,batch,opts) }
         due = done.due
         if done.broken {
-            // Clients would miss what the engine has of this group.
-            if !done.kept.is_empty() { s.failed.store(true,.Release) }
+            // Clients would miss what the log has of this group, and its numbers are taken.
+            if s.log.with({ mut w => w.last_seq() }) != before { s.failed.store(true,.Release) }
             return .None
         }
         for (i,ev) in done.refused {
