@@ -75,6 +75,82 @@ pub fn RowKey.encode(k: RowKey, mut w: std.bytes.Bytes) {
     write_blob(mut w, k.id)
 }
 
+pub fn RowKey.cmp_parts(k: RowKey, model: str, id: str) -> Ordering {
+    if k.model == model { k.id.cmp(id) } else { k.model.cmp(model) }
+}
+
+pub enum Value { Null, Bool(bool), I64(i64), F64(f64), String(str), Bytes(Vec<u8>), Json(str) }
+
+pub fn Input.value(mut r: Input) -> Value fails { Error } {
+    match r.byte()? {
+        0 => .Null
+        1 => .Bool(r.flag()?)
+        2 => .I64(r.long()?.to_i64())
+        3 => .F64(std.f64.from_bits(r.long()?))
+        4 => .String(r.text()?)
+        5 => .Bytes(copy_bytes(r.blob()?))
+        6 => .Json(r.text()?)
+        _ => fail .InvalidTag
+    }
+}
+
+pub fn Value.encode(v: Value, mut w: std.bytes.Bytes) {
+    match v {
+        .Null => w.push_byte(0)
+        .Bool(x) => { w.push_byte(1); w.push_byte(if x { 1 } else { 0 }) }
+        .I64(x) => { w.push_byte(2); w.push_u64_le(x.to_u64()) }
+        .F64(x) => { w.push_byte(3); w.push_u64_le(x.to_bits()) }
+        .String(x) => { w.push_byte(4); write_blob(mut w, x) }
+        .Bytes(x) => { w.push_byte(5); write_blob(mut w, x) }
+        .Json(x) => { w.push_byte(6); write_blob(mut w, x) }
+    }
+}
+
+pub fn Value.to_index_key(v: Value) -> Option<str> {
+    match v {
+        .Null => .None
+        .Bool(x) => .Some(if x { "1" } else { "0" })
+        .I64(x) => .Some("$x")
+        .F64(x) => .Some(float_text(x, false))
+        .String(x) => .Some(x.clone())
+        .Bytes(x) => .Some(std.enc.hex_str(x))
+        .Json(x) => .Some(x.clone())
+    }
+}
+
+priv fn rank(v: Value) -> u8 {
+    match v { .Null => 0, .Bool(_) => 1, .I64(_) | .F64(_) => 2, .String(_) => 3, .Bytes(_) => 4, .Json(_) => 5 }
+}
+
+priv fn compare_number(i: i64, f: f64) -> Ordering {
+    if f.is_nan() || f >= 9223372036854775808.0 { return .Less }
+    if f < -9223372036854775808.0 { return .Greater }
+    let truncated = f.to_i64()
+    if i != truncated { return i.cmp(truncated) }
+    if f > truncated.to_f64() { return .Less }
+    if f < truncated.to_f64() { return .Greater }
+    .Equal
+}
+
+pub fn compare_values(a: Value, b: Value) -> Ordering {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => x.cmp(y)
+        (.I64(x), .I64(y)) => x.cmp(y)
+        (.I64(x), .F64(y)) => compare_number(x, y)
+        (.F64(x), .I64(y)) => match compare_number(y, x) { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+        (.F64(x), .F64(y)) => {
+            if x.is_nan() || y.is_nan() { return x.is_nan().cmp(y.is_nan()) }
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        (.String(x), .String(y)) => x.cmp(y)
+        (.Bytes(x), .Bytes(y)) => x.cmp(y)
+        (.Json(x), .Json(y)) => x.cmp(y)
+        _ => rank(a).cmp(rank(b))
+    }
+}
+
+pub fn values_equal(a: Value, b: Value) -> bool { compare_values(a, b) == .Equal }
+
 // Keep the canonical Value bytes (including the scalar tag) so ties compare
 // exactly as encoded, preserving signed zero and every NaN payload.
 pub fn Input.skip_scalar(mut r: Input) fails { Error } {

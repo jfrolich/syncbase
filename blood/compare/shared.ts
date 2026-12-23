@@ -99,6 +99,7 @@ class Engine {
   contradicts(segment: Uint8Array) { return this.call("trial_contradicts", [], [segment]) === 1; }
   indexLen(op: number, data: Uint8Array) { return this.call("sb_index", [op], [data], [this.out, OUT]); }
   index(op: number, data: Uint8Array) { return this.result(this.indexLen(op, data)); }
+  values(op: number, data: Uint8Array) { return this.result(this.call("sb_values", [op], [data], [this.out, OUT])); }
   /** Loads the input of a timed run; `run` answers a number that depends on the result. */
   bench(op: number, data: Uint8Array) {
     const h = this.callRaw("sb_bench_open", [op], [data]); // 64 bits, more than a number holds

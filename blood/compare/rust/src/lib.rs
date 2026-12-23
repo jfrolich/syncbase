@@ -2,6 +2,7 @@
 //! are, a confirmed memtable, point reads and model scans through `ReadView`.
 
 mod index;
+mod values;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

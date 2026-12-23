@@ -1,71 +1,98 @@
 namespace syncbase.core
 
 @derive(Eq, Ord)
-priv struct Update { seq: u64, bytes: Vec<u8> }
+pub struct Update { seq: u64, bytes: Vec<u8> }
 
-priv struct CrdtFieldState {
+pub struct CrdtFieldState {
     covered: u64 = 0
     checkpoint: Vec<u8> = []
     updates: Vec<Update> = []
 }
 
-priv fn CrdtFieldState.merge_from(mut a: CrdtFieldState, b: CrdtFieldState) fails { Error } {
+pub fn CrdtFieldState.merge_from(mut a: CrdtFieldState, b: CrdtFieldState) fails { Error } {
     if b.covered > a.covered || (b.covered == a.covered && b.checkpoint > a.checkpoint) {
         a.covered = b.covered
         a.checkpoint = b.checkpoint.clone()
     }
     let covered = a.covered
-    for item in b.updates {
-        if item.seq <= covered { continue }
-        // Mirror slice::binary_search, including its right-biased probe order.
-        let pos: u64 = 0
-        let size = a.updates.len()
-        while size > 1 {
-            let half = size / 2
-            if a.updates[pos + half] <= item { pos += half }
-            size -= half
-        }
-        if size != 0 {
-            if a.updates[pos] == item { continue }
-            if a.updates[pos] < item { pos += 1 }
-        }
-        a.updates.insert(pos, item.clone()) catch { NotFound { .. } => fail .Corrupt }
-    }
+    for item in b.updates { a.push_update(item)? }
     a.updates.retain { x => x.seq > covered }
 }
 
+pub fn CrdtFieldState.push_update(mut a: CrdtFieldState, item: Update) fails { Error } {
+    if item.seq <= a.covered { return }
+    // Mirror slice::binary_search, including its right-biased probe order.
+    let pos: u64 = 0
+    let size = a.updates.len()
+    while size > 1 {
+        let half = size / 2
+        if a.updates[pos + half] <= item { pos += half }
+        size -= half
+    }
+    if size != 0 {
+        if a.updates[pos] == item { return }
+        if a.updates[pos] < item { pos += 1 }
+    }
+    a.updates.insert(pos, item.clone()) catch { NotFound { .. } => fail .Corrupt }
+}
+
 // An encoded scalar is never empty. Empty scalar selects the CRDT payload.
-priv struct FieldEntry {
+pub struct FieldEntry {
     name: str
     seq: u64
     scalar: Vec<u8> = []
     crdt: CrdtFieldState = CrdtFieldState {}
 }
 
-priv fn Input.field(mut r: Input) -> FieldEntry fails { Error } {
+pub fn Input.field(mut r: Input) -> FieldEntry fails { Error } {
     let name = r.text()?
+    r.field_entry(move name)?
+}
+
+pub fn Input.field_entry(mut r: Input, move name: str) -> FieldEntry fails { Error } {
     let seq = r.long()?
+    r.field_value(move name, seq)?
+}
+
+pub fn Input.field_value(mut r: Input, move name: str, seq: u64) -> FieldEntry fails { Error } {
     if !r.flag()? { return FieldEntry { name, seq, scalar: r.scalar()? } }
+    FieldEntry { name, seq, crdt: r.crdt_state()? }
+}
+
+pub fn Input.crdt_state(mut r: Input) -> CrdtFieldState fails { Error } {
     let covered = r.long()?
     let checkpoint = r.blob()?.to_vec()
     let n = r.count(12)?
     let updates: Vec<Update> = []
     for _ in 0..n { updates.push(Update { seq: r.long()?, bytes: r.blob()?.to_vec() }) }
-    FieldEntry { name, seq, crdt: CrdtFieldState { covered, checkpoint, updates } }
+    CrdtFieldState { covered, checkpoint, updates }
 }
 
-priv fn FieldEntry.encode(f: FieldEntry, mut w: std.bytes.Bytes) {
-    write_blob(mut w, f.name)
+pub fn CrdtFieldState.encode(c: CrdtFieldState, mut w: std.bytes.Bytes) {
+    w.push_u64_le(c.covered)
+    write_blob(mut w, c.checkpoint)
+    w.push_u32_le(c.updates.len().to_u32())
+    for u in c.updates {
+        w.push_u64_le(u.seq)
+        write_blob(mut w, u.bytes)
+    }
+}
+
+pub fn FieldEntry.encode(f: FieldEntry, mut w: std.bytes.Bytes) {
     w.push_u64_le(f.seq)
+    f.encode_value(mut w)
+}
+
+pub fn FieldEntry.canonical_bytes(f: FieldEntry) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    f.encode_value(mut w)
+    w.into_vec()
+}
+
+pub fn FieldEntry.encode_value(f: FieldEntry, mut w: std.bytes.Bytes) {
     if f.scalar.is_empty() {
         w.push_byte(1)
-        w.push_u64_le(f.crdt.covered)
-        write_blob(mut w, f.crdt.checkpoint)
-        w.push_u32_le(f.crdt.updates.len().to_u32())
-        for u in f.crdt.updates {
-            w.push_u64_le(u.seq)
-            write_blob(mut w, u.bytes)
-        }
+        f.crdt.encode(mut w)
     } else {
         w.push_byte(0)
         w.push_bytes(f.scalar)
@@ -87,6 +114,113 @@ pub struct RowState {
 
 pub fn RowState.visible(a: RowState) -> bool {
     !a.incomplete && (!a.deleted || a.deleted_at < a.recreated)
+}
+
+pub const ROW_ENCODING_VERSION: u32 = 5
+
+pub fn RowState.absent() -> RowState { RowState { incomplete: true } }
+pub fn RowState.is_deleted(a: RowState) -> bool { !a.visible() }
+pub fn RowState.is_tombstone(a: RowState) -> bool { a.deleted && a.deleted_at >= a.recreated }
+
+pub fn RowState.max_field_seq(a: RowState) -> u64 {
+    let seq: u64 = 0
+    for f in a.fields { seq = std.num.max(seq, f.seq) }
+    seq
+}
+
+pub fn RowState.scalar_field(a: RowState, name: str) -> Option<Value> fails { Error } {
+    for f in a.fields {
+        if f.name == name && !f.scalar.is_empty() {
+            let r = Input { data: f.scalar }
+            return .Some(r.value()?)
+        }
+    }
+    .None
+}
+
+pub fn Packed.is_deleted(p: Packed) -> bool { !p.visible }
+pub fn Packed.as_bytes(p: Packed) -> [u8] { p.bytes[..] }
+
+priv fn Packed.groups_reader(p: Packed) -> Input fails { Error } {
+    let r = Input { data: p.bytes }
+    let _ = r.take(8)?
+    let flags = r.byte()?
+    if (flags & 1) != 0 { let _ = r.take(8)? }
+    if (flags & 4) != 0 { let _ = r.blob()? }
+    let _ = r.take(16)?
+    r
+}
+
+pub fn Packed.scalar_field(p: Packed, name: str) -> Option<Value> fails { Error } {
+    let r = p.groups_reader()?
+    let groups = r.count(4)?
+    for _ in 0..groups { let _ = r.blob()? }
+    let fields = r.count(14)?
+    for _ in 0..fields {
+        let order = std.bytes.cmp(r.blob()?, name)
+        if order == .Greater { return .None }
+        let _ = r.long()?
+        if r.flag()? {
+            if order == .Equal { return .None }
+            let _ = r.long()?
+            let _ = r.blob()?
+            let count = r.count(12)?
+            for _ in 0..count { let _ = r.long()?; let _ = r.blob()? }
+        } else {
+            if order == .Equal { return .Some(r.value()?) }
+            r.skip_scalar()?
+        }
+    }
+    .None
+}
+
+pub fn Packed.allows_sync_groups(p: Packed, allowed: Vec<str>) -> bool fails { Error } {
+    let r = p.groups_reader()?
+    let n = r.count(4)?
+    for _ in 0..n { if allowed.contains(r.text()?) { return true } }
+    n == 0
+}
+
+pub fn encode_row(row: RowState) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    row.encode(mut w)
+    w.into_vec()
+}
+
+@derive(Copy)
+pub struct RowsFrameCursor { priv input: Input, priv left: u64 }
+
+pub fn RowsFrameCursor.new(data: [u8]) -> RowsFrameCursor fails { Error } {
+    let input = Input { data }
+    let left = input.count(38)?
+    RowsFrameCursor { input, left }
+}
+
+pub fn RowsFrameCursor.remaining(c: RowsFrameCursor) -> u64 { c.left }
+
+pub fn RowsFrameCursor.next_chunk(mut c: RowsFrameCursor, max: u64) -> Vec<(RowKey, RowState)> fails { Error } {
+    let r = c.input
+    let n = std.num.min(max, c.left)
+    let rows: Vec<(RowKey, RowState)> = []
+    for _ in 0..n { rows.push((r.key()?, r.row()?)) }
+    c.input.pos = r.pos
+    c.left -= n
+    rows
+}
+
+pub fn decode_rows(data: [u8]) -> Vec<(RowKey, RowState)> fails { Error } {
+    let c = RowsFrameCursor.new(data)?
+    c.next_chunk(std.u64.MAX)?
+}
+
+pub fn encode_rows(rows: Vec<(RowKey, RowState)>) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(rows.len().to_u32())
+    for pair in rows {
+        pair.0.encode(mut w)
+        pair.1.encode(mut w)
+    }
+    w.into_vec()
 }
 
 pub fn RowState.merge_from(mut a: RowState, b: RowState) fails { Error } {
@@ -134,7 +268,10 @@ pub fn RowState.encode(a: RowState, mut w: std.bytes.Bytes) {
     w.push_u32_le(a.groups.len().to_u32())
     for g in a.groups { write_blob(mut w, g) }
     w.push_u32_le(a.fields.len().to_u32())
-    for f in a.fields { f.encode(mut w) }
+    for f in a.fields {
+        write_blob(mut w, f.name)
+        f.encode(mut w)
+    }
 }
 
 pub fn Input.row(mut r: Input) -> RowState fails { Error } {
