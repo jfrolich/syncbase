@@ -37,12 +37,15 @@ priv fn resolve_write(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCac
 }
 
 priv fn confirmed_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey) -> Result<Option<RowState>,Error> needs { ObjectStore, BlockHost } {
-    let found = get_confirmed_row(mem,m,t,mut c,key) catch { _ => return .Err(.Corrupt) }
-    if move found is .Some(row) {
-        let .Ok(decoded) = try row.decode() else { return .Err(.Corrupt) }
-        return .Ok(.Some(move decoded))
-    }
-    .Ok(.None)
+    // A write or live probe needs the decoded join, not a Packed which
+    // would immediately be decoded again. Keep ReadView's join order.
+    let .Ok(held) = try mem.row(key) else { return .Err(.Corrupt) }
+    if m.segments.is_empty() { return .Ok(move held) }
+    let found = get_flushed_row_with_doc_id(m,t,mut c,key) catch { _ => return .Err(.Corrupt) }
+    let .Some(item) = move found else { return .Ok(move held) }
+    let .Ok(row) = try item.row.decode() else { return .Err(.Corrupt) }
+    if held is .Some(active) && (try row.merge_from(active)).is_err() { return .Err(.Corrupt) }
+    .Ok(.Some(move row))
 }
 
 priv fn affected_rows(e: SyncbaseEngine, ov: OptimisticOverlay, move touched: Vec<RowKey>) -> Vec<AffectedRow>

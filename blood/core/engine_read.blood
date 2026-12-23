@@ -58,10 +58,13 @@ pub fn SyncbaseEngine.scan_model(e: SyncbaseEngine, model: str, filter: Option<S
 
 priv fn raw_lookup(v: ReadView, mut caches: ReadCaches, key: RowKey) -> Result<Option<RowState>,Error>
     needs { ObjectStore, BlockHost } {
-    let held = v.get_raw(key,mut caches) catch { _ => return .Err(.Corrupt) }
-    let .Some(p) = move held else { return .Ok(.None) }
-    let .Ok(row) = try p.decode() else { return .Err(.Corrupt) }
-    .Ok(.Some(move row))
+    let i = v.overlays.len()
+    while i > 0 {
+        i -= 1
+        let .Ok(row) = try v.overlays[i].row(key) else { return .Err(.Corrupt) }
+        if row.is_some() { return .Ok(move row) }
+    }
+    confirmed_base(v.memtable,v.manifest,v.transformer,mut caches,key)
 }
 pub fn SyncbaseEngine.op_row_keys(e: SyncbaseEngine, op: MutationOp, which: LiveView, mut caches: ReadCaches) -> Option<std.BTreeSet<RowKey>>
     needs { ObjectStore, BlockHost, CommandHost } {

@@ -33,9 +33,25 @@ pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event
     head: u64, schema: SchemaDescriptor, commands: CommandRegistry,
     base: |RowKey| -> Result<Option<RowState>, Error>) -> (PendingMutation,Vec<RowKey>) needs { CommandHost } fails { Error } {
     let p = PendingMutation { local_seq: ov.next_local_seq, client_event_id, op }
-    let staged = stage_pending(ov.materialized,p,head,commands,base) catch { _ => fail .Corrupt }
-    let keys = staged.keys_cloned()
-    commit_pending(mut ov.materialized,move staged,schema)?
+    let keys: Vec<RowKey> = []
+    if p.op.action is .Put(_) | .Patch(_) | .Delete {
+        // A primitive needs no expansion or multi-key staging map. Keep
+        // the old overlay row to update postings without a second decode.
+        let old = ov.materialized.row(p.op.key)?
+        let row = RowState {}
+        if old is .Some(held) { row = held.clone() }
+        else {
+            let .Ok(prior) = base(p.op.key) else { fail .Corrupt }
+            if move prior is .Some(found) { row = move found }
+        }
+        let _ = apply_primitive_op(mut row,head.saturating_add(p.local_seq),p.op)?
+        ov.materialized.put(p.op.key,old,row,schema)?
+        keys.push(p.op.key.clone())
+    } else {
+        let staged = stage_pending(ov.materialized,p,head,commands,base) catch { _ => fail .Corrupt }
+        keys = staged.keys_cloned()
+        commit_pending(mut ov.materialized,move staged,schema)?
+    }
     ov.next_local_seq += 1
     ov.pending.push(p.clone())
     (move p,move keys)
