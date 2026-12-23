@@ -155,6 +155,13 @@ test("a row in several groups stays in the partition it was created in, whatever
   expect(await commit(edit("named", { partition: "blue" }))).toEqual(["blue"]);
   expect(await commit(edit("no", { partition: "azure" }))).toEqual(["cross-partition write"]);
   expect(await commit(edit("no", { id: "missing", partition: "blue" }))).toEqual(["Row not found"]);
+  // A refused put earlier in the request does not say where the row is.
+  const kept = put("x", ...row.syncGroups);
+  expect(await commit(put("x", "azure"), kept, edit("kept"))).toEqual(["blue", "blue", "immutable_partition_key"]);
+  expect(await commit({ ...put("x", "azure"), partition: "blue" }, kept, edit("kept"))).toEqual(["blue", "blue", "cross-partition write"]);
+  expect(await commit({ ...put("y", "azure"), partition: "blue" }, edit("no", { id: "y" }), put("y", "blue"), edit("ok", { id: "y" })))
+    .toEqual(["blue", "blue", "cross-partition write", "Row not found"]);
+  expect(await commit({ op: "delete", model: "Note", id: "y" })).toEqual(["blue"]);
   expect(await commit({ op: "delete", model: "Note", id: "x" }, put("x", ...row.syncGroups), edit("named"))).toEqual(["blue", "blue", "blue"]);
   // Every refusal reaches the caller, also beside a write the workspace accepts, and only a retry is acknowledged.
   const mixed = mutations(edit("no", { partition: "azure" }), edit("no", { id: "missing" }), edit("no", { fields: { unknown: 1 } }), edit("named"));

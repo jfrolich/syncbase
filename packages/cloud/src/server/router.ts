@@ -52,8 +52,11 @@ function validate(c: EngineConfig, op: MutationOp) {
  * Only the owning sequencer may claim a new row, after its write policy passes. */
 export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntry[]): Promise<ServerBatch> {
   const base = resolver(c.partitions);
+  const dynamic = (op: MutationOp) => c.partitions.strategy === "syncGroup" || (c.partitions.strategy === "field" && !!c.partitions.fields[op.model]);
   const owners = new Map<MutationOp, string>();
-  const puts = new Map<string, string | Promise<string>>();
+  /** The partition the directory gives a row, else the one an earlier put of this request creates it in. */
+  const stored = new Map<string, Promise<string | undefined>>();
+  const created = new Map<string, Promise<string | undefined>>();
   const rejected: ServerBatch["rejected"] = [];
   const refusals: RequestResult[] = [];
   const requests: Promise<void>[] = [];
@@ -63,42 +66,42 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
       rejected.push(...refused);
       if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected: refused, ackedClientEventIds: [], seqs: [] });
     };
-    entry.mutations = entry.mutations.filter(m => {
+    for (const m of entry.mutations) {
       try {
         const op = m.op;
         validate(c, op);
         const key = JSON.stringify([op.model, op.id]);
-        const locate = () => puts.get(key) ?? env.FANOUT.getByName(shardName(c, key)).locate(key);
-        let owner: string | undefined | Promise<string | undefined>;
-        if (op.op !== "put" && (c.partitions.strategy === "syncGroup" || (c.partitions.strategy === "field" && c.partitions.fields[op.model]))) {
-          owner = locate();
-        } else {
+        const earlier = created.get(key);
+        const locate = () => {
+          if (!stored.has(key)) stored.set(key, Promise.resolve(env.FANOUT.getByName(shardName(c, key)).locate(key)));
+          return stored.get(key)!.then(pid => pid ?? earlier);
+        };
+        let found: Promise<string | undefined>;
+        if (op.op !== "put" && dynamic(op)) found = locate();
+        else {
           const pid = base.resolveOp(op, entry.syncGroups);
-          let target: string | Promise<string> = pid;
-          if (c.partitions.strategy === "syncGroup") {
-            partition.parse(pid);
-            // A stored row lists its groups sorted: the one it was created with need not come first.
-            const groups = op.syncGroups ?? [];
-            if (groups.length > 1) target = Promise.resolve(locate()).then(held => held !== undefined && groups.includes(held) ? held : pid);
-          }
-          if (op.op === "put") puts.set(key, target);
-          owner = target;
+          if (c.partitions.strategy === "syncGroup") partition.parse(pid);
+          // A stored row lists its groups sorted: the one it was created with need not come first.
+          const groups = op.syncGroups ?? [];
+          found = c.partitions.strategy === "syncGroup" && groups.length > 1
+            ? locate().then(held => held !== undefined && groups.includes(held) ? held : pid) : Promise.resolve(pid);
         }
-        requests.push(Promise.resolve(owner).then(pid => {
-          // The directory decides. A client may name the partition too, and must then be right.
+        // The directory decides. A client may name the partition too, and must then be right.
+        const owner = found.then(pid => {
           const reason = pid === undefined ? "Row not found" : (op.partition ?? pid) !== pid ? "cross-partition write" : undefined;
-          if (reason) refuse(m, reason);
-          else {
-            delete op.partition;
-            owners.set(op, pid!);
-          }
+          if (!reason) return pid;
+          refuse(m, reason);
+        });
+        if (op.op === "put") created.set(key, owner.then(pid => pid ?? earlier));
+        requests.push(owner.then(pid => {
+          if (pid === undefined) return;
+          delete op.partition;
+          owners.set(op, pid);
         }));
-        return true;
       } catch {
         refuse(m, "Invalid mutation or partition field");
-        return false;
       }
-    });
+    }
   }
   await Promise.all(requests);
   for (const entry of entries) entry.mutations = entry.mutations.filter(m => owners.has(m.op));
