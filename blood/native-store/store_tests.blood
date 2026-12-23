@@ -32,3 +32,29 @@ test "escaped keys, conditional replacement and interrupted JSONL append on disk
         }
     }
 }
+
+/// The simulated disk, which keeps every directory it makes: note those opened to be synced in a
+/// file of it.
+priv layer Noted(): std.sim.Disk needs { std.sim.Disk } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if op is .Open { path, how } && how is .Read { 
+            let old: Vec<u8> = match (try std.sim.Disk.run(.Read { path: "/synced" })) { .Ok(.Bytes { bytes }) => bytes, _ => [] }
+            old.append_cloned(syncbase.core.copy_bytes("$path\n"))
+            let _ = std.sim.Disk.run(.Write { path: "/synced", bytes: old })?
+        }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { std.sim.Disk.faults_from(mut t,max_eio_op,max_space) }
+}
+test "a new directory is synced in the one that holds it, up to one that was there" {
+    provide { std.sim.SimDisk } { provide { Noted() } { provide { std.sys.SimFs } {
+        let _ = open("/a")?
+        let _ = open("/a/b/c")?
+        let _ = open("/a/b/c")?
+        assert std.sys.Fs.read_text("/synced")? == "/\n/a/b\n/a\n"
+    } } }
+    assert parent("/a/b//") == "/a" && parent("a") == "." && parent("/a") == "/"
+}

@@ -61,6 +61,9 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     let objects = syncbase.native_store.open("$path/objects")?
     let log = std.sync.Mutex.new(ServerWal.open(path,opts.wal_fsync)?)
     errdefer { log.into_inner().close() }
+    // Whoever made these may have died before it synced them.
+    syncbase.native_store.sync_dir(root)?
+    syncbase.native_store.sync_dir(path)?
     let engine = recover(log,objects,opts)?
     engine.set_defer_jobs(true)
     engine.set_block_cache_bytes(opts.cache_bytes/4)
