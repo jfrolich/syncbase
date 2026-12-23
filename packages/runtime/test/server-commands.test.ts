@@ -154,6 +154,31 @@ test("beforeWrite cannot assign a group the caller lacks; a server command can",
   expect((await seq.commitBatch(entry("cmd", [{ op: "command", name: "audit", model: "Issue", id: rid("a"), payload: null }], ["team:a"]))).events[0]?.syncGroups).toEqual(groups);
 });
 
+test("checks see the groups of a batch on the rows the engine gives them to", async () => {
+  const seen: unknown[] = [];
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+    beforeWrite: ({ op }) => { seen.push([op.op, op.id, op.syncGroups]); return { ok: true }; } });
+  const [a, b, c] = [rid("a"), rid("b"), rid("c")];
+  const both = ["team:a", "team:b"];
+  const batch = (id: string, ops: MutationOp[], syncGroups: string[]): MutationOp => ({ op: "batch", model: "Issue", id, ops, syncGroups });
+  const written = async (op: MutationOp) => {
+    seen.length = 0;
+    const { rejected, events } = await seq.commitBatch(entry(crypto.randomUUID(), [op], both));
+    expect(rejected).toEqual([]);
+    const rows = await Promise.all([a, b, c].map(id => seq.getAuthoritativeRow("Issue", id)));
+    return { seen: [...seen], groups: rows.map(row => row?.syncGroups), event: events[0]!.syncGroups };
+  };
+  // Its own row: the last write of it, whatever groups the others name. The other row keeps none.
+  expect(await written(batch(a, [put(a, {}, ["team:b"]), put(b, {}, []), patch(a, { title: "x" })], ["team:a"]))).toEqual({
+    seen: [["put", a, ["team:b"]], ["put", b, []], ["patch", a, ["team:a"]]], groups: [["team:a"], [], undefined], event: ["team:a"] });
+  // Its own row is not written: every row it gives no groups.
+  expect((await written(batch(a, [patch(b, {}), put(c, {}, ["team:b"])], ["team:a"]))).groups).toEqual([["team:a"], ["team:a"], ["team:b"]]);
+  // Empty groups make a row public, also with a put, which keeps a row's groups on its own.
+  expect((await written(batch(b, [put(b, { title: "y" }, [])], []))).groups).toEqual([["team:a"], [], ["team:b"]]);
+  expect((await seq.commitBatch(entry("lacks", [batch(b, [patch(b, {})], ["team:b"])], ["team:a"]))).rejected[0]?.reason).toContain("cannot assign sync group 'team:b'");
+  expect((await seq.commitBatch(entry("prefix", [batch(b, [patch(b, {})], ["other"])], ["other"]))).rejected[0]?.reason).toBe("forbidden: invalid group prefix");
+});
+
 test("a CRDT write never replaces a plain field, whoever produced it", async () => {
   const bytes = PnCounterCrdtCodec.createDoc().increment("alice", 4);
   const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: rid("a"), field, update: bytes });

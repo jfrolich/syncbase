@@ -188,6 +188,30 @@ function firstError(ops: MutationOp[], check: (op: MutationOp) => string | undef
   }
 }
 
+/**
+ * `op` with a batch's groups on the operations that assign them, so every check reads what is
+ * stored. The rows they go to are the engine's (`expand_into`): the batch's own row, or, when it
+ * does not write that one, each row it gives no groups of its own.
+ */
+function withRowGroups(op: MutationOp): MutationOp {
+  if (op.op !== "batch" || !op.syncGroups) return op;
+  const { syncGroups, ...batch } = op;
+  const last = new Map<string, { at: number; own: boolean }>();
+  op.ops.forEach((inner, at) => {
+    const key = JSON.stringify([inner.model, inner.id]);
+    last.set(key, { at, own: last.get(key)?.own || !!inner.syncGroups?.length });
+  });
+  const primary = last.get(JSON.stringify([op.model, op.id]));
+  const ops = [...op.ops];
+  for (const { at } of primary ? [primary] : [...last.values()].filter(row => !row.own)) {
+    const inner = ops[at]!;
+    // The engine keeps a row's groups on a put without any, and reads none of a checkpoint.
+    if ((inner.op === "put" && !syncGroups.length) || inner.op === "crdtCheckpoint") ops.push({ op: "patch", model: inner.model, id: inner.id, fields: {}, syncGroups });
+    else ops[at] = { ...inner, syncGroups };
+  }
+  return { ...batch, ops };
+}
+
 /** The partition is on the event (`partitionId`), never in the log's ops. */
 function withoutPartition(op: MutationOp): MutationOp {
   if (op.op === "batch" && op.ops.some(inner => "partition" in inner)) op = { ...op, ops: op.ops.map(withoutPartition) };
@@ -597,6 +621,8 @@ export async function planCommit(
         for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: migrationError });
         continue;
       }
+      // A scope stamps its own groups below.
+      if (!scoped) opToApply = withRowGroups(opToApply);
       if (touches(mutationOpRowKeys(opToApply))) await flush();
       // Read-through views load the rows this op touches before they are read.
       if (view.prefetchRows) {
@@ -624,8 +650,8 @@ export async function planCommit(
       }
 
       // Default authorization check #2: user cannot create rows in, or move rows into,
-      // syncGroups they do not belong to. The final check below holds `beforeWrite` and shared
-      // commands to the same rule; only a server command or a trusted write may assign others.
+      // syncGroups they do not belong to. The final check below holds batches, `beforeWrite` and
+      // shared commands to the same rule; only a server command or a trusted write may assign others.
       const requestedTargetGroups = extractOpSyncGroups(opToApply);
       if (
         rowAuth && requestedTargetGroups.length > 0 &&

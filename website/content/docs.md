@@ -1062,7 +1062,7 @@ Importing a file and restoring a snapshot check every row ID first. One ID that 
 
 ### Write policies
 
-The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. Such a write fails with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
+The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. It also covers the `syncGroups` of a `batch`. They go to the row the batch names or, when the batch does not write that row, to each row it writes without groups of its own. `beforeWrite` sees them on those writes. Such a write fails with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
 
 **A `beforeWrite` hook must have no side effects.** It runs before the commit is durable, and the commit can still fail or be retried after it. Send email, call another service or charge a card from an [outbox job](#transactional-outbox) instead.
 

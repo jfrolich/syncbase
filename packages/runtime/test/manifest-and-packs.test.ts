@@ -638,6 +638,10 @@ describe("authorized page prefixes", () => {
       [at("team:a", command(rid("away"), "team:b")), `cross-partition write: the data of Issue '${rid("away")}' belongs in 'team:b', not 'team:a'`],
       [at("team:a", { op: "batch", model: "Issue", id: rid("x"), ops: [patch(rid("x"), { title: "no" }), put(rid("y"), {}, ["team:b"])] }),
         `cross-partition write: the data of Issue '${rid("y")}' belongs in 'team:b', not 'team:a'`],
+      // A batch's own groups go to its row, or to the rows it writes without any.
+      [at("team:a", { op: "batch", model: "Issue", id: rid("x"), syncGroups: ["team:b"], ops: [patch(rid("x"), { title: "no" })] }), "immutable_partition_key"],
+      [at("team:a", { op: "batch", model: "Issue", id: rid("none"), syncGroups: ["team:b"], ops: [put(rid("y"), {}, [])] }),
+        `cross-partition write: the data of Issue '${rid("y")}' belongs in 'team:b', not 'team:a'`],
       [at("team:a", patch(rid("x"), { title: "yes" })), undefined],
       [at("team:a", command(rid("made"), "team:a")), undefined],
       // Rows keep their groups sorted: "both" now lists team:a first and still belongs to team:b.
