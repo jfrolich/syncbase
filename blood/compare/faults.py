@@ -308,6 +308,24 @@ def a_connection_misses_nothing_while_it_joins(exe, d, probe):
 
 
 @case
+def a_row_that_comes_back_is_not_evicted(exe, d, probe):
+    """One commit takes two rows from a client and brings one of them back. The client hears of both
+    in one frame, or it could break off between them and never hear of the second."""
+    with Server(exe, d) as s:
+        def move(key, group, n):
+            return dict(clientEventId=f'{key}{n}', op=dict(op='put', model='Team', id=key, fields=dict(name=f'{n}'), syncGroups=[group]))
+        s.call('mutate', dict(mutations=[move('x', 'a', 1), move('y', 'a', 2)]))
+        with Peer(s, after=2) as p:
+            p.send(type='hello', subscriptions=[], lastSeq=2, schemaVersion=1, ackId=1)
+            p.until('subscribed')
+            s.call('mutate', dict(mutations=[move('x', 'b', 3), move('x', 'a', 4), move('y', 'b', 5)]))
+            batch = p.recv()['batch']
+            assert [e['seq'] for e in batch['events']] == [4]
+            keys = [k['id'] for k in batch.get('evictedKeys') or [dict(id='in another frame'), *p.until('evict')['keys']]]
+    return blood_only(exe, keys == ['y'], keys)
+
+
+@case
 def a_slow_disk_does_not_stop_the_sockets(exe, d, probe):
     """Pings are answered while mutations of other sockets wait for the disk."""
     with Server(exe, d) as s:

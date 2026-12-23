@@ -217,27 +217,32 @@ priv fn publish(mut s: Socket, p: Published) {
     if p.head <= joined { return }
     if s.tx.len() >= MOST_UNSENT || s.lagged.is_some() { s.lagged = .Some(p.head); return }
     let batch = Batch { head_seq: p.head, prev_seq: .Some(std.num.max(s.last,joined)) }
-    let keys: Vec<syncbase.core.WireValue> = []
-    let seq: u64 = 0
+    // Rows that moved out of the peer's groups, unless a later commit here brings them back: the
+    // peer takes the events first, and would then drop them.
+    let gone = std.BTreeMap.new<syncbase.core.RowKey,u64>()
     for (r,hashes) in p.records {
         let visible = true
         if r.groups is .Some(g) && !g.after.is_empty() {
             visible = shares(s.user.sync_groups,g.after)
-            if !visible && shares(s.user.sync_groups,g.removed) {
-                keys.push(.Object([("model",.String(r.event.op.key.model.clone())),("id",.String(r.event.op.key.id.clone()))]))
-                seq = std.num.max(seq,r.event.seq)
-            }
+            if !visible && shares(s.user.sync_groups,g.removed) { gone.insert(r.event.op.key.clone(),r.event.seq) }
         } else if r.event.op.groups is .Some(groups) && !groups.is_empty() { visible = shares(s.user.sync_groups,groups) }
         if !visible { continue }
         let subscribed = hashes.is_empty() || s.subscriptions.is_empty()
         for h in hashes { if s.subscriptions.get_view(h) is .Some(_) { subscribed = true; break } }
-        if subscribed { batch.events.push(r.clone()) }
+        if subscribed { let _ = gone.remove(r.event.op.key); batch.events.push(r.clone()) }
     }
     if !batch.events.is_empty() {
         s.last = std.num.max(s.last,p.head)
+        // In one frame: after the events alone the peer would not ask for this group again.
+        gone.for_each { k,_n => batch.evicted.push(k.clone()) }
         send(mut s,delta_frame(server_batch(batch)))
-    }
-    if !keys.is_empty() {
+    } else if !gone.is_empty() {
+        let keys: Vec<syncbase.core.WireValue> = []
+        let seq: u64 = 0
+        gone.for_each { k,n =>
+            keys.push(.Object([("model",.String(k.model.clone())),("id",.String(k.id.clone()))]))
+            seq = std.num.max(seq,n)
+        }
         send(mut s,.Object([("type",.String("evict")),("keys",.Array(keys)),("seq",syncbase.core.WireValue.number(seq.to_f64())),
             ("headSeq",syncbase.core.WireValue.number(p.head.to_f64()))]))
     }
