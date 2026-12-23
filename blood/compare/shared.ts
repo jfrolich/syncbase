@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-export { arg, Engine, EMPTY, frame, IDS, issueId, issueRow, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
+export { arg, Engine, EMPTY, files, frame, IDS, issueId, issueRow, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
 
 const arg = (name: string, fallback?: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -177,6 +177,82 @@ function rng(seed: number) {
   return { next, int: (n: number) => Math.floor(next() * n), pick: <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)]! };
 }
 type Rng = ReturnType<typeof rng>;
+
+/** Taking files apart, to damage them behind right checksums. */
+function files() {
+  type Block = { field: number; flag: number; data: Uint8Array; packed: boolean };
+  type Parsed = { footer: Uint8Array; blocks: Block[]; trailer: Uint8Array };
+
+  function lz4Raw(x: Uint8Array): Uint8Array {
+    const out = new Uint8Array(new DataView(x.buffer, x.byteOffset).getUint32(0, true));
+    let i = 4, o = 0;
+    const more = (n: number) => { if (n === 15) for (let b = 255; b === 255; n += b) b = x[i++]!; return n; };
+    while (i < x.length) {
+      const token = x[i++]!, lit = more(token >> 4);
+      out.set(x.subarray(i, i + lit), o); i += lit; o += lit;
+      if (i >= x.length) break;
+      const from = o - (x[i]! | (x[i + 1]! << 8)); i += 2;
+      for (let n = more(token & 15) + 4, k = 0; k < n; k++) out[o++] = out[from + k]!;
+    }
+    return out.slice(0, o);
+  }
+
+  function parseFile(file: Uint8Array): Parsed {
+    const index = file[2] === 0x49; // SBIDX001, not SBSEG001
+    const trailer = file.slice(-32), t = new DataView(trailer.buffer), start = Number(t.getBigUint64(0, true));
+    const footer = file.slice(start, start + t.getUint32(8, true)), f = new DataView(footer.buffer);
+    const blocks: Block[] = [];
+    for (let at = index ? 4 : 32, n = f.getUint32(at - 4, true); n > 0; n--) {
+      for (let i = 0; i < (index ? 6 : 4); i++) {
+        at += 4 + f.getUint32(at, true);
+        if (index && i % 3 === 2) at += 8; // document id
+      }
+      const field = at, off = Number(f.getBigUint64(at, true)), flag = field + (index ? 16 : 20);
+      const data = file.slice(off, off + f.getUint32(at + 8, true));
+      blocks.push({ field, flag, data, packed: (footer[flag]! & 1) === 1 });
+      at = field + 21 + (index && footer[flag]! & 2 ? 5 : 0);
+    }
+    return { footer, blocks, trailer };
+  }
+
+  function damage(x: Uint8Array, r: Rng): Uint8Array {
+    const k = r.int(7), at = r.int(x.length);
+    if (k === 0) return Uint8Array.from([...x, ...Array.from({ length: 1 + r.int(4) }, () => r.int(256))]);
+    if (k === 1) return x.slice(0, at);
+    const y = x.slice();
+    if (k === 2) y[at] = r.int(256);
+    else if (k === 3) y[at]! += r.pick([1, 255]);
+    else if (k === 4) y[at] = r.pick([0, 0x7f, 0x80, 0xff]);
+    else if (k === 5) y[Math.min(at, r.int(12))]! += r.pick([1, 255]); // counts, sizes and first tokens
+    else y[x.length - 1 - Math.min(at, r.int(3))]! ^= r.pick([1, 16, 128]); // the end, padded in bit-packed frames
+    return y;
+  }
+
+  /** `file` with one block or its footer damaged, and every offset, length and checksum made right again. */
+  function reseal(file: Uint8Array, r: Rng): Uint8Array {
+    const { footer, blocks, trailer } = parseFile(file), f = new DataView(footer.buffer);
+    const inFooter = r.next() < 0.3;
+    if (!inFooter && blocks.length) {
+      const b = r.pick(blocks), raw = b.packed && r.next() < 0.8;
+      b.data = damage(raw ? lz4Raw(b.data) : b.data, r);
+      if (raw) footer[b.flag]! &= 0xfe;
+    }
+    let at = 8;
+    for (const b of blocks) {
+      f.setBigUint64(b.field, BigInt(at), true);
+      f.setUint32(b.field + 8, b.data.length, true);
+      f.setUint32(b.field + 12, Bun.hash.crc32(b.data), true);
+      at += b.data.length;
+    }
+    const last = inFooter ? damage(footer, r) : footer, t = new DataView(trailer.buffer);
+    t.setBigUint64(0, BigInt(at), true);
+    t.setUint32(8, last.length, true);
+    t.setUint32(12, Bun.hash.crc32(last), true);
+    if (r.next() < 0.05) trailer[r.int(32)]! ^= 1 << r.int(8);
+    return new Uint8Array(Buffer.concat([file.subarray(0, 8), ...blocks.map((b) => b.data), last, trailer]));
+  }
+  return { lz4Raw, parseFile, reseal };
+}
 
 const MODELS = ["Issue", "Issue2", "Team", "É", ""] as const;
 const IDS = ["", "a", "a\0", "ab", "b", "é", "ê", "\u{1F600}", "\u{1F601}", "~", ...Array.from({ length: 40 }, (_, i) => `id-${i}`)];

@@ -8,7 +8,7 @@
  * Compression may differ, so files are compared by what readers find in them. `compare/rust/src/index.rs`
  * answers -5 for an input that Rust reads and Blood refuses on purpose: Blood must answer -1.
  */
-import { arg, Engine, frame, IDS, issueId, issueRow, MODELS, rng, type Rng, row, same, transforms, utf8, W } from "./shared";
+import { arg, Engine, files, frame, IDS, issueId, issueRow, MODELS, rng, type Rng, row, same, transforms, utf8, W } from "./shared";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const engines = [rust, blood];
@@ -45,83 +45,7 @@ function write(what: string, op: number, input: Uint8Array): Uint8Array[] | numb
   return [x.file, y.file];
 }
 
-const { lz4Raw, parseFile, reseal } = files();
-
-/** Taking files apart, to damage them behind right checksums. */
-function files() {
-  type Block = { field: number; flag: number; data: Uint8Array; packed: boolean };
-  type Parsed = { footer: Uint8Array; blocks: Block[]; trailer: Uint8Array };
-
-  function lz4Raw(x: Uint8Array): Uint8Array {
-    const out = new Uint8Array(new DataView(x.buffer, x.byteOffset).getUint32(0, true));
-    let i = 4, o = 0;
-    const more = (n: number) => { if (n === 15) for (let b = 255; b === 255; n += b) b = x[i++]!; return n; };
-    while (i < x.length) {
-      const token = x[i++]!, lit = more(token >> 4);
-      out.set(x.subarray(i, i + lit), o); i += lit; o += lit;
-      if (i >= x.length) break;
-      const from = o - (x[i]! | (x[i + 1]! << 8)); i += 2;
-      for (let n = more(token & 15) + 4, k = 0; k < n; k++) out[o++] = out[from + k]!;
-    }
-    return out.slice(0, o);
-  }
-
-  function parseFile(file: Uint8Array): Parsed {
-    const index = file[2] === 0x49; // SBIDX001, not SBSEG001
-    const trailer = file.slice(-32), t = new DataView(trailer.buffer), start = Number(t.getBigUint64(0, true));
-    const footer = file.slice(start, start + t.getUint32(8, true)), f = new DataView(footer.buffer);
-    const blocks: Block[] = [];
-    for (let at = index ? 4 : 32, n = f.getUint32(at - 4, true); n > 0; n--) {
-      for (let i = 0; i < (index ? 6 : 4); i++) {
-        at += 4 + f.getUint32(at, true);
-        if (index && i % 3 === 2) at += 8; // document id
-      }
-      const field = at, off = Number(f.getBigUint64(at, true)), flag = field + (index ? 16 : 20);
-      const data = file.slice(off, off + f.getUint32(at + 8, true));
-      blocks.push({ field, flag, data, packed: (footer[flag]! & 1) === 1 });
-      at = field + 21 + (index && footer[flag]! & 2 ? 5 : 0);
-    }
-    return { footer, blocks, trailer };
-  }
-
-  function damage(x: Uint8Array, r: Rng): Uint8Array {
-    const k = r.int(7), at = r.int(x.length);
-    if (k === 0) return Uint8Array.from([...x, ...Array.from({ length: 1 + r.int(4) }, () => r.int(256))]);
-    if (k === 1) return x.slice(0, at);
-    const y = x.slice();
-    if (k === 2) y[at] = r.int(256);
-    else if (k === 3) y[at]! += r.pick([1, 255]);
-    else if (k === 4) y[at] = r.pick([0, 0x7f, 0x80, 0xff]);
-    else if (k === 5) y[Math.min(at, r.int(12))]! += r.pick([1, 255]); // counts, sizes and first tokens
-    else y[x.length - 1 - Math.min(at, r.int(3))]! ^= r.pick([1, 16, 128]); // the end, padded in bit-packed frames
-    return y;
-  }
-
-  /** `file` with one block or its footer damaged, and every offset, length and checksum made right again. */
-  function reseal(file: Uint8Array, r: Rng): Uint8Array {
-    const { footer, blocks, trailer } = parseFile(file), f = new DataView(footer.buffer);
-    const inFooter = r.next() < 0.3;
-    if (!inFooter && blocks.length) {
-      const b = r.pick(blocks), raw = b.packed && r.next() < 0.8;
-      b.data = damage(raw ? lz4Raw(b.data) : b.data, r);
-      if (raw) footer[b.flag]! &= 0xfe;
-    }
-    let at = 8;
-    for (const b of blocks) {
-      f.setBigUint64(b.field, BigInt(at), true);
-      f.setUint32(b.field + 8, b.data.length, true);
-      f.setUint32(b.field + 12, Bun.hash.crc32(b.data), true);
-      at += b.data.length;
-    }
-    const last = inFooter ? damage(footer, r) : footer, t = new DataView(trailer.buffer);
-    t.setBigUint64(0, BigInt(at), true);
-    t.setUint32(8, last.length, true);
-    t.setUint32(12, Bun.hash.crc32(last), true);
-    if (r.next() < 0.05) trailer[r.int(32)]! ^= 1 << r.int(8);
-    return new Uint8Array(Buffer.concat([file.subarray(0, 8), ...blocks.map((b) => b.data), last, trailer]));
-  }
-  return { lz4Raw, parseFile, reseal };
-}
+const { parseFile, reseal } = files();
 
 const MAX_DOC = (1n << 64n) - 1n;
 const ID_BASES = [0n, 0n, (1n << 16n) - 100n, (1n << 32n) - 100n, (5n << 32n) - 3n, (1n << 63n) - 100n, (1n << 64n) - 400n];
@@ -201,7 +125,7 @@ type Post = { doc: bigint; tf: number; len: number; row: string };
 type List = { model: string; index: string; key: string; posts: Post[] };
 const INDEXES = ["__del", "__doc", "__ft:body", "__ft:é", "__sg", "status", "__ord:rank"] as const;
 const LENGTHS = [1, 1, 1, 2, 127, 128, 129, 256, 257, 700];
-const listKind = (index: string) => (index === "__doc" ? 2 : index.startsWith("__ft:") ? 1 : 0);
+const listKind = (index: string): number => (index === "__doc" ? 2 : index.startsWith("__ft:") ? 1 : 0);
 const byKey = (a: List, b: List) =>
   byBytes(utf8(a.model), utf8(b.model)) || byBytes(utf8(a.index), utf8(b.index)) || byBytes(utf8(a.key), utf8(b.key));
 /** `n` ascending document ids of `lo..lo + width`. */

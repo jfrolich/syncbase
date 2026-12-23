@@ -4,13 +4,14 @@
  *
  *   bun blood/compare/store.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only objects,log] [--bench]
  */
-import { arg, Engine, rng, type Rng, same, utf8, W } from "./shared";
+import { arg, Engine, files, issueRow, rng, type Rng, same, utf8, W } from "./shared";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const engines = [rust, blood];
 const seen: Record<string, number> = {};
 const tally = (what: string, n = 1) => { seen[what] = (seen[what] ?? 0) + n; };
 let seed = 0;
+const { reseal } = files();
 
 type Answer = Uint8Array | number;
 
@@ -68,13 +69,13 @@ function log(r: Rng) {
 
 type Json = null | boolean | number | bigint | string | Json[] | { [k: string]: Json };
 /** JSON text with bigints as integers, as serde_json writes them. */
-const text = (x: Json): string => {
+const jsonText = (x: Json): string => {
   if (typeof x === "bigint") return String(x);
-  if (Array.isArray(x)) return `[${x.map(text).join()}]`;
+  if (Array.isArray(x)) return `[${x.map(jsonText).join()}]`;
   if (x === null || typeof x !== "object") return JSON.stringify(x);
-  return `{${Object.entries(x).map(([k, v]) => `${JSON.stringify(k)}:${text(v)}`).join()}}`;
+  return `{${Object.entries(x).map(([k, v]) => `${JSON.stringify(k)}:${jsonText(v)}`).join()}}`;
 };
-const blob = (x: Json) => new W().bytes(utf8(text(x))).done();
+const blob = (x: Json) => new W().bytes(utf8(jsonText(x))).done();
 
 /** Random manifests, in the shapes Rust and the TypeScript hosts write. */
 function shapes(r: Rng) {
@@ -142,7 +143,7 @@ function twist(s: string, r: Rng): string {
 function manifests(r: Rng) {
   const f = shapes(r);
   for (const [op, make] of [[3, f.manifest], [4, f.v2]] as const) {
-    let s = text(make());
+    let s = jsonText(make());
     if (r.next() < 0.6) { s = twist(s, r); tally("unusual manifests"); }
     // What a TypeScript host stores after reading it: large integers are rounded.
     else if (r.next() < 0.3) { s = JSON.stringify(JSON.parse(s)); tally("manifests through a TypeScript host"); }
@@ -199,7 +200,7 @@ function queries(r: Rng) {
     after: maybe(cursor, 0.2), includeTotal: some(() => r.next() < 0.5), select: maybe(() => list(3, name)),
     aggregate: maybe(() => most({ groups: some(() => list(4, group)), measures: list(5, measure), having: maybe(() => filter(1)), orderBy: some(() => list(3, sort)), limit: maybe(count) }), 0.3),
   });
-  let s = text(spec);
+  let s = jsonText(spec);
   if (r.next() < 0.3) s = s.replace(r.pick([/"t":"\w+"/g, /"type":"\w+"/g, /"v":[^,}]*/g, /"(asc|last|value|sum)"/g, /"field":/g, /null/g]), (m) => (r.next() < 0.5 ? m : r.pick(['"t":"I64"', '"t":"F64"', '"type":"all"', '"v":1', '"v":null', '"x"', '"Field":', "[]"])));
   const x = ask(`query ${s}`, 6, new W().bytes(utf8(s)).done());
   if (typeof x === "number") { tally("queries refused"); return; }
@@ -231,10 +232,408 @@ function values(r: Rng) {
   tally("canonical values", n);
 }
 
-const parts = { objects, log, manifests, queries, values };
+type Field = { name: string; indexed: boolean; text: boolean; codec?: string };
+type Schema = { name: string; fields: Field[]; indexes: { name: string; fields: string[] }[] }[];
+/** A store as its manifest has it: segments in chains of disjoint keys, oldest first. */
+type Store = { chains: string[][]; index: string; levels: string | null };
+
+/** Reads the records of an answer. */
+class In {
+  private at = 0;
+  private readonly d: DataView;
+  constructor(readonly x: Uint8Array) { this.d = new DataView(x.buffer, x.byteOffset, x.length); }
+  get left() { return this.x.length - this.at; }
+  u8() { return this.x[this.at++]!; }
+  u32() { this.at += 4; return this.d.getUint32(this.at - 4, true); }
+  text() { const n = this.u32(); this.at += n; return Buffer.from(this.x.subarray(this.at - n, this.at)).toString(); }
+  rest() { return this.x.slice(this.at); }
+}
+
+const ids = (s: Store) => s.chains.flat().map((x) => JSON.parse(x).id as string);
+const runIds = (index: string) => ((JSON.parse(index).runs ?? []) as { id: string }[]).map((x) => x.id);
+
+/** The life of one store in each engine: they do the same, and hand their stores to each other. */
+function history(r: Rng) {
+  const t = r.pick([0, 0, 0, 1]), target = r.pick([1, 2 ** 40, 2 ** 40, 3000]), exact = target !== 3000;
+  const starts = r.pick([[0, 0], [2 ** 32 - 30, 7], [2n ** 53n + 1n, 0], [2n ** 63n - 3000n, 0]]);
+  const start = `{"nextDocId":{"Issue":${starts[0]},"Task":1000000,"Team":${starts[1]}}}`;
+  const stores: Store[] = engines.map(() => ({ chains: [], index: starts[0] ? start : '{"runs":[]}', levels: null }));
+  for (const e of engines) e.objects.clear();
+  let seq = 0, number = 0, version = 1, built = true;
+  const name = (what: string) => `${what}${number++}`;
+  const flag = (p = 0.5) => r.next() < p;
+
+  const someSchema = (): Schema => ["Issue", "Task", "Team"].map((model) => ({
+    name: model,
+    fields: [
+      ...["title", "body", "status", "rank", "headline"].map((f): Field => ({ name: f, indexed: flag(), text: f !== "rank" && flag() })),
+      { name: "votes", indexed: false, text: false, codec: r.pick(["pn_counter", "PN-Counter"]) }, { name: "note", indexed: false, text: false, codec: "yjs" },
+    ],
+    indexes: [["by_rank", ["status", "rank"]], ["same", ["body"]], ["solo", ["rank"]]].filter(() => flag()).map(([n, fields]) => ({ name: n as string, fields: fields as string[] })),
+  }));
+  let schema = someSchema();
+  const putSchema = (w: W) => {
+    w.u32(schema.length);
+    for (const m of schema) {
+      w.str(m.name).u32(m.fields.length);
+      for (const f of m.fields) { w.str(f.name).u8(Number(f.indexed)).u8(Number(f.text)).u8(Number(!!f.codec)); if (f.codec) w.str(f.codec); }
+      w.u32(m.indexes.length);
+      for (const i of m.indexes) { w.str(i.name).u32(i.fields.length); for (const f of i.fields) w.str(f); }
+    }
+    return w;
+  };
+  const putStore = (s: Store, segments = s.chains.flat()) => {
+    const w = putSchema(new W().u32(t)).u32(version).bytes(utf8(`[${segments.join()}]`)).bytes(utf8(s.index)).u8(Number(s.levels !== null));
+    return s.levels === null ? w : w.bytes(utf8(s.levels));
+  };
+
+  /** What a manifest entry says, but for what compression decides; and where files end, if that is left open. */
+  const plain = (json: string) => exact ? json.replace(/"byteSize":\d+/g, "").replace(/"footer":\{[^}]*\}/g, "")
+    : JSON.stringify(JSON.parse(json, (k, v) => (k === "byteSize" || k === "footer" || k === "files" ? undefined : v)));
+  const both = (what: string, texts: string[], how = plain) => same(`seed ${seed}: ${what}`, how(texts[0]!), how(texts[1]!));
+  /** Has both engines do a step on their stores. An error must be the same, and ends the step. */
+  const step = (what: string, op: number, input: (s: Store) => W): In[] | number => {
+    const [a, b] = engines.map((e, i) => e.store(op, input(stores[i]!).done())) as [Answer, Answer];
+    if (typeof a === "number" || typeof b === "number") { same(`seed ${seed}: ${what}`, a, b); tally(`${what}: refused`); return a as number; }
+    tally(what);
+    return [new In(a), new In(b)];
+  };
+  /** The same, for a step that must not fail in a store that is whole. */
+  const must = (what: string, op: number, input: (s: Store) => W): In[] => {
+    const x = step(what, op, input);
+    if (typeof x === "number") throw new Error(`seed ${seed}: ${what} failed (${x})`);
+    return x;
+  };
+  const rest = (what: string, x: In[]) => same(`seed ${seed}: ${what}`, x[0]!.rest(), x[1]!.rest());
+
+  const words = ["sync", "Search", "ΟΔΟΣ", "istanbul", "a", "é", "42", "the", "the"];
+  const text = () => Array.from({ length: r.int(7) }, () => r.pick(words)).join(r.pick([" ", "-", ", "]));
+  const counts = (of: string) => { const w = new W().raw(utf8("SBW\x01")).u8(9).u8(2); for (const k of ["p", "n"]) w.u8(1).raw(utf8(k)).u8(9).u8(1).u8(of.length).raw(utf8(of)).u8(4).u32(1 + r.int(9)); return w.done(); };
+  const model = () => r.pick(["Issue", "Issue", "Issue", "Team", "Task", "__sb_dedup"]);
+  const partitions = ["p0", "p1", "p2"];
+  /** The change that one write makes to a row. */
+  const change = (w: W, m: string, id: string) => {
+    seq++;
+    const kind = r.pick(["put", "put", "patch", "patch", "delete", "stray"]), put = kind === "put" || m === "__sb_dedup", gone = !put && kind === "delete";
+    const partition = put && flag(0.6);
+    w.str(m).str(id).u64(seq).u8(Number(gone) | (Number(kind === "stray" && !put) << 1) | (Number(partition) << 2));
+    if (gone) w.u64(seq);
+    if (partition) w.str(r.pick(partitions));
+    w.u64(put ? seq : 0);
+    const groups = put || flag(0.1) ? ["g:1", "g:2", "u:é"].filter(() => flag(0.4)) : null;
+    w.u64(groups ? seq : 0).u32(groups?.length ?? 0);
+    for (const g of groups ?? []) w.str(g);
+    const fields: [string, () => void][] = m === "__sb_dedup" ? [
+      ["createdAt", () => { w.u8(0).u8(3).num(8, (d, a) => d.setFloat64(a, r.pick([seq * 10, seq * 10, NaN, -1, 1e300]), true)); }],
+      ["seq", () => { if (flag()) w.u8(0).u8(2).u64(seq); else w.u8(0).u8(4).str("none"); }],
+    ] : gone ? [] : [
+      ["body", () => { w.u8(0).u8(4).str(text()); }], ["headline", () => { w.u8(0).u8(4).str(text()); }],
+      ["note", () => { w.u8(1).u64(0).bytes(new Uint8Array()).u32(2).u64(seq).bytes(Uint8Array.of(r.int(3))).u64(seq).bytes(Uint8Array.of(r.int(3))); }],
+      ["rank", () => { if (flag()) w.u8(0).u8(2).u64(r.int(9)); else w.u8(0).u8(3).num(8, (d, a) => d.setFloat64(a, r.pick([1.5, -2, 7]), true)); }],
+      ["status", () => { if (flag(0.1)) w.u8(0).u8(0); else w.u8(0).u8(4).str(r.pick(["todo", "done", "do\0ing"])); }],
+      ["title", () => { w.u8(0).u8(4).str(text()); }],
+      ["votes", () => { w.u8(1).u64(0).bytes(flag(0.2) ? counts("base") : new Uint8Array()).u32(1).u64(seq).bytes(counts(r.pick(["x", "y"]))); }],
+    ];
+    const some = fields.filter(() => flag(put ? 0.7 : 0.3));
+    w.u32(some.length);
+    for (const [f, write] of some) { w.str(f).u64(seq); write(); }
+    tally(`rows ${put ? "put" : kind}`);
+  };
+
+  const flush = (what = "flushes") => {
+    const n = r.pick([1, 3, 10, 40, flag(0.1) ? 300 : 5]), keys = new Map<string, [string, string]>();
+    while (keys.size < n) { const m = model(), id = `${flag(0.1) ? "x" : "row-"}${r.int(n > 40 ? 400 : 50)}`; keys.set(`${m}/${id}`, [m, id]); }
+    if (n === 3 && flag(0.05)) keys.set("again", [...keys.values()][0]!);
+    const segment = name("s"), file = name("i"), block = r.pick([512, 4096, 16384]), rows = new W().u32(keys.size);
+    for (const [m, id] of keys.values()) change(rows, m, id);
+    const x = step(what, 8, (s) => putStore(s).str(segment).str(file).u32(block).raw(rows.done()));
+    if (typeof x === "number") return;
+    const metas = x.map((a) => a.text()), updates = x.map((a) => a.text()), next = x.map((a) => a.text());
+    both("flushed segment", metas); both("index update", updates); both("index after a flush", next); rest("documents of a flush", x);
+    stores.forEach((s, i) => { s.chains.push([metas[i]!]); s.index = next[i]!; });
+    jsonOf(2, updates);
+  };
+
+  /** Both read what each wrote, and at times something unusual. */
+  const jsonOf = (kind: number, texts: string[]) => {
+    for (const s of texts) {
+      if (flag(0.7)) continue;
+      const x = twist(s, r), a = ask(`index JSON ${kind} ${x}`, 18, new W().u8(kind).bytes(utf8(x)).done());
+      tally(typeof a === "number" ? "index JSON refused" : "index JSON");
+      same(`seed ${seed}: index JSON again`, utf8(s), (ask("index JSON again", 18, new W().u8(kind).bytes(utf8(s)).done()) as Uint8Array).slice(4));
+    }
+  };
+
+  const compact = (all = flag(0.4), migrations?: Json) => {
+    const n = stores[0]!.chains.length, lo = all ? 0 : r.int(n), hi = all ? n : lo + 1 + r.int(n - lo), whole = lo === 0 && hi === n;
+    if (!n) return;
+    const id = name("c"), mark = whole ? r.int(seq + 1) : 0, stream = flag();
+    const x = must(migrations ? "compactions that migrate" : "compactions", 9, (s) => {
+      const w = putStore(s, s.chains.slice(lo, hi).flat()).u64(mark).u8(Number(!!migrations));
+      if (migrations) w.u32(version);
+      w.u8(Number(!!migrations));
+      if (migrations) w.bytes(utf8(jsonText(migrations)));
+      return w.str(id).u8(1).u8(Number(stream));
+    });
+    const metas = x.map((a) => a.text());
+    both("compacted segment", metas);
+    stores.forEach((s, i) => s.chains.splice(lo, hi - lo, [metas[i]!]));
+  };
+
+  const mergeRows = () => {
+    const n = stores[0]!.chains.length;
+    if (!n) return;
+    if (flag(0.6)) share();
+    const lo = flag(0.6) ? 0 : r.int(n), hi = lo + 1 + r.int(n - lo), prefix = name("m"), interrupt = flag();
+    const range = (x: string) => { const m = JSON.parse(x); return m.minKey ? [m.minKey, m.maxKey] as { model: string; id: string }[] : null; };
+    const block = r.pick([512, 16384]), ahead = r.pick([0, 1, 2000, 262_144]), groups = r.pick([64, 2]), located = flag(), known = flag(0.7), prune = flag(0.7) ? r.int(seq + 2) : null;
+    const before = flag(0.4) ? r.int(seq + 1) : null, since = flag(0.4) ? r.int(seq * 10 + 1) : null, fold = flag();
+    const alike = stores[0]!.chains.flat().join() === stores[1]!.chains.flat().join();
+    const x = must(interrupt ? "row merges, interrupted" : "row merges", 10, (s) => {
+      const w = putSchema(new W().u32(t)).u8(2).u32(block).u32(version).str(prefix).u64(target).u64(ahead).u32(groups).u32(hi - lo);
+      for (const chain of s.chains.slice(lo, hi)) {
+        w.u32(chain.length);
+        for (const f of chain) {
+          const k = range(f);
+          w.str(JSON.parse(f).id).u8(Number(located)).u8(Number(known && !!k));
+          if (known && k) w.str(k[1]!.model).str(k[1]!.id);
+        }
+      }
+      w.u8(Number(prune !== null)); if (prune !== null) w.u64(prune);
+      const others = [...s.chains.slice(0, lo), ...s.chains.slice(hi)].flat().map(range).filter((k) => !!k);
+      w.u32(others.length);
+      for (const k of others) for (const x of k!) w.str(x.model).str(x.id);
+      w.u8(Number(before !== null)); if (before !== null) w.u64(before);
+      w.u8(Number(since !== null)); if (since !== null) w.u64(since);
+      return w.u8(Number(fold)).u8(Number(interrupt));
+    });
+    const metas = x.map((a) => { const out: string[] = []; for (let s = a.text(); s; s = a.text()) out.push(s); return out; });
+    if (exact) same(`seed ${seed}: outputs of a row merge`, metas[0]!.length, metas[1]!.length);
+    if (exact) metas[0]!.forEach((m, i) => both("output of a row merge", [m, metas[1]![i]!]));
+    // Only over the same files are the ranges asked for the same.
+    if (alike && exact) { rest("account of a row merge", x); tally("row merges with equal requests"); }
+    tally("row merge outputs", metas[0]!.length);
+    stores.forEach((s, i) => s.chains.splice(lo, hi - lo, ...(metas[i]!.length ? [metas[i]!] : [])));
+  };
+
+  const layout = (x: In[]) => {
+    const runs = x.map((a) => a.text()), levels = x.map((a) => (a.u8() ? a.text() : null));
+    both("layout", runs);
+    if (exact) both("levels", levels.map(String));
+    if (levels[0] !== null) jsonOf(1, levels as string[]);
+    return { runs, levels };
+  };
+  /** Swap a finished job in, after what landed since it began. */
+  const land = (what: string, base: Store[], replaced: string[][], l: { runs: string[]; levels: (string | null)[] }, stats?: string[]) => {
+    const key = l.levels[0] === null ? null : name("levels");
+    const x = step(what, 12, (s) => {
+      const i = stores.indexOf(s), w = new W().bytes(utf8(base[i]!.index)).bytes(utf8(s.index)).bytes(utf8(`{"runs":${l.runs[i]}}`)).u32(replaced[i]!.length);
+      for (const id of replaced[i]!) w.str(id);
+      w.u8(Number(key !== null)); if (key !== null) w.str(key);
+      w.u8(Number(!!stats)); if (stats) w.bytes(utf8(stats[i]!));
+      return w;
+    });
+    if (typeof x === "number") return false;
+    same(`seed ${seed}: ${what}: lost`, x[0]!.left, x[1]!.left ? x[0]!.left || -1 : 0);
+    if (!x[0]!.left) { tally(`${what}: lost`); return false; }
+    const next = x.map((a) => a.text());
+    both(what, next);
+    stores.forEach((s, i) => { s.index = next[i]!; s.levels = l.levels[i]!; });
+    jsonOf(0, next);
+    return true;
+  };
+  const snapshot = () => stores.map((s) => ({ ...s }));
+  const indexJob = () => {
+    const base = snapshot(), fan = r.pick([2, 2, 3, 8]), force = flag(0.2), prefix = name("j"), ahead = r.pick([1, 5000, 262_144]), interrupt = flag();
+    const x = must("index steps", 11, (s) => putStore(s).u32(fan).u8(Number(force)).u64(target).u64(ahead).str(prefix).u8(Number(interrupt)));
+    same(`seed ${seed}: a step is due`, x[0]!.u8(), x[1]!.u8());
+    if (!x[0]!.left && !x[1]!.left) return;
+    tally(`index steps ${["to merge", "to reclaim", "forced"][x[0]!.u8()]}${interrupt ? ", interrupted" : ""}`); x[1]!.u8();
+    const inputs = x.map((a) => Array.from({ length: a.u32() }, () => a.text()));
+    same(`seed ${seed}: inputs of a step`, inputs[0]!.join(), inputs[1]!.join());
+    const l = layout(x);
+    if (flag(0.5)) for (let i = r.int(3); i >= 0; i--) flush("flushes that land in a job");
+    if (flag(0.1)) rebuild();
+    land("index steps swapped in", base, inputs, l);
+  };
+  const rebuild = (landing = flag(0.4)) => {
+    const base = snapshot(), budget = r.pick([1, 3000, 3000, 2 ** 30]), prefix = name("b"), interrupt = flag();
+    const x = step("rebuilds", 13, (s) => putStore(s).u64(budget).u64(target).str(prefix).u8(Number(interrupt)));
+    if (typeof x === "number") return false;
+    same(`seed ${seed}: documents of a rebuild`, x[0]!.u32(), x[1]!.u32()); x.forEach((a) => a.u32());
+    const l = layout(x), stats = x.map((a) => a.text());
+    both("result of a rebuild", stats);
+    if (landing) flush("flushes that land in a job");
+    return land("rebuilds swapped in", base, base.map((s) => runIds(s.index)), l, stats);
+  };
+  const migrate = () => {
+    const from = version++;
+    schema = someSchema();
+    const m = () => r.pick(["Issue", "Team", "Task"]), f = () => r.pick(["title", "body", "status", "rank", "headline"]);
+    const steps = Array.from({ length: 1 + r.int(4) }, () => r.pick<() => Json>([
+      () => ({ kind: "addField", model: m(), field: f(), defaultValue: r.pick<Json>(["new", 3, null]) }), () => ({ kind: "renameField", model: m(), from: f(), to: f() }),
+      () => ({ kind: "dropField", model: m(), field: f() }), () => ({ kind: "castField", model: m(), field: f(), toKind: r.pick(["string", "int", "float", "bool"]) }),
+      () => ({ kind: "renameModel", from: "Team", to: "Task" }), () => ({ kind: "dropModel", model: r.pick(["Task", "None"]) }),
+      () => ({ kind: "recomputeSyncGroups", model: m(), templates: ["t:{status}", "{id}"] }),
+    ])());
+    built = false;
+    compact(true, { irVersion: 1, schemaVersion: version, schemaHash: "h", models: [], commands: [], migrations: [{ fromVersion: from, toVersion: version, steps }] });
+    // An index of the old schema: only that both say the same.
+    if (flag(0.3)) { verify(); flush("flushes before a rebuild"); }
+    built = rebuild(false);
+  };
+  const evict = () => {
+    const p = r.pick(partitions), segment = name("e"), file = name("i");
+    const x = must("evictions", 16, (s) => putStore(s).str(p).str(segment).str(file));
+    const [old, metas, now, index, stats] = [0, 1, 2, 3, 4].map(() => x.map((a) => a.text())) as [string[], string[], string[], string[], string[]];
+    both("deleted before", old, String); both("segment after an eviction", metas); both("deleted after", now, String); both("index after an eviction", index);
+    both("recount", stats, String);
+    stores.forEach((s, i) => { s.chains = [[metas[i]!]]; s.index = index[i]!; s.levels = null; });
+  };
+  const reads = () => {
+    const all = stores.map(ids);
+    if (!all[0]!.length || all[0]!.length !== all[1]!.length) return;
+    const k = r.int(all[0]!.length), w = new W().u64(r.pick([0, 3000, 1e6])), n = 1 + r.int(12);
+    w.u32(n);
+    for (let i = 0; i < n; i++) {
+      const id = () => `${r.pick(["row-", "row-", "x", ""])}${r.int(60)}`;
+      if (flag(0.6)) { w.u8(1).str(model()).str(id()).u8(Number(flag(0.2))); continue; }
+      w.u8(0).str(r.pick([model(), "J", ""]));
+      for (let e = 0; e < 2; e++) { const some = flag(); w.u8(Number(some)); if (some) w.str(id()); }
+    }
+    if (exact) rest("reads of a segment", must("reads of a segment", 17, (s) => new W().u32(t).str(all[stores.indexOf(s)]![k]!).raw(w.done())));
+  };
+
+  /** Rows, index contents and the check of the store. */
+  function verify() {
+    rest("rows and lists", must("comparisons of whole stores", 15, putStore));
+    const x = must(built ? "checks" : "checks with an old index", 14, (s) => putStore(s).u8(Number(built)));
+    const report = Buffer.from(x[0]!.rest()).toString();
+    // Without files the counts are the same; how many files there are depends on compression.
+    const how = (a: In) => { const s = Buffer.from(a.rest()).toString(); return exact ? s : s.replace(/"(indexFiles|segments)":\d+/g, ""); };
+    same(`seed ${seed}: check`, how(x[0]!), how(x[1]!));
+    if (built && report[0] !== "{") throw new Error(`seed ${seed}: the store breaks rule ${report.charCodeAt(0)}`);
+  }
+  /** Drop every object that the manifests no longer name. */
+  const collect = () => stores.forEach((s, i) => {
+    const files = new Set([s.index, s.levels ?? "{}"].flatMap((x) => { const runs = JSON.parse(x).runs ?? {}; return (Array.isArray(runs) ? runs.map((q) => q.files ?? []) : Object.values(runs)).flat() as { id: string }[]; }).map((f) => `index/${f.id}.sbidx`));
+    const keep = new Set([...ids(s), ...files]);
+    for (const k of engines[i]!.objects.keys()) if (!keep.has(k)) engines[i]!.objects.delete(k);
+  });
+  const load = (e: Engine, files: Map<string, Uint8Array>) => { e.objects.clear(); for (const [k, v] of files) e.objects.set(k, v); };
+  /** Both go on with the store of one. */
+  function share() {
+    const i = r.int(2);
+    load(engines[1 - i]!, new Map(engines[i]!.objects));
+    Object.assign(stores[1 - i]!, { ...stores[i]!, chains: stores[i]!.chains.map((c) => [...c]) });
+    tally(`stores of ${engines[i]!.name} that both go on with`);
+  }
+  const swap = () => {
+    const files = engines.map((e) => new Map(e.objects));
+    engines.forEach((e, i) => load(e, files[1 - i]!));
+    stores.reverse();
+    tally("stores handed to the other engine");
+  };
+
+  flush();
+  for (let i = 4 + r.int(14); i > 0; i--) {
+    r.pick([flush, flush, flush, flush, compact, mergeRows, mergeRows, indexJob, indexJob, indexJob, rebuild, migrate, evict, reads, swap, share, collect, verify])();
+  }
+  if (!built) built = rebuild(false);
+  collect(); swap(); verify();
+  tally("histories");
+  const again = (s: Store) => { const w = putStore(s).str("again").str("again").u32(4096).u32(30); for (let i = 0; i < 30; i++) change(w, i < 15 ? "Issue" : "Team", `row-${i}`); return w; };
+  if (built) damage(r, t, stores, (s) => putStore(s).u8(1), again, share);
+}
+
+/** Checks of a store that is not whole: both must name the same rule. */
+function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, again: (s: Store) => W, share: () => void) {
+  share();
+  const store = stores[0]!, files = rust.objects;
+  if (!files.size) return;
+  for (let i = 0; i < 6; i++) {
+    const s: Store = { ...store, chains: store.chains.map((c) => [...c]) }, undo = new Map(files), key = r.pick([...files.keys()]), hurt = r.int(files.get(key)!.length);
+    const num = (text: string, of: RegExp) => { const all = [...text.matchAll(of)]; if (!all.length) return text; const m = r.pick(all), at = m.index + m[0].length - m[1]!.length; return text.slice(0, at) + String(BigInt(m[1]!) + r.pick([1n, 1n, BigInt(m[1]!) ? -1n : 1n])) + text.slice(at + m[1]!.length); };
+    let bad: Uint8Array | null = null;
+    switch (r.int(9)) {
+      case 0: for (const e of engines) e.objects.delete(key); break;
+      case 1: case 2: bad = t ? files.get(key)!.map((x, at) => (at === hurt ? x ^ 8 : x)) : reseal(files.get(key)!, r); for (const e of engines) e.objects.set(key, bad); break;
+      case 3: s.index = num(s.index, r.pick([/"(?:dead|docs|deletes|tokens)":(\d+)/g, /"tier":(\d+)/g, /"nextDocId":\{[^}]*?:(\d+)/g, /"docRanges":\{"\w+":\[(\d+)/g])); break;
+      case 4: if (s.levels) s.levels = num(s.levels, /"(?:docs|deletes|byteSize)":(\d+)/g); break;
+      case 5: s.chains.splice(r.int(s.chains.length), 1); break;
+      case 6: { const x = JSON.parse(s.index); if (/\d{16}/.test(s.index)) break; if (r.next() < 0.5) x.runs.splice(r.int(x.runs.length), 1); else x.runs.reverse(); s.index = JSON.stringify(x); break; }
+      case 7: {
+        // An index that was lost with its counters: new documents get the numbers of old ones.
+        const x = new In(rust.store(8, again({ ...s, index: '{"runs":[]}', levels: null }).done()) as Uint8Array), meta = x.text();
+        x.text(); s.index = x.text(); s.levels = null; s.chains.push([meta]);
+        for (const k of ["again", "index/again.sbidx"]) { const v = files.get(k); if (v) blood.objects.set(k, v); }
+        break;
+      }
+      default: { const c = r.int(s.chains.length); if (s.chains[c]?.length) s.chains[c]![0] = num(s.chains[c]![0]!, /"byteSize":(\d+)/g); }
+    }
+    const [a, b] = engines.map((e) => e.store(14, input(s).done())) as [Answer, Answer];
+    // `index.ts` establishes what Blood refuses on purpose: rows that contradict their footer.
+    const id = new W().u32(0).str(key).str("").str("");
+    const refused = bad && !t && key[0] !== "i" && b instanceof Uint8Array && b[0] === 2 && rust.index(1, id.bytes(bad).done()) === -5;
+    if (refused) tally("damaged stores refused by design");
+    else same(`seed ${seed}: check of a damaged store`, a, b);
+    if (!refused && a instanceof Uint8Array) tally(a.length > 1 ? "damaged stores that pass" : `stores that break rule ${a[0]}`);
+    if (typeof a === "number") tally("manifests that name no files");
+    for (const e of engines) { e.objects.clear(); for (const [k, v] of undo) e.objects.set(k, v); }
+  }
+}
+
+const parts = { objects, log, manifests, queries, values, history };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 for (seed = first; seed < first + seeds; seed++) {
   for (const [name, run] of Object.entries(parts)) if (!only.length || only.includes(name)) run(rng(seed));
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(seen));
+
+if (process.argv.includes("--bench")) {
+  // Five consolidations of an issue tracker, 100,000 rows in all, a fifth of which later ones change.
+  const r = rng(7), none = new W().u32(0).u32(1).str("Issue").u32(8), each = 20_000;
+  const fields: [string, number, number][] = [["assigneeId", 1, 0], ["createdAt", 1, 0], ["description", 0, 1], ["priority", 1, 0], ["status", 1, 0], ["teamId", 1, 0], ["title", 0, 1], ["votes", 0, 0]];
+  for (const [f, indexed, text] of fields) none.str(f).u8(indexed).u8(text).u8(0);
+  const schema = none.u32(1).str("team_status").u32(2).str("teamId").str("status").u32(1).done();
+  const input = (segments: string[], index: string) => new W().raw(schema).bytes(utf8(`[${segments.join()}]`)).bytes(utf8(index)).u8(0);
+  const segments: string[] = [];
+  let index = '{"runs":[]}';
+  for (const e of engines) e.objects.clear();
+  for (let i = 0; i < 5; i++) {
+    const ids = [...Array(each).keys()].map((k) => i * each + k), again = i ? Array.from({ length: each / 4 }, () => r.int(i * each)) : [];
+    const all = [...new Set([...again, ...ids])], w = input(segments, index).str(`s${i}`).str(`i${i}`).u32(16384).u32(all.length);
+    for (const k of all) w.raw(issueRow(r, k, i + 1));
+    const x = new In(rust.store(8, w.done()) as Uint8Array);
+    segments.push(x.text()); x.text(); index = x.text();
+  }
+  const kept = new Map(rust.objects), load = (e: Engine) => { e.objects.clear(); for (const [k, v] of kept) e.objects.set(k, v); };
+  load(blood);
+  const compaction = (stream: number) => input(segments, index).u64(0).u8(0).u8(0).str("c").u8(1).u8(stream).done();
+  const whole = new In(rust.store(9, compaction(1)) as Uint8Array).text();
+  kept.set("c", rust.objects.get("c")!);
+  const merge = new W().raw(schema.subarray(0, -4)).u8(1).u32(16384).u32(1).str("m").u64(16 << 20).u64(262_144).u32(64).u32(segments.length);
+  for (const s of segments) { const m = JSON.parse(s); merge.u32(1).str(m.id).u8(1).u8(1).str("Issue").str(m.maxKey.id); }
+  merge.u8(0).u32(0).u8(0).u8(0).u8(0).u8(0);
+  const rows = JSON.parse(whole).rowCount.toLocaleString("en");
+  const work: [string, number, Uint8Array][] = [
+    [`compact 5 segments to ${rows} rows`, 9, compaction(1)],
+    ["the same as a row merge job", 10, merge.done()],
+    [`rebuild the index of ${rows} rows`, 13, input([whole], index).u64(8 << 20).u64(16 << 20).str("b").u8(0).done()],
+  ];
+  const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1]!;
+  for (const [name, op, data] of work) {
+    // The most memory a new engine takes, above what it has before the call.
+    const peaks = engines.map((e) => { const fresh = new Engine(e.name, arg(e.name)); load(fresh); const before = fresh.memory; fresh.store(op, data); return (fresh.memory - before) / 2 ** 20; });
+    const times: number[][] = [[], []];
+    for (let i = 0; i < 9; i++) for (const k of i % 2 ? [1, 0] : [0, 1]) {
+      load(engines[k]!);
+      const t0 = performance.now(), x = engines[k]!.store(op, data);
+      if (i >= 2) times[k]!.push(performance.now() - t0);
+      if (typeof x === "number") throw new Error(`bench ${name}: ${x}`);
+    }
+    const [a, b] = times.map(median) as [number, number];
+    console.log(`${name.padEnd(40)} rust ${a.toFixed(0).padStart(5)} ms ${peaks[0]!.toFixed(1).padStart(6)} MB  blood ${b.toFixed(0).padStart(5)} ms ${peaks[1]!.toFixed(1).padStart(6)} MB  blood/rust ${(b / a).toFixed(2)}`);
+  }
+}

@@ -63,6 +63,14 @@ pub fn json_u8(mut p: std.json.Pull) -> u8 fails { std.json.Bad } {
     v.to_u8()
 }
 
+/// An `i64`; `-0` is a float to serde.
+pub fn json_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    let raw = p.read_raw()?
+    if std.bytes.cmp(raw, "-0") == .Equal { fail refuse(p, "i64") }
+    let q = json_pull(raw)
+    q.read_i64()?
+}
+
 pub fn json_strs(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
     let (out, inside): (Vec<str>, bool) = ([], false)
     while json_item(mut p, mut inside)? { out.push(p.read_str()?) }

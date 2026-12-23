@@ -24,7 +24,7 @@ extern "C" {
 }
 
 /// The runner's objects, kept in the JS heap, with the defaults of `ObjectStore`.
-struct JsObjects;
+pub struct JsObjects;
 
 fn host(op: u32, key: &str, offset: u64, n: u64, data: &[u8], out: &mut [u8]) -> Result<usize> {
     let r = unsafe {
@@ -119,11 +119,11 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
             Ok(())
         }
         7 => canonical(r, w),
-        _ => Err(Error::Validation("op".into())),
+        _ => crate::history::run(op, r, w),
     }
 }
 
-fn json<T: DeserializeOwned>(r: &mut BinReader<'_>) -> Result<T> {
+pub fn json<T: DeserializeOwned>(r: &mut BinReader<'_>) -> Result<T> {
     serde_json::from_slice(&r.read_bytes()?).map_err(|e| Error::Serialization(e.to_string()))
 }
 

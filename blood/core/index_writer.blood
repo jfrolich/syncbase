@@ -115,6 +115,23 @@ pub fn IndexWriter.push_doc(mut w: IndexWriter, doc: u64) fails { StoreError } {
     w.pushed()
 }
 
+/// Append a document to the open list, which is full-text. `tf` is at least 1.
+pub fn IndexWriter.push_term(mut w: IndexWriter, doc: u64, tf: u32, len_code: u8) fails { StoreError } {
+    w.check_next(doc)?
+    w.pending.docs.push(doc)
+    w.pending.tfs.push(tf)
+    w.pending.len_codes.push(len_code)
+    w.pushed()
+}
+
+/// Append a document and its row to the open list, which is a document table.
+pub fn IndexWriter.push_row(mut w: IndexWriter, doc: u64, id: str) fails { StoreError } {
+    w.check_next(doc)?
+    w.pending.docs.push(doc)
+    w.pending.push_row(id)
+    w.pushed()
+}
+
 /// Append an encoded frame of the open list's kind. Its body is copied as it is, unless
 /// postings are waiting and it fits beside them: then both become one frame. Answers
 /// whether it was copied.

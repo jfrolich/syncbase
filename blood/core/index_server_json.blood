@@ -1,0 +1,161 @@
+/// The JSON of `ServerIndex` and what goes with it, as serde_json writes it.
+namespace syncbase.core
+
+priv const SERVER_INDEX_FIELDS: [str; 5] = ["runs", "levels", "nextDocId", "stats", "schema"]
+
+pub fn json_server_index(mut p: std.json.Pull) -> ServerIndex fails { std.json.Bad } {
+    let out = ServerIndex {}
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, SERVER_INDEX_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.runs = json_index_runs(mut p)? }
+            1 => { out.levels = if json_null(mut p)? { .None } else { .Some(p.read_str()?) } }
+            2 => { out.next_doc_id = json_counts(mut p)? }
+            3 => { out.stats = json_stats(mut p)? }
+            _ => { out.schema = p.read_str()? }
+        }
+    }
+    out
+}
+
+impl ToJson for ServerIndex {
+    fn write_json(x: ServerIndex, mut w: std.json.Writer) {
+        w.begin_object()
+        put_field(mut w, "runs", x.runs)
+        put_field(mut w, "levels", x.levels)
+        put_field(mut w, "nextDocId", x.next_doc_id)
+        put_field(mut w, "stats", x.stats)
+        put_field(mut w, "schema", x.schema)
+        w.end_object()
+    }
+}
+
+pub fn ServerIndex.from_json(data: [u8]) -> ServerIndex fails { Error } {
+    let p = json_pull(data)
+    let x = json_server_index(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    x
+}
+
+priv const INDEX_LEVELS_FIELDS: [str; 3] = ["formatVersion", "runs", "kind"]
+
+pub fn json_index_levels(mut p: std.json.Pull) -> IndexLevels fails { std.json.Bad } {
+    let out = IndexLevels { kind: "" }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, INDEX_LEVELS_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.format_version = json_u32(mut p)? }
+            1 => {
+                let inside = false
+                while json_key(mut p, mut inside)? is .Some(id) { out.runs.insert(id, json_index_file_metas(mut p)?) }
+            }
+            _ => { out.kind = p.read_str()? }
+        }
+    }
+    json_require(p, seen, 2)?
+    out
+}
+
+impl ToJson for IndexLevels {
+    fn write_json(x: IndexLevels, mut w: std.json.Writer) {
+        w.begin_object()
+        put_field(mut w, "formatVersion", x.format_version)
+        put_field(mut w, "kind", x.kind)
+        put_field(mut w, "runs", x.runs)
+        w.end_object()
+    }
+}
+
+pub fn IndexLevels.from_json(data: [u8]) -> IndexLevels fails { Error } {
+    let p = json_pull(data)
+    let x = json_index_levels(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    x
+}
+
+impl ToJson for IndexLayout {
+    fn write_json(x: IndexLayout, mut w: std.json.Writer) {
+        w.begin_object()
+        put_field(mut w, "runs", x.runs)
+        put_field(mut w, "levels", x.levels)
+        w.end_object()
+    }
+}
+
+/// The ids, ascending.
+impl ToJson for DocSet64 {
+    fn write_json(x: DocSet64, mut w: std.json.Writer) {
+        w.begin_array()
+        let at = x.seek(0)
+        while x.next(mut at) is .Some(id) { w.u64(id) }
+        w.end_array()
+    }
+}
+
+/// `[documents, tokens]` by field, by model.
+priv fn json_stats_delta(mut p: std.json.Pull) -> std.BTreeMap<str, std.BTreeMap<str, (i64, i64)>> fails { std.json.Bad } {
+    let (out, inside) = (std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>(), false)
+    while json_key(mut p, mut inside)? is .Some(model) {
+        let (fields, within) = (std.BTreeMap.new<str, (i64, i64)>(), false)
+        while json_key(mut p, mut within)? is .Some(field) {
+            p.enter_array()?
+            if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+            let docs = json_i64(mut p)?
+            if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+            let tokens = json_i64(mut p)?
+            if p.next_elem_kind()?.is_some() { fail refuse(p, "two numbers") }
+            fields.insert(field, (docs, tokens))
+        }
+        out.insert(model, fields)
+    }
+    out
+}
+
+priv const INDEX_UPDATE_FIELDS: [str; 6] = ["baseNextDocId", "nextDocId", "statsDelta", "schema", "deleted", "file"]
+
+pub fn json_index_update(mut p: std.json.Pull) -> IndexUpdate fails { std.json.Bad } {
+    let out = IndexUpdate { base_next_doc_id: std.BTreeMap.new<str, u64>(), next_doc_id: std.BTreeMap.new<str, u64>(), stats_delta: std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>(), schema: "" }
+    let seen: u64 = 0
+    p.enter_object()?
+    while json_field(mut p, INDEX_UPDATE_FIELDS, mut seen)? is .Some(i) {
+        match i {
+            0 => { out.base_next_doc_id = json_counts(mut p)? }
+            1 => { out.next_doc_id = json_counts(mut p)? }
+            2 => { out.stats_delta = json_stats_delta(mut p)? }
+            3 => { out.schema = p.read_str()? }
+            4 => {
+                let inside = false
+                while json_key(mut p, mut inside)? is .Some(model) {
+                    let (ids, within) = (DocSet64 {}, false)
+                    while json_item(mut p, mut within)? { let _ = ids.insert(p.read_u64()?) }
+                    out.deleted.insert(model, ids)
+                }
+            }
+            _ => { out.file = if json_null(mut p)? { .None } else { .Some(json_index_file_meta(mut p)?) } }
+        }
+    }
+    json_require(p, seen, 4)?
+    out
+}
+
+impl ToJson for IndexUpdate {
+    fn write_json(x: IndexUpdate, mut w: std.json.Writer) {
+        w.begin_object()
+        put_field(mut w, "baseNextDocId", x.base_next_doc_id)
+        put_field(mut w, "nextDocId", x.next_doc_id)
+        put_field(mut w, "statsDelta", x.stats_delta)
+        put_field(mut w, "deleted", x.deleted)
+        put_field(mut w, "file", x.file)
+        put_field(mut w, "schema", x.schema)
+        w.end_object()
+    }
+}
+
+pub fn IndexUpdate.from_json(data: [u8]) -> IndexUpdate fails { Error } {
+    let p = json_pull(data)
+    let x = json_index_update(mut p) catch { _ => fail .Corrupt }
+    json_end(p) catch { _ => fail .Corrupt }
+    x
+}

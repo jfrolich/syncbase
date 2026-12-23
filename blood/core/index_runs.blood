@@ -14,6 +14,7 @@ pub const INDEX_FAN_IN: u64 = 8
 /// Above this share of superseded documents a run is rewritten on its own.
 pub const RECLAIM_DEAD_PERCENT: u64 = 30
 
+@derive(Eq)
 pub struct IndexRun {
     /// The id of its first file.
     id: str
@@ -68,7 +69,7 @@ pub fn IndexRun.needs_reclaim(r: IndexRun) -> bool {
 pub fn add_dead(mut runs: Vec<IndexRun>, model: str, id: u64) {
     for r in mut runs {
         if r.holds(model, id) {
-            r.dead += 1
+            r.dead = r.dead.saturating_add(1)
             return
         }
     }

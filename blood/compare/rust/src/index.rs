@@ -54,7 +54,7 @@ impl BlockTransformer for Js {
     }
 }
 
-fn transformer(id: u32) -> BlockTransformerRef {
+pub fn transformer(id: u32) -> BlockTransformerRef {
     if id == 0 { BlockTransformerRef::default() } else { Js(id).into() }
 }
 
@@ -95,7 +95,7 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     }
 }
 
-fn put_doc(w: &mut BinWriter, doc: Option<u64>) {
+pub fn put_doc(w: &mut BinWriter, doc: Option<u64>) {
     w.write_bool(doc.is_some());
     w.write_u64(doc.unwrap_or(0));
 }
@@ -291,7 +291,7 @@ fn read_key(r: &mut BinReader<'_>) -> Result<PostingKey> {
     Ok(PostingKey { model: r.read_str()?, index_name: r.read_str()?, key_value: r.read_str()? })
 }
 
-fn put_key(w: &mut BinWriter, k: &PostingKey) {
+pub fn put_key(w: &mut BinWriter, k: &PostingKey) {
     [&k.model, &k.index_name, &k.key_value].iter().for_each(|s| w.write_str(s));
 }
 
@@ -316,7 +316,7 @@ fn put_posting(w: &mut BinWriter, p: &Posting) {
     }
 }
 
-fn put_postings(w: &mut BinWriter, ps: &[Posting]) {
+pub fn put_postings(w: &mut BinWriter, ps: &[Posting]) {
     w.write_u32(ps.len() as u32);
     ps.iter().for_each(|p| put_posting(w, p));
 }

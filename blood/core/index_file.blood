@@ -28,6 +28,7 @@ priv fn widen_ranges(mut ranges: Vec<DocRange>, model: str, first: u64, last: u6
 }
 
 /// What a manifest records of one index file.
+@derive(Eq)
 pub struct IndexFileMeta {
     id: str
     min_key: PostingKey
