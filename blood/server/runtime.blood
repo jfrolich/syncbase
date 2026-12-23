@@ -104,7 +104,7 @@ fn syncer(state: std.sync.Mutex<Registry>, syncs: std.sync.Channel<Group>, jobs:
                     !db.spaces[i].failed
                 }
                 if ok && !applied.publication.records.is_empty() {
-                    let _ = live.send(applied.publication.clone())
+                    let _ = live.send(move applied.publication)
                     let _ = jobs.send(i)
                 }
                 respond_all(move replies,applied.answers,ok)

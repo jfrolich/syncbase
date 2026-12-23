@@ -387,6 +387,41 @@ def segments(exe, other, directory):
         check(port)
 
 
+def history(exe, other, directory):
+    def change(i):
+        op = dict(op='put', model='Issue', id=f'r{i}', syncGroups=['a'],
+                  fields=dict(title=f'r{i}', teamId='a', status='open', priority=1))
+        if i == 6:
+            op.update(op='patch', id='r1', syncGroups=['b'], fields={})
+        result = call(port,'mutate',dict(mutations=[dict(clientEventId=f'c{i}',op=op)]))
+        assert result['headSeq'] == i and not result['rejected']
+
+    def delta(after, expected, group='a', evicted=True, bootstrap=False):
+        batch = call(port,'delta',dict(lastSeq=after), group)
+        assert batch['rebootstrapRequired'] == bootstrap
+        assert [e['seq'] for e in batch['events']] == expected
+        assert [k['id'] for k in batch.get('evictedKeys',[])] == (['r1'] if evicted else [])
+        assert batch['headSeq'] == (7 if expected == [7] else 6)
+        counts['history'] += 1
+
+    with running(exe,directory,'--delta-retain','2') as (_,port):
+        for i in range(1,7):
+            change(i)
+        delta(4,[5])
+        delta(1,[2,3,4,5])
+        moved = call(port,'delta',dict(lastSeq=5),'b')['events'][0]
+        assert moved['op']['op'] == 'put' and moved['op']['fields']['title'] == 'r1'
+        assert moved['removedSyncGroups'] == ['a']
+    with running(other,directory,'--delta-retain','2') as (_,port):
+        delta(0,[1,2,3,4,5])
+        delta(0,[6],'b',False)
+        assert call(port,'/_admin/flush')['result'] == 'ok'
+        delta(1,[],evicted=False,bootstrap=True)
+        delta(6,[],evicted=False)
+        change(7)
+        delta(6,[7],evicted=False)
+
+
 def retries(exe, directory):
     with running(exe, directory,'--max-group-mutations','4') as (_,port):
         def issue(n):
@@ -616,6 +651,7 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
         assert a == b, (i,a,b)
         counts['wire'] += 1
     for name, exe in [('blood',blood), ('rust',rust)]:
+        history(exe, rust if exe == blood else blood, root/('history-'+name))
         segments(exe, rust if exe == blood else blood, root/('segments-'+name))
         retries(exe, root/('retry-'+name))
         authentication(exe, root/('auth-'+name))
@@ -624,10 +660,16 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
         stall(exe, root/('stall-'+name))
     chaos(root/'chaos')
     if '--bench' in sys.argv:
-        for name, exe in [('rust',rust), ('blood',blood)]:
-            with running(exe, root/('bench-'+name)) as (_,port):
-                call(port,'mutate',dict(mutations=[mutation(str(i),str(i),groups=['a']) for i in range(128)]))
-                call(port,'/_admin/flush')
-                for mode in ['commit','point','mixed']:
-                    print(name, mode, asyncio.run(benchmark(port,mode)), 'req/s')
+        samples = collections.defaultdict(list)
+        servers = [('rust',rust), ('blood',blood)]
+        for trial in range(3):
+            for name, exe in servers:
+                with running(exe, root/f'bench-{name}-{trial}') as (_,port):
+                    call(port,'mutate',dict(mutations=[mutation(str(i),str(i),groups=['a']) for i in range(128)]))
+                    call(port,'/_admin/flush')
+                    for mode in ['commit','point','mixed']:
+                        samples[name,mode].append(asyncio.run(benchmark(port,mode)))
+            servers.reverse()
+        for (name,mode), rates in samples.items():
+            print(name, mode, sorted(rates)[1], 'req/s', rates)
     print('PASS', dict(counts))
