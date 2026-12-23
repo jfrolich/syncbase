@@ -1,5 +1,5 @@
 import { PartitionedWorkspaceSequencer, type CommitBatchEntry, type PartitionSequencerTarget, type RequestResult, type SequencerWorkerClient } from "@syncbase/cf";
-import type { MutationOp, PendingMutation } from "@syncbase/client";
+import { type MutationOp, type PendingMutation, rowIdError } from "@syncbase/client";
 import type { ServerBatch } from "../shared/types.ts";
 import { label } from "../shared/schema.ts";
 import { check } from "./http.ts";
@@ -26,7 +26,7 @@ function byteArray(value: unknown) {
 }
 
 function validate(c: EngineConfig, op: MutationOp) {
-  check(Object.hasOwn(c.schema.models, op.model) && typeof op.id === "string" && op.id.length && op.id.length <= 512 && !op.id.includes("\x1f"));
+  check(Object.hasOwn(c.schema.models, op.model));
   const model = c.schema.models[op.model]!;
   check(op.syncGroups === undefined || (Array.isArray(op.syncGroups) && op.syncGroups.every(g => label.safeParse(g).success && !(g in Object.prototype))));
   if (op.op === "put" || op.op === "patch") {
@@ -69,6 +69,11 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
     for (const m of entry.mutations) {
       try {
         const op = m.op;
+        const invalid = rowIdError(op.id);
+        if (invalid) {
+          refuse(m, invalid);
+          continue;
+        }
         validate(c, op);
         const key = JSON.stringify([op.model, op.id]);
         const earlier = created.get(key);

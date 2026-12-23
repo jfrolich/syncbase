@@ -848,6 +848,10 @@ impl Workspace {
                     reject(out, "expected primitive batch operations".into());
                     continue;
                 }
+                if let Some(reason) = syncbase_core::write_error(&self.schema, &op) {
+                    reject(out, reason);
+                    continue;
+                }
                 let lookup = |key: &RowKey| match staged.get(key) {
                     Some(row) => Ok(Some(row.clone())),
                     None => view.get_raw(key),
@@ -946,9 +950,6 @@ impl Workspace {
         prev: Option<&RowState>,
         allowed: &[String],
     ) -> Option<String> {
-        if let Some(reason) = syncbase_core::write_error(&self.schema, op) {
-            return Some(reason);
-        }
         if prev.is_some_and(|r| {
             !r.is_deleted()
                 && !r.sync_groups.is_empty()

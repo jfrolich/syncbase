@@ -264,6 +264,47 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
     ws.close();
 }
 
+#[tokio::test]
+async fn a_row_id_that_is_not_a_lowercase_uuid_is_refused_on_every_kind_of_write() {
+    let dir = TempDir::new("row-ids");
+    let ws = open(&dir.0, Options::default());
+    let good = "0b9fcb29-5c0a-7c53-8d2e-000000000001";
+    let bad = [
+        "i1".to_string(),
+        good.to_uppercase(),
+        good.replace('-', ""),
+        format!("{{{good}}}"),
+        format!("{good}\n"),
+    ];
+    let ops = |id: &str| {
+        let id = serde_json::Value::from(id);
+        [
+            serde_json::json!({"op": "put", "model": "Issue", "id": id, "fields": {}, "syncGroups": ["a"]}),
+            serde_json::json!({"op": "patch", "model": "Issue", "id": id, "fields": {"status": "x"}}),
+            serde_json::json!({"op": "crdtUpdate", "model": "Issue", "id": id, "field": "body", "update": [0, 0]}),
+            serde_json::json!({"op": "delete", "model": "Issue", "id": id}),
+            serde_json::json!({"op": "batch", "model": "Issue", "id": good, "ops": [{"op": "delete", "model": "Issue", "id": id}]}),
+        ]
+    };
+    let send = |cid: String, op: serde_json::Value| Mutation {
+        client_event_id: cid,
+        coalesced_client_event_ids: Vec::new(),
+        op: value::mutation_op(&js(&op.to_string())),
+    };
+    for id in &bad {
+        let muts = ops(id).into_iter().enumerate();
+        let out = commit(&ws, &["a"], muts.map(|(i, op)| send(format!("{id}-{i}"), op)).collect()).await;
+        assert!(out.events.is_empty());
+        let reasons: Vec<String> = out.rejected.into_iter().map(|r| r.reason).collect();
+        let want = format!("invalid row ID '{id}': it must be a UUID, lowercase and with dashes");
+        assert_eq!(reasons, vec![want; 5]);
+    }
+    let muts = ops(good).into_iter().enumerate();
+    let out = commit(&ws, &["a"], muts.map(|(i, op)| send(format!("good-{i}"), op)).collect()).await;
+    assert_eq!((out.events.len(), out.rejected.len()), (5, 0), "{:?}", out.rejected);
+    ws.close();
+}
+
 async fn futures_join<A: std::future::Future, B: std::future::Future>(
     a: A,
     b: B,

@@ -166,6 +166,24 @@ function createInMemoryBackend(): InMemoryServerBackend {
 }
 
 describe("@syncbase/client", () => {
+  test("a row ID that is not a lowercase UUID fails at once, before the write is shown or queued", async () => {
+    const store = hostStore();
+    const upper = "0190A5B2-0000-7000-8000-000000000000";
+    const wrong = `invalid row ID '${upper}': it must be a UUID, lowercase and with dashes`;
+    for (const id of ["t1", "", upper.replaceAll("-", "").toLowerCase()]) expect(() => store.create(Todo, {}, { id })).toThrow("must be a UUID");
+    expect(() => store.create(Todo, {}, { id: upper })).toThrow(wrong);
+    store.createOverlay("draft");
+    const put = { op: "put" as const, model: "Todo", id: upper, fields: { title: "x" }, syncGroups: [] };
+    await expect(store.applyLocalToOverlay("draft", put)).rejects.toThrow(wrong);
+    await expect(store.applyLocalToOverlay("draft", { op: "batch", model: "Todo", id: rid("t"), ops: [{ ...put, id: rid("t") }, put] })).rejects.toThrow(wrong);
+    await expect(store.runCommand(incrementVotes, upper, { delta: 1 })).rejects.toThrow(wrong);
+    await settle(store);
+    expect(store.pendingCount).toBe(0);
+    expect(store.get(Todo, upper)).toBeUndefined();
+    await store.create(Todo, { title: "ok" }, { id: upper.toLowerCase() }).save();
+    expect(store.get(Todo, upper.toLowerCase())?.title).toBe("ok");
+  });
+
   test("generateId makes a random UUID without crypto.randomUUID, and stableId the version 5 UUID of its parts", () => {
     const original = globalThis.crypto;
     try {

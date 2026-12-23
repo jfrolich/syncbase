@@ -1281,6 +1281,7 @@ impl NativeCommandHandler for AdjustQuarter {
         let q = payload["quarter"].as_str().unwrap();
         let current: Json = current_json.map(|c| serde_json::from_str(&c).unwrap()).unwrap_or(Json::Null);
         let now = current["fields"][q].as_f64().unwrap_or(0.0);
+        let id = payload["row"].as_str().unwrap_or(&id);
         json!({ "ops": [{ "op": "patch", "model": model, "id": id, "fields": { q: (now + delta).round() } }] }).to_string()
     }
 }
@@ -1357,6 +1358,8 @@ fn commands_without_a_handler_queue_and_handler_errors_reject() {
     let bad = |op: Json| e.apply_local("me:x".into(), engine_op_from_client(op.to_string()).unwrap());
     assert!(bad(command("adjustQuarter", json!({ "quarter": "q1", "delta": "lots" }))).is_err());
     assert!(bad(command("noSuchCommand", json!({}))).is_err());
+    let short = bad(command("adjustQuarter", json!({ "quarter": "q1", "delta": 1, "row": "r2" }))).unwrap_err();
+    assert!(short.to_string().contains("invalid row ID 'r2'"), "{short}");
     assert_eq!(pending_ids(&e), ["me:1"]);
 
     // Without a handler, the lockfile's serverOnly `adjustQuarter` queues too.

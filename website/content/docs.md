@@ -80,6 +80,9 @@ export default defineConfig({ plugins: [react(), syncbase()] });
 // models.ts
 import { Model, model, field, belongsTo, hasMany, type ReactiveCollection } from "@syncbase/client";
 
+/** The first team. Every row ID is a UUID. */
+export const TEAM_ID = "5f0c6c1e-8a1b-4d43-9c55-2e7f3a90b6d1";
+
 @model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
@@ -108,7 +111,7 @@ For development, one command serves the models at `http://localhost:8080` from a
 
 ```bash
 bunx syncbase serve --schema src/models.ts --jwt-secret dev-secret
-bunx syncbase token --secret dev-secret --user alice --workspace default --groups team:eng
+bunx syncbase token --secret dev-secret --user alice --workspace default --groups team:5f0c6c1e-8a1b-4d43-9c55-2e7f3a90b6d1
 ```
 
 In production the server is a [Cloudflare Worker](#server-cloudflare) or [your own replicas](#server-multi-node-self-hosted), and your backend issues the tokens (see [Authorization](#authorization)).
@@ -128,7 +131,7 @@ serveSyncbaseHost({ models: MODELS });
 ```ts
 // store.ts
 import { createBrowserSyncbase } from "@syncbase/client";
-import { MODELS } from "./models";
+import { MODELS, TEAM_ID } from "./models";
 
 export const { store } = createBrowserSyncbase({
   models: MODELS,
@@ -140,7 +143,7 @@ export const { store } = createBrowserSyncbase({
   baseUrl: "http://localhost:8080",
   token: import.meta.env.VITE_SYNCBASE_TOKEN,
   userId: "alice",
-  syncGroups: ["team:eng"],
+  syncGroups: [`team:${TEAM_ID}`],
 });
 
 await store.connect(); // opens what an earlier visit saved, loads or catches up, then stays live
@@ -152,7 +155,7 @@ await store.connect(); // opens what an earlier visit saved, loads or catches up
 // App.tsx
 import { Suspense } from "react";
 import { SyncbaseProvider, useQuery } from "@syncbase/react";
-import { Issue, Team } from "./models";
+import { Issue, Team, TEAM_ID } from "./models";
 import { store } from "./store";
 
 function IssueList({ team }: { team: Team }) {
@@ -178,7 +181,7 @@ function Teams() {
   const teams = useQuery((s) => s.all(Team));
   if (teams.length === 0) {
     return (
-      <button onClick={() => void store.create(Team, { name: "Engineering" }, { id: "eng" }).save()}>
+      <button onClick={() => void store.create(Team, { name: "Engineering" }, { id: TEAM_ID }).save()}>
         New team
       </button>
     );
@@ -279,12 +282,28 @@ Declares a field whose value is a CRDT document. See [CRDT fields](#crdt-fields)
 
 | Member | Description |
 | --- | --- |
-| `id: string` | Primary key (generated if not given). |
+| `id: string` | Primary key, a UUID (generated if not given). See [Row IDs](#row-ids). |
 | `save(): Promise<this>` | Persist changed fields. A new model emits a `put`; an existing one emits a `patch` of only dirty fields. |
 | `delete(): Promise<void>` | Tombstone the row. A later `put` can recreate it; `patch` and CRDT updates do not resurrect it. |
 | `isNew`, `isDirty`, `isDeleted` | Lifecycle flags (reactive). |
 | `lifecycle` | `"new" \| "persisted" \| "deleted"`. |
 | `syncGroups: string[]` | Groups this row belongs to. |
+
+### Row IDs
+
+**Every row ID is a UUID**, of any version, written in lowercase with dashes. A new row gets a random one. When the app must know an ID in advance, make it with `stableId`, which always gives the same UUID for the same parts:
+
+```ts
+import { generateId, stableId } from "@syncbase/client";
+
+store.create(Issue, { title: "New issue" });                     // a random UUID
+store.create(Settings, {}, { id: stableId(team.id, "settings") }); // one settings row per team
+const id = generateId();                                         // a random UUID to use before you create the row
+```
+
+`stableId` needs no network and no `await`. Each part is one version 5 UUID step, so `stableId("a", "bc")` and `stableId("ab", "c")` differ. In Python, `stableId(a, b)` is `uuid5(uuid5(UUID("25286c22-77b8-567f-adba-dbbb90bf29d6"), a), b)`. Anyone who knows the parts can work out the ID, so never use it as a secret.
+
+The client throws on any other ID before it shows or saves the write. Every server also checks each write, including the ones that commands, `beforeWrite` and trusted code produce, and rejects it with `invalid row ID '…': it must be a UUID, lowercase and with dashes`. Keep a readable name, slug or external key in an indexed field. In Swift, call `UUID().uuidString.lowercased()`, because `uuidString` is uppercase. In Kotlin, `UUID.randomUUID().toString()` is already lowercase.
 
 ### On-demand scopes
 
@@ -303,7 +322,7 @@ const messages = await store.where(Message, "sessionId", session.id).load();
 release();
 ```
 
-Register the workspace `Session` model too. All models of one kind must share a single workspace parent and use an indexed string foreign key. The kind matches `[a-z][a-z0-9_-]{0,31}`. Parent IDs are immutable, never reused, and 1–256 characters without control characters or slashes in either direction. Use globally unique row IDs across scopes, such as the default `generateId()`. Do not change the foreign key or mix sources in a batch. Scoped models default to `partial`; query-only models default to `explicit`. Neither supports `instant`, and the two declarations are mutually exclusive. Changing a model's source breaks schema compatibility.
+Register the workspace `Session` model too. All models of one kind must share a single workspace parent and use an indexed string foreign key. The kind matches `[a-z][a-z0-9_-]{0,31}`. Parent IDs are [row IDs](#row-ids): immutable and never reused. A row ID must be unique across scopes, as generated ones are. Do not change the foreign key or mix sources in a batch. Scoped models default to `partial`; query-only models default to `explicit`. Neither supports `instant`, and the two declarations are mutually exclusive. Changing a model's source breaks schema compatibility.
 
 `store.scopeStatus(key)` reports `state` and `error`. States are `detached`, `bootstrapping`, `catchingUp`, `live`, `error`, `evicting` and `revoked`. React's `useScope(Message, id)` or `useScope("session", id)` holds a lease until unmount and returns the status. Watching a collection on the scope foreign key holds a lease automatically. A one-shot `.load()` releases its lease after loading. The host shares one socket per scope across tabs. `scopeDetachMs` defaults to 15,000; `maxCachedScopes` defaults to 32. Eviction skips open scopes, pending writes and drafts. Revocation also purges detached data and discards edits for that scope.
 
@@ -629,7 +648,7 @@ A watched collection holds a server subscription (an FNV-1a hash of `(model, ind
 ### Field edits
 
 ```ts
-const issue = store.create(Issue, { teamId: "eng", title: "Checkout crashes on Safari" });
+const issue = store.create(Issue, { teamId: team.id, title: "Checkout crashes on Safari" });
 await issue.save();            // put
 
 issue.status = "doing";
@@ -970,14 +989,14 @@ const host = createInProcessHost({
   loadWasm: loadSyncbaseWasm,
   transport: new WebSocketSyncTransport({ baseUrl: SYNC_URL, token: AGENT_TOKEN }),
 });
-const store = new SyncedStore({ models: MODELS, userId: "agent:reviewer", syncGroups: ["proj:42"], host });
+const store = new SyncedStore({ models: MODELS, userId: "agent:reviewer", syncGroups: [`proj:${projectId}`], host });
 await store.connect();
 
-const run = await store.query(AgentRun).where("projectId", "42").first({ suspend: false });
+const run = await store.query(AgentRun).where("projectId", projectId).first({ suspend: false });
 run.status = "running";
 await run.save();
 
-await store.create(AgentStep, { runId: run.id, projectId: "42", kind: "tool", summary: "bun test" }).save();
+await store.create(AgentStep, { runId: run.id, projectId, kind: "tool", summary: "bun test" }).save();
 await store.runCommand(recordUsage, run, { tokens: 1840, costCents: 2.1 });
 ```
 
@@ -1029,7 +1048,7 @@ When the dashboard says **Live**, each open tab follows project changes from oth
 
 Each project has a reserved, read-only `__control` workspace. It never appears in the workspace picker or application routes. `/api/projects/:projectId/control/sync/:action` accepts the owner's same-origin developer session, an owner PAT with `projects:read`, or a key for that project with `projects:read`. The supported actions are `bootstrap`, `delta`, `query`, `aggregate`, `explain`, `migration-status` and `ws`. HTTP mutations return 403 and a WebSocket mutation closes the connection with code 4403.
 
-Grant `projects:read` only to trusted developers and services. The replica includes settings, workspaces, schemas and versions, partitions, policies, user emails and memberships, public auth settings, masked key metadata, bucket and snapshot metadata, webhooks, the latest 20 deliveries per webhook and 200 log entries. Credentials, webhook headers and payloads, file contents and snapshot data stay out of the replica. Sign-in and project changes still use the HTTP API.
+Grant `projects:read` only to trusted developers and services. The replica includes settings, workspaces, schemas and versions, partitions, policies, user emails and memberships, public auth settings, masked key metadata, bucket and snapshot metadata, webhooks, the latest 20 deliveries per webhook and 200 log entries. Credentials, webhook headers and payloads, file contents and snapshot data stay out of the replica. Sign-in and project changes still use the HTTP API. Each replica row holds the item's own ID or name, such as a workspace's `acme`, in its `key` field, and its row ID is `stableId(model, key)`.
 
 ### Syncbase Cloud Data Explorer
 
@@ -1038,6 +1057,8 @@ The dashboard connects to `/api/projects/:projectId/workspaces/:workspaceId/sync
 **Preview as user** inserts `/as/:userId` before `/sync`. The server uses that member's saved groups and roles for reads and writes. Disabled users and non-members see no rows, including public rows, and cannot write or open a socket. **Preview edits affect real data.** A rejected edit rolls back and shows the policy reason. CRDT controls apply immediately, independently of **Save changes**.
 
 The Explorer keeps an in-memory replica for the current workspace, schema and identity. It queries the first page of instant models with up to 2,000 visible rows locally. Other models, larger sets and subsequent cursor pages use server queries and refresh on live changes. Switching identity discards the replica.
+
+Importing a file and restoring a snapshot check every row ID first. One ID that is not a [UUID](#row-ids) fails the request with HTTP 400, before any row is written.
 
 ### Write policies
 
@@ -1081,7 +1102,7 @@ Only a scoped outbox handler with a live lease can send `streamRelay` previews. 
 
 Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. Clients without the capability, including Swift, receive durable changes only.
 
-For search, supply `searchProjection.projector` to turn changed rows into `{ upserts, deletes }`, with stable unique document IDs, and `searchProjection.sink.emit` to durably enqueue events. The default debounce is 2 seconds. Route a scope consistently to one search partition and deliver events to `SearchProjectionIngestor.applyBatch`. Configure `projectionTargets` as a map from kind to `{ model, scopeIdField }[]` on Node. The cluster's `ingestSearchProjection(workspaceId, partition, events)` routes to the partition owner. Standalone servers take `(partition, events)`. Set `resolveQueryOnlyPartitions` to the authorized partition IDs, such as `["_search"]`, for workspace query, aggregate and explain requests. An empty array returns no results; omitting the resolver returns HTTP 400. Never include search partitions in ordinary workspace sync.
+For search, supply `searchProjection.projector` to turn changed rows into `{ upserts, deletes }`, with stable unique document IDs (each a [UUID](#row-ids)), and `searchProjection.sink.emit` to durably enqueue events. The default debounce is 2 seconds. Route a scope consistently to one search partition and deliver events to `SearchProjectionIngestor.applyBatch`. Configure `projectionTargets` as a map from kind to `{ model, scopeIdField }[]` on Node. The cluster's `ingestSearchProjection(workspaceId, partition, events)` routes to the partition owner. Standalone servers take `(partition, events)`. Set `resolveQueryOnlyPartitions` to the authorized partition IDs, such as `["_search"]`, for workspace query, aggregate and explain requests. An empty array returns no results; omitting the resolver returns HTTP 400. Never include search partitions in ordinary workspace sync.
 
 Use one `SearchProjectionIngestor` per partition owner. Node resumes unfinished work when it opens the partition. In a Durable Object, use `DoSqliteProjectionStateStore` with the sequencer's SQLite storage and await `ingestor.resume()` on wake and alarm before serving reads. Acknowledge queue deliveries only after `applyBatch` resolves.
 
@@ -1511,7 +1532,7 @@ With either kind of split, the server accepts a write only from a caller whose `
 
 To move a row, create it under a new ID in the target partition, then delete the old one. These are two separate commits.
 
-**IDs must be unique across the whole workspace.** The partition says where a write goes and is not part of a row's identity. Generated IDs are unique. If you choose IDs yourself, do not reuse one in another partition, even after deleting the row. The server does not check for this.
+**IDs must be unique across the whole workspace.** The partition says where a write goes and is not part of a row's identity. Generated IDs are unique. If you make them with `stableId`, do not reuse one in another partition, even after deleting the row. The server does not check that an ID is unique.
 
 If two partitions do hold a live row with the same ID, sync continues and every other row still applies. Clients and merged server queries show the row of the partition whose name sorts first. Fields of the two rows never mix, and an edit goes to the partition of the row on screen. The host logs a warning and lists the clash in `store.hostSyncStatus.idClashes` as `{ key, shown, hidden }`. Swift lists it in `client.idClashes`. To repair it, copy one row to a new ID and delete the original. If you delete the row that is shown, the other one appears after its next `put` or the next time it loads. The TypeScript host then reads the whole row from the server. In Swift and Kotlin, a `put` that names only some fields shows only those until the row loads again. A merged server query hides the second row without reporting it, so a client that only queries a partial model may not see the warning. A client that loaded slices of a partial model compares only the rows it receives: when the row of the first partition is outside those slices, the client shows the second row, although a server query returns neither.
 

@@ -459,6 +459,24 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
+    func testRowIdsMustBeLowercaseUUIDs() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        // `uuidString` is uppercase.
+        for id in ["n1", "A0B1C2D3-0000-4000-8000-000000000000"] {
+            XCTAssertThrowsError(try client.create("CanvasNode", id: id, fields: ["boardId": "main"], syncGroups: [])) { error in
+                XCTAssertTrue(String(describing: error).contains("must be a UUID"), "\(error)")
+            }
+            XCTAssertNil(client.row("CanvasNode", id))
+        }
+        XCTAssertEqual(client.pendingCount, 0)
+        try client.create("CanvasNode", id: UUID().uuidString.lowercased(), fields: ["boardId": "main"], syncGroups: [])
+        XCTAssertEqual(client.pendingCount, 1)
+    }
+
+    @MainActor
     func testClashingIdsAndSourceLocalEvictions() async throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")

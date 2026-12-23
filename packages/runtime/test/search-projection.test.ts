@@ -37,6 +37,8 @@ for (const backend of ["sql", "object"]) {
       ? new DoSqliteProjectionStateStore(sql) : new ObjectProjectionStateStore(objectStore, "search", epoch) });
     const first = open(1);
     const change = { ...source, kind: "aclUpdate" as const, aclSeq: 2, scopeSyncGroups: ["team:2"] };
+    const named = { ...docs(1), upserts: [{ model: "Doc", id: "eng-0", fields: { teamId: "eng" } }] };
+    await expect(first.applyBatch([docs(1), named])).rejects.toThrow("invalid row ID 'eng-0'");
     await first.applyBatch([docs(1, 2), change]);
     const visible = (team: number) => sequencer.readHotRows([`team:${team}`], "Doc").filter(r => r.row.fields.title && !r.row.deletedAt);
     expect(visible(1)).toBeEmpty();

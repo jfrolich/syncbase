@@ -351,8 +351,17 @@ export function subscriptionHash(
   return hash & 0x3fffffff;
 }
 
+const ROW_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Why `id` cannot be a row's ID, if it cannot. One spelling only, or one UUID could name two rows. */
+export function rowIdError(id: string): string | undefined {
+  if (typeof id !== "string" || !ROW_ID.test(id)) return `invalid row ID '${String(id).slice(0, 64)}': it must be a UUID, lowercase and with dashes`;
+}
+
 /** Why no row of `model` may take `op`, if it may not. The writes inside a batch or a command are checked on their own. */
 export function writeError(model: ModelSchema | undefined, op: MutationOp): string | undefined {
+  const invalid = rowIdError(op.id);
+  if (invalid) return invalid;
   // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
   if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && model?.fields.find((f) => f.name === op.field)?.fieldType !== "crdt") {
     return `invalid CRDT field: '${op.model}.${op.field}' is not one`;

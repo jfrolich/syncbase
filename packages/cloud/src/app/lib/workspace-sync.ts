@@ -1,5 +1,5 @@
 import {
-  createInProcessHost, fromWireCursor, isRowDeleted, modelSubscriptionHash, SharedPortClient, WebSocketSyncTransport,
+  createInProcessHost, fromWireCursor, isRowDeleted, modelSubscriptionHash, rowIdError, SharedPortClient, WebSocketSyncTransport,
   type ConnectionState, type LiveHostClient, type MutationOp, type QueryResult, type QuerySpec, type RowState,
   type RustWasmModule, type SchemaDescriptor, type SyncTransport, type WireQueryCursor,
 } from "@syncbase/client";
@@ -95,6 +95,8 @@ export function openWorkspace(config: Workspace, transport: Transport, status: (
     const errors = new Set<string>();
     // Import and the hex input use the JSON representation. The live engine needs real bytes.
     for (const op of ops) {
+      const invalid = rowIdError(op.id);
+      if (invalid) throw Error(invalid);
       if (op.op !== "put" && op.op !== "patch") continue;
       for (const field of schema.models[op.model]?.fields ?? []) {
         const value = op.fields[field.name];

@@ -187,6 +187,13 @@ try {
   assert.deepEqual(imported.syncGroups, membership.syncGroups);
   assert.equal(imported.fields.likes.kind, "crdt");
   await call(workspace + "/import", { rows: [{ model: "Message", id: rid("bad"), fields: {}, row: { fields: { likes: { kind: "crdt" } } } }] }, admin, "POST", 400);
+  // One bad row ID refuses the whole file before any row is written, and a client's write with a clear reason.
+  const reason = "invalid row ID 'note-1': it must be a UUID, lowercase and with dashes";
+  const rowsBefore = (await call(api + "/overview")).rows;
+  const badFile = await call(workspace + "/import", { rows: [put("fine", "a", "fine"), { ...put("", "a", "bad"), id: "note-1" }] }, admin, "POST", 400);
+  assert.equal(badFile.error, reason);
+  assert.equal((await call("/sync/mutate", mutations({ ...put("", "a", "bad"), id: "note-1" }), alice)).rejected[0].reason, reason);
+  assert.equal((await call(api + "/overview")).rows, rowsBefore);
   console.log(`PASS compaction, ${plan.io.requests} explain reads, 74 live rows, CSV round trip and product terminology`);
   const single: CreatedProject = await call("/projects", { name: "Single" });
   const singleApi = `/api/projects/${single.project.id}`;

@@ -38,6 +38,7 @@ import {
   type SchemaDescriptor,
   generateId,
   subscriptionHash,
+  rowIdError,
   writeError,
 } from "./types.ts";
 
@@ -571,7 +572,10 @@ export class SyncedStore {
     initial?: Record<string, unknown>,
     opts?: { id?: string; syncGroups?: string[] },
   ): T {
-    return new ModelCtor(this, initial, { ...opts, isNew: true });
+    const model = new ModelCtor(this, initial, { ...opts, isNew: true });
+    const invalid = rowIdError(model.id);
+    if (invalid) throw new Error(invalid);
+    return model;
   }
 
   /**
@@ -867,14 +871,14 @@ export class SyncedStore {
 
   private sourceOf(op: MutationOp, view?: string): string | undefined {
     if (op.syncGroups !== undefined) checkedSyncGroups(op.syncGroups);
+    const model = this.schema.models[op.model];
+    const invalid = writeError(model, op);
+    if (invalid) throw new Error(invalid);
     if (op.op === "batch") {
       const sources = new Set(op.ops.map(child => this.sourceOf(child, view)));
       if (sources.size !== 1) throw new Error("Batch must target one sync source");
       return sources.values().next().value;
     }
-    const model = this.schema.models[op.model];
-    const invalid = writeError(model, op);
-    if (invalid) throw new Error(invalid);
     if (model?.syncMode === "query-only") throw new Error("Cannot write a query-only model");
     if (!model?.scope) return;
     const { kind, foreignKey } = model.scope;

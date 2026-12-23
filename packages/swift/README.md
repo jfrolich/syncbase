@@ -8,6 +8,8 @@ A native iOS 17+ / macOS 14+ Syncbase client. The Rust engine (`crates/syncbase-
 import Syncbase
 import SwiftUI
 
+let boardId = "b65d8920-62e3-598e-8222-23179f08ca57" // the board's row ID, a UUID
+
 /// A model is a `Decodable` struct of the fields you read (plus `id`).
 struct CanvasNode: SyncbaseModel {
     static let modelName = "CanvasNode"
@@ -23,7 +25,7 @@ struct CanvasApp: App {
         baseURL: URL(string: "https://examples.syncbase.org/canvas/r/my-room/")!,
         lockfile: try! Data(contentsOf: Bundle.main.url(forResource: "syncbase.lock", withExtension: "json")!),
         userId: "ada",
-        syncGroups: ["board:main"]
+        syncGroups: ["board:\(boardId)"]
     ))
 
     var body: some Scene {
@@ -41,7 +43,7 @@ struct BoardView: View {
         self.client = client
         _nodes = State(initialValue: client.liveQuery(
             CanvasNode.self,
-            SyncbaseQuery(CanvasNode.self).where("boardId", "main").orderBy("y")
+            SyncbaseQuery(CanvasNode.self).where("boardId", .string(boardId)).orderBy("y")
         ))
     }
 
@@ -76,7 +78,7 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`, which writes that move rows into or out of the query then adjust. Growing `limit` asks only for the next rows, from the server's cursor after the last page. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial`), after which its queries run locally. Nothing else of the model is fetched.
 
-**Write.** `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
+**Write.** Every row ID is a UUID in lowercase: `UUID().uuidString.lowercased()`. `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
 
 **Split workspaces.** When the server splits the workspace by sync group, field or its own rule, every write must name its partition. Set `partitionOf` in the config to return a new row's partition from its model, fields and sync groups. An edit takes the partition of the row the replica holds. For a row it does not hold, pass `partition:` to `update`, `delete` or `runCommand`; otherwise the call throws `partition_required`. `idClashes` lists IDs that two partitions share, with the partition shown and the one hidden.
 

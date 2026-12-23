@@ -211,14 +211,18 @@ describe("engine host live queries: protocol", () => {
     h.host.dispose();
   });
 
-  test("a command the host does not know is rejected at mutate", async () => {
-    const h = createInProcessHost({ schema, wasm, dbName: "nocmd", commands, opfsOptions: { getOpfsRoot: async () => null } });
+  test("a command the host does not know, or one that names a bad row ID, is rejected at mutate", async () => {
+    const mint = defineCommand({ name: "mint", model: "Issue", apply: () => [{ op: "put", model: "Issue", id: "short", fields: {}, syncGroups: [] }] });
+    const h = createInProcessHost({ schema, wasm, dbName: "nocmd", commands: [...commands, mint], opfsOptions: { getOpfsRoot: async () => null } });
     const tab = h.connectClient();
     tab.subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
     tab.mutate({ op: "command", name: "nope", model: "Issue", id: rid("i1"), payload: 1 } as MutationOp, { clientEventId: "c1" });
+    tab.mutate({ op: "command", name: "mint", model: "Issue", id: rid("i1"), payload: 1 }, { clientEventId: "c2" });
     await h.settled();
-    expect(tab.rejects.map((r) => r.clientEventId)).toEqual(["c1"]);
-    expect(tab.appliedLocalSeq).toBe(1);
+    expect(tab.rejects.map((r) => r.clientEventId)).toEqual(["c1", "c2"]);
+    expect(tab.rejects[1]!.error).toContain("invalid row ID 'short'");
+    expect(tab.appliedLocalSeq).toBe(2);
+    expect(defaultPending(h.host.opfsHost!.engine!)).toEqual([]);
     h.host.dispose();
   });
 });

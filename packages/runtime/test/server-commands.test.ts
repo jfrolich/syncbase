@@ -195,6 +195,29 @@ test("a plain write never replaces a CRDT document, whoever produced it", async 
   expect((await seq.getAuthoritativeRow("Issue", rid("a")))!.fields).toMatchObject({ title: { value: "kept" }, counter: document });
 });
 
+test("a row ID that is not a lowercase UUID is refused, whoever produced the write", async () => {
+  const id = "0190A5B2-0000-7000-8000-000000000000";
+  const writes: MutationOp[] = [put(id, { title: "x" }, ["team:a"]), patch(id, { title: "x" }), { op: "delete", model: "Issue", id },
+    { op: "crdtUpdate", model: "Issue", id, field: "counter", update: PnCounterCrdtCodec.createDoc().increment("alice", 4) },
+    { op: "batch", model: "Issue", id: rid("a"), ops: [patch(rid("a"), { title: "x" }), put(id, {}, ["team:a"])] }];
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+    commands: [defineCommand({ name: "shared", model: "Issue", apply: () => [put(id, {}, ["team:a"])] })],
+    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch(rid("a"), { title: "x" }), put(id, {}, ["team:a"])] })] });
+  await seq.commitBatch(entry("create", [put(rid("a"), { title: "kept" }, ["team:a"])]));
+  const run = (name: string, id = rid("a")): MutationOp => ({ op: "command", name, model: "Issue", id, payload: null });
+  const ops = [...writes, run("shared"), run("server"), run("shared", id), run("server", id)];
+  const reason = `invalid row ID '${id}': it must be a UUID, lowercase and with dashes`;
+  for (const batch of [await seq.commitBatch(entry("client", ops)), await seq.commitTrusted(entry("trusted", ops))]) {
+    expect(batch.events).toEqual([]);
+    expect(batch.rejected.map(r => r.reason)).toEqual(ops.map(() => reason));
+  }
+  for (const other of ["", "t1", "0190a5b2000070008000000000000000", "{0190a5b2-0000-7000-8000-000000000000}", "0190a5b2-0000-7000-8000-000000000000\n"]) {
+    expect((await seq.commitBatch(entry("other", [put(other, {}, ["team:a"])]))).rejected[0]?.reason).toContain("must be a UUID");
+  }
+  expect(seq.durableSeq).toBe(1);
+  expect((await seq.commitBatch(entry("v7", [put(id.toLowerCase(), {}, ["team:a"])]))).events).toHaveLength(1);
+});
+
 test("an older client's edit of a renamed CRDT field is checked after the migration", async () => {
   const update = PnCounterCrdtCodec.createDoc().increment("alice", 4);
   const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: rid("a"), field, update });

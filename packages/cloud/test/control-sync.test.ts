@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { RowState, ScalarValue } from "@syncbase/client";
+import { rowIdError, type RowState, type ScalarValue } from "@syncbase/client";
 import { diffControlRows } from "../src/server/control-sync.ts";
 import { CONTROL_SCHEMA, controlRow, controlRowId, controlRowsToState, controlSnapshotToRows, type ControlSnapshotPayload } from "../src/shared/control-schema.ts";
 import { parseSchema } from "../src/shared/schema.ts";
@@ -37,6 +37,7 @@ test("all eleven instant models round-trip independently of row order", () => {
     for (const field of model.fields) expect<string>(typeof fields[field.name]).toBe(field.fieldType);
   }
   const ops = diffControlRows([], rows);
+  expect(ops.filter(op => rowIdError(op.id))).toEqual([]);
   const stored = ops.map(op => op.op === "put" ? controlRow(op.model, scalarRow(op.fields)) : undefined);
   expect(new Set(stored)).toEqual(new Set(rows));
   expect(controlRowsToState(rows.reverse())).toEqual(snapshot);

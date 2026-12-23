@@ -47,7 +47,7 @@ pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
-    write_error, LocalWrite, PendingMutation, Route,
+    row_id_error, write_error, LocalWrite, PendingMutation, Route,
 };
 pub use overlay::OptimisticOverlay;
 pub use protocol::{

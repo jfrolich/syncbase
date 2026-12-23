@@ -19,4 +19,6 @@ cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
 
 Pair with Kotlin `StateFlow` models emitted by `syncbase codegen schema.ts --targets kotlin`.
 
+Every row ID is a UUID in lowercase, as `UUID.randomUUID().toString()` gives.
+
 Not supported yet: partitioned workspaces. The client keeps one cursor and names no partition on its writes.

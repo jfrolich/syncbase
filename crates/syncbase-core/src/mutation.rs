@@ -99,12 +99,28 @@ impl MutationOp {
     }
 }
 
+/// Why `id` cannot be a row's ID, if it cannot. One spelling only, or one UUID could name two rows.
+pub fn row_id_error(id: &str) -> Option<String> {
+    let valid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        });
+    (!valid).then(|| {
+        let id: String = id.chars().take(64).collect();
+        format!("invalid row ID '{id}': it must be a UUID, lowercase and with dashes")
+    })
+}
+
 /// Why no row may take `op`, a new write, if it may not. Events of the log are not new.
 pub fn write_error(schema: &SchemaDescriptor, op: &MutationOp) -> Option<String> {
     let documents = |model: &str| {
         let fields = schema.get_model(model).into_iter().flat_map(|m| &m.fields);
         fields.filter(|f| f.field_type == FieldType::Crdt)
     };
+    if let Some(reason) = row_id_error(&op.row_key().id) {
+        return Some(reason);
+    }
     match op {
         MutationOp::Batch { ops, .. } => ops.iter().find_map(|op| write_error(schema, op)),
         // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
