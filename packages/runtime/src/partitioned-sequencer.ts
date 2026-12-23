@@ -160,17 +160,15 @@ export class PartitionedWorkspaceSequencer {
     for (const entry of entries) {
       const userKey = entry.requestId ?? JSON.stringify([entry.userId, entry.clientSchemaVersion, entry.syncGroups]);
       for (const mut of entry.mutations) {
-        let pid: string;
-        if (isPartitioned(this.resolver, mut.op?.model)) {
-          const reason = partitionAccessError(this.resolver, mut.op?.model, mut.op?.partition, entry.syncGroups);
-          if (reason) {
-            const rejected = [...new Set([mut.clientEventId, ...mut.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason }));
-            refused.push(...rejected);
-            if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected, ackedClientEventIds: [], seqs: [] });
-            continue;
-          }
-          pid = mut.op.partition!;
-        } else pid = this.resolver.resolveOp(mut.op, entry.syncGroups);
+        const named = isPartitioned(this.resolver, mut.op?.model) ? mut.op?.partition : this.resolver.resolveOp(mut.op, entry.syncGroups);
+        const reason = partitionAccessError(this.resolver, mut.op?.model, named, entry.syncGroups);
+        if (reason) {
+          const rejected = [...new Set([mut.clientEventId, ...mut.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason }));
+          refused.push(...rejected);
+          if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected, ackedClientEventIds: [], seqs: [] });
+          continue;
+        }
+        const pid = named!;
         let pUsers = byPartition.get(pid);
         if (!pUsers) {
           pUsers = new Map();

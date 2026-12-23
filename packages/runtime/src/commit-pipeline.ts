@@ -577,10 +577,9 @@ export async function planCommit(
         if (op.partition !== undefined && (!ctx.partitions || scoped)) return "partition_not_supported: this source takes no partition";
         if ((op.partition ?? named ?? ctx.partitionId) !== ctx.partitionId) return "cross-partition write";
         if (!ctx.partitions || scoped) return;
-        if (!isPartitioned(ctx.partitions, op.model)) {
-          return ctx.partitions.resolveOp(op, entry.syncGroups) === ctx.partitionId ? undefined : "cross-partition write";
-        }
-        if (rowAuth) return partitionAccessError(ctx.partitions, op.model, named, entry.syncGroups);
+        const fixed = !isPartitioned(ctx.partitions, op.model);
+        if (fixed && ctx.partitions.resolveOp(op, entry.syncGroups) !== ctx.partitionId) return "cross-partition write";
+        if (rowAuth) return partitionAccessError(ctx.partitions, op.model, fixed ? ctx.partitionId : named, entry.syncGroups);
       };
       const migrationError = sourceError(ctx, opToApply) ?? routeError(opToApply);
       if (migrationError) {

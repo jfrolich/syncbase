@@ -86,7 +86,9 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
   await Promise.all(requests);
   for (const entry of entries) entry.mutations = entry.mutations.filter(m => owners.has(m.op));
   const batch = c.partitions.strategy === "single" ? await sequencer(env, c, "").commit(c, "", entries) :
-    await new PartitionedWorkspaceSequencer({ workspaceId: root(c), resolver: { ...base, fixedByKey: true, resolveOp: op => owners.get(op)! },
+    await new PartitionedWorkspaceSequencer({ workspaceId: root(c), resolver: { fixedByKey: true, resolveOp: op => owners.get(op)!,
+      // Each partition checks the caller's groups and the model's policy on the row itself.
+      partitionsForUser: () => [...owners.values()] },
       getPartition: pid => target(env, c, pid) }).commitMultiUserBatch(entries);
   batch.rejected.push(...rejected);
   return batch;

@@ -669,6 +669,22 @@ describe("authorized page prefixes", () => {
       .toBe("partition_not_supported: this source takes no partition");
   });
 
+  test("a partition that follows from the key still takes writes only from callers it is open to", async () => {
+    // Public rows: the partition is the only thing that keeps other teams out.
+    const resolver = { fixedByKey: true, resolveOp: (op: MutationOp) => op.id.split("/")[0]!, partitionsForUser: (g: readonly string[]) => [...g] };
+    const owner = v2Sequencer(new MemoryObjectStore(), bunSqlite(), { partitionId: "team:b", partitions: resolver });
+    const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver, getPartition: () => owner });
+    expect((await router.commitBatch(entry("own", [put("team:b/x", { title: "mine" }, [])], ["team:b"]))).rejected).toEqual([]);
+    const writes = [patch("team:b/x", { title: "theirs" }), del("team:b/x"), put("team:b/y", {}, [])];
+    // Through the router, and at an owner reached over RPC.
+    for (const target of [router, owner]) {
+      const batch = await target.commitBatch(entry(uniqueTag("other"), writes, groups));
+      expect(batch.rejected.map(r => r.reason)).toEqual(writes.map(() => "forbidden: no access to partition 'team:b'"));
+    }
+    expect((await owner.getAuthoritativeRow("Issue", "team:b/x"))?.fields.title?.value).toBe("mine");
+    expect((await owner.commitTrusted(entry("trusted", [patch("team:b/x", { title: "job" })], []))).rejected).toEqual([]);
+  });
+
   test("a new ID and deletion survive both partition orders across one-event SQLite pages", async () => {
     const store = new MemoryObjectStore();
     const a = v2Sequencer(store, bunSqlite(), { partitionId: "team:a" });

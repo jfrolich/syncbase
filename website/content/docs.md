@@ -1497,7 +1497,7 @@ await store.runCommand(archive, id, {}, { partition: "team:a" }); // only an ID:
 
 A write to an ID the host does not hold fails with `partition_required` until you name the partition or load the row. On the server, set `op.partition` on each mutation you pass to `commitBatch`, and `partition` on the command that finishes an outbox job. Give a sequencer that a router reaches over RPC the same resolver as its `partitions` option, so it can check each write.
 
-The server looks nothing up and stores nothing extra to route a write. It rejects:
+With either kind of split, the server accepts a write only from a caller whose `partitionsForUser` includes the partition. It looks nothing up and stores nothing extra to route a write. It rejects:
 
 | Reason | When |
 | --- | --- |
