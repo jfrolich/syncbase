@@ -360,9 +360,143 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
                 }
             }
         }
+        17 => epoch::run(&mut r, &mut w).ok()?,
+        18 => {
+            let b: syncbase_core::epoch_wal::EpochWalBatch = serde_json::from_slice(data).ok()?;
+            w.write_raw(&serde_json::to_vec(&b).ok()?);
+        }
         _ => return None,
     }
     Some(w.into_bytes())
+}
+
+mod epoch {
+    use super::{BinReader, BinWriter};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use syncbase_core::{epoch_wal::*, storage::*, Error, Result};
+
+    struct Faults {
+        inner: MemoryObjectStore,
+        batch: AtomicBool,
+        root: AtomicBool,
+    }
+    impl ObjectStore for Faults {
+        fn put(&self, k: &str, v: Vec<u8>) -> Result<()> {
+            self.inner.put(k, v)
+        }
+        fn get(&self, k: &str) -> Result<Vec<u8>> {
+            self.inner.get(k)
+        }
+        fn get_range(&self, k: &str, o: u64, n: usize) -> Result<Vec<u8>> {
+            self.inner.get_range(k, o, n)
+        }
+        fn len(&self, k: &str) -> Result<u64> {
+            self.inner.len(k)
+        }
+        fn delete(&self, k: &str) -> Result<()> {
+            self.inner.delete(k)
+        }
+        fn list_prefix(&self, k: &str) -> Result<Vec<String>> {
+            self.inner.list_prefix(k)
+        }
+        fn get_if_modified(&self, k: &str, e: Option<&str>) -> Result<ConditionalGetResult> {
+            self.inner.get_if_modified(k, e)
+        }
+        fn put_if(&self, k: &str, v: Vec<u8>, c: PutCondition) -> Result<String> {
+            let e = self.inner.put_if(k, v, c)?;
+            if (k.ends_with(".sbwal") && self.batch.swap(false, Ordering::Relaxed))
+                || (k.ends_with("manifest.json") && self.root.swap(false, Ordering::Relaxed))
+            {
+                return Err(Error::Storage("lost response".into()));
+            }
+            Ok(e)
+        }
+    }
+    pub fn run(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+        let flags = r.read_u8()?;
+        let n = r.read_u8()? as u64;
+        let flushed = r.read_u8()? as u64;
+        let mut b: EpochWalBatch = serde_json::from_slice(&r.read_bytes()?)
+            .map_err(|e| Error::Serialization(e.to_string()))?;
+        if b.events.is_empty() {
+            return Err(Error::Validation("no event".into()));
+        }
+        let wal = ObjectEpochWalStore::new(
+            Faults {
+                inner: MemoryObjectStore::new(),
+                batch: (flags & 1 != 0).into(),
+                root: false.into(),
+            },
+            "ws",
+        );
+        let s = wal.store();
+        let a = acquire_lease(s, "a", "A", 0, 10)?;
+        let other = acquire_lease(s, "b", "B", 1, 20)?;
+        let held = acquire_ownership(s, "ws", &a.value, 0)?;
+        w.write_bool(matches!(
+            acquire_ownership(s, "ws", &other.value, 9),
+            Err(Error::Conflict(_))
+        ));
+        let key = manifest_key("ws");
+        let mut root = wal.takeover_fencing(&key, 1, 0, 0)?.manifest;
+        for i in 1..=n + 2 {
+            if i == n + 1 {
+                continue;
+            }
+            b.batch_num = i;
+            b.first_seq = i;
+            b.last_seq = i;
+            b.events[0].seq = i;
+            wal.append(1, i, &b)?;
+            wal.append(1, i, &b)?;
+            let mut rival = b.clone();
+            rival.batch_id.push('!');
+            w.write_bool(matches!(
+                wal.append(1, i, &rival),
+                Err(Error::Fenced { .. })
+            ));
+        }
+        root.value.flushed_seq = flushed;
+        root.etag = swap_manifest(s, &key, &root.etag, &root.value)?;
+        wal.trim(1, flushed)?;
+        let owner = if flags & 2 != 0 {
+            takeover_ownership(s, "ws", &other.value)?
+        } else {
+            acquire_ownership(s, "ws", &other.value, 10)?
+        };
+        w.write_bool(matches!(
+            release_ownership(s, "ws", &held),
+            Err(Error::Fenced { .. })
+        ));
+        s.root.store(flags & 4 != 0, Ordering::Relaxed);
+        let result = wal.takeover_fencing(&key, owner.value.epoch, 1, flushed);
+        w.write_bool(matches!(result, Err(Error::Storage(_))));
+        let current = read_manifest(s, &key)?.unwrap();
+        let t = wal.takeover_fencing(&key, 2, current.value.epoch, current.value.flushed_seq)?;
+        w.write_u64(t.head_seq);
+        w.write_u64(t.next_batch_num);
+        for e in t.events {
+            w.write_u64(e.seq);
+        }
+        w.write_bool(matches!(
+            swap_manifest(s, &key, &root.etag, &root.value),
+            Err(Error::Fenced { .. })
+        ));
+        w.write_bool(matches!(
+            wal.trim_through_batch(1, n + 1),
+            Err(Error::Fenced { .. })
+        ));
+        if flags & 8 != 0 {
+            wal.purge_sealed_epochs(2)?;
+        }
+        release_ownership(s, "ws", &owner)?;
+        release_lease(s, &a)?;
+        for k in s.list_prefix("")? {
+            w.write_str(&k);
+            w.write_bytes(&s.get(&k)?);
+        }
+        Ok(())
+    }
 }
 
 #[no_mangle]
