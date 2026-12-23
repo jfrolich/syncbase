@@ -6,6 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { aggregate, bytewise, compare, type Field, type Model, ordered, type Row, type Scalar, tagged, visible } from "./oracle";
+import { cases, merged } from "./cases";
 import { arg, Engine, files, In, jsonText, rng, type Rng, same, utf8, W } from "./shared";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
@@ -148,9 +149,9 @@ class Files {
   private n = 0;
   private readonly writer: Engine;
   readonly objects = new Map<string, Uint8Array>();
-  constructor(readonly r: Rng, readonly models: Model[], readonly t: number, readonly at: string, readonly ids: number) {
+  constructor(readonly r: Rng, readonly models: Model[], readonly t: number, readonly at: string, readonly ids: number, first?: number) {
     this.writer = r.pick(engines);
-    this.index = `{"runs":[],"nextDocId":{"M":${r.pick([0, 0, 7, 2 ** 32 - 20, 2n ** 53n + 1n, 2n ** 63n - 100_000n])}}}`;
+    this.index = `{"runs":[],"nextDocId":{"M":${first ?? r.pick([0, 0, 7, 2 ** 32 - 20, 2n ** 53n + 1n, 2n ** 63n - 100_000n])}}}`;
   }
   private store(segments = this.segments) {
     const w = new W().u32(this.t);
@@ -237,6 +238,8 @@ function specs(r: Rng, m: Model, rows: Rows) {
     if (k === "text") return text();
     if (k === "all") return { type: k };
     if (k === "exists") return { type: k, field: f };
+    // Longer than the keys of an ordered index, which are cut.
+    if (k === "prefix" && r.next() < 0.3) return { type: k, field: "kind", prefix: `${LONG}s${r.pick(["", "a", "b", "x"])}`.slice(0, r.pick([1022, 1023, 1024])) };
     if (k === "prefix") { const g = r.pick(["kind", "team", "title", f]), v = value(g).v; return { type: k, field: g, prefix: typeof v === "string" ? [...v].slice(0, r.pick([0, 1, 2, 1022, 1023, 1024])).join("") : "b" }; }
     if (k === "in" || k === "notIn") return { type: k, field: f, values: Array.from({ length: r.int(5) }, () => value(f)) };
     if (k === "range") {
@@ -409,7 +412,8 @@ function readPages(x: In): { pages: Json[]; texts: string[] } {
 function readSteps(x: In, each: boolean): number | null {
   let rounds = 0;
   for (;;) {
-    const c = x.u8();
+    let c = x.u8();
+    if (c === 9) { if (!x.u8()) throw new Error(`seed ${seed}: a failed execution went on`); c = x.u8(); tally("steps that failed"); }
     if (c === 0) { rounds++; for (let n = x.u32(); n > 0; n--) { x.text(); x.skip(16); } if (each) x.blob(); continue; }
     if (c !== 1) { tally(`calls refused: ${ERRORS[c] ?? c}`); return null; }
     return rounds;
@@ -470,10 +474,12 @@ function views(r: Rng) {
       const lead = (code: number, q: Json) => { w.u8(code).bytes(jsonBytes(q)); what = () => `${["query", "count", "aggregate", "explain"][code]} ${jsonText(q)} for ${groups}`; return putFilter(w, groups); };
       if (kind <= 4) {
         const q = r.next() < 0.08 ? make.wrong() : make.query(), pages = r.pick([1, 3, 12, 40]);
-        lead(0, q).u32(pages);
+        const twist = r.next() < 0.9 ? 0 : 1 + r.int(5);
+        lead(0, q).u32(pages).u8(twist);
+        if (twist) tally("pages from a changed cursor");
         const plain = w.size; putLimits(w, r);
         const free = w.size === plain + 1;
-        add((x) => { const { pages: p } = readPages(x); if (!p.length) return; tally("queries"); tally("pages", p.length); if (free && !only) checkPages(tr, q, groups, p); });
+        add((x) => { const { pages: p } = readPages(x); if (!p.length) return; tally("queries"); tally("pages", p.length); if (free && !only) checkPages(tr, q, groups, twist ? p.slice(0, 1) : p); });
       } else if (kind === 5) {
         const q = make.query(); lead(1, q); const plain = w.size; putLimits(w, r);
         const free = w.size === plain + 1;
@@ -517,9 +523,12 @@ function views(r: Rng) {
         add(() => tally("lists read ahead"));
       } else {
         const job = r.pick([0, 0, 0, 1, 2, 3, 4]), shared = r.next() < 0.25;
-        w.u8(8).u8(job).u8(Number(shared)).u64(late(r));
+        // With shared caches it depends on what they hold whether there is a request to spoil.
+        const wrongly = shared || r.next() < 0.8 ? 0 : 1 + r.int(5);
+        w.u8(8).u8(job).u8(Number(shared)).u64(late(r)).u8(wrongly).u8(r.pick([0, 0, 1, 2, 3]));
+        if (wrongly) tally("runs a host spoils");
         const q = job === 2 ? make.totals() : make.query();
-        what = () => `steps ${job} ${jsonText(q)} for ${groups}, shared ${shared}`;
+        what = () => `steps ${job} ${jsonText(q)} for ${groups}, shared ${shared}, fault ${wrongly}`;
         if (job >= 3) { const x = r.pick(NAMES), lo = r.next() < 0.5; w.str(m.name).str(r.pick([`__ord:${x}`, `__ft:title`, "__sg"])).u8(Number(lo)); if (lo) w.str(r.pick(["s:b", "n:", "fix", "g1"])).u8(1); w.u8(0).u8(0).u8(Number(r.next() < 0.5)); } else w.bytes(jsonBytes(q));
         putFilter(w, groups); w.u8(0);
         add((x) => {
@@ -704,10 +713,76 @@ function vectors() {
   tally("vectors", f.cases.length);
 }
 
+/** Rust's own cases: what its tests assert must hold for the answers, which must be the same. */
+function rustCases() {
+  for (const c of cases()) {
+    const other: Model = { name: "N", fields: [], indexes: [] }, f = new Files(rng(1), [c.model, other], 0, "", 0, 0), held: Rows = new Map(), over: Rows = new Map();
+    let seq = 0;
+    for (const s of c.steps) {
+      if (s === "flush") { f.flushRows(new Map(held)); held.clear(); continue; }
+      const key = `M/${s.put}`, old = (s.layer ? over.get(key) : undefined) ?? held.get(key) ?? f.rows.get(key), live = old && !old.deleted ? old : undefined;
+      (s.layer ? over : held).set(key, { seq: ++seq, deleted: s.fields === null, groups: s.groups ?? live?.groups ?? [], fields: s.fields ? { ...live?.fields, ...s.fields } : {} });
+    }
+    const w = new W().u32(0).bytes(schemaJson([c.model, other])).u8(1).u64(32 << 20).u32(1).bytes(f.manifest()).u8(0), calls: Call[] = [];
+    const layer = (x: Rows) => { w.u8(0).u32(x.size); for (const [k, row] of x) { w.u8(0).str("M").str(k.slice(2)); putRow(w, row); } };
+    layer(held); w.u32(1); layer(over); w.u32(c.asks.length * 2);
+    for (const { spec, groups, want } of c.asks) {
+      const bad = (what: string, x: unknown): never => { throw new Error(`${c.name}: ${what}\n  ${jsonText(spec)}\n  ${jsonText(x as Json).slice(0, 1500)}`); }, what = () => `${c.name}: ${jsonText(spec)}`;
+      const eq = (name: string, a: unknown, b: unknown) => { if (jsonText(a as Json) !== jsonText(b as Json)) bad(`${name}: ${jsonText(a as Json)} expected`, b); };
+      w.u8(spec.aggregate ? 2 : 0).bytes(jsonBytes(spec)); putFilter(w, groups ?? null); if (!spec.aggregate) w.u32(100).u8(0); w.u8(0);
+      calls.push({ what, check: (x) => {
+        if (spec.aggregate && failed(x)) bad("refused", null);
+        const pages = spec.aggregate ? [exactly(x.text())] : readPages(x).pages, p = pages[0] ?? bad("no page", null);
+        if (want.pages) eq("pages", want.pages, pages.map((q) => q.hits.map((h: Json) => h.id)));
+        if (want.ids) eq("ids", want.ids, p.hits.map((h: Json) => h.id));
+        if (want.total !== undefined) eq("total", want.total, p.total);
+        if (want.next !== undefined) eq("hasNext", want.next, p.hasNext);
+        if (want.groups) eq("groups", want.groups.map((g) => Object.entries(g).sort().map(([k, v]) => [k, tagged(v)])), p.groups.map((g: Json) => Object.entries(g.columns).sort()));
+        try { want.check?.(p, pages); } catch (e) { bad(String(e), p); }
+      } });
+      // Its plan and what it reads, with caches of its own.
+      w.u8(8).u8(spec.aggregate ? 2 : 0).u8(0).u64(0).u8(0).u8(0).bytes(jsonBytes(spec)); putFilter(w, groups ?? null).u8(0);
+      calls.push({ what, check: (x) => {
+        x.blob(); readSteps(x, true); x.text();
+        const e = JSON.parse(x.text()), n = { ...e.counts, ...e.io };
+        countPlan(e);
+        if (want.plan && !`${e.selection} ${e.text}`.includes(want.plan)) bad(`plan ${want.plan} expected`, e);
+        if (want.explain && !e.text.includes(want.explain)) bad(`${want.explain} expected`, e);
+        for (const [k, v] of Object.entries({ ...want.counts, ...want.io })) eq(k, v, n[k]);
+        for (const [k, v] of Object.entries(want.atMost ?? {})) if (!(n[k] <= v)) bad(`${k} at most ${v}`, e);
+      } });
+      tally("Rust's own queries");
+    }
+    for (const e of engines) e.objects.clear();
+    f.load();
+    run(1, w.done(), calls);
+    tally("Rust's own cases");
+  }
+  for (const c of merged()) {
+    const models = [c.model, { name: "N", fields: [], indexes: [] }], stores = c.parts.map((p, i) => { const f = new Files(rng(1), models, 0, `${i}/`, 0, 0); if (p.flushed.length) f.flushRows(new Map(p.flushed)); return f; });
+    const tails = stores.map((f, i) => tailJson(f, c.parts[i]!.held)), manifests = stores.map((f) => f.manifest());
+    for (const e of engines) e.objects.clear();
+    for (const f of stores) f.load();
+    for (const { spec, groups, pages, total } of c.asks) {
+      const w = new W().u32(0).bytes(schemaJson(models)).u8(0).u8(0).bytes(jsonBytes(spec));
+      putFilter(w, groups ?? null).u8(0).u32(10).u64(0).u32(stores.length);
+      stores.forEach((_, i) => w.str(`p${i}`).bytes(manifests[i]!).u32(1).u8(1).bytes(tails[i]!));
+      for (const _ of stores) w.u8(0);
+      const x = new In(ask(c.name, 2, w.done()) as Uint8Array), got: Json[] = [];
+      while (x.left) { x.blob(); if (readSteps(x, false) === null) break; got.push(exactly(x.text())); x.text(); }
+      same(`${c.name}: ${jsonText(spec)}`, JSON.stringify(pages), JSON.stringify(got.map((p) => p.hits.map((h: Json) => h.id))));
+      if (total !== undefined) same(`${c.name}: total`, total, got[0].total);
+      tally("Rust's own queries");
+    }
+    tally("Rust's own cases");
+  }
+}
+
 const parts = { layers, views, partitions, cold, scores };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 vectors();
+rustCases();
 for (seed = first; seed < first + seeds; seed++) {
   for (const [name, run] of Object.entries(parts)) if (!only.length || only.includes(name)) run(rng(seed));
 }
