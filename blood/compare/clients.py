@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 parser = argparse.ArgumentParser()
 parser.add_argument('blood')
@@ -255,16 +256,20 @@ class Listener(threading.Thread):
         self.groups = rng.choice(['a', 'b', 'a,b', 'c', 'a,b,c'])
         self.rows, self.cursor, self.heard, self.unsure = None, 0, None, False
         self.past = collections.defaultdict(lambda: collections.deque(maxlen=8))  # what became of each row
-        self.trail = collections.deque(maxlen=12)  # what the listener did
+        self.trail = collections.deque(maxlen=16)  # what the listener did, and when
+
+    def did(self, what):
+        self.trail.append((round(time.time()-start, 1), *what))
 
     def http(self, route, body):
+        self.did(('asks', route))
         return self.server.call(route, body, groups=self.groups, workspace=self.space, timeout=20*opts.slow)
 
     def load(self):
         r = self.http('bootstrap', dict(models=['Team', 'Issue']))
         self.rows = {(x['key']['model'], x['key']['id']): [x['row']['updatedSeq'], *row_of(x['row'])] for x in r['rows'] if x['row']['deletedAt'] is None}
         self.cursor, self.unsure = r['headSeq'], False
-        self.trail.append(('loaded', self.cursor))
+        self.did(('loaded', self.cursor))
         for k, v in self.rows.items():
             self.past[k].append(('loaded', v[0]))
         counts['listeners loaded'] += 1
@@ -298,7 +303,8 @@ class Listener(threading.Thread):
                     # The row has left again since: what follows must say so, or the copies differ.
                     counts['parts of rows that left again'] += 1
                     fine = True
-                check(fine, self.space, 'listener', self.n, 'of', self.groups, 'has no row for', e, list(self.past[key]), list(self.trail), self.cursor, history(self.space, key))
+                if not fine:
+                    check(False, self.space, 'listener', self.n, 'of', self.groups, 'has no row for', e, list(self.past[key]), list(self.trail), self.cursor, history(self.space, key))
                 self.rows[key] = [last, {**(old[1] if old else {}), **op['fields']}, groups]
             counts['events heard'] += 1
         for k in evicted:
@@ -318,7 +324,7 @@ class Listener(threading.Thread):
                 counts['heads that Rust took back'] += 1
                 return self.load()
             check(r['headSeq'] >= self.cursor, self.space, 'head', r['headSeq'], 'after', self.cursor)
-            self.trail.append(('delta', self.cursor, r['headSeq'], len(r['events']), r['hasMore']))
+            self.did(('delta', self.cursor, r['headSeq'], len(r['events']), r['hasMore']))
             self.take(r['events'], r.get('evictedKeys') or [], r['headSeq']+1, True)
             counts['catch-ups'] += 1
             if not r['hasMore']:
@@ -330,7 +336,7 @@ class Listener(threading.Thread):
         self.server = Now.server
         if self.rows is None or self.unsure or self.rng.random() < .1:
             self.load()
-        self.trail.append(('joins', Path(self.server.exe).name, self.cursor))
+        self.did(('joins', Path(self.server.exe).name, self.cursor))
         with Peer(self.server, f'l{self.n}&workspace={self.space}', after=self.cursor, groups=self.groups, timeout=.5) as p:
             p.send(type='hello', subscriptions=[], lastSeq=self.cursor, schemaVersion=1, ackId=1)
             if self.server.exe == opts.rust:
@@ -360,7 +366,7 @@ class Listener(threading.Thread):
                 b = m['batch']
                 if b['prevSeq'] > self.cursor:
                     counts['gaps'] += 1
-                    self.trail.append(('gap', b['prevSeq'], b['headSeq']))
+                    self.did(('gap', b['prevSeq'], b['headSeq']))
                     self.catch_up()
                 elif b['headSeq'] > self.cursor:
                     self.take(b['events'], b.get('evictedKeys') or [], b['headSeq']+1)
@@ -379,7 +385,8 @@ class Listener(threading.Thread):
                 counts['sessions'] += 1
             except Fragment:
                 self.rows = None
-            except GONE:
+            except GONE as e:
+                self.did(('gone', type(e).__name__, str(e)[:40]))
                 time.sleep(.02)
             except Exception as e:
                 errors.append(f'listener {self.n}: {type(e).__name__}: {str(e)[:1500]}')
@@ -405,6 +412,10 @@ def hostile(rng):
             pass
 
 
+def where(thread):
+    return [f'{f.name}:{f.lineno}' for f in traceback.extract_stack(sys._current_frames().get(thread.ident))][-6:]
+
+
 def history(space, key):
     """The last events of a row as the server has them."""
     r = Now.server.call('delta', dict(lastSeq=0), workspace=space, groups='a,b,c', timeout=60)
@@ -428,8 +439,9 @@ def settle(server, listeners):
             got = {k: (v[1], v[2]) for k, v in list((l.rows or {}).items())}
             if got == rows:
                 break
-            check(time.time() < end, l.space, 'listener', l.n, 'of', l.groups, 'at', l.cursor, 'heard', l.heard, 'of', mark, 'differs:',
-                  {k: (got.get(k), rows.get(k), list(l.past[k]), history(l.space, k)) for k in got.keys() | rows.keys() if got.get(k) != rows.get(k)})
+            if time.time() > end:
+                raise Wrong(f"{l.space} listener {l.n} of {l.groups} at {l.cursor} heard {l.heard} of {mark}, did {list(l.trail)}, is in {where(l)}, differs: " + str(
+                    {k: (got.get(k), rows.get(k), list(l.past[k]), history(l.space, k)) for k in got.keys() | rows.keys() if got.get(k) != rows.get(k)}))
             time.sleep(.02)
         counts['copies compared'] += 1
     Now.quiet.clear()
