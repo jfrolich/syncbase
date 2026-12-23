@@ -1,7 +1,10 @@
 """Run in blood/: python compare/workspace.py BLOOD_SERVER RUST_SERVER [--bench]."""
+import asyncio
+import base64
 import collections
 import concurrent.futures
 import contextlib
+import hmac
 import http.client
 import json
 import os
@@ -24,10 +27,11 @@ schema = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', sync, re.S)[1]
 
 
 @contextlib.contextmanager
-def running(exe, directory, *args):
+def running(exe, directory, *args, descriptor=schema):
     path = directory.parent / 'schema.json'
-    path.write_text(schema)
-    p = subprocess.Popen([exe, '--schema', path, '--dev-auth', '--data-dir', directory, *args],
+    path.write_text(descriptor)
+    auth = [] if '--jwt-secret' in args else ['--dev-auth']
+    p = subprocess.Popen([exe, '--schema', path, *auth, '--data-dir', directory, *args],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([p.stdout], [], [], 8)[0], 'startup timeout'
@@ -90,6 +94,8 @@ def contract(exe, d):
         assert request('delta', {'limit': 1})['hasMore']
         assert request('bootstrap', groups='a')['rows'] == []
         assert write(mutation('5', 'b', 'delete'))['headSeq'] == 4
+        assert request('partial?model=Team&index=id&value=b')['rows'] == []
+        assert request('partial?model=Team&index=id&value=a',groups='a')['rows'] == []
         assert write(mutation('6', 'b', 'patch'))['rejected']
         assert write(mutation('7', 'b', groups=['b']))['headSeq'] == 5
         p.stdin.write(b'describe\n')
@@ -102,6 +108,7 @@ def contract(exe, d):
         assert request('/_admin/flush')['result'] == 'ok'
         assert request('/_admin/settle')['result'] == 'ok'
         assert request('delta')['rebootstrapRequired']
+        assert request('partial?model=Team&index=_id&value=a')['rows'][0]['key']['id'] == 'a'
         assert len(request('bootstrap')['rows']) == 2
     return results
 
@@ -121,12 +128,15 @@ def ids(port):
 
 
 @contextlib.contextmanager
-def peer(port, name, groups, after=0):
+def peer(port, name, groups, after=0, token='', status=101):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as s, s.makefile('rb') as f:
-        s.sendall(f'GET /sync/ws?workspace=default&user={name}&clientId=c{name}&groups={groups}&lastSeq={after} HTTP/1.1\r\nHost: x\r\n'
+        s.sendall(f'GET /sync/ws?workspace=default&user={name}&clientId=c{name}&groups={groups}&lastSeq={after}&token={token} HTTP/1.1\r\nHost: x\r\n'
                   'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
                   'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'.encode())
-        assert b'101' in f.readline()
+        assert int(f.readline().split()[1]) == status
+        if status != 101:
+            yield None
+            return
         while f.readline().strip():
             pass
 
@@ -147,6 +157,53 @@ def peer(port, name, groups, after=0):
         send(type='ping')
         assert recv()['type'] == 'pong'
         yield send, recv
+
+
+def authentication(exe, directory):
+    def encode(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b'=')
+
+    def sign(exp, workspace='w1'):
+        claims = dict(sub='u1', workspaceId=workspace, syncGroups=['a'], exp=exp)
+        data = encode(b'{"alg":"HS256"}') + b'.' + encode(json.dumps(claims).encode())
+        return (data + b'.' + encode(hmac.digest(b's3cret', data, 'sha256'))).decode()
+
+    with running(exe, directory, '--jwt-secret', 's3cret') as (_, port):
+        c = http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+        for token, status in [('',401), (sign(1),401), (sign(4000000000),200)]:
+            headers = {'x-user':'u1', 'x-groups':'a', 'authorization':'Bearer '+token}
+            c.request('POST','/sync/mutate',json.dumps(dict(mutations=[mutation('c1','t1',groups=['a'])])),headers)
+            r = c.getresponse()
+            assert r.status == status, (r.status, r.read())
+            r.read()
+            with peer(port, 'c','a', token=token, status=101 if status == 200 else 401) as session:
+                if session:
+                    send, recv = session
+                    send(type='ping',id=9)
+                    assert recv()['id'] == 9
+            counts['jwt'] += 2
+        for w, n in [('w1',1), ('w2',0)]:
+            c.request('GET','/sync/bootstrap?token='+sign(4000000000,w))
+            assert len(json.loads(c.getresponse().read())['rows']) == n
+            counts['jwt'] += 1
+        c.request('OPTIONS','/sync/mutate')
+        assert c.getresponse().status == 204
+        c.close()
+    lock = re.search(r'let lock = json!\((\{.*?\})\);',sync,re.S)[1]
+    for i, desc in enumerate([lock, json.dumps(json.loads(lock)['ir'])]):
+        with running(exe, directory.parent/(directory.name+'-lock'+str(i)), descriptor=desc) as (_,port):
+            c = http.client.HTTPConnection('127.0.0.1',port,timeout=5)
+            for version, status in [('1',426),('2',200)]:
+                c.request('GET','/sync/bootstrap',headers={'x-user':'u','x-syncbase-schema-version':version})
+                r = c.getresponse()
+                result = json.loads(r.read())
+                assert r.status == status, result
+                if status == 426:
+                    assert result['error'] == 'upgrade_required' and result['minClientSchemaVersion'] == 2
+                else:
+                    assert result['schemaVersion'] == 3
+                counts['lock'] += 1
+            c.close()
 
 
 def live(exe, directory):
@@ -288,6 +345,39 @@ def chaos(directory):
     counts['durable'] = len(confirmed)
 
 
+async def benchmark(port, mode):
+    def request(i):
+        if mode == 'commit' or (mode == 'mixed' and i%2 == 0):
+            key = mode+str(i)
+            body = json.dumps(dict(mutations=[mutation(key,key,groups=['a'])])).encode()
+            route, check = 'mutate', b'"clientEventId":"'+key.encode()+b'"'
+        else:
+            key = str(i%128)
+            route, body, check = 'partial?model=Team&index=id&value='+key, b'{}', b'"id":"'+key.encode()+b'"'
+        return (f'POST /sync/{route} HTTP/1.1\r\nHost: x\r\nx-user: bench\r\nx-groups: a\r\n'
+                f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n'.encode()+body, check)
+
+    streams = await asyncio.gather(*(asyncio.open_connection('127.0.0.1',port) for _ in range(64)))
+    requests = [request(i) for i in range(2048)]
+
+    async def worker(c, r, w):
+        for data, check in requests[c::64]:
+            w.write(data)
+            await w.drain()
+            headers = await r.readuntil(b'\r\n\r\n')
+            assert headers.startswith(b'HTTP/1.1 200'), headers
+            n = int(re.search(rb'content-length: (\d+)',headers.lower())[1])
+            body = await r.readexactly(n)
+            assert check in body, body
+
+    start = time.perf_counter()
+    await asyncio.wait_for(asyncio.gather(*(worker(i,*s) for i,s in enumerate(streams))), 15)
+    elapsed = time.perf_counter()-start
+    for _, w in streams:
+        w.close()
+    return round(len(requests)/elapsed)
+
+
 with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
     root = Path(tmp)
     a = contract(blood, root/'blood')
@@ -300,8 +390,16 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
             assert ids(port) == {'a', 'b'}
             counts['cross_read'] += 1
     for name, exe in [('blood',blood), ('rust',rust)]:
+        authentication(exe, root/('auth-'+name))
         torn(rust if exe == blood else blood, exe, root/('torn-'+name))
         live(exe, root/('live-'+name))
         stall(exe, root/('stall-'+name))
     chaos(root/'chaos')
+    if '--bench' in sys.argv:
+        for name, exe in [('rust',rust), ('blood',blood)]:
+            with running(exe, root/('bench-'+name)) as (_,port):
+                call(port,'mutate',dict(mutations=[mutation(str(i),str(i),groups=['a']) for i in range(128)]))
+                call(port,'/_admin/flush')
+                for mode in ['commit','point','mixed']:
+                    print(name, mode, asyncio.run(benchmark(port,mode)), 'req/s')
     print('PASS', dict(counts))

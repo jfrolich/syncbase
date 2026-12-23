@@ -101,6 +101,16 @@ fn Space.bootstrap(mut s: Space, models: Vec<str>, groups: Vec<str>, version: u3
     rows_result(rows,s.engine.head_seq(),version,false,.None)?
 }
 
+fn Space.point(mut s: Space, model: str, id: str, groups: Vec<str>, version: u32) -> syncbase.core.WireValue
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    let rows: Vec<(syncbase.core.RowKey,syncbase.core.RowState)> = []
+    let filter = syncbase.core.SyncFilter { sync_groups: groups.clone() }
+    if s.engine.get_raw_confirmed(model,id,mut s.reads)? is .Some(row) && !row.is_deleted() && filter.allows_sync_groups(row.groups) {
+        rows.push((syncbase.core.RowKey { model: model.clone(), id: id.clone() },row))
+    }
+    rows_result(rows,s.engine.head_seq(),version,true,.None)?
+}
+
 fn Space.describe(s: Space) -> str {
     let levels = std.BTreeMap.new<u8,u64>()
     for seg in s.engine.manifest.segments {

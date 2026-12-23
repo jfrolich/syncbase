@@ -148,6 +148,11 @@ priv fn read_call(mut db: Registry, user: User, call: Call) -> Answer needs { st
             let .Some(v) = move result else { return error_answer() }
             v
         }
+        .Partial(syncbase.core.QuerySpec { model, after: .None, limit: .None, filter: .Some(.Eq { field, value: .String(id) }), .. }) if field == "_id" => provide { syncbase.native_store.FsObjectStore(db.spaces[i].objects.clone()), syncbase.core.BlockHost.None } {
+            let result: Option<syncbase.core.WireValue> = try db.spaces[i].point(model,id,user.sync_groups,db.opts.schema_version)
+            let .Some(v) = move result else { return error_answer() }
+            v
+        }
         _ => return Answer { status: 501, value: .Object([("error",.String("query executor unavailable"))]) }
     }
     Answer { value }
