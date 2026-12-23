@@ -1,7 +1,7 @@
 Package {
     name: "syncbase.wasm"
     caps: []
-    deps: [Dep { name: "syncbase.core", caps: [] }]
+    deps: [Dep { name: "syncbase.core", caps: [] }, Dep { name: "syncbase.wasm_text", caps: [] }]
     // The JS host's half of the binding is imports of the module.
     ffi: Ffi { symbols: ["sb_*", "js_*"], common: Link { ld_flags: ["--allow-undefined"] } }
 }

@@ -280,10 +280,9 @@ priv fn broadcast(mut c: Crowd, from: u64, frame: syncbase.core.WireValue) {
 }
 /// Close a socket, and tell the others unless the same client is back already.
 priv fn leave(mut c: Crowd, i: u64) needs { std.sys.Net, std.sys.Clock } {
-    let back = false
-    for k in 0..c.list.len() {
-        if k != i && c.list[k].user.workspace_id == c.list[i].user.workspace_id && c.list[k].user.user_id == c.list[i].user.user_id && c.list[k].client_id == c.list[i].client_id { back = true; break }
-    }
+    let back = for k in 0..c.list.len() {
+        if k != i && c.list[k].user.workspace_id == c.list[i].user.workspace_id && c.list[k].user.user_id == c.list[i].user.user_id && c.list[k].client_id == c.list[i].client_id { break true }
+    } else { false }
     if !back {
         let gone = syncbase.core.WireValue.Object([("kind",.String("gone")),("channel",.String("")),("clientId",.String("")),
             ("userId",.String(c.list[i].user.user_id.clone())),("connectionId",.String(c.list[i].client_id.clone())),("payload",.Bytes([])),
@@ -342,11 +341,10 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
     let events: Vec<std.sys.PollEvent> = []
     let end: Option<u64> = .None
     loop {
-        let slow = false
-        for s in c.list { if s.stuck.is_some() { slow = true; break } }
+        let slow = for s in c.list { if s.stuck.is_some() { break true } } else { false }
         let wait: Option<u64> = if !c.hot.is_empty() { .Some(0) } else if end.is_some() { .Some(10000000) } else if slow { .Some(1000000000) } else { .None }
         events.clear()
-        let _ = try std.sys.Poll.wait(mut p,mut events,wait)
+        if (try std.sys.Poll.wait(mut p,mut events,wait)).is_err() { events.clear() }
         let now = std.sys.Clock.now()
         for e in events { if c.at.contains(e.token.raw) { c.hot.push(e.token.raw) } }
         for _ in 0..rt.post.sockets.len() { match rt.post.sockets.try_recv() { .Ok(s) => enter(mut c,mut p,rt,move s), .Err(_) => break } }
@@ -357,7 +355,8 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
         for id in hot {
             let .Some(i) = c.at.get_cloned(id) else { continue }
             if !pump(mut c,i,rt,end.is_none(),now) {
-                let _ = try std.sys.Poll.deregister_fd(mut p,c.list[i].fd.borrow())
+                // `leave` closes it, which takes it from the poller too.
+                std.sys.Poll.deregister_fd(mut p,c.list[i].fd.borrow()) ?? ()
                 leave(mut c,i)
             }
         }

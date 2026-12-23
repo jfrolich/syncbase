@@ -40,13 +40,13 @@ priv fn free_handler(handler: Option<u64>) needs { State, Host, std.Unsafe } {
 /// The host let go of the engine for the last time. After a trap there is nothing in the box.
 fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
     let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return }
-    let e = cell.one.pop() catch { _ => return }
+    let .Some(e) = cell.one.try_pop() else { return }
     e.stores.drop_boxes()
     let _ = std.hot.try_box_drop<Note>(e.note)
     free_handler(e.handler)
 }
 
-fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_OPEN || op == OP_OPEN_WITH_COMMANDS { return open_engine(op, x)? }
     let request = Request.read(op, x)?
     let raw = enter(this, true)?
@@ -63,7 +63,7 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     match move result { .Ok(a) => a, .Err(f) => fail f }
 }
 
-priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Request) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Request) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     let (commands, note) = (std.mem.take(mut e.commands), e.note)
     defer { e.commands = move commands }
     provide { AppCommands(commands, note) } {
@@ -81,7 +81,7 @@ priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Reques
     }
 }
 
-priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     let all = op == OP_OPEN_WITH_COMMANDS
     let handler: Option<u64> = if all { maybe_u64(x.e) } else { .None }
     let handled: Vec<str> = if all { names_in(x.d)? } else { [] }
@@ -101,7 +101,7 @@ priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, st
     }
 }
 
-priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Option<u64>) -> NativeEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Option<u64>) -> NativeEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     let named = app_commands(lock, handled, handler)?
     let schema = syncbase.core.SchemaDescriptor.from_json(x.a) catch { _ => fail json_failure(x.a) }
     let dir = maybe_owned(x.b)?
@@ -124,7 +124,7 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
     NativeEngine { core, stores, commands: named, handler, note, caches }
 }
 
-priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, note: u64) -> syncbase.core.SyncbaseEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, note: u64) -> syncbase.core.SyncbaseEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     let none: Vec<(str, AppCommand)> = []
     provide { AppCommands(none, note) } {
         match stores {

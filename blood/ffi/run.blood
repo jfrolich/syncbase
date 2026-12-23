@@ -17,8 +17,8 @@ pub fn run(op: u32, this: u64, n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: 
                 x.send(mut out)
                 out[0] = 0
             }
-            .Err(e) => {
-                let (code, bytes) = e.encode()
+            .Err(why) => {
+                let (code, bytes) = why.encode()
                 send_buffer(mut out, [], bytes)
                 out[0] = code
             }
@@ -26,7 +26,7 @@ pub fn run(op: u32, this: u64, n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: 
     } }
 }
 
-priv fn serve(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Random, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
+priv fn serve(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Random, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_DROP_DOC { let _ = std.hot.try_box_drop<syncbase.yjs.YrsDocument>(this); return .Nothing }
     if op == OP_DROP_ENGINE { drop_engine(this); return .Nothing }
     if op < FIRST_DOC_OP { return stateless(op, x)? }

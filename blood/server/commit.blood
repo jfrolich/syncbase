@@ -86,11 +86,11 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
         answers.push(Batch { head_seq: batch.head_seq })
         for m in requests[i].mutations {
             let ids: Vec<str> = [m.client_event_id.clone()]
-            for c in m.coalesced { if c != m.client_event_id { ids.push(c.clone()) } }
+            for id in m.coalesced { if id != m.client_event_id { ids.push(id.clone()) } }
             if m.op is .Err(bad) { reject(mut answers[i],ids,"invalid mutation: ${bad.reason}"); continue }
             let .Ok(op) = m.op else { fail syncbase.core.Error.Corrupt }
             let models: Vec<str> = [op.key.model.clone()]
-            if op.action is .Batch(children) { for c in children { models.push(c.key.model.clone()) } }
+            if op.action is .Batch(children) { for child in children { models.push(child.key.model.clone()) } }
             if models.any({ name => name.starts_with("__sb_") }) { reject(mut answers[i],ids,"forbidden: reserved system model"); continue }
             if !ids.any({ id => !known.ids.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
             let unknown: Option<str> = .None

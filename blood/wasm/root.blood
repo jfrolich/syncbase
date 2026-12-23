@@ -2,6 +2,7 @@
 /// WebAssembly module has room for 1,024 only.
 namespace syncbase.wasm
 
+@derive(Copy)
 pub struct Place<T> { value: Option<T> = .None }
 pub struct Slab<T> { items: Vec<Place<T>> = [], free: Vec<u32> = [] }
 
@@ -64,14 +65,13 @@ pub fn sb_call(root: u64, op: u32, id: u32, args: [u8]) -> i32 {
             syncbase.core.ObjectError.Conflict => { Js.put(2, object_text(.Conflict)); return 0 }
             syncbase.core.ObjectError.Range => { Js.put(2, object_text(.Range)); return 0 }
             syncbase.core.ObjectError.Storage => { Js.put(2, object_text(.Storage)); return 0 }
-            syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => { Js.put(2, "invalid query"); return 0 }
         }
         1
     }
 }
 
 priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
-    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     if op < 90 { return stateless_op(op, mut r)? }
     if op == 98 { return open_engine(h, mut r)? }
     let root = std.hot.box_take<Root>(h)

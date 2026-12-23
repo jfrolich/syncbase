@@ -77,6 +77,7 @@ priv fn levels_arg(data: [u8]) -> Option<syncbase.core.IndexLevels> fails { Refu
     .Some(syncbase.core.IndexLevels.from_json(data) catch { _ => fail bad_json("levels") })
 }
 
+@derive(Copy)
 priv struct CompactionOptions { fan_in: u64 = 8, max_file_bytes: u64 = 16_777_216, force: bool = false }
 priv fn options_arg(data: [u8]) -> CompactionOptions fails { Refused } {
     let j = json_arg(data, "options")?
@@ -667,7 +668,7 @@ priv fn new_execution(mut r: syncbase.core.Input) -> Execution fails { Refused, 
         "count" => .Count
         _ => fail Refused { text: "unknown execution kind '$name'" }
     }
-    let p = syncbase.core.PartitionedExecution.new(kind, schema, spec.clone(), filter, limits) catch { e => fail Refused { text: query_refusal(spec, kind, schema, limits, e) } }
+    let p = syncbase.core.PartitionedExecution.new(kind, schema, spec.clone(), filter, limits) catch { e => fail Refused { text: syncbase.wasm_text.query_refusal(spec, kind, schema, limits, e) } }
     Execution { p, spec }
 }
 
@@ -791,8 +792,8 @@ priv fn step_execution(mut s: Server, mut x: Execution, given: Supplied) needs {
                 return
             }
             let body = match output {
-                .Query { result } => query_body(result, head, wire)
-                .Aggregate { result } => aggregate_body(result, head, wire)
+                .Query { result } => syncbase.wasm_text.query_body(result, head, wire)
+                .Aggregate { result } => syncbase.wasm_text.aggregate_body(result, head, wire)
                 _ => fail syncbase.core.StoreError.Invalid
             }
             if wire { put_bytes(body) } else { put_text_bytes(body) }
@@ -838,12 +839,12 @@ priv fn absorb_execution(mut s: Server, x: Execution, i: u64, mut k: KnownFooter
 
 /// What the engine says of a query that it takes no further, after giving the execution back.
 priv fn refused_step(mut s: Server, id: u32, move x: Execution, e: syncbase.core.QueryError) -> Refused {
-    let text = query_refusal(x.spec, x.p.kind, x.p.schema, x.p.limits, e)
+    let text = syncbase.wasm_text.query_refusal(x.spec, x.p.kind, x.p.schema, x.p.limits, e)
     s.executions.put(id, move x)
     Refused { text }
 }
 
-priv fn execution_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.QueryError } {
+priv fn execution_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
     if op == 270 {
         put_count(s.executions.add(new_execution(mut r)?).to_u64())
         return
@@ -910,7 +911,7 @@ priv fn cache_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) ne
     }
 }
 
-priv fn server_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+priv fn server_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     provide { syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } {
         if op < 220 { index_op(op, mut r)? } else if op < 225 { footer_op(mut s, op, id, mut r)? } else if op < 230 { cache_op(mut s, op, id, mut r)? }
         else if op < 240 { tail_op(mut s, op, id, mut r)? } else if op < 250 { index_merge_op(mut s, op, id, mut r)? } else if op < 260 { row_merge_op(mut s, op, id, mut r)? }

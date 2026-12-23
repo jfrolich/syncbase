@@ -1,0 +1,7 @@
+// The part of `syncbase.wasm` that calls nothing of the JS host. Its tests link and run natively,
+// which those of a package with imports of a WebAssembly module cannot.
+Package {
+    name: "syncbase.wasm_text"
+    caps: []
+    deps: [Dep { name: "syncbase.core", caps: [] }]
+}

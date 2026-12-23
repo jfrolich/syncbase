@@ -4,6 +4,12 @@
 
 - Any change to public API, behavior, wire protocol or limits must update `website/content/docs.md` in the same change, plus `website/content/architecture.md` and `README.md` where relevant. Keep the website's HTML pages and Markdown twins consistent when both describe the changed behavior.
 
+## Two Engines: Rust and Blood
+
+- The engine exists in Rust (`crates/`) and in Blood (`blood/`), and both must behave the same. While both exist, a change to the behavior of one must land in the other in the same change. Rust is the default and the one we publish.
+- Check it with `bun run test:blood`, which builds both and compares them on random work. Narrow it while you iterate, e.g. `bun run test:blood engine --seeds 50`. `scripts/build-wasm-blood.sh && SYNCBASE_ENGINE=blood bun run test` runs the TypeScript tests on Blood.
+- `blood/README.md` says how to install, build and test Blood, and lists every deliberate difference. Add to that list only for a good reason.
+
 ## Ordering in Apps and Examples
 
 - Order user-sorted lists with fractional indexes, never integer positions: an indexed string field set from `fractionalKeyBetween(prevKey, nextKey)` (`@syncbase/client`), or a `FractionalOrderCrdtCodec` field for a small set ordered by one parent. See "Ordering lists" in `website/content/docs.md`.
@@ -26,6 +32,7 @@
 - Critical path (default agent loop): `bun run test`, `bun run test:rust`, `bun run typecheck`, `cargo clippy --workspace --all-targets -- -D warnings`.
 - TypeScript fuzz/property/simulation suites: `bun run test:fuzz:ts` (pass substring filters to narrow, e.g. `bun run test:fuzz:ts row-codec network-sim`).
 - Rust fuzz/proptest/scale suites: `bun run test:fuzz:rust` (runs `cargo test --workspace --release -- --ignored`; target one test file with `cargo test -p <crate> --release --test <file> -- --ignored`).
+- Rust against Blood (random, needs both toolchains): `bun run test:blood` (parts `check engine yjs server ffi`, `--seeds N`).
 - Combined fuzz suites: `bun run test:fuzz`.
 - Quint formal verification: `bun run test:formal` (override sample depth with `QUINT_MAX_SAMPLES` / `QUINT_MAX_STEPS`).
 - Full suite (critical path + fuzz + formal): `bun run test:all`.

@@ -15,6 +15,11 @@ priv fn number(args: Vec<str>, name: str, fallback: u64) -> u64 needs { std.sys.
 }
 priv fn usage(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("syncbase-server: $message"); 2 }
 
+/// Serving goes on when nobody reads what the server prints.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(text)).is_err() { std.sys.Stdio.eprintln("syncbase-server: cannot write to stdout") }
+}
+
 priv fn stdin_loop(rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
     let .Ok(p) = try std.sys.Poll.open() else { return }
     defer { let _ = try std.sys.Poll.close(mut p) }
@@ -33,7 +38,7 @@ priv fn stdin_loop(rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio
             if i == bytes.len() && (n > 0 || i == 0) { break }
             let name = std.text.trim(std.text.from_utf8_lossy(bytes[..i]))
             data.consume(std.num.min(i+1,data.len()))
-            if name != "" { let _ = try std.sys.Stdio.write_out("$name ${rt.command(name,.None)}\n") }
+            if name != "" { say("$name ${rt.command(name,.None)}\n") }
         }
         if n == 0 { break }
     }
@@ -41,11 +46,11 @@ priv fn stdin_loop(rt: Runtime) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio
 /// The thread of the WebSockets, which owns their poller.
 priv fn sockets(rt: Runtime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Ok(p) = try std.sys.Poll.open() else { return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
     match (try p.waker(std.sys.WAKE_TOKEN)) {
         .Err(_) => {}
         .Ok(w) => { rt.post.hang(move w); attend(rt,mut p) }
     }
-    let _ = try std.sys.Poll.close(mut p)
 }
 
 /// Serve until a signal: `false` if the port or a thread is not to be had.
@@ -68,7 +73,7 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
             for _ in 0..std.num.max(rt.opts.workers,1) { workers.push_linear(fork { worker(rt) }) }
             workers.push_linear(fork { stdin_loop(rt) })
             tasks.push_linear(fork { sockets(rt) })
-            let _ = try std.sys.Stdio.write_out("listening http://$host:${server.port()}\n")
+            say("listening http://$host:${server.port()}\n")
             let result: Option<()> = try server.run_on_signals(watcher)
             // Each kind of thread ends when it has done what those before it left.
             rt.stop.store(true,.Release)
