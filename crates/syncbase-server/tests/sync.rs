@@ -864,6 +864,10 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     let lost = evict.get("batch").unwrap();
     assert_eq!(keys(lost.get("evictedKeys")), vec!["x1"]);
     assert_eq!(num(lost.get("headSeq")), 4.0);
+    // Read before B leaves, which A hears of too.
+    let op = next(&mut a).await;
+    let op = arr(op.get("batch").and_then(|b| b.get("events")))[0].get("op").cloned().unwrap();
+    assert_eq!((s(op.get("op")), s(op.get("fields").and_then(|f| f.get("title")))), ("put".into(), "visible".into()));
     // Disconnect at the first cursor-bearing frame. No second frame may be required.
     b.close(None).await.unwrap();
     let (_, fresh) = call(&mut conn, "GET", "/sync/bootstrap", "ub", "a", json!(null)).await;
@@ -873,9 +877,6 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     (b, _) = connect_async(url("user=ub&groups=a&clientId=cb&lastSeq=4")).await.unwrap();
     send_json(&mut b, json!({"type": "hello", "lastSeq": 4})).await;
     assert_eq!(num(next(&mut b).await.get("headSeq")), 4.0);
-    let op = next(&mut a).await;
-    let op = arr(op.get("batch").and_then(|b| b.get("events")))[0].get("op").cloned().unwrap();
-    assert_eq!((s(op.get("op")), s(op.get("fields").and_then(|f| f.get("title")))), ("put".into(), "visible".into()));
 
     // B may not write into b: the refusal comes back to B alone, without moving its cursor.
     send_json(&mut b, json!({"type": "mutate", "mutations": [put("m4", "Issue", "x4", json!({"title": "no"}), &["b"])]})).await;
