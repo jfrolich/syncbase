@@ -188,7 +188,7 @@ for (let seed = 1; seed <= seeds; seed++) {
     count("stagedBatches");
   }
   check(seed,"staging",3,stages.done());
-  if (process.argv.includes("--overlays")) check(seed,"overlays",2,overlay(r));
+  check(seed,"overlays",2,overlay(r));
   if (process.argv.includes("--histories")) history(seed,r);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
