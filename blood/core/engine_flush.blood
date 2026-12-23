@@ -4,7 +4,10 @@ namespace syncbase.core
 priv enum FlushPhase { Rows, File, Seal, Warm, Lists, Publish }
 priv struct FlushJob {
     id: str, index_id: str, phase: FlushPhase = .Rows
-    cursor: LayerPlace, changes: DocChanges
+    changes: DocChanges
+    // The last row written. A place in the layer would not survive `set_rows_only`, which
+    // builds the layer again with other chunks.
+    cursor: Option<RowKey> = .None
     unsorted: u64 = 0
     ids: std.BTreeMap<RowKey,u64> = std.BTreeMap.new<RowKey,u64>()
     writer: Option<SegmentWriter>, file: Option<PoolWriter> = .None
@@ -33,7 +36,7 @@ priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
     let id = "$prefix-s${frozen.head}"
     let index_id = engine_object_id("idx",mut e.next_segment_num,generation)?
     let writer = SegmentWriter.new(id,SegmentOptions { schema_version: e.manifest.schema_version, transformer: e.transformer })
-    .Some(FlushJob { id, index_id, cursor: frozen.mem.first(), writer: .Some(move writer),
+    .Some(FlushJob { id, index_id, writer: .Some(move writer),
         changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) })
 }
 
@@ -41,9 +44,10 @@ priv fn flush_rows(mut j: FlushJob, frozen: Frozen, schema: SchemaDescriptor, tr
     mut budget: StepBudget, lookup: |RowKey| -> Result<Option<(RowState,u64)>,Error>) -> bool
     needs { BlockHost, StepClock } fails { Error, StoreError } {
     let .Some(writer) = j.writer.take() else { fail Error.Corrupt }
-    while !frozen.mem.at_end(j.cursor) {
-        let key = frozen.mem.key_at(j.cursor)
-        let packed = frozen.mem.row_at(j.cursor)
+    let at = layer_after(frozen.mem,j.cursor)
+    while !frozen.mem.at_end(at) {
+        let key = frozen.mem.key_at(at)
+        let packed = frozen.mem.row_at(at)
         let row = packed.decode()?
         let doc: Option<u64> = .None
         if frozen.bases.entries.get_view(key) is .Some(base) {
@@ -53,8 +57,9 @@ priv fn flush_rows(mut j: FlushJob, frozen: Frozen, schema: SchemaDescriptor, tr
             doc = j.changes.apply(schema,key,old,row)?
         }
         writer.push(key,packed,doc)?
+        j.cursor = .Some(key.clone())
         if doc is .Some(id) { j.ids.insert(move key,id) }
-        j.cursor = frozen.mem.next(j.cursor)
+        at = frozen.mem.next(at)
         if !budget.spend(1) { j.writer = .Some(move writer); return false }
     }
     j.writer = .Some(move writer)

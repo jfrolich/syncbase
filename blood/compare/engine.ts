@@ -1,5 +1,6 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 */
 import { arg, Engine, frame as rowsFrame, keyed, rng, type Rng, row, same, W } from "./shared";
+import { flushCursor } from "./histories";
 import { misshapen } from "./programs";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
@@ -299,7 +300,7 @@ function liveHistory(seed: number, r: Rng) {
   for (const x of pair) x.drop();
 }
 
-const start = Number(arg("start", "1"));
+const start = Number(arg("start", "1")), both: [Engine, Engine] = [rust, blood];
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
   const budget = new W().u8(r.int(12)).u8(seed % 2).u8(32);
@@ -338,6 +339,7 @@ for (let seed = start; seed < start + seeds; seed++) {
   check(seed,"overlays",2,overlay(r));
   history(seed,r);
   liveHistory(seed,r);
+  if (seed%4===0) flushCursor(both,count,seed);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 
