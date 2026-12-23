@@ -23,6 +23,7 @@ import {
   model,
   subscriptionHash,
 } from "@syncbase/client";
+import { autorun } from "@syncbase/reactive";
 import { transportStore } from "../../client/test/transport-store.ts";
 import { hostStore, memoryOpfs } from "../../runtime/test/host-helpers.ts";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
@@ -63,12 +64,19 @@ const addIssue = defineCommand<string>({
   apply: ({ payload }) => [{ op: "put", model: "Issue", id: payload, fields: { title: "added", teamId: "t9" }, syncGroups: GROUPS }],
 });
 
-async function withServer(run: (url: string) => Promise<void>): Promise<void> {
+const bump = defineCommand<string>({
+  name: "bump",
+  model: "Team",
+  apply: ({ id, current, payload }) => [{ op: "patch", model: "Team", id, fields: { name: `${current?.fields.name?.value}${payload}` } }],
+});
+
+async function withServer(run: (url: string) => Promise<void>, durableReceipts = false): Promise<void> {
   const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-subscriptions-"));
   const srv = await createStandaloneSyncbaseServer({
     workspaceId: WS,
     models: [Team, Issue],
-    commands: [addIssue],
+    commands: [addIssue, bump],
+    durableReceipts,
     dataDir: dir,
     port: 0,
     authenticate: (req) => {
@@ -91,7 +99,7 @@ function subject(url: string, opfs: ReturnType<typeof memoryOpfs>) {
   transport.onServerBatch((b: ServerBatch) => {
     for (const ev of b.events) live.push(ev.op.id);
   });
-  const h = hostStore({ models: [Team, Issue], commands: [addIssue], transport, opfs, userId: "alice", syncGroups: GROUPS, clientId: "alice-host" });
+  const h = hostStore({ models: [Team, Issue], commands: [addIssue, bump], transport, opfs, userId: "alice", syncGroups: GROUPS, clientId: "alice-host" });
   return { ...h, live };
 }
 
@@ -318,6 +326,39 @@ test("a command that changes only rows outside the sender's slices is acknowledg
     expect((await a.store.load(Issue, rid("added")))?.title).toBe("added");
     a.dispose();
   });
+}, 30_000);
+
+test("a command shows once on its sender when the server keeps receipts, also when only a catch-up brings its result", async () => {
+  await withServer(async (url) => {
+    const a = subject(url, memoryOpfs());
+    await a.store.connect();
+    await a.store.create(Team, { name: "" }, { id: rid("team"), syncGroups: GROUPS }).save();
+    await until(() => a.store.pendingCount === 0, "the create");
+    const shown: string[] = [];
+    const stop = autorun(() => { shown.push(a.store.get(Team, rid("team"))!.name); });
+    for (const payload of ["1", "2", "3"]) {
+      await a.store.runCommand(bump, rid("team"), payload);
+      await until(() => a.store.pendingCount === 0, "the command");
+      await a.settled();
+    }
+    a.store.disconnect();
+    await a.store.runCommand(bump, rid("team"), "4");
+    // The first connection commits the command and loses the answer.
+    const lost = new WebSocketSyncTransport({ baseUrl: url, token: "alice", userId: "alice" });
+    const [write] = a.host.host.opfsHost!.liveWrites();
+    let committed = false;
+    lost.onServerBatch(() => { committed = true; });
+    await lost.connect({ clientId: "lost", userId: "alice", syncGroups: GROUPS, lastSeq: 0, subscriptions: [] });
+    await lost.sendMutations([write!]);
+    await until(() => committed, "the commit");
+    lost.disconnect();
+    await a.store.connect();
+    await until(() => a.store.pendingCount === 0, "the command to be confirmed");
+    await a.settled();
+    stop();
+    expect(shown).toEqual(["", "1", "12", "123", "1234"]);
+    a.dispose();
+  }, true);
 }, 30_000);
 
 test.each([true, false])("a catch-up with more subscriptions than a URL holds is still filtered (binary: %s)", async (binary) => {

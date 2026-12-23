@@ -185,6 +185,8 @@ interface CommandReceipt {
   key: string;
   /** SHA-256 fingerprint of normalized logical request (command/op, target, payload — excluding ephemeral leaseToken). */
   fingerprint: string;
+  /** Client schema version of the request. */
+  clientSchemaVersion?: number;
   commitPosition: number;
   domainSeq: number;
   createdAt: number;
@@ -192,11 +194,12 @@ interface CommandReceipt {
 }
 ```
 
-- **Retry rules:** Re-submitting an existing `key` with the **same** **`fingerprint`** acknowledges the original commit idempotently. Re-submitting an existing `key` with a **different** **`fingerprint`** fails explicitly with `receipt_conflict`.
+- **Retry rules:** Re-submitting an existing `key` with the **same** **`fingerprint`** acknowledges the original commit idempotently. Re-submitting an existing `key` with a **different** **`fingerprint`** fails explicitly with `receipt_conflict`. The two are only compared when both requests carry the same client schema version: a client migration can rewrite a command that was saved before an app upgrade, and its key still proves that it committed.
+- **The event carries the command's `clientEventId`**, as a plain write's event does. The sender then drops its preview in the same step that shows the result, live or through a catch-up. When the ID already belongs to another commit (another caller's request with the same ID, or a request whose receipt was pruned), the event gets a new random ID.
 - **Rejections leave no receipt.** A rejected command, job-bound commit or projection changed nothing durable, so a retry validates again. Storing rejections would make rate limits, a full backlog and row state that later changes permanent.
 - **Retention:** Receipts without a `jobId` are kept for `receiptRetentionMs` (default 7 days) and at most `maxRetainedReceipts` (default 10,000) per source. A transaction that adds a receipt prunes the expired ones in the same WAL record. A retry after that runs as a new command.
 - **Commands from before receipts:** The source records its head as `receiptsFrom` (`sb_meta`, v4 manifest) when it first keeps receipts, and keeps them from then on. Without a receipt, an ID whose dedup entry is at or below `receiptsFrom` is acknowledged. Later dedup entries belong to plain writes and prove nothing about a command.
-- **Originator routing (fixing multi-caller collisions):** `WorkspaceFanout.pumpWriteQueue` and `routeBatchResults` route replies using an **internal server-generated request correlation ID** per submission (never a bare `Map<clientEventId, WebSocket>`), and always send an explicit durable receipt (`ackedClientEventIds`, with `headSeq: 0` when not carried by a visible domain event) directly to the originator regardless of group visibility, subscription visibility, or zero-domain-event commands.
+- **Originator routing (fixing multi-caller collisions):** `WorkspaceFanout.pumpWriteQueue` and `routeBatchResults` route replies using an **internal server-generated request correlation ID** per submission (never a bare `Map<clientEventId, WebSocket>`), and send the originator an explicit durable receipt (`ackedClientEventIds`, with `headSeq: 0`) whenever no event it can see confirms the write: its groups or subscriptions hide the event, or the command had no domain event.
 
 ### 2.4 Server commands (`defineCommand` / `defineServerCommand`) and write policies
 

@@ -344,7 +344,8 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       if (hash) {
         const receipt = staged.get(key) ?? prior.get(key);
         if (receipt) {
-          if (receipt.fingerprint !== hash) plan.rejected.push({ clientEventId: id, reason: "receipt_conflict" });
+          // An app upgrade can rewrite a saved command, so only one version's requests compare.
+          if (receipt.fingerprint !== hash && receipt.clientSchemaVersion === entry.clientSchemaVersion) plan.rejected.push({ clientEventId: id, reason: "receipt_conflict" });
           else plan.ackedClientEventIds.push(id);
           continue;
         }
@@ -353,15 +354,17 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
           continue;
         }
       }
-      // A command's public event must not settle an unrelated client's identically named write.
-      if (hash) mutations[0] = { ...mut, clientEventId: crypto.randomUUID(), coalescedClientEventIds: undefined };
+      // The event carries the command's ID, so its sender drops the preview as the result shows.
+      // An ID already committed (another caller's, or this one's whose receipt was pruned) must not stop the command.
+      if (hash) mutations[0] = { ...mut, clientEventId: await ctx.view.hasClientEventIds([id]) ? crypto.randomUUID() : id, coalescedClientEventIds: undefined };
       const part = await planCommit({ ...ctx, maxMutationsPerBatch }, [{ ...entry, mutations }]);
       if (hash) {
         const failure = part.rejected[0];
         if (failure) failure.clientEventId = id;
         else {
           plan.ackedClientEventIds.push(id);
-          staged.set(key, { key, fingerprint: hash, commitPosition: position, domainSeq: ctx.view.headSeq(), createdAt: Date.now() });
+          staged.set(key, { key, fingerprint: hash, commitPosition: position, domainSeq: ctx.view.headSeq(), createdAt: Date.now(),
+            clientSchemaVersion: entry.clientSchemaVersion });
         }
       }
       plan.events.push(...part.events);

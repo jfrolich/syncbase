@@ -2,9 +2,9 @@ import { expect, setSystemTime, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { PnCounterCrdtCodec, defineCommand, subscriptionHash, type MutationOp, type RowState, type ServerBatch } from "@syncbase/client";
 import {
-  EdgeSegmentReader, FollowerWalStore, InMemoryFollowerTransport, MemoryObjectStore, NodeWalBundler,
+  EdgeSegmentReader, FollowerWalStore, InMemoryFollowerTransport, MemoryObjectStore, MemoryR2Bucket, NodeWalBundler,
   PartitionedWorkspaceSequencer, syncGroupPartitionResolver,
-  ObjectEpochWalStore, RustEngine, WorkspaceFanout, WorkspaceSequencer, createWasmSegmentCodec, defineServerCommand,
+  ObjectEpochWalStore, RustEngine, WorkspaceFanout, WorkspaceSequencer, createSyncbaseWorker, createWasmSegmentCodec, defineServerCommand,
   type HibernatableWebSocket, type WalBatchV4, type WalStore,
 } from "../src/index.ts";
 import { at, bunSqlite, entry, put, patch, schema } from "./phase3-helpers.ts";
@@ -103,6 +103,25 @@ test("caller-qualified receipts settle invisible commands, rejections and duplic
   expect((await fanout.submitMutations(entry("same", [command({ y: 3 })]))).rejected[0]?.reason).toBe("receipt_conflict");
   expect(seq.commitPosition).toBe(2);
   expect(seq.durableSeq).toBe(2);
+});
+
+test("a caller gets only the acknowledgement of a command that wrote rows it may not see", async () => {
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+    serverCommands: [defineServerCommand({ name: "add", model: "Issue", execute: () => [put(rid("b"), { title: "secret" }, ["team:b"])] })] });
+  const worker = createSyncbaseWorker({ schema, authenticate: async () => ({ workspaceId, userId: "alice", syncGroups: ["team:a"] }),
+    getR2: () => new MemoryR2Bucket(), getSequencer: () => seq, upgradeToFanout: async () => new Response("ws") });
+  const response = await worker.fetch(new Request("https://sync.example/sync/mutate", { method: "POST",
+    body: JSON.stringify({ mutations: entry("http", [command(1)]).mutations }) }), {});
+  expect(await response.json()).toEqual({ events: [], rejected: [], ackedClientEventIds: ["http-0"], headSeq: 0 });
+});
+
+test("a retry whose payload an app upgrade rewrote is acknowledged; within one version it conflicts", async () => {
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(), serverCommands: [add],
+    schemaVersion: 2, minClientSchemaVersion: 1, migrations: [{ fromVersion: 1, toVersion: 2 }] });
+  const from = (clientSchemaVersion: number, payload: number) => seq.commitBatch({ ...entry("same", [command(payload)]), clientSchemaVersion });
+  expect((await from(1, 1)).events).toHaveLength(1);
+  expect(await from(2, 2)).toMatchObject({ events: [], rejected: [], ackedClientEventIds: ["same-0"] });
+  expect((await from(1, 2)).rejected[0]?.reason).toBe("receipt_conflict");
 });
 
 test("trusted writes and projections respect router ownership before staging outbox jobs", async () => {

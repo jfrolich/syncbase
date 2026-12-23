@@ -1207,15 +1207,19 @@ export class WorkspaceFanout implements FanoutTarget {
     // Route idempotent retry acknowledgements back to originating sockets so
     // pending mutations whose original broadcast was lost or rebootstrapped drain cleanly.
     // A commit its sender's filter hides from it (a command that only changed rows outside its
-    // slices) has no event to confirm it either.
+    // slices) has no event to confirm it either. One it does get confirms the write as its result
+    // shows; an acknowledgement that overtook it would show the row as it was before the write.
     const hides = this.hiddenEvents();
-    const hidden = res.events.flatMap(ev => {
+    const ackedIds = new Set(res.ackedClientEventIds);
+    for (const ev of res.events) {
       const ids = writeIds(ev);
       const blind = new Set([...new Set(ids.map(cid => ownerByEventId.get(cid)))].filter(owner => owner && hides(owner, ev)));
-      return ids.filter(cid => blind.has(ownerByEventId.get(cid)));
-    });
-    const ackedIds = [...res.ackedClientEventIds ?? [], ...hidden];
-    if (ackedIds.length > 0) {
+      for (const cid of ids) {
+        if (blind.has(ownerByEventId.get(cid))) ackedIds.add(cid);
+        else ackedIds.delete(cid);
+      }
+    }
+    if (ackedIds.size > 0) {
       const acksByOwner = new Map<HibernatableWebSocket, string[]>();
       for (const cid of ackedIds) {
         const owner = ownerByEventId.get(cid);
@@ -1244,13 +1248,13 @@ export class WorkspaceFanout implements FanoutTarget {
 
     // Resolve any HTTP `/sync/mutate` callers waiting on their slice of the coalesced batch.
     for (const w of waiters) {
-      const matchedEvents = res.events.filter(
-        (ev) =>
-          (ev.clientEventId && w.eventIds.has(ev.clientEventId)) ||
-          Boolean(ev.coalescedClientEventIds?.some((cid) => w.eventIds.has(cid))),
-      );
       const matchedRejected = res.rejected.filter((r) => w.eventIds.has(r.clientEventId));
       const acked = res.ackedClientEventIds?.filter(id => w.eventIds.has(id)) ?? [];
+      // What a command wrote reaches its caller through the filtered stream only.
+      const matchedEvents = res.events.filter(ev => {
+        const ids = writeIds(ev);
+        return ids.some(id => w.eventIds.has(id)) && !ids.some(id => acked.includes(id));
+      });
       if (w.socket) for (const ev of matchedEvents) if (hides(w.socket, ev)) acked.push(...writeIds(ev));
       if (!matchedEvents.length && (acked.length || matchedRejected.length)) {
         w.resolve({ events: [], rejected: matchedRejected, ...(acked.length && { ackedClientEventIds: acked }), headSeq: 0 });

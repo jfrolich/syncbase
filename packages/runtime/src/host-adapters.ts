@@ -19,6 +19,8 @@ export interface CommandReceipt {
   jobId?: string;
   key: string;
   fingerprint: string;
+  /** Version the request was made with: a retry from another version may hold a migrated payload. */
+  clientSchemaVersion?: number;
   commitPosition: number;
   /** Domain head once the command committed. */
   domainSeq: number;

@@ -82,7 +82,7 @@ test("a blocked search sink cannot starve the scoped runner; hibernation boot do
   let room = new host.ScopedRoomDO(ctx, env);
   await ctx.idle();
   await room.updateScopeAcl(acl);
-  await room.submitMutations(entry("x", [{ op: "command", model: "Issue", id: rid("a"), name: "start", payload: {} }]));
+  await room.submitMutations(entry("y", [{ op: "command", model: "Issue", id: rid("a"), name: "start", payload: {} }]));
   await ctx.idle();
   room = new host.ScopedRoomDO(ctx, env);
   await ctx.idle();
