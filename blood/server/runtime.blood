@@ -117,8 +117,8 @@ fn job_thread(state: std.sync.Mutex<Registry>, jobs: std.sync.Channel<u64>) need
         loop {
             let active = state.with { mut db =>
                 if db.spaces[i].failed || db.spaces[i].syncing > 0 { return false }
+                // A job that fails leaves the engine as it was; the next commit tries it again.
                 let result: Option<bool> = try db.spaces[i].step(db.opts,false)
-                if result is .None { db.spaces[i].failed = true }
                 result ?? false
             }
             if !active { break }

@@ -17,7 +17,8 @@ priv fn slice(log: std.sync.Mutex<ServerWal>, mut e: syncbase.core.SyncbaseEngin
     needs { std.sys.Clock, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost }
     fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
     if e.job_kind() is .None {
-        let .Some(req) = next_job(e,opts,force) else { return false }
+        // With no job left, the files and memory that the last ones freed go.
+        let .Some(req) = next_job(e,opts,force) else { return !e.reclaim_step(256)? }
         if !e.start_job(move req)? { return false }
     }
     let now = std.sys.Clock.now()
@@ -26,6 +27,7 @@ priv fn slice(log: std.sync.Mutex<ServerWal>, mut e: syncbase.core.SyncbaseEngin
     provide { EngineWal(log), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline } {
         let _ = e.step_job(mut budget)?
     }
+    let _ = e.reclaim_step(256)?
     true
 }
 

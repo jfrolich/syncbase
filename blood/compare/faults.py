@@ -178,6 +178,20 @@ def odd_values_do_not_stop_a_workspace(exe, d, probe):
 
 
 @case
+def files_of_compacted_segments_go(exe, d, probe):
+    with Server(exe, d, '--flush-rows', '8', '--compact-l0', '2') as s:
+        for i in range(120):
+            s.put(str(i))
+        assert s.call('/_admin/settle')['result'] == 'ok'
+        live = sum(int(n) for n in re.findall(r'L\d+: (\d+)', s.describe()))
+        objects = d/'ws-default'/'objects'
+        def few():
+            return len([p for p in objects.iterdir() if 'idx' not in p.name and 'index' not in p.name]) <= live+1
+        wait(few, 5)
+    return 'ok'
+
+
+@case
 def jobs_go_on_under_steady_writes(exe, d, probe):
     """Commits without a pause must not keep the memtable from being flushed."""
     with Server(exe, d, '--flush-rows', '64') as s:
