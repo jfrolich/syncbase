@@ -49,7 +49,9 @@ fn Space.read(mut s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Ve
     provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
         try { Answer { value: execute(mut s,kind,spec,groups,analyze,version)? } } catch {
             syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => Answer { status: 400, value: .Object([("error",.String("invalid query"))]) }
-            _ => Answer { status: 500, value: .Object([("error",.String("storage error"))]) }
+            syncbase.core.Error.Corrupt | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Checksum |
+            syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage |
+            syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform => Answer { status: 500, value: .Object([("error",.String("storage error"))]) }
         }
     }
 }

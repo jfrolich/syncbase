@@ -5,6 +5,7 @@ priv fn elapsed(start: u64, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 priv fn run(op: str, root: str, text: str, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, syncbase.core.Error, syncbase.core.ObjectError } {
+    if op == "sign" { return syncbase.core.copy_bytes(syncbase.server.sign_token(syncbase.core.Json.parse(text)?,"key")) }
     if op == "verify" {
         if syncbase.server.verify_token(text,"key",42.0) is .Some(_) { return [49] }
         return [48]

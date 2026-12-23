@@ -114,6 +114,10 @@ def tokens(root):
     def enc(b):
         return base64.urlsafe_b64encode(b).rstrip(b"=")
 
+    for exp, valid in [(41,b'0'), (42,b'1'), (43,b'1')]:
+        claims = json.dumps(dict(exp=exp,sub='u',syncGroups=['a'],workspaceId='w'))
+        token = invoke(blood, 'sign', root, claims)
+        assert compare('verify',root,token.decode()) == valid
     for alg in ["HS256", "none", "HS512", "RS256", None]:
         for exp in [41, 42, 43, None, "42", False]:
             body = dict(sub="a", workspaceId="w", syncGroups=["g"], exp=exp)
