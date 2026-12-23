@@ -8,6 +8,9 @@ pub struct Input { data: [u8], priv pos: u64 = 0 }
 
 pub fn Input.new(data: [u8]) -> Input { Input { data } }
 
+/// The number of bytes not read yet.
+pub fn Input.remaining(r: Input) -> u64 { r.data.len() - r.pos }
+
 pub fn Input.take(mut r: Input, n: u64) -> [u8] fails { Error } {
     if r.pos > r.data.len() || n > r.data.len() - r.pos { fail .Eof }
     let start = r.pos

@@ -1,0 +1,101 @@
+/// What an engine keeps between its reads: footers and decoded blocks of files that never
+/// change. A read takes the caches as `mut`, apart from the state it reads, so an engine keeps
+/// them in a field beside that state.
+namespace syncbase.core
+
+/// Decoded footers by object: index files by their key, segments by their id. They never go
+/// stale, since files never change.
+pub struct FooterCache {
+    index: std.BTreeMap<str, IndexFooter> = std.BTreeMap.new<str, IndexFooter>()
+    segments: std.BTreeMap<str, SegmentFooter> = std.BTreeMap.new<str, SegmentFooter>()
+}
+
+pub fn FooterCache.new() -> FooterCache { FooterCache {} }
+pub fn FooterCache.len(c: FooterCache) -> u64 { c.index.len() + c.segments.len() }
+
+/// Take in the footers `c` does not have.
+pub fn FooterCache.absorb(mut c: FooterCache, move other: FooterCache) {
+    while other.index.pop_first() is .Some(e) { if !c.index.contains(e.0) { c.index.insert(move e.0, move e.1) } }
+    while other.segments.pop_first() is .Some(e) { if !c.segments.contains(e.0) { c.segments.insert(move e.0, move e.1) } }
+}
+
+/// Once most of the footers are of files that `m` does not name, drop those.
+pub fn FooterCache.prune(mut c: FooterCache, m: Manifest) {
+    let live = m.segments.len()
+    for r in m.index.runs { live += r.files.len() }
+    if c.len() <= 2 * live + 16 { return }
+    let kept = FooterCache {}
+    for s in m.segments { if c.segments.remove(s.id) is .Some(f) { kept.segments.insert(s.id.clone(), move f) } }
+    for r in m.index.runs {
+        for f in r.files {
+            let key = index_object_key(f.id)
+            if c.index.remove(key) is .Some(x) { kept.index.insert(key, move x) }
+        }
+    }
+    c = kept
+}
+
+/// Decoded blocks of files, for any number of stores: entries are found by object key, so a
+/// host with several stores puts a name of the store before each.
+pub struct BlockCaches {
+    /// Blocks of segments.
+    data: BlockCache
+    /// What `data` calls each segment.
+    priv numbers: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    /// Forget the numbers of segments without a block here when there are this many.
+    priv most_numbers: u64 = 1024
+}
+
+pub fn BlockCaches.new(data_bytes: u64 = BLOCK_CACHE_BYTES) -> BlockCaches { BlockCaches { data: BlockCache.new(data_bytes) } }
+
+/// What `data` calls the segment `key`, which has `blocks` blocks.
+pub fn BlockCaches.number(mut c: BlockCaches, key: str, blocks: u64) -> u64 {
+    if c.numbers.get_cloned(key) is .Some(n) { return n }
+    if c.numbers.len() >= c.most_numbers {
+        for k in c.numbers.keys_cloned() {
+            let n = c.numbers.get_cloned(k) ?? 0
+            if c.data.holds_any(n) { continue }
+            let _ = c.data.forget_segment(n)
+            let _ = c.numbers.remove(k)
+        }
+        c.most_numbers = std.num.max(1024, 2 * c.numbers.len())
+    }
+    let n = c.data.add_segment(blocks)
+    c.numbers.insert(key.clone(), n)
+    n
+}
+
+/// Drop at most `max` blocks of a segment that left the store; true once none is left.
+pub fn BlockCaches.forget_segment(mut c: BlockCaches, key: str, max: u64 = std.u64.MAX) -> bool {
+    let .Some(n) = c.numbers.get_cloned(key) else { return true }
+    if !c.data.forget_segment(n, max) { return false }
+    let _ = c.numbers.remove(key)
+    true
+}
+
+/// The caches of one engine.
+pub struct ReadCaches { footers: FooterCache = FooterCache {}, blocks: BlockCaches }
+
+pub fn ReadCaches.new(data_bytes: u64 = BLOCK_CACHE_BYTES) -> ReadCaches { ReadCaches { blocks: BlockCaches.new(data_bytes) } }
+
+pub fn ReadCaches.clear(mut c: ReadCaches) {
+    c.footers = FooterCache {}
+    c.blocks.data.clear()
+}
+
+/// Keep the footer of a segment just written, so that no read has to fetch it.
+pub fn ReadCaches.keep_segment(mut c: ReadCaches, id: str, move footer: SegmentFooter) { c.footers.segments.insert(id.clone(), move footer) }
+
+/// Drop the footer of a segment that left the store and at most `max` of its blocks; true
+/// once none is left.
+pub fn ReadCaches.forget_segment(mut c: ReadCaches, id: str, max: u64 = std.u64.MAX) -> bool {
+    let _ = c.footers.segments.remove(id)
+    c.blocks.forget_segment(id, max)
+}
+
+/// Read the footer of the segment `id` if it is not here.
+pub fn ReadCaches.load_segment(mut c: ReadCaches, id: str, manifest: Manifest, t: Transformer) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if c.footers.segments.contains(id) { return }
+    c.footers.segments.insert(id.clone(), read_segment_footer(id, t)?)
+    c.footers.prune(manifest)
+}
