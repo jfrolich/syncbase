@@ -10,17 +10,21 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
     for _ in 0..r.num()? {
         let count = r.num()?
         let id = r.id()?
-        if count + u.blocks.len() > 100_000 { fail .Limit }
+        if count > (data.len() - r.pos) / 2 { fail .Invalid }
         for _ in 0..count {
             let b = r.block(id)?
             id.clock = b.end()
             if b.kind != 10 { u.blocks.push(move b) }
         }
     }
+    u.read_deletes(mut r)?
+}
+
+pub fn Update.read_deletes(mut u: Update, mut r: Reader) fails { Error } {
     for _ in 0..r.num()? {
         let client = r.num()?
         let count = r.num()?
-        if count + u.deletes.len() > 100_000 { fail .Limit }
+        if count > (r.data.len() - r.pos) / 2 { fail .Invalid }
         for _ in 0..count {
             let clock = r.num()?
             let end = clock + r.num()?
@@ -28,7 +32,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
             u.deletes.push(Deletion { id: Id { client, clock }, end })
         }
     }
-    if r.pos != data.len() { fail .Invalid }
+    if r.pos != r.data.len() { fail .Invalid }
 }
 
 priv fn normalize(mut ds: Vec<Deletion>) {
@@ -117,12 +121,17 @@ priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
         }
         start = end
     }
-    clients = 0
+    u.write_deletes(mut w)
+    w.into_vec()
+}
+
+pub fn Update.write_deletes(u: Update, mut w: std.bytes.Bytes) {
+    let clients: u64 = 0
     for i in 0..u.deletes.len() {
         if i == 0 || u.deletes[i].id.client != u.deletes[i - 1].id.client { clients += 1 }
     }
     put(mut w, clients)
-    start = 0
+    let start: u64 = 0
     while start < u.deletes.len() {
         let client = u.deletes[start].id.client
         let end = start + 1
@@ -136,22 +145,17 @@ priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
         }
         start = end
     }
-    w.into_vec()
 }
 
 pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
     let u = Update {}
-    let remaining: u64 = 16_777_216
     for data in inputs {
-        if data.len() > remaining { fail .Limit }
-        remaining -= data.len()
         u.read(data)?
     }
     u.encode()?
 }
 
 pub fn validate_yrs_v1_update(data: [u8]) fails { Error } {
-    if data.len() > 16_777_216 { fail .Limit }
     let u = Update {}
     u.read(data)?
 }

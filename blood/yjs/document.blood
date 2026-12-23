@@ -1,29 +1,50 @@
 namespace syncbase.yjs
 
 // Zero is the null link. Arena slots stay stable across vector reallocations.
-priv struct Item { block: Block, seq: u64, prev: u64, next: u64 }
+priv struct Item { block: Block, seq: u64, prev: u64, next: u64, saved: bool = false, child: u64 = 0 }
+@derive(Eq, Ord)
+priv struct BranchKey { parent: Id, name: str, keyed: bool, key: str }
 priv struct Sequence {
     name: str
     parent: Id
     keyed: bool
     key: str
     first: u64 = 0
+    sibling: u64 = 0
+    units: u64 = 0
 }
+
+// Pack the wire clock and arena slot in one word so binary search touches
+// just the index rather than chasing cache-cold pointers into the arena.
+priv struct Client { id: u64, slots: Vec<u64> = [] }
+priv struct Saved { slot: u64, block: Block }
+@derive(Copy, Eq, Ord)
+priv struct WaitKey { missing: Id, id: Id = Id { client: 0 }, end: u64 = 0 }
 
 pub struct YrsDocument {
     priv client: u64
     priv items: Vec<Item> = []
     priv branches: Vec<Sequence> = []
-    priv vector: Vec<Id> = []
+    priv names: std.BTreeMap<BranchKey, u64> = std.BTreeMap.new<BranchKey, u64>()
+    priv clients: Vec<Client> = []
+    priv by_id: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
     priv pending: Update = Update {}
-    priv retained: u64 = 0
-    priv work: u64 = 0
+    priv waiting: std.BTreeMap<WaitKey, Block> = std.BTreeMap.new<WaitKey, Block>()
+    priv heads: std.BTreeMap<Id, Id> = std.BTreeMap.new<Id, Id>()
+    priv queued: Vec<WaitKey> = []
+    priv woken: Vec<WaitKey> = []
+    priv base: u64 = 0
+    priv undo: Vec<Saved> = []
+    priv dirty: Vec<u64> = []
+    priv deleted: bool = false
+    priv joins: Vec<u64> = []
 }
 
-// Charge expensive scans and split copies separately from the retained data.
-priv fn YrsDocument.charge(mut d: YrsDocument, amount: u64) fails { Error } {
-    if amount > d.work { fail .Limit }
-    d.work -= amount
+priv fn YrsDocument.save(mut d: YrsDocument, i: u64) {
+    if i < d.base && !d.items[i].saved {
+        d.undo.push(Saved { slot: i, block: d.items[i].block.clone() })
+        d.items[i].saved = true
+    }
 }
 
 pub fn YrsDocument.new(client: u32) -> YrsDocument {
@@ -40,63 +61,96 @@ pub fn YrsDocument.from_update(client: u32, data: [u8]) -> YrsDocument fails { E
     d
 }
 
-priv fn clock_for(vector: [Id], client: u64) -> u64 {
-    for id in vector { if id.client == client { return id.clock } }
-    0
+priv fn YrsDocument.client_slot(d: YrsDocument, client: u64) -> u64 {
+    if d.clients.len() != 0 && d.clients[0].id == client { return 0 }
+    d.by_id.get_cloned(client) ?? d.clients.len()
+}
+
+pub fn YrsDocument.clock(d: YrsDocument, client: u64) -> u64 {
+    let v = d.client_slot(client)
+    if v == d.clients.len() { return 0 }
+    let slots = d.clients[v].slots
+    d.items[slots[slots.len() - 1] & 0xffff_ffff].block.end()
+}
+
+// Upper bound: the preceding slot contains the queried clock. Client clocks
+// are contiguous, including tombstones and garbage-collected ranges.
+priv fn YrsDocument.upper(d: YrsDocument, v: u64, clock: u64) -> u64 {
+    let slots = d.clients[v].slots
+    let lo: u64 = 0
+    let hi = slots.len()
+    if hi == 0 || (slots[hi - 1] >> 32) <= clock { return hi }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if (slots[mid] >> 32) <= clock { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
 
 pub fn YrsDocument.lookup(d: YrsDocument, id: Id) -> u64 {
     if !id.present() { return 0 }
-    let i = d.items.len()
-    while i > 1 {
-        i -= 1
-        let b = d.items[i].block
-        if b.id.client == id.client && b.id.clock <= id.clock && id.clock < b.end() { return i }
-    }
-    0
+    let v = d.client_slot(id.client)
+    if v == d.clients.len() { return 0 }
+    let n = d.upper(v, id.clock)
+    if n == 0 { return 0 }
+    let i = d.clients[v].slots[n - 1] & 0xffff_ffff
+    if id.clock < d.items[i].block.end() { i } else { 0 }
 }
 
 priv fn YrsDocument.link(mut d: YrsDocument, seq: u64, prev: u64, move b: Block) fails { Error } {
     let i = d.items.len()
-    if i > 100_000 { fail .Limit }
+    if i > 0xffff_ffff { fail .Limit }
+    if b.kind <= 1 { d.deleted = true }
+    let v = d.client_slot(b.id.client)
+    if v == d.clients.len() {
+        d.by_id.insert(b.id.client, v)
+        d.clients.push(Client { id: b.id.client })
+    }
+    let at = d.upper(v, b.id.clock)
+    let entry = (b.id.clock << 32) | i
+    if at == d.clients[v].slots.len() { d.clients[v].slots.push(entry) }
+    else { d.clients[v].slots.insert_copy(at, entry) catch { NotFound { .. } => fail .Invalid } }
     let next = if prev == 0 { d.branches[seq].first } else { d.items[prev].next }
     d.items.push(Item { block: move b, seq, prev, next })
     if prev == 0 { d.branches[seq].first = i } else { d.items[prev].next = i }
     if next != 0 { d.items[next].prev = i }
+    if d.branches[seq].keyed || d.branches[seq].parent.present() { d.dirty.push(i) }
 }
 
 priv fn YrsDocument.split(mut d: YrsDocument, i: u64, offset: u64) -> u64 fails { Error } {
     if offset == 0 { return i }
     if offset == d.items[i].block.size { return d.items[i].next }
     if offset > d.items[i].block.size { fail .Invalid }
-    let bytes = d.items[i].block.data.len()
-    d.charge(bytes)?
     let part = d.items[i].block.suffix(offset)?
     let at = d.items[i].block.data.len() - part.data.len()
     let seq = d.items[i].seq
     let j = d.items.len()
     d.link(seq, i, move part)?
-    let prefix = d.items[i].block.data[..at].to_vec()
-    d.items[i].block.data = move prefix
+    d.save(i)
+    d.items[i].block.data.truncate(at)
     d.items[i].block.size = offset
     j
 }
 
-priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 {
-    for i in 0..d.branches.len() {
-        let s = d.branches[i]
-        if s.parent == b.parent && s.name == b.root && s.keyed == b.keyed && s.key == b.key { return i }
-    }
+priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 fails { Error } {
+    let key = BranchKey { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone() }
+    if d.names.get_cloned(key) is .Some(i) { return i }
     let seq = d.branches.len()
-    d.branches.push(Sequence { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone() })
+    let sibling: u64 = 0
+    if b.parent.present() {
+        let owner = d.lookup(b.parent)
+        if owner == 0 || (d.items[owner].block.kind > 1 && d.items[owner].block.kind != 7) { fail .Invalid }
+        sibling = d.items[owner].child
+        d.items[owner].child = seq + 1
+    }
+    d.names.insert(move key, seq)
+    d.branches.push(Sequence { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone(), sibling })
     seq
 }
 
 // YATA: order equal origins by client. An intervening descendant follows its
 // origin only when that origin is before the current conflict interval.
 priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error } {
-    let scans = d.items.len() + d.branches.len()
-    d.charge(scans)?
     let left = d.lookup(b.origin)
     if left != 0 {
         let n = b.origin.clock + 1 - d.items[left].block.id.clock
@@ -104,40 +158,35 @@ priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error }
     }
     let right = d.lookup(b.right)
     if right != 0 {
+        if right == left { fail .Invalid }
         let n = b.right.clock - d.items[right].block.id.clock
         right = d.split(right, n)?
     }
-    let seq = if left != 0 { d.items[left].seq } else if right != 0 { d.items[right].seq } else { d.sequence(b) }
+    let seq = if left != 0 { d.items[left].seq } else if right != 0 { d.items[right].seq } else { d.sequence(b)? }
     if right != 0 && d.items[right].seq != seq { fail .Invalid }
     let cur = if left == 0 { d.branches[seq].first } else { d.items[left].next }
-    let seen: Vec<u64> = []
+    let seen = std.BTreeMap.new<u64, u64>()
     let accepted: u64 = 0
     while cur != 0 && cur != right {
-        d.charge(scans)?
-        seen.push(cur)
+        let ordinal = seen.len()
+        seen.insert(cur, ordinal)
         let other = d.items[cur].block
         if other.origin == b.origin {
             if other.id.client < b.id.client { left = cur; accepted = seen.len() }
             else if other.right == b.right { break }
         } else {
             let origin = d.lookup(other.origin)
-            let p: u64 = 0
-            while p < seen.len() && seen[p] != origin { p += 1 }
-            if p == seen.len() { break }
+            let .Some(p) = seen.get_cloned(origin) else { break }
             if p < accepted { left = cur; accepted = seen.len() }
         }
         cur = d.items[cur].next
     }
-    let id = Id { client: b.id.client, clock: b.end() }
-    let v: u64 = 0
-    while v < d.vector.len() && d.vector[v].client != id.client { v += 1 }
-    if v == d.vector.len() { d.vector.push(id) } else { d.vector[v] = id }
     if left != 0 && b.kind == 4 && d.items[left].block.kind == 4 &&
         d.items[left].block.id.client == b.id.client && d.items[left].block.end() == b.id.clock &&
         b.origin.client == b.id.client && b.origin.clock + 1 == b.id.clock && d.items[left].block.right == b.right {
-        d.items[left].block.data.append_copy(b.data)
-        d.items[left].block.size += b.size
-        return
+        // Wait until all origins are linked. The next block may insert
+        // between these two, especially when loading a split checkpoint.
+        d.joins.push(d.items.len())
     }
     d.link(seq, left, move b)?
 }
@@ -145,10 +194,9 @@ priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error }
 priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion, retry: bool) fails { Error } {
     let id = range.id
     while id.clock < range.end {
-        let scans = d.items.len()
-        d.charge(scans)?
         let i = d.lookup(id)
         if i == 0 { break }
+        if d.items[i].block.kind <= 1 { id.clock = d.items[i].block.end(); continue }
         let offset = id.clock - d.items[i].block.id.clock
         i = d.split(i, offset)?
         let n = std.num.min(range.end - id.clock, d.items[i].block.size)
@@ -157,46 +205,127 @@ priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion, retry: bool) fail
         // the same visible result without creating an invalid zero-size item.
         if retry && n < d.items[i].block.size && d.items[i].block.kind == 4 &&
             (try d.items[i].block.cut(n)).is_err() { n += 1 }
-        let _ = d.split(i, n)?
-        if d.items[i].block.kind != 0 {
-            d.items[i].block.kind = 1
-            d.items[i].block.data = []
-        }
+        let partial = n < d.items[i].block.size
+        let suffix = d.split(i, n)?
+        // yrs queues the right-hand split in merge_blocks. Commit may
+        // rejoin it to the next live block (not just squash tombstones).
+        if partial && d.items[suffix].next != 0 { d.joins.push(d.items[suffix].next) }
+        d.deleted = true
+        d.save(i)
+        if d.items[i].child != 0 { d.dirty.push(i) }
+        d.items[i].block.kind = 1
+        d.items[i].block.data = []
         id.clock += n
     }
 }
 
 priv fn YrsDocument.ready(d: YrsDocument, id: Id) -> bool {
-    !id.present() || clock_for(d.vector, id.client) > id.clock
+    !id.present() || d.clock(id.client) > id.clock
 }
 
-priv fn YrsDocument.drain(mut d: YrsDocument, retries: u64) fails { Error } {
-    d.work = 134_217_728
-    loop {
-        let before = d.pending.blocks.len()
-        let wait: Vec<Block> = []
-        d.pending.blocks.reverse()
-        for _ in 0..before {
-            let b = d.pending.blocks.pop() catch { NotFound { .. } => fail .Invalid }
-            let scans = d.vector.len() + 128
-            d.charge(scans)?
-            let clock = clock_for(d.vector, b.id.client)
-            if b.end() <= clock { continue }
-            if b.id.clock > clock || !d.ready(b.origin) || !d.ready(b.right) || !d.ready(b.parent) {
-                wait.push(move b)
-                continue
-            }
-            if clock == b.id.clock { d.integrate(move b)? }
-            else { d.integrate(b.suffix(clock - b.id.clock)?)? }
+// Wait on one missing clock at a time. Advancing a client wakes exactly the
+// blocks whose missing clock it covered. A reversed dependency chain no
+// longer requires a complete rescan per item. Keep woken entries until commit
+// so rollback only has to remove newly queued entries.
+priv fn YrsDocument.receive(mut d: YrsDocument, move b: Block) fails { Error } {
+    let client = b.id.client
+    let clock = d.clock(client)
+    let end = b.end()
+    if end <= clock { return }
+    let missing = if b.id.clock > clock { Id { client, clock: b.id.clock - 1 } }
+        else if !d.ready(b.origin) { b.origin }
+        else if !d.ready(b.right) { b.right }
+        else if !d.ready(b.parent) { b.parent }
+        else { Id {} }
+    if missing.present() {
+        let key = WaitKey { missing, id: b.id, end }
+        if !d.waiting.contains(key) {
+            d.queued.push(key)
+            d.waiting.insert(key, move b)
         }
-        d.pending.blocks = move wait
-        if d.pending.blocks.len() == before { break }
+        return
     }
+    if clock == b.id.clock { d.integrate(move b)? }
+    else { d.integrate(b.suffix(clock - b.id.clock)?)? }
+    if d.waiting.len() != 0 {
+        let lo = WaitKey { missing: Id { client, clock } }
+        let hi = WaitKey { missing: Id { client, clock: end } }
+        let keys: Vec<WaitKey> = []
+        std.BTreeMap.for_each_range<WaitKey, Block>(d.waiting, .Included(lo), .Excluded(hi), { k, _ => keys.push(k) })
+        for key in keys {
+            if d.waiting.get_cloned(key) is .Some(block) {
+                d.pending.blocks.push(move block)
+                d.woken.push(key)
+            }
+        }
+    }
+}
+
+// If the next unintegrated clock for A requires an unintegrated clock for B,
+// B must make progress first. A cycle in those edges can never be supplied by
+// a late update. Label whole paths, so each edge is visited only once.
+priv fn YrsDocument.check_waits(d: YrsDocument) fails { Error } {
+    let edges = std.BTreeMap.new<Id, Id>()
+    for key in d.queued {
+        if !d.ready(key.missing) && key.id.clock == d.clock(key.id.client) { edges.insert(key.id, key.missing) }
+    }
+    let seen = std.BTreeMap.new<Id, Id>()
+    for start in edges.keys_cloned() {
+        if seen.contains(start) { continue }
+        let node = start
+        loop {
+            if seen.get_cloned(node) is .Some(label) {
+                if label == start { fail .Invalid }
+                break
+            }
+            seen.insert(node, start)
+            let missing = edges.get_cloned(node) ?? (d.heads.get_cloned(node) ?? Id {})
+            if d.ready(missing) { break }
+            node = Id { client: missing.client, clock: d.clock(missing.client) }
+        }
+    }
+}
+
+priv fn YrsDocument.drain(mut d: YrsDocument, retries: u64, data: [u8]) fails { Error } {
+    // Decode directly into the arena in the common causal case. In particular
+    // a checkpoint does not need a second, equally large vector of Blocks.
+    let r = Reader { data }
+    for _ in 0..r.num()? {
+        let count = r.num()?
+        let id = r.id()?
+        if count > (data.len() - r.pos) / 2 { fail .Invalid }
+        // Leave space for splits and incremental edits: reserving exactly the
+        // checkpoint count moves the entire arena on the very next insert.
+        if d.items.len() == 1 { d.items.reserve(std.num.min(count + count / 8, data.len() / 6)) }
+        for _ in 0..count {
+            let b = r.block(id)?
+            id.clock = b.end()
+            if b.kind == 10 { continue }
+            d.receive(move b)?
+        }
+    }
+    let incoming = Update {}
+    incoming.read_deletes(mut r)?
+    // Keep original bounds when computing pending ranges: even adjacent
+    // ranges can yield different missing suffixes in yrs (seed 490).
+    incoming.deletes.sort()
+    d.pending.deletes.append_copy(incoming.deletes)
+    while d.pending.blocks.len() != 0 {
+        let b = d.pending.blocks.pop() catch { NotFound { .. } => fail .Invalid }
+        d.receive(move b)?
+    }
+    if d.queued.len() != 0 { d.check_waits()? }
     let rest: Vec<Deletion> = []
+    let through = Id {}
     for i in 0..d.pending.deletes.len() {
         let r = d.pending.deletes[i]
-        d.erase(r, i < retries)?
-        let clock = clock_for(d.vector, r.id.client)
+        let span = r
+        if i != retries && through.client == r.id.client { span.id.clock = std.num.max(span.id.clock, through.clock) }
+        if span.id.clock < span.end {
+            d.erase(span, i < retries)?
+            through = Id { client: r.id.client, clock: r.end }
+        }
+        let clock = d.clock(r.id.client)
         // Match yrs 0.21.3 TransactionMut::apply_delete: no client store means
         // no pending range. For partial coverage it retains the original start
         // with the remaining length (not Yjs's suffix starting at `clock`).
@@ -207,101 +336,239 @@ priv fn YrsDocument.drain(mut d: YrsDocument, retries: u64) fails { Error } {
     }
     normalize(mut rest)
     d.pending.deletes = move rest
-    // Parent types always integrate before their children, so a single pass
-    // in branch creation order collects entire deleted subtrees. The deleted
-    // type itself stays as a tombstone in its still-live parent sequence.
-    for seq in 0..d.branches.len() {
-        let parent = d.branches[seq].parent
-        let owner = d.lookup(parent)
-        let gc = owner != 0 && d.items[owner].block.kind <= 1
-        if !gc && !d.branches[seq].keyed { continue }
-        let i = d.branches[seq].first
-        while i != 0 {
-            let next = d.items[i].next
-            if gc {
-                let id = d.items[i].block.id
-                let size = d.items[i].block.size
-                d.items[i].block = Block { id, size, kind: 0 }
-            } else if next != 0 && d.items[i].block.kind > 1 {
+}
+
+// No fallible operations after this point. Visit only new map entries, their
+// predecessors and descendants of removed types, never unrelated branches.
+priv fn YrsDocument.collect(mut d: YrsDocument) {
+    let p: u64 = 0
+    while p < d.dirty.len() {
+        let i = d.dirty[p]
+        p += 1
+        let seq = d.items[i].seq
+        let owner = d.lookup(d.branches[seq].parent)
+        let n = visible(d.items[i].block)
+        if owner != 0 && d.items[owner].block.kind <= 1 {
+            d.deleted = true
+            d.branches[seq].units -= n
+            let id = d.items[i].block.id
+            let size = d.items[i].block.size
+            d.items[i].block = Block { id, size, kind: 0 }
+        } else if d.branches[seq].keyed {
+            let prev = d.items[i].prev
+            if prev != 0 && d.items[prev].block.kind > 1 { d.dirty.push(prev) }
+            if d.items[i].next != 0 && d.items[i].block.kind > 1 {
+                d.deleted = true
+                d.branches[seq].units -= n
                 d.items[i].block.kind = 1
                 d.items[i].block.data = []
             }
-            i = next
+        }
+        if d.items[i].block.kind > 1 { continue }
+        let child = d.items[i].child
+        d.items[i].child = 0
+        while child != 0 {
+            let j = d.branches[child - 1].first
+            while j != 0 { d.dirty.push(j); j = d.items[j].next }
+            child = d.branches[child - 1].sibling
         }
     }
+    d.dirty.truncate(0)
+}
+
+// Reverse links in append order: later insertions are already gone, so both
+// neighbors are precisely the ones present at the original link operation.
+priv fn YrsDocument.rollback(mut d: YrsDocument, branches: u64, clients: u64) {
+    while d.branches.len() > branches {
+        let .Ok(s) = try d.branches.pop() else { break }
+        let owner = d.lookup(s.parent)
+        if owner != 0 { d.items[owner].child = s.sibling }
+        let _ = d.names.remove(BranchKey { parent: s.parent, name: s.name.clone(), keyed: s.keyed, key: s.key.clone() })
+    }
+    while d.items.len() > d.base {
+        let i = d.items.len() - 1
+        let id = d.items[i].block.id
+        let v = d.client_slot(id.client)
+        let at = d.upper(v, id.clock) - 1
+        let .Ok(_) = try d.clients[v].slots.remove_copy(at) else { break }
+        let .Ok(item) = try d.items.pop() else { break }
+        if item.prev != 0 { d.items[item.prev].next = item.next }
+        else if item.seq < branches { d.branches[item.seq].first = item.next }
+        if item.next != 0 { d.items[item.next].prev = item.prev }
+    }
+    while d.clients.len() > clients {
+        let .Ok(c) = try d.clients.pop() else { break }
+        let _ = d.by_id.remove(c.id)
+    }
+    for old in d.undo { d.items[old.slot].block = old.block.clone() }
+    d.dirty.truncate(0)
 }
 
 pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } {
-    if data.len() > 16_777_216 { fail .Limit }
-    let next = d.clone()
-    next.pending.read(data)?
-    next.drain(d.pending.deletes.len())?
-    // Repeated delivery must not exhaust a document's byte allowance. Count
-    // only stored payloads; metadata has separate block and range limits.
-    let retained: u64 = 0
-    for item in next.items { retained += item.block.data.len() + item.block.root.len() + item.block.key.len() }
-    for b in next.pending.blocks { retained += b.data.len() + b.root.len() + b.key.len() }
-    for s in next.branches { retained += s.name.len() + s.key.len() }
-    if retained > 16_777_216 { fail .Limit }
-    next.retained = retained
-    d = move next
+    let old = d.pending.clone()
+    let deleted = d.deleted
+    d.base = d.items.len()
+    let branches = d.branches.len()
+    let clients = d.clients.len()
+    let result = try d.drain(old.deletes.len(), data)
+    if result.is_err() {
+        for key in d.queued { let _ = d.waiting.remove(key) }
+    } else {
+        for key in d.woken {
+            let _ = d.waiting.remove(key)
+            let _ = d.heads.remove(key.id)
+        }
+        for key in d.queued {
+            if !d.ready(key.missing) && key.id.clock == d.clock(key.id.client) { d.heads.insert(key.id, key.missing) }
+        }
+    }
+    d.queued.truncate(0)
+    d.woken.truncate(0)
+    if result.is_err() {
+        d.rollback(branches, clients)
+        d.deleted = deleted
+        d.pending = move old
+    } else {
+        // Account for edits once, after validation. A split contributes its
+        // shortened prefix and new suffix instead of the original block.
+        for saved in d.undo {
+            let seq = d.items[saved.slot].seq
+            let prior = visible(saved.block)
+            let current = visible(d.items[saved.slot].block)
+            d.branches[seq].units -= prior - current
+        }
+        for i in d.base..d.items.len() {
+            let seq = d.items[i].seq
+            let n = visible(d.items[i].block)
+            d.branches[seq].units += n
+        }
+        d.collect()
+        for i in d.joins {
+            let prev = d.items[i].prev
+            if prev == 0 || d.items[i].block.kind != 4 || d.items[prev].block.kind != 4 { continue }
+            let id = d.items[i].block.id
+            if d.items[prev].block.id.client != id.client || d.items[prev].block.end() != id.clock ||
+                d.items[i].block.origin.client != id.client || d.items[i].block.origin.clock + 1 != id.clock ||
+                d.items[prev].block.right != d.items[i].block.right { continue }
+            let v = d.client_slot(id.client)
+            let at = d.upper(v, id.clock) - 1
+            let .Ok(_) = try d.clients[v].slots.remove_copy(at) else { continue }
+            let next = d.items[i].next
+            d.items[prev].next = next
+            if next != 0 { d.items[next].prev = prev }
+            let size = d.items[i].block.size
+            let suffix: Vec<u8> = []
+            std.mem.swap(mut suffix, mut d.items[i].block.data)
+            d.items[prev].block.data.append_copy(suffix)
+            d.items[prev].block.size += size
+            d.items[i].prev = 0
+        }
+    }
+    d.joins.truncate(0)
+    for saved in d.undo { d.items[saved.slot].saved = false }
+    d.undo.truncate(0)
+    if result.is_err() { fail .Invalid }
 }
 
 pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
-    put(mut w, d.vector.len())
-    for id in d.vector { id.write(mut w) }
+    put(mut w, d.clients.len())
+    for c in d.clients { put(mut w, c.id); put(mut w, d.clock(c.id)) }
     w.into_vec()
 }
 
-priv fn YrsDocument.encode(d: YrsDocument, remote: [Id], full: bool) -> Vec<u8> fails { Error } {
-    let u = if full { d.pending.clone() } else { Update {} }
-    let garbage: Vec<Deletion> = []
-    for s in d.branches {
-        let i = s.first
-        while i != 0 {
-            let b = d.items[i].block.clone()
-            i = d.items[i].next
-            while i != 0 && b.kind == 1 {
-                let next = d.items[i].block
-                if next.kind != 1 || next.id.client != b.id.client || next.id.clock != b.end() ||
-                    next.origin.client != b.id.client || next.origin.clock + 1 != b.end() || next.right != b.right { break }
-                b.size += next.size
-                i = d.items[i].next
+// In clock order all GC runs coalesce. Tombstones must also be adjacent in
+// document order with compatible origins so their YATA anchors are retained.
+priv fn YrsDocument.run_end(d: YrsDocument, slots: [u64], start: u64) -> u64 {
+    let i = start + 1
+    let first = d.items[slots[start] & 0xffff_ffff].block
+    if first.kind > 1 { return i }
+    while i < slots.len() {
+        let slot = slots[i] & 0xffff_ffff
+        let next = d.items[slot].block
+        if next.kind != first.kind { break }
+        if first.kind == 1 && (d.items[slot].prev != (slots[i - 1] & 0xffff_ffff) ||
+            next.origin.client != first.id.client || next.origin.clock + 1 != next.id.clock || next.right != first.right) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn YrsDocument.encode(d: YrsDocument, remote: std.BTreeMap<u64, u64>) -> Vec<u8> fails { Error } {
+    let ids = d.by_id.keys_cloned()
+    ids.reverse()
+    let w = std.bytes.Bytes.with_capacity(if remote.len() == 0 { d.items.len() * 12 } else { 0 })
+    let u = Update {}
+    let count = ids.len()
+    for id in ids { if (remote.get_cloned(id) ?? 0) >= d.clock(id) { count -= 1 } }
+    put(mut w, count)
+    for id in ids {
+        let v = d.client_slot(id)
+        let slots = d.clients[v].slots
+        let clock = remote.get_cloned(id) ?? 0
+        if !d.deleted && clock == 0 {
+            put(mut w, slots.len())
+            put(mut w, id)
+            put(mut w, 0)
+            for entry in slots { d.items[entry & 0xffff_ffff].block.write(mut w) }
+            continue
+        }
+        let start = if clock >= d.clock(id) { slots.len() } else { d.upper(v, clock) - 1 }
+        let runs = slots.len() - start
+        if d.deleted {
+            let i: u64 = 0
+            while i < slots.len() {
+                let b = d.items[slots[i] & 0xffff_ffff].block
+                if b.kind > 1 { i += 1; continue }
+                let end = d.run_end(slots, i)
+                if end > start { runs -= end - std.num.max(start, i) - 1 }
+                let last = d.items[slots[end - 1] & 0xffff_ffff].block.end()
+                u.deletes.push(Deletion { id: b.id, end: last })
+                i = end
             }
-            if b.kind <= 1 { u.deletes.push(Deletion { id: b.id, end: b.end() }) }
-            let clock = clock_for(remote, b.id.client)
-            if b.kind == 0 && clock < b.end() {
-                let id = Id { client: b.id.client, clock: std.num.max(clock, b.id.clock) }
-                garbage.push(Deletion { id, end: b.end() })
-            } else if clock <= b.id.clock { u.blocks.push(move b) }
-            else if clock < b.end() { u.blocks.push(b.suffix(clock - b.id.clock)?) }
+        }
+        if runs == 0 { continue }
+        put(mut w, runs)
+        put(mut w, id)
+        put(mut w, clock)
+        let i = start
+        while i < slots.len() {
+            let b = d.items[slots[i] & 0xffff_ffff].block
+            if b.kind > 1 && b.id.clock >= clock { b.write(mut w); i += 1; continue }
+            let end = d.run_end(slots, i)
+            let block = b.clone()
+            block.size = d.items[slots[end - 1] & 0xffff_ffff].block.end() - b.id.clock
+            if b.id.clock < clock { block.suffix(clock - b.id.clock)?.write(mut w) }
+            else { block.write(mut w) }
+            i = end
         }
     }
-    normalize(mut garbage)
-    for g in garbage { u.blocks.push(Block { id: g.id, size: g.end - g.id.clock, kind: 0 }) }
-    u.encode()?
+    normalize(mut u.deletes)
+    u.write_deletes(mut w)
+    w.into_vec()
 }
 
 pub fn YrsDocument.encode_state_as_update(d: YrsDocument) -> Vec<u8> fails { Error } {
-    let empty: Vec<Id> = []
-    d.encode(empty, true)?
+    let data = d.encode(std.BTreeMap.new<u64, u64>())?
+    if d.waiting.len() == 0 && d.pending.deletes.len() == 0 { return data }
+    let u = d.pending.clone()
+    std.BTreeMap.for_each<WaitKey, Block>(d.waiting, { _, b => u.blocks.push(b.clone()) })
+    u.read(data)?
+    u.encode()?
 }
 
 pub fn YrsDocument.encode_diff(d: YrsDocument, data: [u8]) -> Vec<u8> fails { Error } {
     let r = Reader { data }
     let n = r.num()?
-    if n > 100_000 { fail .Limit }
-    let remote: Vec<Id> = []
-    for _ in 0..n { remote.push(r.id()?) }
+    let remote = std.BTreeMap.new<u64, u64>()
+    for _ in 0..n { let id = r.id()?; remote.insert(id.client, id.clock) }
     if r.pos != data.len() { fail .Invalid }
-    d.encode(remote, false)?
+    d.encode(remote)?
 }
 
 pub fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {
-    for s in d.branches {
-        if !s.keyed && s.name == field && s.parent == parent { return s.first }
-    }
+    let key = BranchKey { name: field.clone(), parent, keyed: false, key: "" }
+    if d.names.get_cloned(key) is .Some(i) { return d.branches[i].first }
     0
 }
 
@@ -325,14 +592,16 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
     while i != 0 {
         let b = d.items[i].block
         let count = visible(b)
+        skip = local_offset(b, skip)
         if skip >= count {
             skip -= count
             left = Id { client: b.id.client, clock: b.end() - 1 }
         } else if remove > 0 {
-            let n = std.num.min(remove, count - skip)
+            let requested = std.num.min(remove, count - skip)
+            let n = local_offset(b, skip + requested) - skip
             let id = Id { client: b.id.client, clock: b.id.clock + skip }
             u.deletes.push(Deletion { id, end: id.clock + n })
-            remove -= n
+            remove -= requested
             skip = 0
             left = Id { client: id.client, clock: id.clock + n - 1 }
             if id.clock + n < b.end() { right = Id { client: id.client, clock: id.clock + n }; break }
@@ -344,7 +613,7 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
         i = d.items[i].next
     }
     if chunk.len() > 0 {
-        let id = Id { client: d.client, clock: clock_for(d.vector, d.client) }
+        let id = Id { client: d.client, clock: d.clock(d.client) }
         let size = units(chunk)
         if id.clock + size > 4_294_967_295 { fail .Limit }
         let b = Block { id, size, kind: 4, origin: left, right, data: chunk.to_vec() }
@@ -355,16 +624,13 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
     // Consecutive typing at the tail needs neither a rollback snapshot nor a
     // second decoding pass. All fallible checks precede the in-place append.
     if u.blocks.len() == 1 && u.deletes.len() == 0 && !right.present() && left.client == d.client &&
-        d.pending.blocks.len() == 0 && d.pending.deletes.len() == 0 && left.clock + 1 == u.blocks[0].id.clock {
+        d.waiting.len() == 0 && d.pending.deletes.len() == 0 && left.clock + 1 == u.blocks[0].id.clock {
         let tail = d.lookup(left)
         if tail != 0 && d.items[tail].block.kind == 4 && !d.items[tail].block.right.present() {
-            if chunk.len() > 16_777_216 - d.retained { fail .Limit }
-            d.retained += chunk.len()
             d.items[tail].block.data.append_copy(u.blocks[0].data)
             d.items[tail].block.size += u.blocks[0].size
-            for v in 0..d.vector.len() {
-                if d.vector[v].client == d.client { d.vector[v].clock += u.blocks[0].size; break }
-            }
+            let seq = d.items[tail].seq
+            d.branches[seq].units += u.blocks[0].size
             return bytes
         }
     }

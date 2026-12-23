@@ -26,6 +26,7 @@ pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
     fail .Invalid
 }
 
+@inline(always)
 priv fn put(mut w: std.bytes.Bytes, n: u64) {
     let x = n
     while x >= 128 {
@@ -79,7 +80,6 @@ priv fn Reader.any_value(mut r: Reader) fails { Error } {
             119 => { let _ = r.string()? }
             116 => { let n = r.num()?; let _ = r.take(n)? }
             kind if kind == 117 || kind == 118 => {
-                if stack.len() >= 1024 { fail .Limit }
                 stack.push(Frame { count: r.num()?, keys: kind == 118 })
             }
             _ => fail .Invalid
@@ -122,6 +122,7 @@ pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
 
 pub fn Id.present(id: Id) -> bool { id.client < 4_294_967_296 }
 pub fn Reader.id(mut r: Reader) -> Id fails { Error } { Id { client: r.num()?, clock: r.num()? } }
+@inline(always)
 pub fn Id.write(id: Id, mut w: std.bytes.Bytes) { put(mut w, id.client); put(mut w, id.clock) }
 
 pub struct Block {
@@ -138,6 +139,15 @@ pub struct Block {
 }
 
 pub fn Block.end(b: Block) -> u64 { b.id.clock + b.size }
+
+// yrs::split_str walks whole scalars until reaching the requested UTF-16
+// offset. Round the *clock* too, not just the UTF-8 byte offset: otherwise
+// the following block starts one clock early and edits can disappear on sync.
+priv fn local_offset(b: Block, offset: u64) -> u64 {
+    if offset != 0 && offset < b.size && b.kind == 4 && b.size != b.data.len() &&
+        (try boundary(b.data, offset)).is_err() { return offset + 1 }
+    offset
+}
 
 priv fn text(s: [u8]) -> str fails { Error } {
     std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail .Invalid }
@@ -161,7 +171,9 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
         }
         // Same-client dependencies always precede the block they created.
         // Retaining impossible self-references as pending would leak slots.
-        if (b.origin.client == id.client && b.origin.clock >= id.clock) ||
+        if b.origin.clock == 4_294_967_295 || b.right.clock == 4_294_967_295 || b.parent.clock == 4_294_967_295 ||
+            (b.origin.present() && b.origin == b.right) ||
+            (b.origin.client == id.client && b.origin.clock >= id.clock) ||
             (b.right.client == id.client && b.right.clock >= id.clock) ||
             (b.parent.client == id.client && b.parent.clock >= id.clock) { fail .Invalid }
         let start = r.pos
@@ -186,7 +198,6 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
             5 | 6 => {
                 if b.kind == 6 { let _ = r.string()? }
                 let json = r.string()?
-                if json.len() > 1_048_576 { fail .Limit }
                 let _ = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
             }
             7 => {

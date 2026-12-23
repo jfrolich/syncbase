@@ -16,6 +16,7 @@ priv fn seek(d: YrsDocument, field: str, node: u64, index: u32) -> Cursor fails 
     let n = index.to_u64()
     while c.item != 0 {
         let b = d.items[c.item].block
+        n = local_offset(b, n)
         if n == 0 || n < visible(b) {
             c.offset = n
             c.right = Id { client: b.id.client, clock: b.id.clock + n }
@@ -40,7 +41,7 @@ priv fn advance(d: YrsDocument, mut c: Cursor) fails { Error } {
 }
 
 priv fn next_id(d: YrsDocument, u: Update) -> Id {
-    let clock = if u.blocks.len() == 0 { clock_for(d.vector, d.client) } else { u.blocks[u.blocks.len() - 1].end() }
+    let clock = if u.blocks.len() == 0 { d.clock(d.client) } else { u.blocks[u.blocks.len() - 1].end() }
     Id { client: d.client, clock }
 }
 
@@ -48,7 +49,7 @@ priv fn emit(d: YrsDocument, field: str, mut u: Update, mut c: Cursor, kind: u8,
     let id = next_id(d, u)
     let size = if kind == 4 { units(data) } else { 1 }
     if size == 0 { return }
-    if id.clock + size > 4_294_967_295 || u.blocks.len() >= 100_000 { fail .Limit }
+    if id.clock + size > 4_294_967_295 { fail .Limit }
     let b = Block { id, kind, size, origin: c.left, right: c.right, data: move data }
     if !c.left.present() && !c.right.present() {
         b.parent = c.parent
@@ -135,6 +136,7 @@ priv fn styled(d: YrsDocument, mut u: Update, mut c: Cursor, mut marks: Vec<Attr
                 }
             } else if visible(b) > 0 {
                 let available = b.size - c.offset
+                if remaining < available { remaining = local_offset(b, c.offset + remaining) - c.offset }
                 if remaining < available {
                     c.right = Id { client: b.id.client, clock: b.id.clock + c.offset + remaining }
                     c.left = Id { client: b.id.client, clock: c.right.clock - 1 }
@@ -172,7 +174,8 @@ pub fn YrsDocument.xml_text_format(mut d: YrsDocument, field: str, path: [u32], 
     if xml_kind(d.items[node].block) != 6 { fail .Invalid }
     let c = seek(d, field, node, index)?
     let u = Update {}
-    let n = std.num.min(len.to_u64(), length(d, c.item) - c.offset)
+    let total = length(d, children(d, field, node))
+    let n = std.num.min(len.to_u64(), total - std.num.min(index.to_u64(), total))
     if n > 0 { styled(d, mut u, mut c, mut marks, "", n)? }
     finish(mut d, mut u)?
 }
@@ -186,11 +189,12 @@ priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fai
     while remaining != 0 && c.item != 0 {
         let b = d.items[c.item].block
         if visible(b) > 0 {
-            let n = std.num.min(remaining, b.size - c.offset)
+            let requested = std.num.min(remaining, b.size - c.offset)
+            let n = local_offset(b, c.offset + requested) - c.offset
             partial = c.offset + n < b.size
             if b.kind == 7 { todo.push(c.item) }
             else { u.deletes.push(Deletion { id: c.right, end: c.right.clock + n }) }
-            remaining -= n
+            remaining -= requested
         }
         advance(d, mut c)?
     }
@@ -220,12 +224,18 @@ priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fai
         if b.kind != 7 { continue }
         // The binding deletes children depth-first, then map entries. The
         // order is observable in the pre-commit transaction delete set.
-        for s in d.branches {
-            if s.parent != b.id || !s.keyed { continue }
+        let child = d.items[node].child
+        let entries: Vec<u64> = []
+        while child != 0 {
+            let s = d.branches[child - 1]
+            child = s.sibling
+            if !s.keyed { continue }
             let last = s.first
             while d.items[last].next != 0 { last = d.items[last].next }
-            if d.items[last].block.kind > 1 { todo.push(last) }
+            if d.items[last].block.kind > 1 { entries.push(last) }
         }
+        entries.reverse()
+        todo.append_copy(entries)
         let i = d.first("", b.id)
         while d.items[i].next != 0 { i = d.items[i].next }
         while i != 0 {

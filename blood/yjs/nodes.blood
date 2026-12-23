@@ -51,9 +51,9 @@ priv fn any_bytes(json: str) -> Vec<u8> fails { Error } {
 
 priv fn assign(d: YrsDocument, mut u: Update, parent: Id, key: str, value: str) fails { Error } {
     let origin = Id {}
-    for s in d.branches {
-        if s.parent != parent || !s.keyed || s.key != key { continue }
-        let i = s.first
+    let branch = BranchKey { parent, name: "", keyed: true, key: key.clone() }
+    if d.names.get_cloned(branch) is .Some(seq) {
+        let i = d.branches[seq].first
         while i != 0 && d.items[i].next != 0 { i = d.items[i].next }
         if i != 0 {
             let b = d.items[i].block
@@ -105,7 +105,6 @@ priv fn siblings(move cursor: Cursor, value: std.json.DocNode) -> Siblings fails
 }
 
 priv fn insert_nodes(mut d: YrsDocument, field: str, path: [u32], index: u32, json: str, replace: bool) -> Vec<u8> fails { Error } {
-    if json.len() > 16_777_216 { fail .Limit }
     let node = target(d, field, path)?
     if node != 0 && xml_kind(d.items[node].block) != 3 { fail .Invalid }
     let c = seek(d, field, node, index)?
