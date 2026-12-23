@@ -62,8 +62,7 @@ priv fn compact_manifest(mut e: SyncbaseEngine, mut j: CompactJob) needs { WalSt
     let outputs = [item.0.clone() for item in j.outputs]
     let generation = next.generation
     next.apply_compaction(generation,j.remove_ids,move outputs,.Some(j.watermark))?
-    WalStore.save_manifest(next)?
-    j.written.clear()
+    save_files(next,mut j.written)?
     e.manifest = move next
     e.followup = .Some(.IndexMerge(true))
 }

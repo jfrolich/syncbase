@@ -2,7 +2,7 @@
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, flushCursor, histories, keptFooters };
+export { cachedReads, flushCursor, histories, keptFooters, lateSaves };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -241,6 +241,41 @@ function flushCursor(engines: [Engine, Engine], count: Count, seed: number) {
   });
   same(`flush cursor ${seed}: ${many} rows ${down ? "down" : "up"}, stop after ${at}`, states[0], states[1]);
   count("flushCursor");
+}
+
+/** Files of a manifest that was saved although the save reported a failure: Blood keeps them.
+ * Rust deletes them, and refuses to open the store. */
+function lateSaves([, e]: [Engine, Engine], count: Count) {
+  const hydrate = (seq: number, ...ids: string[]) => new W().bytes(frame(ids.map((id) => titled(seq, id, `t${seq}`)))).u64(seq).done();
+  const jobs: [string, number, W][] = [["flush", 11, new W()], ["checkpoint", 12, new W()], ["evict", 13, new W().str("m").str("a")],
+    ["compact", 15, new W().u64(0)], ["merge", 16, new W().u8(3).u8(1)]];
+  for (const [name, code, input] of jobs) for (const failed of [1, 2]) {
+    e.objects.clear();
+    let x = e.instance()!, saves = 0;
+    for (const seq of [1, 2]) { x.step(3, hydrate(seq, "a", "b", `c${seq}`)); if (seq === 1 || code > 12) x.step(11); }
+    e.fault = (op, key) => (op === 0 && key === "@manifest" && ++saves === failed ? "late" : undefined);
+    const answer = x.step(code, input.done()), end = code === 16 ? x.step(19) : answer;
+    delete e.fault;
+    const rows = rowsOf(x);
+    x.drop();
+    if (saves < failed) continue;
+    if (typeof end !== "number") throw Error(`${name}: the failed save ${failed} was not reported`);
+    const again = e.instance();
+    if (!again) throw Error(`${name}: refused to open after save ${failed} landed and failed`);
+    x = again;
+    // The eviction took effect in the store, which the engine could not know.
+    if (name !== "evict") same(`${name}: rows after save ${failed}`, rows, rowsOf(x));
+    x.drop();
+    count(`late:${name}`);
+  }
+}
+
+/** The confirmed rows in the state of an engine without pending writes. */
+function rowsOf(x: NonNullable<ReturnType<Engine["instance"]>>) {
+  const s = x.step(0) as Uint8Array, d = new DataView(s.buffer, s.byteOffset);
+  const at = 17 + d.getUint32(13, true) + 1; // after the phase of a job, and whether a layer is frozen
+  if (d.getUint32(at, true)) throw Error("pending writes");
+  return s.slice(at + 4);
 }
 
 /** Reads of the store by calls whose footers and blocks the engine holds. */

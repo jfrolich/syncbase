@@ -187,8 +187,7 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
         }
         for pair in rows { next.head_seq = std.num.max(next.head_seq,pair.1.updated) }
     }
-    WalStore.save_manifest(next)?
-    j.written.clear()
+    save_files(next,mut j.written)?
     e.manifest = move next
     if !j.rewritten.is_empty() { extend_delete_sets(mut e.deleted,j.changes.deleted()) }
 }
