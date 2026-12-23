@@ -44,11 +44,42 @@ class Engine {
   h = 0n;
   constructor(readonly name: string, file: string) {
     const mod = new WebAssembly.Module(readFileSync(file));
-    const env = { host_transform: (...a: (number | bigint)[]) => transform(this.e.memory.buffer, a) };
+    const env = {
+      host_transform: (...a: (number | bigint)[]) => transform(this.e.memory.buffer, a),
+      host_object: (...a: (number | bigint)[]) => this.object(a),
+    };
     this.e = new WebAssembly.Instance(mod, { env }).exports as never;
     this.e.__wasm_call_ctors?.();
     this.out = this.alloc(OUT);
     this.open();
+  }
+  /** The engine's objects, as a JS host keeps them. */
+  readonly objects = new Map<string, Uint8Array>();
+  private vanishing = "";
+  /**
+   * The host's object store: 0 put, 1 read a range, 2 size, 3 delete, 4 list, 5 delete `key` after the
+   * next listing. Arguments: op, key, offset, len, data, out (key, data and out as pointer and length).
+   * Answers a length or -1 not found, -2 bad range, -3 failed. Keys with "!" always fail.
+   */
+  private object(a: (number | bigint)[]): bigint {
+    const n = a.map((x) => Number(typeof x === "number" ? x >>> 0 : x));
+    const at = (i: number) => new Uint8Array(this.e.memory.buffer, n[i]!, n[i + 1]!);
+    const [op] = n as [number], key = Buffer.from(at(1)).toString(), offset = n[3]!, len = n[4]!;
+    const answer = (x: Uint8Array) => { if (x.length <= n[8]!) at(7).set(x); return BigInt(x.length); };
+    if (op === 5) { this.vanishing = key; return 0n; }
+    if (key.includes("!")) return -3n;
+    if (op === 0) { this.objects.set(key, at(5).slice()); return 0n; }
+    if (op === 3) { this.objects.delete(key); return 0n; }
+    if (op === 4) {
+      const keys = [...this.objects.keys()].filter((k) => k.startsWith(key)), w = new W().u32(keys.length);
+      for (const k of keys) w.str(k);
+      if (w.size <= n[8]! && this.vanishing) { this.objects.delete(this.vanishing); this.vanishing = ""; }
+      return answer(w.done());
+    }
+    const data = this.objects.get(key);
+    if (!data) return -1n;
+    if (op === 2) return BigInt(data.length);
+    return offset + len > data.length ? -2n : answer(data.subarray(offset, offset + len));
   }
   private alloc(n: number): number {
     const p = Number(this.e.trial_alloc ? this.e.trial_alloc(n) : this.e.blood_alloc!(Math.max(n, 1), 16)) >>> 0;
@@ -99,6 +130,7 @@ class Engine {
   contradicts(segment: Uint8Array) { return this.call("trial_contradicts", [], [segment]) === 1; }
   indexLen(op: number, data: Uint8Array) { return this.call("sb_index", [op], [data], [this.out, OUT]); }
   index(op: number, data: Uint8Array) { return this.result(this.indexLen(op, data)); }
+  store(op: number, data: Uint8Array) { return this.result(this.call("sb_store", [op], [data], [this.out, OUT])); }
   values(op: number, data: Uint8Array) { return this.result(this.call("sb_values", [op], [data], [this.out, OUT])); }
   /** Loads the input of a timed run; `run` answers a number that depends on the result. */
   bench(op: number, data: Uint8Array) {
@@ -115,6 +147,7 @@ const EMPTY = new Uint8Array();
 class W {
   private b = new Uint8Array(1024);
   private n = 0;
+  get size() { return this.n; }
   private room(k: number) {
     if (this.n + k <= this.b.length) return;
     const b = new Uint8Array(Math.max(this.b.length * 2, this.n + k));

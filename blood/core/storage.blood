@@ -1,0 +1,285 @@
+/// The stores an engine keeps its files, its write-ahead log and its manifest in. They
+/// are services: a host answers them with a layer over its own calls (a JS `Map`, OPFS,
+/// R2, S3), and a test or a single process with the memory layers below.
+///
+/// A host without versions of its own implements only `ObjectHost`, and provides
+/// `ObjectStore.Content` on top of it. A host with etags and atomic conditional writes
+/// implements `ObjectStore` itself.
+namespace syncbase.core
+
+@derive(Copy, Eq)
+pub enum ObjectError {
+    NotFound,
+    /// A conditional write lost: the object exists, or its etag is another one.
+    Conflict,
+    /// The range asked for does not lie in the object.
+    Range,
+    /// The host failed, or cannot do what was asked.
+    Storage,
+}
+
+pub enum PutCondition {
+    /// Create the object: `If-None-Match: *`.
+    IfAbsent,
+    /// Replace the object that has this etag: `If-Match`.
+    IfMatch(str),
+}
+
+pub struct ObjectEntry { key: str, size: u64, etag: str }
+
+pub struct ObjectRead { data: Vec<u8>, etag: str }
+
+pub enum ConditionalRead {
+    Hit(ObjectRead),
+    /// The object still has the etag the caller named.
+    NotModified,
+    NotFound,
+}
+
+/// Immutable files by key. `delete` of a missing key succeeds.
+pub service ObjectStore {
+    fn put(key: str, data: [u8]) fails { ObjectError };
+    fn get(key: str) -> Vec<u8> fails { ObjectError };
+    /// Exactly `len` bytes from `offset`, or `Range`.
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { ObjectError };
+    fn size(key: str) -> u64 fails { ObjectError };
+    fn delete(key: str) fails { ObjectError };
+    /// The keys that start with `prefix`, ascending.
+    fn list(prefix: str) -> Vec<str> fails { ObjectError };
+    /// Write if `cond` holds, else fail with `Conflict`; answers the new etag. Checking and
+    /// writing are one atomic step: a store that cannot do that fails with `Storage`.
+    fn put_if(key: str, data: [u8], cond: PutCondition) -> str fails { ObjectError };
+    /// The object with its etag, unless that is still `if_none_match`.
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> ConditionalRead fails { ObjectError };
+    /// The first `limit` objects under `prefix` whose keys are above `start_after`, ascending.
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<ObjectEntry> fails { ObjectError };
+}
+
+/// What `ObjectStore.Content` asks of a host. The rules are those of `ObjectStore`, but
+/// `list` may answer in any order.
+pub service ObjectHost {
+    fn put(key: str, data: [u8]) fails { ObjectError };
+    fn get(key: str) -> Vec<u8> fails { ObjectError };
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { ObjectError };
+    fn size(key: str) -> u64 fails { ObjectError };
+    fn delete(key: str) fails { ObjectError };
+    fn list(prefix: str) -> Vec<str> fails { ObjectError };
+}
+
+/// The etag of an object in a store that keeps no versions: its SHA-256 and length.
+pub fn content_etag(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let etag = "s${std.enc.hex_str(digest)}-"
+    etag.push_hex_u64(data.len(), 1)
+    etag
+}
+
+/// An `ObjectStore` over a host that keeps no versions. It derives each etag from the
+/// object's content, so `list_after` reads every object it lists, and it refuses `put_if`.
+pub layer ObjectStore.Content: ObjectStore needs { ObjectHost } {
+    fn put(key: str, data: [u8]) fails { ObjectError } { ObjectHost.put(key, data)? }
+    fn get(key: str) -> Vec<u8> fails { ObjectError } { ObjectHost.get(key)? }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { ObjectError } { ObjectHost.get_range(key, offset, len)? }
+    fn size(key: str) -> u64 fails { ObjectError } { ObjectHost.size(key)? }
+    fn delete(key: str) fails { ObjectError } { ObjectHost.delete(key)? }
+    fn list(prefix: str) -> Vec<str> fails { ObjectError } { sorted_keys(prefix)? }
+    fn put_if(key: str, data: [u8], cond: PutCondition) -> str fails { ObjectError } { fail .Storage }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> ConditionalRead fails { ObjectError } {
+        let .Some(data) = read_present(key)? else { return .NotFound }
+        let etag = content_etag(data)
+        if if_none_match is .Some(known) && known == etag { return .NotModified }
+        .Hit(ObjectRead { data, etag })
+    }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<ObjectEntry> fails { ObjectError } {
+        let out: Vec<ObjectEntry> = []
+        for key in sorted_keys(prefix)? {
+            if start_after is .Some(s) && key <= s { continue }
+            if out.len() >= (limit ?? std.u64.MAX) { break }
+            // An object may be deleted between the listing and the read.
+            let .Some(data) = read_present(key)? else { continue }
+            out.push(ObjectEntry { key: key.clone(), size: data.len(), etag: content_etag(data) })
+        }
+        out
+    }
+}
+
+priv fn sorted_keys(prefix: str) -> Vec<str> needs { ObjectHost } fails { ObjectError } {
+    let keys = ObjectHost.list(prefix)?
+    keys.sort()
+    keys
+}
+
+priv fn read_present(key: str) -> Option<Vec<u8>> needs { ObjectHost } fails { ObjectError } {
+    try { .Some(ObjectHost.get(key)?) } catch { ObjectError.NotFound => .None, e => fail e }
+}
+
+priv struct StoredObject { data: Vec<u8>, version: u64 }
+
+/// Objects in memory. An etag is a write's number in the whole store, so none is used
+/// twice, not even for a key that is deleted and created again.
+pub struct MemoryObjects {
+    priv map: std.BTreeMap<str, StoredObject> = std.BTreeMap.new<str, StoredObject>()
+    priv versions: u64 = 0
+}
+
+pub fn MemoryObjects.new() -> MemoryObjects { MemoryObjects {} }
+
+priv fn version_etag(version: u64) -> str { "v$version" }
+
+pub fn MemoryObjects.put(mut m: MemoryObjects, key: str, data: [u8]) -> str {
+    m.versions += 1
+    m.map.insert(key.clone(), StoredObject { data: copy_bytes(data), version: m.versions })
+    version_etag(m.versions)
+}
+
+pub fn MemoryObjects.get(m: MemoryObjects, key: str) -> Vec<u8> fails { ObjectError } { m.get_range(key, 0, m.size(key)?)? }
+
+pub fn MemoryObjects.get_range(m: MemoryObjects, key: str, offset: u64, len: u64) -> Vec<u8> fails { ObjectError } {
+    let .Some(o) = m.map.get_view(key) else { fail .NotFound }
+    if offset > o.data.len() || len > o.data.len() - offset { fail .Range }
+    copy_bytes(o.data.view_of()[offset..offset + len])
+}
+
+pub fn MemoryObjects.size(m: MemoryObjects, key: str) -> u64 fails { ObjectError } {
+    let .Some(o) = m.map.get_view(key) else { fail .NotFound }
+    o.data.len()
+}
+
+pub fn MemoryObjects.delete(mut m: MemoryObjects, key: str) { let _ = m.map.remove(key) }
+
+pub fn MemoryObjects.put_if(mut m: MemoryObjects, key: str, data: [u8], cond: PutCondition) -> str fails { ObjectError } {
+    let current: Option<str> = if m.map.get_view(key) is .Some(o) { .Some(version_etag(o.version)) } else { .None }
+    let expected: Option<str> = match cond { .IfAbsent => .None, .IfMatch(etag) => .Some(etag.clone()) }
+    if current != expected { fail .Conflict }
+    m.put(key, data)
+}
+
+pub fn MemoryObjects.get_if_modified(m: MemoryObjects, key: str, if_none_match: Option<str>) -> ConditionalRead {
+    let .Some(o) = m.map.get_view(key) else { return .NotFound }
+    let etag = version_etag(o.version)
+    if if_none_match is .Some(known) && known == etag { return .NotModified }
+    .Hit(ObjectRead { data: copy_bytes(o.data), etag })
+}
+
+@derive(Copy)
+priv struct ListEnd {}
+
+priv fn list_end() fails { ListEnd } { fail ListEnd {} }
+
+// Stops at the first key without the prefix: those with it are adjacent.
+priv fn MemoryObjects.visit(m: MemoryObjects, prefix: str, lo: std.Bound<str>, most: u64, mut out: Vec<ObjectEntry>) fails { ListEnd } {
+    std.BTreeMap.for_each_range<str, StoredObject>(m.map, lo, .Unbounded, { key, o =>
+        if out.len() >= most || !key.starts_with(prefix) { list_end()? }
+        out.push(ObjectEntry { key: key.clone(), size: o.data.len(), etag: version_etag(o.version) })
+    })
+}
+
+pub fn MemoryObjects.list_after(m: MemoryObjects, prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<ObjectEntry> {
+    let out: Vec<ObjectEntry> = []
+    let lo: std.Bound<str> = .Included(prefix.clone())
+    if start_after is .Some(s) && s >= prefix { lo = .Excluded(s.clone()) }
+    let _ = (try m.visit(prefix, lo, limit ?? std.u64.MAX, mut out)).is_ok() // stopped, or at the end
+    out
+}
+
+/// An `ObjectStore` on objects in memory, which outlive the layer: `objects` is a
+/// `std.hot` handle that the caller drops. (`std.sync.Mutex` does not build for Wasm.)
+pub layer ObjectStore.Memory(objects: u64): ObjectStore {
+    fn put(key: str, data: [u8]) fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        let _ = m.put(key, data)
+    }
+    fn get(key: str) -> Vec<u8> fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.get(key)?
+    }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.get_range(key, offset, len)?
+    }
+    fn size(key: str) -> u64 fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.size(key)?
+    }
+    fn delete(key: str) fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.delete(key)
+    }
+    fn list(prefix: str) -> Vec<str> fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        [e.key.clone() for e in m.list_after(prefix, .None, .None)]
+    }
+    fn put_if(key: str, data: [u8], cond: PutCondition) -> str fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.put_if(key, data, cond)?
+    }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> ConditionalRead fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.get_if_modified(key, if_none_match)
+    }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<ObjectEntry> fails { ObjectError } {
+        let m = std.hot.box_take<MemoryObjects>(objects)
+        defer std.hot.box_put(objects, move m)
+        m.list_after(prefix, start_after, limit)
+    }
+}
+
+/// One committed event of the log. `event` is its encoding, which only the owner of the
+/// event type reads; `seq` is the sequence number in it.
+pub struct WalRecord { seq: u64, event: Vec<u8> }
+
+/// The write-ahead log and the manifest. A manifest is saved whole and replaces the last.
+pub service WalStore {
+    /// Append `records`, whose numbers ascend, after those the log holds.
+    fn append(records: Vec<WalRecord>) fails { ObjectError };
+    /// The records above `seq`, in the order they were appended.
+    fn read_from(seq: u64) -> Vec<WalRecord> fails { ObjectError };
+    /// Drop the records up to and including `seq`.
+    fn trim_up_to(seq: u64) fails { ObjectError };
+    /// The last manifest saved, or `Manifest.new()`.
+    fn load_manifest() -> Manifest fails { ObjectError };
+    fn save_manifest(m: Manifest) fails { ObjectError };
+}
+
+/// A log and a manifest in memory.
+pub struct MemoryWal { priv records: Vec<WalRecord> = [], priv manifest: Manifest }
+
+pub fn MemoryWal.new() -> MemoryWal { MemoryWal { manifest: Manifest.new() } }
+
+/// A `WalStore` in memory, which outlives the layer: `wal` is a `std.hot` handle that the
+/// caller drops.
+pub layer WalStore.Memory(wal: u64): WalStore {
+    fn append(records: Vec<WalRecord>) fails { ObjectError } {
+        let w = std.hot.box_take<MemoryWal>(wal)
+        defer std.hot.box_put(wal, move w)
+        w.records.append_cloned(records)
+    }
+    fn read_from(seq: u64) -> Vec<WalRecord> fails { ObjectError } {
+        let w = std.hot.box_take<MemoryWal>(wal)
+        defer std.hot.box_put(wal, move w)
+        [r.clone() for r in w.records if r.seq > seq]
+    }
+    fn trim_up_to(seq: u64) fails { ObjectError } {
+        let w = std.hot.box_take<MemoryWal>(wal)
+        defer std.hot.box_put(wal, move w)
+        w.records.retain { r => r.seq > seq }
+    }
+    fn load_manifest() -> Manifest fails { ObjectError } {
+        let w = std.hot.box_take<MemoryWal>(wal)
+        defer std.hot.box_put(wal, move w)
+        w.manifest.clone()
+    }
+    fn save_manifest(m: Manifest) fails { ObjectError } {
+        let w = std.hot.box_take<MemoryWal>(wal)
+        defer std.hot.box_put(wal, move w)
+        w.manifest = m.clone()
+    }
+}

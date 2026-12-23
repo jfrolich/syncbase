@@ -2,6 +2,6 @@ Package {
     name: "syncbase.trial"
     caps: []
     deps: [Dep { name: "syncbase.core", caps: [] }]
-    // The host's block transformers are an import of the module.
-    ffi: Ffi { symbols: ["sb_*", "host_transform"], common: Link { ld_flags: ["--allow-undefined"] } }
+    // The host's block transformers and object store are imports of the module.
+    ffi: Ffi { symbols: ["sb_*", "host_transform", "host_object"], common: Link { ld_flags: ["--allow-undefined"] } }
 }
