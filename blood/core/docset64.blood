@@ -1,0 +1,166 @@
+namespace syncbase.core
+
+priv struct DocPart { high: u32, set: DocSet }
+
+/// A set of `u64` document ids: a `DocSet` of the low halves for each high half in use,
+/// ascending, never empty.
+pub struct DocSet64 { priv parts: Vec<DocPart> = [] }
+
+pub fn DocSet64.new() -> DocSet64 { DocSet64 {} }
+
+/// The set of `high << 32 | low` for every `low` in `set`.
+pub fn DocSet64.from_part(high: u32, move set: DocSet) -> DocSet64 {
+    if set.is_empty() { DocSet64 {} } else { DocSet64 { parts: [DocPart { high, set }] } }
+}
+
+pub fn DocSet64.is_empty(s: DocSet64) -> bool { s.parts.is_empty() }
+
+pub fn DocSet64.len(s: DocSet64) -> u64 {
+    let n: u64 = 0
+    for p in s.parts { n += p.set.len() }
+    n
+}
+
+/// The first part at or above `high`.
+priv fn DocSet64.lower(s: DocSet64, high: u32) -> u64 { s.parts.view_of().partition_point { p => p.high < high } }
+
+priv fn DocSet64.find(s: DocSet64, high: u32) -> Option<u64> {
+    let i = s.lower(high)
+    if i < s.parts.len() && s.parts[i].high == high { .Some(i) } else { .None }
+}
+
+/// The low halves of the ids whose high half is `high`.
+pub fn DocSet64.part(s: DocSet64, high: u32) -> Option<view DocSet> {
+    let i = s.find(high)?
+    .Some(s.parts[i].set)
+}
+
+/// Move the ids at or above `high << 32` out.
+pub fn DocSet64.split_off(mut s: DocSet64, high: u32) -> DocSet64 {
+    let out = DocSet64 {}
+    let at = s.lower(high)
+    while s.parts.len() > at { if s.parts.try_pop() is .Some(p) { out.parts.push(p) } }
+    out.parts.reverse()
+    out
+}
+
+/// Whether `id` was not there yet.
+pub fn DocSet64.insert(mut s: DocSet64, id: u64) -> bool {
+    let high = (id >> 32).to_u32()
+    let i = s.lower(high)
+    if i == s.parts.len() || s.parts[i].high != high { assert (try s.parts.insert(i, DocPart { high, set: DocSet {} })).is_ok() }
+    s.parts[i].set.insert((id & 0xffff_ffff).to_u32())
+}
+
+/// Whether `id` was there.
+pub fn DocSet64.remove(mut s: DocSet64, id: u64) -> bool {
+    let .Some(i) = s.find((id >> 32).to_u32()) else { return false }
+    let removed = s.parts[i].set.remove((id & 0xffff_ffff).to_u32())
+    if s.parts[i].set.is_empty() { assert (try s.parts.remove(i)).is_ok() }
+    removed
+}
+
+pub fn DocSet64.contains(s: DocSet64, id: u64) -> bool {
+    let .Some(i) = s.find((id >> 32).to_u32()) else { return false }
+    s.parts[i].set.contains((id & 0xffff_ffff).to_u32())
+}
+
+/// Whether an id in `lo..=hi` is in the set.
+pub fn DocSet64.intersects_range(s: DocSet64, lo: u64, hi: u64) -> bool {
+    if s.parts.is_empty() { return false }
+    let c = s.seek(lo)
+    if s.next(mut c) is .Some(id) { id <= hi } else { false }
+}
+
+pub fn DocSet64.first(s: DocSet64) -> Option<u64> {
+    let c = s.seek(0)
+    s.next(mut c)
+}
+
+pub fn DocSet64.union_with(mut a: DocSet64, b: DocSet64) {
+    for p in b.parts {
+        let i = a.lower(p.high)
+        if i < a.parts.len() && a.parts[i].high == p.high { a.parts[i].set.union_with(p.set) } else {
+            assert (try a.parts.insert(i, p.clone())).is_ok()
+        }
+    }
+}
+
+pub fn DocSet64.union(a: DocSet64, b: DocSet64) -> DocSet64 {
+    let out = a.clone()
+    out.union_with(b)
+    out
+}
+
+pub fn DocSet64.intersect(a: DocSet64, b: DocSet64) -> DocSet64 {
+    let out = DocSet64 {}
+    for p in a.parts {
+        if b.find(p.high) is .Some(i) {
+            let set = p.set.intersect(b.parts[i].set)
+            if !set.is_empty() { out.parts.push(DocPart { high: p.high, set }) }
+        }
+    }
+    out
+}
+
+/// `a.intersect(b).len()`, without building it.
+pub fn DocSet64.intersect_len(a: DocSet64, b: DocSet64) -> u64 {
+    let n: u64 = 0
+    for p in a.parts { if b.find(p.high) is .Some(i) { n += p.set.intersect_len(b.parts[i].set) } }
+    n
+}
+
+pub fn DocSet64.difference(a: DocSet64, b: DocSet64) -> DocSet64 {
+    let out = DocSet64 {}
+    for p in a.parts {
+        let set = if b.find(p.high) is .Some(i) { p.set.difference(b.parts[i].set) } else { p.set.clone() }
+        if !set.is_empty() { out.parts.push(DocPart { high: p.high, set }) }
+    }
+    out
+}
+
+/// Walks a set in ascending order. It holds only its position; the set must not change.
+@derive(Copy)
+pub struct DocCursor64 { priv part: u64, priv at: DocCursor }
+
+/// A cursor at the first id at or above `from`.
+pub fn DocSet64.seek(s: DocSet64, from: u64) -> DocCursor64 {
+    let high = (from >> 32).to_u32()
+    let part = s.lower(high)
+    if part == s.parts.len() { return DocCursor64 { part, at: DocCursor { chunk: 0, at: ContainerCursor {} } } }
+    let low = if s.parts[part].high == high { (from & 0xffff_ffff).to_u32() } else { 0 }
+    DocCursor64 { part, at: s.parts[part].set.seek(low) }
+}
+
+pub fn DocSet64.next(s: DocSet64, mut c: DocCursor64) -> Option<u64> {
+    while c.part < s.parts.len() {
+        if s.parts[c.part].set.next(mut c.at) is .Some(low) { return .Some((s.parts[c.part].high.to_u64() << 32) | low.to_u64()) }
+        c.part += 1
+        if c.part < s.parts.len() { c.at = s.parts[c.part].set.seek(0) }
+    }
+    .None
+}
+
+/// `u32 parts`, each `u32 high` and its `DocSet`, every container in its smallest form:
+/// equal sets have equal bytes.
+pub fn DocSet64.encode(s: DocSet64, mut w: std.bytes.Bytes) {
+    w.push_u32_le(s.parts.len().to_u32())
+    for p in s.parts {
+        w.push_u32_le(p.high)
+        p.set.encode_canonical(mut w)
+    }
+}
+
+/// Rejects every encoding but the one `DocSet64.encode` writes.
+pub fn Input.docset64(mut r: Input) -> DocSet64 fails { Error } {
+    let n = r.count(17)?
+    let out = DocSet64 {}
+    for i in 0..n {
+        let high = r.word()?
+        if i > 0 && high <= out.parts[i - 1].high { fail .Corrupt }
+        let set = r.docset()?
+        if set.is_empty() || !set.is_canonical() { fail .Corrupt }
+        out.parts.push(DocPart { high, set })
+    }
+    out
+}

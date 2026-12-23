@@ -158,7 +158,44 @@ function segments(r: Rng) {
   }
 }
 
-const parts = { segments };
+/** Containers change form at 4,096 values, and when runs become smaller or stop being so. */
+const HIGHS = [0n, 0n, 0n, 1n, 1n << 31n, (1n << 32n) - 1n];
+function documentSets(r: Rng) {
+  const id = () => (r.pick(HIGHS) << 32n) | (r.pick([0n, 0n, 1n, 65535n]) << 16n) | BigInt(r.pick([0, 63, 64, 4095, 65535, r.int(65536)]));
+  const n = 4 + r.int(24), w = new W().u32(n);
+  for (let i = 0; i < n; i++) {
+    const code = i < 3 ? 0 : r.pick([0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9]);
+    w.u8(code).u8(r.int(4)).u8(r.int(4)).u8(r.int(4));
+    count("set instructions");
+    if (code < 2) {
+      const step = r.pick([1, 1, 2, 3, 17, 1000]), first = (id() >> 6n) << 6n, most = ((1n << 64n) - 1n - first) / BigInt(step);
+      const size = r.pick([1, 5, 64, 65, 300, 2047, 4095, 4096, 4097, 5000, r.next() < 0.1 ? 66000 : 9]);
+      w.u64(first).u32(Math.min(size, Number(most))).u32(step);
+    } else if (code === 2) w.u32(Number(r.pick(HIGHS)));
+    else if (code === 7) for (let k = 0; k < 4; k++) { const lo = id(); w.u64(lo).u64(r.next() < 0.7 ? lo + BigInt(r.int(100)) & ((1n << 64n) - 1n) : id()); }
+    else if (code === 8) w.u64(id()).u32(r.pick([1, 70, 10_000]));
+    else if (code === 9) w.u32(Number(r.pick(HIGHS))).u8(r.int(5)).u32(r.next() < 0.5 ? r.int(24) : r.int(1e6)).u8(r.pick([0, 1, 2, 255, r.int(256)]));
+  }
+  const x = ask("document sets", 2, w.done());
+  if (typeof x === "number") throw new Error(`seed ${seed}: bad set program`);
+  // Every set at the end, canonical first and then part by part as it is held.
+  const d = new DataView(x.buffer, x.byteOffset), word = () => d.getUint32((at += 4) - 4, true);
+  let at = d.getUint32(x.length - 4, true);
+  const set = (how: string) => {
+    for (let k = word(); k > 0; k--) {
+      const form = x[at + 2]!; at += 3;
+      count(`${how} ${["arrays", "bitmaps", "runs"][form]}`);
+      const size = form === 1 ? 8192 : word() * (form === 0 ? 2 : 4);
+      at += size;
+    }
+  };
+  for (let i = 0; i < 4; i++) {
+    const highs = Array.from({ length: word() }, () => { const high = word(); set("canonical"); return high; });
+    for (const high of [0, 1, 2 ** 31, 2 ** 32 - 1]) if (highs.includes(high)) set("held");
+  }
+}
+
+const parts = { segments, documentSets };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 for (seed = first; seed < first + seeds; seed++) {

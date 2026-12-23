@@ -1,0 +1,562 @@
+namespace syncbase.core
+
+const BITMAP_WORDS: u64 = 1024
+/// Most values an array container holds: as many bytes as a bitmap.
+const ARRAY_LIMIT: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum ContainerKind { Array, Bitmap, Run }
+
+/// Adjacent values, both ends included.
+@derive(Copy, Eq)
+pub struct DocRun { first: u16, last: u16 }
+
+/// The low 16 bits of the ids that share their other bits. `kind` says which of the
+/// three forms below is in use: ascending values, at most `ARRAY_LIMIT` of them; 1,024
+/// words with their number of bits, above `ARRAY_LIMIT`; or ascending runs with gaps.
+@derive(Eq)
+pub struct DocContainer {
+    kind: ContainerKind = .Array
+    priv values: Vec<u16> = []
+    priv words: Vec<u64> = []
+    priv bits: u64 = 0
+    priv runs: Vec<DocRun> = []
+}
+
+/// A position in a container: an index into its values, words or runs, and within that
+/// the unread bits of the word, or the number of values read of the run.
+@derive(Copy)
+priv struct ContainerCursor { at: u64 = 0, rest: u64 = 0 }
+
+priv fn DocContainer.from_values(move values: Vec<u16>) -> DocContainer {
+    if values.len() <= ARRAY_LIMIT { return DocContainer { values } }
+    let words: Vec<u64> = Vec.filled(BITMAP_WORDS, 0)
+    for v in values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }
+    DocContainer { kind: .Bitmap, words, bits: values.len() }
+}
+
+priv fn DocContainer.from_words(move words: Vec<u64>) -> DocContainer {
+    let bits: u64 = 0
+    for w in words { bits += w.popcount() }
+    let c = DocContainer { kind: .Bitmap, words, bits }
+    if bits > ARRAY_LIMIT { c } else { DocContainer { values: c.to_values() } }
+}
+
+/// Set every bit of `first..=last`.
+priv fn fill_bits(mut words: Vec<u64>, r: DocRun) {
+    let (a, b) = (r.first.to_u64(), r.last.to_u64())
+    for w in a / 64..=b / 64 {
+        let bits = std.u64.MAX
+        if w == a / 64 { bits &= std.u64.MAX << (a % 64) }
+        if w == b / 64 { bits &= std.u64.MAX >> (63 - b % 64) }
+        words[w] |= bits
+    }
+}
+
+priv fn DocContainer.to_words(c: DocContainer) -> Vec<u64> {
+    if c.kind is .Bitmap { return c.words.clone() }
+    let words: Vec<u64> = Vec.filled(BITMAP_WORDS, 0)
+    for v in c.values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }
+    for r in c.runs { fill_bits(mut words, r) }
+    words
+}
+
+priv fn DocContainer.to_values(c: DocContainer) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(c.len())
+    let at = c.seek(0)
+    while c.next(mut at) is .Some(v) { out.push(v) }
+    out
+}
+
+pub fn DocContainer.len(c: DocContainer) -> u64 {
+    match c.kind { .Array => c.values.len(), .Bitmap => c.bits, .Run => run_values(c.runs) }
+}
+
+priv fn run_values(runs: Vec<DocRun>) -> u64 {
+    let n = runs.len()
+    for r in runs { n += (r.last - r.first).to_u64() }
+    n
+}
+
+/// A cursor at the first value at or above `from`.
+priv fn DocContainer.seek(c: DocContainer, from: u16) -> ContainerCursor {
+    match c.kind {
+        .Array => ContainerCursor { at: c.values.view_of().partition_point { v => v < from } }
+        .Bitmap => {
+            let at = (from >> 6).to_u64()
+            ContainerCursor { at, rest: c.words[at] & (std.u64.MAX << (from & 63).to_u64()) }
+        }
+        .Run => {
+            let at = c.runs.view_of().partition_point { r => r.last < from }
+            let inside = at < c.runs.len() && c.runs[at].first < from
+            ContainerCursor { at, rest: if inside { (from - c.runs[at].first).to_u64() } else { 0 } }
+        }
+    }
+}
+
+priv fn DocContainer.next(c: DocContainer, mut p: ContainerCursor) -> Option<u16> {
+    match c.kind {
+        .Array => {
+            if p.at >= c.values.len() { return .None }
+            p.at += 1
+            .Some(c.values[p.at - 1])
+        }
+        .Bitmap => {
+            while p.rest == 0 {
+                if p.at + 1 >= BITMAP_WORDS { return .None }
+                p.at += 1
+                p.rest = c.words[p.at]
+            }
+            let bit = p.rest.trailing_zeros()
+            p.rest &= p.rest - 1
+            .Some((p.at * 64 + bit).to_u16())
+        }
+        .Run => {
+            if p.at >= c.runs.len() { return .None }
+            let r = c.runs[p.at]
+            let v = r.first.to_u64() + p.rest
+            if v == r.last.to_u64() {
+                p.at += 1
+                p.rest = 0
+            } else { p.rest += 1 }
+            .Some(v.to_u16())
+        }
+    }
+}
+
+pub fn DocContainer.contains(c: DocContainer, v: u16) -> bool {
+    match c.kind {
+        .Array => {
+            let i = c.values.view_of().partition_point { x => x < v }
+            i < c.values.len() && c.values[i] == v
+        }
+        .Bitmap => (c.words[(v >> 6).to_u64()] >> (v & 63).to_u64()) & 1 == 1
+        .Run => {
+            let i = c.runs.view_of().partition_point { r => r.last < v }
+            i < c.runs.len() && c.runs[i].first <= v
+        }
+    }
+}
+
+priv fn insert_at<T: std.Copy>(mut xs: Vec<T>, i: u64, move x: T) {
+    if i == xs.len() { xs.push(move x) } else { assert (try xs.insert_copy(i, move x)).is_ok() }
+}
+
+priv fn remove_at<T: std.Copy>(mut xs: Vec<T>, i: u64) { assert (try xs.remove_copy(i)).is_ok() }
+
+priv fn DocContainer.insert(mut c: DocContainer, v: u16) -> bool {
+    match c.kind {
+        .Array => {
+            let i = c.values.view_of().partition_point { x => x < v }
+            if i < c.values.len() && c.values[i] == v { return false }
+            insert_at(mut c.values, i, v)
+            if c.values.len() > ARRAY_LIMIT { c = DocContainer.from_values(std.mem.take(mut c.values)) }
+        }
+        .Bitmap => {
+            let (w, bit) = ((v >> 6).to_u64(), 1u64 << (v & 63).to_u64())
+            if c.words[w] & bit != 0 { return false }
+            c.words[w] |= bit
+            c.bits += 1
+        }
+        .Run => {
+            let i = c.runs.view_of().partition_point { r => r.last < v }
+            let here = i < c.runs.len()
+            if here && c.runs[i].first <= v { return false }
+            let left = i > 0 && c.runs[i - 1].last + 1 == v
+            let right = here && c.runs[i].first == v + 1
+            if left && right {
+                c.runs[i - 1].last = c.runs[i].last
+                remove_at(mut c.runs, i)
+            } else if left { c.runs[i - 1].last = v } else if right { c.runs[i].first = v } else {
+                insert_at(mut c.runs, i, DocRun { first: v, last: v })
+            }
+        }
+    }
+    true
+}
+
+priv fn DocContainer.remove(mut c: DocContainer, v: u16) -> bool {
+    if !c.contains(v) { return false }
+    match c.kind {
+        .Array => {
+            let i = c.values.view_of().partition_point { x => x < v }
+            remove_at(mut c.values, i)
+        }
+        .Bitmap => {
+            c.words[(v >> 6).to_u64()] &= ~(1u64 << (v & 63).to_u64())
+            c.bits -= 1
+            if c.bits <= ARRAY_LIMIT { c = DocContainer { values: c.to_values() } }
+        }
+        .Run => {
+            let i = c.runs.view_of().partition_point { r => r.last < v }
+            let r = c.runs[i]
+            if r.first == r.last { remove_at(mut c.runs, i) } else if v == r.first { c.runs[i].first = v + 1 } else {
+                c.runs[i].last = v - 1
+                if v != r.last { insert_at(mut c.runs, i + 1, DocRun { first: v + 1, last: r.last }) }
+            }
+        }
+    }
+    true
+}
+
+/// The runs its values form.
+priv fn DocContainer.run_count(c: DocContainer) -> u64 {
+    let n: u64 = 0
+    match c.kind {
+        .Array => {
+            for i in 0..c.values.len() {
+                if i == 0 || c.values[i] - c.values[i - 1] != 1 { n += 1 }
+            }
+        }
+        .Bitmap => {
+            let before: u64 = 0 // the last bit of the previous word
+            for w in c.words {
+                n += (w & ~((w << 1) | before)).popcount()
+                before = w >> 63
+            }
+        }
+        .Run => { n = c.runs.len() }
+    }
+    n
+}
+
+priv fn DocContainer.to_runs(c: DocContainer) -> DocContainer {
+    let runs: Vec<DocRun> = []
+    let at = c.seek(0)
+    while c.next(mut at) is .Some(v) {
+        let n = runs.len()
+        if n > 0 && runs[n - 1].last + 1 == v { runs[n - 1].last = v } else { runs.push(DocRun { first: v, last: v }) }
+    }
+    DocContainer { kind: .Run, runs }
+}
+
+/// The form equal sets share: an array or a bitmap by size, or runs where they are smaller.
+priv fn DocContainer.canonical_kind(c: DocContainer) -> ContainerKind {
+    let n = c.len()
+    let (kind, bytes) = if n > ARRAY_LIMIT { (ContainerKind.Bitmap, BITMAP_WORDS * 8) } else { (ContainerKind.Array, n * 2) }
+    if c.run_count() * 4 < bytes { .Run } else { kind }
+}
+
+priv fn DocContainer.in_form(c: DocContainer, kind: ContainerKind) -> DocContainer {
+    match kind { .Run => c.to_runs(), .Array => DocContainer { values: c.to_values() }, .Bitmap => DocContainer.from_words(c.to_words()) }
+}
+
+/// The values common to two run containers, as runs.
+priv fn common_runs(a: Vec<DocRun>, b: Vec<DocRun>) -> Vec<DocRun> {
+    let out: Vec<DocRun> = []
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        let first = std.num.max(a[i].first, b[j].first)
+        let last = std.num.min(a[i].last, b[j].last)
+        if first <= last { out.push(DocRun { first, last }) }
+        if a[i].last < b[j].last { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// The values of `a` that `b` holds, or with `keep` false, those it does not.
+priv fn DocContainer.filter(a: DocContainer, b: DocContainer, keep: bool) -> DocContainer {
+    let out: Vec<u16> = []
+    if b.kind is .Array {
+        let j: u64 = 0
+        for v in a.values {
+            while j < b.values.len() && b.values[j] < v { j += 1 }
+            if (j < b.values.len() && b.values[j] == v) == keep { out.push(v) }
+        }
+    } else {
+        for v in a.values { if b.contains(v) == keep { out.push(v) } }
+    }
+    DocContainer { values: out }
+}
+
+priv fn DocContainer.intersect(a: DocContainer, b: DocContainer) -> DocContainer {
+    if a.kind is .Array { return a.filter(b, true) }
+    if b.kind is .Array { return b.filter(a, true) }
+    if a.kind is .Run && b.kind is .Run {
+        let c = DocContainer { kind: .Run, runs: common_runs(a.runs, b.runs) }
+        let n = c.len()
+        if c.runs.len() * 4 < n * 2 { return c }
+        return DocContainer.from_values(c.to_values())
+    }
+    let words = a.to_words()
+    let other = b.to_words()
+    for i in 0..BITMAP_WORDS { words[i] &= other[i] }
+    DocContainer.from_words(words)
+}
+
+priv fn DocContainer.intersect_len(a: DocContainer, b: DocContainer) -> u64 {
+    if a.kind is .Array { return a.filter(b, true).values.len() }
+    if b.kind is .Array { return b.filter(a, true).values.len() }
+    if a.kind is .Run && b.kind is .Run { return run_values(common_runs(a.runs, b.runs)) }
+    if a.kind is .Run { return b.intersect_len(a) }
+    let n: u64 = 0
+    if b.kind is .Bitmap {
+        for i in 0..BITMAP_WORDS { n += (a.words[i] & b.words[i]).popcount() }
+    } else {
+        let words = b.to_words()
+        for i in 0..BITMAP_WORDS { n += (a.words[i] & words[i]).popcount() }
+    }
+    n
+}
+
+/// Add the values of `b`. A bitmap changes in place.
+priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
+    if a.kind is .Array && b.kind is .Array {
+        if b.values.len() <= 64 {
+            for v in b.values { let _ = a.insert(v) }
+            return
+        }
+        let out = Vec.with_capacity<u16>(a.values.len() + b.values.len())
+        let j: u64 = 0
+        for v in a.values {
+            while j < b.values.len() && b.values[j] < v {
+                out.push(b.values[j])
+                j += 1
+            }
+            if j < b.values.len() && b.values[j] == v { j += 1 }
+            out.push(v)
+        }
+        while j < b.values.len() {
+            out.push(b.values[j])
+            j += 1
+        }
+        a = DocContainer.from_values(out)
+        return
+    }
+    let words = if a.kind is .Bitmap { std.mem.take(mut a.words) } else { a.to_words() }
+    if b.kind is .Bitmap { for i in 0..BITMAP_WORDS { words[i] |= b.words[i] } }
+    for v in b.values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }
+    for r in b.runs { fill_bits(mut words, r) }
+    a = DocContainer.from_words(words)
+}
+
+priv fn DocContainer.difference(a: DocContainer, b: DocContainer) -> DocContainer {
+    if a.kind is .Array { return a.filter(b, false) }
+    let words = a.to_words()
+    let other = b.to_words()
+    for i in 0..BITMAP_WORDS { words[i] &= ~other[i] }
+    DocContainer.from_words(words)
+}
+
+priv fn DocContainer.encode(c: DocContainer, mut w: std.bytes.Bytes) {
+    match c.kind {
+        .Array => {
+            w.push_byte(0)
+            w.push_u32_le(c.values.len().to_u32())
+            for v in c.values { w.push_u16_le(v) }
+        }
+        .Bitmap => {
+            w.push_byte(1)
+            for x in c.words { w.push_u64_le(x) }
+        }
+        .Run => {
+            w.push_byte(2)
+            w.push_u32_le(c.runs.len().to_u32())
+            for r in c.runs {
+                w.push_u16_le(r.first)
+                w.push_u16_le(r.last)
+            }
+        }
+    }
+}
+
+priv fn Input.short(mut r: Input) -> u16 fails { Error } { std.bytes.load_u16_le(r.take(2)?, 0) }
+
+priv fn Input.doc_container(mut r: Input) -> DocContainer fails { Error } {
+    match r.byte()? {
+        0 => {
+            let n = r.count(2)?
+            if n == 0 || n > ARRAY_LIMIT { fail .Corrupt }
+            let values = Vec.with_capacity<u16>(n)
+            for i in 0..n {
+                let v = r.short()?
+                if i > 0 && v <= values[i - 1] { fail .Corrupt }
+                values.push(v)
+            }
+            DocContainer { values }
+        }
+        1 => {
+            let data = r.take(BITMAP_WORDS * 8)?
+            let words = Vec.with_capacity<u64>(BITMAP_WORDS)
+            let bits: u64 = 0
+            for i in 0..BITMAP_WORDS {
+                let w = std.bytes.load_u64_le(data, i * 8)
+                bits += w.popcount()
+                words.push(w)
+            }
+            if bits <= ARRAY_LIMIT { fail .Corrupt }
+            DocContainer { kind: .Bitmap, words, bits }
+        }
+        2 => {
+            let n = r.count(4)?
+            if n == 0 { fail .Corrupt }
+            let runs = Vec.with_capacity<DocRun>(n)
+            for i in 0..n {
+                let run = DocRun { first: r.short()?, last: r.short()? }
+                if run.first > run.last || (i > 0 && run.first.to_u64() <= runs[i - 1].last.to_u64() + 1) { fail .Corrupt }
+                runs.push(run)
+            }
+            DocContainer { kind: .Run, runs }
+        }
+        _ => fail .InvalidTag
+    }
+}
+
+@derive(Eq)
+priv struct DocChunk { key: u16, set: DocContainer }
+
+/// A set of `u32` document ids, in the manner of Roaring bitmaps: one container for each
+/// 65,536 ids that holds any, ascending. `==` compares the forms too, not only the ids.
+@derive(Eq)
+pub struct DocSet { priv chunks: Vec<DocChunk> = [] }
+
+pub fn DocSet.new() -> DocSet { DocSet {} }
+
+pub fn DocSet.is_empty(s: DocSet) -> bool { s.chunks.is_empty() }
+
+pub fn DocSet.len(s: DocSet) -> u64 {
+    let n: u64 = 0
+    for c in s.chunks { n += c.set.len() }
+    n
+}
+
+/// The first container at or above `key`.
+priv fn DocSet.lower(s: DocSet, key: u16) -> u64 {
+    let n = s.chunks.len()
+    // Ids mostly arrive in ascending order.
+    if n > 0 && s.chunks[n - 1].key <= key { return if s.chunks[n - 1].key == key { n - 1 } else { n } }
+    s.chunks.view_of().partition_point { c => c.key < key }
+}
+
+priv fn DocSet.find(s: DocSet, key: u16) -> Option<u64> {
+    let i = s.lower(key)
+    if i < s.chunks.len() && s.chunks[i].key == key { .Some(i) } else { .None }
+}
+
+/// Whether `id` was not there yet.
+pub fn DocSet.insert(mut s: DocSet, id: u32) -> bool {
+    let (key, low) = ((id >> 16).to_u16(), (id & 0xffff).to_u16())
+    let i = s.lower(key)
+    if i < s.chunks.len() && s.chunks[i].key == key { return s.chunks[i].set.insert(low) }
+    assert (try s.chunks.insert(i, DocChunk { key, set: DocContainer { values: [low] } })).is_ok()
+    true
+}
+
+/// Whether `id` was there.
+pub fn DocSet.remove(mut s: DocSet, id: u32) -> bool {
+    let .Some(i) = s.find((id >> 16).to_u16()) else { return false }
+    let removed = s.chunks[i].set.remove((id & 0xffff).to_u16())
+    if s.chunks[i].set.len() == 0 { assert (try s.chunks.remove(i)).is_ok() }
+    removed
+}
+
+pub fn DocSet.contains(s: DocSet, id: u32) -> bool {
+    let .Some(i) = s.find((id >> 16).to_u16()) else { return false }
+    s.chunks[i].set.contains((id & 0xffff).to_u16())
+}
+
+/// Store arrays and bitmaps as runs where that is smaller.
+pub fn DocSet.optimize_runs(mut s: DocSet) {
+    for c in mut s.chunks {
+        let bytes = match c.set.kind { .Array => c.set.values.len() * 2, .Bitmap => BITMAP_WORDS * 8, .Run => 0 }
+        if c.set.run_count() * 4 < bytes { c.set = c.set.to_runs() }
+    }
+}
+
+pub fn DocSet.union_with(mut a: DocSet, b: DocSet) {
+    for c in b.chunks {
+        let i = a.lower(c.key)
+        if i < a.chunks.len() && a.chunks[i].key == c.key { a.chunks[i].set.union_with(c.set) } else {
+            assert (try a.chunks.insert(i, c.clone())).is_ok()
+        }
+    }
+}
+
+pub fn DocSet.union(a: DocSet, b: DocSet) -> DocSet {
+    let out = a.clone()
+    out.union_with(b)
+    out
+}
+
+pub fn DocSet.intersect(a: DocSet, b: DocSet) -> DocSet {
+    let out = DocSet {}
+    for c in a.chunks {
+        if b.find(c.key) is .Some(i) {
+            let set = c.set.intersect(b.chunks[i].set)
+            if set.len() != 0 { out.chunks.push(DocChunk { key: c.key, set }) }
+        }
+    }
+    out
+}
+
+/// `a.intersect(b).len()`, without building it.
+pub fn DocSet.intersect_len(a: DocSet, b: DocSet) -> u64 {
+    let n: u64 = 0
+    for c in a.chunks { if b.find(c.key) is .Some(i) { n += c.set.intersect_len(b.chunks[i].set) } }
+    n
+}
+
+pub fn DocSet.difference(a: DocSet, b: DocSet) -> DocSet {
+    let out = DocSet {}
+    for c in a.chunks {
+        let set = if b.find(c.key) is .Some(i) { c.set.difference(b.chunks[i].set) } else { c.set.clone() }
+        if set.len() != 0 { out.chunks.push(DocChunk { key: c.key, set }) }
+    }
+    out
+}
+
+/// Walks a set in ascending order. It holds only its position; the set must not change.
+@derive(Copy)
+pub struct DocCursor { priv chunk: u64, priv at: ContainerCursor }
+
+/// A cursor at the first id at or above `from`.
+pub fn DocSet.seek(s: DocSet, from: u32) -> DocCursor {
+    let key = (from >> 16).to_u16()
+    let chunk = s.lower(key)
+    if chunk == s.chunks.len() { return DocCursor { chunk, at: ContainerCursor {} } }
+    let low = if s.chunks[chunk].key == key { (from & 0xffff).to_u16() } else { 0 }
+    DocCursor { chunk, at: s.chunks[chunk].set.seek(low) }
+}
+
+pub fn DocSet.next(s: DocSet, mut c: DocCursor) -> Option<u32> {
+    while c.chunk < s.chunks.len() {
+        if s.chunks[c.chunk].set.next(mut c.at) is .Some(low) { return .Some((s.chunks[c.chunk].key.to_u32() << 16) | low.to_u32()) }
+        c.chunk += 1
+        if c.chunk < s.chunks.len() { c.at = s.chunks[c.chunk].set.seek(0) }
+    }
+    .None
+}
+
+/// `u32 containers`, each `u16 key, u8 form` and its values (`u32 n, n * u16`), words
+/// (`1024 * u64`) or runs (`u32 n, n * (u16 first, u16 last)`).
+pub fn DocSet.encode(s: DocSet, mut w: std.bytes.Bytes) {
+    w.push_u32_le(s.chunks.len().to_u32())
+    for c in s.chunks {
+        w.push_u16_le(c.key)
+        c.set.encode(mut w)
+    }
+}
+
+/// `encode` with every container in the form that equal sets share.
+pub fn DocSet.encode_canonical(s: DocSet, mut w: std.bytes.Bytes) {
+    w.push_u32_le(s.chunks.len().to_u32())
+    for c in s.chunks {
+        w.push_u16_le(c.key)
+        let kind = c.set.canonical_kind()
+        if kind == c.set.kind { c.set.encode(mut w) } else { c.set.in_form(kind).encode(mut w) }
+    }
+}
+
+pub fn DocSet.is_canonical(s: DocSet) -> bool { s.chunks.all { c => c.set.canonical_kind() == c.set.kind } }
+
+/// Rejects what no `DocSet` encodes to, such as empty containers or runs that touch.
+pub fn Input.docset(mut r: Input) -> DocSet fails { Error } {
+    let n = r.count(9)?
+    let out = DocSet {}
+    for i in 0..n {
+        let key = r.short()?
+        if i > 0 && key <= out.chunks[i - 1].key { fail .Corrupt }
+        out.chunks.push(DocChunk { key, set: r.doc_container()? })
+    }
+    out
+}

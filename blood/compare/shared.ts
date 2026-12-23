@@ -126,7 +126,7 @@ class W {
     this.room(k); f(new DataView(this.b.buffer), this.n); this.n += k; return this;
   }
   u32(v: number) { return this.num(4, (d, a) => d.setUint32(a, v, true)); }
-  u64(v: number) { return this.num(8, (d, a) => d.setBigUint64(a, BigInt(v), true)); }
+  u64(v: number | bigint) { return this.num(8, (d, a) => d.setBigUint64(a, BigInt(v), true)); }
   bytes(x: Uint8Array) { return this.u32(x.length).raw(x); }
   str(s: string) { return this.bytes(utf8(s)); }
   done() { return this.b.slice(0, this.n); }

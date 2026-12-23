@@ -37,6 +37,7 @@ priv fn run(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
     match op {
         0 => write_segment(mut r, mut w)?
         1 => dump_segment(mut r, mut w)?
+        2 => docset_program(mut r, mut w)?
         _ => fail syncbase.core.StoreError.Invalid
     }
 }
@@ -121,6 +122,101 @@ priv fn dump_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
         }
         w.push_u32_le(0xffff_ffff)
     }
+}
+
+/// `n` ids from `first`, `step` apart.
+@derive(Copy)
+priv struct Ids { first: u64, n: u32, step: u64 }
+
+priv fn read_ids(mut r: syncbase.core.Input) -> Ids fails { syncbase.core.Error } {
+    Ids { first: r.long()?, n: r.word()?, step: r.word()?.to_u64() }
+}
+
+/// Runs instructions over four document sets; answers what each observes, then every
+/// set in both of its encodings.
+priv fn docset_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let regs = [syncbase.core.DocSet64.new() for _ in 0..4]
+    let n = r.word()?
+    for _ in 0..n {
+        let code = r.byte()?
+        let (d, a, b) = (r.byte()?.to_u64(), r.byte()?.to_u64(), r.byte()?.to_u64())
+        match code {
+            0 | 1 => {
+                let ids = read_ids(mut r)?
+                let changed: u32 = 0
+                for i in 0..ids.n.to_u64() {
+                    let id = ids.first + i * ids.step
+                    if (if code == 0 { regs[d].insert(id) } else { regs[d].remove(id) }) { changed += 1 }
+                }
+                w.push_u32_le(changed)
+            }
+            2 => {
+                // Store one part as runs, through the calls that take a set apart.
+                let high = r.word()?
+                let rest = regs[d].split_off(high)
+                let above = if high == std.u32.MAX { syncbase.core.DocSet64.new() } else { rest.split_off(high + 1) }
+                if rest.part(high) is .Some(p) {
+                    let set = p.to_owned()
+                    set.optimize_runs()
+                    regs[d].union_with(syncbase.core.DocSet64.from_part(high, set))
+                }
+                regs[d].union_with(above)
+            }
+            3 => { regs[d] = regs[a].union(regs[b]) }
+            4 => {
+                let other = regs[a].clone()
+                regs[d].union_with(other)
+            }
+            5 => { regs[d] = regs[a].intersect(regs[b]) }
+            6 => { regs[d] = regs[a].difference(regs[b]) }
+            7 => {
+                w.push_u64_le(regs[a].len())
+                w.push_u64_le(regs[a].intersect_len(regs[b]))
+                w.push_byte(if regs[a].is_empty() { 1 } else { 0 })
+                put_doc(mut w, regs[a].first())
+                for _ in 0..4 {
+                    let (lo, hi) = (r.long()?, r.long()?)
+                    w.push_byte(if regs[a].intersects_range(lo, hi) { 1 } else { 0 })
+                    w.push_byte(if regs[a].contains(lo) { 1 } else { 0 })
+                }
+            }
+            8 => {
+                let at = regs[a].seek(r.long()?)
+                let max = r.word()?
+                for _ in 0..max {
+                    let .Some(id) = regs[a].next(mut at) else { break }
+                    w.push_u64_le(id)
+                }
+                w.push_u32_le(0xffff_ffff)
+            }
+            9 => {
+                // Decode a damaged encoding; keep the set if it still is one.
+                let e = std.bytes.Bytes.new()
+                let high = r.word()?
+                let whole = b == 0
+                if whole { regs[a].encode(mut e) } else if regs[a].part(high) is .Some(p) { p.encode(mut e) }
+                let (how, at, v) = (r.byte()?, r.word()?.to_u64(), r.byte()?)
+                if !e.is_empty() {
+                    let at = at % e.len()
+                    match how { 0 => e.set(at, v), 1 => e.set(at, e.byte(at).wrapping_add(v)), 2 => e.truncate(at), 3 => e.push_byte(v), _ => {} }
+                }
+                let x = syncbase.core.Input.new(e.view_of())
+                let set: Option<syncbase.core.DocSet64> = if whole { try x.docset64() } else {
+                    let part: Option<syncbase.core.DocSet> = try x.docset()
+                    if move part is .Some(p) { .Some(syncbase.core.DocSet64.from_part(high, p)) } else { .None }
+                }
+                w.push_byte(if set.is_some() { 1 } else { 0 })
+                if move set is .Some(s) { regs[d] = s }
+            }
+            _ => fail syncbase.core.StoreError.Invalid
+        }
+    }
+    let at = w.len()
+    for s in regs {
+        s.encode(mut w)
+        for high in [0u32, 1, 0x8000_0000, 0xffff_ffff] { if s.part(high) is .Some(p) { p.encode(mut w) } }
+    }
+    w.push_u32_le(at.to_u32())
 }
 
 /// Decoded inputs, so that a timed run does only the work it names.

@@ -8,7 +8,8 @@ use syncbase_core::{
     BlockContext, BlockTransformer, BlockTransformerRef, Error, MemoryObjectStore, ObjectStore,
     Result, RowKey, RowState, SegmentBuilder, SegmentFooter, SegmentReader,
 };
-
+use syncbase_core::index::DocSet64;
+use syncbase_core::query::DocSet;
 use syncbase_core::segment::{DataBlockEntry, DocRow};
 
 use crate::{slice, write};
@@ -74,6 +75,7 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     match op {
         0 => write_segment(r, w),
         1 => dump_segment(r, w),
+        2 => docset_program(r, w),
         _ => Err(Error::Validation("op".into())),
     }
 }
@@ -181,6 +183,92 @@ fn dump_segment(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         }
         w.write_u32(u32::MAX);
     }
+    Ok(())
+}
+
+fn docset_program(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let mut regs: [DocSet64; 4] = Default::default();
+    for _ in 0..r.read_u32()? {
+        let code = r.read_u8()?;
+        let (d, a, b) = (r.read_u8()? as usize, r.read_u8()? as usize, r.read_u8()? as usize);
+        match code {
+            0 | 1 => {
+                let (first, n, step) = (r.read_u64()?, r.read_u32()?, r.read_u32()?);
+                let ids = (0..u64::from(n)).map(|i| first + i * u64::from(step));
+                let changed = ids.filter(|&id| if code == 0 { regs[d].insert(id) } else { regs[d].remove(id) }).count();
+                w.write_u32(changed as u32);
+            }
+            2 => {
+                let high = r.read_u32()?;
+                let (mut set, rest) = regs[d].split_at_part(high);
+                let (mid, above) = match high.checked_add(1) {
+                    Some(next) => rest.split_at_part(next),
+                    None => (rest, DocSet64::new()),
+                };
+                if let Some(p) = mid.part(high) {
+                    let mut p = p.clone();
+                    p.optimize_runs();
+                    set.union_with(&DocSet64::from_part(high, p));
+                }
+                set.union_with(&above);
+                regs[d] = set;
+            }
+            3 => regs[d] = regs[a].union(&regs[b]),
+            4 => {
+                let other = regs[a].clone();
+                regs[d].union_with(&other);
+            }
+            5 => regs[d] = regs[a].intersect(&regs[b]),
+            6 => regs[d] = regs[a].difference(&regs[b]),
+            7 => {
+                w.write_u64(regs[a].len());
+                w.write_u64(regs[a].intersect_len(&regs[b]));
+                w.write_bool(regs[a].is_empty());
+                put_doc(w, regs[a].first());
+                for _ in 0..4 {
+                    let (lo, hi) = (r.read_u64()?, r.read_u64()?);
+                    w.write_bool(regs[a].intersects_range(lo, hi));
+                    w.write_bool(regs[a].contains(lo));
+                }
+            }
+            8 => {
+                let from = r.read_u64()?;
+                let max = r.read_u32()? as usize;
+                regs[a].iter_from(from).take(max).for_each(|id| w.write_u64(id));
+                w.write_u32(u32::MAX);
+            }
+            9 => {
+                let high = r.read_u32()?;
+                let whole = b == 0;
+                let part = |high| regs[a].part(high).map(DocSet::encode_to_vec).unwrap_or_default();
+                let mut e = if whole { regs[a].encode_to_vec() } else { part(high) };
+                let (how, at, v) = (r.read_u8()?, r.read_u32()? as usize, r.read_u8()?);
+                if !e.is_empty() {
+                    let at = at % e.len();
+                    match how {
+                        0 => e[at] = v,
+                        1 => e[at] = e[at].wrapping_add(v),
+                        2 => e.truncate(at),
+                        3 => e.push(v),
+                        _ => {}
+                    }
+                }
+                let r = &mut BinReader::new(&e);
+                let set = if whole { DocSet64::decode(r) } else { DocSet::decode(r).map(|p| DocSet64::from_part(high, p)) };
+                w.write_bool(set.is_ok());
+                if let Ok(s) = set {
+                    regs[d] = s;
+                }
+            }
+            _ => return Err(Error::Validation("instruction".into())),
+        }
+    }
+    let at = w.len();
+    for s in &regs {
+        s.encode(w);
+        [0, 1, 0x8000_0000, u32::MAX].iter().filter_map(|&high| s.part(high)).for_each(|p| p.encode(w));
+    }
+    w.write_u32(at as u32);
     Ok(())
 }
 
