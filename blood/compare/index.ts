@@ -8,7 +8,7 @@
  * Compression may differ, so files are compared by what readers find in them. `compare/rust/src/index.rs`
  * answers -5 for an input that Rust reads and Blood refuses on purpose: Blood must answer -1.
  */
-import { arg, Engine, frame, IDS, issueRow, MODELS, rng, type Rng, row, same, transforms, utf8, W } from "./shared";
+import { arg, Engine, frame, IDS, issueId, issueRow, MODELS, rng, type Rng, row, same, transforms, utf8, W } from "./shared";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const engines = [rust, blood];
@@ -122,6 +122,7 @@ function files() {
   return { lz4Raw, parseFile, reseal };
 }
 
+const MAX_DOC = (1n << 64n) - 1n;
 const ID_BASES = [0n, 0n, (1n << 16n) - 100n, (1n << 32n) - 100n, (5n << 32n) - 3n, (1n << 63n) - 100n, (1n << 64n) - 400n];
 const docId = (r: Rng) => r.pick(ID_BASES) + BigInt(r.int(400));
 
@@ -195,7 +196,110 @@ function documentSets(r: Rng) {
   }
 }
 
-const parts = { segments, documentSets };
+type Post = { doc: bigint; tf: number; len: number; row: string };
+type List = { model: string; index: string; key: string; posts: Post[] };
+const INDEXES = ["__del", "__doc", "__ft:body", "__ft:é", "__sg", "status", "__ord:rank"] as const;
+const LENGTHS = [1, 1, 1, 2, 127, 128, 129, 256, 257, 700];
+const listKind = (index: string) => (index === "__doc" ? 2 : index.startsWith("__ft:") ? 1 : 0);
+const byKey = (a: List, b: List) =>
+  byBytes(utf8(a.model), utf8(b.model)) || byBytes(utf8(a.index), utf8(b.index)) || byBytes(utf8(a.key), utf8(b.key));
+/** `n` ascending document ids of `lo..lo + width`. */
+function someDocs(r: Rng, lo: bigint, width: bigint, n: number): bigint[] {
+  if (lo + width > MAX_DOC) width = MAX_DOC - lo + 1n;
+  if (width < BigInt(n)) n = Number(width);
+  let step = width / BigInt(n);
+  if (r.next() < 0.5) step = BigInt(Math.min(Number(step), r.pick([1, 2, 5, 300])));
+  let from = lo + (r.next() < 0.5 ? 0n : width - step * BigInt(n));
+  return Array.from({ length: n }, (_, i) => { const d = from + (step > 1n ? BigInt(Math.floor(r.next() * Number(step))) : 0n); from += step; return d; });
+}
+
+function someLists(r: Rng, most: number, lo: bigint, width: bigint): List[] {
+  const lists = new Map<string, List>();
+  for (let k = 1 + r.int(most); k > 0; k--) {
+    const model = r.pick(["Issue", "Issue", "Issue2", "É"]), index = r.pick(INDEXES);
+    const key = index === "__del" || index === "__doc" ? "" : r.pick(["", "a", "ab", "abc", "abd", "é", "ê", `key ${"long ".repeat(r.int(9))}${r.int(9)}`, `k${r.int(40)}`]);
+    const n = r.next() < 0.03 ? 5000 + r.int(9000) : r.pick(LENGTHS), short = r.next() < 0.5;
+    const posts = someDocs(r, lo, width, n).map((doc) => ({
+      doc, tf: r.next() < 0.01 ? 2 ** 32 - 1 : 1 + r.int(short ? 2 : 40), len: r.next() < 0.02 ? r.pick([2 ** 31 - 1, 2 ** 31, 2 ** 32 - 1]) : r.int(short ? 25 : 5000),
+      row: `${short ? "" : "é-row-"}${doc % 100000n}`,
+    }));
+    lists.set(`${model}\n${index}\n${key}`, { model, index, key, posts });
+  }
+  return [...lists.values()].sort(byKey);
+}
+
+function indexInput(lists: List[], t: number, block: number, id: string, analyzers: [string, string][] = [], kind = listKind) {
+  const w = new W().u32(t).u32(block).str(id).u32(analyzers.length);
+  for (const [k, v] of analyzers) w.str(k).str(v);
+  w.u32(lists.length);
+  for (const l of lists) {
+    const k = kind(l.index);
+    w.str(l.model).str(l.index).str(l.key).u32(l.posts.length);
+    for (const p of l.posts) { w.u64(p.doc).u8(k); if (k === 1) w.u32(p.tf).u32(p.len); else if (k === 2) w.str(p.row); }
+  }
+  return w.done();
+}
+
+/** Lookups and a cursor program over one list, most often one the file has. */
+function queries(r: Rng, lists: List[], file: Uint8Array, t: number, object: string) {
+  const l = r.next() < 0.9 ? r.pick(lists) : { model: "Issue", index: r.pick(INDEXES), key: "ac", posts: [] };
+  const doc = () => l.posts.length && r.next() < 0.9 ? BigInt.asUintN(64, r.pick(l.posts).doc + BigInt(r.pick([0, 0, 1, -1]))) : r.pick([0n, MAX_DOC, docId(r)]);
+  const w = new W().u32(t).str(object).bytes(file).str(l.model).str(l.index).str(l.key);
+  for (let i = 0; i < 2; i++) { const b = r.int(3); w.u8(b); if (b) w.str(r.next() < 0.3 ? l.key : r.pick(["", "a", "abc", "b", "k2", "ê"])); }
+  const [lo, hi] = r.next() < 0.5 ? [0n, MAX_DOC] : [doc(), doc()];
+  w.u64(lo).u64(hi);
+  if (l.index === "__doc") w.u32(r.pick([1, 2, 7]));
+  const n = r.int(12);
+  w.u32(n);
+  for (let i = 0; i < n; i++) {
+    const op = r.int(3);
+    count(["cursor walks", "cursor skips by document", "cursor skips by score"][op]!);
+    w.u8(op);
+    if (op === 0) w.u32(r.pick([1, 3, 130, 1000]));
+    else if (op === 1) w.u64(doc());
+    else w.u64(r.next() < 0.7 ? 0n : doc()).u32(r.int(42)).u8(r.next() < 0.5 ? 255 : r.int(60));
+  }
+  return ask("index queries", 5, w.done());
+}
+
+function indexFiles(r: Rng) {
+  const t = r.pick([0, 0, 0, 1, 2, 9]), id = r.pick(["i1", "é/2"]), object = `index/${id}.sbidx`;
+  const lists = someLists(r, 12, r.pick(ID_BASES), r.pick([400n, 400n, 70_000n, 1n << 33n, 1n << 62n]));
+  let input = indexInput(lists, t, r.pick([1, 200, 2000, 32768]), id, r.next() < 0.3 ? [["title", "v2"], ["body", "v1"]] : []);
+  const bad = r.next() < 0.06;
+  if (bad) {
+    const how = r.int(4), l = r.pick(lists);
+    if (how === 0) l.posts.push(r.pick(l.posts));
+    else if (how === 1) l.posts[0] = { ...l.posts[0]!, tf: 0 };
+    else if (how === 2) lists.push(r.pick(lists));
+    input = indexInput(how === 2 && r.next() < 0.3 ? [] : lists, t, 200, id, [], how === 3 ? (x) => (listKind(x) + 1) % 3 : listKind);
+  }
+  const made = write("write index file", 3, input);
+  if (typeof made === "number") {
+    if (!bad && made !== -4) throw new Error(`seed ${seed}: a good index file was refused (${made})`);
+    count(made === -4 ? "writes the host refused" : "bad posting orders");
+    return;
+  }
+  if (bad) return;
+  count("index files", 2); count("lists", lists.length); count("postings", lists.reduce((n, l) => n + l.posts.length, 0));
+  if (!t) {
+    const { blocks } = parseFile(made[0]!), packed = blocks.filter((b) => b.packed).length;
+    count("index blocks", blocks.length); count("index blocks compressed", packed);
+  }
+  const dump = (file: Uint8Array, key = t, name = object) => new W().u32(key).str(name).bytes(file).done();
+  const [a, b] = made.map((f, i) => ask(`read ${engines[i]!.name}'s index file`, 4, dump(f)));
+  same(`seed ${seed}: one content in both index files`, a, b);
+  if (typeof a === "number") throw new Error(`seed ${seed}: a written index file was rejected (${a})`);
+  if (t && ask("read with another key or id", 4, r.next() < 0.5 ? dump(made[0]!, t === 1 ? 2 : 1) : dump(made[1]!, t, "other")) === -4) count("reads the host refused");
+  for (const f of made) for (let i = 0; i < 3; i++) if (typeof queries(r, lists, f, t, object) === "number") throw new Error(`seed ${seed}: queries failed`);
+  if (!t) for (const f of made) {
+    const hurt = reseal(f, r);
+    count(damaged(ask("read damaged index file", 4, dump(hurt))) ? "damaged index files rejected" : "damaged index files read");
+    if (damaged(queries(r, lists, hurt, t, object))) count("queries that met damage");
+  }
+}
+
+const parts = { segments, documentSets, indexFiles };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 for (seed = first; seed < first + seeds; seed++) {
@@ -205,8 +309,26 @@ count("transformed blocks", transforms.calls);
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(seen));
 
 if (process.argv.includes("--bench")) {
-  const r = rng(99), all = [...Array(20_000).keys()];
-  const work: [string, number, Uint8Array][] = [["write a segment, 20,000 rows", 0, frame(all.map((i) => issueRow(r, i, 1)))]];
+  const r = rng(99), all = [...Array(20_000).keys()], rows = all.map((i) => issueRow(r, i, 1));
+  const post = (doc: number): Post => ({ doc: BigInt(doc), tf: 1 + r.int(5), len: 5 + r.int(200), row: issueId(doc) });
+  // The index of an issue tracker: every document in some lists, few in most.
+  const list = (index: string, key: string, docs: number[]): List => ({ model: "Issue", index, key, posts: docs.map(post) });
+  const tracker = (from: number) => {
+    const docs = all.map((i) => from + i), some = (share: number) => docs.filter(() => r.next() < share);
+    return [
+      list("__doc", "", docs), ...Array.from({ length: 1500 }, (_, i) => list("__ft:body", `term${i}`, some(3 / (i + 3)))),
+      ...Array.from({ length: 200 }, (_, i) => list("assigneeId", `user-${i}`, some(1 / 200))), ...["doing", "done", "todo"].map((s) => list("status", s, some(1 / 3))),
+    ].filter((l) => l.posts.length).sort(byKey);
+  };
+  const file = (lists: List[]) => (write("bench file", 3, indexInput(lists, 0, 32768, "i")) as Uint8Array[])[0]!;
+  const long = new W().bytes(file([list("__ft:body", "the", Array.from({ length: 400_000 }, (_, i) => i * 3 + r.int(3)))])).done();
+  const total = (lists: List[]) => lists.reduce((n, l) => n + l.posts.length, 0).toLocaleString("en"), first = tracker(0);
+  const work: [string, number, Uint8Array][] = [
+    ["write a segment, 20,000 rows", 0, frame(rows)],
+    [`build an index file, ${total(first)} postings`, 1, indexInput(first, 0, 0, "").slice(16)],
+    ["walk a list of 400,000", 2, long],
+    ["skip through it by 500 documents", 3, long],
+  ];
   const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1]!;
   for (const [name, op, input] of work) {
     const runs = engines.map((e) => ({ ...e.bench(op, input), t: [] as number[] }));

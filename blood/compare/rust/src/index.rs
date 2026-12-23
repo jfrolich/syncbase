@@ -2,15 +2,19 @@
 //! and output are little-endian records, mirrored by `blood/trial/index.blood`.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::{
     BlockContext, BlockTransformer, BlockTransformerRef, Error, MemoryObjectStore, ObjectStore,
     Result, RowKey, RowState, SegmentBuilder, SegmentFooter, SegmentReader,
 };
-use syncbase_core::index::DocSet64;
+use syncbase_core::index::{
+    decode_field_len, doc_table_rows, DocSet64, IndexBytes, IndexFileBuilder, IndexFileMeta,
+    IndexReader, IndexSource, ListCursor, Payload, Posting, ScoreBound, DOC_INDEX,
+};
 use syncbase_core::query::DocSet;
-use syncbase_core::segment::{DataBlockEntry, DocRow};
+use syncbase_core::segment::{DataBlockEntry, DocRow, PostingKey, PostingRange};
 
 use crate::{slice, write};
 
@@ -76,6 +80,9 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         0 => write_segment(r, w),
         1 => dump_segment(r, w),
         2 => docset_program(r, w),
+        3 => write_index(r, w),
+        4 => dump_index(r, w),
+        5 => index_queries(r, w),
         _ => Err(Error::Validation("op".into())),
     }
 }
@@ -272,9 +279,183 @@ fn docset_program(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     Ok(())
 }
 
+fn read_key(r: &mut BinReader<'_>) -> Result<PostingKey> {
+    Ok(PostingKey { model: r.read_str()?, index_name: r.read_str()?, key_value: r.read_str()? })
+}
+
+fn put_key(w: &mut BinWriter, k: &PostingKey) {
+    [&k.model, &k.index_name, &k.key_value].iter().for_each(|s| w.write_str(s));
+}
+
+fn read_posting(r: &mut BinReader<'_>) -> Result<Posting> {
+    let doc = r.read_u64()?;
+    Ok(match r.read_u8()? {
+        0 => Posting::plain(doc),
+        1 => Posting::full_text(doc, r.read_u32()?, r.read_u32()?),
+        _ => Posting::row(doc, r.read_str()?),
+    })
+}
+
+fn put_posting(w: &mut BinWriter, p: &Posting) {
+    w.write_u64(p.doc_id);
+    match &p.payload {
+        Payload::None => {}
+        Payload::FullText { tf, len_code } => {
+            w.write_u32(*tf);
+            w.write_u32(decode_field_len(*len_code));
+        }
+        Payload::Row(id) => w.write_str(id),
+    }
+}
+
+fn put_postings(w: &mut BinWriter, ps: &[Posting]) {
+    w.write_u32(ps.len() as u32);
+    ps.iter().for_each(|p| put_posting(w, p));
+}
+
+fn put_bound(w: &mut BinWriter, b: Option<ScoreBound>) {
+    w.write_bool(b.is_some());
+    if let Some(b) = b {
+        w.write_u32(b.max_tf);
+        w.write_u8(b.min_len_code);
+    }
+}
+
+fn put_index_meta(w: &mut BinWriter, m: &IndexFileMeta) {
+    w.write_str(&m.id);
+    put_key(w, &m.min_key);
+    put_key(w, &m.max_key);
+    for (model, [first, last]) in &m.doc_ranges {
+        w.write_str(model);
+        w.write_u64(*first);
+        w.write_u64(*last);
+    }
+    w.write_u64(m.docs);
+    w.write_u64(m.deletes);
+    m.analyzers.iter().flat_map(|(k, v)| [k, v]).for_each(|s| w.write_str(s));
+}
+
+fn footer_matches(bytes: &[u8], m: &IndexFileMeta) -> Result<bool> {
+    let t = IndexReader::decode_trailer(&bytes[bytes.len() - 32..])?;
+    let said = (m.footer.offset, m.footer.len, m.footer.crc32);
+    Ok(said == (t.footer_offset, t.footer_len, t.footer_crc32) && m.byte_size == bytes.len() as u64)
+}
+
+fn read_analyzers(r: &mut BinReader<'_>) -> Result<BTreeMap<String, String>> {
+    (0..r.read_u32()?).map(|_| Ok((r.read_str()?, r.read_str()?))).collect()
+}
+
+fn write_index(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let t = transformer(r.read_u32()?);
+    let block_size = r.read_u32()? as usize;
+    let id = r.read_str()?;
+    let analyzers = read_analyzers(r)?;
+    let mut b = IndexFileBuilder::new(id)
+        .with_block_size(block_size)
+        .with_block_transformer(t)
+        .with_analyzers(analyzers);
+    for _ in 0..r.read_u32()? {
+        let key = read_key(r)?;
+        for _ in 0..r.read_u32()? {
+            b.add(&key, read_posting(r)?)?;
+        }
+    }
+    let (bytes, meta) = b.finish()?;
+    w.write_bool(footer_matches(&bytes, &meta)?);
+    w.write_bytes(&bytes);
+    put_index_meta(w, &meta);
+    Ok(())
+}
+
+fn dump_index(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let t = transformer(r.read_u32()?);
+    let object = r.read_str()?;
+    let bytes = r.read_bytes()?;
+    let f = IndexBytes::open_with(&bytes, object, &t)?;
+    for b in &f.footer().blocks {
+        put_key(w, &b.first_key);
+        w.write_u64(b.first_doc);
+        put_key(w, &b.last_key);
+        w.write_u64(b.last_doc);
+        w.write_u32(b.posting_count);
+        put_bound(w, b.bound);
+    }
+    for (key, postings) in f.read_all()? {
+        put_key(w, &key);
+        put_postings(w, &postings);
+    }
+    Ok(())
+}
+
+fn index_queries(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let t = transformer(r.read_u32()?);
+    let object = r.read_str()?;
+    let bytes = r.read_bytes()?;
+    let f = IndexBytes::open_with(&bytes, object, &t)?;
+    let key = read_key(r)?;
+    put_doc(w, f.list_count(&key)?);
+    let bound = |r: &mut BinReader<'_>| -> Result<(u8, String)> {
+        let tag = r.read_u8()?;
+        Ok((tag, if tag == 0 { String::new() } else { r.read_str()? }))
+    };
+    let (min, max) = (bound(r)?, bound(r)?);
+    let range = PostingRange {
+        model: &key.model,
+        index_name: &key.index_name,
+        min_key: (min.0 != 0).then_some(&*min.1),
+        max_key: (max.0 != 0).then_some(&*max.1),
+        inclusive_min: min.0 == 1,
+        inclusive_max: max.0 == 1,
+    };
+    w.write_bool(range.contains(&key));
+    let blocks = f.footer().blocks_for_range(&range);
+    w.write_u32(blocks.len() as u32);
+    blocks.first().iter().for_each(|b| w.write_u32(b.block as u32));
+    let (lo, hi) = (r.read_u64()?, r.read_u64()?);
+    put_postings(w, &f.read_doc_range(&key, lo, hi)?);
+    let blocks = f.footer().blocks_for_doc_range(&key, lo, hi);
+    let blocks = blocks.iter().map(|b| f.read_block(b.block)).collect::<Result<Vec<_>>>()?;
+    let mut c = ListCursor::from_blocks(&blocks, &key);
+    if key.index_name == DOC_INDEX {
+        let m = u64::from(r.read_u32()?);
+        for f in c.frames() {
+            doc_table_rows(&f.header, f.body, |doc| doc % m == 0, |doc, id| {
+                w.write_u64(doc);
+                w.write_str(id);
+            })?;
+        }
+    }
+    for _ in 0..r.read_u32()? {
+        match r.read_u8()? {
+            0 => {
+                for _ in 0..r.read_u32()? {
+                    let Some(p) = c.next_posting()? else { break };
+                    put_posting(w, &p);
+                }
+            }
+            1 => c.seek(r.read_u64()?)?.iter().for_each(|p| put_posting(w, p)),
+            _ => {
+                let (last, tf, len) = (r.read_u64()?, r.read_u32()?, r.read_u8()?);
+                let keep = |h: &syncbase_core::index::FrameHeader| h.last_doc >= last && h.max_tf >= tf && h.min_len_code <= len;
+                if let Some((h, postings)) = c.next_frame_where(keep)? {
+                    w.write_u8(h.count);
+                    w.write_u64(h.first_doc);
+                    w.write_u64(h.last_doc);
+                    put_bound(w, Some(h.bound()));
+                    put_postings(w, &postings);
+                }
+            }
+        }
+        w.write_u32(c.frames_decoded() as u32);
+    }
+    Ok(())
+}
+
 /// Decoded inputs, so that a timed run does only the work it names.
 enum Bench {
     Rows(Vec<(RowKey, RowState, Vec<u8>)>),
+    Lists(Vec<(PostingKey, Vec<Posting>)>),
+    Walk { file: Vec<u8>, step: u64 },
 }
 
 /// # Safety
@@ -300,9 +481,17 @@ pub unsafe extern "C" fn sb_bench_close(h: u64) {
 
 impl Bench {
     fn load(op: u32, r: &mut BinReader<'_>) -> Result<Self> {
+        let n = r.read_u32()?;
         Ok(match op {
+            1 => {
+                let list = |r: &mut BinReader<'_>| {
+                    let (key, count) = (read_key(r)?, r.read_u32()?);
+                    Ok((key, (0..count).map(|_| read_posting(r)).collect::<Result<_>>()?))
+                };
+                Self::Lists((0..n).map(|_| list(r)).collect::<Result<_>>()?)
+            }
+            2 | 3 => Self::Walk { file: r.read_raw(n as usize, "file")?.to_vec(), step: if op == 2 { 1 } else { 500 } },
             _ => {
-                let n = r.read_u32()?;
                 let row = |r: &mut BinReader<'_>| {
                     let (key, row) = (RowKey::decode(r)?, RowState::decode(r)?);
                     let mut w = BinWriter::new();
@@ -322,6 +511,27 @@ impl Bench {
                     w.push_bytes(key, row, bytes, Some(i as u64))?;
                 }
                 Ok(w.finish()?.1.row_count)
+            }
+            Self::Lists(lists) => {
+                let mut w = IndexFileBuilder::new("i");
+                for (key, postings) in lists {
+                    w.add_list(key, postings.iter().cloned())?;
+                }
+                Ok(w.finish()?.1.docs)
+            }
+            Self::Walk { file, step } => {
+                let f = IndexBytes::open(file)?;
+                let key = &f.footer().blocks[0].first_key;
+                let blocks = (0..f.footer().blocks.len()).map(|i| f.read_block(i)).collect::<Result<Vec<_>>>()?;
+                let mut c = ListCursor::from_blocks(&blocks, key);
+                let mut sum = 0;
+                let mut next = c.next_posting()?;
+                while let Some(Posting { doc_id, payload }) = next {
+                    let Payload::FullText { tf, .. } = payload else { break };
+                    sum += doc_id ^ u64::from(tf);
+                    next = if *step == 1 { c.next_posting()? } else { c.seek(doc_id + step)? };
+                }
+                Ok(sum)
             }
         }
     }

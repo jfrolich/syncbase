@@ -1,0 +1,64 @@
+namespace syncbase.core
+
+/// Bits needed for `v`; none for 0.
+pub fn bit_width(v: u64) -> u8 { (64 - v.leading_zeros()).to_u8() }
+
+/// Append `values` in `width` bits each, low bits first; the last byte is padded with
+/// zeros. Every value must fit.
+pub fn pack_bits(mut w: std.bytes.Bytes, values: Vec<u64>, width: u8) requires width <= 64 {
+    let bits = width.to_u64()
+    if bits == 0 { return }
+    let acc: u64 = 0
+    let used: u64 = 0
+    for v in values {
+        acc |= v << used
+        used += bits
+        if used >= 64 {
+            w.push_u64_le(acc)
+            used -= 64
+            acc = if used == 0 { 0 } else { v >> (bits - used) }
+        }
+    }
+    while used > 0 {
+        w.push_byte((acc & 255).to_u8())
+        acc >>= 8
+        used -= std.num.min(used, 8)
+    }
+}
+
+/// Read `n` packed values into `out`, over what it held. Padding that is not zero is damage.
+pub fn Input.unpack_bits(mut r: Input, n: u64, width: u8, mut out: Vec<u64>) fails { Error } {
+    if width > 64 { fail .Corrupt }
+    out.clear()
+    let bits = width.to_u64()
+    if bits == 0 {
+        for _ in 0..n { out.push(0) }
+        return
+    }
+    let data = r.take((n * bits + 7) / 8)?
+    let mask = std.u64.MAX >> (64 - bits)
+    let at: u64 = 0
+    // Whole words, while eight bytes lie ahead.
+    while out.len() < n && at / 8 + 8 <= data.len() {
+        let (byte, shift) = (at / 8, at % 8)
+        let v = std.bytes.load_u64_le(data, byte) >> shift
+        if shift + bits > 64 {
+            if byte + 8 == data.len() { break }
+            v |= data[byte + 8].to_u64() << (64 - shift)
+        }
+        out.push(v & mask)
+        at += bits
+    }
+    while out.len() < n {
+        let v: u64 = 0
+        let got: u64 = 0
+        while got < bits {
+            let (shift, b) = ((at + got) % 8, data[(at + got) / 8].to_u64())
+            v |= (b >> shift) << got
+            got += 8 - shift
+        }
+        out.push(v & mask)
+        at += bits
+    }
+    if at % 8 != 0 && data[at / 8] >> (at % 8).to_u8() != 0 { fail .Corrupt }
+}

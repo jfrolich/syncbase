@@ -1,0 +1,217 @@
+namespace syncbase.core
+
+/// Most postings of one frame.
+pub const FRAME_CAPACITY: u64 = 128
+
+/// Describes one frame: up to `FRAME_CAPACITY` postings of a list, whose encoded body a
+/// merge copies as it is. A block keeps the headers of its frames together, so that a
+/// reader skips a frame without reading it.
+@derive(Copy, Eq)
+pub struct FrameHeader {
+    count: u8
+    first_doc: u64
+    last_doc: u64
+    /// Of a full-text frame; otherwise both 0.
+    bound: ScoreBound
+    body_len: u32
+}
+
+/// `after` is the last document of the list's previous frame in the block.
+pub fn FrameHeader.encode(h: FrameHeader, kind: ListKind, after: Option<u64>, mut w: std.bytes.Bytes) {
+    w.push_byte(h.count)
+    write_varint(mut w, if after is .Some(doc) { h.first_doc - doc - 1 } else { h.first_doc })
+    write_varint(mut w, h.last_doc - h.first_doc)
+    if kind is .FullText {
+        write_varint(mut w, (h.bound.max_tf - 1).to_u64())
+        w.push_byte(h.bound.min_len_code)
+    }
+    write_varint(mut w, h.body_len.to_u64())
+}
+
+/// The document `gap` ids after the one that follows `doc`.
+priv fn doc_after(doc: u64, gap: u64) -> u64 fails { Error } {
+    if gap >= std.u64.MAX - doc { fail .Corrupt }
+    doc + gap + 1
+}
+
+priv fn Input.varint_u32(mut r: Input) -> u32 fails { Error } {
+    let v = r.varint()?
+    if v > std.u32.MAX.to_u64() { fail .Corrupt }
+    v.to_u32()
+}
+
+pub fn Input.frame_header(mut r: Input, kind: ListKind, after: Option<u64>) -> FrameHeader fails { Error } {
+    let count = r.byte()?
+    if count == 0 || count.to_u64() > FRAME_CAPACITY { fail .Corrupt }
+    let delta = r.varint()?
+    let first_doc = if after is .Some(doc) { doc_after(doc, delta)? } else { delta }
+    let span = r.varint()?
+    if span > std.u64.MAX - first_doc || span < count.to_u64() - 1 || (count == 1 && span != 0) { fail .Corrupt }
+    let bound = ScoreBound { max_tf: 0, min_len_code: 0 }
+    if kind is .FullText {
+        let tf = r.varint_u32()?
+        if tf == std.u32.MAX { fail .Corrupt }
+        bound = ScoreBound { max_tf: tf + 1, min_len_code: r.byte()? }
+    }
+    FrameHeader { count, first_doc, last_doc: first_doc + span, bound, body_len: r.varint_u32()? }
+}
+
+/// Decoded postings, column by column. `tfs` and `len_codes` are used by full-text
+/// lists only, the row ids by the document table only. Reuse one: it keeps its space.
+pub struct Frame {
+    docs: Vec<u64> = []
+    tfs: Vec<u32> = []
+    len_codes: Vec<u8> = []
+    // Row ids: one after the other, and where each ends.
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv rows: Vec<u64> = []
+    priv gaps: Vec<u64> = []
+}
+
+pub fn Frame.clear(mut f: Frame) {
+    f.docs.clear()
+    f.tfs.clear()
+    f.len_codes.clear()
+    f.text.clear()
+    f.rows.clear()
+}
+
+/// The UTF-8 bytes of the row id of posting `i`.
+pub fn Frame.row_id(f: Frame, i: u64) -> [u8] {
+    f.text.view_range(if i == 0 { 0 } else { f.rows[i - 1] }, f.rows[i])
+}
+
+pub fn Frame.push_row(mut f: Frame, id: [u8]) {
+    f.text.push_bytes(id)
+    f.rows.push(f.text.len())
+}
+
+/// Copy posting `i` of `from`, a frame of the same kind.
+pub fn Frame.push_from(mut f: Frame, from: Frame, i: u64) {
+    f.docs.push(from.docs[i])
+    if !from.tfs.is_empty() {
+        f.tfs.push(from.tfs[i])
+        f.len_codes.push(from.len_codes[i])
+    }
+    if !from.rows.is_empty() { f.push_row(from.row_id(i)) }
+}
+
+pub fn Frame.posting(f: Frame, i: u64) -> Posting fails { Error } {
+    let payload: Payload = if !f.tfs.is_empty() { .FullText { tf: f.tfs[i], len_code: f.len_codes[i] } } else if !f.rows.is_empty() { .Row(utf8(f.row_id(i))?) } else { .None }
+    Posting { doc: f.docs[i], payload }
+}
+
+/// Append the body of these postings, 1 to `FRAME_CAPACITY` in ascending document order:
+///
+///     1 posting:  nothing, or its row id
+///     more:       u8 width, the gaps between documents; full text: u8 width, the
+///                 frequencies less 1, a length code each; document table: row ids
+pub fn Frame.encode(mut f: Frame, kind: ListKind, mut w: std.bytes.Bytes) -> FrameHeader {
+    let start = w.len()
+    let n = f.docs.len()
+    let bound = ScoreBound { max_tf: 0, min_len_code: 0 }
+    if kind is .FullText {
+        bound = ScoreBound { max_tf: 1, min_len_code: std.u8.MAX }
+        for i in 0..n { bound = bound.widen(ScoreBound { max_tf: f.tfs[i], min_len_code: f.len_codes[i] }) }
+    }
+    if n > 1 {
+        let any: u64 = 0
+        f.gaps.clear()
+        for i in 1..n {
+            let gap = f.docs[i] - f.docs[i - 1] - 1
+            any |= gap
+            f.gaps.push(gap)
+        }
+        w.push_byte(bit_width(any))
+        pack_bits(mut w, f.gaps, bit_width(any))
+        if kind is .FullText {
+            f.gaps.clear()
+            for tf in f.tfs { f.gaps.push((tf - 1).to_u64()) }
+            let width = bit_width((bound.max_tf - 1).to_u64())
+            w.push_byte(width)
+            pack_bits(mut w, f.gaps, width)
+            w.push_bytes(f.len_codes)
+        }
+    }
+    for i in 0..f.rows.len() {
+        write_varint(mut w, f.row_id(i).len())
+        w.push_bytes(f.row_id(i))
+    }
+    FrameHeader { count: n.to_u8(), first_doc: f.docs[0], last_doc: f.docs[n - 1], bound, body_len: (w.len() - start).to_u32() }
+}
+
+/// Read the document ids of a body into `docs`, and check that they lead to the header's last.
+priv fn Input.frame_docs(mut r: Input, h: FrameHeader, mut docs: Vec<u64>, mut gaps: Vec<u64>) fails { Error } {
+    let n = h.count.to_u64()
+    if n == 0 || n > FRAME_CAPACITY || r.data.len() != h.body_len.to_u64() { fail .Corrupt }
+    docs.clear()
+    docs.push(h.first_doc)
+    let doc = h.first_doc
+    if n > 1 {
+        let width = r.byte()?
+        r.unpack_bits(n - 1, width, mut gaps)?
+        for g in gaps {
+            doc = doc_after(doc, g)?
+            docs.push(doc)
+        }
+    }
+    if doc != h.last_doc { fail .Corrupt }
+}
+
+/// Decode a frame's body over what `f` held. The header's documents and score bound
+/// must be exactly those of the postings.
+pub fn Frame.decode(mut f: Frame, kind: ListKind, h: FrameHeader, body: [u8]) fails { Error } {
+    f.clear()
+    let r = Input { data: body }
+    r.frame_docs(h, mut f.docs, mut f.gaps)?
+    let n = h.count.to_u64()
+    match kind {
+        .Plain => {}
+        .FullText => {
+            if h.bound.max_tf == 0 { fail .Corrupt }
+            if n == 1 {
+                f.tfs.push(h.bound.max_tf)
+                f.len_codes.push(h.bound.min_len_code)
+            } else {
+                let width = r.byte()?
+                if width > 32 { fail .Corrupt }
+                r.unpack_bits(n, width, mut f.gaps)?
+                f.len_codes.push_bytes(r.take(n)?)
+                let bound = ScoreBound { max_tf: 0, min_len_code: std.u8.MAX }
+                for i in 0..n {
+                    // The bound is below 2^32, so a frequency of 2^32 fails here too.
+                    if f.gaps[i] >= h.bound.max_tf.to_u64() { fail .Corrupt }
+                    let tf = f.gaps[i].to_u32() + 1
+                    bound = bound.widen(ScoreBound { max_tf: tf, min_len_code: f.len_codes[i] })
+                    f.tfs.push(tf)
+                }
+                if bound != h.bound { fail .Corrupt }
+            }
+        }
+        .DocTable => {
+            for _ in 0..n {
+                let len = r.varint()?
+                let id = r.take(len)?
+                std.bytes.validate_utf8(id) catch { std.Malformed { .. } => fail .Corrupt }
+                f.push_row(id)
+            }
+        }
+    }
+    if r.pos != body.len() { fail .Corrupt }
+}
+
+/// Pass `found` the row id of each document of a `__doc` frame that `want` accepts, in
+/// document order. The frame is checked as `Frame.decode` checks it, but only the row
+/// ids passed on are checked to be UTF-8.
+pub fn doc_table_rows(h: FrameHeader, body: [u8], want: |u64| -> bool, found: |u64, str| -> ()) fails { Error } {
+    let r = Input { data: body }
+    let docs = Vec.with_capacity<u64>(FRAME_CAPACITY)
+    let gaps = Vec.with_capacity<u64>(FRAME_CAPACITY)
+    r.frame_docs(h, mut docs, mut gaps)?
+    for doc in docs {
+        let len = r.varint()?
+        let id = r.take(len)?
+        if want(doc) { found(doc, utf8(id)?) }
+    }
+    if r.pos != body.len() { fail .Corrupt }
+}

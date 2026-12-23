@@ -38,6 +38,9 @@ priv fn run(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
         0 => write_segment(mut r, mut w)?
         1 => dump_segment(mut r, mut w)?
         2 => docset_program(mut r, mut w)?
+        3 => write_index(mut r, mut w)?
+        4 => dump_index(mut r, mut w)?
+        5 => index_queries(mut r, mut w)?
         _ => fail syncbase.core.StoreError.Invalid
     }
 }
@@ -219,10 +222,180 @@ priv fn docset_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails
     w.push_u32_le(at.to_u32())
 }
 
+priv fn read_posting(mut r: syncbase.core.Input) -> syncbase.core.Posting fails { syncbase.core.Error } {
+    let doc = r.long()?
+    let payload: syncbase.core.Payload = match r.byte()? {
+        0 => .None
+        1 => .FullText { tf: r.word()?, len_code: syncbase.core.encode_field_len(r.word()?) }
+        _ => .Row(r.text()?)
+    }
+    syncbase.core.Posting { doc, payload }
+}
+
+priv fn put_posting(mut w: std.bytes.Bytes, p: syncbase.core.Posting) {
+    w.push_u64_le(p.doc)
+    match p.payload {
+        .None => {}
+        .FullText { tf, len_code } => {
+            w.push_u32_le(tf)
+            w.push_u32_le(syncbase.core.decode_field_len(len_code))
+        }
+        .Row(id) => put_str(mut w, id)
+    }
+}
+
+priv fn put_postings(mut w: std.bytes.Bytes, f: syncbase.core.Frame) fails { syncbase.core.Error } {
+    w.push_u32_le(f.docs.len().to_u32())
+    for i in 0..f.docs.len() { put_posting(mut w, f.posting(i)?) }
+}
+
+priv fn put_bound(mut w: std.bytes.Bytes, b: Option<syncbase.core.ScoreBound>) {
+    w.push_byte(if b.is_some() { 1 } else { 0 })
+    if b is .Some(x) {
+        w.push_u32_le(x.max_tf)
+        w.push_byte(x.min_len_code)
+    }
+}
+
+/// A manifest entry, without what compression changes.
+priv fn put_index_meta(mut w: std.bytes.Bytes, m: syncbase.core.IndexFileMeta) {
+    put_str(mut w, m.id)
+    m.min_key.encode(mut w)
+    m.max_key.encode(mut w)
+    for d in m.doc_ranges {
+        put_str(mut w, d.model)
+        w.push_u64_le(d.first)
+        w.push_u64_le(d.last)
+    }
+    w.push_u64_le(m.docs)
+    w.push_u64_le(m.deletes)
+    std.BTreeMap.for_each<str, str>(m.analyzers, { k, v =>
+        put_str(mut w, k)
+        put_str(mut w, v)
+    })
+}
+
+/// Whether a manifest entry says where the footer of the file is.
+priv fn footer_matches(f: syncbase.core.IndexOutput) -> bool fails { syncbase.core.Error } {
+    let n = f.bytes.len()
+    syncbase.core.index_footer_loc(f.bytes.view_of()[n - 32..], n)? == f.meta.footer && f.meta.byte_size == n
+}
+
+priv fn read_analyzers(mut r: syncbase.core.Input) -> std.BTreeMap<str, str> fails { syncbase.core.Error } {
+    let out = std.BTreeMap.new<str, str>()
+    let n = r.word()?
+    for _ in 0..n { out.insert(r.text()?, r.text()?) }
+    out
+}
+
+priv fn write_index(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    let block_size = r.word()?.to_u64()
+    let id = r.text()?
+    let analyzers = read_analyzers(mut r)?
+    let iw = syncbase.core.IndexWriter.new(id, block_size, transformer)
+    let lists = r.word()?
+    for _ in 0..lists {
+        let key = r.posting_key()?
+        let n = r.word()?
+        for _ in 0..n {
+            let p = read_posting(mut r)?
+            iw.add(key, p)?
+        }
+    }
+    let file = iw.finish(analyzers)?
+    w.push_byte(if footer_matches(file)? { 1 } else { 0 })
+    syncbase.core.write_blob(mut w, file.bytes)
+    put_index_meta(mut w, file.meta)
+}
+
+/// Everything an index file says, but for offsets, sizes and compression.
+priv fn dump_index(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    let object = r.text()?
+    let f = syncbase.core.IndexFile.read(r.blob()?, object, transformer)?
+    for b in f.footer.blocks {
+        b.first.key.encode(mut w)
+        w.push_u64_le(b.first.doc)
+        b.last.key.encode(mut w)
+        w.push_u64_le(b.last.doc)
+        w.push_u32_le(b.postings)
+        put_bound(mut w, b.bound)
+    }
+    let lists = f.read_all()?
+    for l in lists {
+        l.key.encode(mut w)
+        put_postings(mut w, l.postings)?
+    }
+}
+
+priv fn read_bound(mut r: syncbase.core.Input) -> std.Bound<str> fails { syncbase.core.Error } {
+    match r.byte()? { 0 => .Unbounded, 1 => .Included(r.text()?), _ => .Excluded(r.text()?) }
+}
+
+/// Lookups of one list, then a cursor over the blocks that a range of documents selects.
+priv fn index_queries(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    let object = r.text()?
+    let f = syncbase.core.IndexFile.read(r.blob()?, object, transformer)?
+    let key = r.posting_key()?
+    put_doc(mut w, f.list_count(key)?)
+    let range = syncbase.core.PostingRange { model: key.model.clone(), index: key.index.clone(), min: read_bound(mut r)?, max: read_bound(mut r)? }
+    w.push_byte(if range.contains(key) { 1 } else { 0 })
+    let (a, b) = f.footer.blocks_for_range(range)
+    w.push_u32_le((b - a).to_u32())
+    if a < b { w.push_u32_le(a.to_u32()) }
+    let (lo, hi) = (r.long()?, r.long()?)
+    put_postings(mut w, f.read_list(key, lo, hi)?)?
+    let (first, end) = f.footer.blocks_for(key, lo, hi)
+    let blocks: Vec<syncbase.core.IndexBlock> = []
+    for i in first..end { blocks.push(f.load(i)?) }
+    if key.index == "__doc" {
+        let m = r.word()?.to_u64()
+        for b in blocks {
+            let .Some(l) = b.find(key) else { continue }
+            for i in b.lists[l].first..b.lists[l].end {
+                syncbase.core.doc_table_rows(b.frames[i].header, b.body(i), { doc => doc % m == 0 }, { doc, id =>
+                    w.push_u64_le(doc)
+                    put_str(mut w, id)
+                })?
+            }
+        }
+    }
+    let c = syncbase.core.ListCursor.new(key, blocks)
+    let steps = r.word()?
+    for _ in 0..steps {
+        match r.byte()? {
+            0 => {
+                let n = r.word()?
+                for _ in 0..n {
+                    if c.next(blocks)?.is_none() { break }
+                    put_posting(mut w, c.posting()?)
+                }
+            }
+            1 => { if c.seek(r.long()?, blocks)?.is_some() { put_posting(mut w, c.posting()?) } }
+            _ => {
+                let (last, tf, len) = (r.long()?, r.word()?, r.byte()?)
+                let h = c.next_frame_where(blocks) { h => h.last_doc >= last && h.bound.max_tf >= tf && h.bound.min_len_code <= len }?
+                if h is .Some(h) {
+                    w.push_byte(h.count)
+                    w.push_u64_le(h.first_doc)
+                    w.push_u64_le(h.last_doc)
+                    put_bound(mut w, .Some(h.bound))
+                    put_postings(mut w, c.frame)?
+                }
+            }
+        }
+        w.push_u32_le(c.decoded.to_u32())
+    }
+}
+
 /// Decoded inputs, so that a timed run does only the work it names.
 priv struct Bench {
     op: u32
     rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)> = []
+    lists: Vec<(syncbase.core.PostingKey, Vec<syncbase.core.Posting>)> = []
+    file: Vec<u8> = []
 }
 
 @export("sb_bench_open")
@@ -234,11 +407,19 @@ pub fn sb_bench_open(op: u32, data: [u8]) -> u64 {
 }
 
 priv fn Bench.load(mut b: Bench, mut r: syncbase.core.Input) fails { syncbase.core.Error } {
+    let n = r.word()?
     match b.op {
-        _ => {
-            let n = r.word()?
-            for _ in 0..n { b.rows.push((r.key()?, r.packed()?)) }
+        0 => { for _ in 0..n { b.rows.push((r.key()?, r.packed()?)) } }
+        1 => {
+            for _ in 0..n {
+                let key = r.posting_key()?
+                let count = r.word()?
+                let postings: Vec<syncbase.core.Posting> = []
+                for _ in 0..count { postings.push(read_posting(mut r)?) }
+                b.lists.push((key, postings))
+            }
         }
+        _ => { b.file = syncbase.core.copy_bytes(r.take(n.to_u64())?) }
     }
 }
 
@@ -256,10 +437,31 @@ pub fn sb_bench_close(h: u64) { std.hot.box_drop<Bench>(h) }
 
 priv fn Bench.run(b: Bench) -> u64 needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
     match b.op {
-        _ => {
+        0 => {
             let w = syncbase.core.SegmentWriter.new("s")
             for i in 0..b.rows.len() { w.push(b.rows[i].0, b.rows[i].1, .Some(i))? }
             w.finish()?.meta.row_count
         }
+        1 => {
+            let w = syncbase.core.IndexWriter.new("i")
+            for l in b.lists { for p in l.1 { w.add(l.0, p)? } }
+            w.finish()?.meta.docs
+        }
+        2 | 3 => {
+            // The file's first list, from its stored blocks: whole, or every 500th document.
+            let f = syncbase.core.IndexFile.read(b.file)?
+            let key = f.footer.blocks[0].first.key
+            let blocks: Vec<syncbase.core.IndexBlock> = []
+            for i in 0..f.footer.blocks.len() { blocks.push(f.load(i)?) }
+            let c = syncbase.core.ListCursor.new(key, blocks)
+            let sum: u64 = 0
+            let next = c.next(blocks)?
+            while next is .Some(doc) {
+                sum += doc ^ c.tf().to_u64()
+                next = if b.op == 2 { c.next(blocks)? } else { c.seek(doc + 500, blocks)? }
+            }
+            sum
+        }
+        _ => fail syncbase.core.StoreError.Invalid
     }
 }
