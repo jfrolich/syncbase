@@ -438,7 +438,7 @@ export async function readDeltaFromPacksAt(
     fold = caughtUp.fold;
   }
 
-  if (fold.legacy) return rebootstrap(flushedSeq);
+  if (fold.unrouted) return rebootstrap(flushedSeq);
   let headSeq = Math.max(flushedSeq, fold.lastSeq);
   const events: CommittedEvent[] = fold.events;
   const evicted = new Map(fold.evictions(ctx.partitionId).map((k) => [`${k.model}\x1f${k.id}`, k]));
@@ -448,7 +448,7 @@ export async function readDeltaFromPacksAt(
     const remaining = options.limit ? options.limit - events.length : undefined;
     const tail = await options.hotTail(headSeq, remaining === 0 ? 1 : remaining);
     if (tail.rebootstrapRequired) return rebootstrap(tail.headSeq);
-    // Older callbacks may ignore the budget. Never slice an already-folded eviction set.
+    // A callback may ignore the budget. Never slice an already-folded eviction set.
     if (remaining === 0) {
       hasMore = tail.headSeq > headSeq;
     } else if (remaining !== undefined && tail.events.length > remaining && tail.evictedKeys?.length) {

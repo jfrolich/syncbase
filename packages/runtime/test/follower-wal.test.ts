@@ -631,7 +631,7 @@ describe("sealNodeBundleLog", () => {
 });
 
 describe("sweepDeadNodeBundles", () => {
-  test("a mixed legacy and v4 bundle stays live until the private transaction cut publishes", async () => {
+  test("a bundle with v3 and v4 sources stays live until the private transaction cut publishes", async () => {
     const store = new MemoryObjectStore();
     const a = cluster(store, ["a", "b"]).node("a");
     const ws2 = "workspaces/ws2";
@@ -649,7 +649,7 @@ describe("sweepDeadNodeBundles", () => {
       l0: [], levels: null, tombstoneWatermark: 0, schemaVersion: 1 };
     await new ObjectManifestStore(store, WS1).swap(null, root);
     const manifests = new ObjectManifestStore(store, ws2);
-    await manifests.swap(null, { ...root, formatVersion: 4, flushedSeq: 0, flushedCommitPosition: 1, txStateSnapshotKey: `${ws2}/txstate/1/1/a.json` });
+    await manifests.swap(null, { ...root, formatVersion: 4, flushedSeq: 0, flushedCommitPosition: 1, receiptsFrom: 0, txStateSnapshotKey: `${ws2}/txstate/1/1/a.json` });
     const sweep = () => sweepDeadNodeBundles(store, { now: () => Date.now() + 60000, graceMs: 0 });
     expect((await sweep()).skippedUnconsolidated).toBe(1);
     const current = (await manifests.load())!;

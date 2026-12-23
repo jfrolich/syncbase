@@ -390,7 +390,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
     } finally { host.dispose(); server.stop(true); }
   }, 2_000);
 
-  test("a stalled hello cannot buffer unbounded live data; legacy subscribe ack falls back to HTTP", () =>
+  test("a stalled hello cannot buffer unbounded live data; a server without hello_ack gets HTTP catch-up", () =>
     withFakeSockets(async () => {
       const t = new WebSocketSyncTransport({ baseUrl: "http://sync.test", binary: false, maxHandshakeBytes: 100 });
       const connecting = t.connect({ ...params, repair: async () => {} });
@@ -401,13 +401,13 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       ws.onmessage!({ data });
       await expect(connecting).rejects.toThrow("overflow");
       expect(ws.readyState).toBe(3);
-      let legacy = false;
-      const retry = t.connect({ ...params, repair: async target => { legacy = target === undefined; } });
+      let ordinary = false;
+      const retry = t.connect({ ...params, repair: async target => { ordinary = target === undefined; } });
       const next = FakeWebSocket.instances[1]!;
       next.open();
       next.onmessage!({ data: JSON.stringify({ type: "subscribed", ackId: 0 }) });
       await retry;
-      expect(legacy).toBeTrue();
+      expect(ordinary).toBeTrue();
       t.disconnect();
     }));
 

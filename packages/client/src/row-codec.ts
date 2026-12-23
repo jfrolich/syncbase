@@ -317,7 +317,7 @@ function writeRow(w: Writer, row: RowState): void {
 function readRow(r: Reader): RowState {
   const updatedSeq = r.u64();
   const flags = r.u8();
-  if (flags > 15) throw new Error(`row codec: invalid RowState flags ${flags}`);
+  if (flags > 7) throw new Error(`row codec: invalid RowState flags ${flags}`);
   const deletedAt = flags & 1 ? r.u64() : null;
   const partition = flags & 4 ? r.str() : undefined;
   const recreatedSeq = r.u64();
@@ -347,13 +347,6 @@ function readRow(r: Reader): RowState {
   const row: RowState = { fields, deletedAt, recreatedSeq, syncGroupsSeq, syncGroups, updatedSeq };
   if (flags & 2) row.incomplete = true;
   if (partition !== undefined) row.partition = partition;
-  if (flags & 8) {
-    const n = r.u32();
-    for (let i = 0; i < n; i++) {
-      // Skip the retired optional row extension on old replicas.
-      r.str(); r.u64(); r.u8();
-    }
-  }
   return row;
 }
 

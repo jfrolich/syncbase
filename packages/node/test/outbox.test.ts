@@ -48,9 +48,6 @@ test("a paused flush cannot roll back the SQLite head after failed adoption", as
     expect((await server.sequencer.readDelta(1, [])).events.map(e => e.seq)).toEqual([2]);
     expect((await server.sequencer.commitBatch(entry("three", [put("b", {}, [])]))).headSeq).toBe(3);
     server.close();
-    // Simulate a stale manifest left by an earlier release.
-    const db = new Database(join(dataDir, "sequencer.sqlite"));
-    try { db.run("UPDATE sb_manifest SET json = json_set(json, '$.headSeq', 1)"); } finally { db.close(); }
     server = await open();
     expect(server.sequencer.durableSeq).toBe(3);
     expect((await server.sequencer.commitBatch(entry("four", [put("c", {}, [])]))).headSeq).toBe(4);

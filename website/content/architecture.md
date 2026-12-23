@@ -114,7 +114,7 @@ await store.runCommand(addVotes, issue, { by: 1 });
 
 The server registers the same command. `apply` must be a pure calculation: no clock, no random numbers, no network.
 
-For a rule only the server can decide, queue a `serverOnly` command offline. The owner runs `defineServerCommand` in isolation, then commits the changes and a private receipt together. A retry of an accepted command returns the same outcome for 7 days by default; a rejected one runs again. The sync cursor counts row events, while `commitPosition` counts every transaction, including a command that changes no row. Upgrade all cluster readers before enabling [durable receipts]({{origin}}/docs#durable-receipts-and-upgrades).
+For a rule only the server can decide, queue a `serverOnly` command offline. The owner runs `defineServerCommand` in isolation, then commits the changes and a private receipt together. A retry of an accepted command returns the same outcome for 7 days by default; a rejected one runs again. The sync cursor counts row events, while `commitPosition` counts every transaction, including a command that changes no row. See [durable receipts]({{origin}}/docs#durable-receipts).
 
 A command can queue a [transactional outbox]({{origin}}/docs#transactional-outbox) job in the same commit. The workspace or room runs it after storage succeeds. A lease fences stale writes. External calls can repeat, so use a stable provider request ID or reconcile before retrying.
 

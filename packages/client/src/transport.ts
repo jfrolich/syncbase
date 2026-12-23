@@ -543,7 +543,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         this.sendFrame(ws, hello);
         if (!waiting) void complete();
         else {
-          // Legacy peers acknowledge subscribe without advertising hello_ack.
+          // A server that cannot read the head (Syncbase Cloud) answers this without the hello_ack capability.
           this.sendFrame(ws, { type: "subscribe", subscriptions: params.subscriptions, ackId: 0 });
         }
       };

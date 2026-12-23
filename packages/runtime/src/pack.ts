@@ -313,7 +313,7 @@ export function decodeDeltaPack(bytes: Uint8Array): { footer: PackFooter; events
  * Seqs at or below the last one pushed are skipped, which dedups overlapping packs.
  */
 export class DeltaFold {
-  legacy = false;
+  unrouted = false;
   private readonly subscriptions: Set<number>;
   private readonly limit: number;
   readonly events: CommittedEvent[] = [];
@@ -388,7 +388,7 @@ export class DeltaFold {
       }
       return true;
     }
-    this.legacy = true;
+    this.unrouted = true;
     if (this._unfiltered) {
       this.events.push(ev);
       return true;
@@ -492,8 +492,8 @@ export async function foldPackEvents(
   const footer = await readPackFooter(store, key, options.cache);
   const allowed = new Set(syncGroups);
   const afterSeq = fold.lastSeq;
-  // Old block indexes may omit a secondary row's removed groups, even if we skip the block.
-  if (footer.blocks.some(b => b.lastSeq > afterSeq && !b.routed)) fold.legacy = true;
+  // Without routes, the block index may omit a secondary row's removed groups, even if we skip the block.
+  if (footer.blocks.some(b => b.lastSeq > afterSeq && !b.routed)) fold.unrouted = true;
   const upToSeq = options.upToSeq ?? Number.MAX_SAFE_INTEGER;
   const wanted = footer.blocks.filter(
     (b) =>

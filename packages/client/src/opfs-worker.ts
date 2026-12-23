@@ -102,11 +102,11 @@ type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
 
 /**
  * Layout version of `manifest.json`. A replica written in another layout is discarded and
- * re-synced. Version 3 saves the engine's own stored state (RFC 0004 section 10.6): every
+ * re-synced; the writes not sent yet stay. It saves the engine's own stored state (RFC 0004 section 10.6): every
  * segment and index file the engine names, under file names unique per session (see
  * `writeObject`), and its manifest, so a reopen decodes and indexes nothing.
  */
-const OPFS_FORMAT = 3;
+const OPFS_FORMAT = 4;
 
 export interface OpfsWorkerHostOptions {
   /** Auto-flush dirty L0 `SBSEG001` segments to OPFS after this many server batches (default: 40). */
@@ -757,20 +757,17 @@ export class OpfsWorkerHost {
       const livePending = new Map<string, PendingMutation>();
       if (pendingBytes && pendingBytes.length > 0) {
         const dropped: DroppedWrite[] = [];
-        let changed = false;
         for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
           try {
-            const restored = this.restoreWrite(engine, p, syncGroups ?? []);
-            livePending.set(p.clientEventId, restored);
-            changed ||= restored.op.partition !== p.op.partition;
+            this.restoreWrite(engine, p);
+            livePending.set(p.clientEventId, p);
           } catch (err) {
-            // Refused now (an unknown command, no partition to send it to): dropped, as a reject would.
+            // Refused now (an unknown command): dropped, as a reject would.
             dropped.push({ clientEventId: p.clientEventId, op: p.op, error: err instanceof Error ? err.message : String(err) });
           }
         }
-        // Saved before anything reports a drop: a later open may hold the row a dropped write lacked
-        // and would send it then, or give a write another partition than it was sent with.
-        if (dirs && (changed || dropped.length)) await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire([...livePending.values()]));
+        // Saved before anything reports a drop: a later open could take the write and send it.
+        if (dirs && dropped.length) await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire([...livePending.values()]));
         for (const d of dropped) {
           console.warn(`syncbase: dropped a saved write to ${d.op.model} '${d.op.id}': ${d.error}`);
           if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
@@ -962,37 +959,23 @@ export class OpfsWorkerHost {
     const raw = opToRustJson(op);
     const resolver = this._partitions;
     if (!opts.scopeKey && (op.partition !== undefined || (resolver && isPartitioned(resolver, op.model)))) {
-      raw.route = { partition: op.partition ?? opts.shown, dataPartition: resolver && this.dataPartition(engine, resolver, op, groups) };
+      raw.route = { partition: op.partition ?? opts.shown, dataPartition: resolver && op.op === "put" ? this.dataPartition(resolver, op, groups) : undefined };
     }
     return JSON.stringify(raw);
   }
 
-  /** The partition the data of a new row gives, or that of a row saved before rows named theirs. */
-  private dataPartition(engine: RustWasmEngineInstance, resolver: PartitionResolver, op: MutationOp, groups: readonly string[]): string | undefined {
-    let from: MutationOp = op;
-    if (op.op !== "put") {
-      const bytes = engine.get(op.model, op.id);
-      const row = bytes && decodeRow(bytes);
-      if (!row || row.partition) return;
-      const fields = Object.fromEntries(Object.entries(row.fields).flatMap(([k, f]) => (f.kind === "scalar" ? [[k, f.value]] : [])));
-      from = { op: "put", model: op.model, id: op.id, fields, syncGroups: row.syncGroups };
-    }
+  /** The partition the data of a new row gives. */
+  private dataPartition(resolver: PartitionResolver, op: MutationOp, groups: readonly string[]): string | undefined {
     try {
-      return resolver.resolveOp(from, groups);
+      return resolver.resolveOp(op, groups);
     } catch {
       // It gives none: the engine refuses the write.
     }
   }
 
-  /**
-   * Put a write the engine had accepted before back into it. It keeps its partition; one saved
-   * by a build that named none is given one now.
-   */
-  restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation, groups: readonly string[]): PendingMutation {
-    const op = p.op.partition === undefined ? this.engineOp(engine, p.op, groups, p)
-      : JSON.stringify({ ...opToRustJson(p.op), partition: p.op.partition });
-    const { pending } = JSON.parse(engine.applyLocal(p.clientEventId, op)) as { pending: { partition?: string } };
-    return { ...p, op: withPartition(p.op, pending.partition) };
+  /** Put a write the engine had accepted before back into it, in the partition it had. */
+  restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation): void {
+    engine.applyLocal(p.clientEventId, JSON.stringify({ ...opToRustJson(p.op), ...(p.op.partition !== undefined && { partition: p.op.partition }) }));
   }
 
   private takeIdClashes(ready: ReadyHost): void {
@@ -1417,7 +1400,6 @@ export class OpfsWorkerHost {
         files?: Record<string, string>;
         loadedSlices?: unknown[];
         partitionSeqs?: PartitionCursorMap;
-        sourceClockVersion?: number;
         workspaceCursor?: number;
         scopeSeqs?: SourceProgress["scopeSeqs"];
         scopeMeta?: SourceProgress["scopeMeta"];
@@ -1459,23 +1441,13 @@ export class OpfsWorkerHost {
       objectsOnDisk.clear();
       for (const [k, v] of loadedMap) objectsOnDisk.set(k, v);
       this.prepareEngine(engine);
-      // Older hosts promoted source events onto the aggregate engine clock.
-      // Keep detached room identities for eviction, but require replacement
-      // before following each room again. Pending writes live independently.
-      const legacy = manifest.sourceClockVersion !== 1;
-      const scopeSeqs = manifest.scopeSeqs ?? {};
-      if (legacy) for (const key of Object.keys(scopeSeqs)) scopeSeqs[key] = 0;
-      const head = Number(engine.headSeq());
-      const workspaceCursor = manifest.workspaceCursor ?? head;
-      // A room ahead of the workspace could also inflate subsequent workspace writes.
-      const replaceWorkspace = legacy && (manifest.partitionSeqs || head > workspaceCursor);
       return {
         engine,
         slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
         partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
-        progress: { workspaceCursor, scopeSeqs, scopeMeta: manifest.scopeMeta ?? {} },
+        progress: { workspaceCursor: manifest.workspaceCursor ?? Number(engine.headSeq()), scopeSeqs: manifest.scopeSeqs ?? {}, scopeMeta: manifest.scopeMeta ?? {} },
         syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
-        synced: manifest.synced === true && !replaceWorkspace,
+        synced: manifest.synced === true,
         // A replica saved before versions were recorded is version 1.
         schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
         schemaHash: typeof manifest.schemaHash === "string" ? manifest.schemaHash : null,
@@ -1539,7 +1511,6 @@ export class OpfsWorkerHost {
     }
     const manifest: Record<string, unknown> = {
       format: OPFS_FORMAT,
-      sourceClockVersion: 1,
       ...this.savedProgress,
       engine: stored,
       files: Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!])),

@@ -173,6 +173,22 @@ fn json_wal_files_still_read_and_new_appends_go_binary() {
 }
 
 #[test]
+fn a_binary_record_of_another_version_is_refused_and_kept() {
+    let dir = TempDir::new("version");
+    ServerWal::open(&dir.0, true).unwrap().append(&every_kind()).unwrap();
+    let file = wal_files(&dir.0)[0].clone();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    bytes[11] = 1;
+    let crc = crc32fast::hash(&bytes[8..8 + len]).to_le_bytes();
+    bytes[4..8].copy_from_slice(&crc);
+    std::fs::write(&file, &bytes).unwrap();
+    let err = ServerWal::open(&dir.0, true).unwrap().read_from(0).unwrap_err();
+    assert!(err.to_string().contains("another version"), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
 fn torn_tails_are_cut_and_corrupt_older_records_refused() {
     let dir = TempDir::new("torn");
     let events = every_kind();

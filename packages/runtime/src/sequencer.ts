@@ -960,24 +960,17 @@ export class WorkspaceSequencer {
       `);
       this._walStore.ensureSchema();
 
-      const [saved] = this._sql.exec<{ json: string | null; walHead: number }>(
-        "SELECT (SELECT json FROM sb_manifest WHERE id = 1) AS json, COALESCE(MAX(seq), 0) AS walHead FROM sb_wal",
-      ).toArray();
+      const [saved] = this._sql.exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1").toArray();
       if (saved?.json) {
         this._manifest = JSON.parse(saved.json) as WorkspaceManifest;
         this._nextSegmentNum = this._manifest.generation + this._manifest.segments.length + 1;
-      }
-      // Older owners could publish stale maintenance counters after a durable commit.
-      if (saved && saved.walHead > this._manifest.headSeq) {
-        this._manifest.headSeq = saved.walHead;
-        this.persistManifestToSql();
       }
       // The segment list comes from the object store, before anything reads it.
       await this.restoreRootFromStore();
       ({ commitPosition: this._commitPosition, receiptsFrom: this._receiptsFrom } =
         this._walStore.openSource(this.workspaceId, this.options.scopeKey, this._manifest.headSeq, this.usesReceipts));
       for (const receipt of this._walStore.readReceipts()) this._receipts.set(receipt.key, receipt);
-      for (const job of this._walStore.readOutbox()) this.setOutboxJob(job);
+      for (const job of this._walStore.readOutbox()) this._jobs.set(job.id, job);
 
       for (const d of this._walStore.readDedup()) {
         this._dedup.set(d.clientEventId, d.seq);
@@ -1037,7 +1030,7 @@ export class WorkspaceSequencer {
       const state: TransactionSnapshot = JSON.parse(await obj.text());
       if (state.commitPosition !== this._commitPosition) throw new Error("transaction snapshot cut mismatch");
       for (const receipt of state.receipts) this._receipts.set(receipt.key, receipt);
-      for (const job of state.outbox ?? []) this.setOutboxJob(job);
+      for (const job of state.outbox ?? []) this._jobs.set(job.id, job);
     }
     this._manifest.flushedSeq = Math.max(this._manifest.flushedSeq, flushedSeq);
     let batches: WalBatch[];
@@ -1648,16 +1641,9 @@ export class WorkspaceSequencer {
     }
   }
 
-  private setOutboxJob(job: StoredJob) {
-    // Older records counted claims in attempts. They cannot distinguish a
-    // failure from a deferral, so preserve ordering and start a new retry budget.
-    if (job.leaseEpoch === undefined) job = { ...job, leaseEpoch: job.attempts, attempts: 0 };
-    this._jobs.set(job.id, job);
-  }
-
   private applyOutbox(ops: OutboxWalOp[]) {
     for (const op of ops) {
-      if ("job" in op) this.setOutboxJob(op.job);
+      if ("job" in op) this._jobs.set(op.job.id, op.job);
       else {
         if (op.prune) this._jobs.delete(op.prune);
         for (const key of op.receiptKeys) this._receipts.delete(key);
@@ -2700,7 +2686,7 @@ export class WorkspaceSequencer {
       if (fold.full) break;
       if (ev.seq <= visibleHead) fold.push(ev);
     }
-    if (fold.legacy) return {
+    if (fold.unrouted) return {
       events: [], rejected: [], headSeq: afterSeq, rebootstrapRequired: true, hasMore: false,
       ...(this.partitionId ? { rebootstrapPartitions: [this.partitionId] } : {}),
     };

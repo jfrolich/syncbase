@@ -670,11 +670,9 @@ export class PartitionedEdgeSegmentReader {
     }
 
     // Both rows of an ID two partitions use: the replica keeps one and reports the clash.
-    // Segments of older builds do not say whose their rows are.
-    const rows = [...byPartition].flatMap(([pid, part]) => [...part.values()]
+    const rows = [...byPartition.values()].flatMap((part) => [...part.values()]
       .filter(({ key, row }) => !isRowDeleted(row) && !isSystemModel(key.model) &&
-        (row.syncGroups.length === 0 || row.syncGroups.some((g) => allowed.has(g))))
-      .map((item) => (item.row.partition === undefined && pid ? { key: item.key, row: { ...item.row, partition: pid } } : item)));
+        (row.syncGroups.length === 0 || row.syncGroups.some((g) => allowed.has(g)))));
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
   }
 }

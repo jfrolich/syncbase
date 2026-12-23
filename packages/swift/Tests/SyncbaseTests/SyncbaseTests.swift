@@ -496,24 +496,16 @@ final class SyncbaseTests: XCTestCase {
         var row = try XCTUnwrap(node["row"] as? [String: Any])
         row["partition"] = "B"
         node["row"] = row
-        // As a build that kept no partition with its rows stored it.
-        var bare = serverNode("bare", y: 1, seq: 4)
-        var bareRow = try XCTUnwrap(bare["row"] as? [String: Any])
-        var bareFields = try XCTUnwrap(bareRow["fields"] as? [String: Any])
-        bareFields["boardId"] = ["kind": "scalar", "seq": 4, "value": "D"]
-        bareRow["fields"] = bareFields
-        bare["row"] = bareRow
-        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node, bare]]), setHead: false)
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
         try client.create("CanvasNode", id: "new", fields: ["boardId": .string("A"), "y": .int(1)], syncGroups: [])
         try client.update("CanvasNode", id: "new", fields: ["y": .int(2)])
         try client.update("CanvasNode", id: "held", fields: ["y": .int(3)])
         try client.delete("CanvasNode", id: "far", partition: "C")
-        try client.update("CanvasNode", id: "bare", fields: ["y": .int(4)])
         XCTAssertThrowsError(try client.delete("CanvasNode", id: "far2")) { error in
             XCTAssertTrue(String(describing: error).contains("partition_required"))
         }
         let sent = try client.pendingMutations().map { ($0["op"] as? [String: Any])?["partition"] as? String }
-        XCTAssertEqual(sent, ["A", "A", "B", "C", "D"])
+        XCTAssertEqual(sent, ["A", "A", "B", "C"])
     }
 
     @MainActor

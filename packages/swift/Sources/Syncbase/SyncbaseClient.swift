@@ -1020,10 +1020,6 @@ public final class SyncbaseClient {
             if op["op"] as? String == "put" {
                 let fields = (op["fields"] as? [String: Any] ?? [:]).mapValues(SyncbaseValue.init(json:))
                 route["dataPartition"] = partitionOf(model, fields, op["syncGroups"] as? [String] ?? [])
-            } else if let raw = try engine.get(model: model, id: id), let held = try parseJSON(raw) as? [String: Any],
-                      held["partition"] as? String == nil {
-                // A row stored by a build that kept no partition with it.
-                route["dataPartition"] = partitionOf(model, row(model, id)?.fields ?? [:], held["sync_groups"] as? [String] ?? [])
             }
             op["route"] = route
         }

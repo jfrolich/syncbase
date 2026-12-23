@@ -836,7 +836,7 @@ export class WorkspaceFanout implements FanoutTarget {
         if (fold.full) break;
         fold.push(ev);
       }
-      if (fold.legacy) return { hit: false };
+      if (fold.unrouted) return { hit: false };
       events.push(...fold.events);
       evictedKeys.push(...fold.evictions(pid));
       headSeq = fold.lastSeq;

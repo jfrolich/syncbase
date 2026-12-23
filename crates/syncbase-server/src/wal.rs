@@ -274,12 +274,14 @@ fn read_file(
 
 /// One record's events: binary, or a JSON array of a WAL written before it.
 pub fn decode_payload(payload: &[u8]) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
-    if payload.starts_with(EVENTS_MAGIC) || payload.starts_with(b"SBE\x01") {
-        return decode_events(
-            &payload[EVENTS_MAGIC.len()..],
-            payload.starts_with(EVENTS_MAGIC),
-        )
-        .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());
+    if let Some(events) = payload.strip_prefix(EVENTS_MAGIC) {
+        return decode_events(events)
+            .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());
+    }
+    if payload.starts_with(&EVENTS_MAGIC[..3]) {
+        return Err(Error::Validation(
+            "the WAL was written by another version of the server: start with an empty data directory".into(),
+        ));
     }
     let batch: Vec<CommittedEvent> =
         serde_json::from_slice(payload).map_err(|e| Error::Serialization(e.to_string()))?;
@@ -331,7 +333,7 @@ pub fn encode_events(
     }
 }
 
-fn decode_events(bytes: &[u8], routed: bool) -> Result<Vec<(CommittedEvent, EventGroups)>> {
+fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
     let mut r = BinReader::new(bytes);
     let n = r.read_varint()? as usize;
     let mut out = Vec::with_capacity(n.min(r.remaining()));
@@ -345,24 +347,19 @@ fn decode_events(bytes: &[u8], routed: bool) -> Result<Vec<(CommittedEvent, Even
         ev.partition_id = read_opt_str(&mut r)?;
         let after = read_strs(&mut r)?;
         let removed = read_strs(&mut r)?;
-        let routes = if routed {
-            let mut routes = Vec::new();
-            for _ in 0..r.read_varint()? {
-                let key = RowKey::new(r.read_str()?, r.read_str()?);
-                let before = r.read_bool()?.then(|| read_audience(&mut r)).transpose()?;
-                let after = read_audience(&mut r)?;
-                let full = r.read_bool()?.then(|| read_op(&mut r)).transpose()?;
-                routes.push(Route {
-                    key,
-                    before,
-                    after,
-                    full,
-                });
-            }
-            routes
-        } else {
-            Vec::new()
-        };
+        let mut routes = Vec::new();
+        for _ in 0..r.read_varint()? {
+            let key = RowKey::new(r.read_str()?, r.read_str()?);
+            let before = r.read_bool()?.then(|| read_audience(&mut r)).transpose()?;
+            let after = read_audience(&mut r)?;
+            let full = r.read_bool()?.then(|| read_op(&mut r)).transpose()?;
+            routes.push(Route {
+                key,
+                before,
+                after,
+                full,
+            });
+        }
         out.push((
             ev,
             EventGroups {

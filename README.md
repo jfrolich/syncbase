@@ -277,7 +277,7 @@ Room handlers can preview a draft with `await ctx.stream(model, id, field, value
 
 When groups change, the host cancels the old socket, discards stale replies and refetches pending views. Failed live gap repairs retry without waiting for another broadcast.
 
-Export `defineSyncbaseApp` from `server.ts` and use `syncbase serve --server server.ts` with your auth flags, or pass the same app to `createCloudflareSyncbase`. **Upgrade every cluster reader before enabling server commands, durable receipts or the outbox.** They activate the v4 WAL and manifest, which older binaries cannot read.
+Export `defineSyncbaseApp` from `server.ts` and use `syncbase serve --server server.ts` with your auth flags, or pass the same app to `createCloudflareSyncbase`.
 
 For an illustrated walkthrough of the local engine, segment storage, sync groups, CRDTs, and failover, read the **[Architecture guide](https://syncbase.org/architecture)**.
 

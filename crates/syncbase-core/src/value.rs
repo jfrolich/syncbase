@@ -398,7 +398,7 @@ impl RowState {
     pub fn decode(r: &mut BinReader<'_>) -> Result<Self> {
         let updated_seq = r.read_u64()?;
         let flags = r.read_u8()?;
-        if flags > 15 {
+        if flags > 7 {
             return Err(Error::InvalidTag {
                 context: "RowState.flags",
                 tag: flags,
@@ -430,14 +430,6 @@ impl RowState {
             let k = r.read_str()?;
             let v = FieldEntry::decode(r)?;
             fields.insert(k, v);
-        }
-        if flags & 8 != 0 {
-            for _ in 0..r.read_count(13, "RowState.fences")?.0 {
-                // Consume the retired optional row extension from older replicas.
-                r.read_str()?;
-                r.read_u64()?;
-                r.read_bool()?;
-            }
         }
         Ok(Self {
             fields,
@@ -565,7 +557,7 @@ impl RowBytes {
         let mut canonical = true;
         r.read_u64()?;
         let flags = r.read_u8()?;
-        if flags > 15 {
+        if flags > 7 {
             return Err(Error::InvalidTag {
                 context: "RowState.flags",
                 tag: flags,

@@ -716,7 +716,7 @@ Run `syncbase serve --server server.ts --jwt-secret "$SYNCBASE_JWT_SECRET"` on B
 
 `ModelWritePolicy` restricts direct writes with `serverOnly`, `serverOnlyFields`, `allowPut`, `allowPatch`, `allowDelete`, `allowCrdt`, `allowCommand` and `beforeWrite`. The sequencer validates primitives after migration and hook rewrites. Authorized server expansions and `commitTrusted` bypass client policies, but still respect tombstones and source boundaries. Only trusted server calls, including job-bound commands, can run an `internalOnly` command. A wire flag cannot grant trust.
 
-### Durable receipts and upgrades
+### Durable receipts
 
 Registering server commands or configuring `outbox` enables durable receipts. Set `durableReceipts: true` to opt shared commands in independently. For each source, the sequencer keys receipts by caller, trust namespace and `clientEventId`. Reuse that ID for the same logical request to recover an accepted outcome. Changing an accepted request yields `receipt_conflict`. **A rejection leaves no receipt.** It changed nothing, so a retry with the same ID runs validation again and can succeed once the cause is gone. The caller receives an explicit acknowledgement even if no event matches its subscription. A receipt with `headSeq: 0` never moves the sync cursor.
 
@@ -728,7 +728,7 @@ Each coalesced group commits once. Commands see earlier accepted changes; a reje
 
 SQLite adapters must provide `transactionSync`. One transaction writes the domain log (`sb_wal`), receipts (`sb_receipts`), jobs (`sb_outbox`) and source identity and clock (`sb_meta`). Standalone Bun uses `synchronous = FULL` by default. `sqliteSynchronous: "NORMAL"` opts into weaker power-loss durability.
 
-**Upgrade all cluster replicas, followers, compactors and garbage collectors before enabling receipts or the outbox.** Both epoch and follower WALs consolidate v3 history first, then publish a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. V4 envelopes and manifests reject old readers. Do not roll back to v3 binaries after activation. `domainSeq` counts public events; `commitPosition` counts transactions, including commands with no row change and job transitions. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` snapshot of receipts and jobs together. Only domain events reach replication clients.
+The first receipt or job moves a source from the v3 to the v4 WAL and manifest. On a cluster, the owner first consolidates the v3 history, then publishes a v4 manifest with `flushedCommitPosition` initialized to `flushedSeq`. `domainSeq` counts public events; `commitPosition` counts transactions, including commands with no row change and job transitions. Recovery stops on gaps or conflicts. The manifest publishes the domain cut and immutable `txstate` snapshot of receipts and jobs together. Only domain events reach replication clients.
 
 ### Transactional outbox
 
@@ -786,7 +786,7 @@ Each job starts with three counters at zero:
 - `attempts` counts failures settled with a nack. The runner dead-letters the job at `maxAttempts` (default 5). Retry delays start at one second and double after each counted failure up to 60 seconds.
 - `restarts` counts expired leases. The runner dead-letters the job at `restartLimit` (default 5). A graceful drain leaves all three counters unchanged until the next claim.
 
-Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry deadline. Neither this deferral nor an ambiguous handoff to `onInterrupted` uses a failure retry or increases backoff. When loading an older job without `leaseEpoch`, the owner keeps the old claim count as `leaseEpoch` and starts `attempts` at zero because the record cannot distinguish failures from deferrals.
+Use `ctx.nack({ deliverAt, countAttempt: false })` to honor a provider's retry deadline. Neither this deferral nor an ambiguous handoff to `onInterrupted` uses a failure retry or increases backoff.
 
 **A lease protects Syncbase writes only.** Default `replay: "safe"` can repeat external calls. Give the provider a stable correlation ID before dispatch. Saving a returned handle alone leaves a crash window. For nonrepeatable calls use `replay: "unsafe"` and reconcile in `onInterrupted`. Expiry, graceful drain or an ambiguous failure sends unsafe work there instead of rerunning it. Without that handler it becomes a dead letter. Deployments can tighten the stored policy but cannot weaken it. `classifyError` returns `retry`, `permanent` or `ambiguous`; unclassified throws default to retry for safe jobs and ambiguous for unsafe jobs.
 
@@ -1041,7 +1041,7 @@ The Explorer keeps an in-memory replica for the current workspace, schema and id
 
 ### Write policies
 
-The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. Earlier versions allowed it; such writes now fail with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
+The sequencer rejects writes to rows outside the writer's groups and writes that assign groups the writer does not hold. **The same rule covers what `beforeWrite` returns**: a hook cannot add a group the caller lacks. Such a write fails with `cannot assign sync group`. Use a [server command](#server-commands) or `commitTrusted` to assign other groups.
 
 **A `beforeWrite` hook must have no side effects.** It runs before the commit is durable, and the commit can still fail or be retried after it. Send email, call another service or charge a card from an [outbox job](#transactional-outbox) instead.
 
@@ -1069,7 +1069,7 @@ Each rule receives `{ workspaceId, userId, userSyncGroups, op, currentRow }` and
 
 `createSyncbaseWorker` takes `getScopeRoom` and `upgradeToScope` for a `ScopedSyncRoom` per workspace and key. Forward WebSocket events and alarms to the room. The scoped route prefix is `/sync/scopes/${encodeURIComponent(scopeKey)}` with `/ws`, `/bootstrap`, `/delta`, `/mutate`, `/partial`, `/partial-batch`, `/query`, `/aggregate` and `/explain`. `WebSocketSyncTransport` accepts it as `syncPathPrefix`. A limited delta with `hasMore` covers only the returned events. `scope_revoked` or close codes 4403 and 4410 stop retries. `deleteScope` fences the owner, records an external tombstone (HTTP 410), emits the terminal search delete, then sweeps after a 15-minute grace period by default.
 
-Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Room, workspace and partition cursors remain separate. When upgrading an older OPFS replica, the host takes one fresh snapshot per room on its next attachment. It also refreshes the workspace if it used partition clocks or its local head ran ahead of the workspace cursor. The host reapplies pending local edits to the new snapshots.
+Host protocol 3 keeps older tabs from rebinding to a SharedWorker that uses the new preview format. Reload those tabs. Room, workspace and partition cursors remain separate. A host discards an OPFS replica saved in another layout, takes fresh snapshots and reapplies the pending local edits.
 
 On Cloudflare, the room uses the earliest pending deadline for the single Durable Object alarm. Call `room.onAlarm()` to service both consolidation and projection. On a Node cluster, only a completed handoff allows cold reads. If a flush fails, the next owner recovers the write-ahead log.
 
@@ -1303,7 +1303,7 @@ process.once("SIGTERM", async () => {
 | `gc`, `onGc(result)` | — | Per-resource garbage collection policies, and a callback with the result of every background pass. See [Garbage collection](#garbage-collection-and-tombstones). |
 | `leaseRenewIntervalMs`, `leaseTtlMs`, `idleEvictMs`, `remoteCacheTtlMs`, `peerRefreshMs` | 5 s, 15 s, 60 s, 10 s, 1 s | Ownership and routing timers. |
 | `isNodeAlive(nodeId, ownerUrl)`, `onLeaseLost(reason)` | — | Health hook for fast failover; fail-stop callback. |
-| `durableReceipts`, `receiptRetentionMs`, `maxRetainedReceipts` | `false`, 7 days, 10,000 | See [Durable receipts](#durable-receipts-and-upgrades). |
+| `durableReceipts`, `receiptRetentionMs`, `maxRetainedReceipts` | `false`, 7 days, 10,000 | See [Durable receipts](#durable-receipts). |
 | `beforeWrite`, `schemaVersion`, `minClientSchemaVersion`, `migrations`, `rateLimitPerSec`, `onMetric` | — | Same meaning as on Cloudflare. |
 
 The returned server exposes `url`, `port`, `nodeId`, `walMode`, `ownedWorkspaceIds()`, `sequencer(workspaceId)`, `socketCount(workspaceId)`, `runGc()`, `gcPolicies`, `evictIdle()`, `markNodeDead(nodeId)`, `stop({ release })` and `close()` (a crash-like stop that releases nothing).
@@ -1461,9 +1461,9 @@ Frames are binary `SBW1` by default (`binary: false` on the transport selects JS
 
 Apply each live `delta` or HTTP page as one change: apply its events, remove `evictedKeys`, and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
 
-`GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. An event carries the hashes of the indexes its server knew when it committed, so load a slice again after you add its index. Servers before this version hashed only single indexed fields: load slices of declared indexes again after upgrading. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
+`GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. An event carries the hashes of the indexes its server knew when it committed, so load a slice again after you add its index. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
 
-On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partitionSeqs? }` as JSON in `through` to finish HTTP repair at that point even while writes continue. Drain buffered live frames before sending pending edits. The 10-second handshake deadline (`handshakeTimeoutMs`) starts when the socket is created and covers connecting, the acknowledgement, deltas and the buffer drain together. It pauses while a snapshot or slices load. Clients cancel the attempt and reconnect on timeout or if buffered frames exceed 1 MiB. A legacy `subscribed` response to the `ackId: 0` probe without the `hello_ack` capability selects ordinary HTTP catch-up. A cluster shard that cannot reach its owner closes with code `1012`.
+On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partitionSeqs? }` as JSON in `through` to finish HTTP repair at that point even while writes continue. Drain buffered live frames before sending pending edits. The 10-second handshake deadline (`handshakeTimeoutMs`) starts when the socket is created and covers connecting, the acknowledgement, deltas and the buffer drain together. It pauses while a snapshot or slices load. Clients cancel the attempt and reconnect on timeout or if buffered frames exceed 1 MiB. A server that cannot read the current head, such as Syncbase Cloud, answers the `ackId: 0` probe with `subscribed` without the `hello_ack` capability, which selects ordinary HTTP catch-up. A cluster shard that cannot reach its owner closes with code `1012`.
 
 A failed gap repair during the drain restarts the handshake before the client reports a connection. Even a filtered first broadcast signals a missed prefix. Each delta and point read has a 10-second deadline. A snapshot or slice load has no total limit and fails when no data arrives for `handshakeTimeoutMs`. React Native's `fetch` cannot report partial data, so there a load gets six times that long in all. A custom `SyncTransport` must fail stalled `fetchBootstrap` and `fetchPartial` calls itself, and can implement `whileLoading` to pause its own connection deadline. Closing or replacing a socket cancels its requests. If repair fails after connection, the TypeScript host drops queued successors and reconnects with bounded backoff from the last applied cursor. It needs no further broadcast to retry.
 
@@ -1503,7 +1503,7 @@ With either kind of split, the server accepts a write only from a caller whose `
 
 | Reason | When |
 | --- | --- |
-| `partition_required` | The write names no partition. Older clients get this until they update. |
+| `partition_required` | The write names no partition. Give the client's host `partitions`. |
 | `forbidden` | The caller cannot access that partition. |
 | `cross-partition write` | A new row's data gives another partition. |
 | `immutable_partition_key` | The edit would move the row to another partition. |
@@ -1515,11 +1515,11 @@ To move a row, create it under a new ID in the target partition, then delete the
 
 If two partitions do hold a live row with the same ID, sync continues and every other row still applies. Clients and merged server queries show the row of the partition whose name sorts first. Fields of the two rows never mix, and an edit goes to the partition of the row on screen. The host logs a warning and lists the clash in `store.hostSyncStatus.idClashes` as `{ key, shown, hidden }`. Swift lists it in `client.idClashes`. To repair it, copy one row to a new ID and delete the original. If you delete the row that is shown, the other one appears after its next `put` or the next time it loads. The TypeScript host then reads the whole row from the server. In Swift and Kotlin, a `put` that names only some fields shows only those until the row loads again. A merged server query hides the second row without reporting it, so a client that only queries a partial model may not see the warning. A client that loaded slices of a partial model compares only the rows it receives: when the row of the first partition is outside those slices, the client shows the second row, although a server query returns neither.
 
-**Upgrading a split workspace.** Update the clients and give their hosts `partitions` before the server, because the new server rejects writes that name no partition. Stored rows need no migration. An upgraded host gives each pending edit a partition from the row it holds or the edit's own data. It drops an edit when neither gives one: it removes the edit from the saved queue, logs a warning, and lists it in `store.hostSyncStatus.droppedWrites` with the reason. A dropped edit is never sent later. Unsplit workspaces, scoped rooms, and hash and model splits need no change. Syncbase Cloud keeps its own directory and fills in the partition of each write itself. A write to Cloud may name it too, and gets `cross-partition write` when the directory says otherwise.
+The host saves each pending edit with its partition. When it cannot put a saved edit back after a restart, for example because the app no longer has the command, it removes the edit from the saved queue, logs a warning, and lists it in `store.hostSyncStatus.droppedWrites` with the reason. A dropped edit is never sent later. Syncbase Cloud keeps its own directory and fills in the partition of each write itself. A write to Cloud may name it too, and gets `cross-partition write` when the directory says otherwise.
 
 `syncGroupPartitionResolver` routes a row to its first group unless a model override applies. A reader who belongs only to a later group can miss the row. Use a single-partition workspace or `ScopedSyncRoom` for multi-group or public rows. In Syncbase Cloud, changing `fanoutShards` with `field` or `syncGroup` partitioning returns HTTP 409 because it would remap existing owner records.
 
-The Rust `syncbase-server` advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. Upgrade readers before enabling new writers: older Rust servers cannot read the new routed WAL event records. This sync upgrade does not activate v4 manifests or an outbox.
+The Rust `syncbase-server` advertises `unsupported_command_host` in `hello_ack` and rejects command mutations with that reason. It has no v4 manifests and no outbox. It refuses to open a data directory whose WAL another version wrote.
 
 ## Schema, codegen and migrations
 

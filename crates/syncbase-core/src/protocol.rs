@@ -58,7 +58,7 @@ pub struct RejectedEvent {
 }
 
 /// A row left the reader's audience at this source position. Scalar and
-/// single-source legacy pages can supply the position on the batch instead.
+/// single-source pages can supply the position on the batch instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Eviction {

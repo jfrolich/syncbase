@@ -1309,7 +1309,7 @@ export class HostSync {
           schemaVersion: p.schemaVersion,
         }), request);
         request.throwIfAborted();
-        // Legacy peers report the full authorized vector on HTTP catch-up.
+        // Without a target, the answer covers every partition the caller may read.
         const lostPartition = !through && delta.partitionSeqs && Object.keys(pSeqs).some(pid => !(pid in delta.partitionSeqs!));
         if (lostPartition || delta.rebootstrapRequired || (delta.rebootstrapPartitions?.length ?? 0) > 0 || (!hasPartitions && delta.headSeq < cursor)) {
           if (replaced) throw new Error("repeated snapshot behind hello target");
@@ -1830,7 +1830,7 @@ export class HostSync {
     for (const { mutation } of held) {
       if (pending.has(mutation.clientEventId)) continue;
       await this._deps.run(0, async () => {
-        host.restoreWrite(host.engine!, mutation, this.groups(host));
+        host.restoreWrite(host.engine!, mutation);
       });
       await host.trackLiveWrite(mutation);
     }

@@ -137,19 +137,6 @@ test("a scope whose deletion cannot be saved stays active and keeps running its 
   room.dispose();
 });
 
-test("a deletion begun before the outbox tables existed finishes after the upgrade", async () => {
-  const objectStore = new MemoryObjectStore(), sql = bunSqlite();
-  sql.exec("CREATE TABLE sb_wal (seq INTEGER PRIMARY KEY, json TEXT)");
-  sql.exec("INSERT INTO sb_wal VALUES (3, '{}')");
-  await new DoSqliteScopeStateStore(sql).save({ state: "deleting", epoch: 0, acl, projectedAclSeq: 1, finalSeq: 3, projectedSeq: 0,
-    searchDeleteAcked: false, sweepAfterMs: 0, sweepComplete: false });
-  const room = new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, sql });
-  await room.onAlarm();
-  expect(room.deletionPending).toBe(false);
-  expect(sql.count("sb_wal")).toBe(0);
-  room.dispose();
-});
-
 test("read-only rejections carry no cursor, and ACL changes close denied sockets", async () => {
   const { room } = setup();
   await room.commitBatch(entry("seed", [create]));

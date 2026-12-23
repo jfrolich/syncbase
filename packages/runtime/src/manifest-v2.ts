@@ -324,13 +324,13 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
   if (raw.formatVersion !== MANIFEST_FORMAT_VERSION && raw.formatVersion !== 4) {
     throw new Error(`unsupported manifest formatVersion ${String(raw.formatVersion)}`);
   }
-  if (raw.formatVersion === 4 && (!Number.isSafeInteger(raw.flushedCommitPosition) || raw.flushedCommitPosition! < 0 ||
+  if (raw.formatVersion === 4 && (!Number.isSafeInteger(raw.flushedCommitPosition) || raw.flushedCommitPosition! < 0 || !Number.isSafeInteger(raw.receiptsFrom) ||
     (raw.txStateSnapshotKey !== undefined && typeof raw.txStateSnapshotKey !== "string"))) {
     throw new Error("invalid v4 transaction cut");
   }
   return {
     formatVersion: raw.formatVersion,
-    ...(raw.formatVersion === 4 && { flushedCommitPosition: raw.flushedCommitPosition, txStateSnapshotKey: raw.txStateSnapshotKey, receiptsFrom: raw.receiptsFrom ?? 0 }),
+    ...(raw.formatVersion === 4 && { flushedCommitPosition: raw.flushedCommitPosition, txStateSnapshotKey: raw.txStateSnapshotKey, receiptsFrom: raw.receiptsFrom }),
     epoch: raw.epoch ?? 0,
     compactorEpoch: raw.compactorEpoch ?? 0,
     flushedSeq: raw.flushedSeq ?? 0,
@@ -349,7 +349,7 @@ export function parseManifestV2(json: string | unknown): ManifestV2 {
 export function toManifestV2(manifest: ManifestV2): ManifestV2 {
   return {
     formatVersion: manifest.formatVersion,
-    ...(manifest.formatVersion === 4 && { flushedCommitPosition: manifest.flushedCommitPosition, txStateSnapshotKey: manifest.txStateSnapshotKey, receiptsFrom: manifest.receiptsFrom ?? 0 }),
+    ...(manifest.formatVersion === 4 && { flushedCommitPosition: manifest.flushedCommitPosition, txStateSnapshotKey: manifest.txStateSnapshotKey, receiptsFrom: manifest.receiptsFrom }),
     epoch: manifest.epoch,
     compactorEpoch: manifest.compactorEpoch,
     flushedSeq: manifest.flushedSeq,

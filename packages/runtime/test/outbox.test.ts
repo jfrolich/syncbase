@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { defineServerCommand, encodeWalBatch, FollowerWalStore, InMemoryFollowerTransport, LeaseLostError,
+import { defineServerCommand, FollowerWalStore, InMemoryFollowerTransport, LeaseLostError,
   MemoryObjectStore, NodeWalBundler, ObjectEpochWalStore, WorkspaceSequencer, type OutboxContext,
   type OutboxEmit, type OutboxHandler, type OutboxOptions } from "../src/index.ts";
 import { bunSqlite, entry, patch, schema } from "./phase3-helpers.ts";
@@ -54,18 +54,17 @@ test("emit-only commands acknowledge with no cursor, and conflicts and byte limi
   expect(upgraded.durableSeq).toBe(0);
 });
 
-test("lowering the cap still drains a legacy job without reusing its lease ordinal", async () => {
+test("lowering the cap still drains a stored job", async () => {
   const sql = bunSqlite();
   await local([], {}, sql).commitBatch(send("start", [emit("1", { payload: {} })]));
-  sql.exec("UPDATE sb_outbox SET json=json_set(json_remove(json,'$.leaseEpoch'),'$.attempts',7)");
-  expect(sql.exec<{ bytes: number }>("SELECT length(CAST(json AS BLOB)) + 2 AS bytes FROM sb_outbox").toArray()[0]!.bytes).toBe(371);
+  expect(sql.exec<{ bytes: number }>("SELECT length(CAST(json AS BLOB)) + 2 AS bytes FROM sb_outbox").toArray()[0]!.bytes).toBe(386);
   const { handler, contexts } = hold();
-  const reopened = local([handler], { maxOutboxSnapshotBytes: 440 }, sql);
+  const reopened = local([handler], { maxOutboxSnapshotBytes: 455 }, sql);
   await reopened.ensureInitialized();
   expect((await reopened.commitBatch(send("more", [emit("2")]))).rejected[0]?.reason).toBe("outbox_snapshot_too_large");
   await reopened.outboxRunner.wake();
   await contexts[0]!.ack();
-  expect(await list(reopened)).toMatchObject([{ id: "1", status: "done", leaseEpoch: 8, attempts: 0 }]);
+  expect(await list(reopened)).toMatchObject([{ id: "1", status: "done", leaseEpoch: 1, attempts: 0 }]);
   expect(reopened.outboxRunner.nextWakeAt()).toBeUndefined();
 });
 
@@ -378,19 +377,4 @@ test("an interrupted private snapshot and a displaced upload never cover a newer
   resume.resolve();
   await expect(old).rejects.toThrow();
   expect((await list(owner(3)))[0]?.status).toBe("done");
-});
-
-// Frozen read gates from the v3 host (b4b6df3). A new writer must never satisfy either legacy gate.
-test("v3 manifest reader rejects the new owner's published root", async () => {
-  const store = new MemoryObjectStore();
-  const seq = new WorkspaceSequencer({ ...base, ownerEpoch: 1, objectStore: store, walStore: new ObjectEpochWalStore(store, "workspaces/ws") });
-  await seq.commitBatch(send("a", [emit("1")]));
-  await seq.flushL0ToR2();
-  const root = await store.get("workspaces/ws/manifest.json");
-  expect(JSON.parse(await root!.text()).formatVersion).toBe(4);
-});
-test("v3 WAL reader rejects a v4 private envelope before interpreting its empty event list", () => {
-  const bytes = encodeWalBatch({ epoch: 1, batchId: "b", batchNum: 1, formatVersion: 4, commitPosition: 1, firstSeq: 0, lastSeq: 0, events: [] });
-  const parsed = JSON.parse(new TextDecoder().decode(bytes));
-  expect(parsed.v === 1 && !!parsed.batch).toBe(false);
 });

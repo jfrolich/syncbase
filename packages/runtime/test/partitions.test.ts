@@ -6,6 +6,7 @@ import {
   type PartitionResolver,
   type PendingMutation,
   type StoreReject,
+  type SyncbaseHostOptions,
   SyncedStore,
   buildSchemaDescriptor,
   createInProcessHost,
@@ -79,11 +80,12 @@ async function workspace(resolver: PartitionResolver) {
     emit(await server.commitBatch({ userId: "u", syncGroups: groups, mutations }));
   };
   const opfs = memoryOpfs();
-  const open = (partitions: PartitionResolver | null = resolver) => {
+  const open = (commands = [vote], opts: Partial<SyncbaseHostOptions> = {}) => {
     const rejects: StoreReject[] = [];
-    const host = createInProcessHost({ models: [Task, Card], wasm: hostWasm, transport, commands: [vote], dbName: "split",
-      ...(partitions && { partitions }), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 } });
-    const store = new SyncedStore({ models: [Task, Card], host, syncGroups: groups, onReject: r => void rejects.push(r) });
+    const host = createInProcessHost({ models: [Task, Card], wasm: hostWasm, transport, commands, dbName: "split",
+      partitions: resolver, ...opts, opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 } });
+    const store = new SyncedStore({ models: [Task, Card], host, syncGroups: groups, onReject: r => void rejects.push(r),
+      ...(opts.schemaVersion && { schemaVersion: opts.schemaVersion }) });
     return { store, host: host.host, rejects,
       async settled() { await host.settled(); await store.settled(); await host.settled(); },
       close() { store.dispose(); host.host.dispose(); } };
@@ -284,7 +286,7 @@ test("an edit moves a row with a clashing ID into a loaded list", async () => {
   }
 });
 
-test("writes saved before partitions were named get one on upgrade, or are reported", async () => {
+test("saved writes keep their partition, and one the host refuses is reported once and never sent", async () => {
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
     const ws = await workspace(byTeam);
@@ -297,62 +299,43 @@ test("writes saved before partitions were named get one on upgrade, or are repor
     const held = await before.store.load(Task, "held");
     held!.title = "offline";
     await held!.save();
-    await before.store.create(Task, { title: "made offline", teamId: "a" }, { id: "made", syncGroups: ["team:a"] }).save();
     await before.store.runCommand(vote, "far", 1, { partition: "team:b" });
     await before.settled();
     before.close();
     const file = [...ws.opfs.files.keys()].find(k => k.endsWith("pending.sbw1"))!;
-    const saved = decodeWire<PendingMutation[]>(ws.opfs.files.get(file)!);
-    expect(saved.map(m => m.op.partition)).toEqual(["team:b", "team:a", "team:b"]);
-    const unnamed = saved.map(({ op: { partition: _, ...op }, ...m }) => ({ ...m, op }));
-    const dropped = [{ op: { op: "command", id: "far" }, error: expect.stringContaining("partition_required") }];
+    const saved = () => [file, `${file}.bak`].map(name => decodeWire<PendingMutation[]>(ws.opfs.files.get(name)!).map(m => [m.op.id, m.op.partition]));
+    expect(saved()[0]).toEqual([["held", "team:b"], ["far", "team:b"]]);
 
-    // The writes that stay are saved with the partition they got, and so is their backup.
-    ws.opfs.files.set(file, encodeWire(unnamed));
-    ws.opfs.files.set(`${file}.bak`, encodeWire(unnamed));
-    const offline = ws.open();
-    await offline.store.connect();
-    expect(offline.store.hostSyncStatus?.droppedWrites).toMatchObject(dropped);
-    for (const name of [file, `${file}.bak`]) {
-      expect(decodeWire<PendingMutation[]>(ws.opfs.files.get(name)!).map(m => [m.op.id, m.op.partition])).toEqual([["held", "team:b"], ["made", "team:a"]]);
-    }
-    await offline.settled();
-    offline.close();
+    // A build without the command cannot run it again.
+    const without = ws.open([]);
+    await without.store.connect();
+    expect(without.store.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { op: "command", id: "far" }, error: expect.stringContaining("vote") }]);
+    expect(saved()).toEqual([[["held", "team:b"]], [["held", "team:b"]]]);
+    await without.settled();
+    without.close();
+
+    // Once reported it stays gone, also when a later build has the command and its row.
+    await ws.write("team:b", task("far", "b", "far"));
     ws.setOnline(true);
     const after = ws.open();
     await after.store.connect();
     await after.settled();
     expect(await ws.stored("team:b", "held")).toMatchObject({ title: "offline" });
-    expect(await ws.stored("team:a", "made")).toMatchObject({ title: "made offline" });
+    expect(await ws.stored("team:b", "far")).toMatchObject({ votes: 0 });
+    expect(after.store.hostSyncStatus?.droppedWrites).toBeUndefined();
     expect(after.store.pendingCount).toBe(0);
     after.close();
 
-    // The only saved write is dropped: once reported, it stays gone, also when a later session has its row.
-    ws.opfs.files.set(file, encodeWire(unnamed.slice(2)));
-    const first = ws.open();
-    await first.store.connect();
-    expect(first.store.hostSyncStatus?.droppedWrites).toMatchObject(dropped);
-    await ws.write("team:b", task("far", "b", "far"));
-    await first.settled();
-    await first.host.opfsHost!.flushL0();
-    first.close();
-    const second = ws.open();
-    await second.store.connect();
-    await second.settled();
-    expect((await second.store.load(Task, "far"))?.votes).toBe(0);
-    expect(second.store.hostSyncStatus?.droppedWrites).toBeUndefined();
-    second.close();
-
-    // A client that names none (an older build) gets the reason for each write.
-    const old = ws.open(null);
-    await old.store.connect();
-    const x = await old.store.load(Task, "held");
+    // A host that was not given `partitions` gets the reason for each write.
+    const unset = ws.open([vote], { partitions: undefined });
+    await unset.store.connect();
+    const x = await unset.store.load(Task, "held");
     x!.title = "no";
     await x!.save().catch(() => {});
-    await old.settled();
-    expect(old.rejects).toMatchObject([{ error: "partition_required: a write to 'Task' must name its partition" }]);
-    expect(old.store.get(Task, "held")?.title).toBe("offline");
-    old.close();
+    await unset.settled();
+    expect(unset.rejects).toMatchObject([{ error: "partition_required: a write to 'Task' must name its partition" }]);
+    expect(unset.store.get(Task, "held")?.title).toBe("offline");
+    unset.close();
   } finally {
     warn.mockRestore();
   }
