@@ -151,6 +151,39 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
                 w.write_str(&k);
             }
         }
+        8 => w.write_raw(&syncbase_core::wire::encode_wire(
+            &syncbase_core::wire::decode_wire(data).ok()?,
+        )),
+        9 => {
+            let codec = r.read_str().ok()?;
+            let mut updates = Vec::new();
+            for _ in 0..r.read_u8().ok()? {
+                updates.push(r.read_bytes().ok()?);
+            }
+            w.write_raw(&syncbase_core::crdt::merge_builtin_crdt(&codec, &updates).ok()?);
+        }
+        10 => {
+            let a = r.read_str().ok()?;
+            let b = r.read_str().ok()?;
+            let keys = syncbase_core::crdt::fractional_keys_between(
+                (!a.is_empty()).then_some(&a),
+                (!b.is_empty()).then_some(&b),
+                r.read_u8().ok()? as usize,
+            )
+            .ok()?;
+            for key in keys {
+                w.write_str(&key);
+            }
+        }
+        11 => {
+            let mut buf = [0; 4];
+            for c in std::str::from_utf8(data).ok()?.chars() {
+                w.write_u8(
+                    (syncbase_core::crdt::js_str_cmp(c.encode_utf8(&mut buf), "\u{e000}") as i8 + 1)
+                        as u8,
+                );
+            }
+        }
         _ => return None,
     }
     Some(w.into_bytes())

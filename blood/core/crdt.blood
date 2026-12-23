@@ -1,0 +1,176 @@
+namespace syncbase.core
+
+// UTF-8 preserves scalar order; UTF-16 moves the supplementary planes
+// immediately before U+E000..FFFF. Only the first unequal byte matters.
+pub fn js_str_cmp(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        if x >= 0xf0 && (y == 0xee || y == 0xef) { return .Less }
+        if y >= 0xf0 && (x == 0xee || x == 0xef) { return .Greater }
+        return x.cmp(y)
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn array_index(s: str) -> u64 {
+    if s.is_empty() || s.len() > 10 || (s.len() > 1 && s.byte(0) == '0') { return std.u64.MAX }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return std.u64.MAX }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if n < 0xffffffff { n } else { std.u64.MAX }
+}
+
+// Maintain JS enumeration order on insertion, including numeric keys.
+pub struct JsObject<T> { entries: Vec<(str, T)> = [] }
+pub fn JsObject.get<T>(m: JsObject<T>, key: str) -> Option<view T> {
+    for i in 0..m.entries.len() { if m.entries[i].0 == key { return .Some(m.entries[i].1) } }
+    .None
+}
+pub fn JsObject.insert<T>(mut m: JsObject<T>, key: str, move v: T) fails { Error } {
+    let n = array_index(key)
+    for i in 0..m.entries.len() {
+        if m.entries[i].0 == key { m.entries[i].1 = move v; return }
+        if n != std.u64.MAX && n < array_index(m.entries[i].0) {
+            m.entries.insert(i, (key.clone(), move v)) catch { NotFound { .. } => fail .Corrupt }
+            return
+        }
+    }
+    m.entries.push((key.clone(), move v))
+}
+priv fn count(m: JsObject<f64>, k: str) -> f64 {
+    if m.get(k) is .Some(n) { return n.to_owned() }
+    0.0
+}
+priv fn field_object(v: WireValue, name: str) -> view Vec<(str, WireValue)> fails { Error } {
+    let .Some(f) = v.get(name) else { fail .Corrupt }
+    let .Some(o) = f.as_object() else { fail .Corrupt }
+    o
+}
+priv fn merge_max(mut m: JsObject<f64>, state: WireValue, name: str) fails { Error } {
+    let o = field_object(state, name)?
+    for pair in o[..] {
+        let .Some(n) = pair.1.as_f64() else { fail .Corrupt }
+        if n > count(m, pair.0) { m.insert(pair.0, n)? }
+    }
+}
+priv fn encode_counts(m: JsObject<f64>) -> WireValue {
+    let out: Vec<(str, WireValue)> = []
+    for pair in m.entries { out.push((pair.0.clone(), WireValue.number(pair.1))) }
+    .Object(move out)
+}
+pub struct PnCounter { p: JsObject<f64> = JsObject<f64> {}, n: JsObject<f64> = JsObject<f64> {} }
+pub fn PnCounter.value(c: PnCounter) -> f64 {
+    let p = 0.0
+    let n = 0.0
+    for pair in c.p.entries { p += pair.1 }
+    for pair in c.n.entries { n += pair.1 }
+    p - n
+}
+pub fn PnCounter.increment(mut c: PnCounter, id: str, by: f64) fails { Error } {
+    if by < 0.0 { c.decrement(id, -by)?; return }
+    let n = count(c.p, id) + by
+    c.p.insert(id, n)?
+}
+pub fn PnCounter.decrement(mut c: PnCounter, id: str, by: f64) fails { Error } {
+    if by < 0.0 { c.increment(id, -by)?; return }
+    let n = count(c.n, id) + by
+    c.n.insert(id, n)?
+}
+pub fn PnCounter.merge_state(mut c: PnCounter, state: WireValue) fails { Error } {
+    merge_max(mut c.p, state, "p")?
+    merge_max(mut c.n, state, "n")?
+}
+pub fn PnCounter.to_state(c: PnCounter) -> WireValue {
+    .Object([("p", encode_counts(c.p)), ("n", encode_counts(c.n))])
+}
+
+pub struct LwwSet { adds: JsObject<f64> = JsObject<f64> {}, removes: JsObject<f64> = JsObject<f64> {} }
+pub fn LwwSet.values(s: LwwSet) -> Vec<str> {
+    let ids: Vec<str> = []
+    for pair in s.adds.entries { if pair.1 >= count(s.removes, pair.0) { ids.push(pair.0.clone()) } }
+    ids.sort_by { a, b => js_str_cmp(a, b) }
+    ids
+}
+pub fn LwwSet.has(s: LwwSet, id: str) -> bool {
+    let ts = count(s.adds, id)
+    ts != 0.0 && ts >= count(s.removes, id)
+}
+priv fn max_ts(a: f64, b: f64) -> f64 { if b.is_nan() || a > b { a } else { b } }
+priv fn LwwSet.next_ts(s: LwwSet, id: str, ts: f64) -> f64 {
+    max_ts(max_ts(ts, count(s.adds, id) + 1.0), count(s.removes, id) + 1.0)
+}
+pub fn LwwSet.add(mut s: LwwSet, id: str, ts: f64) fails { Error } {
+    let n = s.next_ts(id, ts)
+    s.adds.insert(id, n)?
+}
+pub fn LwwSet.remove(mut s: LwwSet, id: str, ts: f64) fails { Error } {
+    let n = s.next_ts(id, ts)
+    s.removes.insert(id, n)?
+}
+pub fn LwwSet.merge_state(mut s: LwwSet, state: WireValue) fails { Error } {
+    merge_max(mut s.adds, state, "adds")?
+    merge_max(mut s.removes, state, "removes")?
+}
+pub fn LwwSet.to_state(s: LwwSet) -> WireValue {
+    .Object([("adds", encode_counts(s.adds)), ("removes", encode_counts(s.removes))])
+}
+
+pub struct OrderPosition { key: str, ts: f64 }
+pub struct FractionalOrder { positions: JsObject<OrderPosition> = JsObject<OrderPosition> {} }
+pub fn FractionalOrder.ordered_ids(s: FractionalOrder) -> Vec<str> {
+    let items = s.positions.entries.clone()
+    items.sort_by { a, b =>
+        let cmp = js_str_cmp(a.1.key, b.1.key)
+        if cmp == .Equal { js_str_cmp(a.0, b.0) } else { cmp }
+    }
+    let ids: Vec<str> = []
+    for pair in move items { ids.push(move pair.0) }
+    ids
+}
+pub fn FractionalOrder.key_of(s: FractionalOrder, id: str) -> Option<str> {
+    if s.positions.get(id) is .Some(p) { return .Some(p.key.clone()) }
+    .None
+}
+pub fn FractionalOrder.merge_state(mut s: FractionalOrder, state: WireValue) fails { Error } {
+    let entries = field_object(state, "positions")?
+    for pair in entries[..] {
+        let .Some(k) = pair.1.get("key") else { fail .Corrupt }
+        let .Some(key) = k.as_str() else { fail .Corrupt }
+        let .Some(t) = pair.1.get("ts") else { fail .Corrupt }
+        let .Some(ts) = t.as_f64() else { fail .Corrupt }
+        if s.positions.get(pair.0) is .Some(p) {
+            if !(ts > p.ts || (ts == p.ts && js_str_cmp(key, p.key) == .Greater)) { continue }
+        }
+        s.positions.insert(pair.0, OrderPosition { key: key.to_owned(), ts })?
+    }
+}
+pub fn FractionalOrder.to_state(s: FractionalOrder) -> WireValue {
+    let positions: Vec<(str, WireValue)> = []
+    for pair in s.positions.entries {
+        let v: WireValue = .Object([("key", .String(pair.1.key.clone())), ("ts", WireValue.number(pair.1.ts))])
+        positions.push((pair.0.clone(), move v))
+    }
+    .Object([("positions", .Object(move positions))])
+}
+pub fn merge_builtin_crdt(codec: str, updates: [Vec<u8>]) -> Vec<u8> fails { Error } {
+    let counter = PnCounter {}
+    let set = LwwSet {}
+    let order = FractionalOrder {}
+    for bytes in updates {
+        if bytes.is_empty() { continue }
+        let state = decode_wire(bytes)?
+        if codec == "pn_counter" { counter.merge_state(state)? }
+        else if codec == "lww_set" { set.merge_state(state)? }
+        else if codec == "fractional_order" { order.merge_state(state)? }
+        else { fail .Corrupt }
+    }
+    if codec == "pn_counter" { return encode_wire(counter.to_state()) }
+    if codec == "lww_set" { return encode_wire(set.to_state()) }
+    if codec == "fractional_order" { return encode_wire(order.to_state()) }
+    fail .Corrupt
+}

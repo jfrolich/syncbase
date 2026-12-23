@@ -1,0 +1,117 @@
+namespace syncbase.core
+
+pub enum WireValue {
+    Null, Undefined, Bool(bool), Int(i32), Float(f64), String(str), Bytes(Vec<u8>),
+    Array(Vec<WireValue>), Object(Vec<(str, WireValue)>)
+}
+
+pub fn WireValue.number(n: f64) -> WireValue {
+    if n >= -2147483648.0 && n <= 2147483647.0 && n.to_i32().to_f64() == n { return .Int(n.to_i32()) }
+    .Float(n)
+}
+pub fn WireValue.as_f64(v: WireValue) -> Option<f64> {
+    match v { .Int(i) => .Some(i.to_f64()), .Float(f) => .Some(f), _ => .None }
+}
+pub fn WireValue.as_str(v: WireValue) -> Option<view str> {
+    if v is .String(s) { return .Some(s) }
+    .None
+}
+pub fn WireValue.as_object(v: WireValue) -> Option<view Vec<(str, WireValue)>> {
+    if v is .Object(o) { return .Some(o) }
+    .None
+}
+pub fn WireValue.get(v: WireValue, key: str) -> Option<view WireValue> {
+    let .Some(o) = v.as_object() else { return .None }
+    let i = o.len()
+    while i > 0 { i -= 1; if o[i].0 == key { return .Some(o[i].1) } }
+    .None
+}
+
+priv fn wire_blob(mut w: std.bytes.Bytes, b: [u8]) {
+    write_varint(mut w, b.len())
+    w.push_bytes(b)
+}
+priv fn write_wire(mut w: std.bytes.Bytes, v: WireValue) {
+    match v {
+        .Null => w.push_byte(0)
+        .Undefined => w.push_byte(1)
+        .Bool(b) => w.push_byte(if b { 3 } else { 2 })
+        .Int(i) => { w.push_byte(4); w.push_u32_le(i.to_u32()) }
+        .Float(x) => { w.push_byte(5); w.push_u64_le(x.to_bits()) }
+        .String(s) => { w.push_byte(6); wire_blob(mut w, s) }
+        .Bytes(b) => { w.push_byte(7); wire_blob(mut w, b) }
+        .Array(items) => {
+            w.push_byte(8)
+            write_varint(mut w, items.len())
+            for item in items { write_wire(mut w, item) }
+        }
+        .Object(items) => {
+            w.push_byte(9)
+            let n = items.len()
+            for pair in items { if pair.1 is .Undefined { n -= 1 } }
+            write_varint(mut w, n)
+            for pair in items {
+                if pair.1 is .Undefined { continue }
+                wire_blob(mut w, pair.0)
+                write_wire(mut w, pair.1)
+            }
+        }
+    }
+}
+pub fn encode_wire(v: WireValue) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"SBW\x01")
+    write_wire(mut w, v)
+    w.into_vec()
+}
+pub fn is_syncbase_binary(data: [u8]) -> bool {
+    data.len() >= 4 && std.bytes.cmp(data[..4], b"SBW\x01") == .Equal
+}
+
+// SBW1 accepts a sixth terminating byte and discards bits above bit 31.
+priv fn Input.wire_size(mut r: Input) -> u64 fails { Error } {
+    let n: u64 = 0
+    for i in 0..6 {
+        let b = r.byte()?
+        n |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return n & 0xffffffff }
+    }
+    fail .Corrupt
+}
+priv fn Input.wire_text(mut r: Input) -> str fails { Error } {
+    let n = r.wire_size()?
+    std.text.from_utf8_lossy(r.take(n)?)
+}
+priv fn Input.read_wire(mut r: Input, depth: u64) -> WireValue fails { Error } {
+    if depth > 512 { fail .Corrupt }
+    match r.byte()? {
+        0 => .Null
+        1 => .Undefined
+        2 => .Bool(false)
+        3 => .Bool(true)
+        4 => .Int(r.word()?.to_i32())
+        5 => .Float(std.f64.from_bits(r.long()?))
+        6 => .String(r.wire_text()?)
+        7 => { let n = r.wire_size()?; .Bytes(copy_bytes(r.take(n)?)) }
+        8 => {
+            let items: Vec<WireValue> = []
+            let n = r.wire_size()?
+            if n > r.data.len() - r.pos { fail .Eof }
+            for _ in 0..n { items.push(r.read_wire(depth + 1)?) }
+            .Array(move items)
+        }
+        9 => {
+            let items: Vec<(str, WireValue)> = []
+            let n = r.wire_size()?
+            if n > (r.data.len() - r.pos) / 2 { fail .Eof }
+            for _ in 0..n { items.push((r.wire_text()?, r.read_wire(depth + 1)?)) }
+            .Object(move items)
+        }
+        _ => fail .InvalidTag
+    }
+}
+pub fn decode_wire(data: [u8]) -> WireValue fails { Error } {
+    if !is_syncbase_binary(data) { fail .Corrupt }
+    let r = Input { data, pos: 4 }
+    r.read_wire(0)?
+}

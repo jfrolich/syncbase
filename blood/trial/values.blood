@@ -75,6 +75,31 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
             let keys = schema.extract_index_keys_for("m", row, name)?
             for k in keys { syncbase.core.write_blob(mut w, k) }
         }
+        8 => w.push_bytes(syncbase.core.encode_wire(syncbase.core.decode_wire(data)?))
+        9 => {
+            let codec = r.text()?
+            let n = r.byte()?.to_u64()
+            let updates: Vec<Vec<u8>> = []
+            for _ in 0..n { updates.push(r.blob()?.to_vec()) }
+            w.push_bytes(syncbase.core.merge_builtin_crdt(codec, updates)?)
+        }
+        10 => {
+            let a = r.text()?
+            let b = r.text()?
+            let prev: Option<str> = if a.is_empty() { .None } else { .Some(move a) }
+            let next: Option<str> = if b.is_empty() { .None } else { .Some(move b) }
+            let keys = syncbase.core.fractional_keys_between(prev, next, r.byte()?.to_u64())?
+            for key in keys { syncbase.core.write_blob(mut w, key) }
+        }
+        11 => {
+            let s = syncbase.core.utf8(data)?
+            let i: u64 = 0
+            while i < s.len() {
+                let end = i + std.text.scalar_len(s.byte(i))
+                w.push_byte(match syncbase.core.js_str_cmp(s[i..end], "") { .Less => 0, .Equal => 1, .Greater => 2 })
+                i = end
+            }
+        }
         _ => fail .InvalidTag
     }
 }

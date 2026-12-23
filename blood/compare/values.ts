@@ -3,7 +3,7 @@ import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W 
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
-const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes"];
+const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16"];
 const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
@@ -36,7 +36,34 @@ for (let cp = 0; cp < 0x110000; cp += 4096) {
   let s = "";
   for (let i = cp; i < cp + 4096; i++) if (i < 0xd800 || i >= 0xe000) s += String.fromCodePoint(i);
   check(5, utf8(s));
+  check(11, utf8(s));
 }
+// Small SBW1 fixtures: counts fit in one byte; include raw invalid encodings separately.
+function wire(v: unknown) {
+  const w = new W().raw(utf8("SBW\x01"));
+  const str = (s: string) => { const b = utf8(s); if (b.length >= 128) throw Error("long fixture"); w.u8(b.length).raw(b); };
+  function write(x: unknown) {
+    if (x === null) w.u8(0);
+    else if (x === undefined) w.u8(1);
+    else if (typeof x === "boolean") w.u8(x ? 3 : 2);
+    else if (typeof x === "number") {
+      if (x === (x | 0)) w.u8(4).u32(x);
+      else w.u8(5).num(8,(d,a)=>d.setFloat64(a,x,true));
+    } else if (typeof x === "string") { w.u8(6); str(x); }
+    else if (x instanceof Uint8Array) w.u8(7).u8(x.length).raw(x);
+    else if (Array.isArray(x)) { w.u8(8).u8(x.length); x.forEach(write); }
+    else { const entries = Object.entries(x as object); w.u8(9).u8(entries.length); for (const [k,y] of entries) { str(k); write(y); } }
+  }
+  write(v);
+  return w.done();
+}
+function logs(codec: string, states: Uint8Array[]) {
+  const w = new W().str(codec).u8(states.length);
+  for (const s of states) w.bytes(s);
+  return w.done();
+}
+for (const depth of [512,513]) check(8, utf8("SBW\x01"+"\x08\x01".repeat(depth)+"\x00"));
+const bounds = ["", "", "Zz", "a0", "a0V", "a0W", "a1", "az", "b00", "A"+"0".repeat(26)+"1", "z".repeat(27), "a00", "☃"];
 function indexed(text: string, n: Uint8Array, name: string) {
   return new W().str(name).u64(1).u8(0).u64(1).u64(1).u32(0).u32(3)
     .str("body").u64(1).u8(0).u8(4).str("hello").str("n").u64(1).u8(0).raw(n)
@@ -75,5 +102,20 @@ for (seed = 1; seed <= seeds; seed++) {
   check(6, new W().str(text).str(r.pick([text, r.pick(words), "Σ ", "lower lower"])).u8(r.int(2)).done());
   const name = r.pick(["__ordx:both", "__ord:n", "__ft:title", "eq", "missing"]);
   check(7, seed % 3 ? indexed(seed % 101 ? text : "😀".repeat(1024), new W().u8(r.pick([2,3])).raw(bits).done(), name) : new W().str(name).raw(a).done());
+  const raw = wire({a:[null,true,false,undefined,x,bits,text],b:undefined});
+  check(8,raw);
+  raw[4+r.int(raw.length-4)]! ^= 255;
+  check(8,raw);
+  const codec = r.pick(["pn_counter", "lww_set", "fractional_order"]);
+  const id = r.pick(["9", "42", "01", "4294967295", ...words]);
+  const states = Array.from({length:3}, (_,i) => {
+    const left = { [id]: r.int(4), [r.pick(words)]: r.int(4) }, right = { [id]: r.int(4) };
+    return wire(codec === "pn_counter" ? {p:left,n:right} : codec === "lww_set" ? {adds:left,removes:right} :
+      {positions:{[id]:{key:i ? "😀" : "\ue000", ts:2},[r.pick(words)]:{key:r.pick(bounds),ts:r.int(3)}}});
+  });
+  check(9,logs(codec,states));
+  check(9,logs(codec,states.reverse()));
+  check(9,logs(codec,[states[0]!,raw]));
+  check(10,new W().str(r.pick(bounds)).str(r.pick(bounds)).u8(r.int(12)).done());
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
