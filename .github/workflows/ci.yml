@@ -134,6 +134,80 @@ jobs:
           gradle-version: "8.10.2"
       - run: chmod +x scripts/test-kotlin.sh && ./scripts/test-kotlin.sh
 
+  # The engine in Blood (`blood/`), which lives beside the Rust one. The jobs above and below test Rust.
+  blood:
+    name: Blood checks, module & TypeScript tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      - run: blood check
+        working-directory: blood
+      - run: blood lint
+        working-directory: blood
+      - run: blood test
+        working-directory: blood
+      - run: ./scripts/build-wasm-blood.sh
+      - name: The module starts, and has the API of packages/wasm
+        run: bun scripts/check-wasm-blood.ts packages/wasm-blood/pkg/syncbase_wasm_bg.wasm
+      - run: bun run test
+        env:
+          SYNCBASE_ENGINE: blood
+
+  blood-compare:
+    name: Blood against Rust on random work (engine, server, native library)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target/blood-compare/cargo
+            . -> target/blood-compare/cargo-unwind
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      - run: bun run test:blood engine yjs server ffi --seeds 100
+
+  blood-swift:
+    name: Native Swift SDK tests on Blood
+    runs-on: macos-15
+    env:
+      # Older Xcodes cannot link what Blood builds: Clang of 16.0 leaves `_inline-asm` undefined.
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - run: ./scripts/test-swift.sh
+        env:
+          SYNCBASE_FFI: blood
+
+  blood-kotlin:
+    name: Native Kotlin SDK tests on Blood
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - run: ./scripts/test-kotlin.sh
+        env:
+          SYNCBASE_FFI: blood
+
   live-s3-rustfs:
     name: Live S3 integration (RustFS)
     runs-on: ubuntu-latest
@@ -239,3 +313,30 @@ jobs:
         run: SB_SIM_SEEDS=100 bun test ./packages/runtime/test/epoch-wal.fuzz.ts
       - name: Rust single-owner fencing soak (2000 seeds x 400 steps, release)
         run: FENCING_SIM_SEEDS=2000 FENCING_SIM_STEPS=400 cargo test --release -p syncbase-core --test single_owner_fencing randomized -- --ignored
+
+  nightly-blood:
+    name: Blood soak & fuzz suites
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target/blood-compare/cargo
+            . -> target/blood-compare/cargo-unwind
+      - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
+      - run: ./scripts/build-wasm-blood.sh
+      - name: TS property, fuzz & randomized simulation suites (*.fuzz.ts) on Blood
+        run: bun run test:fuzz:ts
+        env:
+          SYNCBASE_ENGINE: blood
+      - name: Blood against Rust, long
+        run: bun run test:blood engine yjs server ffi --seeds 5000
