@@ -15,6 +15,7 @@ import {
   field,
   model,
   opToRustJson,
+  subscriptionHash,
 } from "@syncbase/client";
 import { MemoryObjectStore, PartitionedEdgeSegmentReader, PartitionedWorkspaceSequencer, WorkspaceSequencer, objectStoreAsR2Bucket, syncGroupPartitionResolver } from "../src/index.ts";
 import { emittingTransport, hostWasm, memoryOpfs } from "./host-helpers.ts";
@@ -87,7 +88,9 @@ async function workspace(resolver: PartitionResolver) {
       async settled() { await host.settled(); await store.settled(); await host.settled(); },
       close() { store.dispose(); host.host.dispose(); } };
   };
-  return { server, open, received, opfs, setOnline: (v: boolean) => { online = v; },
+  return { server, emit, open,
+    partial: async (keyValue: string) => (await transport.fetchPartial({ model: "Card", indexName: "list", keyValue, syncGroups: groups })).rows,
+    received, opfs, setOnline: (v: boolean) => { online = v; },
     /** Another client's write. */
     async write(partition: string | null, ...ops: MutationOp[]) {
       const batch = await server.commitBatch(entry(uniqueTag("other"), partition ? ops.map(op => at(partition, op)) : ops, groups));
@@ -208,6 +211,48 @@ test("an edit goes to the row on screen, not the one the host has just switched 
   expect(await ws.stored("team:a", "x")).toMatchObject({ title: "from a" });
   expect(c.store.get(Task, "x")?.title).toBe("from a");
   c.close();
+});
+
+test("a row that takes the place of another partition's shows all of its fields", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const card = (team: string, more: object = {}): MutationOp =>
+      ({ op: "put", model: "Card", id: "x", fields: { title: `from ${team}`, list: "doing" }, syncGroups: [`team:${team}`], ...more });
+    const remove: MutationOp = { op: "delete", model: "Card", id: "x" };
+    const rename = card("b", { fields: { title: "back" } });
+    // The shown row is deleted or leaves the slice earlier, or is deleted in the page that brings the put.
+    // One that only left the slice still hides the other, as in a query on the server.
+    const cases: Array<[string, Array<[string | null, ...MutationOp[]]>, string[][]?]> = [
+      ["deleted", [["team:a", remove], ["team:b", rename]]],
+      ["left", [["team:a", { op: "patch", model: "Card", id: "x", fields: { list: "done" } }], ["team:b", rename]], []],
+      ["same page", [[null, at("team:a", remove), at("team:b", rename)]]],
+    ];
+    for (const [name, writes, shown = [["back", "doing"]]] of cases) {
+      const ws = await workspace(syncGroupPartitionResolver());
+      await ws.write("team:b", card("b"));
+      const c = ws.open();
+      await c.store.connect();
+      const doing = c.store.where(Card, "list", "doing");
+      await c.host.sync.loadPartial("tab", [{ model: "Card", indexName: "list", keyValue: "doing" }]);
+      await doing.load();
+      await ws.write("team:a", card("a"));
+      await c.settled();
+      expect(doing.items.map(r => r.title), name).toEqual(["from a"]);
+      for (const [pid, ...ops] of writes) {
+        await ws.server.commitBatch(entry(uniqueTag("other"), pid ? ops.map(op => at(pid, op)) : ops, groups));
+        // As the fan-out sends it: a row that leaves the slice is an eviction.
+        ws.emit(await ws.server.readDelta(0, groups, { partitionSeqs: c.store.partitionSeqs, subscriptions: [subscriptionHash("Card", "list", "doing")] }));
+        await c.settled();
+      }
+      expect(doing.items.map(r => [r.title, r.list]), name).toEqual(shown);
+      expect((await ws.partial("doing")).map(r => r.key.id), name).toEqual(shown.map(() => "x"));
+      expect(c.store.partitionSeqs, name).toEqual((await ws.server.getHeadSeq(groups)).partitionSeqs);
+      expect(c.store.hostSyncStatus?.error, name).toBeNull();
+      c.close();
+    }
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 test("an edit moves a row with a clashing ID into a loaded list", async () => {

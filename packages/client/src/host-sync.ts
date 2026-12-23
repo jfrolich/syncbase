@@ -1438,23 +1438,25 @@ export class HostSync {
     this.pushStatus();
   }
 
-  /** Fold the page's patches before writing anything. Only a missing row
-   * whose final indexed value enters a loaded slice needs a point read.
+  /** Fold the page's writes before writing anything. Two kinds of row need a point read:
+   * a missing one whose final indexed value enters a loaded slice, and one a put may show
+   * instead of another partition's row with its ID, as a put can name only some of the fields.
    * A row that is already gone stays incomplete, so hidden, until the log says how it left. */
   private async enteringRows(host: OpfsWorkerHost, b: ServerBatch, fresh: CommittedEvent[], signal?: AbortSignal): Promise<Uint8Array | undefined> {
     const transport = this._deps.transport();
-    if (!transport || !this._slices.size || !fresh.length) return;
+    if (!transport || !this._slices.size && !fresh.some(ev => ev.partitionId ?? b.partitionId)) return;
     const slices = this.slices().map(s => ({ s, matches: this.sliceFilter(host, s) }));
     const instant = new Set(this.instantModels(host));
-    const patches = new Map<string, { model: string; id: string; seq: number; pid?: string; fields: Record<string, unknown> } | null>();
+    const patches = new Map<string, { model: string; id: string; seq: number; pid?: string; put?: boolean; fields: Record<string, unknown> } | null>();
     const keyOf = ({ model, id }: RowKey, pid = "") => `${model}\0${id}\0${pid}`;
     const visit = (op: MutationOp, seq: number, pid?: string) => {
       if (op.op === "batch") return op.ops.forEach(child => visit(child, seq, pid));
       const { model, id } = op;
       const key = keyOf(op, pid);
-      if (op.op === "put" || op.op === "delete") patches.set(key, null);
-      if (op.op !== "patch" || instant.has(model) || patches.get(key) === null) return;
-      const patch = patches.get(key) ?? { model, id, seq, pid, fields: {} };
+      if (op.op === "put" || op.op === "delete") patches.set(key, op.op === "put" && pid !== undefined ? { model, id, seq, pid, put: true, fields: {} } : null);
+      const held = patches.get(key);
+      if (op.op !== "patch" || held === null || (instant.has(model) && !held)) return;
+      const patch = held ?? { model, id, seq, pid, fields: {} };
       patch.seq = seq;
       Object.assign(patch.fields, op.fields);
       patches.set(key, patch);
@@ -1466,10 +1468,11 @@ export class HostSync {
       if (patch && patch.seq <= (k.seq ?? Infinity)) patches.set(key, null);
     }
     const entering = [...patches.values()].flatMap(patch => {
-      if (!patch || !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) return [];
+      if (!patch || !patch.put && !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) return [];
       const raw = host.engine!.getRawConfirmed?.(patch.model, patch.id);
       const held = raw && decodeRow(raw);
       const foreign = held && patch.pid !== undefined && held.partition !== undefined && held.partition !== patch.pid;
+      if (patch.put) return foreign || host.idClashes.has(`${patch.model}\0${patch.id}`) ? [patch] : [];
       return held && !held.incomplete && !(foreign && isRowDeleted(held)) ? [] : [patch];
     });
     if (!entering.length) return;

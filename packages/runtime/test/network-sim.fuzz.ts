@@ -762,6 +762,8 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
   };
   link.transport.fetchBootstrap = async (allowed) =>
     new PartitionedEdgeSegmentReader(r2).readBootstrap("ws-part-sim", mine, allowed, await sharded.readHotRows(allowed));
+  link.transport.fetchPartial = (req) => new PartitionedEdgeSegmentReader(r2).readPartial({ ...req, workspaceId: "ws-part-sim",
+    partitionIds: mine, schema: simSchema, tail: (m, pids) => sharded.readTail(m, pids) });
   link.transport.fetchDelta = (after, allowed, opts) => sharded.readDelta(after, allowed, opts);
   // As the fan-out does: each batch says how far the source was before it, whatever the client got.
   const sent: PartitionCursorMap = {};
@@ -832,7 +834,8 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
                 partition: g,
                 model: "SimIssue",
                 id,
-                fields: { title: `v${mutId}`, teamId: g.replace("team:", ""), votes: mutId },
+                // A put of a row that is there may name some of its fields.
+                fields: { title: `v${mutId}`, teamId: g.replace("team:", ""), ...(clash && rng.chance(0.4) ? {} : { votes: mutId }) },
                 syncGroups: [g],
               },
             },
