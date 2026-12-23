@@ -539,6 +539,37 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertNil(client.row("CanvasNode", rid("a")))
     }
 
+    /// A row that goes keeps its pending edits until the server answers. A revoke drops and reports them.
+    @MainActor
+    func testPendingWritesOutliveTheirRowUntilTheServerAnswers() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me", syncGroups: ["board:main", "board:other"]))
+        func bootstrap(_ nodes: [[String: Any]], _ head: Int) async throws {
+            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": nodes, "headSeq": head] as [String: Any]), setHead: true)
+        }
+        try await bootstrap([serverNode("moved", y: 1, seq: 1), serverNode("absent", y: 1, seq: 1)], 1)
+        let edits = try ["moved", "absent"].map { try client.update("CanvasNode", id: rid($0), fields: ["y": .int(2)]) }
+        try client.applyBatch(["headSeq": 2, "events": [], "evictedKeys": [["model": "CanvasNode", "id": rid("moved"), "seq": 2] as [String: Any]]])
+        try await bootstrap([], 3)
+        XCTAssertNil(client.row("CanvasNode", rid("moved")))
+        XCTAssertNil(client.row("CanvasNode", rid("absent")))
+        XCTAssertEqual(try client.pendingMutations().map { $0["clientEventId"] as? String }, edits)
+        try client.applyBatch(["headSeq": 3, "events": [], "ackedClientEventIds": [edits[1]],
+            "rejected": [["clientEventId": edits[0], "reason": "forbidden"]]])
+        XCTAssertEqual(client.pendingCount, 0)
+        XCTAssertEqual(client.rejections.map(\.clientEventId), [edits[0]])
+
+        try await bootstrap([serverNode("revoked", y: 1, seq: 4)], 4)
+        let lost = try client.update("CanvasNode", id: rid("revoked"), fields: ["y": .int(2)])
+        try await client.openSocket(ScriptedSocket([#"{"type":"hello_ack","headSeq":4}"#, #"{"type":"revoke","removedGroups":["board:main"]}"#]))
+        for _ in 0 ..< 400 where client.rejections.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(client.rejections.map(\.clientEventId), [edits[0], lost])
+        XCTAssertEqual(client.pendingCount, 0)
+        client.disconnect()
+    }
+
     @MainActor
     func testWritesNameTheirPartition() async throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
