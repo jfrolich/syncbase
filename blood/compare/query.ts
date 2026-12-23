@@ -442,7 +442,7 @@ function views(r: Rng) {
     // Layers from below: a frozen and the active memtable, then overlays.
     const layers: { rows: Rows; w: W; n: number }[] = [], under = (k: string) => { for (let i = layers.length - 1; i >= 0; i--) { const x = layers[i]!.rows.get(k); if (x) return x; } return f.rows.get(k); };
     const only = r.next() < 0.01;
-    const layer = (n: number) => {
+    const layer = (n: number, over = false) => {
       const l = { rows: new Map() as Rows, w: new W(), n };
       layers.push(l);
       for (let i = 0; i < n; i++) {
@@ -451,12 +451,15 @@ function views(r: Rng) {
         if (c) { l.rows.delete(k); continue; }
         const x = f.change(under(k), next());
         if (under(k) && !under(k)!.incomplete) x.incomplete = false;
+        // An overlay takes the place of what is below, also where it lacks a field.
+        const has = Object.keys(x.fields);
+        if (over && under(k) && has.length && r.next() < 0.3) { delete x.fields[r.pick(has)]; tally("overlay rows without a field"); }
         putRow(l.w, x);
         l.rows.set(k, x);
       }
       return l;
     };
-    const frozen = r.next() < 0.5 ? layer(r.int(12)) : null, active = layer(r.pick([0, 3, big ? 300 : 15])), overlays = Array.from({ length: r.pick([0, 0, 1, 2]) }, () => layer(1 + r.int(8)));
+    const frozen = r.next() < 0.5 ? layer(r.int(12)) : null, active = layer(r.pick([0, 3, big ? 300 : 15])), overlays = Array.from({ length: r.pick([0, 0, 1, 2]) }, () => layer(1 + r.int(8), true));
     const put = (l: { w: W; n: number }, off = false) => w.u8(Number(off)).u32(l.n).raw(l.w.done());
     w.bytes(f.manifest()).u8(Number(!!frozen));
     if (frozen) put(frozen);
@@ -611,6 +614,13 @@ function partitions(r: Rng) {
       }
     };
     for (let k = r.int(4); k > 0; k--) step();
+    // A row comes that names the flushed document of another one, and leaves again: the document stays hidden.
+    const doc = /"flushedDocId":(\d+)/.exec(Buffer.from(tailJson(f, [...tail])).toString())?.[1];
+    if (doc && r.next() < 0.5) {
+      const twin = Buffer.from(tailJson(f, [["M/twin", f.change(undefined, next())]])).toString().replace(',"flushedDocId":null', "");
+      steps.push({ json: Buffer.from(twin.replace(/\}\]$/, `,"flushedDocId":${doc}}]`)), removed: [] }, { json: Buffer.from("[]"), removed: ["M/twin"] });
+      tally("documents two held rows name");
+    }
     stores.push(f); held.push(tail); tails.push(steps);
   }
   const now = () => stores.map((f, i) => new Map([...f.rows, ...held[i]!])), before = now();
