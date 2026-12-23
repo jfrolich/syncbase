@@ -271,6 +271,12 @@ function surrogateEdits() {
     rust.call(replica, Op.Apply, base);
     const args = op === Op.Format ? json(["[0]",'{"bold":{}}']) : op === Op.XmlInsert ? json(["[0]","x"]) : op === Op.XmlDelete ? json([0]) : enc.encode("x");
     const u = blood.call(b, op, args, index, len);
+    const rounded = rust.open(11);
+    rust.call(rounded, xml ? Op.Replace : Op.Set, initial);
+    // Check the wire clocks against a scalar-aligned yrs operation before
+    // giving that update to a peer (yrs can panic on a half-clock).
+    same("rounded update", u, rust.call(rounded, op, args, index === 2 ? 3 : index, index === 1 ? 2 : len));
+    rust.close(rounded);
     rust.call(replica, Op.Apply, u);
     const read = xml ? Op.Xml : Op.Text;
     same("surrogate replay", blood.call(b, read), rust.call(replica, read));
@@ -531,6 +537,17 @@ function benchRandom(n: number) {
     positions.push(p); t.insert(p, "x");
   }
   const batch = frame(updates), x = enc.encode("x");
+  // Reuse the same split runs as an XmlText. The first block names the
+  // parent; all subsequent blocks inherit it through their origins.
+  const container = new Y.Doc(); container.clientID = 8;
+  container.getXmlFragment("xml").push([new Y.XmlText()]);
+  const parent = Y.encodeStateAsUpdate(container);
+  container.destroy();
+  const root = Buffer.from(full).indexOf(Buffer.from([4,1,4,...enc.encode("body")]));
+  if (root < 0) throw Error("missing text root");
+  const xmlFull = Buffer.concat([Uint8Array.of(2), parent.slice(1,-1), full.slice(1,root+1), Uint8Array.of(0,8,0), full.slice(root+7)]);
+  const path = json([0]), marks = json(["[0]",'{"bold":{}}']);
+  const points = positions.slice(400,432).map(i => i % (base.length - 32));
   console.log(`inserts=${n} blocks=${blocks} bytes=${full.length}`);
   const results = [rust, blood].map(impl => {
     const samples: number[][] = [];
@@ -553,15 +570,29 @@ function benchRandom(n: number) {
       const inserted = performance.now();
       impl.call(h, Op.Merge, batch);
       const merged = performance.now();
+      for (const i of points) impl.call(h, Op.Delete, empty, i, 1);
+      const deleted = performance.now();
       const value = dec.decode(impl.call(h, Op.Text));
       impl.close(h);
-      if (k) samples.push([loaded-start, encoded-loaded, (applied-remote)*5, (inserted-applied)*5, merged-inserted]);
-      if (k === 3) return {value, times: samples[0]!.map((_, j) => samples.map(s => s[j]!).sort((a,b) => a-b)[1]!)};
+      const rich = impl.open(1);
+      impl.call(rich, Op.Apply, xmlFull);
+      const startXml = performance.now();
+      const cursors = points.map(i => impl.call(rich, Op.Relative, path, i));
+      const positioned = performance.now();
+      const formats = points.map(i => impl.call(rich, Op.Format, marks, i, 1));
+      const formatted = performance.now();
+      impl.close(rich);
+      const us = 1000 / points.length;
+      if (k) samples.push([loaded-start, encoded-loaded, (applied-remote)*5, (inserted-applied)*5, merged-inserted,
+        (deleted-merged)*us, (positioned-startXml)*us, (formatted-positioned)*us]);
+      if (k === 3) return {value, cursors, formats, times: samples[0]!.map((_, j) => samples.map(s => s[j]!).sort((a,b) => a-b)[1]!)};
     }
     throw Error("no samples");
   });
   same("random edits", results[0]!.value, results[1]!.value);
-  for (const [i, name] of ["load ms", "encode ms", "remote us", "local us", "merge ms"].entries()) {
+  same("random positions", frame(results[0]!.cursors), frame(results[1]!.cursors));
+  same("random formatting", frame(results[0]!.formats), frame(results[1]!.formats));
+  for (const [i, name] of ["load ms", "encode ms", "remote us", "local us", "merge ms", "delete us", "position us", "format us"].entries()) {
     const [r, b] = results.map(x => x.times[i]!) as [number,number];
     console.log(`${n} ${name} yrs=${r.toFixed(3)} Blood=${b.toFixed(3)} ratio=${(b/r).toFixed(2)}`);
   }

@@ -26,6 +26,7 @@ pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
     fail .Invalid
 }
 
+@inline(always)
 priv fn put(mut w: std.bytes.Bytes, n: u64) {
     let x = n
     while x >= 128 {
@@ -121,6 +122,7 @@ pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
 
 pub fn Id.present(id: Id) -> bool { id.client < 4_294_967_296 }
 pub fn Reader.id(mut r: Reader) -> Id fails { Error } { Id { client: r.num()?, clock: r.num()? } }
+@inline(always)
 pub fn Id.write(id: Id, mut w: std.bytes.Bytes) { put(mut w, id.client); put(mut w, id.clock) }
 
 pub struct Block {
