@@ -18,9 +18,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ENGINE_WASM, bloodEngine, onBlood } from "../../../scripts/blood-engine.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
-const WASM_BG_PATH = resolve(REPO_ROOT, "packages/wasm/pkg/syncbase_wasm_bg.wasm");
 const HAS_AGENT_BROWSER = Bun.which("agent-browser") !== null;
 
 const WORKER_ENTRY_SOURCE = `
@@ -323,6 +323,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
           entrypoints: [tmpWorkerPath],
           target: "browser",
           format: "esm",
+          plugins: onBlood ? [bloodEngine] : [],
         });
         if (!built.success) {
           throw new Error(`Worker bundle failed: ${built.logs.map((l) => l.message).join("\n")}`);
@@ -331,7 +332,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
-      const wasmBytes = readFileSync(WASM_BG_PATH);
+      const wasmBytes = readFileSync(ENGINE_WASM);
 
       const server = Bun.serve({
         port: 0,

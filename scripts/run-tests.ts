@@ -8,14 +8,17 @@
  *   affinity-grouped concurrent `bun test` workers so heavy runtimes (`react`,
  *   `tsrs`, cluster harnesses) are loaded once per group rather than duplicated
  *   across every worker.
+ * - `SYNCBASE_ENGINE=blood` runs either on the Blood engine.
  */
 
 import { Glob } from "bun";
 import os from "node:os";
+import { engineEnv } from "./blood-engine.ts";
 
 const extraArgs = process.argv.slice(2);
 if (extraArgs.length > 0) {
   const proc = Bun.spawn([process.execPath, "test", ...extraArgs], {
+    env: engineEnv(),
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
@@ -90,6 +93,7 @@ const results = await Promise.all(
   buckets.map(async (bucket) => {
     const t0 = performance.now();
     const proc = Bun.spawn([process.execPath, "test", ...bucket.files], {
+      env: engineEnv(),
       stdout: "pipe",
       stderr: "pipe",
     });

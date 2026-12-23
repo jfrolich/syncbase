@@ -1,0 +1,216 @@
+/// What the JS half of the binding (`packages/wasm-blood/binding.js`) does for the engine:
+/// it keeps the stored objects in the JS heap, runs the app's commands and tells the time.
+namespace syncbase.wasm
+
+extern service Js {
+    /// A part of the call's answer: 0 a string, 1 bytes, 2 the text to throw.
+    fn put(kind: u32, data: [u8]) = "js_put";
+    /// A part of the answer: 0 a number, 1 a boolean, 2 `undefined`.
+    fn put_number(kind: u32, n: f64) = "js_put_number";
+    fn put_u64(n: u64) = "js_put_u64";
+    /// The length of the `i`th blob of the call, or -1 if it is no `Uint8Array`.
+    fn blob_len(i: u32) -> i64 = "js_blob_len";
+    fn blob_read(i: u32, mut out: [u8]) = "js_blob_read";
+    /// 0 put, 1 read a range, 2 size, 3 delete, 4 the keys under a prefix. Answers a length,
+    /// -1 for a missing key or -2 for a range outside the object.
+    fn object(op: u32, store: u32, key: [u8], offset: u64, len: u64, data: [u8], mut out: [u8]) -> i64 = "js_object";
+    /// Run a command; answers the length of the JSON it returned, or -1.
+    fn command(handler: u32, model: [u8], id: [u8], has_row: u32, row: [u8], payload: [u8]) -> i64 = "js_command";
+    /// The text left by `command` (0) or `why` (1).
+    fn take(which: u32, mut out: [u8]) = "js_take";
+    /// The length of the text of the last failure in this call, or -1: 0 of a command, 1 of the objects.
+    fn why(kind: u32) -> i64 = "js_why";
+    /// Say why the command that ran last failed.
+    fn command_failed(model: [u8], id: [u8], what: [u8]) = "js_command_failed";
+    fn now() -> f64 = "js_now";
+}
+
+/// Why a call throws. JS gets the text as it is, as Rust's exports throw strings.
+priv struct Refused { text: str }
+
+priv fn object_answer(n: i64) -> u64 fails { syncbase.core.ObjectError } {
+    if n == -1 { fail .NotFound }
+    if n == -2 { fail .Range }
+    if n < 0 { fail .Storage }
+    n.to_u64()
+}
+
+priv fn object_call(op: u32, store: u32, key: str, data: [u8]) -> u64 needs { Js } fails { syncbase.core.ObjectError } {
+    let none: [u8; 1] = [0]
+    object_answer(Js.object(op, store, key, 0, 0, data, mut none))?
+}
+
+priv fn object_read(store: u32, key: str, offset: u64, len: u64) -> Vec<u8> needs { Js } fails { syncbase.core.ObjectError } {
+    // Room for a large answer is made only once the range is known to exist.
+    if len > 1_048_576 && len > object_call(2, store, key, [])? { fail .Range }
+    let out = std.bytes.Bytes.zeroed(len)
+    let dst = out.slice_mut(0, len)
+    let _ = object_answer(Js.object(1, store, key, offset, len, [], mut dst))?
+    out.into_vec()
+}
+
+priv fn object_keys(store: u32, prefix: str) -> Vec<str> needs { Js } fails { syncbase.core.ObjectError } {
+    let n = object_call(4, store, prefix, [])?
+    let out = std.bytes.Bytes.zeroed(n)
+    let dst = out.slice_mut(0, n)
+    Js.take(0, mut dst)
+    let r = syncbase.core.Input.new(out)
+    let keys: Vec<str> = []
+    while r.remaining() > 0 { keys.push(r.text() catch { _ => fail .Storage }) }
+    keys.sort()
+    keys
+}
+
+/// The objects of store `store`, a JS `Map`. A WebAssembly memory never shrinks, and these are
+/// the largest and longest lived buffers of an engine.
+layer JsObjects(store: u32): syncbase.core.ObjectStore needs { Js } {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } { let _ = object_call(0, store, key, data)? }
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } { object_read(store, key, 0, object_call(2, store, key, [])?)? }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } { object_read(store, key, offset, len)? }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } { object_call(2, store, key, [])? }
+    fn delete(key: str) fails { syncbase.core.ObjectError } { let _ = object_call(3, store, key, [])? }
+    fn list(prefix: str) -> Vec<str> fails { syncbase.core.ObjectError } { object_keys(store, prefix)? }
+    // Only the epoch log of a server uses these.
+    fn put_if(key: str, data: [u8], cond: syncbase.core.PutCondition) -> str fails { syncbase.core.ObjectError } { fail .Storage }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> syncbase.core.ConditionalRead fails { syncbase.core.ObjectError } { fail .Storage }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<syncbase.core.ObjectEntry> fails { syncbase.core.ObjectError } { fail .Storage }
+}
+
+/// A host saves the engine's state itself (`storedManifestJson`), and nothing reads the log of
+/// an engine that lives in memory, so the log keeps nothing. `saved` is a `std.hot` handle of
+/// the manifest to open, or 0.
+layer NoLog(saved: u64): syncbase.core.WalStore {
+    fn append(records: Vec<syncbase.core.WalRecord>) fails { syncbase.core.ObjectError } {}
+    fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } { [] }
+    fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } {}
+    fn load_manifest() -> syncbase.core.Manifest fails { syncbase.core.ObjectError } {
+        if saved == 0 { return syncbase.core.Manifest.new() }
+        std.hot.box_into_inner<syncbase.core.Manifest>(saved)
+    }
+    fn save_manifest(m: syncbase.core.Manifest) fails { syncbase.core.ObjectError } {}
+}
+
+/// A clock's number is the bits of its deadline.
+layer JsClock: syncbase.core.StepClock needs { Js } {
+    fn expired(id: u64) -> bool { Js.now() >= std.f64.from_bits(id) }
+}
+
+priv fn deadline(budget_ms: f64) -> u64 needs { Js } { (Js.now() + budget_ms).to_bits() }
+
+priv fn command_ops(data: [u8]) -> Vec<syncbase.core.MutationOp> fails { syncbase.core.Error } {
+    [syncbase.core.MutationOp.parse(j)? for j in syncbase.core.Json.parse(data)?.array()?]
+}
+
+/// The app's commands, by the number JS gave each.
+layer JsCommands: syncbase.core.CommandHost needs { Js } {
+    fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
+    fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> {
+        let row: Vec<u8> = if current is .Some(r) { syncbase.core.encode_row(r) } else { [] }
+        let n = Js.command(handler, key.model, key.id, if current.is_some() { 1 } else { 0 }, row, syncbase.core.to_json(payload))
+        if n < 0 { return .Err(.Corrupt) }
+        let len = n.to_u64()
+        let out = std.bytes.Bytes.zeroed(len)
+        let dst = out.slice_mut(0, len)
+        Js.take(0, mut dst)
+        let ops = try command_ops(out)
+        if ops.is_err() { Js.command_failed(key.model, key.id, "the ops it returned are not valid JSON") }
+        ops
+    }
+}
+
+/// The text JS kept of a failure in this call.
+priv fn why(kind: u32) -> Option<str> needs { Js } {
+    let n = Js.why(kind)
+    if n < 0 { return .None }
+    let len = n.to_u64()
+    let out = std.bytes.Bytes.zeroed(len)
+    let dst = out.slice_mut(0, len)
+    Js.take(1, mut dst)
+    try syncbase.core.utf8(out)
+}
+
+priv fn put_text(s: str) needs { Js } { Js.put(0, s) }
+priv fn put_bytes(b: [u8]) needs { Js } { Js.put(1, b) }
+priv fn put_count(n: u64) needs { Js } { Js.put_number(0, n.to_f64()) }
+priv fn put_flag(b: bool) needs { Js } { Js.put_number(1, if b { 1.0 } else { 0.0 }) }
+priv fn put_none() needs { Js } { Js.put_number(2, 0.0) }
+priv fn put_json<T: syncbase.core.ToJson>(x: T) needs { Js } { Js.put(0, syncbase.core.to_json(x)) }
+priv fn put_opt_text(s: Option<str>) needs { Js } { if s is .Some(x) { put_text(x) } else { put_none() } }
+priv fn put_opt_bytes(b: Option<Vec<u8>>) needs { Js } { if b is .Some(x) { put_bytes(x) } else { put_none() } }
+
+/// An argument of any length: `Input.blob` refuses more than 64 MiB.
+priv fn arg(mut r: syncbase.core.Input) -> [u8] fails { syncbase.core.Error } {
+    let n = r.word()?.to_u64()
+    r.take(n)?
+}
+priv fn arg_text(mut r: syncbase.core.Input) -> str fails { syncbase.core.Error } { syncbase.core.utf8(arg(mut r)?)? }
+priv fn arg_opt(mut r: syncbase.core.Input) -> Option<[u8]> fails { syncbase.core.Error } { if r.flag()? { .Some(arg(mut r)?) } else { .None } }
+priv fn arg_opt_text(mut r: syncbase.core.Input) -> Option<str> fails { syncbase.core.Error } { if r.flag()? { .Some(arg_text(mut r)?) } else { .None } }
+priv fn arg_f64(mut r: syncbase.core.Input) -> f64 fails { syncbase.core.Error } { std.f64.from_bits(r.long()?) }
+priv fn arg_opt_f64(mut r: syncbase.core.Input) -> Option<f64> fails { syncbase.core.Error } { if r.flag()? { .Some(arg_f64(mut r)?) } else { .None } }
+priv fn arg_opt_u32(mut r: syncbase.core.Input) -> Option<u64> fails { syncbase.core.Error } { if r.flag()? { .Some(r.word()?.to_u64()) } else { .None } }
+priv fn arg_opt_u64(mut r: syncbase.core.Input) -> Option<u64> fails { syncbase.core.Error } { if r.flag()? { .Some(r.long()?) } else { .None } }
+
+/// Rust's `as u64`: what does not fit becomes the nearest number that does.
+priv fn whole(x: f64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= 18446744073709551616.0 { return std.u64.MAX }
+    x.to_u64()
+}
+
+priv fn is_blank(data: [u8]) -> bool { data.all { b => b == 32 || b == 9 || b == 10 || b == 13 } }
+
+/// Refuse a JSON argument, named `what` where Rust names it.
+priv fn bad_json(what: str) -> Refused { Refused { text: if what.is_empty() { "invalid JSON: not what this call takes" } else { "$what: invalid JSON: not what this call takes" } } }
+
+priv fn json_arg(data: [u8], what: str = "") -> syncbase.core.Json fails { Refused } { syncbase.core.Json.parse(data) catch { _ => fail bad_json(what) } }
+priv fn schema_arg(data: [u8], what: str = "") -> syncbase.core.SchemaDescriptor fails { Refused } { syncbase.core.SchemaDescriptor.from_json(data) catch { _ => fail bad_json(what) } }
+priv fn manifest_arg(data: [u8], what: str = "") -> syncbase.core.Manifest fails { Refused } { syncbase.core.Manifest.from_json(data) catch { _ => fail bad_json(what) } }
+priv fn spec_arg(data: [u8], what: str = "") -> syncbase.core.QuerySpec fails { Refused } { syncbase.core.QuerySpec.from_json(data) catch { _ => fail bad_json(what) } }
+priv fn op_arg(data: [u8]) -> syncbase.core.MutationOp fails { Refused } { syncbase.core.MutationOp.parse(json_arg(data)?) catch { _ => fail bad_json("") } }
+priv fn strings_arg(data: [u8], what: str = "") -> Vec<str> fails { Refused } { json_arg(data, what)?.strings() catch { _ => fail bad_json(what) } }
+priv fn filter_arg(data: Option<[u8]>, what: str = "") -> Option<syncbase.core.SyncFilter> fails { Refused } {
+    let .Some(text) = data else { return .None }
+    if text.is_empty() { return .None }
+    .Some(read_filter(text) catch { _ => fail bad_json(what) })
+}
+priv fn read_filter(data: [u8]) -> syncbase.core.SyncFilter fails { syncbase.core.Error } {
+    let j = syncbase.core.Json.parse(data)?
+    let out = syncbase.core.SyncFilter { sync_groups: j.member("syncGroups")?.strings()?, subscriptions: [h.word()? for h in j.member("subscriptions")?.array()?] }
+    out.sync_groups.sort()
+    out.sync_groups.dedup()
+    out.subscriptions.sort()
+    out.subscriptions.dedup()
+    out
+}
+priv fn keys_arg(data: [u8], what: str = "") -> Vec<syncbase.core.RowKey> fails { Refused } {
+    let p = syncbase.core.json_pull(data)
+    let (out, inside): (Vec<syncbase.core.RowKey>, bool) = ([], false)
+    try {
+        while syncbase.core.json_item(mut p, mut inside)? { out.push(syncbase.core.json_row_key(mut p)?) }
+        syncbase.core.json_end(p)?
+    } catch { _ => fail bad_json(what) }
+    out
+}
+
+/// `MigrationIR[]`. The engine reads migrations as a part of a `SchemaIR`.
+priv fn migrations_arg(data: [u8]) -> Vec<syncbase.core.MigrationIR> fails { Refused } {
+    let _ = json_arg(data)?
+    let w = std.bytes.Bytes.new()
+    w.push_str("{\"irVersion\":1,\"schemaVersion\":1,\"schemaHash\":\"\",\"models\":[],\"commands\":[],\"migrations\":")
+    w.push_bytes(data)
+    w.push_byte('}')
+    let ir = syncbase.core.SchemaIR.from_json(w) catch { _ => fail bad_json("") }
+    move ir.migrations
+}
+
+/// The bytes of the call's `i`th blob.
+priv fn blob_arg(i: u64) -> Vec<u8> needs { Js } fails { Refused } {
+    let n = Js.blob_len(i.to_u32())
+    if n < 0 { fail Refused { text: "blob is not a Uint8Array" } }
+    let len = n.to_u64()
+    let out = std.bytes.Bytes.zeroed(len)
+    let dst = out.slice_mut(0, len)
+    Js.blob_read(i.to_u32(), mut dst)
+    out.into_vec()
+}

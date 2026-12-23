@@ -18,6 +18,7 @@ import {
   subscriptionHash,
 } from "@syncbase/client";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { ENGINE_WASM, bloodEngine, onBlood } from "../../../scripts/blood-engine.ts";
 import {
   type HistoryOp,
   type KvOpInput,
@@ -26,9 +27,7 @@ import {
   createKvLinearizabilityModel,
 } from "./linearizability.ts";
 
-const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const WORKER_ENTRY = path.join(import.meta.dir, "workerd-worker.ts");
-const WASM_PATH = path.join(REPO_ROOT, "packages/wasm/pkg/syncbase_wasm_bg.wasm");
 
 describe("Porcupine linearizability checker self-tests", () => {
   test("accepts valid concurrent read/write histories and rejects stale reads after completed writes", () => {
@@ -69,6 +68,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       target: "browser",
       format: "esm",
       plugins: [
+        ...(onBlood ? [bloodEngine] : []),
         {
           name: "external-wasm",
           setup(build) {
@@ -84,7 +84,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       throw new Error(`workerd-worker build failed: ${built.logs.map((l) => l.message).join("\n")}`);
     }
     const workerCode = await built.outputs[0]!.text();
-    const wasmBytes = readFileSync(WASM_PATH);
+    const wasmBytes = readFileSync(ENGINE_WASM);
 
     mf = new Miniflare(
       convertV4MiniflareOptions({

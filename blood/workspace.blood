@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "trial", "yjs", "native-store", "ffi", "server", "compare/server-load", "compare/server-probe"]
+    members: ["core", "trial", "yjs", "native-store", "ffi", "wasm", "server", "compare/server-load", "compare/server-probe"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
