@@ -75,6 +75,10 @@ impl OptimisticOverlay {
     /// Push a new local optimistic mutation, apply it into the indexed overlay
     /// layer on top of `base_lookup`, and return `(PendingMutation, changed_rows_and_fields)`.
     ///
+    /// A write put back with the `local_seq` it had (`LocalWrite`) goes back to its place: before
+    /// the pending writes with a higher number, which are replayed on top of it. New writes are
+    /// numbered after it.
+    ///
     /// Fails a write the server would refuse (`write_error`), and a command that expands to one.
     /// Atomic: on `Err`, `next_local_seq`, `pending`, and the layer are unchanged.
     pub fn push_local<F>(
@@ -89,8 +93,8 @@ impl OptimisticOverlay {
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
-        let local_seq = self.next_local_seq;
-        let LocalWrite { op, mut partition, route } = write.into();
+        let LocalWrite { op, mut partition, route, local_seq } = write.into();
+        let local_seq = local_seq.unwrap_or(self.next_local_seq);
         if let Some(reason) = write_error(schema, &op) {
             return Err(Error::Validation(reason));
         }
@@ -123,10 +127,23 @@ impl OptimisticOverlay {
             partition,
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
-        let staged = stage_one(&self.layer, &pending, eff_seq, schema, commands, &base_lookup)??;
-        let touched = commit_staged(&mut self.layer, staged, schema);
-        self.next_local_seq += 1;
-        self.pending.push(pending.clone());
+        let at = self.pending.partition_point(|p| p.local_seq <= local_seq);
+        let touched = if at == self.pending.len() {
+            let staged = stage_one(&self.layer, &pending, eff_seq, schema, commands, &base_lookup)??;
+            self.pending.push(pending.clone());
+            commit_staged(&mut self.layer, staged, schema)
+        } else {
+            let (below, _) = replay(&self.pending[..at], confirmed_head_seq, schema, commands, &base_lookup)?;
+            stage_one(&below, &pending, eff_seq, schema, commands, &base_lookup)??;
+            let mut all = self.pending.clone();
+            all.insert(at, pending.clone());
+            let (layer, mut touched) = replay(&all, confirmed_head_seq, schema, commands, &base_lookup)?;
+            touched.extend(self.layer.rows().keys().cloned());
+            self.pending = all;
+            self.layer = layer;
+            touched
+        };
+        self.next_local_seq = self.next_local_seq.max(local_seq.saturating_add(1));
         Ok((pending, touched))
     }
 
@@ -160,15 +177,8 @@ impl OptimisticOverlay {
             .cloned()
             .collect();
 
-        let mut layer = MemLayer::new();
-        for p in &remaining {
-            let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            // Inner `Err`: stale against the new confirmed state, skip it.
-            if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, &base_lookup)? {
-                touched.extend(commit_staged(&mut layer, staged, schema));
-            }
-        }
-
+        let (layer, written) = replay(&remaining, confirmed_head_seq, schema, commands, &base_lookup)?;
+        touched.extend(written);
         self.pending = remaining;
         self.layer = layer;
         Ok(touched)
@@ -189,13 +199,7 @@ impl OptimisticOverlay {
     where
         F: Fn(&RowKey) -> Result<Option<RowState>>,
     {
-        let mut layer = MemLayer::new();
-        for p in &self.pending {
-            let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, &base_lookup)? {
-                commit_staged(&mut layer, staged, schema);
-            }
-        }
+        let (layer, _) = replay(&self.pending, confirmed_head_seq, schema, commands, &base_lookup)?;
         match layer.row(key) {
             Some(r) => Ok(Some(r)),
             None => base_lookup(key),
@@ -205,6 +209,29 @@ impl OptimisticOverlay {
 
 /// Rows produced by applying one pending mutation.
 type Staged = BTreeMap<RowKey, RowState>;
+
+/// The layer `pending` gives over the confirmed rows, and the rows it wrote. A write that no
+/// longer applies to them is skipped.
+fn replay<F>(
+    pending: &[PendingMutation],
+    confirmed_head_seq: u64,
+    schema: &SchemaDescriptor,
+    commands: &CommandRegistry,
+    base_lookup: &F,
+) -> Result<(MemLayer, BTreeSet<RowKey>)>
+where
+    F: Fn(&RowKey) -> Result<Option<RowState>>,
+{
+    let mut layer = MemLayer::new();
+    let mut touched = BTreeSet::new();
+    for p in pending {
+        let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
+        if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, base_lookup)? {
+            touched.extend(commit_staged(&mut layer, staged, schema));
+        }
+    }
+    Ok((layer, touched))
+}
 
 /// Expand and apply `op` against copies of the affected rows (resolved from
 /// `layer`, else `base_lookup`) without mutating `layer`. The outer `Result`

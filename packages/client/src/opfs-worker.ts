@@ -967,13 +967,13 @@ export class OpfsWorkerHost {
   }
 
   /**
-   * Put a write the engine had accepted before back into it, in the partition it had. The engine
-   * may refuse it now (an unknown command, or one that expands to an invalid write): then it is
+   * Put a write the engine had accepted before back into it, in the partition it had and with its
+   * `localSeq`, so it keeps its place before every newer write. The engine may refuse it now (an unknown command, or one that expands to an invalid write): then it is
    * returned, to be dropped as a reject would.
    */
   restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation): DroppedWrite | undefined {
     try {
-      engine.applyLocal(p.clientEventId, JSON.stringify({ ...opToRustJson(p.op), ...(p.op.partition !== undefined && { partition: p.op.partition }) }));
+      engine.applyLocal(p.clientEventId, JSON.stringify({ ...opToRustJson(p.op), localSeq: p.localSeq, ...(p.op.partition !== undefined && { partition: p.op.partition }) }));
     } catch (err) {
       return { clientEventId: p.clientEventId, op: p.op, error: err instanceof Error ? err.message : String(err) };
     }

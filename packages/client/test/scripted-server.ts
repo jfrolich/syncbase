@@ -381,6 +381,9 @@ export class ScriptedTransport implements SyncTransport {
   private lastSent = 0;
   private lastSentP: PartitionCursorMap = {};
   private everConnected = false;
+  /** The client's current connection (0: it closed it, so nothing reconnects until it connects again). */
+  private attempt = 0;
+  private attempts = 0;
   readonly batches = new Set<Listener<ServerBatch>>();
   readonly conn = new Set<Listener<ConnectionState>>();
   readonly reconnects = new Set<() => void>();
@@ -396,7 +399,9 @@ export class ScriptedTransport implements SyncTransport {
 
   async connect(params: { syncGroups: string[]; lastSeq: number; partitionSeqs?: PartitionCursorMap }): Promise<void> {
     this.calls.connect++;
+    const attempt = (this.attempt = ++this.attempts);
     await Promise.resolve();
+    if (this.attempt !== attempt) throw new Error("connection cancelled");
     if (this.server.down) throw new Error("server unreachable");
     this.groups = [...params.syncGroups];
     // The stream starts at the client's cursor: what was committed after it (between the
@@ -415,19 +420,20 @@ export class ScriptedTransport implements SyncTransport {
   }
 
   disconnect(): void {
+    this.attempt = 0;
+    this.drop();
+  }
+
+  /** The server drops the connection; `restore` reopens it (a reconnect: the client catches up). */
+  drop(): void {
     if (!this.connected) return;
     this.connected = false;
     for (const l of this.conn) l("disconnected");
   }
 
-  /** The server drops the connection; `restore` reopens it (a reconnect: the client catches up). */
-  drop(): void {
-    this.disconnect();
-  }
-
   restore(): void {
     // A server that is down takes no connection (`serverDown` restores once it is up).
-    if (this.connected || !this.everConnected || this.server.down) return;
+    if (this.connected || !this.everConnected || !this.attempt || this.server.down) return;
     this.lastSent = this.server.seq;
     this.lastSentP = { ...this.server.partitionSeqs };
     this.connected = true;

@@ -17,6 +17,7 @@ export interface RustWasmEngineInstance {
   /** Keep confirmed rows without postings (`true`); queries then fail. */
   setRowsOnly?(rowsOnly: boolean): void;
   manifestJson(): string;
+  /** `opJson` of a saved write also holds the `localSeq` it had: it goes back to that place. */
   applyLocal(clientEventId: string, opJson: string): string;
   applyServerBatch(batchJson: string, completions?: Uint8Array): string;
   /** `rows`: rows frame (`encodeRows`); returns affected rows JSON. */

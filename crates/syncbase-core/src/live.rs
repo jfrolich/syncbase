@@ -1538,9 +1538,11 @@ impl LiveTable {
         if self.tabs.is_empty() {
             return e.apply_local(client_event_id.to_string(), write);
         }
+        // A write put back below newer ones changes what theirs give too.
+        let below = write.local_seq.is_some_and(|n| e.pending_mutations().last().is_some_and(|p| p.local_seq > n));
         let keys = match e.op_row_keys(&write.op, TailView::Optimistic) {
-            Some(k) => Keys::known(k),
-            None => Keys::All,
+            Some(k) if !below => Keys::known(k),
+            _ => Keys::All,
         };
         let probe = self.probe(e, keys);
         let res = e.apply_local(client_event_id.to_string(), write)?;

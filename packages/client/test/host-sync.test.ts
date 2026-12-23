@@ -280,6 +280,34 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     host.host.dispose();
   });
 
+  test("a write put back after a rollback stays below the edits made since", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([{ op: { op: "put", model: "Issue", id: rid("x"), fields: { title: "x" }, syncGroups: [] } }]);
+    const transport = srv.transport();
+    const host = createInProcessHost({ schema, wasm, dbName: "rollback-order", transport, opfsOptions: { getOpfsRoot: async () => null } });
+    const sync = host.host.sync;
+    await sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    const client = host.connectClient();
+    const edit = (title: string) => client.mutate({ op: "patch", model: "Issue", id: rid("x"), fields: { title } }, { clientEventId: title });
+    edit("older");
+    await host.settled();
+    // The owner relays it before it is durable, and is lost; the row is edited again meanwhile.
+    sync.onServerBatch({ events: [{ seq: 2, clientEventId: "older", op: { op: "patch", model: "Issue", id: rid("x"), fields: { title: "older" } } }], rejected: [], headSeq: 2, durableSeq: 1 });
+    await sync.idle();
+    transport.drop();
+    edit("newer");
+    await host.settled();
+    srv.inbox.length = 0;
+    transport.restore();
+    await sync.idle();
+    await host.settled();
+    const engine = host.host.opfsHost!.engine!;
+    const row = decodeRow(engine.get("Issue", rid("x"))!);
+    expect(row.fields.title).toMatchObject({ value: "newer" });
+    expect((JSON.parse(engine.pendingMutations!()) as Array<{ clientEventId: string }>).map((p) => p.clientEventId)).toEqual(["older", "newer"]);
+    host.host.dispose();
+  });
+
   test("disposing a host during bootstrap never opens a late upstream socket", async () => {
     const { host, transport, srv } = setup();
     const started = Promise.withResolvers<void>();
@@ -845,6 +873,47 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     expect(srv.inbox).toEqual([]);
     s2.dispose();
     h2.host.dispose();
+  });
+
+  test("edits of one row made offline across reloads reach the server in the order they were made", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put(rid("x"), "g:1")]);
+    const opfs = memoryOpfs();
+    let host = open(srv, opfs);
+    let store = tab(host, ["g:1"]);
+    await store.connect();
+    const edit = async (title: string) => {
+      await settle(host, [store]);
+      const x = (await store.load(Issue, rid("x")))!;
+      x.title = title;
+      await x.save();
+      await settle(host, [store]);
+    };
+    for (const title of ["sent 1", "sent 2", "sent 3"]) {
+      await edit(title);
+      srv.process();
+    }
+    srv.down = true;
+    for (const transport of srv.transports) transport.drop();
+    const offline = ["offline 1", "offline 2", "reload 1", "reload 2"];
+    for (const title of offline) {
+      if (title.startsWith("reload")) {
+        store.dispose();
+        host.host.dispose();
+        host = open(srv, opfs);
+        store = tab(host, ["g:1"]);
+        await store.restoreLocal();
+      }
+      await edit(title);
+    }
+    srv.down = false;
+    await store.connect();
+    await settle(host, [store]);
+    expect(srv.inbox.map((m) => (m.op as { fields?: { title?: string } }).fields?.title)).toEqual(offline);
+    srv.process();
+    expect(srv.field("Issue", rid("x"), "title")).toBe("reload 2");
+    store.dispose();
+    host.host.dispose();
   });
 
   test("unsent writes saved without a replica are migrated when the app's schema version moves on", async () => {

@@ -1236,6 +1236,7 @@ class CacheWorld extends World {
  * Besides the cache world's checks, after every step:
  * - a write leaves the host's pending queue only when the server committed or rejected it,
  *   or its row was evicted or purged from the host;
+ * - the host's pending writes keep the order they were made in, across host kills and reopens;
  * - when the transport is connected and quiet (nothing in the server's inbox, nothing held
  *   or dropped, nothing pending in the host), the host engine's confirmed state equals the
  *   server's for the host's sync groups (instant rows; partial rows of loaded slices), except
@@ -1248,12 +1249,12 @@ class CacheWorld extends World {
 const SYNC_ACTIONS = [
   ...CACHE_ACTIONS,
   "upDrop", "upRestore", "gap", "walTrim", "groups", "revoke", "partial", "partialUnload",
-  "crdtRemote", "storeOffline", "storeOnline", "freshBootstrap", "serverDown", "reopen",
+  "crdtRemote", "storeOffline", "storeOnline", "freshBootstrap", "serverDown", "reopen", "offlineEdits",
 ] as const;
 type SyncAction = (typeof SYNC_ACTIONS)[number];
 const ONE_CHANGE_SYNC = new Set<SyncAction>(["partial", "crdtRemote", "revoke", "walTrim", "freshBootstrap"]);
 const syncCovered = new Map<SyncAction, number>();
-const syncStats = { windowChecks: 0, modelViews: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, exactlyOnce: 0, finalConverged: 0 };
+const syncStats = { windowChecks: 0, modelViews: 0, remoteAnswers: 0, handovers: 0, sliceViewChecks: 0, slicesInUseKept: 0, migratedRows: 0, migratedOps: 0, reopens: 0, lastEditChecks: 0, quietChecks: 0, heldDuringBootstrap: 0, gaps: 0, rebootstraps: 0, partitionedSeeds: 0, exactlyOnce: 0, finalConverged: 0 };
 
 const rowKey = (model: string, id: string) => `${model}\u0000${id}`;
 
@@ -1331,6 +1332,7 @@ class SyncWorld extends CacheWorld {
     this.r3 = rng(seed ^ 0x2545f491);
     this.r4 = rng(seed ^ 0x1b873593);
     this.r2 = rng(seed ^ 0x5bd1e995);
+    this.r5 = rng(seed ^ 0x38495ab5);
     this.partitioned = seed % 3 === 0;
     if (this.partitioned) syncStats.partitionedSeeds++;
     this.srv = new ScriptedServer(wasm, schema, commands, this.partitioned ? { partitions: ["p1", "p2"] } : {});
@@ -1456,8 +1458,62 @@ class SyncWorld extends CacheWorld {
   readonly r2: ReturnType<typeof rng>;
   reopens = true;
 
+  /** `offlineEdits` draws from its own stream too, and runs only where a seed asks for it. */
+  readonly r5: Rng;
+  offlineEditsOn = false;
+
+  /**
+   * A store edits one row several times while the server is down, with the host killed or the
+   * browser reopened between the edits. Once the server is back, it ends with the last edit.
+   */
+  async offlineEdits(): Promise<void> {
+    const r = this.r5;
+    await this.settleAll();
+    this.srv.down = true;
+    this.transport!.drop();
+    const si = r.int(this.stores.length);
+    const id = r.pick(IDS);
+    let last: string | null = null;
+    for (let i = 0, n = 2 + r.int(3); i < n; i++) {
+      if (i > 0 && r.chance(0.6)) {
+        if (this.reopens && r.chance(0.3)) await this.reopen();
+        else {
+          this.noteRebind(this.stores.map((_, s) => s));
+          await this.hostOp("hostKill");
+          for (let s = 0; s < this.stores.length; s++) this.stores[s]!._rebindHost(this.connectStore(s));
+        }
+        await this.settleAll();
+      }
+      const row = await this.stores[si]!.load(Issue, id);
+      if (!row || row.isDeleted) continue;
+      row.title = last = `edit ${this.log.length}.${i}`;
+      await row.save();
+      await this.settleAll();
+    }
+    this.srv.down = false;
+    this.transport!.restore();
+    await Promise.all(this.stores.map((st) => st.connect().catch(() => {})));
+    for (let i = 0; i < 3; i++) {
+      await this.settleAll();
+      this.srv.process(() => "commit");
+    }
+    await this.settleAll();
+    // A killed host shows what it had saved until it catches up: several changes, all real.
+    for (const m of this.mounts) m.checked = m.values.length - 1;
+    const committed = this.srv.log.some((e) => (e.op as { fields?: { title?: unknown } }).fields?.title === last);
+    const row = this.srv.row({ model: "Issue", id });
+    // The server may have refused the edits (groups) or have deleted the row meanwhile.
+    if (last === null || !committed || !row || isRowDeleted(row)) return;
+    expect(this.srv.field("Issue", id, "title"), "the last offline edit wins").toBe(last);
+    syncStats.lastEditChecks++;
+  }
+
   async syncStep(): Promise<SyncAction | SliceAction> {
     const r = this.r;
+    if (this.offlineEditsOn && this.r5.chance(1 / 25)) {
+      await this.offlineEdits();
+      return "offlineEdits";
+    }
     if (this.reopens && this.r2.chance(1 / 30)) {
       await this.reopen();
       return "reopen";
@@ -1465,7 +1521,7 @@ class SyncWorld extends CacheWorld {
     // Besides the step's action: a view of every comment, in one store of ten steps.
     if (this.slicesOn && this.modelViewsOn && this.r4.chance(0.1)) this.mountModel(this.r4.int(this.stores.length));
     if (this.slicesOn && this.r3.chance(0.3)) return this.sliceStep();
-    const pool = SYNC_ACTIONS.filter((a) => a !== "reopen");
+    const pool = SYNC_ACTIONS.filter((a) => a !== "reopen" && a !== "offlineEdits");
     const action = r.pick(pool.flatMap((a) => (["server", "local", "mount"].includes(a) ? [a, a] : [a])));
     const si = r.int(this.stores.length);
     const store = this.stores[si]!;
@@ -2000,6 +2056,9 @@ class SyncWorld extends CacheWorld {
       this.dropped.add(cid);
     }
     this.lastPending = pending;
+    // The host sends its writes in this order; `everPending` has them as they came.
+    const queue = this.host.host.opfsHost!.liveWrites().map((p) => p.clientEventId);
+    expect(queue, `${ctx}: pending writes out of order`).toEqual([...this.everPending].filter((cid) => pending.has(cid)));
     if (this.isQuiet(pending.size)) {
       syncStats.quietChecks++;
       this.checkConverged(ctx, host);
@@ -2070,8 +2129,9 @@ class SyncWorld extends CacheWorld {
   }
 }
 
-async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { reopens?: boolean; slices?: boolean } = {}): Promise<void> {
+async function runSyncSeed(seed: number, tabs: number, steps: number, opts: { reopens?: boolean; slices?: boolean; offlineEdits?: boolean } = {}): Promise<void> {
   const w = new SyncWorld(seed, tabs);
+  w.offlineEditsOn = opts.offlineEdits ?? false;
   w.reopens = opts.reopens ?? true;
   w.slicesOn = opts.slices ?? true;
   await w.start();
@@ -2132,7 +2192,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
   // The host's sync loop against a scripted server (RFC 0004 Phase 2b): seeds divisible by 3 are partitioned.
   for (const seed of [21, 22, 23, 24, 25, 26, 27, 28, 29, 30]) {
     test(`sync loop, fixed seed ${seed} (${2 + (seed % 2)} stores${seed % 3 === 0 ? ", partitioned" : ""})`, async () => {
-      await runSyncSeed(seed, 2 + (seed % 2), 70);
+      await runSyncSeed(seed, 2 + (seed % 2), 70, { offlineEdits: true });
     }, 180_000);
   }
 
@@ -2205,7 +2265,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
   test("sync loop, randomized seed", async () => {
     const seed = Number(process.env.SYNC_SEED) || (Date.now() ^ (Math.random() * 0x7fffffff)) >>> 0;
     console.log(`sync randomized seed ${seed}`);
-    await runSyncSeed(seed, 3, 90, { slices: process.env.SYNC_SLICES !== "0" });
+    await runSyncSeed(seed, 3, 90, { slices: process.env.SYNC_SLICES !== "0", offlineEdits: process.env.SYNC_OFFLINE_EDITS !== "0" });
   }, 180_000);
 
   test("every cache and sync action ran", () => {
@@ -2221,6 +2281,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     expect(syncStats.partitionedSeeds).toBeGreaterThan(0);
     expect(syncStats.exactlyOnce, "writes checked applied once").toBeGreaterThan(0);
     expect(syncStats.reopens, "reopened at a new schema version").toBeGreaterThan(0);
+    expect(syncStats.lastEditChecks, "offline edits across reloads, the last one kept").toBeGreaterThan(0);
     expect(syncStats.migratedRows, "replica rows migrated on reopen").toBeGreaterThan(0);
     expect(CACHE_ACTIONS.filter((a) => !cacheCovered.get(a))).toEqual([]);
     expect(cacheStats.flickerChecks).toBeGreaterThan(0);

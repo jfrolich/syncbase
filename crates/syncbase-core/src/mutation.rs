@@ -207,35 +207,41 @@ pub struct LocalWrite {
     pub op: MutationOp,
     pub partition: Option<String>,
     pub route: Option<Route>,
+    /// The number the write had when it was first applied (a saved write put back): it takes its
+    /// old place among the pending writes. `None`: a new write, after all others.
+    pub local_seq: Option<u64>,
 }
 
 impl LocalWrite {
     /// A write as a host sends it: a `MutationOp`, with beside its fields `route` when it must
-    /// name its partition, or the `partition` it was given when it was first applied.
+    /// name its partition, or the `partition` and `localSeq` it was given when it was first
+    /// applied.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Routed {
             route: Option<Route>,
             partition: Option<String>,
+            local_seq: Option<u64>,
         }
         let op = serde_json::from_str(json)?;
-        if !json.contains("\"route\"") && !json.contains("\"partition\"") {
+        if !["\"route\"", "\"partition\"", "\"localSeq\""].iter().any(|name| json.contains(name)) {
             return Ok(Self::from(op));
         }
-        let Routed { route, partition } = serde_json::from_str(json)?;
-        Ok(Self { op, partition, route })
+        let Routed { route, partition, local_seq } = serde_json::from_str(json)?;
+        Ok(Self { op, partition, route, local_seq })
     }
 }
 
 impl From<MutationOp> for LocalWrite {
     fn from(op: MutationOp) -> Self {
-        Self { op, partition: None, route: None }
+        Self { op, partition: None, route: None, local_seq: None }
     }
 }
 
 impl From<PendingMutation> for LocalWrite {
     fn from(p: PendingMutation) -> Self {
-        Self { op: p.op, partition: p.partition, route: None }
+        Self { op: p.op, partition: p.partition, route: None, local_seq: None }
     }
 }
 

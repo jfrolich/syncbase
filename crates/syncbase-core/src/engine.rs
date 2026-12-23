@@ -3494,6 +3494,31 @@ mod tests {
     }
 
     #[test]
+    fn a_write_put_back_keeps_its_place_among_the_pending_ones() {
+        let mut e = new_engine();
+        let title = |e: &SyncbaseEngine<_, _>| e.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("title").cloned();
+        let saved = |op, seq| LocalWrite { local_seq: Some(seq), ..LocalWrite::from(op) };
+        // Reopened with one saved write: the next one is numbered after it.
+        e.apply_local("four", saved(put("t1", "four", &[]), 4)).unwrap();
+        assert_eq!(e.apply_local("five", patch("t1", "five")).unwrap().0.local_seq, 5);
+        // One from before them goes below both, and later writes still come last.
+        let mut votes = BTreeMap::from([("title".into(), Value::String("two".into()))]);
+        votes.insert("votes".into(), Value::I64(2));
+        let two = MutationOp::Put { model: "Todo".into(), id: rid("t1"), fields: votes, sync_groups: vec![] };
+        let (_, affected) = e.apply_local("two", saved(two, 2)).unwrap();
+        assert_eq!(affected.len(), 1);
+        let order = |e: &SyncbaseEngine<_, _>| e.pending_mutations().iter().map(|p| (p.local_seq, p.client_event_id.clone())).collect::<Vec<_>>();
+        assert_eq!(order(&e), [(2, "two".into()), (4, "four".into()), (5, "five".into())]);
+        assert_eq!(title(&e), Some(Value::String("five".into())));
+        // One that does not apply changes nothing.
+        let unknown = MutationOp::Command { name: "missing".into(), model: "Todo".into(), id: rid("t1"), payload: Value::Null, sync_groups: None };
+        assert!(e.apply_local("three", saved(unknown, 3)).is_err());
+        assert_eq!(order(&e).len(), 3);
+        assert_eq!(e.apply_local("six", patch("t1", "six")).unwrap().0.local_seq, 6);
+        assert_eq!(title(&e), Some(Value::String("six".into())));
+    }
+
+    #[test]
     fn rebase_skips_stale_pending_without_dropping_others() {
         let mut e = new_engine();
         e.register_command("capped", CappedIncrement);
@@ -3729,7 +3754,7 @@ mod tests {
     #[test]
     fn a_routed_write_goes_to_the_partition_of_the_row_shown() {
         let write = |op, partition: Option<&str>, new_row: Option<&str>| LocalWrite {
-            op, partition: None, route: Some(Route { partition: partition.map(Into::into), data_partition: new_row.map(Into::into) }),
+            op, partition: None, route: Some(Route { partition: partition.map(Into::into), data_partition: new_row.map(Into::into) }), local_seq: None,
         };
         let routed = |op| write(op, None, None);
         let mut e = replica_engine();
