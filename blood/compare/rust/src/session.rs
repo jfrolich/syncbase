@@ -16,7 +16,7 @@ use syncbase_core::query::index_exec::{
 use syncbase_core::query::{QueryLimits, QueryResult, QuerySpec};
 use syncbase_core::{
     decode_rows, encode_row, encode_rows, BlockCache, FieldStats, BlockTransformerRef, Error, Manifest, ObjectStore, PartitionedExecution, PartitionedKind, PartitionedOutput, ReadView, Result, RowKey, RowState,
-    SchemaDescriptor, SyncFilter,
+    SchemaDescriptor, SyncFilter, Value,
 };
 
 use crate::history::{opt, texts};
@@ -178,14 +178,22 @@ fn put_explain(w: &mut BinWriter, mut x: IndexExplain, exact: bool) {
 fn call(v: &ReadView<'_, S>, t: &BlockTransformerRef, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     match r.read_u8()? {
         0 => {
-            let (mut spec, f, pages) = (json::<QuerySpec>(r)?, filter(r)?, r.read_u32()?);
+            let (mut spec, f, pages, twist) = (json::<QuerySpec>(r)?, filter(r)?, r.read_u32()?, r.read_u8()?);
             let limits = limits(r)?;
             for _ in 0..pages {
                 let x = view_exec::query(v, &spec, f.as_ref(), &limits);
                 let next = x.as_ref().ok().and_then(|x| x.next_cursor.clone());
                 put(w, x, |w, x| { put_json(w, &x); w.write_bytes(&result_frame(x)) });
-                if next.is_none() { break }
-                spec.after = next;
+                let Some(mut c) = next else { break };
+                match twist {
+                    1 => { c.sort_values.pop(); }
+                    2 => c.sort_values.push(Value::I64(3)),
+                    3 => if let Some(x) = c.sort_values.first_mut() { *x = Value::Null },
+                    4 => if let Some(x) = c.sort_values.first_mut() { *x = Value::I64(3) },
+                    5 => c.last_id.clear(),
+                    _ => {}
+                }
+                spec.after = Some(c);
                 spec.offset = None;
             }
         }
@@ -258,6 +266,19 @@ impl Late {
     }
 }
 
+/// What a host may do wrong: 1 a range nobody asked for, 2 bytes missing, 3 a bit changed, 4 a range twice, 5 a byte too many.
+fn spoil(given: &mut Vec<(BlockRequest, Vec<u8>)>, fault: u8) {
+    let n = given[0].1.len();
+    match fault {
+        1 => given.push((BlockRequest { key: "nope".into(), offset: 8, len: 4 }, vec![0; 4])),
+        2 => given[0].1.truncate(n - 1),
+        3 => given[0].1[n / 2] ^= 4,
+        4 => given.push(given[0].clone()),
+        5 => given[0].1.push(0),
+        _ => {}
+    }
+}
+
 fn put_requests(w: &mut BinWriter, reqs: &[BlockRequest]) {
     w.write_u32(reqs.len() as u32);
     for q in reqs { w.write_str(&q.key); w.write_u64(q.offset); w.write_u64(q.len) }
@@ -275,7 +296,7 @@ fn put_output(w: &mut BinWriter, out: IndexOutput) {
 /// One query with caches of its own, or the shared ones, a step at a time. Every round of
 /// requests is in the answer if the caches are its own.
 fn stepped(v: &ReadView<'_, S>, t: &BlockTransformerRef, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
-    let (kind, shared, mut late) = (r.read_u8()?, r.read_bool()?, Late(r.read_u64()?));
+    let (kind, shared, mut late, fault, mut before) = (r.read_u8()?, r.read_bool()?, Late(r.read_u64()?), r.read_u8()?, r.read_u8()?);
     let (scan, spec) = if kind >= 3 { let s = scan_spec(r)?; let m = s.model.clone(); (Some(s), QuerySpec::new(m)) } else { (None, json(r)?) };
     let (f, limits) = (filter(r)?, limits(r)?);
     let made = if shared {
@@ -299,7 +320,13 @@ fn stepped(v: &ReadView<'_, S>, t: &BlockTransformerRef, r: &mut BinReader<'_>, 
     let mut given = Vec::new();
     loop {
         match e.step(std::mem::take(&mut given)) {
-            Err(x) => { w.write_u8(code(&x)); return Ok(()) }
+            Err(x) => {
+                // Whether it stays failed.
+                w.write_u8(9);
+                w.write_bool(e.step(vec![]).is_err());
+                w.write_u8(code(&x));
+                return Ok(());
+            }
             Ok(Step::Done(out)) => {
                 w.write_u8(1);
                 put_output(w, out);
@@ -309,6 +336,8 @@ fn stepped(v: &ReadView<'_, S>, t: &BlockTransformerRef, r: &mut BinReader<'_>, 
             Ok(Step::Need(reqs)) => {
                 if !shared { w.write_u8(0); put_requests(w, &reqs); put_explain(w, e.explain(), true) }
                 given = late.fetch(reqs, |k| k.to_string())?;
+                if before == 0 { spoil(&mut given, fault) }
+                before = before.wrapping_sub(1);
             }
         }
     }

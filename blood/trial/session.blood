@@ -161,7 +161,7 @@ priv fn put_frame(mut w: std.bytes.Bytes, rows: Vec<(syncbase.core.RowKey, syncb
 }
 
 /// What a call is made with, read before it runs, since it may fail at any point.
-priv struct Call { code: u8, spec: Option<syncbase.core.QuerySpec> = .None, scan: Option<syncbase.core.ScanSpec> = .None, filter: Option<syncbase.core.SyncFilter> = .None, limits: syncbase.core.QueryLimits = syncbase.core.QueryLimits {}, pages: u32 = 1, analyze: bool = false, texts: Vec<str> = [], start: Option<str> = .None, end: Option<str> = .None, limit: Option<u64> = .None, late: u64 = 0, kind: u8 = 0, shared: bool = false }
+priv struct Call { code: u8, spec: Option<syncbase.core.QuerySpec> = .None, scan: Option<syncbase.core.ScanSpec> = .None, filter: Option<syncbase.core.SyncFilter> = .None, limits: syncbase.core.QueryLimits = syncbase.core.QueryLimits {}, pages: u32 = 1, twist: u8 = 0, analyze: bool = false, texts: Vec<str> = [], start: Option<str> = .None, end: Option<str> = .None, limit: Option<u64> = .None, late: u64 = 0, fault: u8 = 0, before: u8 = 0, kind: u8 = 0, shared: bool = false }
 
 priv fn read_call(code: u8, mut r: syncbase.core.Input) -> Call fails { syncbase.core.Error } {
     let c = Call { code }
@@ -170,6 +170,7 @@ priv fn read_call(code: u8, mut r: syncbase.core.Input) -> Call fails { syncbase
             c.spec = .Some(syncbase.core.QuerySpec.from_json(r.blob()?)?)
             c.filter = read_filter(mut r)?
             c.pages = r.word()?
+            c.twist = r.byte()?
             c.limits = read_limits(mut r)?
         }
         1 | 2 | 3 => {
@@ -201,6 +202,8 @@ priv fn read_call(code: u8, mut r: syncbase.core.Input) -> Call fails { syncbase
             c.kind = r.byte()?
             c.shared = r.flag()?
             c.late = r.long()?
+            c.fault = r.byte()?
+            c.before = r.byte()?
             if c.kind >= 3 { c.scan = .Some(read_scan(mut r)?) } else { c.spec = .Some(syncbase.core.QuerySpec.from_json(r.blob()?)?) }
             c.filter = read_filter(mut r)?
             c.limits = read_limits(mut r)?
@@ -243,10 +246,19 @@ priv fn answer(v: syncbase.core.ReadView, mut r: syncbase.core.Input, mut w: std
     }
     for _ in 0..c.pages {
         let next = guard(v, c, 0, mut w, mut caches)
-        if next.is_none() { break }
+        let .Some(cursor) = next else { break }
+        let some = !cursor.sort_values.is_empty()
+        match c.twist {
+            1 => { let _ = cursor.sort_values.try_pop() }
+            2 => cursor.sort_values.push(.I64(3))
+            3 => { if some { cursor.sort_values[0] = .Null } }
+            4 => { if some { cursor.sort_values[0] = .I64(3) } }
+            5 => cursor.last_id.clear()
+            _ => {}
+        }
         if c.spec is .Some(q) {
             let q = q.clone()
-            q.after = next
+            q.after = .Some(cursor)
             q.offset = .None
             c.spec = .Some(q)
         }
@@ -367,6 +379,25 @@ priv fn Late.fetch(mut l: Late, asked: Vec<syncbase.core.BlockRequest>, named: b
     out
 }
 
+/// What a host may do wrong: 1 a range nobody asked for, 2 bytes missing, 3 a bit changed, 4 a range twice, 5 a byte too many.
+priv fn Given.spoil(mut g: Given, fault: u8) {
+    let n = g.bytes[0].len()
+    match fault {
+        1 => {
+            g.requests.push(syncbase.core.BlockRequest { object: "nope", offset: 8, len: 4 })
+            g.bytes.push([0, 0, 0, 0])
+        }
+        2 => g.bytes[0].truncate(n - 1)
+        3 => { g.bytes[0][n / 2] ^= 4 }
+        4 => {
+            g.requests.push(g.requests[0].clone())
+            g.bytes.push(g.bytes[0].clone())
+        }
+        5 => g.bytes[0].push(0)
+        _ => {}
+    }
+}
+
 priv fn Given.views(g: Given) -> Vec<[u8]> {
     let out: Vec<[u8]> = []
     for i in 0..g.bytes.len() { out.push(move g.bytes[i][..]) }
@@ -413,9 +444,22 @@ priv fn step_through(v: syncbase.core.ReadView, c: Call, mut w: std.bytes.Bytes,
     }
     defer e.close(mut caches)
     put_explain(mut w, e.explain(), true)
+    try { run_steps(v, c, mut e, mut w, mut caches)? } catch {
+        x => {
+            // Whether it stays failed.
+            let again: Option<syncbase.core.ExecStep> = try e.step([], [], v.layers(), mut caches)
+            w.push_byte(9)
+            w.push_byte(if again.is_none() { 1 } else { 0 })
+            fail x
+        }
+    }
+}
+
+priv fn run_steps(v: syncbase.core.ReadView, c: Call, mut e: syncbase.core.IndexExecution, mut w: std.bytes.Bytes, mut caches: syncbase.core.ReadCaches) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
     let late = Late { state: c.late }
     let given = Given {}
     let layers = v.layers()
+    let before = c.before
     loop {
         match e.step(given.requests, given.views(), layers, mut caches)? {
             .Need { requests } => {
@@ -424,6 +468,8 @@ priv fn step_through(v: syncbase.core.ReadView, c: Call, mut w: std.bytes.Bytes,
                     put_explain(mut w, e.explain(), true)
                 }
                 given = late.fetch(requests, false)?
+                if before == 0 { given.spoil(c.fault) }
+                before = before.wrapping_sub(1)
             }
             .Done { output } => {
                 put_output(mut w, output)
