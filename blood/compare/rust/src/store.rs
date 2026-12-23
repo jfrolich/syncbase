@@ -1,7 +1,9 @@
 //! Stores, manifests and compactions of `syncbase-core` behind one call, for
 //! `../store.ts`, mirrored by `blood/trial/store.blood`.
 
+use serde::de::DeserializeOwned;
 use syncbase_core::codec::{BinReader, BinWriter};
+use syncbase_core::manifest::{Manifest, ManifestV2, SegmentMeta};
 use syncbase_core::{
     CommittedEvent, ConditionalGetResult, Error, MemoryObjectStore, MemoryWalStore, MutationOp, ObjectStore, PutCondition, Result, WalStore,
 };
@@ -57,14 +59,18 @@ impl ObjectStore for JsObjects {
         loop {
             let n = host(4, prefix, 0, 0, &[], &mut out)?;
             if n <= out.len() {
-                let mut r = BinReader::new(&out[..n]);
-                let mut keys = (0..r.read_u32()?).map(|_| r.read_str()).collect::<Result<Vec<_>>>()?;
+                let mut keys = strings(&out[..n])?;
                 keys.sort();
                 return Ok(keys);
             }
             out.resize(n, 0);
         }
     }
+}
+
+fn strings(data: &[u8]) -> Result<Vec<String>> {
+    let mut r = BinReader::new(data);
+    (0..r.read_u32()?).map(|_| r.read_str()).collect()
 }
 
 /// # Safety
@@ -85,8 +91,40 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         0 => object_program(&MemoryObjectStore::new(), r, w),
         1 => object_program(&JsObjects, r, w),
         2 => wal_program(r, w),
+        // JSON in either direction: what is read, written again.
+        3 => {
+            w.write_raw(&serde_json::to_vec(&json::<Manifest>(r)?).unwrap());
+            Ok(())
+        }
+        4 => {
+            w.write_raw(&ManifestV2::from_json(&r.read_bytes()?)?.to_json()?);
+            Ok(())
+        }
+        5 => manifest_program(r, w),
         _ => Err(Error::Validation("op".into())),
     }
+}
+
+fn json<T: DeserializeOwned>(r: &mut BinReader<'_>) -> Result<T> {
+    serde_json::from_slice(&r.read_bytes()?).map_err(|e| Error::Serialization(e.to_string()))
+}
+
+fn manifest_program(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let mut m: Manifest = json(r)?;
+    for _ in 0..r.read_u32()? {
+        let seq = r.read_u64()?;
+        let add: Vec<SegmentMeta> = json(r)?;
+        if r.read_bool()? {
+            add.into_iter().for_each(|s| m.add_flushed_segment(s, seq));
+        } else {
+            let gone = strings(r.read_bytes()?.as_slice())?;
+            w.write_bool(m.apply_compaction(r.read_u64()?, &gone, add, (seq != 0).then_some(seq)).is_ok());
+        }
+        w.write_u64(m.replay_from());
+        m.segments_newest_first().iter().for_each(|s| w.write_str(&s.id));
+    }
+    w.write_raw(&serde_json::to_vec(&m).unwrap());
+    Ok(())
 }
 
 fn put_failure(w: &mut BinWriter, e: &Error) {

@@ -122,6 +122,7 @@ dependencies = [
 name = "syncbase-trial-rust"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "serde_json",
  "syncbase-core",
 ]

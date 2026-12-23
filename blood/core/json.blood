@@ -1,0 +1,141 @@
+/// Reading records as serde does: unknown fields are skipped, a field given twice or a
+/// required one that is missing is refused, and of equal map keys the last wins. Stricter
+/// than serde in what no writer produces: a record must be an object, not the list of its
+/// fields, a variant must be a string, and skipped values too must nest at most 128 deep
+/// and hold no lone surrogates.
+namespace syncbase.core
+
+/// The failure of a reader that wanted `expected`.
+pub fn refuse(p: std.json.Pull, expected: str) -> std.json.Bad {
+    std.json.Bad { at: p.offset(), field: .None, expected: expected.clone(), found: .Other }
+}
+
+/// Go to the next field of the entered object that is in `names`, at most 64, and answer
+/// its position there. `seen` holds a bit for each field met.
+pub fn json_field(mut p: std.json.Pull, names: [str], mut seen: u64) -> Option<u64> fails { std.json.Bad } {
+    loop {
+        let .Some(key) = p.next_field_key()? else { return .None }
+        for i in 0..names.len() {
+            if !std.json.key_eq(key, names[i]) { continue }
+            if seen & (1 << i) != 0 { fail refuse(p, "a field once") }
+            seen |= 1 << i
+            return .Some(i)
+        }
+        p.skip_value()?
+    }
+}
+
+/// Check that the first `n` fields were met.
+pub fn json_require(p: std.json.Pull, seen: u64, n: u64) fails { std.json.Bad } {
+    let all: u64 = (1 << n) - 1
+    if seen & all != all { fail refuse(p, "every required field") }
+}
+
+/// Go to the next item of a list; its first call enters the list. For `while` loops.
+pub fn json_item(mut p: std.json.Pull, mut inside: bool) -> bool fails { std.json.Bad } {
+    if !inside { p.enter_array()?; inside = true }
+    p.next_elem_kind()?.is_some()
+}
+
+/// Go to the next value of a map and answer its key; its first call enters the map.
+pub fn json_key(mut p: std.json.Pull, mut inside: bool) -> Option<str> fails { std.json.Bad } {
+    if !inside { p.enter_object()?; inside = true }
+    let .Some(raw) = p.next_field_key()? else { return .None }
+    .Some(std.json.key_str(raw)?)
+}
+
+/// Whether the value is `null`, which is then read.
+pub fn json_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Null) { return false }
+    p.read_null()?
+    true
+}
+
+pub fn json_u32(mut p: std.json.Pull) -> u32 fails { std.json.Bad } {
+    let v = p.read_u64()?
+    if v > std.u32.MAX.to_u64() { fail refuse(p, "u32") }
+    v.to_u32()
+}
+
+pub fn json_u8(mut p: std.json.Pull) -> u8 fails { std.json.Bad } {
+    let v = p.read_u64()?
+    if v > 255 { fail refuse(p, "u8") }
+    v.to_u8()
+}
+
+pub fn json_strs(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let (out, inside): (Vec<str>, bool) = ([], false)
+    while json_item(mut p, mut inside)? { out.push(p.read_str()?) }
+    out
+}
+
+/// A map of strings.
+pub fn json_names(mut p: std.json.Pull) -> std.BTreeMap<str, str> fails { std.json.Bad } {
+    let (out, inside) = (std.BTreeMap.new<str, str>(), false)
+    while json_key(mut p, mut inside)? is .Some(k) { out.insert(k, p.read_str()?) }
+    out
+}
+
+/// A map of integers.
+pub fn json_counts(mut p: std.json.Pull) -> std.BTreeMap<str, u64> fails { std.json.Bad } {
+    let (out, inside) = (std.BTreeMap.new<str, u64>(), false)
+    while json_key(mut p, mut inside)? is .Some(k) { out.insert(k, p.read_u64()?) }
+    out
+}
+
+/// A reader of a whole text: refuses lone surrogates, as serde does.
+pub fn json_pull(data: [u8]) -> std.json.Pull { std.json.Pull.with_surrogates(data, .Reject) }
+
+pub fn json_end(p: std.json.Pull) fails { std.json.Bad } { if !p.at_end() { fail refuse(p, "the end") } }
+
+/// A type written as serde_json writes it. There is no trait for reading: the compiler
+/// assumes that a call through one may write what the `Pull` borrows.
+pub trait ToJson { fn write_json(x: Self, mut w: std.json.Writer); }
+
+impl ToJson for u64 { fn write_json(x: u64, mut w: std.json.Writer) { w.u64(x) } }
+impl ToJson for i64 { fn write_json(x: i64, mut w: std.json.Writer) { w.i64(x) } }
+impl ToJson for u32 { fn write_json(x: u32, mut w: std.json.Writer) { w.u64(x.to_u64()) } }
+impl ToJson for u8 { fn write_json(x: u8, mut w: std.json.Writer) { w.u64(x.to_u64()) } }
+impl ToJson for bool { fn write_json(x: bool, mut w: std.json.Writer) { w.bool(x) } }
+impl ToJson for str { fn write_json(x: str, mut w: std.json.Writer) { w.str(x) } }
+
+impl<T: ToJson> ToJson for Vec<T> {
+    fn write_json(x: Vec<T>, mut w: std.json.Writer) {
+        w.begin_array()
+        for v in x { T.write_json(v, mut w) }
+        w.end_array()
+    }
+}
+
+impl<T: ToJson> ToJson for Option<T> {
+    fn write_json(x: Option<T>, mut w: std.json.Writer) { if x is .Some(v) { T.write_json(v, mut w) } else { w.null() } }
+}
+
+impl<T: ToJson> ToJson for (T, T) {
+    fn write_json(x: (T, T), mut w: std.json.Writer) {
+        w.begin_array()
+        T.write_json(x.0, mut w)
+        T.write_json(x.1, mut w)
+        w.end_array()
+    }
+}
+
+impl<T: ToJson> ToJson for std.BTreeMap<str, T> {
+    fn write_json(x: std.BTreeMap<str, T>, mut w: std.json.Writer) {
+        w.begin_object()
+        x.for_each { k, v => put_field(mut w, k, v) }
+        w.end_object()
+    }
+}
+
+/// Write the field `name`.
+pub fn put_field<T: ToJson>(mut w: std.json.Writer, name: str, x: T) {
+    w.key(name)
+    T.write_json(x, mut w)
+}
+
+pub fn to_json<T: ToJson>(x: T) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    T.write_json(x, mut w)
+    w.finish_bytes()
+}

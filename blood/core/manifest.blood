@@ -65,3 +65,54 @@ pub struct Manifest {
 }
 
 pub fn Manifest.new() -> Manifest { Manifest { index: IndexManifest {} } }
+
+/// The sequence number whose later events a reopened engine applies.
+pub fn Manifest.replay_from(m: Manifest) -> u64 {
+    if !m.replay.is_empty() && m.replay[0].kind == .Checkpoint { std.num.max(m.replay[0].seq, m.flushed_seq) } else { m.flushed_seq }
+}
+
+/// Record a flush that wrote `meta` and covers the events up to `flushed_seq`.
+pub fn Manifest.add_flushed_segment(mut m: Manifest, move meta: SegmentMeta, flushed_seq: u64) {
+    m.generation += 1
+    m.flushed_seq = std.num.max(m.flushed_seq, flushed_seq)
+    m.head_seq = std.num.max(m.head_seq, flushed_seq)
+    m.segments.push(meta)
+    m.replay.clear()
+}
+
+/// Put `add` in the place of the segments `remove_ids`. Fails with `Conflict` when the
+/// manifest is not of the generation the compaction read.
+pub fn Manifest.apply_compaction(mut m: Manifest, expected_generation: u64, remove_ids: Vec<str>, move add: Vec<SegmentMeta>, tombstone_watermark: Option<u64>) fails { ObjectError } {
+    if m.generation != expected_generation { fail .Conflict }
+    m.segments.retain { s => !remove_ids.contains(s.id) }
+    for s in move add { m.segments.push(s) }
+    m.tombstone_watermark = std.num.max(m.tombstone_watermark, tombstone_watermark ?? 0)
+    m.generation += 1
+}
+
+/// Positions in `segments`: ascending levels, of one level the newest first.
+pub fn Manifest.segments_newest_first(m: Manifest) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..m.segments.len()]
+    out.sort_by { a, b => m.segments[a].level.cmp(m.segments[b].level).then(m.segments[b].max_seq.cmp(m.segments[a].max_seq)) }
+    out
+}
+
+/// Where `ManifestV2` lists the segments of the levels above 0.
+pub enum ManifestLevels {
+    /// One object for all.
+    Single(str),
+    /// One object for each level, by its number in decimal.
+    PerLevel(std.BTreeMap<str, str>),
+}
+
+/// The root `manifest.json` of a store with one owner at a time, in format 2.
+pub struct ManifestV2 {
+    epoch: u64 = 0
+    /// Segments and packs cover every event up to this.
+    flushed_seq: u64 = 0
+    /// Segments newer than `levels`.
+    l0: Vec<SegmentMeta> = []
+    levels: Option<ManifestLevels> = .None
+    tombstone_watermark: u64 = 0
+    schema_version: u32 = 1
+}
