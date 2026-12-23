@@ -75,6 +75,40 @@ fn Runtime.commit(rt: Runtime, move commit: Commit, move reply: Reply) needs { s
         .Err(e) => match e { .Full { item } | .Closed { item } => item.refuse(rt.post) }
     }
 }
+/// A row for a client that may see it, with a head at which it was so.
+priv fn point_value(s: Space, found: (Option<syncbase.core.Packed>,u64), model: str, id: str, groups: Vec<str>, version: u32, mut head: u64) -> Option<syncbase.core.WireValue> {
+    // The row was the same at every head since its last change.
+    if found.0 is .Some(row) { head = row.updated() }
+    let v: Option<syncbase.core.WireValue> = try point_result(found.0,model,id,groups,std.num.max(head,std.num.min(found.1,s.head())),version)
+    v
+}
+/// An object store for those who must not wait for the disk.
+layer InMemory: syncbase.core.ObjectStore {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } { fail .Storage }
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } { fail .Storage }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } { fail .Storage }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } { fail .Storage }
+    fn delete(key: str) fails { syncbase.core.ObjectError } { fail .Storage }
+    fn list(prefix: str) -> Vec<str> fails { syncbase.core.ObjectError } { fail .Storage }
+    fn put_if(key: str, data: [u8], cond: syncbase.core.PutCondition) -> str fails { syncbase.core.ObjectError } { fail .Storage }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> syncbase.core.ConditionalRead fails { syncbase.core.ObjectError } { fail .Storage }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<syncbase.core.ObjectEntry> fails { syncbase.core.ObjectError } { fail .Storage }
+}
+/// A point read that waits for nothing, or `None`.
+fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u32) -> Option<syncbase.core.WireValue> {
+    if s.failed.load(.Acquire) { return .None }
+    let seen: Option<Option<(Option<syncbase.core.Packed>,u64)>> = provide { InMemory, syncbase.core.BlockHost.None } {
+        let got = s.caches.try_lend { mut c => s.engine.try_read { e =>
+            c.settle(e.manifest)
+            let row: Option<Option<syncbase.core.Packed>> = try e.confirmed_view().get(model,id,mut c.reads)
+            if move row is .Some(r) { Option<(Option<syncbase.core.Packed>,u64)>.Some((move r,e.head_seq())) } else { Option<(Option<syncbase.core.Packed>,u64)>.None }
+        } }
+        got?
+    }
+    let head: u64 = 0
+    let value = point_value(s,(seen?)?,model,id,groups,version,mut head)
+    if s.head() < head { .None } else { value }
+}
 fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     if s.failed.load(.Acquire) { return error_answer() }
     let head: u64 = 0
@@ -91,11 +125,7 @@ fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { 
                     if move row is .Some(r) { .Some((move r,e.head_seq())) } else { .None }
                 }
             }
-            if found is .Some(pair) {
-                // The row was the same at every head since its last change.
-                if pair.0 is .Some(row) { head = row.updated() }
-                let v: Option<syncbase.core.WireValue> = try point_result(pair.0,model,id,user.sync_groups,std.num.max(head,std.num.min(pair.1,s.head())),opts.schema_version); v
-            } else { .None }
+            if found is .Some(pair) { point_value(s,pair,model,id,user.sync_groups,opts.schema_version,mut head) } else { .None }
         }
         .Partial(spec) => return s.read("partial",spec,user.sync_groups,false,opts.schema_version)
         .Read(kind,body) => return s.read(kind,body.spec,user.sync_groups,body.analyze,opts.schema_version)

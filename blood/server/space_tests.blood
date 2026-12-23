@@ -134,3 +134,30 @@ test "after a sync that failed a workspace answers nothing" {
         assert !good && again && frames.len() == 1 && frames[0].contains("storage error") && status == 500
     } }
 }
+priv fn text_of(v: Option<syncbase.core.WireValue>) -> str { if v is .Some(x) { to_json(x) } else { "none" } }
+test "a read that must not wait finds rows in memory, and leaves those on the disk to others" {
+    let opts = Options { auth: .Dev, wal_fsync: false }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let (applied,_,_) = write_group(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(syncbase.core.MutationOp {
+            key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }) }] }],opts)
+        // Not before the log has it.
+        assert s.point_here("m","1",[],1).is_none()
+        let .Some(done) = applied else { assert false; return }
+        s.remember(done.publication,opts.delta_retain)
+        let full = read_call(s,user,.Point("m","1"),opts).value
+        assert text_of(s.point_here("m","1",[],1)) == to_json(full)
+        let force = true
+        while s.step(opts,mut force) ?? false {}
+        assert s.point_here("m","1",[],1).is_none()
+        let again = read_call(s,user,.Point("m","1"),opts).value
+        assert to_json(again) == to_json(full) && text_of(s.point_here("m","1",[],1)) == to_json(full)
+        // All sets of caches are in use.
+        for _ in 0..opts.readers { s.caches.seats.acquire(1) }
+        assert s.point_here("m","1",[],1).is_none()
+        s.caches.seats.release(opts.readers)
+    } }
+}

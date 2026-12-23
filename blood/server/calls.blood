@@ -99,7 +99,7 @@ layer FromCalls(rt: Runtime): http.WorkerLane needs { std.sys.Fs, std.sys.Clock 
         }
         match job {
             .Err(e) => .Err((e,move req))
-            .Ok(j) => { if quick(req) { answer_http(rt,move j,req,true) } else { rt.calls.send(.Http(move j,move req)) }; .Ok(()) }
+            .Ok(j) => { if quick(req) { answer_http(rt,move j,req,true) } else if read_here(rt,req) is .Some(out) { let _ = j.complete(move out) } else { rt.calls.send(.Http(move j,move req)) }; .Ok(()) }
         }
     }
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
@@ -107,8 +107,8 @@ layer FromCalls(rt: Runtime): http.WorkerLane needs { std.sys.Fs, std.sys.Clock 
     }
     fn in_flight() -> u64 { rt.calls.done.with { mut d => if d.1 is .Some(q) { q.in_flight() } else { 0 } } }
 }
-/// Whether the reactor deals with a request itself: a short commit only waits in a queue, and a
-/// switch to another thread costs more than to parse it.
+/// Whether the reactor deals with a commit itself: a short one only waits in a queue, and a switch
+/// to another thread costs more than to parse it.
 priv fn quick(req: http.Request) -> bool { req.method() is .Post && req.body_bytes().len() <= 4096 && std.text.from_utf8_lossy(req.path()) == "/sync/mutate" }
 priv fn answer_http(rt: Runtime, move job: http.OffloadJob<http.Outcome>, req: http.Request, here: bool) needs { std.sys.Fs, std.sys.Clock } {
     match route(rt,req) {
