@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import collections
+import contextlib
 import hmac
 import json
 import random
@@ -218,6 +219,25 @@ def presence(port):
             return frame, gone
 
 
+@contextlib.contextmanager
+def serving(exe, port, root):
+    p = subprocess.Popen([exe, "serve", root], stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            try:
+                connect(port).close()
+                break
+            except OSError:
+                time.sleep(.02)
+        else:
+            raise RuntimeError(f"{exe} did not listen")
+        yield
+    finally:
+        p.terminate()
+        err = p.communicate(timeout=10)[1]
+        assert not err and (exe != blood or p.returncode == 0), (p.returncode, err)
+
+
 def network(root, bench):
     results = []
     peers = []
@@ -230,14 +250,7 @@ def network(root, bench):
             posts.append((f"POST /sync/{route}?user=u HTTP/1.1\r\nHost: x\r\nContent-Type: {mime}\r\n"
                           f"Accept: {mime}\r\nContent-Length: {len(data)}\r\n\r\n").encode() + data)
     for exe, port in [(rust,19452), (blood,19451)]:
-        p = subprocess.Popen([exe, "serve", root], stderr=subprocess.PIPE)
-        try:
-            for _ in range(100):
-                try:
-                    connect(port).close()
-                    break
-                except OSError:
-                    time.sleep(.02)
+        with serving(exe, port, root):
             with connect(port) as slow:
                 slow.sendall(b"GET /health HTTP/1.1\r\nHost:")
                 replies = [exchange(port, request + b" HTTP/1.1\r\nHost: x\r\n" + headers + b"\r\n") for request, headers in [
@@ -253,12 +266,10 @@ def network(root, bench):
                 assert b"400" in bad.recv(1024)
             results.append(replies)
             peers.append(presence(port))
-            if bench:
-                print(exe, "health req/s", round(1e9/statistics.median(asyncio.run(bench_http(port)) for _ in range(3))))
-        finally:
-            p.terminate()
-            err = p.communicate(timeout=10)[1]
-            assert not err and (exe != blood or p.returncode == 0), (p.returncode, err)
+    if bench:
+        with serving(rust, 19452, root), serving(blood, 19451, root):
+            times = paired([19452, 19451], lambda port: asyncio.run(bench_http(port)))
+            print("health req/s Rust Blood time-ratio", *(round(1e9/t) for t in times), round(times[1]/times[0], 2))
     assert peers[0] == peers[1], peers
     counts["ws"] += 2
     for a, b in zip(*results):
@@ -268,13 +279,22 @@ def network(root, bench):
             counts["ws"] += 8
 
 
+def paired(targets, measure):
+    # Alternate the first implementation on each trial, never load both at once.
+    samples = collections.defaultdict(list)
+    for trial in range(6):
+        for target in targets if trial % 2 == 0 else reversed(targets):
+            samples[target].append(measure(target))
+    return [statistics.median(samples[t]) for t in targets]
+
+
 def benchmark(root):
     data = event(1)
     wire = root / "bench-wire"
     wire.write_bytes(compare("bin", root, data))
     for op, n in [("append",10000), ("sync",100), ("json",10000), ("wire",10000)]:
         path = wire if op == "wire" else root / op
-        times = [statistics.median(invoke(exe,op,path,data,n) for _ in range(3)) for exe in [rust,blood]]
+        times = paired([rust,blood], lambda exe: invoke(exe,op,path,data,n))
         print(op, "ns/op Rust Blood ratio", *(round(t,2) for t in times), round(times[1]/times[0],2))
 
 
