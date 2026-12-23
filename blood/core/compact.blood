@@ -1,0 +1,72 @@
+namespace syncbase.core
+
+priv fn rust_trim(s: str) -> view str {
+    let i: u64 = 0
+    let start = s.len()
+    let end = s.len()
+    while i < s.len() {
+        let d = std.text.decode_char_bounded(s, i, s.len())
+        if !std.text.is_whitespace(d.c) {
+            if start == s.len() { start = i }
+            end = i+d.len
+        }
+        i += d.len
+    }
+    s[start..end]
+}
+priv fn ascii_lower(s: str) -> str {
+    let bytes = copy_bytes(s)
+    for i in 0..bytes.len() { if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] += 32 } }
+    bytes.into_str() ?? ""
+}
+pub fn normalize_crdt_codec(codec: str) -> str { ascii_lower(rust_trim(codec)).replace("-", "_") }
+pub fn SchemaDescriptor.codec_for(s: SchemaDescriptor, model: str, field: str) -> Option<str> {
+    let .Some(m) = s.get_model(model) else { return .None }
+    for f in m.fields {
+        if f.name == field {
+            if f.crdt_codec is .Some(c) { return .Some(normalize_crdt_codec(c)) }
+            return .None
+        }
+    }
+    .None
+}
+
+// Only hosts providing the Yjs layer reach the Yjs decoder and merger.
+pub service CrdtHost {
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error>;
+}
+pub layer CrdtHost.Yjs: CrdtHost {
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> {
+        if id != 1 { return .Err(.Corrupt) }
+        for data in inputs {
+            if (try syncbase.yjs.validate_yrs_v1_update(data)).is_err() { return .Err(.Corrupt) }
+        }
+        let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(inputs) else { return .Err(.Corrupt) }
+        .Ok(move checkpoint)
+    }
+}
+pub layer CrdtHost.None: CrdtHost {
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> { .Err(.Corrupt) }
+}
+pub struct CrdtRegistry { codecs: std.BTreeMap<str, u32> }
+pub fn CrdtRegistry.new() -> CrdtRegistry { CrdtRegistry { codecs: std.BTreeMap.new<str, u32>() } }
+pub fn CrdtRegistry.register(mut r: CrdtRegistry, name: str, id: u32) { r.codecs.insert(normalize_crdt_codec(name), id) }
+pub fn CrdtFieldState.append_only(mut state: CrdtFieldState) {
+    state.updates.sort()
+    state.updates.dedup()
+}
+pub fn CrdtRegistry.compact(r: CrdtRegistry, schema: SchemaDescriptor, model: str, field: str, mut state: CrdtFieldState) needs { CrdtHost } fails { Error } {
+    if state.updates.is_empty() { return }
+    state.append_only()
+    let .Some(codec) = schema.codec_for(model, field) else { return }
+    let handler = r.codecs.get_cloned(codec)
+    if handler.is_none() && codec != "pn_counter" && codec != "lww_set" && codec != "fractional_order" { return }
+    let inputs: Vec<Vec<u8>> = []
+    if !state.checkpoint.is_empty() { inputs.push(state.checkpoint.clone()) }
+    for update in state.updates { inputs.push(update.bytes.clone()) }
+    if handler is .Some(id) {
+        let .Ok(bytes) = CrdtHost.merge(id, inputs) else { fail .Corrupt }
+        state.checkpoint = move bytes
+    } else { state.checkpoint = merge_builtin_crdt(codec, inputs)? }
+    state.updates.clear()
+}

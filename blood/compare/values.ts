@@ -3,7 +3,7 @@ import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W 
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
-const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16"];
+const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact"];
 const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
@@ -117,5 +117,46 @@ for (seed = 1; seed <= seeds; seed++) {
   check(9,logs(codec,states.reverse()));
   check(9,logs(codec,[states[0]!,raw]));
   check(10,new W().str(r.pick(bounds)).str(r.pick(bounds)).u8(r.int(12)).done());
+  const writes = new W().raw(a).u64(r.int(6)).u8(4);
+  for (let i=0;i<4;i++) {
+    const tag=r.int(5);
+    writes.u8(tag).str(r.pick(["n","body","title"]));
+    value(writes,r);
+    writes.u8(r.int(3));
+    if (tag>=3) writes.bytes(bits);
+    if (tag===4) writes.u64(r.int(5));
+  }
+  check(12,writes.done());
+  const commands = new W().raw(b).u64(r.int(7)).u8(3);
+  for (const cmd of ["append", "append", seed%17 ? "append" : "unknown"]) commands.u8(5).str(cmd).u8(4).str(r.pick(words)).u8(0);
+  check(13,commands.done());
+  const compact = new W().str(seed%7 ? `\u2003${codec.toUpperCase().replaceAll("_","-")} ` : "unknown").u64(0).str("").u32(3);
+  for (const state of states) compact.u64(r.int(3)).bytes(state);
+  check(14,compact.done());
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
+
+if (process.argv.includes("--bench")) {
+  // End-to-end Wasm calls, including the identical input and result copies.
+  const text = "Priority issue reported by customer 44 click here to reproduce ".repeat(8);
+  const writes = new W().raw(row(rng(1))).u64(6).u8(12);
+  for(let i=0;i<12;i++) writes.u8(1).str(`field${i}`).u8(4).str(`update${i}`).u8(0);
+  for (const [op,data] of [
+    [7,indexed("Priority issue reported by customer 44",new W().u8(2).u64(42).done(),"__ordx:both")],
+    [6,new W().str(text).str("priority cust").u8(1).done()],
+    [9,logs("pn_counter",Array.from({length:24},(_,i)=>wire({p:{["client"+(i%5)]:i},n:{other:i%2}})))],
+    [12,writes.done()],
+  ] as const) {
+    check(op,data);
+    const ms = [rust,blood].map(engine=>{
+      const times=[];
+      for(let j=0;j<7;j++) {
+        const start=performance.now();
+        for(let i=0;i<1500;i++) engine.values(op,data);
+        times.push((performance.now()-start)/1.5);
+      }
+      return times.sort((a,b)=>a-b)[3]!;
+    });
+    console.log(`${ops[op]} rust ${ms[0]!.toFixed(2)} us blood ${ms[1]!.toFixed(2)} us ratio ${(ms[1]!/ms[0]!).toFixed(2)}`);
+  }
+}

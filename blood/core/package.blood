@@ -1,5 +1,5 @@
 Package {
     name: "syncbase.core"
     caps: []
-    deps: [Dep { name: "lz4", source: .Blood, caps: [] }]
+    deps: [Dep { name: "lz4", source: .Blood, caps: [] }, Dep { name: "syncbase.yjs", caps: [] }]
 }

@@ -100,6 +100,17 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
                 i = end
             }
         }
+        12 | 13 => mutations(mut r, op == 13, mut w)?
+        14 => {
+            let codec = r.text()?
+            let c = r.crdt_state()?
+            let s = syncbase.core.SchemaDescriptor.new()
+            s.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema {
+                name: "f", field_type: .Crdt, crdt_codec: .Some(move codec) }] })
+            let registry = syncbase.core.CrdtRegistry.new()
+            provide { syncbase.core.CrdtHost.None } { registry.compact(s, "m", "f", mut c)? }
+            c.encode(mut w)
+        }
         _ => fail .InvalidTag
     }
 }
