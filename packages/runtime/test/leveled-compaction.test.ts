@@ -667,7 +667,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const renamed = defineMigration({
       fromVersion: 1,
       toVersion: 2,
-      up: (row, key) => ({ key: { model: "Issue", id: `v2-${key.id}` }, row }),
+      up: (row, key) => ({ key: { model: "Issue", id: rid(`v2-${key.id}`) }, row }),
     });
     // Below the fan-in and not forced: the outdated segments alone make it due.
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [renamed] }))!;
@@ -686,8 +686,8 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(userSegments.reduce((n, s) => n + s.rowCount, 0)).toBe(30);
     expectLeveled(after.segments.byLevel, 16 * 1024 * 1024);
     const ids = (await bootstrapTitles(store)).map(([id]) => id);
-    expect(ids).toHaveLength(30);
-    expect(ids.every((id) => id.startsWith("v2-"))).toBe(true);
+    const rekeyed = Array.from({ length: 30 }, (_, i) => rid(`v2-${rid(`i-${Math.floor(i / 10)}-${i % 10}`)}`));
+    expect(ids.sort()).toEqual(rekeyed.sort());
     // Nothing but the referenced segments is left: the sorted runs are gone.
     const live = after.segments.all.map((s) => segmentObjectKey(PREFIX, s.id)).sort();
     expect(store.keys().filter((k) => k.includes("/segments/")).sort()).toEqual(live);
@@ -1300,6 +1300,21 @@ describe("RFC 0002 hardening: per-segment streaming migration", () => {
     expect(deepest.length).toBeGreaterThan(100);
     const next = await compactLeveledOnce({ store: fx.store, prefix: PREFIX, schema: streamSchema, codec: fx.wasmCodec, schemaVersion: 2, migrations, options: { maxSegmentBytes: 1024 * 1024 } });
     expect(next?.migration ?? false).toBe(false);
+  });
+
+  test("a migration that returns a row ID no write can name fails and publishes nothing", async () => {
+    const store = new MemoryObjectStore();
+    const v1 = v2Sequencer(store, bunSqlite());
+    await v1.commitBatch(entry(uniqueTag("g"), [put(rid("i1"), { title: "kept", votes: 1 }, ["team:a"])]));
+    await v1.flushL0ToR2();
+    const before = store.keys().sort();
+    const root = await (await store.get(`${PREFIX}/manifest.json`))!.text();
+    const bad = defineMigration({ fromVersion: 1, toVersion: 2, up: (row, key) => ({ key: { model: key.model, id: "bad" }, row }) });
+    await expect(compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [bad] })).rejects.toThrow(
+      `migration v1 -> v2 of Issue '${rid("i1")}': invalid row ID 'bad'`,
+    );
+    expect(store.keys().sort()).toEqual(before);
+    expect(await (await store.get(`${PREFIX}/manifest.json`))!.text()).toBe(root);
   });
 
   test("a failed migration deletes everything it uploaded", async () => {

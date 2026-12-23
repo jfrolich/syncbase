@@ -1,6 +1,6 @@
 import { opToRustJson, rustJsonToOp } from "./engine-binding.ts";
 import { decodeRows, encodeRows } from "./row-codec.ts";
-import type { MutationOp, PendingMutation, RowKey, RowState } from "./types.ts";
+import { rowIdError, type MutationOp, type PendingMutation, type RowKey, type RowState } from "./types.ts";
 
 export type DeclarativeCastKind = "string" | "int" | "float" | "bool";
 
@@ -239,7 +239,10 @@ export class MigrationRegistry {
           }
           const res = up(item.row, item.key);
           if (res === null) continue;
-          const next = "key" in res && "row" in res ? { key: res.key, row: res.row } : { key: item.key, row: res };
+          const rekeyed = "key" in res && "row" in res;
+          const next = rekeyed ? { key: res.key, row: res.row } : { key: item.key, row: res };
+          const invalid = rekeyed && rowIdError(next.key.id);
+          if (invalid) throw new Error(`migration v${mig.fromVersion} -> v${mig.toVersion} of ${item.key.model} '${item.key.id}': ${invalid}`);
           // The row stays in its partition, which a migration need not know about.
           if (item.row.partition !== undefined && next.row.partition === undefined) next.row = { ...next.row, partition: item.row.partition };
           out.push(next);

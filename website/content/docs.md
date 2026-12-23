@@ -1578,7 +1578,7 @@ syncbase migrate ./data --schema schema.ts --apply
 syncbase inspect ./data                         # dump WAL and segments
 ```
 
-Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `StateFlow` models and Rust schema metadata from one canonical `schema.ir.json`. Migrations (`mig.step(from, to, [...])`) run forward on persisted client replicas, on pending writes, and on read for server segments not yet compacted.
+Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `StateFlow` models and Rust schema metadata from one canonical `schema.ir.json`. Migrations (`mig.step(from, to, [...])`) run forward on persisted client replicas, on pending writes, and on read for server segments not yet compacted. A hand-written `up` that returns a new key must give it a [UUID row ID](#row-ids); any other ID fails the migration, and the stored data stays as it was.
 
 ## Storage engine
 
