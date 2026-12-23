@@ -9,6 +9,8 @@ struct Ask { id: Option<syncbase.core.WireValue>, binary: bool }
 linear enum Work {
     /// An HTTP request whose body is here.
     Http(http.OffloadJob<http.Outcome>,http.Request)
+    /// A commit whose workspace is not open yet.
+    Commit(http.OffloadJob<http.Outcome>,Commit,bool)
     /// A message on a WebSocket that needs the engine, or that is long.
     Message(u64,User,Words,bool,bool)
     /// Open the workspace of a new WebSocket and tell it the head.
@@ -28,7 +30,7 @@ fn Calls.close(move c: Calls) {
         if move pair.1 is .Some(q) { q.release() }
     } }
 }
-priv fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
+priv fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Commit(job,_,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
 fn Calls.send(c: Calls, move w: Work) {
     match c.work.send(move w) {
         .Ok(_) => {}
@@ -73,7 +75,7 @@ fn Post.close(move p: Post) needs { std.sys.Net } {
 
 /// The request threads in the place of the HTTP package's pool: a commit's answer comes from
 /// whoever syncs the log, so no thread waits for the disk.
-layer FromCalls(rt: Runtime): http.WorkerLane {
+layer FromCalls(rt: Runtime): http.WorkerLane needs { std.sys.Fs, std.sys.Clock } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { rt.calls.work.is_closed() }
     // The limit is per connection, and an answer is in memory by then anyway.
@@ -97,13 +99,26 @@ layer FromCalls(rt: Runtime): http.WorkerLane {
         }
         match job {
             .Err(e) => .Err((e,move req))
-            .Ok(j) => { rt.calls.send(.Http(move j,move req)); .Ok(()) }
+            .Ok(j) => { if quick(req) { answer_http(rt,move j,req,true) } else { rt.calls.send(.Http(move j,move req)) }; .Ok(()) }
         }
     }
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
         rt.calls.done.with { mut d => if d.1 is .Some(q) { q.drain_into(mut out) } else { 0 } }
     }
     fn in_flight() -> u64 { rt.calls.done.with { mut d => if d.1 is .Some(q) { q.in_flight() } else { 0 } } }
+}
+/// Whether the reactor deals with a request itself: a short commit only waits in a queue, and a
+/// switch to another thread costs more than to parse it.
+priv fn quick(req: http.Request) -> bool { req.method() is .Post && req.body_bytes().len() <= 4096 && std.text.from_utf8_lossy(req.path()) == "/sync/mutate" }
+priv fn answer_http(rt: Runtime, move job: http.OffloadJob<http.Outcome>, req: http.Request, here: bool) needs { std.sys.Fs, std.sys.Clock } {
+    match route(rt,req) {
+        .Done(out) => { let _ = job.complete(move out) }
+        .Commit(user,mutations,binary) => {
+            // To open a workspace takes long.
+            if here && rt.open_head(user.workspace_id).is_none() { rt.calls.send(.Commit(move job,Commit { user, mutations },binary)) }
+            else { rt.commit(Commit { user, mutations },.Http(move job,binary)) }
+        }
+    }
 }
 /// More than the reactor takes connections, each with one request at a time.
 priv const MAX_CALLS: u64 = 65536
@@ -134,10 +149,8 @@ fn worker(rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
         match (try rt.calls.work.recv()) {
             .Err(_) => { return }
             .Ok(w) => match w {
-                .Http(job,req) => match route(rt,req) {
-                    .Done(out) => { let _ = job.complete(move out) }
-                    .Commit(user,mutations,binary) => rt.commit(Commit { user, mutations },.Http(move job,binary))
-                }
+                .Http(job,req) => answer_http(rt,move job,req,false)
+                .Commit(job,c,binary) => rt.commit(move c,.Http(move job,binary))
                 .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,words,binary,answer)
                 .Join(peer,id) => {
                     let head: Option<u64> = .None
