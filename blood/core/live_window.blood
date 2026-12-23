@@ -1,0 +1,51 @@
+namespace syncbase.core
+
+priv fn adjusted(n: u64, delta: i64) -> u64 {
+    // Rust casts through i64 before adding the delta.
+    let signed = if n <= std.i64.MAX.to_u64() { n.to_i64() } else { -1-(std.u64.MAX-n).to_i64() }
+    std.num.max(signed.saturating_add(delta),0).to_u64()
+}
+priv fn window_values(q: QuerySpec, result: SubResult, rows: Vec<(RowKey,RowState)>, i: u64) -> Option<Vec<Value>> {
+    let score: Option<f64> = .None
+    if result.scores is .Some(scores) && i < scores.len() { score = scores[i] }
+    let id = result.ids[i]
+    for item in rows {
+        if item.0.id == id && (try extract_sort_values(q.sort,id,item.1,score)) is .Ok(values) { return .Some(move values) }
+    }
+    .None
+}
+priv fn window_result(e: SyncbaseEngine, req: SubscribeRequest, facts: SubResult, delta: i64, mut c: ReadCaches)
+    -> (SubResult,Vec<(RowKey,RowState)>) needs { ObjectStore, BlockHost } {
+    if req.mode == .Count || req.mode == .Aggregate {
+        let result = facts.clone()
+        if facts.count is .Some(n) { result.count = .Some(adjusted(n,delta)) }
+        return (move result,[])
+    }
+    let pair = run_subscription(e,req,mut c)
+    if pair.0.error.is_some() { return pair }
+    let out = move pair.0
+    let rows = move pair.1
+    if facts.total is .Some(n) { out.total = .Some(adjusted(n,delta)) }
+    if !facts.has_next { return (move out,move rows) }
+    let q = req.spec
+    if facts.next_cursor is .Some(b) && !q.sort.any({ f => f.field == "_score" }) {
+        for i in 0..out.ids.len() {
+            if window_values(q,out,rows,i) is .Some(values) && compare_sort_tuples(values,out.ids[i],b.sort_values,b.last_id,q.sort) == .Greater {
+                let gone = std.BTreeSet.new<str>()
+                for j in i..out.ids.len() { let _ = gone.insert(out.ids[j].clone()) }
+                rows.retain { pair => !gone.contains(pair.0.id) }
+                out.ids.truncate(i)
+                if out.scores.take() is .Some(scores) { scores.truncate(i); out.scores = .Some(move scores) }
+                break
+            }
+        }
+    }
+    out.has_next = true
+    out.next_cursor = .None
+    if out.ids.is_empty() { out.next_cursor = facts.next_cursor.clone() }
+    else if window_values(q,out,rows,out.ids.len()-1) is .Some(vals) {
+        out.next_cursor = .Some(QueryCursor { version: 1, model: q.model.clone(), binding_hash: query_binding_hash(q),
+            sort_values: move vals, last_id: out.ids[out.ids.len()-1].clone() })
+    }
+    (move out,move rows)
+}

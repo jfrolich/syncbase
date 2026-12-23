@@ -1,0 +1,171 @@
+namespace syncbase.server
+
+pub const PREALLOC_BYTES: u64 = 4194304
+priv const ROTATE_BYTES: u64 = 16777216
+
+pub linear struct ServerWal {
+    priv root: str
+    priv files: Vec<(u64,str)>
+    priv fsync: bool
+    priv current: Option<std.os.Fd> = .None
+    priv used: u64 = 0
+    priv allocated: u64 = 0
+    priv last: u64 = 0
+    priv record: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
+    priv saved: Option<Vec<u8>> = .None
+}
+
+pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let dir = syncbase.native_store.open("$root/wal")?
+    let files: Vec<(u64,str)> = []
+    let entries = std.sys.Fs.list_lossless(dir) catch { _ => fail .Storage }
+    for entry in entries.entries {
+        let name = std.text.strip_suffix(entry.name,".wal") catch { std.NotFound { .. } => continue }
+        let first = std.text.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        files.push((first,"$dir/${entry.name}"))
+    }
+    files.sort_by_key { f => f.0 }
+    ServerWal { root: root.clone(), files, fsync }
+}
+
+priv fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+pub fn ServerWal.close(move log: ServerWal) needs { std.sys.Fs } {
+    match log { ServerWal { current, .. } => close_file(move current) }
+}
+pub fn ServerWal.sync(log: ServerWal) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if log.fsync && log.current is .Some(fd) { std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage } }
+}
+fn ServerWal.sync_path(log: ServerWal) -> Option<str> {
+    if log.fsync && log.current.is_some() { return .Some(log.files[log.files.len()-1].1.clone()) }
+    .None
+}
+pub fn ServerWal.first_seq(log: ServerWal) -> Option<u64> {
+    if log.files.len() == 0 { return .None }
+    .Some(log.files[0].0)
+}
+pub fn ServerWal.stage_groups(mut log: ServerWal, seq: u64, move groups: EventGroups) { log.pending.insert(seq,move groups) }
+pub fn ServerWal.clear_staged(mut log: ServerWal) { log.pending = std.BTreeMap.new<u64,EventGroups>() }
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n = std.sys.Fs.write_at(fd, at+pos, data[pos..]) catch { _ => fail .Storage }
+        if n == 0 { fail .Storage }
+        pos += n
+    }
+}
+
+pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedEvent>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if events.len() == 0 { return }
+    log.record.clear()
+    log.record.push_u64_le(0)
+    encode_events(mut log.record, events, mut log.pending) catch { _ => fail .Storage }
+    let len = log.record.len()-8
+    if len > 4294967295 { fail .Storage }
+    let crc = std.hash.crc32(log.record.view_of()[8..])
+    log.record.put_u32_le(0,len.to_u32())
+    log.record.put_u32_le(4,crc)
+    if log.used >= ROTATE_BYTES && log.current is .Some(fd) {
+        std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage }
+        close_file(std.mem.replace(mut log.current,.None))
+    }
+    if log.current is .None {
+        let first = events[0].seq
+        let dir = "${log.root}/wal"
+        let name = ""
+        name.push_u64_pad_start(first,20,std.text.Char(48))
+        let path = "$dir/$name.wal"
+        let file = std.sys.Fs.open(path,.ReadWriteCreateTrunc) catch { _ => fail .Storage }
+        syncbase.native_store.sync_dir(dir) catch { e => { std.sys.Fs.close_quiet(move file); fail e } }
+        if log.files.len() == 0 || log.files[log.files.len()-1].1 != path { log.files.push((first,path)) }
+        close_file(std.mem.replace(mut log.current,.Some(move file)))
+        log.used = 0
+        log.allocated = 0
+    }
+    let .Some(fd) = log.current else { fail .Storage }
+    let end = log.used + log.record.len()
+    if log.fsync && end > log.allocated {
+        let zeros = std.bytes.Bytes.zeroed(1048576)
+        let to = ((end-1)/PREALLOC_BYTES+1)*PREALLOC_BYTES
+        while log.allocated < to {
+            write_all_at(fd,log.allocated,zeros.view_of())?
+            log.allocated += zeros.len()
+        }
+    }
+    write_all_at(fd,log.used,log.record.view_of())?
+    log.used = end
+    log.last = std.num.max(log.last,events[events.len()-1].seq)
+}
+
+priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let .Some(bytes) = syncbase.native_store.read_optional(path)? else { return }
+    let data = bytes.view_of()
+    let at: u64 = 0
+    while data.len()-at >= 8 {
+        let len = std.bytes.load_u32_le(data,at).to_u64()
+        if len == 0 || len > data.len()-at-8 { break }
+        let payload = data[at+8..at+8+len]
+        if std.hash.crc32(payload) != std.bytes.load_u32_le(data,at+4) { break }
+        let events = decode_payload(payload) catch { _ => fail .Storage }
+        for entry in events { if entry.event.seq > after { out.push(entry.clone()) } }
+        at += len+8
+    }
+    for b in data[at..] {
+        if b == 0 { continue }
+        if !last { fail .Storage }
+        if cut {
+            let fd = std.sys.Fs.open(path,.WriteOnly) catch { _ => fail .Storage }
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd,at) catch { _ => fail .Storage }
+            std.sys.Fs.sync(fd,.Stable) catch { _ => fail .Storage }
+        }
+        break
+    }
+}
+
+pub fn ServerWal.read_history(mut log: ServerWal, after: u64) -> Vec<History> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let out: Vec<History> = []
+    for i in 0..log.files.len() {
+        let last = i+1 == log.files.len()
+        if !last && (after == std.u64.MAX || log.files[i+1].0 <= after+1) { continue }
+        scan(log.files[i].1,last,last && log.current is .None,after,mut out)?
+    }
+    if out.len() > 0 { log.last = std.num.max(log.last,out[out.len()-1].event.seq) }
+    out
+}
+
+pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let removed: u64 = 0
+    defer {
+        let i: u64 = 0
+        log.files.retain { _ => i += 1; i > removed }
+    }
+    while removed < log.files.len() {
+        if removed+1 == log.files.len() {
+            if log.last == 0 || log.last > seq { break }
+            close_file(std.mem.replace(mut log.current,.None))
+        } else if seq != std.u64.MAX && log.files[removed+1].0 > seq+1 { break }
+        std.sys.Fs.remove(log.files[removed].1) catch { e => { if !(e.kind is .NotFound) { fail .Storage } } }
+        removed += 1
+    }
+}
+
+priv fn comparable(m: syncbase.core.Manifest) -> Vec<u8> {
+    let copy = m.clone()
+    copy.head_seq = 0
+    syncbase.core.to_json(copy).into_vec()
+}
+pub fn ServerWal.load_manifest(mut log: ServerWal) -> syncbase.core.Manifest needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let m = provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.load_manifest()? }
+    log.saved = .Some(comparable(m))
+    m
+}
+pub fn ServerWal.save_manifest(mut log: ServerWal, m: syncbase.core.Manifest) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let bytes = comparable(m)
+    if log.saved is .Some(old) && old == bytes { return }
+    provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.save_manifest(m)? }
+    log.saved = .Some(move bytes)
+}

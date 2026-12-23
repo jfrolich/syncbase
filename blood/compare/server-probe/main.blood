@@ -1,0 +1,82 @@
+namespace syncbase.server_probe
+
+priv fn elapsed(start: u64, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if n > 1 { std.sys.Stdio.eprintln("${std.sys.Clock.now()-start}") }
+}
+
+priv fn run(op: str, root: str, text: str, n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, syncbase.core.Error, syncbase.core.ObjectError } {
+    if op == "sign" { return syncbase.core.copy_bytes(syncbase.server.sign_token(syncbase.core.Json.parse(text)?,"key")) }
+    if op == "verify" {
+        if syncbase.server.verify_token(text,"key",42.0) is .Some(_) { return [49] }
+        return [48]
+    }
+    if op == "json" || op == "bin" || op == "wire" {
+        let data = if op == "wire" { std.sys.Fs.read(root)? } else { syncbase.core.copy_bytes(text) }
+        let out: Vec<u8> = []
+        let start = std.sys.Clock.now()
+        for _ in 0..n { out = syncbase.server.emit(syncbase.server.parse_body(data,op == "wire")?,op != "json") }
+        elapsed(start,n)
+        return out
+    }
+    if op == "put" || op == "get" {
+        provide { syncbase.native_store.FsObjectStore(syncbase.native_store.open(root)?) } {
+            if op == "put" { syncbase.core.ObjectStore.put(text,text)? }
+            return syncbase.core.ObjectStore.get(text)?
+        }
+    }
+    let log = syncbase.server.ServerWal.open(root,op == "sync")?
+    defer log.close()
+    provide { syncbase.native_store.FsWalStore(root.clone()) } {
+        if op == "read" || op == "lines" {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91)
+            if op == "read" {
+                for h in log.read_history(0)? {
+                    if out.len() > 1 { out.push_byte(44) }
+                    out.push_bytes(h.event.to_json())
+                }
+            } else {
+                for r in syncbase.core.WalStore.read_from(0)? {
+                    if out.len() > 1 { out.push_byte(44) }
+                    out.push_bytes(r.event)
+                }
+            }
+            out.push_byte(93)
+            return out.into_vec()
+        }
+        let event = syncbase.native_store.event(text)?
+        let start = std.sys.Clock.now()
+        let events: Vec<syncbase.core.CommittedEvent> = [event]
+        for _ in 0..n {
+            let seq = events[0].seq
+            if op == "jsonl" {
+                syncbase.core.WalStore.append([syncbase.core.WalRecord { seq, event: syncbase.core.copy_bytes(events[0].to_json()) }])?
+            } else {
+                log.stage_groups(seq,syncbase.server.EventGroups { after: ["g"] })
+                log.append(events)?
+                log.sync()?
+            }
+            events[0].seq += 1
+        }
+        elapsed(start,n)
+    }
+    []
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "serve" {
+            provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live, syncbase.server.Stub } {
+                let ok: Option<()> = try syncbase.server.serve(19451,syncbase.server.Options { auth: .Dev })
+                if ok is .None { return 1 }
+                return 0
+            }
+        }
+        if args.len() != 4 { return 2 }
+        let result: Option<Vec<u8>> = try run(args[0],args[1],args[2],std.num.parse_u64(args[3]) ?? 1)
+        let .Some(out) = result else { return 1 }
+        if (try std.sys.Stdio.write_out(out)) is .Err(_) { return 2 }
+        0
+    }
+}

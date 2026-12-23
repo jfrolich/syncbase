@@ -1,0 +1,69 @@
+namespace syncbase.server_load
+
+// Publish a generation under the mutex, then read the pinned generation without
+// holding it. The reader and the syncer both check that no torn pair is visible.
+priv struct State { seq: u64, rows: Vec<u64> }
+priv fn snapshot(seq: u64) -> std.sync.Shared<State> {
+    std.sync.Shared.new(State { seq, rows: Vec.filled(64,seq) })
+}
+priv fn read(root: std.sync.Mutex<std.sync.Shared<State>>) -> u64 {
+    let pin = root.with { mut current => current.share() }
+    defer pin.release()
+    pin.with { state =>
+        for n in state.rows { assert n == state.seq }
+        state.seq
+    }
+}
+priv fn reader(root: std.sync.Mutex<std.sync.Shared<State>>, end: u64) -> u64 needs { std.sys.Clock } {
+    let count: u64 = 0
+    let prev: u64 = 0
+    while std.sys.Clock.now() < end {
+        let n = read(root)
+        assert n >= prev
+        prev = n
+        count += 1
+    }
+    count
+}
+priv fn syncer(root: std.sync.Mutex<std.sync.Shared<State>>, queue: std.sync.Channel<u64>) -> (u64,u64) {
+    let ack: u64 = 0
+    let batches: u64 = 0
+    while (try queue.recv()) is .Ok(first) {
+        assert first == ack+1
+        ack = first
+        while queue.try_recv() is .Ok(next) { assert next == ack+1; ack = next }
+        assert read(root) >= ack
+        batches += 1
+    }
+    (ack,batches)
+}
+pub fn main() {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let root = std.sync.Mutex.new(snapshot(0))
+        let queue = std.sync.Channel.new<u64>(64)
+        let start = std.sys.Clock.now()
+        let end = start+60000000000
+        let success = scope {
+            let sync = fork { syncer(root,queue) }
+            let a = fork { reader(root,end) }
+            let b = fork { reader(root,end) }
+            let seq: u64 = 0
+            while std.sys.Clock.now() < end {
+                seq += 1
+                let old = root.with { mut current => std.mem.replace(mut current,snapshot(seq)) }
+                old.release()
+                if queue.send(seq) is .Err(_) { break }
+            }
+            queue.close()
+            let (ack,groups) = sync.join_ok()
+            let left = a.join_ok()
+            let right = b.join_ok()
+            std.sys.Stdio.eprintln("elapsed_ms=${(std.sys.Clock.now()-start)/1000000} readers=$left,$right writes=$seq groups=$groups ack=$ack")
+            ack == seq && left > 0 && right > 0
+        }
+        queue.release()
+        let last = root.into_inner()
+        last.release()
+        assert success
+    }
+}

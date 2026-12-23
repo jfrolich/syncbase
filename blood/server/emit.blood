@@ -1,0 +1,40 @@
+namespace syncbase.server
+
+priv fn json(mut out: std.json.Writer, v: syncbase.core.WireValue) {
+    match v {
+        .Null | .Undefined => out.null()
+        .Bool(b) => out.bool(b)
+        .Int(n) => out.i64(n.to_i64())
+        .Float(x) => {
+            if !x.is_finite() { out.null() }
+            else if x == 0.0 { out.i64(0) }
+            else { out.raw(syncbase.core.float_text(x,false)) catch { std.json.Bad { .. } => out.null() } }
+        }
+        .String(s) => out.str(s)
+        .Bytes(b) => { out.begin_object(); out.key("__u8"); out.value(b); out.end_object() }
+        .Array(items) => {
+            out.begin_array()
+            for item in items { json(mut out,item) }
+            out.end_array()
+        }
+        .Object(items) => {
+            out.begin_object()
+            for pair in items {
+                if pair.1 is .Undefined { continue }
+                out.key(pair.0); json(mut out,pair.1)
+            }
+            out.end_object()
+        }
+    }
+}
+pub fn to_json(v: syncbase.core.WireValue) -> str {
+    let out = std.json.Writer.new()
+    json(mut out,v)
+    out.finish()
+}
+pub fn emit(v: syncbase.core.WireValue, binary: bool) -> Vec<u8> {
+    if binary { return syncbase.core.encode_wire(v) }
+    let out = std.json.Writer.new()
+    json(mut out,v)
+    out.finish_bytes().into_vec()
+}

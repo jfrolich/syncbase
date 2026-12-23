@@ -1,0 +1,64 @@
+namespace syncbase.server
+
+test "the engine recovers grouped server events, persists the flush and remembers retained identities" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev, wal_fsync: false, delta_retain: 1 }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+        let user = User { user_id: "a", workspace_id: "a/b", sync_groups: ["g"] }
+        let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([("x",.I64(1))]), groups: .Some(["g"]) }
+        let m = Mutation { client_event_id: "a", coalesced: [], op: .Ok(op) }
+        let req = Commit { user, mutations: [m.clone(),m.clone()] }
+        {
+            let s = Space.open(tmp.path(),"a/b",opts)?
+            defer s.close()
+            let group = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply([req])? }
+            assert group.answers[0].acked == ["a"] && group.answers[0].events.len() == 1
+        }
+        {
+            let s = Space.open(tmp.path(),"a/b",opts)?
+            defer s.close()
+            assert s.head == 1 && s.ids.contains("a")
+            assert s.delta(0,["g"],0)?.events.len() == 1 && s.delta(0,["b"],0)?.events.is_empty()
+            while s.step(opts,true)? {}
+            assert s.engine.memtable_len() == 0
+        }
+        let s = Space.open(tmp.path(),"a/b",opts)?
+        defer s.close()
+        assert s.head == 1 && s.engine.manifest.flushed_seq == 1
+        let result = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.bootstrap(["m"],["g"],1)? }
+        assert result.get("rows") is .Some(.Array(rows)) && rows.len() == 1
+    }
+}
+
+test "the writer and syncer acknowledge a retry after a durable publication" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let m = Mutation { client_event_id: "a", coalesced: [], op: .Ok(syncbase.core.MutationOp {
+            key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }) }
+        let rt = Runtime.new(tmp.path(),opts)
+        match rt { Runtime { state, writes, syncs, jobs, live } => {
+            defer { let finished = Runtime { state, writes, syncs, jobs, live }; finished.close() }
+            scope {
+            let w = fork { writer(state,writes,syncs,10) }
+            let sync = fork { syncer(state,syncs,jobs,live) }
+            let job = fork { job_thread(state,jobs) }
+            let one = submit_for_test(state,writes,live,user,m)
+            let retry = submit_for_test(state,writes,live,user,m)
+            writes.close()
+            w.join_ok(); sync.join_ok(); job.join_ok()
+            assert one.status == 200 && retry.status == 200 && live.len() == 1
+            assert retry.value.get("ackedClientEventIds") is .Some(.Array(ids)) && ids.len() == 1
+            }
+        } }
+    }
+}
+
+priv fn submit_for_test(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, live: std.sync.Channel<Published>, user: User, m: Mutation) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    provide { Native(state,writes,live) } { Workspace.request(user,.Commit([m.clone()])) }
+}

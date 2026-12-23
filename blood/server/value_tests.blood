@@ -1,0 +1,22 @@
+namespace syncbase.server
+
+test "lockfile codecs and ordered JSON and SBW1 mutations" {
+    let schema = load_schema("{\"lockfileVersion\":1,\"schemaVersion\":9,\"ir\":{\"models\":[{\"name\":\"M\",\"crdtFields\":[{\"name\":\"doc\",\"codec\":\" YJS \"}]}]}}")?
+    assert schema.schema_version == 9 && schema.descriptor.codec_for("M","doc") is .Some(s) && s == "yrs"
+    let body = "{\"op\":\"crdtUpdate\",\"model\":\"M\",\"id\":\"x\",\"field\":\"doc\",\"update\":{\"__u8\":[1,255]}}"
+    let v = parse_json(body)?
+    let decoded = parse_body(emit(v,true),true)?
+    assert to_json(decoded) == body
+    assert mutation_op(decoded)?.action is .CrdtUpdate(f,b) && f == "doc" && b == [1,255]
+    assert to_json(op_js(mutation_op(decoded)?)) == body
+    assert (try parse_json("{\"__u8\":[256]}")) is .Err(_)
+}
+
+test "typed filters and compound partial keys" {
+    let schema = load_schema("{\"irVersion\":1,\"models\":[{\"name\":\"M\",\"fields\":[{\"name\":\"x\",\"kind\":\"int\"},{\"name\":\"y\",\"kind\":\"bool\"}],\"indexes\":[{\"name\":\"xy\",\"fields\":[\"x\",\"y\"]}]}]}")?
+    let spec = partial_spec(schema.descriptor,"M","xy","42\u{1f}1",.Some(5.0),.None)?
+    assert spec.filter is .Some(.And { clauses }) && clauses.len() == 2 && clauses[0] is .Eq { value: .I64(42), .. } && clauses[1] is .Eq { value: .Bool(true), .. }
+    let read = read_body(parse_json("{\"spec\":{\"model\":\"M\",\"filter\":{\"type\":\"range\",\"field\":\"x\",\"gt\":null,\"lte\":2.5}},\"analyze\":true}")?)?
+    assert read.analyze && read.spec.filter is .Some(.Range { gt: .None, lte: .Some(.F64(n)), .. }) && n == 2.5
+    assert to_json(server_batch(Batch { head_seq: 3, delta: .Some((false,true)) })) == "{\"events\":[],\"rejected\":[],\"headSeq\":3,\"rebootstrapRequired\":false,\"hasMore\":true}"
+}

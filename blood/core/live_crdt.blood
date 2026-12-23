@@ -1,0 +1,65 @@
+namespace syncbase.core
+
+// A tab holds only fingerprints here, not another copy of every update.
+@derive(Eq)
+priv struct HeldCrdt {
+    field: str, checkpoint: u64, covered: u64, updates: Vec<(u64,u64)> = []
+}
+
+// FNV-1a's multiplication is modulo 2^64.
+@overflow(wrap)
+priv fn bytes_hash(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for b in bytes { hash = (hash ^ b.to_u64()) * 0x100000001b3 }
+    hash ^ ((bytes.len() << 32) | (bytes.len() >> 32))
+}
+
+priv fn crdt_fingerprint(row: RowState) -> Vec<HeldCrdt> {
+    let fields: Vec<HeldCrdt> = []
+    for f in row.fields {
+        if !f.scalar.is_empty() { continue }
+        let held = HeldCrdt { field: f.name.clone(), checkpoint: bytes_hash(f.crdt.checkpoint), covered: f.crdt.covered }
+        for u in f.crdt.updates { held.updates.push((u.seq,bytes_hash(u.bytes))) }
+        fields.push(move held)
+    }
+    fields
+}
+
+priv fn strictly_ordered(updates: Vec<Update>) -> bool {
+    for i in 1..updates.len() { if updates[i-1] >= updates[i] { return false } }
+    true
+}
+
+// A changed checkpoint or noncanonical update order needs a whole field.
+// Otherwise send additions and the offsets to remove in the previous list.
+priv fn crdt_delta(old: Vec<HeldCrdt>, fresh: Vec<HeldCrdt>, mut row: RowState) -> Vec<CrdtFieldDelta> {
+    let out: Vec<CrdtFieldDelta> = []
+    for n in fresh {
+        for o in old {
+            if o.field != n.field || o.checkpoint != n.checkpoint || o.covered != n.covered { continue }
+            let i = row.field_slot(n.field)
+            if i >= row.fields.len() || row.fields[i].name != n.field || !row.fields[i].scalar.is_empty() { break }
+            if !strictly_ordered(row.fields[i].crdt.updates) { break }
+            let have = std.BTreeSet.new<(u64,u64)>()
+            let now = std.BTreeSet.new<(u64,u64)>()
+            for u in o.updates { let _ = have.insert(u) }
+            for u in n.updates { let _ = now.insert(u) }
+            let d = CrdtFieldDelta { field: n.field.clone() }
+            for j in 0..o.updates.len() {
+                if !now.contains(o.updates[j]) { d.drop.push(j.to_u32()) }
+            }
+            let j: u64 = 0
+            let updates = std.mem.take(mut row.fields[i].crdt.updates)
+            updates.retain { _ =>
+                let send = !have.contains(n.updates[j])
+                j += 1
+                send
+            }
+            row.fields[i].crdt.updates = move updates
+            row.fields[i].crdt.checkpoint.clear()
+            out.push(move d)
+            break
+        }
+    }
+    out
+}

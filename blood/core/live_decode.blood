@@ -1,0 +1,96 @@
+namespace syncbase.core
+
+pub fn SubscribeRequest.from_json(data: [u8]) -> SubscribeRequest fails { Error } {
+    let j = Json.parse(data)?
+    let mode: SubMode = match j.string_field("mode")? {
+        "get" => .Get, "rows" => .Rows, "ids" => .Ids, "count" => .Count, "aggregate" => .Aggregate, _ => fail .Corrupt
+    }
+    let req = SubscribeRequest { sub_id: j.member("subId")?.word()?, mode,
+        spec: QuerySpec.from_json(j.member("spec")?.encode())?, overlay: optional_string(j.member("overlay")?)? }
+    if !(j.member("confirmed")? is .Missing) { req.confirmed = j.boolean("confirmed")? }
+    if !(j.member("ids")? is .Missing) { req.ids = j.member("ids")?.strings()? }
+    let f = j.member("syncFilter")?
+    if !f.is_absent() {
+        let groups = f.member("syncGroups")?.strings()?
+        let hashes = [h.word()? for h in f.member("subscriptions")?.array()?]
+        groups.sort(); groups.dedup(); hashes.sort(); hashes.dedup()
+        req.sync_filter = .Some(SyncFilter { sync_groups: move groups, subscriptions: move hashes })
+    }
+    req
+}
+pub fn SubResult.from_json(data: [u8]) -> SubResult fails { Error } { live_result(Json.parse(data)?)? }
+priv fn live_count(j: Json) -> u64 fails { Error } { j.word()?.to_u64() }
+priv fn live_result(j: Json) -> SubResult fails { Error } {
+    let s = SubResult { sub_id: j.member("subId")?.word()? }
+    let ids = j.member("ids")?
+    if !(ids is .Missing) { s.ids = ids.strings()? }
+    let total = j.member("total")?
+    if !total.is_absent() { s.total = .Some(live_count(total)?) }
+    if !(j.member("hasNext")? is .Missing) { s.has_next = j.boolean("hasNext")? }
+    let cursor = j.member("nextCursor")?
+    if !cursor.is_absent() { s.next_cursor = .Some(QueryCursor.of(cursor)?) }
+    let values = j.member("scores")?
+    if !values.is_absent() {
+        let scores: Vec<Option<f64>> = []
+        for x in values.array()? {
+            if x is .Null { scores.push(.None) }
+            else if x is .Number(_) { scores.push(.Some(js_number(x))) }
+            else { fail .Corrupt }
+        }
+        s.scores = .Some(move scores)
+    }
+    let count = j.member("count")?
+    if !count.is_absent() { s.count = .Some(count.unsigned()?) }
+    let agg = j.member("aggregate")?
+    if !agg.is_absent() {
+        let groups: Vec<AggregateRow> = []
+        for g in agg.member("groups")?.array()? {
+            let .Object(columns) = g.member("columns")? else { fail .Corrupt }
+            let row = AggregateRow {}
+            for pair in columns { row.columns.insert(pair.0.clone(),pair.1.tagged_value()?) }
+            groups.push(move row)
+        }
+        s.aggregate = .Some(AggregateResult { groups, total_groups: live_count(agg.member("totalGroups")?)?, has_next: agg.boolean("hasNext")? })
+    }
+    s.error = optional_string(j.member("error")?)?
+    s
+}
+pub fn UpdateHeader.from_json(data: [u8]) -> UpdateHeader fails { Error } {
+    let j = Json.parse(data)?
+    let h = UpdateHeader { epoch: j.member("epoch")?.unsigned()?, applied_local_seq: j.member("appliedLocalSeq")?.unsigned()? }
+    for x in j.member("rejects")?.array(true)? {
+        h.rejects.push(LiveReject { local_seq: x.member("localSeq")?.unsigned()?, client_event_id: x.string_field("clientEventId")?, error: x.string_field("error")? })
+    }
+    for x in j.member("confirmed")?.array(true)? { h.confirmed.push(x.unsigned()?) }
+    for x in j.member("results")?.array(true)? { h.results.push(live_result(x)?) }
+    for x in j.member("removed")?.array(true)? {
+        h.removed.push(RemovedRow { view: optional_string(x.member("view")?)?, model: x.string_field("model")?, id: x.string_field("id")? })
+    }
+    for x in j.member("reads")?.array(true)? {
+        let found: Vec<RowKey> = []
+        for k in x.member("found")?.array()? { found.push(RowKey { model: k.string_field("model")?, id: k.string_field("id")? }) }
+        h.reads.push(ReadAnswer { req_id: x.member("reqId")?.word()?, found })
+    }
+    for x in j.member("rowViews")?.array(true)? {
+        h.row_views.push(RowViewRange { view: optional_string(x.member("view")?)?, count: x.member("count")?.word()? })
+    }
+    for x in j.member("crdtDeltas")?.array(true)? {
+        let fields: Vec<CrdtFieldDelta> = []
+        for f in x.member("fields")?.array()? {
+            let drop: Vec<u32> = [i.word()? for i in f.member("drop")?.array(true)?]
+            fields.push(CrdtFieldDelta { field: f.string_field("field")?, drop })
+        }
+        h.crdt_deltas.push(CrdtDelta { view: optional_string(x.member("view")?)?, model: x.string_field("model")?, id: x.string_field("id")?, fields })
+    }
+    h
+}
+pub fn decode_update(data: [u8]) -> (UpdateHeader, Vec<(RowKey,RowState)>) fails { Error } {
+    let r = Input.new(data)
+    let header = UpdateHeader.from_json(r.blob()?)?
+    let n = r.count(4)?
+    // The Rust decoder reads rows in order and ignores the random-access offsets.
+    let _ = r.take(n*4)?
+    let rows: Vec<(RowKey,RowState)> = []
+    for _ in 0..n { rows.push((r.key()?,r.row()?)) }
+    (move header,move rows)
+}

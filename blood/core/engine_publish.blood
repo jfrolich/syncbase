@@ -1,0 +1,120 @@
+namespace syncbase.core
+
+// Assemble the block from the frozen rows rather than reading back a
+// file we have just written. All ids here are restart keys (shared = 0).
+priv fn warm_frozen(f: Frozen, j: FlushJob, i: u64, footer: SegmentFooter, mut caches: ReadCaches) {
+    let entry = footer.blocks[i]
+    let at = f.mem.seek(entry.first)
+    let block = Block {}
+    while !f.mem.at_end(at) {
+        let key = f.mem.key_at(at)
+        if key > entry.last { break }
+        let n = block.models.len()
+        if n == 0 || block.models[n-1] != key.model { block.models.push(key.model.clone()) }
+        let row = f.mem.row_at(at)
+        block.weight += row.bytes.len()+key.id.len()+key.model.len()+16
+        let doc = j.ids.get_cloned(key)
+        block.rows.push(Record { model: block.models.len()-1, suffix: move key.id, shared: 0, parent: 0, row: row.to_owned(), doc })
+        at = f.mem.next(at)
+    }
+    if block.rows.len() == entry.rows.to_u64() {
+        let number = caches.blocks.number(j.id,footer.blocks.len())
+        let _ = caches.blocks.data.insert(.Main,number,i,move block)
+    }
+}
+
+priv fn step_flush(mut e: SyncbaseEngine, mut j: FlushJob, mut budget: StepBudget) -> Option<JobDone>
+    needs { ObjectStore, WalStore, BlockHost, StepClock } fails { Error, StoreError, ObjectError } {
+    if j.phase == .Rows {
+        let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
+        let .Some(f) = e.frozen else { fail Error.Corrupt }
+        let walked = flush_rows(mut j,f,e.schema,e.transformer,mut budget,{ key =>
+            let result = flushed_lookup(e.manifest,e.transformer,mut cache,key)
+            match move result {
+                .Err(err) => .Err(err)
+                .Ok(x) => if x.doc is .Some(doc) && move x.row is .Some(row) && row.visible() { .Ok(.Some((move row,doc))) } else { .Ok(.None) }
+            }
+        }) catch { err => { e.caches = move cache; fail err } }
+        e.caches = move cache
+        if !walked { return .None }
+    }
+    if !flush_files(mut j,e.transformer,mut budget)? { return .None }
+    if j.phase == .Warm {
+        let .Some(pair) = j.segment else { fail Error.Corrupt }
+        while j.warm_at < j.warm.len() {
+            let i = pair.1.seek(j.warm[j.warm_at])
+            if i >= pair.1.blocks.len() { break }
+            if e.frozen is .Some(f) { warm_frozen(f,j,i,pair.1,mut e.caches) }
+            while j.warm_at < j.warm.len() && j.warm[j.warm_at] <= pair.1.blocks[i].last { j.warm_at += 1 }
+            if j.warm_at < j.warm.len() && !budget.spend(1) { return .None }
+        }
+        j.phase = .Lists
+    }
+    if j.phase == .Lists {
+        if j.index_file is .Some(meta) && j.index_footer is .Some(footer) {
+            if !j.planned {
+                if !j.warm_specs.is_empty() {
+                    let planned = e.manifest.clone()
+                    if IndexRun.new(0,[meta.clone()]) is .Some(run) { planned.index.runs.push(move run) }
+                    j.lists = ListWarm.plan(e.schema,planned,meta,footer,j.warm_specs,e.caches)
+                }
+                j.planned = true
+                if !budget.check() { return .None }
+            }
+            while (try j.lists.pop()) is .Ok(w) {
+                if w.step(meta,footer,e.transformer,mut e.caches)? { j.lists.push(move w) }
+                if !budget.check() { return .None }
+            }
+        }
+        if j.index_footer.take() is .Some(footer) { e.caches.footers.index.insert(index_object_key(j.index_id),move footer) }
+        j.phase = .Publish
+    }
+    if !budget.alone() { return .None }
+    let .Some(pair) = j.segment.take() else { fail Error.Corrupt }
+    let dropped = flush_manifest(mut e,mut j,pair.0)?
+    e.caches.keep_segment(j.id,move pair.1)
+    release_frozen(mut e,mut j,dropped)?
+    .Some(JobDone { kind: .Flush, segment: .Some(move pair.0) })
+}
+
+priv fn step_compact(mut e: SyncbaseEngine, mut j: CompactJob, mut budget: StepBudget) -> Option<JobDone>
+    needs { ObjectStore, WalStore, BlockHost, StepClock, CrdtHost, CommandHost } fails { Error, StoreError, ObjectError } {
+    if !compact_walk(mut e,mut j,mut budget)? { return .None }
+    compact_manifest(mut e,mut j)?
+    let last: Option<SegmentMeta> = .None
+    for pair in move std.mem.take(mut j.outputs) {
+        e.caches.keep_segment(pair.0.id,move pair.1)
+        last = .Some(move pair.0)
+    }
+    e.garbage.push(.Segments(std.mem.take(mut j.remove_ids)))
+    let touched: Vec<RowKey> = []
+    rebase_overlays(mut e,mut touched,std.BTreeSet.new<str>())?
+    .Some(JobDone { kind: .Compact, segment: move last })
+}
+
+priv fn step_evict(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudget) -> Option<JobDone>
+    needs { ObjectStore, WalStore, BlockHost, StepClock, CommandHost } fails { Error, StoreError, ObjectError } {
+    if !evict_files(mut e,mut j,mut budget)? { return .None }
+    if j.phase == .Warm {
+        while (try j.warm_blocks.pop()) is .Ok(at) {
+            if j.rewritten[at.0].1 is .Some(pair) {
+                let _ = e.caches.blocks.slot(pair.0.id,pair.1,at.1,e.transformer)?
+            }
+            if !budget.spend(1) { return .None }
+        }
+        j.phase = .Publish
+        return .None
+    }
+    let held: Vec<RowKey> = []
+    j.keys.for_each { k => if e.memtable.contains_key(k) { held.push(k.clone()) } }
+    evict_manifest(mut e,mut j,held)?
+    let removed: Vec<str> = []
+    for item in move std.mem.take(mut j.rewritten) {
+        removed.push(move item.0)
+        if move item.1 is .Some(pair) { e.caches.keep_segment(pair.0.id,move pair.1) }
+    }
+    if !removed.is_empty() { e.garbage.push(.Segments(move removed)) }
+    if evict_memory(mut e,mut j,held)? { rebase_overlays(mut e,mut j.touched,std.BTreeSet.new<str>())? }
+    let affected = affected_rows(e,e.overlay,std.mem.take(mut j.touched))?
+    .Some(JobDone { kind: .Evict, affected })
+}

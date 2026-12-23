@@ -1,0 +1,122 @@
+namespace syncbase.server
+
+linear struct Space {
+    id: str
+    objects: str
+    log: std.sync.Mutex<ServerWal>
+    engine: syncbase.core.SyncbaseEngine
+    reads: syncbase.core.ReadCaches
+    head: u64
+    failed: bool = false
+    syncing: u64 = 0
+    covered: u64
+    recent: std.BTreeMap<u64,History> = std.BTreeMap.new<u64,History>()
+    ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    order: std.BTreeMap<u64,str> = std.BTreeMap.new<u64,str>()
+    next: u64 = 0
+}
+
+fn Space.reserve(mut s: Space, h: History) {
+    for id in h.event.confirmed_client_ids() {
+        if s.ids.contains(id) { continue }
+        s.ids.insert(id.clone())
+        s.order.insert(s.next,id.clone())
+        s.next += 1
+        if s.order.len() > 1048576 && s.order.pop_first() is .Some(old) { let _ = s.ids.remove(old.1) }
+    }
+}
+fn Space.remember(mut s: Space, h: History, retain: u64) {
+    s.head = std.num.max(s.head,h.event.seq)
+    s.recent.insert(h.event.seq,h.clone())
+    if s.recent.len() > retain && s.recent.pop_first() is .Some(old) { s.covered = old.0 }
+}
+
+priv fn recover(log: std.sync.Mutex<ServerWal>, objects: str, opts: Options) -> syncbase.core.SyncbaseEngine from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let opened = provide { syncbase.native_store.FsObjectStore(objects), EngineWal(log), syncbase.core.BlockHost.None, NoCommands } {
+        let result: Option<syncbase.core.SyncbaseEngine> = try syncbase.core.SyncbaseEngine.open(opts.schema.clone())
+        result
+    }
+    let .Some(engine) = move opened else { fail .Storage }
+    engine
+}
+fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let path = "$root/${dir_name(id)}"
+    let objects = syncbase.native_store.open("$path/objects")?
+    let log = std.sync.Mutex.new(ServerWal.open(path,opts.wal_fsync)?)
+    errdefer { log.into_inner().close() }
+    let engine = recover(log,objects,opts)?
+    engine.set_defer_jobs(true)
+    engine.set_block_cache_bytes(opts.cache_bytes)
+    let replayed = log.with { mut w => try w.read_history(0) }
+    let .Ok(events) = move replayed else { fail .Storage }
+    let head = engine.head_seq()
+    let covered = if events.is_empty() { head } else { events[0].event.seq-1 }
+    let s = Space { id: id.clone(), objects, log, engine, reads: syncbase.core.ReadCaches.new(opts.cache_bytes), head, covered }
+    for h in events { s.reserve(h); s.remember(h,opts.delta_retain) }
+    move s
+}
+fn Space.close(move s: Space) needs { std.sys.Fs } {
+    match s { Space { log, .. } => log.into_inner().close() }
+}
+
+fn Space.delta(s: Space, after: u64, groups: Vec<str>, limit: u64) -> Batch needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let out = Batch { head_seq: s.head, delta: .Some((false,false)) }
+    if after >= s.head { return out }
+    let items: Vec<History> = []
+    if after >= s.covered {
+        s.recent.for_each_range(.Excluded { value: after },.Unbounded) { _,r => items.push(r.clone()) }
+    } else {
+        let first = s.log.with { mut w => w.first_seq() }
+        if !(first is .Some(seq) && seq <= after+1) { out.delta = .Some((true,false)); return out }
+        let result = s.log.with { mut w => try w.read_history(after) }
+        let .Ok(all) = move result else { fail .Storage }
+        items = move all
+    }
+    let allowed = syncbase.core.SyncFilter { sync_groups: groups.clone() }
+    let evicted = std.BTreeMap.new<syncbase.core.RowKey,u64>()
+    for r in items {
+        if r.event.seq > s.head { break }
+        let g = r.groups.clone() ?? EventGroups {}
+        let visible = if g.after.is_empty() { r.event.op.sync_groups() ?? [] } else { g.after.clone() }
+        if allowed.allows_sync_groups(visible) {
+            let _ = evicted.remove(r.event.op.key)
+            if limit > 0 && out.events.len() >= limit { out.delta = .Some((false,true)) }
+            else { out.events.push(r.clone()) }
+        } else if !g.removed.is_empty() && allowed.allows_sync_groups(g.removed) { evicted.insert(r.event.op.key.clone(),r.event.seq) }
+    }
+    let lost: Vec<(u64,syncbase.core.RowKey)> = []
+    evicted.for_each { k,n => lost.push((n,k.clone())) }
+    lost.sort_by_key { pair => pair.0 }
+    for pair in lost { out.evicted.push(pair.1.clone()) }
+    out
+}
+
+fn Space.bootstrap(mut s: Space, models: Vec<str>, groups: Vec<str>, version: u32) -> syncbase.core.WireValue
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
+    let rows: Vec<(syncbase.core.RowKey,syncbase.core.RowState)> = []
+    for model in models {
+        let filter = syncbase.core.SyncFilter { sync_groups: groups.clone() }
+        for pair in s.engine.scan_model(model,.Some(filter),mut s.reads,.Confirmed)? { rows.push((pair.0.clone(),pair.1.decode()?)) }
+    }
+    rows_result(rows,s.engine.head_seq(),version,false,.None)?
+}
+
+fn point_result(packed: Option<syncbase.core.Packed>, model: str, id: str, groups: Vec<str>, head: u64, version: u32) -> syncbase.core.WireValue fails { syncbase.core.Error } {
+    let rows: Vec<(syncbase.core.RowKey,syncbase.core.RowState)> = []
+    if packed is .Some(row) && row.allows_sync_groups(groups)? {
+        rows.push((syncbase.core.RowKey { model: model.clone(), id: id.clone() },row.decode()?))
+    }
+    rows_result(rows,head,version,true,.None)?
+}
+
+fn Space.describe(s: Space) -> str {
+    let levels = std.BTreeMap.new<u8,u64>()
+    for seg in s.engine.manifest.segments {
+        let n = levels.get_cloned(seg.level) ?? 0
+        levels.insert(seg.level,n+1)
+    }
+    let parts: Vec<str> = []
+    levels.for_each { l,n => parts.push("L$l: $n") }
+    let text = if parts.is_empty() { "none" } else { std.text.join(parts,", ") }
+    "${s.engine.memtable_len()} unflushed rows (head ${s.engine.head_seq()}, flushed ${s.engine.manifest.flushed_seq}) and row segments $text when the reads began"
+}

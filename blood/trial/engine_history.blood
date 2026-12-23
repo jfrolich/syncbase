@@ -1,0 +1,163 @@
+namespace syncbase.trial
+
+priv struct EngineHandle {
+    engine: syncbase.core.SyncbaseEngine
+    live: syncbase.core.LiveTable = syncbase.core.LiveTable.new()
+    caches: syncbase.core.ReadCaches
+}
+priv fn engine_schema() -> syncbase.core.SchemaDescriptor {
+    let schema = syncbase.core.SchemaDescriptor.new()
+    schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema {
+        name: "title", field_type: .String, indexed: true, full_text: true }] })
+    schema
+}
+
+@export("sb_engine_open")
+pub fn sb_engine_open(data: [u8]) -> u64 {
+    let schema = engine_schema()
+    if !data.is_empty() {
+        let r = syncbase.core.Input.new(data)
+        let .Ok(s) = try read_schema(mut r) else { return 0 }
+        schema = move s
+    }
+    provide { ObjectCalls, Host, JsBlockHost, JsObjectHost, syncbase.core.ObjectStore.Content, HostLog, Commands } {
+        let opened: Option<syncbase.core.SyncbaseEngine> = try syncbase.core.SyncbaseEngine.open(move schema)
+        let .Some(e) = move opened else { return 0 }
+        e.register_command("append",7)
+        std.hot.box_new(EngineHandle { engine: move e, caches: syncbase.core.ReadCaches.new() })
+    }
+}
+@export("sb_engine_drop")
+pub fn sb_engine_drop(h: u64) { std.hot.box_drop<EngineHandle>(h) }
+
+priv fn write_affected(rows: Vec<syncbase.core.AffectedRow>, mut w: std.bytes.Bytes) {
+    w.push_u32_le(rows.len().to_u32())
+    for a in rows { a.key.encode(mut w); w.push_byte(if a.deleted { 1 } else { 0 }) }
+}
+priv fn engine_state(e: syncbase.core.SyncbaseEngine, mut w: std.bytes.Bytes)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    w.push_u64_le(e.head_seq())
+    w.push_u32_le(e.schema_version())
+    w.push_byte(if e.is_replica() { 1 } else { 0 })
+    syncbase.core.write_blob(mut w,e.job_phase() ?? "")
+    w.push_byte(if e.has_frozen_memtable() { 1 } else { 0 })
+    write_pending(e.pending_mutations(),mut w)
+    w.push_bytes(syncbase.core.encode_rows(e.export_confirmed_rows(true)?))
+    let caches = syncbase.core.ReadCaches.new()
+    write_scanned(e.scan_model("m",.None,mut caches)?,mut w)
+    let names = e.list_overlays()
+    w.push_u32_le(names.len().to_u32())
+    for name in names {
+        syncbase.core.write_blob(mut w,name)
+        write_pending(e.overlay_pending_mutations(name)?,mut w)
+        write_scanned(e.scan_model("m",.None,mut caches,.Overlay(name.clone()))?,mut w)
+    }
+}
+priv fn write_scanned(rows: Vec<(syncbase.core.RowKey,syncbase.core.Packed)>, mut w: std.bytes.Bytes) {
+    w.push_u32_le(rows.len().to_u32())
+    for pair in rows { pair.0.encode(mut w); w.push_bytes(pair.1.bytes) }
+}
+priv fn engine_op(mut r: syncbase.core.Input) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    syncbase.core.MutationOp.parse(syncbase.core.Json.parse(r.blob()?)?)?
+}
+priv fn engine_request(mut r: syncbase.core.Input) -> syncbase.core.JobRequest fails { syncbase.core.Error } {
+    match r.byte()? {
+        0 => .Flush, 1 => .Checkpoint, 2 => .Compact(r.long()?), 3 => .IndexMerge(r.flag()?), _ => .Evict([r.key()?],.None)
+    }
+}
+priv fn engine_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CrdtHost, syncbase.core.CommandHost, syncbase.core.StepClock }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match code {
+        0 => engine_state(e,mut w)?
+        1 => {
+            let id = r.text()?
+            let pair = e.apply_local(move id,engine_op(mut r)?)?
+            w.push_u64_le(pair.0.local_seq); write_affected(pair.1,mut w)
+        }
+        2 => write_affected(e.apply_server_batch(server_batch(r.blob()?)?)?,mut w)
+        3 => {
+            let input = syncbase.core.Input.new(r.data)
+            let n = input.word()?.to_u64()
+            let payload = input.take(n+8)?
+            let head = std.bytes.load_u64_le(payload,n)
+            write_affected(e.hydrate_rows_frame(payload[..n],.Some(head))?,mut w)
+        }
+        4 => {
+            let id = r.text()?
+            w.push_u64_le(e.commit_authoritative(.Some(move id),engine_op(mut r)?)?.seq)
+        }
+        5 => { let name = r.text()?; e.create_overlay(name,r.flag()?)? }
+        6 => {
+            let name = r.text()?
+            let id = r.text()?
+            let pair = e.apply_local_to_overlay(name,move id,engine_op(mut r)?)?
+            w.push_u64_le(pair.0.local_seq); write_affected(pair.1,mut w)
+        }
+        7 => { let pair = e.promote_overlay(r.text()?)?; write_pending(pair.0,mut w); write_affected(pair.1,mut w) }
+        8 => w.push_byte(if e.discard_overlay(r.text()?) { 1 } else { 0 })
+        9 => e.set_replica(r.flag()?)?
+        10 => e.set_schema_version(r.word()?)?
+        11 => w.push_byte(if e.flush_l0()?.is_some() { 1 } else { 0 })
+        12 => e.checkpoint_memtable()?
+        13 => write_affected(e.evict_rows([r.key()?])?,mut w)
+        14 => write_affected(e.reset_confirmed_state()?,mut w)
+        15 => w.push_byte(if e.compact_all(r.long()?)?.is_some() { 1 } else { 0 })
+        16 => w.push_byte(if e.start_job(engine_request(mut r)?)? { 1 } else { 0 })
+        17 => {
+            let budget = syncbase.core.StepBudget.units(r.long()?)
+            let step = e.step_job(mut budget)?
+            match move step {
+                .Idle => w.push_byte(0)
+                .Running(k) => { w.push_byte(1); syncbase.core.write_blob(mut w,k.name()) }
+                .Done(d) => { w.push_byte(2); syncbase.core.write_blob(mut w,d.kind.name()); write_affected(d.affected,mut w) }
+            }
+        }
+        18 => e.abandon_job()
+        19 => e.finish_jobs()?
+        20 => e.set_defer_jobs(r.flag()?)
+        21 => w.push_byte(if e.reclaim_step(r.word()?.to_u64())? { 1 } else { 0 })
+        22 => write_affected(e.purge_unauthorized_rows([r.text()?])?,mut w)
+        23 => { let data = r.blob()?.to_vec(); let _ = e.import_segment(data,r.text()?,0)? }
+        24 => w.push_bytes(syncbase.core.to_json(e.stored_manifest()))
+        28 => {
+            let report = syncbase.core.check_index(e.manifest,e.schema,true,e.transformer) catch {
+                syncbase.core.CheckFailure { rule, .. } => { w.push_byte(rule_number(rule)); return }
+                _ => ?
+            }
+            w.push_bytes(syncbase.core.to_json(report))
+        }
+        29 => e.warm_job_keys([r.key()?])
+        25 => {
+            w.push_u32_le(e.mark_partial_loaded("m","title",r.text()?))
+            for hash in e.loaded_subscription_hashes() { w.push_u32_le(hash) }
+        }
+        26 => {
+            let ir = syncbase.core.SchemaIR.from_json(r.blob()?)?
+            let meta = e.compact_all_with_migrations(engine_schema(),ir.schema_version,move ir.migrations,0)?
+            w.push_byte(if meta.is_some() { 1 } else { 0 })
+        }
+        27 => {
+            let keys: Vec<syncbase.core.RowKey> = []
+            for _ in 0..r.count(2)? { keys.push(r.key()?) }
+            write_affected(e.evict_rows(move keys)?,mut w)
+        }
+        _ => fail syncbase.core.Error.Corrupt
+    }
+}
+@export("sb_engine_step")
+pub fn sb_engine_step(h: u64, code: u32, data: [u8], mut out: [u8]) -> i64 {
+    let e = std.hot.box_take<EngineHandle>(h)
+    let w = std.bytes.Bytes.new()
+    let r = syncbase.core.Input.new(data)
+    provide { ObjectCalls, Host, JsBlockHost, JsObjectHost, syncbase.core.ObjectStore.Content, HostLog, Commands,
+        syncbase.core.CrdtHost.None, syncbase.core.StepClock.Unlimited } {
+        let result: Option<()> = .None
+        if code < 30 { result = try engine_operation(mut e.engine,code,mut r,mut w) }
+        else { result = try live_operation(mut e.engine,mut e.live,mut e.caches,code,mut r,mut w) }
+        std.hot.box_put(h,move e)
+        if result.is_none() { return -1 }
+    }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out,w) }
+    w.len().to_i64()
+}

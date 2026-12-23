@@ -1,72 +1,11 @@
 namespace syncbase.core
 
-// The epoch root is not the single-engine Manifest. Preserve the segment
-// and level pointers when fencing changes just its epoch.
-pub struct EpochRoot {
-    format_version: u32 = 2, epoch: u64 = 0, flushed_seq: u64 = 0
-    l0: Vec<SegmentMeta> = [], levels: Json = .Null
-    tombstone_watermark: u64 = 0, schema_version: u32 = 1
+pub fn read_manifest(key: str) -> Option<Versioned<ManifestV2>> needs { ObjectStore } fails { ObjectError, Error } {
+    let .Hit(item) = ObjectStore.get_if_modified(key, .None)? else { return .None }
+    .Some(Versioned<ManifestV2> { value: ManifestV2.from_json(item.data)?, etag: move item.etag })
 }
-priv fn root_key_json(k: Option<RowKey>) -> str {
-    let .Some(key) = k else { return "null" }
-    "{\"model\":${std.json.encode(key.model)},\"id\":${std.json.encode(key.id)}}"
-}
-priv fn root_key(j: Json) -> Option<RowKey> fails { Error } {
-    if j is .Missing || j is .Null { return .None }
-    .Some(RowKey { model: j.string_field("model")?, id: j.string_field("id")? })
-}
-priv fn root_version(j: Json) -> u32 fails { Error } {
-    let v = j.member("schemaVersion")?
-    if v is .Missing { return 1 }
-    v.word()?
-}
-priv fn root_counter(j: Json, name: str) -> u64 fails { Error } {
-    let v = j.member(name)?
-    if v is .Missing { return 0 }
-    v.unsigned()?
-}
-priv fn epoch_segment(j: Json) -> SegmentMeta fails { Error } {
-    let level = j.member("level")?.unsigned()?
-    if level > 255 { fail .Corrupt }
-    let g = j.member("syncGroups")?
-    let f = j.member("footer")?
-    SegmentMeta { id: j.string_field("id")?, level: level.to_u8(), min_seq: j.member("minSeq")?.unsigned()?,
-        max_seq: j.member("maxSeq")?.unsigned()?, min_key: root_key(j.member("minKey")?)?, max_key: root_key(j.member("maxKey")?)?,
-        byte_size: j.member("byteSize")?.unsigned()?, row_count: j.member("rowCount")?.unsigned()?,
-        sync_groups: if g is .Missing { [] } else { g.strings()? }, schema_version: root_version(j)?,
-        footer: FooterLoc { offset: f.member("offset")?.unsigned()?, len: f.member("len")?.word()?, crc32: f.member("crc32")?.word()? } }
-}
-pub fn EpochRoot.to_json(m: EpochRoot) -> str {
-    let s = "{\"formatVersion\":${m.format_version},\"epoch\":${m.epoch},\"flushedSeq\":${m.flushed_seq},\"l0\":["
-    for i in 0..m.l0.len() {
-        if i != 0 { s.push(",") }
-        let seg = m.l0[i]
-        s.push("{\"id\":${std.json.encode(seg.id)},\"level\":${seg.level},\"minSeq\":${seg.min_seq},\"maxSeq\":${seg.max_seq}")
-        s.push(",\"minKey\":${root_key_json(seg.min_key)},\"maxKey\":${root_key_json(seg.max_key)},\"byteSize\":${seg.byte_size},\"rowCount\":${seg.row_count}")
-        s.push(",\"syncGroups\":${std.json.encode(seg.sync_groups)},\"schemaVersion\":${seg.schema_version},\"footer\":{\"offset\":${seg.footer.offset},\"len\":${seg.footer.len},\"crc32\":${seg.footer.crc32}}}")
-    }
-    s.push("],\"levels\":${m.levels.encode()},\"tombstoneWatermark\":${m.tombstone_watermark},\"schemaVersion\":${m.schema_version}}")
-    s
-}
-pub fn read_manifest(key: str) -> Option<Versioned<EpochRoot>> needs { ObjectStore } fails { ObjectError, Error } {
-    let .Some(item) = read_version(key)? else { return .None }
-    let j = move item.value
-    let levels = j.member("levels")?
-    match levels {
-        .Missing | .Null | .String(_) => {}
-        .Object(entries) => { for pair in entries { if !(pair.1 is .String(_)) { fail Error.Corrupt } } }
-        _ => fail Error.Corrupt
-    }
-    let l0: Vec<SegmentMeta> = []
-    let items = j.member("l0")?.array(true)?
-    for seg in items { l0.push(epoch_segment(seg)?) }
-    let value = EpochRoot { format_version: j.member("formatVersion")?.word()?, epoch: root_counter(j, "epoch")?,
-        flushed_seq: root_counter(j, "flushedSeq")?, tombstone_watermark: root_counter(j, "tombstoneWatermark")?,
-        schema_version: root_version(j)?, l0, levels }
-    .Some(Versioned<EpochRoot> { value, etag: move item.etag })
-}
-pub fn swap_manifest(key: str, etag: str, m: EpochRoot) -> str needs { ObjectStore } fails { ObjectError, EpochError, Error } {
-    ObjectStore.put_if(key, m.to_json(), .IfMatch(etag.clone())) catch {
+pub fn swap_manifest(key: str, etag: str, m: ManifestV2) -> str needs { ObjectStore } fails { ObjectError, EpochError, Error } {
+    ObjectStore.put_if(key, to_json(m), .IfMatch(etag.clone())) catch {
         ObjectError.Conflict => {
             if read_manifest(key)? is .Some(current) && current.value.epoch > m.epoch { fail EpochError.Fenced(m.epoch) }
             fail ObjectError.Conflict
@@ -74,18 +13,18 @@ pub fn swap_manifest(key: str, etag: str, m: EpochRoot) -> str needs { ObjectSto
         e => fail e
     }
 }
-priv fn fence_root(key: str, epoch: u64) -> Versioned<EpochRoot> needs { ObjectStore } fails { ObjectError, EpochError, Error } {
+priv fn fence_root(key: str, epoch: u64) -> Versioned<ManifestV2> needs { ObjectStore } fails { ObjectError, EpochError, Error } {
     loop {
         let current = read_manifest(key)?
         let cond = previous(current)
-        let value = EpochRoot {}
+        let value = ManifestV2 {}
         if move current is .Some(item) {
             if item.value.epoch > epoch { fail EpochError.Fenced(epoch) }
             if item.value.epoch == epoch { return move item }
             value = move item.value
         }
         value.epoch = epoch
-        let etag = ObjectStore.put_if(key, value.to_json(), cond) catch { ObjectError.Conflict => continue, e => fail e }
-        return Versioned<EpochRoot> { value, etag }
+        let etag = ObjectStore.put_if(key, to_json(value), cond) catch { ObjectError.Conflict => continue, e => fail e }
+        return Versioned<ManifestV2> { value, etag }
     }
 }

@@ -1,0 +1,92 @@
+namespace syncbase.server
+
+pub struct Published { workspace_id: str, head: u64, records: Vec<(History,Vec<u32>)> }
+
+priv fn shares(allowed: Vec<str>, groups: Vec<str>) -> bool {
+    for g in groups { if allowed.contains(g) { return true } }
+    false
+}
+
+fn awareness(user: str, client: str, v: syncbase.core.WireValue) -> Option<syncbase.core.WireValue> from {} {
+    let .Object(entries) = v else { return .None }
+    let out: Vec<(str,syncbase.core.WireValue)> = []
+    for (k,x) in entries {
+        if k == "kind" && x is .String(s) && s == "gone" { return .None }
+        if k != "userId" && k != "connectionId" && k != "payload" { out.push((k.clone(),x.clone())) }
+    }
+    let .Some(payload) = v.get("payload") else { return .None }
+    let bytes: Vec<u8> = []
+    if payload is .Bytes(b) { bytes = b.clone() }
+    else if payload is .Array(items) {
+        for item in items { bytes.push(std.num.min(255u64,count_of(item.as_f64() ?? 0.0)).to_u8()) }
+    } else { return .None }
+    out.push(("payload",.Bytes(bytes)))
+    out.push(("userId",.String(user.clone())))
+    out.push(("connectionId",.String(client.clone())))
+    .Some(.Object(out))
+}
+
+// The sender is out of the queue for this turn. A full pass keeps the other
+// connections in order; slow consumers miss ephemeral presence, never commits.
+fn broadcast(q: std.sync.Channel<Socket>, source: Socket, frame: syncbase.core.WireValue) needs { std.sys.Net } {
+    let msg = syncbase.core.WireValue.Object([("type",.String("awareness")),("frame",frame.clone())])
+    for _ in 0..q.len() {
+        match q.try_recv() {
+            .Err(_) => break
+            .Ok(peer) => {
+                if !peer.closing && peer.tx.len() == 0 && peer.user.workspace_id == source.user.workspace_id &&
+                    (source.user.sync_groups.is_empty() || shares(peer.user.sync_groups,source.user.sync_groups)) { send(mut peer,msg) }
+                enqueue(q,move peer)
+            }
+        }
+    }
+}
+fn leave(q: std.sync.Channel<Socket>, s: Socket) needs { std.sys.Net, std.sys.Clock } {
+    let reconnected = false
+    for _ in 0..q.len() {
+        match q.try_recv() {
+            .Err(_) => break
+            .Ok(peer) => {
+                if peer.user.workspace_id == s.user.workspace_id && peer.user.user_id == s.user.user_id && peer.client_id == s.client_id { reconnected = true }
+                enqueue(q,move peer)
+            }
+        }
+    }
+    if !reconnected {
+        broadcast(q,s,.Object([("kind",.String("gone")),("channel",.String("")),("clientId",.String("")),
+            ("userId",.String(s.user.user_id.clone())),("connectionId",.String(s.client_id.clone())),("payload",.Bytes([])),
+            ("timestampMs",syncbase.core.WireValue.number((std.sys.Clock.wall().ns/1000000).to_f64()))]))
+    }
+}
+
+fn publish(mut s: Socket, p: Published) {
+    // The reactor can still have pre-upgrade publications queued. A new
+    // connection gets those through delta, not through the live stream.
+    if p.head <= s.joined { return }
+    if s.tx.len() >= 1048576 || s.lagged.is_some() { s.lagged = .Some(p.head); return }
+    let batch = Batch { head_seq: p.head, prev_seq: .Some(s.last) }
+    let keys: Vec<syncbase.core.WireValue> = []
+    let seq: u64 = 0
+    for (r,hashes) in p.records {
+        let visible = true
+        if r.groups is .Some(g) && !g.after.is_empty() {
+            visible = shares(s.user.sync_groups,g.after)
+            if !visible && shares(s.user.sync_groups,g.removed) {
+                keys.push(.Object([("model",.String(r.event.op.key.model.clone())),("id",.String(r.event.op.key.id.clone()))]))
+                seq = std.num.max(seq,r.event.seq)
+            }
+        } else if r.event.op.groups is .Some(groups) && !groups.is_empty() { visible = shares(s.user.sync_groups,groups) }
+        if !visible { continue }
+        let subscribed = hashes.is_empty() || s.subscriptions.is_empty()
+        for h in hashes { if s.subscriptions.get_view(h) is .Some(_) { subscribed = true; break } }
+        if subscribed { batch.events.push(r.clone()) }
+    }
+    if !batch.events.is_empty() {
+        s.last = std.num.max(s.last,p.head)
+        send(mut s,.Object([("type",.String("delta")),("batch",server_batch(batch))]))
+    }
+    if !keys.is_empty() {
+        send(mut s,.Object([("type",.String("evict")),("keys",.Array(keys)),("seq",syncbase.core.WireValue.number(seq.to_f64())),
+            ("headSeq",syncbase.core.WireValue.number(p.head.to_f64()))]))
+    }
+}

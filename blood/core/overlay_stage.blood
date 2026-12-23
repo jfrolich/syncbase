@@ -1,0 +1,26 @@
+namespace syncbase.core
+
+// Stale commands may be skipped during a rebase, but a failed read must
+// abort it. Keep the two failures separate even during command expansion.
+@derive(Copy, Eq)
+pub enum OverlayError { Read, Invalid }
+priv fn stage_one(op: MutationOp, seq: u64, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost } fails { OverlayError } {
+    let read_failed = false
+    let expanded = commands.expand_with(op,seq,{ key =>
+        let result = resolve(key)
+        if result.is_err() { read_failed = true }
+        result
+    }) catch { _ => { if read_failed { fail .Read }; fail .Invalid } }
+    let staged = std.BTreeMap.new<RowKey,RowState>()
+    for prim in expanded {
+        let row = staged.remove(prim.key)
+        if row.is_none() {
+            let .Ok(base) = resolve(prim.key) else { fail .Read }
+            row = move base
+        }
+        let value = row ?? RowState {}
+        let _ = apply_primitive_op(mut value,seq,prim) catch { _ => fail .Invalid }
+        staged.insert(prim.key.clone(),move value)
+    }
+    staged
+}

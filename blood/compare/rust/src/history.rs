@@ -394,7 +394,7 @@ fn reindex(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
 }
 
 /// The rule that a message of `check_index` names, as `CheckRule` numbers them.
-fn rule(m: &str) -> u8 {
+pub(crate) fn rule(m: &str) -> u8 {
     let has = |s: &str| m.contains(s);
     let segment = m.starts_with("segment ");
     if segment && has(" missing: ") { 0 }

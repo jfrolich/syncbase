@@ -1,0 +1,34 @@
+namespace syncbase.native_store
+
+test "escaped keys, conditional replacement and interrupted JSONL append on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = open("${temp.path()}/objects")?
+        provide { FsObjectStore(root.clone()), FsWalStore(open("${temp.path()}/log")?) } {
+            let key = "../a%🦊"
+            let tag = syncbase.core.ObjectStore.put_if(key, "abc", .IfAbsent)?
+            assert std.sys.Fs.exists("$root/%2E.%2Fa%25%F0%9F%A6%8A")?
+            assert syncbase.core.ObjectStore.get_range(key, 1, 2)? == [98,99]
+            let _ = syncbase.core.ObjectStore.put_if(key, "new", .IfMatch(tag))?
+            syncbase.core.ObjectStore.put("", "")?
+            std.sys.Fs.write("$root/a%t1-1", [])?
+            assert syncbase.core.ObjectStore.list("")? == ["",key]
+            let text = "{\"seq\":1,\"clientEventId\":null,\"op\":{\"op\":\"delete\",\"model\":\"m\",\"id\":\"a\",\"sync_groups\":null}}"
+            let rec = syncbase.core.WalRecord { seq: 1, event: syncbase.core.copy_bytes(text) }
+            syncbase.core.WalStore.append([rec])?
+            let path = "${temp.path()}/log/wal.jsonl"
+            let good = std.sys.Fs.read_text(path)?
+            assert good.starts_with("!") && good.ends_with(" $text\n")
+            std.sys.Fs.write(path, syncbase.core.copy_bytes("$good!123"))?
+            assert syncbase.core.WalStore.read_from(0)?.len() == 1
+            assert std.sys.Fs.read_text(path)? == good
+            syncbase.core.WalStore.trim_up_to(1)?
+            assert std.sys.Fs.read_text(path)? == ""
+            let m = syncbase.core.WalStore.load_manifest()?
+            m.head_seq = 7
+            syncbase.core.WalStore.save_manifest(m)?
+            assert syncbase.core.WalStore.load_manifest()?.head_seq == 7
+        }
+    }
+}
