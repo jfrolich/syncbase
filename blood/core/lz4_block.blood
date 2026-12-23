@@ -1,0 +1,38 @@
+namespace syncbase.core
+
+/// Largest block a reader decompresses.
+pub const MAX_BLOCK_BYTES: u64 = 67_108_864
+
+/// Undo raw LZ4 with the little-endian size prefix of lz4_flex.
+pub fn unpack(data: [u8]) -> std.bytes.Bytes fails { Error } {
+    let r = Input { data }
+    let size = r.word()?.to_u64()
+    if size > MAX_BLOCK_BYTES || size > (data.len() - 4) * 256 + 4096 { fail .Corrupt }
+    let out = std.bytes.Bytes.zeroed(size)
+    let dst = out.slice_mut(0, size)
+    let written = lz4.decompress_block_slice(data[4..], mut dst) catch { _ => fail .Corrupt }
+    out.resize(written, 0) // the prefix is an upper bound, as in lz4_flex
+    out
+}
+
+/// A compressor that keeps its tables and output buffer between blocks.
+pub struct Packer { priv scratch: lz4.CompressScratch, priv buf: std.bytes.Bytes, priv used: u64 = 0 }
+
+pub fn Packer.new() -> Packer {
+    Packer { scratch: lz4.CompressScratch.new(), buf: std.bytes.Bytes.new() }
+}
+
+/// Compress `raw`; answers the packed size, prefix included. `None` for a block
+/// that readers could not decompress: it must be stored raw.
+pub fn Packer.pack(mut p: Packer, raw: [u8]) -> Option<u64> {
+    if raw.len() > MAX_BLOCK_BYTES { return .None }
+    let need = 4 + lz4.compress_bound(raw.len())
+    if p.buf.len() < need { p.buf.resize(need, 0) }
+    p.buf.put_u32_le(0, raw.len().to_u32())
+    let dst = p.buf.slice_mut(4, need)
+    let n: Option<u64> = try lz4.compress_block_slice(raw, mut dst, mut p.scratch)
+    p.used = 4 + n?
+    .Some(p.used)
+}
+
+pub fn Packer.packed(p: Packer) -> [u8] { p.buf.view_range(0, p.used) }

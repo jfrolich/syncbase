@@ -11,7 +11,8 @@ pub fn sb_close(h: u64) { std.hot.box_drop<syncbase.core.Engine>(h) }
 @export("sb_add_segment")
 pub fn sb_add_segment(h: u64, bytes: [u8]) -> i64 {
     let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let result: i64 = if (try e.add_segment(bytes)).is_ok() { 0 } else { -1 }
+    let done: Option<()> = provide { syncbase.core.BlockHost.None } { try e.add_segment(bytes) }
+    let result: i64 = if done.is_some() { 0 } else { -1 }
     std.hot.box_put(h, move e)
     result
 }
@@ -27,7 +28,7 @@ pub fn sb_put_row(h: u64, bytes: [u8]) -> i64 {
 @export("sb_get")
 pub fn sb_get(h: u64, model: [u8], id: [u8], mut out: [u8]) -> i64 {
     let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let result = e.get(model, id, mut out) ?? -2
+    let result = provide { syncbase.core.BlockHost.None } { e.get(model, id, mut out) ?? -2 }
     std.hot.box_put(h, move e)
     result
 }
@@ -35,7 +36,7 @@ pub fn sb_get(h: u64, model: [u8], id: [u8], mut out: [u8]) -> i64 {
 @export("sb_scan")
 pub fn sb_scan(h: u64, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> i64 {
     let e = std.hot.box_take<syncbase.core.Engine>(h)
-    let result = e.scan(model, after, limit, mut out) ?? -2
+    let result = provide { syncbase.core.BlockHost.None } { e.scan(model, after, limit, mut out) ?? -2 }
     std.hot.box_put(h, move e)
     result
 }

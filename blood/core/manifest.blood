@@ -1,0 +1,21 @@
+namespace syncbase.core
+
+/// Where stored bytes lie in an object, and their CRC32: of a footer, what the
+/// file's trailer says, so a reader can fetch it without a trailer round.
+@derive(Copy, Eq)
+pub struct FooterLoc { offset: u64, len: u32, crc32: u32 }
+
+/// What a manifest records of one segment file.
+pub struct SegmentMeta {
+    id: str
+    level: u8
+    min_seq: u64
+    max_seq: u64
+    min_key: Option<RowKey>
+    max_key: Option<RowKey>
+    byte_size: u64
+    row_count: u64
+    sync_groups: Vec<str>
+    schema_version: u32
+    footer: FooterLoc
+}

@@ -1,0 +1,169 @@
+/// The storage formats behind one call, for `compare/index.ts`: input and output are
+/// little-endian records, mirrored by `compare/rust/src/index.rs`.
+namespace syncbase.trial
+
+extern service Host {
+    fn transform(id: u32, write: u32, kind: u32, offset: u64, object: [u8], data: [u8], mut out: [u8]) -> i64 = "host_transform";
+}
+
+layer JsBlockHost: syncbase.core.BlockHost needs { Host } {
+    fn transform(id: u32, write: bool, kind: syncbase.core.BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool {
+        let at = out.len()
+        let cap = data.len() + 64
+        out.resize(at + cap, 0)
+        let dst = out.slice_mut(at, at + cap)
+        let n = Host.transform(id, if write { 1 } else { 0 }, kind.tag().to_u32(), offset, object, data, mut dst)
+        out.truncate(at + if n < 0 { 0 } else { n.to_u64() })
+        n >= 0
+    }
+}
+
+@export("sb_index")
+pub fn sb_index(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    provide { Host, JsBlockHost } {
+        let r = syncbase.core.Input.new(data)
+        let w = std.bytes.Bytes.new()
+        try { run(op, mut r, mut w)? } catch {
+            syncbase.core.StoreError.Invalid => return -3
+            syncbase.core.StoreError.Transform => return -4
+            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => return -1
+        }
+        if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
+        w.len().to_i64()
+    }
+}
+
+priv fn run(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    match op {
+        0 => write_segment(mut r, mut w)?
+        1 => dump_segment(mut r, mut w)?
+        _ => fail syncbase.core.StoreError.Invalid
+    }
+}
+
+priv fn put_str(mut w: std.bytes.Bytes, s: str) { syncbase.core.write_blob(mut w, s) }
+
+priv fn put_doc(mut w: std.bytes.Bytes, doc: Option<u64>) {
+    w.push_byte(if doc.is_some() { 1 } else { 0 })
+    w.push_u64_le(doc ?? 0)
+}
+
+/// The file, its manifest entry without what compression changes, whether that entry
+/// says where the footer is, and the size bound given before the last row.
+priv fn write_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    let block_size = r.word()?.to_u64()
+    let schema_version = r.word()?
+    let id = r.text()?
+    let sw = syncbase.core.SegmentWriter.new(id, syncbase.core.SegmentOptions { level: 3, block_size, schema_version, transformer })
+    let n = r.word()?
+    let bound: u64 = 0
+    for _ in 0..n {
+        let key = r.key()?
+        let row = r.packed()?
+        let doc: Option<u64> = if r.flag()? { .Some(r.long()?) } else { .None }
+        bound = sw.size_bound(key, row)?
+        sw.push(key, row, doc)?
+    }
+    if sw.row_count() != n.to_u64() { fail .Corrupt }
+    let first_model = sw.first_model()
+    let file = sw.finish()?
+    let m = file.meta
+    let loc = syncbase.core.segment_footer_loc(file.bytes.view_of()[file.bytes.len() - 32..], file.bytes.len())?
+    w.push_byte(if m.footer == loc && m.byte_size == file.bytes.len() && (n == 0 || transformer.id != 0 || bound >= m.byte_size) { 1 } else { 0 })
+    syncbase.core.write_blob(mut w, file.bytes)
+    put_str(mut w, m.id)
+    w.push_byte(m.level)
+    w.push_u64_le(m.min_seq)
+    w.push_u64_le(m.max_seq)
+    w.push_u64_le(m.row_count)
+    w.push_u32_le(m.schema_version)
+    if m.min_key is .Some(k) { k.encode(mut w) }
+    if m.max_key is .Some(k) { k.encode(mut w) }
+    if first_model is .Some(s) { put_str(mut w, s) }
+    for g in m.sync_groups { put_str(mut w, g) }
+    // The footer returned is the one a reader decodes.
+    let back = syncbase.core.Segment.read(file.bytes, id, transformer)?
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    file.footer.encode(mut a)
+    back.footer.encode(mut b)
+    w.push_byte(if std.bytes.cmp(a, b) == .Equal { 1 } else { 0 })
+}
+
+/// Everything a segment says, but for offsets, sizes and compression.
+priv fn dump_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    let transformer = syncbase.core.Transformer { id: r.word()? }
+    let id = r.text()?
+    let probe = r.key()?
+    let s = syncbase.core.Segment.read(r.blob()?, id, transformer)?
+    let f = s.footer
+    w.push_u64_le(f.min_seq)
+    w.push_u64_le(f.max_seq)
+    w.push_u64_le(f.row_count)
+    w.push_u32_le(f.schema_version)
+    for g in f.sync_groups { put_str(mut w, g) }
+    for b in f.blocks {
+        b.first.encode(mut w)
+        b.last.encode(mut w)
+        w.push_u32_le(b.rows)
+    }
+    if f.bloom is .Some(b) { b.encode(mut w) }
+    w.push_byte(if f.block_for(probe).is_some() { 1 } else { 0 })
+    // All rows, then those at or above the probe.
+    for start in [syncbase.core.RowKey { model: "", id: "" }, probe.clone()] {
+        let c = syncbase.core.SegmentCursor.seek(s, start)?
+        while c.fill(s)? {
+            let row = c.block().rows[c.pos]
+            c.block().key(c.pos)?.encode(mut w)
+            w.push_bytes(row.row.bytes)
+            put_doc(mut w, row.doc)
+            c.pos += 1
+        }
+        w.push_u32_le(0xffff_ffff)
+    }
+}
+
+/// Decoded inputs, so that a timed run does only the work it names.
+priv struct Bench {
+    op: u32
+    rows: Vec<(syncbase.core.RowKey, syncbase.core.Packed)> = []
+}
+
+@export("sb_bench_open")
+pub fn sb_bench_open(op: u32, data: [u8]) -> u64 {
+    let b = Bench { op }
+    let r = syncbase.core.Input.new(data)
+    assert (try b.load(mut r)).is_ok()
+    std.hot.box_new<Bench>(move b)
+}
+
+priv fn Bench.load(mut b: Bench, mut r: syncbase.core.Input) fails { syncbase.core.Error } {
+    match b.op {
+        _ => {
+            let n = r.word()?
+            for _ in 0..n { b.rows.push((r.key()?, r.packed()?)) }
+        }
+    }
+}
+
+/// Does the work once; answers a number that depends on its result.
+@export("sb_bench_run")
+pub fn sb_bench_run(h: u64) -> i64 {
+    let b = std.hot.box_take<Bench>(h)
+    let n: Option<u64> = provide { syncbase.core.BlockHost.None } { try b.run() }
+    std.hot.box_put(h, move b)
+    (n ?? 0).to_i64()
+}
+
+@export("sb_bench_close")
+pub fn sb_bench_close(h: u64) { std.hot.box_drop<Bench>(h) }
+
+priv fn Bench.run(b: Bench) -> u64 needs { syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError } {
+    match b.op {
+        _ => {
+            let w = syncbase.core.SegmentWriter.new("s")
+            for i in 0..b.rows.len() { w.push(b.rows[i].0, b.rows[i].1, .Some(i))? }
+            w.finish()?.meta.row_count
+        }
+    }
+}

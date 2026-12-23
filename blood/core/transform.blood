@@ -1,0 +1,65 @@
+namespace syncbase.core
+
+/// The caller broke a writer's contract (`Invalid`, Rust's `Error::Validation`), or
+/// the host could not transform a block (`Transform`, Rust's `Error::BlockTransform`).
+@derive(Copy, Eq)
+pub enum StoreError { Invalid, Transform }
+
+@derive(Copy, Eq)
+pub enum BlockKind { SegmentData, SegmentFooter, IndexData, IndexFooter }
+
+/// A stable tag, part of `block_aad`.
+pub fn BlockKind.tag(k: BlockKind) -> u8 {
+    match k { .SegmentData => 1, .SegmentFooter => 2, .IndexData => 3, .IndexFooter => 4 }
+}
+
+/// Associated data that binds a block to its place: kind tag, u64 offset, object.
+/// `object` is the segment id, or the object key of an index file.
+pub fn block_aad(kind: BlockKind, object: str, offset: u64) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(9 + object.len())
+    w.push_byte(kind.tag())
+    w.push_u64_le(offset)
+    w.push_str(object)
+    w.into_vec()
+}
+
+/// The host's block transformers (encryption at rest), called by number:
+///
+///     write: encode, LZ4 (optional), transform, CRC32, store
+///     read:  fetch, CRC32, transform, LZ4 (optional), decode
+///
+/// Checksums and lengths are those of the stored bytes, so a transformer may
+/// change a block's length. Magics and trailers are never transformed.
+pub service BlockHost {
+    /// Append the transformed `data` to `out`, or answer false: a wrong key, or a
+    /// block that fails authentication. Reading must invert writing at the same place.
+    fn transform(id: u32, write: bool, kind: BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool;
+}
+
+/// A host without transformers: every number but the identity fails.
+pub layer BlockHost.None: BlockHost {
+    fn transform(id: u32, write: bool, kind: BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool { false }
+}
+
+/// A transformer's number. 0 stores blocks as they are and never calls the host.
+/// No file records it: a reader must be given the number the writer used.
+@derive(Copy, Eq)
+pub struct Transformer { id: u32 = 0 }
+
+pub fn Transformer.is_identity(t: Transformer) -> bool { t.id == 0 }
+
+pub fn Transformer.apply(t: Transformer, write: bool, kind: BlockKind, object: str, offset: u64, data: [u8]) -> std.bytes.Bytes needs { BlockHost } fails { StoreError } {
+    let out = std.bytes.Bytes.new()
+    if !BlockHost.transform(t.id, write, kind, object, offset, data, mut out) { fail .Transform }
+    out
+}
+
+/// Append `data` to `out` as it is stored at `out`'s end; answers where it lies.
+pub fn Transformer.store(t: Transformer, kind: BlockKind, object: str, data: [u8], mut out: std.bytes.Bytes) -> FooterLoc needs { BlockHost } fails { StoreError } {
+    let offset = out.len()
+    if t.is_identity() { out.push_bytes(data) } else { out.push_bytes(t.apply(true, kind, object, offset, data)?) }
+    let len = out.len() - offset
+    // Files name lengths in 32 bits.
+    if len > std.u32.MAX.to_u64() { fail .Invalid }
+    FooterLoc { offset, len: len.to_u32(), crc32: std.hash.crc32(out.view_range(offset, out.len())) }
+}

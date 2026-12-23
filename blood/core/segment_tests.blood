@@ -48,46 +48,67 @@ priv fn fixture(bad_tail: bool = false) -> Vec<u8> {
     w.into_vec()
 }
 
+priv fn refused_add_segment(mut e: Engine, bytes: [u8]) -> bool needs { BlockHost } {
+    let done: Option<()> = try e.add_segment(bytes)
+    done.is_none()
+}
+
+priv fn refused_get(mut e: Engine, model: [u8], id: [u8], mut out: [u8]) -> bool needs { BlockHost } {
+    let n: Option<i64> = try e.get(model, id, mut out)
+    n.is_none()
+}
+
+priv fn refused_scan(mut e: Engine, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> bool needs { BlockHost } {
+    let n: Option<i64> = try e.scan(model, after, limit, mut out)
+    n.is_none()
+}
+
 test "all segment truncations and single-byte changes; data CRC is lazy" {
-    let bytes = fixture()
-    let out: [u8; 1] = [99]
-    for i in 0..bytes.len() {
-        let e = Engine.new()
-        assert (try e.add_segment(bytes.view_of()[..i])).is_err()
-        bytes[i] ^= 1
-        if i < 8 || (i >= bytes.len() - 12 && i < bytes.len() - 8) {
-            // Rust does not read leading magic or compare trailer schema.
-            e.add_segment(bytes)?
-            assert e.get("m", "a", mut out)? == 33
-        } else if i < 90 {
-            e.add_segment(bytes)?
-            assert (try e.get("m", "a", mut out)).is_err()
-            assert (try e.scan("m", "", 1, mut out)).is_err()
-        } else { assert (try e.add_segment(bytes)).is_err() }
-        bytes[i] ^= 1
+    provide { BlockHost.None } {
+        let bytes = fixture()
+        let out: [u8; 1] = [99]
+        for i in 0..bytes.len() {
+            let e = Engine.new()
+            assert refused_add_segment(mut e, bytes.view_of()[..i])
+            bytes[i] ^= 1
+            if i < 8 || (i >= bytes.len() - 12 && i < bytes.len() - 8) {
+                // Rust does not read leading magic or compare trailer schema.
+                e.add_segment(bytes)?
+                assert e.get("m", "a", mut out)? == 33
+            } else if i < 90 {
+                e.add_segment(bytes)?
+                assert refused_get(mut e, "m", "a", mut out)
+                assert refused_scan(mut e, "m", "", 1, mut out)
+            } else { assert refused_add_segment(mut e, bytes) }
+            bytes[i] ^= 1
+        }
+        assert out[0] == 99
     }
-    assert out[0] == 99
 }
 
 test "exclusive scan never reads the damaged block ending at after" {
-    let bytes = fixture()
-    bytes[8] ^= 1
-    let e = Engine.new()
-    e.add_segment(bytes)?
-    let out: [u8; 4] = [9,9,9,9]
-    assert (try e.scan("m", "a", 1, mut out)).is_err()
-    assert e.scan("m", "ab", 1, mut out)? == 4
-    assert std.bytes.load_u32_le(out, 0) == 0
+    provide { BlockHost.None } {
+        let bytes = fixture()
+        bytes[8] ^= 1
+        let e = Engine.new()
+        e.add_segment(bytes)?
+        let out: [u8; 4] = [9,9,9,9]
+        assert refused_scan(mut e, "m", "a", 1, mut out)
+        assert e.scan("m", "ab", 1, mut out)? == 4
+        assert std.bytes.load_u32_le(out, 0) == 0
+    }
 }
 
 test "scan stops before a broken next block and leaves short outputs untouched" {
-    let e = Engine.new()
-    e.add_segment(fixture(true))?
-    let out: [u8; 1] = [99]
-    assert e.scan("m", "", 0, mut out)? == 4
-    assert e.scan("m", "", 2, mut out)? == 91
-    assert (try e.scan("m", "", 3, mut out)).is_err()
-    assert out[0] == 99
+    provide { BlockHost.None } {
+        let e = Engine.new()
+        e.add_segment(fixture(true))?
+        let out: [u8; 1] = [99]
+        assert e.scan("m", "", 0, mut out)? == 4
+        assert e.scan("m", "", 2, mut out)? == 91
+        assert refused_scan(mut e, "m", "", 3, mut out)
+        assert out[0] == 99
+    }
 }
 
 test "prefix may split a UTF-8 codepoint, but reconstructed keys must ascend and validate" {
@@ -125,32 +146,34 @@ test "long prefix chains share earlier suffixes and validate the split codepoint
 }
 
 test "prefix keys, bloom, exclusive page, and confirmed memtable over segments" {
-    let e = Engine.new()
-    e.add_segment(fixture())?
-    e.add_segment(fixture())?
-    let out = std.bytes.Bytes.zeroed(128)
-    let dst = out.slice_mut(0, 128)
-    assert e.get("m", "ab", mut dst)? == 33
-    assert e.scan("m", "", 1, mut dst)? == 47
-    assert dst[0] == 1 && dst[13] == 'a'
-    assert e.scan("m", "a", 1, mut dst)? == 48
-    assert dst[0] == 1 && dst[14] == 'b'
-    let put = std.bytes.Bytes.new()
-    put.push_bytes(b"\x01\x00\x00\x00m\x01\x00\x00\x00a")
-    put.resize(18, 0)
-    put.push_byte(1)
-    put.push_u64_le(3)
-    put.resize(51, 0)
-    e.put_row(put)?
-    assert e.get("m", "a", mut dst)? == -1
-    assert e.scan("m", "", 2, mut dst)? == 48 && dst[14] == 'b'
-    put.resize(18, 0)
-    put.push_byte(0)
-    put.push_u64_le(4)
-    put.resize(43, 0)
-    e.put_row(put)?
-    assert e.get("m", "a", mut dst)? == 33 && dst[9] == 4
-    assert e.scan("m", "", 2, mut dst)? == 91 && dst[0] == 2
+    provide { BlockHost.None } {
+        let e = Engine.new()
+        e.add_segment(fixture())?
+        e.add_segment(fixture())?
+        let out = std.bytes.Bytes.zeroed(128)
+        let dst = out.slice_mut(0, 128)
+        assert e.get("m", "ab", mut dst)? == 33
+        assert e.scan("m", "", 1, mut dst)? == 47
+        assert dst[0] == 1 && dst[13] == 'a'
+        assert e.scan("m", "a", 1, mut dst)? == 48
+        assert dst[0] == 1 && dst[14] == 'b'
+        let put = std.bytes.Bytes.new()
+        put.push_bytes(b"\x01\x00\x00\x00m\x01\x00\x00\x00a")
+        put.resize(18, 0)
+        put.push_byte(1)
+        put.push_u64_le(3)
+        put.resize(51, 0)
+        e.put_row(put)?
+        assert e.get("m", "a", mut dst)? == -1
+        assert e.scan("m", "", 2, mut dst)? == 48 && dst[14] == 'b'
+        put.resize(18, 0)
+        put.push_byte(0)
+        put.push_u64_le(4)
+        put.resize(43, 0)
+        e.put_row(put)?
+        assert e.get("m", "a", mut dst)? == 33 && dst[9] == 4
+        assert e.scan("m", "", 2, mut dst)? == 91 && dst[0] == 2
+    }
 }
 
 test "bounded LZ4 overlaps and hostile lengths" {

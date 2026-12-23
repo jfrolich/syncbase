@@ -6,6 +6,8 @@ pub enum Error { Eof, InvalidTag, Corrupt, Checksum }
 @derive(Copy)
 pub struct Input { data: [u8], priv pos: u64 = 0 }
 
+pub fn Input.new(data: [u8]) -> Input { Input { data } }
+
 pub fn Input.take(mut r: Input, n: u64) -> [u8] fails { Error } {
     if r.pos > r.data.len() || n > r.data.len() - r.pos { fail .Eof }
     let start = r.pos
@@ -100,4 +102,14 @@ pub fn Input.scalar(mut r: Input) -> Vec<u8> fails { Error } {
     let start = r.pos
     r.skip_scalar()?
     copy_bytes(r.data[start..r.pos])
+}
+
+/// Unsigned LEB128, 1 to 10 bytes.
+pub fn write_varint(mut w: std.bytes.Bytes, v: u64) {
+    let rest = v
+    while rest >= 128 {
+        w.push_byte((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    w.push_byte(rest.to_u8())
 }
