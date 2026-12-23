@@ -1,0 +1,141 @@
+namespace syncbase.core
+
+// serde's persisted tagged representation is distinct from the JSON value
+// exposed to commands. MutationOp uses camelCase tags but snake_case fields.
+priv fn tagged(v: Value) -> str {
+    let tag: str = match v {
+        .Null => return "{\"t\":\"Null\"}"
+        .Bool(_) => "Bool", .I64(_) => "I64", .F64(_) => "F64", .String(_) => "String",
+        .Bytes(_) => "Bytes", .Json(_) => "Json"
+    }
+    let data = match v { .Bytes(b) => std.json.encode(b), .Json(s) => std.json.encode(s), _ => render(v) }
+    "{\"t\":\"$tag\",\"v\":$data}"
+}
+priv fn byte_array(j: Json) -> Vec<u8> fails { Error } {
+    let .Array(a) = j else { fail .Corrupt }
+    let bytes: Vec<u8> = []
+    for item in a {
+        let n = item.unsigned()?
+        if n > 255 { fail .Corrupt }
+        bytes.push(n.to_u8())
+    }
+    bytes
+}
+priv fn untag(j: Json) -> Value fails { Error } {
+    let tag = j.string_field("t")?
+    let val = j.member("v")?
+    if tag == "Null" && (val is .Null || val is .Missing) { return .Null }
+    if tag == "String" { return .String(val.text()?) }
+    if tag == "Json" { return .Json(val.text()?) }
+    if tag == "Bytes" { return .Bytes(byte_array(val)?) }
+    if tag == "Bool" && val is .Bool(b) { return .Bool(b) }
+    if tag == "I64" && val is .Number(.I64(i)) { return .I64(i) }
+    if tag == "F64" && val is .Number(_) { return .F64(js_number(val)) }
+    fail .Corrupt
+}
+pub fn MutationOp.to_json(op: MutationOp) -> str {
+    let tag: str = match op.action {
+        .Put(_) => "put", .Patch(_) => "patch", .Delete => "delete", .CrdtUpdate(_, _) => "crdtUpdate",
+        .CrdtCheckpoint(_, _, _) => "crdtCheckpoint", .Batch(_) => "batch", .Command(_, _) => "command"
+    }
+    let s = "{\"op\":\"$tag\""
+    if op.action is .Command(name, _) { s.push(",\"name\":${std.json.encode(name)}") }
+    s.push(",\"model\":${std.json.encode(op.key.model)},\"id\":${std.json.encode(op.key.id)}")
+    match op.action {
+        .Put(fields) | .Patch(fields) => {
+            let map = std.BTreeMap.new<str, str>()
+            for f in fields { map.insert(f.0.clone(), tagged(f.1)) }
+            s.push(",\"fields\":{")
+            let first = true
+            map.for_each { name, text =>
+                if !first { s.push(",") }; first = false
+                s.push(std.json.encode(name)); s.push(":"); s.push(text)
+            }
+            s.push("}")
+        }
+        .CrdtUpdate(f, b) => s.push(",\"field\":${std.json.encode(f)},\"update\":${std.json.encode(b)}")
+        .CrdtCheckpoint(f, b, n) => s.push(",\"field\":${std.json.encode(f)},\"checkpoint\":${std.json.encode(b)},\"covered_seq\":$n")
+        .Command(_, v) => s.push(",\"payload\":${tagged(v)}")
+        .Batch(ops) => {
+            s.push(",\"ops\":[")
+            for i in 0..ops.len() { if i > 0 { s.push(",") }; s.push(ops[i].to_json()) }
+            s.push("]")
+        }
+        .Delete => {}
+    }
+    s.push(",\"sync_groups\":")
+    if op.sync_groups() is .Some(g) { s.push(std.json.encode(g)) } else { s.push("null") }
+    s.push("}")
+    s
+}
+priv fn optional_strings(j: Json) -> Option<Vec<str>> fails { Error } {
+    if j is .Missing || j is .Null { return .None }
+    .Some(j.strings()?)
+}
+priv fn optional_string(j: Json) -> Option<str> fails { Error } {
+    if j is .Missing || j is .Null { return .None }
+    .Some(j.text()?)
+}
+priv fn read_action(j: Json, tag: str) -> Action fails { Error } {
+    if tag == "delete" { return .Delete }
+    if tag == "put" || tag == "patch" {
+        let .Object(entries) = j.member("fields")? else { fail .Corrupt }
+        let map = std.BTreeMap.new<str, Value>()
+        for pair in entries { map.insert(pair.0.clone(), untag(pair.1)?) }
+        let fields: Vec<(str, Value)> = []
+        map.for_each { name, val => fields.push((name.clone(), val.clone())) }
+        if tag == "put" { return .Put(move fields) }
+        return .Patch(move fields)
+    }
+    if tag == "command" { return .Command(j.string_field("name")?, untag(j.member("payload")?)?) }
+    if tag == "crdtUpdate" { return .CrdtUpdate(j.string_field("field")?, byte_array(j.member("update")?)?) }
+    if tag == "crdtCheckpoint" { return .CrdtCheckpoint(j.string_field("field")?, byte_array(j.member("checkpoint")?)?, j.member("covered_seq")?.unsigned()?) }
+    if tag == "batch" {
+        let items = j.member("ops")?.array()?
+        let ops: Vec<MutationOp> = []
+        for item in items { ops.push(MutationOp.parse(item)?) }
+        return .Batch(move ops)
+    }
+    fail .Corrupt
+}
+pub fn MutationOp.parse(j: Json) -> MutationOp fails { Error } {
+    let tag = j.string_field("op")?
+    let key = RowKey { model: j.string_field("model")?, id: j.string_field("id")? }
+    let g = j.member("sync_groups")?
+    if tag == "put" && g is .Null { fail .Corrupt }
+    let groups: Option<Vec<str>> = if tag == "put" && g is .Missing { .Some([]) } else { optional_strings(g)? }
+    MutationOp { key, action: read_action(j, tag)?, groups }
+}
+pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
+    let s = "{\"seq\":${e.seq},\"clientEventId\":"
+    if e.client_event_id is .Some(id) { s.push(std.json.encode(id)) } else { s.push("null") }
+    s.push(",\"op\":"); s.push(e.op.to_json())
+    if e.sync_groups is .Some(g) { s.push(",\"syncGroups\":${std.json.encode(g)}") }
+    if e.coalesced_client_event_ids is .Some(ids) { s.push(",\"coalescedClientEventIds\":${std.json.encode(ids)}") }
+    if e.partition_id is .Some(p) { s.push(",\"partitionId\":${std.json.encode(p)}") }
+    s.push("}")
+    s
+}
+pub fn CommittedEvent.parse(j: Json) -> CommittedEvent fails { Error } {
+    CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j.member("clientEventId")?)?,
+        op: MutationOp.parse(j.member("op")?)?, sync_groups: optional_strings(j.member("syncGroups")?)?,
+        coalesced_client_event_ids: optional_strings(j.member("coalescedClientEventIds")?)?, partition_id: optional_string(j.member("partitionId")?)? }
+}
+pub struct EpochWalBatch {
+    batch_id: str, epoch: u64, batch_num: u64, first_seq: u64, last_seq: u64, events: Vec<CommittedEvent>
+}
+pub fn EpochWalBatch.to_json(b: EpochWalBatch) -> str {
+    let s = "{\"batchId\":${std.json.encode(b.batch_id)},\"epoch\":${b.epoch},\"batchNum\":${b.batch_num},\"firstSeq\":${b.first_seq},\"lastSeq\":${b.last_seq},\"events\":["
+    for i in 0..b.events.len() { if i > 0 { s.push(",") }; s.push(b.events[i].to_json()) }
+    s.push("]}")
+    s
+}
+pub fn EpochWalBatch.from_json(data: [u8]) -> EpochWalBatch fails { Error } {
+    let j = Json.parse(data)?
+    let items = j.member("events")?.array()?
+    let events: Vec<CommittedEvent> = []
+    for item in items { events.push(CommittedEvent.parse(item)?) }
+    EpochWalBatch { batch_id: j.string_field("batchId")?, epoch: j.member("epoch")?.unsigned()?,
+        batch_num: j.member("batchNum")?.unsigned()?, first_seq: j.member("firstSeq")?.unsigned()?,
+        last_seq: j.member("lastSeq")?.unsigned()?, events }
+}

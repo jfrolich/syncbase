@@ -3,7 +3,7 @@ import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W 
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
-const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact", "declarative", "migrations"];
+const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes", "wire", "logs", "fractional", "utf16", "mutations", "commands", "compact", "declarative", "migrations", "takeovers", "walBatches"];
 const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
@@ -63,6 +63,12 @@ function logs(codec: string, states: Uint8Array[]) {
   return w.done();
 }
 for (const depth of [512,513]) check(8, utf8("SBW\x01"+"\x08\x01".repeat(depth)+"\x00"));
+// Numeric logs may reverse fields, include extensions, or shadow a field.
+for (const state of [
+  wire({n:{b:1.5},p:{a:Infinity,c:NaN}}), wire({p:{a:42},ignored:["x"],n:{}}),
+  wire({p:{},n:{bad:false}}), wire({n:{},other:{}}),
+  new W().raw(utf8("SBW\x01\x09\x03\x01p\x00")).raw(wire({n:{},p:{x:1}}).subarray(6)).done(),
+]) check(9,logs("pn_counter",[state]));
 const bounds = ["", "", "Zz", "a0", "a0V", "a0W", "a1", "az", "b00", "A"+"0".repeat(26)+"1", "z".repeat(27), "a00", "☃"];
 function indexed(text: string, n: Uint8Array, name: string) {
   return new W().str(name).u64(1).u8(0).u64(1).u64(1).u32(0).u32(3)
@@ -155,6 +161,23 @@ for (seed = 1; seed <= seeds; seed++) {
   value(mig,r);
   mig.u8(0).u8(3).str(r.pick(["title","body","f"])).u8(0).u8(0).bytes(bits);
   check(16,mig.done());
+
+  const base = {model:"m",id};
+  const tagged = r.pick([{t:"Null"},{t:"I64",v:-2},{t:"String",v:text},{t:"F64",v:1e21},
+    {t:"Bool",v:true},{t:"Bytes",v:[...bits]},{t:"Json",v:r.pick(js)}]);
+  const walOp = r.pick([{...base,op:"put",fields:{x:tagged}}, {...base,op:"patch",fields:{n:tagged},sync_groups:["g"]},
+    {...base,op:"delete"}, {...base,op:"command",name:"append",payload:tagged},
+    {...base,op:"crdtUpdate",field:"body",update:[...bits]}, {...base,op:"crdtCheckpoint",field:"body",checkpoint:[...bits],covered_seq:2},
+    {...base,op:"batch",ops:[{...base,op:"delete"},{...base,op:"put",fields:{a:tagged}}]}]);
+  const batch = utf8(JSON.stringify({batchId:`b${seed}`,batchNum:1,epoch:1,firstSeq:1,lastSeq:1,
+    events:[{seq:1,clientEventId:id,op:walOp,...(seed%2 ? {partitionId:"p",coalescedClientEventIds:[id],syncGroups:["g"]} : {})}]}));
+  check(18,batch);
+  check(18,batch.subarray(0,r.int(batch.length)));
+  const flags=r.int(16), n=r.int(5);
+  check(17,new W().u8(flags).u8(n).u8(r.int(n+1)).bytes(batch).done());
+  if (flags&1) counts.lostBatch=(counts.lostBatch??0)+1;
+  if (flags&4) counts.lostManifest=(counts.lostManifest??0)+1;
+  counts.rivalWrites=(counts.rivalWrites??0)+n+1;
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 

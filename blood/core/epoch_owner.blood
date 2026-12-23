@@ -1,0 +1,85 @@
+namespace syncbase.core
+
+pub struct Versioned<T> { value: T, etag: str }
+pub struct NodeLease { node_id: str, owner_url: str, expires_at_ms: u64 }
+pub struct OwnershipRecord { node_id: str, owner_url: str, epoch: u64 }
+@derive(Copy, Eq)
+pub enum EpochError { Fenced(u64), Invalid }
+
+pub fn node_lease_key(id: str) -> str { "nodes/${id}.json" }
+pub fn ownership_key(prefix: str) -> str { "$prefix/own.json" }
+pub fn manifest_key(prefix: str) -> str { "$prefix/manifest.json" }
+priv fn padded(n: u64, width: u64) -> str {
+    let s: str = ""
+    s.push_u64_pad_start(n, width, std.text.Char(48))
+    s
+}
+pub fn pack_key(prefix: str, first: u64, last: u64) -> str { "$prefix/packs/${padded(last,20)}-${padded(first,20)}.sbpack" }
+pub fn pack_start_after(prefix: str, after: u64) -> str { "$prefix/packs/${padded(after,20)}" }
+priv fn read_version(key: str) -> Option<Versioned<Json>> needs { ObjectStore } fails { ObjectError, Error } {
+    let .Hit(read) = ObjectStore.get_if_modified(key, .None)? else { return .None }
+    .Some(Versioned<Json> { value: Json.parse(read.data)?, etag: move read.etag })
+}
+priv fn previous<T>(v: Option<Versioned<T>>) -> PutCondition {
+    if v is .Some(item) { return .IfMatch(item.etag.clone()) }
+    .IfAbsent
+}
+pub fn read_lease(id: str) -> Option<Versioned<NodeLease>> needs { ObjectStore } fails { ObjectError, Error } {
+    let .Some(v) = read_version(node_lease_key(id))? else { return .None }
+    let value = NodeLease { node_id: v.value.string_field("nodeId")?, owner_url: v.value.string_field("ownerUrl")?,
+        expires_at_ms: v.value.member("expiresAt")?.unsigned()? }
+    .Some(Versioned<NodeLease> { value, etag: move v.etag })
+}
+priv fn write_lease(move value: NodeLease, cond: PutCondition) -> Versioned<NodeLease> needs { ObjectStore } fails { ObjectError } {
+    let data = "{\"nodeId\":${std.json.encode(value.node_id)},\"ownerUrl\":${std.json.encode(value.owner_url)},\"expiresAt\":${value.expires_at_ms}}"
+    let etag = ObjectStore.put_if(node_lease_key(value.node_id), data, cond)?
+    Versioned<NodeLease> { value, etag }
+}
+pub fn acquire_lease(id: str, url: str, now: u64, ttl: u64) -> Versioned<NodeLease> needs { ObjectStore } fails { ObjectError, Error } {
+    let cond = previous(read_lease(id)?)
+    write_lease(NodeLease { node_id: id.clone(), owner_url: url.clone(), expires_at_ms: now.saturating_add(ttl) }, cond)?
+}
+pub fn renew_lease(lease: Versioned<NodeLease>, now: u64, ttl: u64) -> Versioned<NodeLease> needs { ObjectStore } fails { ObjectError } {
+    let v = lease.value.clone()
+    v.expires_at_ms = now.saturating_add(ttl)
+    write_lease(move v, .IfMatch(lease.etag.clone()))?
+}
+pub fn release_lease(lease: Versioned<NodeLease>) needs { ObjectStore } fails { ObjectError } {
+    let _ = renew_lease(lease, 0, 0)?
+}
+pub fn read_ownership(prefix: str) -> Option<Versioned<OwnershipRecord>> needs { ObjectStore } fails { ObjectError, Error } {
+    let .Some(v) = read_version(ownership_key(prefix))? else { return .None }
+    let value = OwnershipRecord { node_id: v.value.string_field("nodeId")?, owner_url: v.value.string_field("ownerUrl")?,
+        epoch: v.value.member("epoch")?.unsigned()? }
+    .Some(Versioned<OwnershipRecord> { value, etag: move v.etag })
+}
+priv fn write_owner(prefix: str, move value: OwnershipRecord, cond: PutCondition) -> Versioned<OwnershipRecord> needs { ObjectStore } fails { ObjectError } {
+    let data = "{\"nodeId\":${std.json.encode(value.node_id)},\"ownerUrl\":${std.json.encode(value.owner_url)},\"epoch\":${value.epoch}}"
+    let etag = ObjectStore.put_if(ownership_key(prefix), data, cond)?
+    Versioned<OwnershipRecord> { value, etag }
+}
+priv fn claim(prefix: str, me: NodeLease, now: Option<u64>) -> Versioned<OwnershipRecord> needs { ObjectStore } fails { ObjectError, Error } {
+    let old = read_ownership(prefix)?
+    let epoch: u64 = 1
+    if old is .Some(current) {
+        if now is .Some(t) && !current.value.node_id.is_empty() && current.value.node_id != me.node_id {
+            if read_lease(current.value.node_id)? is .Some(lease) && lease.value.expires_at_ms > t { fail ObjectError.Conflict }
+        }
+        if current.value.epoch == std.u64.MAX { fail ObjectError.Storage }
+        epoch = current.value.epoch + 1
+    }
+    write_owner(prefix, OwnershipRecord { node_id: me.node_id.clone(), owner_url: me.owner_url.clone(), epoch }, previous(old))?
+}
+pub fn acquire_ownership(prefix: str, me: NodeLease, now: u64) -> Versioned<OwnershipRecord> needs { ObjectStore } fails { ObjectError, Error } {
+    claim(prefix, me, .Some(now))?
+}
+pub fn takeover_ownership(prefix: str, me: NodeLease) -> Versioned<OwnershipRecord> needs { ObjectStore } fails { ObjectError, Error } {
+    claim(prefix, me, .None)?
+}
+pub fn release_ownership(prefix: str, held: Versioned<OwnershipRecord>) needs { ObjectStore } fails { ObjectError, EpochError } {
+    let v = OwnershipRecord { node_id: "", owner_url: "", epoch: held.value.epoch }
+    let _ = write_owner(prefix, move v, .IfMatch(held.etag.clone())) catch {
+        ObjectError.Conflict => fail EpochError.Fenced(held.value.epoch)
+        e => fail e
+    }
+}
