@@ -38,6 +38,7 @@ import {
   type SchemaDescriptor,
   generateId,
   subscriptionHash,
+  writeError,
 } from "./types.ts";
 
 /**
@@ -872,6 +873,8 @@ export class SyncedStore {
       return sources.values().next().value;
     }
     const model = this.schema.models[op.model];
+    const invalid = writeError(model, op);
+    if (invalid) throw new Error(invalid);
     if (model?.syncMode === "query-only") throw new Error("Cannot write a query-only model");
     if (!model?.scope) return;
     const { kind, foreignKey } = model.scope;

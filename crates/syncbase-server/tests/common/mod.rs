@@ -11,7 +11,8 @@ const SCHEMA: &str = r#"{"models":{"Issue":{"name":"Issue","fields":[
   {"name":"title","fieldType":"string","fullText":true},
   {"name":"teamId","fieldType":"string","indexed":true},
   {"name":"status","fieldType":"string","indexed":true},
-  {"name":"priority","fieldType":"number","indexed":true}
+  {"name":"priority","fieldType":"number","indexed":true},
+  {"name":"body","fieldType":"crdt","crdtCodec":"yrs"}
 ],"indexes":[{"name":"team_status","fields":["teamId","status"]}]}}}"#;
 
 pub fn schema() -> SchemaDescriptor {

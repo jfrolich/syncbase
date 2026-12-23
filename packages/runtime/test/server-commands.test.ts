@@ -174,6 +174,26 @@ test("a CRDT write never replaces a plain field, whoever produced it", async () 
   expect([fields.teamId, fields.votes, fields.counter]).toMatchObject([{ value: "a" }, { value: 1 }, { kind: "crdt" }]);
 });
 
+test("a plain write never replaces a CRDT document, whoever produced it", async () => {
+  const erase = (fields = { counter: "erased" }): MutationOp => patch("a", fields);
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+    commands: [defineCommand({ name: "shared", model: "Issue", apply: () => [erase()] })],
+    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch("a", { title: "x" }), erase()] })],
+    beforeWrite: ({ op }) => ({ ok: true, op: op.op === "patch" && op.fields.title === "hook" ? erase() : op }) });
+  await seq.commitBatch(entry("create", [put("a", { title: "x" }, ["team:a"]),
+    { op: "crdtUpdate", model: "Issue", id: "a", field: "counter", update: PnCounterCrdtCodec.createDoc().increment("alice", 4) }]));
+  const document = (await seq.getAuthoritativeRow("Issue", "a"))!.fields.counter;
+  const run = (name: string): MutationOp => ({ op: "command", name, model: "Issue", id: "a", payload: null });
+  const ops: MutationOp[] = [erase(), { op: "patch", model: "Issue", id: "a", fields: { counter: null } }, put("a", { counter: "erased" }, ["team:a"]),
+    put("new", { counter: "erased" }, ["team:a"]), { op: "batch", model: "Issue", id: "a", ops: [patch("a", { title: "x" }), erase()] },
+    run("shared"), run("server"), patch("a", { title: "hook" })];
+  const { events, rejected } = await seq.commitBatch(entry("plain", ops));
+  expect(events).toEqual([]);
+  expect(rejected.map(r => r.reason)).toEqual(ops.map(() => "invalid write: 'Issue.counter' is a CRDT field, which takes only CRDT updates"));
+  expect((await seq.commitTrusted(entry("trusted", [erase(), put("a", { title: "kept" }, ["team:a"])]))).rejected).toHaveLength(1);
+  expect((await seq.getAuthoritativeRow("Issue", "a"))!.fields).toMatchObject({ title: { value: "kept" }, counter: document });
+});
+
 test("an older client's edit of a renamed CRDT field is checked after the migration", async () => {
   const update = PnCounterCrdtCodec.createDoc().increment("alice", 4);
   const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: "a", field, update });

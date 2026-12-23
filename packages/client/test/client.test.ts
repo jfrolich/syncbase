@@ -271,6 +271,16 @@ describe("@syncbase/client", () => {
     storeB.dispose();
   });
 
+  test("a write the server would refuse throws before anything shows it", async () => {
+    const store = hostStore();
+    expect(() => store.create(Todo, { title: "x", description: "text" })).toThrow("CRDT field 'description'");
+    store.createOverlay("draft");
+    const erase = { op: "patch" as const, model: "Todo", id: "t", fields: { description: null } };
+    await expect(store.applyLocalToOverlay("draft", erase)).rejects.toThrow("'Todo.description' is a CRDT field");
+    expect(store.pendingCount).toBe(0);
+    store.dispose();
+  });
+
   test("partial collection throws Suspense Promise until hydrated and isolates sync groups", async () => {
     const backend = createInMemoryBackend();
     const hub = new InMemorySyncHub(backend);

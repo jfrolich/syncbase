@@ -73,6 +73,14 @@ fn to_json<T: serde::Serialize + ?Sized>(value: &T) -> FfiResult<String> {
     Ok(serde_json::to_string(value)?)
 }
 
+/// Fail a new write the server would reject, before anything shows it.
+fn check_write(schema: &SchemaDescriptor, write: &LocalWrite) -> FfiResult<()> {
+    match syncbase_core::write_error(schema, &write.op) {
+        Some(msg) => Err(FfiError::Engine { msg }),
+        None => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Declarative queries (same JSON shapes and semantics as `WasmEngine`)
 // ---------------------------------------------------------------------------
@@ -295,8 +303,10 @@ impl SyncbaseNativeEngine {
 
     /// Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
     pub fn apply_local(&self, client_event_id: String, op_json: String) -> FfiResult<String> {
-        let op = LocalWrite::from_json(&op_json)?;
-        let (pending, affected) = self.lock()?.apply_local(client_event_id, op)?;
+        let write = LocalWrite::from_json(&op_json)?;
+        let mut engine = self.lock()?;
+        check_write(engine.schema(), &write)?;
+        let (pending, affected) = engine.apply_local(client_event_id, write)?;
         to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
     }
 
@@ -321,10 +331,10 @@ impl SyncbaseNativeEngine {
         client_event_id: String,
         op_json: String,
     ) -> FfiResult<String> {
-        let op = LocalWrite::from_json(&op_json)?;
-        let (pending, affected) = self
-            .lock()?
-            .apply_local_to_overlay(&name, client_event_id, op)?;
+        let write = LocalWrite::from_json(&op_json)?;
+        let mut engine = self.lock()?;
+        check_write(engine.schema(), &write)?;
+        let (pending, affected) = engine.apply_local_to_overlay(&name, client_event_id, write)?;
         to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
     }
 

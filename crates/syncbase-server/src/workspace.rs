@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use syncbase_core::{
-    subscription_hash, AggregateResult, CommittedEvent, FieldType, FieldValue, FsObjectStore,
+    subscription_hash, AggregateResult, CommittedEvent, FieldValue, FsObjectStore,
     IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult, QuerySpec,
     RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter,
     SyncbaseEngine, Value,
@@ -946,16 +946,8 @@ impl Workspace {
         prev: Option<&RowState>,
         allowed: &[String],
     ) -> Option<String> {
-        // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
-        if let MutationOp::CrdtUpdate { field, .. } | MutationOp::CrdtCheckpoint { field, .. } = op
-        {
-            let declared = model.fields.iter().find(|f| f.name == *field);
-            if declared.is_none_or(|f| f.field_type != FieldType::Crdt) {
-                return Some(format!(
-                    "invalid CRDT field: '{}.{field}' is not one",
-                    model.name
-                ));
-            }
+        if let Some(reason) = syncbase_core::write_error(&self.schema, op) {
+            return Some(reason);
         }
         if prev.is_some_and(|r| {
             !r.is_deleted()

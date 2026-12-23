@@ -27,6 +27,7 @@ import {
   encodeCompositeIndexKey,
   subscriptionHash,
   validSyncGroups,
+  writeError,
 } from "@syncbase/client";
 import { isSystemModel } from "./row-source.ts";
 import { createPolicyBeforeWriteHook, type ModelWritePolicy } from "./auth.ts";
@@ -167,9 +168,8 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp): string | undef
   const shape = shapeError(op);
   if (shape) return shape;
   const model = ctx.schema.models[op.model];
-  // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
-  if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") &&
-      model?.fields.find(f => f.name === op.field)?.fieldType !== "crdt") return `invalid CRDT field: '${op.model}.${op.field}' is not one`;
+  const invalid = writeError(model, op);
+  if (invalid) return invalid;
   if (model?.syncMode === "query-only" && !ctx.allowQueryOnlyWrites) return "forbidden: query-only model";
   if (ctx.authMode === "scope") {
     const { kind, id } = parseScopeKey(ctx.scopeKey!);

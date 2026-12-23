@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::schema::SchemaDescriptor;
+use crate::schema::{FieldType, SchemaDescriptor};
 use crate::value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};
 
 /// An atomic mutation operation inside the sync log.
@@ -96,6 +96,28 @@ impl MutationOp {
             | MutationOp::Command { sync_groups, .. }
             | MutationOp::Batch { sync_groups, .. } => sync_groups.as_deref(),
         }
+    }
+}
+
+/// Why no row may take `op`, a new write, if it may not. Events of the log are not new.
+pub fn write_error(schema: &SchemaDescriptor, op: &MutationOp) -> Option<String> {
+    let documents = |model: &str| {
+        let fields = schema.get_model(model).into_iter().flat_map(|m| &m.fields);
+        fields.filter(|f| f.field_type == FieldType::Crdt)
+    };
+    match op {
+        MutationOp::Batch { ops, .. } => ops.iter().find_map(|op| write_error(schema, op)),
+        // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
+        MutationOp::CrdtUpdate { model, field, .. } | MutationOp::CrdtCheckpoint { model, field, .. } => {
+            let declared = documents(model).any(|f| f.name == *field);
+            (!declared).then(|| format!("invalid CRDT field: '{model}.{field}' is not one"))
+        }
+        // A plain value would replace the document, with every edit in it.
+        MutationOp::Put { model, fields, .. } | MutationOp::Patch { model, fields, .. } => {
+            let document = documents(model).find(|f| fields.contains_key(&f.name))?;
+            Some(format!("invalid write: '{model}.{}' is a CRDT field, which takes only CRDT updates", document.name))
+        }
+        MutationOp::Delete { .. } | MutationOp::Command { .. } => None,
     }
 }
 

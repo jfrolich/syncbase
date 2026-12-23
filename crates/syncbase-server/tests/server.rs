@@ -174,6 +174,15 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
                 "d6",
                 r#"{"op":"batch","model":"Issue","id":"i1","ops":[{"op":"crdtUpdate","model":"Issue","id":"i1","field":"title","update":[1]}]}"#,
             ),
+            // A plain value for a CRDT field, alone and in a batch.
+            mutation(
+                "d7",
+                r#"{"op":"patch","model":"Issue","id":"i1","fields":{"body":null}}"#,
+            ),
+            mutation(
+                "d8",
+                r#"{"op":"batch","model":"Issue","id":"i1","ops":[{"op":"put","model":"Issue","id":"i1","fields":{"body":"x"},"syncGroups":["a"]}]}"#,
+            ),
         ],
     )
     .await;
@@ -187,6 +196,8 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
             "unknown model: Nope",
             "invalid CRDT field: 'Issue.teamId' is not one",
             "invalid CRDT field: 'Issue.title' is not one",
+            "invalid write: 'Issue.body' is a CRDT field, which takes only CRDT updates",
+            "invalid write: 'Issue.body' is a CRDT field, which takes only CRDT updates",
         ]
     );
     assert!(denied.events.is_empty());

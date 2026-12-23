@@ -351,6 +351,17 @@ export function subscriptionHash(
   return hash & 0x3fffffff;
 }
 
+/** Why no row of `model` may take `op`, a write that is neither a batch nor a command, if it may not. */
+export function writeError(model: ModelSchema | undefined, op: MutationOp): string | undefined {
+  // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
+  if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && model?.fields.find((f) => f.name === op.field)?.fieldType !== "crdt") {
+    return `invalid CRDT field: '${op.model}.${op.field}' is not one`;
+  }
+  // A plain value would replace the document, with every edit in it.
+  const document = (op.op === "put" || op.op === "patch") && model?.fields.find((f) => f.fieldType === "crdt" && Object.hasOwn(op.fields, f.name));
+  if (document) return `invalid write: '${op.model}.${document.name}' is a CRDT field, which takes only CRDT updates`;
+}
+
 export function generateId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();

@@ -195,6 +195,16 @@ fn in_memory_engine_and_errors() {
         "Hello world"
     );
     assert!(e.flush_l0().unwrap().is_none(), "only optimistic rows");
+    // The server would reject it, so nothing shows it either.
+    let erase = json!({ "op": "patch", "model": "Issue", "id": "a", "fields": { "votes": { "t": "I64", "v": 1 } } }).to_string();
+    e.create_overlay("draft".into(), false).unwrap();
+    for refused in [
+        e.apply_local("c3".into(), erase.clone()),
+        e.apply_local_to_overlay("draft".into(), "c4".into(), erase),
+    ] {
+        assert!(refused.unwrap_err().to_string().contains("'Issue.votes' is a CRDT field"));
+    }
+    assert_eq!(serde_json::from_str::<Vec<Json>>(&e.pending_mutations_json().unwrap()).unwrap().len(), 1);
     assert!(matches!(
         e.apply_local("c2".into(), "{not json".into()),
         Err(FfiError::InvalidJson { .. })
