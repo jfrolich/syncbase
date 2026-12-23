@@ -1,141 +1,136 @@
-/// Reading records as serde does: unknown fields are skipped, a field given twice or a
-/// required one that is missing is refused, and of equal map keys the last wins. Stricter
-/// than serde in what no writer produces: a record must be an object, not the list of its
-/// fields, a variant must be a string, and skipped values too must nest at most 128 deep
-/// and hold no lone surrogates.
 namespace syncbase.core
 
-/// The failure of a reader that wanted `expected`.
-pub fn refuse(p: std.json.Pull, expected: str) -> std.json.Bad {
-    std.json.Bad { at: p.offset(), field: .None, expected: expected.clone(), found: .Other }
+// Keep object entries until projection. serde rejects duplicate known struct
+// fields but takes the last value in an untyped JSON object.
+pub enum Json {
+    Missing, Null, Bool(bool), Number(Value), String(str), Array(Vec<Json>), Object(Vec<(str, Json)>)
 }
-
-/// Go to the next field of the entered object that is in `names`, at most 64, and answer
-/// its position there. `seen` holds a bit for each field met.
-pub fn json_field(mut p: std.json.Pull, names: [str], mut seen: u64) -> Option<u64> fails { std.json.Bad } {
-    loop {
-        let .Some(key) = p.next_field_key()? else { return .None }
-        for i in 0..names.len() {
-            if !std.json.key_eq(key, names[i]) { continue }
-            if seen & (1 << i) != 0 { fail refuse(p, "a field once") }
-            seen |= 1 << i
-            return .Some(i)
+priv fn json_tree(mut p: std.json.Pull, depth: u64) -> Json fails { Error, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; .Null }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => .Number(number(p.read_raw()?, true)?)
+        .Str => .String(p.read_str()?)
+        .Array => {
+            if depth >= 127 { fail .Corrupt }
+            p.enter_array()?
+            let items: Vec<Json> = []
+            while p.next_elem_kind()?.is_some() { items.push(json_tree(mut p, depth+1)?) }
+            .Array(move items)
         }
-        p.skip_value()?
+        .Object => {
+            if depth >= 127 { fail .Corrupt }
+            p.enter_object()?
+            let items: Vec<(str, Json)> = []
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                items.push((std.json.key_str(raw)?, json_tree(mut p, depth+1)?))
+            }
+            .Object(move items)
+        }
     }
 }
-
-/// Check that the first `n` fields were met.
-pub fn json_require(p: std.json.Pull, seen: u64, n: u64) fails { std.json.Bad } {
-    let all: u64 = (1 << n) - 1
-    if seen & all != all { fail refuse(p, "every required field") }
+pub fn Json.parse(data: [u8]) -> Json fails { Error } {
+    let p = std.json.Pull.with_surrogates(data, .Reject)
+    let result = json_tree(mut p, 0) catch { _ => fail .Corrupt }
+    if !p.at_end() { fail .Corrupt }
+    result
 }
-
-/// Go to the next item of a list; its first call enters the list. For `while` loops.
-pub fn json_item(mut p: std.json.Pull, mut inside: bool) -> bool fails { std.json.Bad } {
-    if !inside { p.enter_array()?; inside = true }
-    p.next_elem_kind()?.is_some()
+pub fn Json.get(j: Json, key: str) -> Json {
+    if j is .Object(entries) {
+        let i = entries.len()
+        while i > 0 { i -= 1; if entries[i].0 == key { return entries[i].1.clone() } }
+    }
+    .Missing
 }
-
-/// Go to the next value of a map and answer its key; its first call enters the map.
-pub fn json_key(mut p: std.json.Pull, mut inside: bool) -> Option<str> fails { std.json.Bad } {
-    if !inside { p.enter_object()?; inside = true }
-    let .Some(raw) = p.next_field_key()? else { return .None }
-    .Some(std.json.key_str(raw)?)
+pub fn Json.member(j: Json, key: str) -> Json fails { Error } {
+    let .Object(entries) = j else { fail .Corrupt }
+    let result: Json = .Missing
+    for pair in entries {
+        if pair.0 != key { continue }
+        if !(result is .Missing) { fail .Corrupt }
+        result = pair.1.clone()
+    }
+    result
 }
-
-/// Whether the value is `null`, which is then read.
-pub fn json_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
-    if !(p.peek_kind()? is .Null) { return false }
-    p.read_null()?
-    true
+pub fn Json.text(j: Json) -> str fails { Error } {
+    let .String(s) = j else { fail .Corrupt }
+    s.clone()
 }
-
-pub fn json_u32(mut p: std.json.Pull) -> u32 fails { std.json.Bad } {
-    let v = p.read_u64()?
-    if v > std.u32.MAX.to_u64() { fail refuse(p, "u32") }
-    v.to_u32()
+pub fn Json.string_field(j: Json, key: str) -> str fails { Error } { j.member(key)?.text()? }
+pub fn Json.boolean(j: Json, key: str) -> bool fails { Error } {
+    let .Bool(b) = j.member(key)? else { fail .Corrupt }
+    b
 }
-
-pub fn json_u8(mut p: std.json.Pull) -> u8 fails { std.json.Bad } {
-    let v = p.read_u64()?
-    if v > 255 { fail refuse(p, "u8") }
-    v.to_u8()
-}
-
-pub fn json_strs(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
-    let (out, inside): (Vec<str>, bool) = ([], false)
-    while json_item(mut p, mut inside)? { out.push(p.read_str()?) }
-    out
-}
-
-/// A map of strings.
-pub fn json_names(mut p: std.json.Pull) -> std.BTreeMap<str, str> fails { std.json.Bad } {
-    let (out, inside) = (std.BTreeMap.new<str, str>(), false)
-    while json_key(mut p, mut inside)? is .Some(k) { out.insert(k, p.read_str()?) }
-    out
-}
-
-/// A map of integers.
-pub fn json_counts(mut p: std.json.Pull) -> std.BTreeMap<str, u64> fails { std.json.Bad } {
-    let (out, inside) = (std.BTreeMap.new<str, u64>(), false)
-    while json_key(mut p, mut inside)? is .Some(k) { out.insert(k, p.read_u64()?) }
-    out
-}
-
-/// A reader of a whole text: refuses lone surrogates, as serde does.
-pub fn json_pull(data: [u8]) -> std.json.Pull { std.json.Pull.with_surrogates(data, .Reject) }
-
-pub fn json_end(p: std.json.Pull) fails { std.json.Bad } { if !p.at_end() { fail refuse(p, "the end") } }
-
-/// A type written as serde_json writes it. There is no trait for reading: the compiler
-/// assumes that a call through one may write what the `Pull` borrows.
-pub trait ToJson { fn write_json(x: Self, mut w: std.json.Writer); }
-
-impl ToJson for u64 { fn write_json(x: u64, mut w: std.json.Writer) { w.u64(x) } }
-impl ToJson for i64 { fn write_json(x: i64, mut w: std.json.Writer) { w.i64(x) } }
-impl ToJson for u32 { fn write_json(x: u32, mut w: std.json.Writer) { w.u64(x.to_u64()) } }
-impl ToJson for u8 { fn write_json(x: u8, mut w: std.json.Writer) { w.u64(x.to_u64()) } }
-impl ToJson for bool { fn write_json(x: bool, mut w: std.json.Writer) { w.bool(x) } }
-impl ToJson for str { fn write_json(x: str, mut w: std.json.Writer) { w.str(x) } }
-
-impl<T: ToJson> ToJson for Vec<T> {
-    fn write_json(x: Vec<T>, mut w: std.json.Writer) {
-        w.begin_array()
-        for v in x { T.write_json(v, mut w) }
-        w.end_array()
+pub fn Json.unsigned(j: Json) -> u64 fails { Error } {
+    let .Number(n) = j else { fail .Corrupt }
+    match n {
+        .I64(i) => { if i < 0 { fail .Corrupt }; i.to_u64() }
+        .Json(s) => std.num.parse_u64(s) catch { _ => fail .Corrupt }
+        _ => fail .Corrupt
     }
 }
-
-impl<T: ToJson> ToJson for Option<T> {
-    fn write_json(x: Option<T>, mut w: std.json.Writer) { if x is .Some(v) { T.write_json(v, mut w) } else { w.null() } }
+pub fn Json.word(j: Json) -> u32 fails { Error } {
+    let n = j.unsigned()?
+    if n > 0xffffffff { fail .Corrupt }
+    n.to_u32()
 }
-
-impl<T: ToJson> ToJson for (T, T) {
-    fn write_json(x: (T, T), mut w: std.json.Writer) {
-        w.begin_array()
-        T.write_json(x.0, mut w)
-        T.write_json(x.1, mut w)
-        w.end_array()
+pub fn Json.array(j: Json, optional: bool = false) -> Vec<Json> fails { Error } {
+    if optional && j is .Missing { return [] }
+    let .Array(items) = j else { fail .Corrupt }
+    items.clone()
+}
+pub fn Json.strings(j: Json) -> Vec<str> fails { Error } {
+    let .Array(items) = j else { fail .Corrupt }
+    let result: Vec<str> = []
+    for item in items { result.push(item.text()?) }
+    result
+}
+pub fn Json.encode(j: Json) -> str {
+    match j {
+        .Missing | .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(n) => render(n)
+        .String(s) => std.json.encode(s)
+        .Array(items) => {
+            let out: str = "["
+            for item in items { if out.len() > 1 { out.push(",") }; out.push(item.encode()) }
+            out.push("]")
+            out
+        }
+        .Object(items) => {
+            let map = std.BTreeMap.new<str, str>()
+            for pair in items { map.insert(pair.0.clone(), pair.1.encode()) }
+            let out: str = "{"
+            map.for_each { key, val =>
+                if out.len() > 1 { out.push(",") }
+                out.push(std.json.encode(key)); out.push(":"); out.push(val)
+            }
+            out.push("}")
+            out
+        }
     }
 }
-
-impl<T: ToJson> ToJson for std.BTreeMap<str, T> {
-    fn write_json(x: std.BTreeMap<str, T>, mut w: std.json.Writer) {
-        w.begin_object()
-        x.for_each { k, v => put_field(mut w, k, v) }
-        w.end_object()
+pub fn Json.value(j: Json) -> Value {
+    match j {
+        .Missing | .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Number(n) => {
+            if n is .Json(s) { return .F64((std.num.parse_u64(s) ?? 0).to_f64()) }
+            n.clone()
+        }
+        .String(s) => .String(s.clone())
+        _ => .Json(j.encode())
     }
 }
-
-/// Write the field `name`.
-pub fn put_field<T: ToJson>(mut w: std.json.Writer, name: str, x: T) {
-    w.key(name)
-    T.write_json(x, mut w)
-}
-
-pub fn to_json<T: ToJson>(x: T) -> std.bytes.Bytes {
-    let w = std.json.Writer.new()
-    T.write_json(x, mut w)
-    w.finish_bytes()
+pub fn Json.from_value(v: Value) -> Json {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .I64(_) => .Number(v.clone())
+        .F64(x) => if x.is_finite() { .Number(v.clone()) } else { .Null }
+        .String(s) => .String(s.clone())
+        .Bytes(b) => .String(std.enc.hex_str(b))
+        .Json(s) => Json.parse(s) ?? Json.String(s.clone())
+    }
 }

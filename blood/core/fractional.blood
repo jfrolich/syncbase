@@ -1,0 +1,122 @@
+namespace syncbase.core
+
+const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const SMALLEST: str = "A00000000000000000000000000"
+priv fn digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u64() + 10 }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u64() + 36 }
+    62
+}
+priv fn int_len(h: u8) -> u64 {
+    if h >= 'a' && h <= 'z' { return (h - 'a').to_u64() + 2 }
+    if h >= 'A' && h <= 'Z' { return ('Z' - h).to_u64() + 2 }
+    0
+}
+priv fn valid_bound(bound: Option<str>) -> str fails { Error } {
+    let .Some(k) = bound else { return "" }
+    if k.is_empty() || k == SMALLEST { fail .Corrupt }
+    let n = int_len(k.byte(0))
+    if n == 0 || k.len() < n || (k.len() > n && k.byte(k.len()-1) == '0') { fail .Corrupt }
+    for i in 1..k.len() { if digit(k.byte(i)) == 62 { fail .Corrupt } }
+    k.clone()
+}
+
+// Walk arbitrarily long common prefixes and runs of 'z' without recursion.
+priv fn midpoint(a: str, b: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let bounded = !b.is_empty()
+    loop {
+        let x = if i < a.len() { digit(a.byte(i)) } else { 0 }
+        let y = if bounded && i < b.len() { digit(b.byte(i)) } else { 62 }
+        if x == y { out.push_scalar(DIGITS.byte(x).to_u32()); i += 1; continue }
+        if y > x + 1 { out.push_scalar(DIGITS.byte((x+y+1)/2).to_u32()); return out }
+        if bounded && i+1 < b.len() { out.push_scalar(b.byte(i).to_u32()); return out }
+        out.push_scalar(DIGITS.byte(x).to_u32())
+        bounded = false
+        i += 1
+    }
+}
+priv fn step_integer(s: str, up: bool) -> str fails { Error } {
+    let bytes = copy_bytes(s)
+    let i = bytes.len()
+    while i > 1 {
+        i -= 1
+        let d = digit(bytes[i])
+        if (up && d < 61) || (!up && d > 0) {
+            bytes[i] = DIGITS.byte(if up { d+1 } else { d-1 })
+            return utf8(bytes)?
+        }
+        bytes[i] = if up { '0' } else { 'z' }
+    }
+    let h = bytes[0]
+    if up && h == 'Z' { return "a0" }
+    if !up && h == 'a' { return "Zz" }
+    if (up && h == 'z') || (!up && h == 'A') { return "" }
+    bytes[0] = if up { h+1 } else { h-1 }
+    if int_len(bytes[0]) > bytes.len() { bytes.push(if up { '0' } else { 'z' }) }
+    else { bytes.truncate(bytes.len()-1) }
+    utf8(bytes)?
+}
+priv fn between(a: str, b: str) -> str fails { Error } {
+    if a.is_empty() {
+        if b.is_empty() { return "a0" }
+        let n = int_len(b.byte(0))
+        if b[..n] == SMALLEST { return std.text.concat(SMALLEST, midpoint("", b[n..])) }
+        if n < b.len() { return b[..n].clone() }
+        let prev = step_integer(b, false)?
+        if prev.is_empty() { fail .Corrupt }
+        return prev
+    }
+    let n = int_len(a.byte(0))
+    if !b.is_empty() && a[..n] == b[..int_len(b.byte(0))] {
+        return std.text.concat(a[..n], midpoint(a[n..], b[n..]))
+    }
+    let next = step_integer(a[..n], true)?
+    if !next.is_empty() && (b.is_empty() || next < b) { return next }
+    std.text.concat(a[..n], midpoint(a[n..], ""))
+}
+priv fn fill_between(a: str, b: str, n: u64, mut out: Vec<str>) fails { Error } {
+    if n == 0 { return }
+    let mid = between(a, b)?
+    if n == 1 { out.push(move mid); return }
+    if a.is_empty() || b.is_empty() {
+        for _ in 1..n {
+            let next = if b.is_empty() { between(mid, "")? } else { between("", mid)? }
+            out.push(move mid)
+            mid = move next
+        }
+        out.push(move mid)
+        if !b.is_empty() { out.reverse() }
+    } else {
+        fill_between(a, mid, n/2, mut out)?
+        out.push(mid.clone())
+        fill_between(mid, b, n-n/2-1, mut out)?
+    }
+}
+pub fn fractional_keys_between(prev: Option<str>, next: Option<str>, n: u64) -> Vec<str> fails { Error } {
+    let a = valid_bound(prev)?
+    let b = valid_bound(next)?
+    if !b.is_empty() && a >= b { fail .Corrupt }
+    let out: Vec<str> = []
+    fill_between(a, b, n, mut out)?
+    out
+}
+pub fn fractional_key_between(prev: Option<str>, next: Option<str>) -> str fails { Error } {
+    let a = valid_bound(prev)?
+    let b = valid_bound(next)?
+    if !b.is_empty() && a >= b { fail .Corrupt }
+    between(a, b)?
+}
+pub fn FractionalOrder.move_between(mut s: FractionalOrder, id: str, after: Option<str>, before: Option<str>, ts: f64) -> str fails { Error } {
+    let a: Option<str> = .None
+    let b: Option<str> = .None
+    if after is .Some(k) { a = s.key_of(k) }
+    if before is .Some(k) { b = s.key_of(k) }
+    let key = fractional_key_between(a, b)?
+    let cur = 0.0
+    if s.positions.get(id) is .Some(p) { cur = p.ts }
+    s.positions.insert(id, OrderPosition { key: key.clone(), ts: max_ts(ts, cur+1.0) })?
+    key
+}

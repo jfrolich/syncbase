@@ -1,0 +1,63 @@
+namespace syncbase.trial
+
+layer Commands: syncbase.core.CommandHost {
+    fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> {
+        let row = std.hot.box_take<syncbase.core.RowState>(source)
+        let copy = row.clone()
+        std.hot.box_put(source, move row)
+        .Ok(.Some(move copy))
+    }
+    fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> {
+        if handler != 7 { return .Err(.Corrupt) }
+        let text: str = ""
+        if current is .Some(row) {
+            let .Ok(v) = try row.scalar_field("title") else { return .Err(.Corrupt) }
+            if v is .Some(x) { text = x.to_index_key() ?? "" }
+        }
+        text.push(payload.to_index_key() ?? "")
+        .Ok([syncbase.core.MutationOp { key: key.clone(), action: .Patch([("title", .String(move text))]) }])
+    }
+}
+
+priv fn mutation(mut r: syncbase.core.Input) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    let tag = r.byte()?
+    let name = r.text()?
+    let v = r.value()?
+    let groups: Option<Vec<str>> = match r.byte()? { 0 => .None, 1 => .Some([]), _ => .Some(["z", "a", "a"]) }
+    let action: syncbase.core.Action = match tag {
+        0 => .Put([(move name, move v)])
+        1 => .Patch([(move name, move v)])
+        2 => .Delete
+        3 => .CrdtUpdate(move name, r.blob()?.to_vec())
+        4 => .CrdtCheckpoint(move name, r.blob()?.to_vec(), r.long()?)
+        5 => .Command(move name, move v)
+        _ => fail .Corrupt
+    }
+    syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "id" }, action, groups }
+}
+
+priv fn mutations(mut r: syncbase.core.Input, expand: bool, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let row = r.row()?
+    let seq = r.long()?
+    let ops: Vec<syncbase.core.MutationOp> = []
+    let n = r.byte()?.to_u64()
+    for _ in 0..n { ops.push(mutation(mut r)?) }
+    if expand {
+        let registry = syncbase.core.CommandRegistry.new()
+        registry.register("append", 7)
+        let batch = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "id" }, action: .Batch(move ops), groups: .Some(["auth"]) }
+        let source = std.hot.box_new<syncbase.core.RowState>(row.clone())
+        let result = provide { Commands } { try registry.expand(batch, seq, source) }
+        std.hot.box_drop<syncbase.core.RowState>(source)
+        let .Ok(prims) = result else { fail .Corrupt }
+        ops = move prims
+    }
+    for op in ops {
+        let changed = syncbase.core.apply_primitive_op(mut row, seq, op)?
+        for field in changed {
+            syncbase.core.write_blob(mut w, field)
+            w.push_u32_le(syncbase.core.subscription_hash("m", field, "id"))
+        }
+    }
+    row.encode(mut w)
+}

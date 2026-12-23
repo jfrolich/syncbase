@@ -1,0 +1,162 @@
+namespace syncbase.core
+
+priv fn number_string(n: f64) -> str {
+    if n != n.trunc() || n.abs() >= 1e21 { return float_text(n, false) }
+    if n.abs() < 9223372036854775808.0 { return "${n.to_i64()}" }
+    // Rust casts the integer to i128. In this range every f64 is divisible
+    // by 1024, so recover its exact decimal digits in two u64 limbs.
+    let q = (n.abs()/1024.0).to_u64()
+    let low = (q % 1000000000) * 1024
+    let high = (q / 1000000000) * 1024 + low / 1000000000
+    let s: str = if n < 0.0 { "-$high" } else { "$high" }
+    s.push_u64_pad_start(low % 1000000000, 9, std.text.Char(48))
+    s
+}
+priv fn js_number(j: Json) -> f64 {
+    match j {
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Number(_) => match j.value() { .I64(i) => i.to_f64(), .F64(f) => f, _ => std.f64.NAN }
+        .String(s) => {
+            let t = rust_trim(s)
+            if t.is_empty() { 0.0 } else { std.num.parse_f64(t) ?? std.f64.NAN }
+        }
+        .Array(a) => {
+            if a.is_empty() { return 0.0 }
+            if a.len() == 1 { return js_number(.String(js_string(a[0]))) }
+            std.f64.NAN
+        }
+        _ => std.f64.NAN
+    }
+}
+priv fn js_string(j: Json) -> str {
+    match j {
+        .Missing => "undefined"
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Number(_) => number_string(js_number(j))
+        .String(s) => s.clone()
+        .Array(a) => {
+            let s: str = ""
+            for i in 0..a.len() {
+                if i > 0 { s.push(",") }
+                if !(a[i] is .Null) { s.push(js_string(a[i])) }
+            }
+            s
+        }
+        .Object(_) => "[object Object]"
+    }
+}
+pub fn eval_sync_groups(templates: Vec<str>, row: Json) -> Vec<str> {
+    let groups: Vec<str> = []
+    for tpl in templates {
+        let out: str = ""
+        let i: u64 = 0
+        let start: u64 = 0
+        while i < tpl.len() {
+            if tpl.byte(i) != '{' { i += 1; continue }
+            let at = i
+            i += 1
+            while i < tpl.len() {
+                let b = tpl.byte(i)
+                if b >= 128 || (b != '_' && !rust_alphanumeric(b.to_u32())) { break }
+                i += 1
+            }
+            if i > at+1 && i < tpl.len() && tpl.byte(i) == '}' {
+                out.push(tpl[start..at])
+                out.push(js_string(row.get(tpl[at+1..i])))
+                i += 1
+                start = i
+            }
+        }
+        out.push(tpl[start..])
+        groups.push(move out)
+    }
+    groups
+}
+
+// serde_json compares integer and floating variants separately, but -0.0
+// and +0.0 compare equal even inside a composite value.
+priv fn equality_text(j: Json) -> str {
+    match j {
+        .Number(.F64(f)) => if f == 0.0 { "0.0" } else { j.encode() }
+        .Array(items) => {
+            let out: str = "["
+            for item in items { out.push(equality_text(item)); out.push(",") }
+            out.push("]"); out
+        }
+        .Object(entries) => {
+            let map = std.BTreeMap.new<str, str>()
+            for pair in entries { map.insert(pair.0.clone(), equality_text(pair.1)) }
+            let out: str = "{"
+            map.for_each { k, v => out.push(std.json.encode(k)); out.push(":"); out.push(v); out.push(",") }
+            out.push("}"); out
+        }
+        _ => j.encode()
+    }
+}
+pub fn eval_declarative_command(cmd: CommandOpIR, current: Json, payload: Json) -> Option<Json> fails { Error } {
+    if cmd.kind == .ServerOnly { return .None }
+    let prev = current.get(cmd.field)
+    let input = payload.get(cmd.source)
+    let result: Json = match cmd.kind {
+        .ServerOnly => return .None
+        .Increment => {
+            let base = if prev is .Missing { 0.0 } else { js_number(prev) }
+            let n = base + js_number(input)
+            if !n.is_finite() { fail .Corrupt }
+            if n == n.trunc() && n.abs() <= 9007199254740991.0 { .Number(.I64(n.to_i64())) }
+            else { .Number(.F64(n)) }
+        }
+        .Append => {
+            let text: str = if prev is .Missing || prev is .Null { "" } else { js_string(prev) }
+            text.push(js_string(input))
+            .String(move text)
+        }
+        .Set => if input is .Missing { .Null } else { move input }
+        .SetAdd | .SetRemove => {
+            if input is .Missing { input = .Null }
+            let key = equality_text(input)
+            let items: Vec<Json> = []
+            let found = false
+            if prev is .Array(a) {
+                for item in a {
+                    if equality_text(item) == key {
+                        found = true
+                        if cmd.kind == .SetRemove { continue }
+                    }
+                    items.push(item.clone())
+                }
+            }
+            if !found && cmd.kind == .SetAdd { items.push(move input) }
+            .Array(move items)
+        }
+    }
+    .Some(.Object([(cmd.field.clone(), move result)]))
+}
+priv fn cast_value(v: Value, kind: MigrationCastKind) -> Value {
+    if v is .Null { return .Null }
+    if kind == .String { return .String(js_string(Json.from_value(v))) }
+    if kind == .Bool {
+        return .Bool(match v {
+            .Bool(b) => b
+            .I64(i) => i != 0
+            .F64(f) => f != 0.0 && !f.is_nan()
+            .String(s) => { let t = ascii_lower(rust_trim(s)); !t.is_empty() && t != "false" && t != "0" }
+            _ => true
+        })
+    }
+    if kind == .Int && v is .I64(_) { return v.clone() }
+    let f: f64 = match v {
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .I64(i) => i.to_f64()
+        .F64(x) => x
+        .String(s) => std.num.parse_f64(rust_trim(s)) ?? 0.0
+        _ => 0.0
+    }
+    if kind == .Float { return .F64(f) }
+    if f.is_nan() { return .I64(0) }
+    if f >= 9223372036854775808.0 { return .I64(std.i64.MAX) }
+    if f <= -9223372036854775808.0 { return .I64(std.i64.MIN) }
+    .I64(f.to_i64())
+}

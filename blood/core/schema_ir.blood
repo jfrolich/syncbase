@@ -1,0 +1,145 @@
+namespace syncbase.core
+
+@derive(Copy, Eq)
+pub enum ScalarKind { String, Int, Float, Bool, Json, Enum, Ref }
+@derive(Copy, Eq)
+pub enum BuiltinCrdtKind { Yjs, FractionalOrder, PnCounter, LwwSet }
+@derive(Copy, Eq)
+pub enum IrLoadStrategy { Instant, Partial }
+pub struct FieldIR {
+    name: str, kind: ScalarKind, indexed: bool, optional: bool
+    default_value: Option<Json> = .None
+    enum_values: Option<Vec<str>> = .None
+    ref_model: Option<str> = .None
+}
+pub struct CrdtFieldIR { name: str, codec: BuiltinCrdtKind }
+pub struct HasManyIR { name: str, target: str, foreign_key: str, load: IrLoadStrategy }
+pub struct ModelIR {
+    name: str, load_strategy: IrLoadStrategy, sync_groups: Vec<str>, fields: Vec<FieldIR>
+    crdt_fields: Vec<CrdtFieldIR> = []
+    has_many: Vec<HasManyIR> = []
+}
+@derive(Copy, Eq)
+pub enum CommandKind { Increment, Set, SetAdd, SetRemove, Append, ServerOnly }
+pub struct CommandOpIR { kind: CommandKind, field: str = "", source: str = "" }
+pub struct CommandIR { name: str, model: str, payload: Vec<FieldIR>, op: CommandOpIR }
+@derive(Copy, Eq)
+pub enum MigrationCastKind { String, Int, Float, Bool }
+pub enum MigrationStepIR {
+    AddField(str, str, Json), RenameField(str, str, str), DropField(str, str), CastField(str, str, MigrationCastKind),
+    RenameModel(str, str), DropModel(str), RecomputeSyncGroups(str, Vec<str>), Reindex(str)
+}
+pub struct MigrationIR { from_version: u32, to_version: u32, steps: Vec<MigrationStepIR> }
+pub struct SchemaIR {
+    ir_version: u32 = 1, schema_version: u32, min_client_version: u32 = 1, schema_hash: str
+    models: Vec<ModelIR> = [], commands: Vec<CommandIR> = [], migrations: Vec<MigrationIR> = []
+}
+pub fn SchemaIR.model(s: SchemaIR, name: str) -> Option<view ModelIR> {
+    for i in 0..s.models.len() { if s.models[i].name == name { return .Some(s.models[i]) } }
+    .None
+}
+pub fn SchemaIR.command(s: SchemaIR, name: str) -> Option<view CommandIR> {
+    for i in 0..s.commands.len() { if s.commands[i].name == name { return .Some(s.commands[i]) } }
+    .None
+}
+priv fn ir_load(name: str) -> IrLoadStrategy fails { Error } {
+    if name == "instant" { return .Instant }
+    if name == "partial" { return .Partial }
+    fail .Corrupt
+}
+priv fn ir_kind(name: str) -> ScalarKind fails { Error } {
+    if name == "string" { return .String }
+    if name == "int" { return .Int }
+    if name == "float" { return .Float }
+    if name == "bool" { return .Bool }
+    if name == "json" { return .Json }
+    if name == "enum" { return .Enum }
+    if name == "ref" { return .Ref }
+    fail .Corrupt
+}
+priv fn ir_codec(name: str) -> BuiltinCrdtKind fails { Error } {
+    if name == "yjs" { return .Yjs }
+    if name == "fractional_order" { return .FractionalOrder }
+    if name == "pn_counter" { return .PnCounter }
+    if name == "lww_set" { return .LwwSet }
+    fail .Corrupt
+}
+priv fn Json.absent(j: Json) -> bool { j is .Missing || j is .Null }
+priv fn ir_fields(j: Json) -> Vec<FieldIR> fails { Error } {
+    let fields: Vec<FieldIR> = []
+    let items = j.array()?
+    for f in items {
+        let field = FieldIR { name: f.string_field("name")?, kind: ir_kind(f.string_field("kind")?)?,
+            indexed: f.boolean("indexed")?, optional: f.boolean("optional")? }
+        let d = f.member("defaultValue")?
+        if !d.absent() { field.default_value = .Some(move d) }
+        let e = f.member("enumValues")?
+        if !e.absent() { field.enum_values = .Some(e.strings()?) }
+        let m = f.member("refModel")?
+        if !m.absent() { field.ref_model = .Some(m.text()?) }
+        fields.push(move field)
+    }
+    fields
+}
+pub fn CommandOpIR.parse(j: Json) -> CommandOpIR fails { Error } {
+    let k = j.string_field("kind")?
+    if k == "serverOnly" { return CommandOpIR { kind: .ServerOnly } }
+    let field = j.string_field("field")?
+    if k == "increment" { return CommandOpIR { kind: .Increment, field, source: j.string_field("byPayloadField")? } }
+    let source = j.string_field("fromPayloadField")?
+    let kind: CommandKind = if k == "set" { .Set } else if k == "setAdd" { .SetAdd }
+        else if k == "setRemove" { .SetRemove } else if k == "append" { .Append } else { fail .Corrupt }
+    CommandOpIR { kind, field, source }
+}
+priv fn migration_step(j: Json) -> MigrationStepIR fails { Error } {
+    let k = j.string_field("kind")?
+    if k == "renameModel" { return .RenameModel(j.string_field("from")?, j.string_field("to")?) }
+    let m = j.string_field("model")?
+    if k == "dropModel" { return .DropModel(move m) }
+    if k == "reindex" { return .Reindex(move m) }
+    if k == "recomputeSyncGroups" { return .RecomputeSyncGroups(move m, j.member("templates")?.strings()?) }
+    if k == "renameField" { return .RenameField(move m, j.string_field("from")?, j.string_field("to")?) }
+    let f = j.string_field("field")?
+    if k == "dropField" { return .DropField(move m, move f) }
+    if k == "addField" {
+        let d = j.member("defaultValue")?
+        if d is .Missing { fail .Corrupt }
+        return .AddField(move m, move f, move d)
+    }
+    if k != "castField" { fail .Corrupt }
+    let kind: MigrationCastKind = match ir_kind(j.string_field("toKind")?)? {
+        .String => .String, .Int => .Int, .Float => .Float, .Bool => .Bool, _ => fail .Corrupt
+    }
+    .CastField(move m, move f, kind)
+}
+pub fn SchemaIR.from_json(data: [u8]) -> SchemaIR fails { Error } {
+    let j = Json.parse(data)?
+    if j.member("irVersion")?.word()? != 1 { fail .Corrupt }
+    let s = SchemaIR { schema_version: j.member("schemaVersion")?.word()?, schema_hash: j.string_field("schemaHash")? }
+    let version = j.member("minClientVersion")?
+    if !(version is .Missing) { s.min_client_version = version.word()? }
+    let models = j.member("models")?.array()?
+    for m in models {
+        let model = ModelIR { name: m.string_field("name")?, load_strategy: ir_load(m.string_field("loadStrategy")?)?,
+            sync_groups: m.member("syncGroups")?.strings()?, fields: ir_fields(m.member("fields")?)? }
+        let crdts = m.member("crdtFields")?.array(true)?
+        for c in crdts { model.crdt_fields.push(CrdtFieldIR { name: c.string_field("name")?, codec: ir_codec(c.string_field("codec")?)? }) }
+        let many = m.member("hasMany")?.array(true)?
+        for h in many { model.has_many.push(HasManyIR { name: h.string_field("name")?, target: h.string_field("target")?,
+            foreign_key: h.string_field("foreignKey")?, load: ir_load(h.string_field("load")?)? }) }
+        s.models.push(move model)
+    }
+    let commands = j.member("commands")?.array()?
+    for c in commands {
+        s.commands.push(CommandIR { name: c.string_field("name")?, model: c.string_field("model")?,
+            payload: ir_fields(c.member("payload")?)?, op: CommandOpIR.parse(c.member("op")?)? })
+    }
+    let migrations = j.member("migrations")?.array(true)?
+    for mig in migrations {
+        let steps: Vec<MigrationStepIR> = []
+        let items = mig.member("steps")?.array()?
+        for step in items { steps.push(migration_step(step)?) }
+        s.migrations.push(MigrationIR { from_version: mig.member("fromVersion")?.word()?, to_version: mig.member("toVersion")?.word()?, steps })
+    }
+    s
+}

@@ -1,0 +1,27 @@
+namespace syncbase.core
+
+// FNV-1a multiplication is modulo 2^32.
+@overflow(wrap)
+priv fn hash_part(seed: u32, part: str) -> u32 {
+    let h = seed
+    for i in 0..part.len() { h = (h ^ part.byte(i).to_u32()) * 0x01000193 }
+    h
+}
+pub fn subscription_hash(model: str, index: str, value: str) -> u32 {
+    let h = hash_part(hash_part(0x811c9dc5, model), "\x1f")
+    hash_part(hash_part(hash_part(h, index), "\x1f"), value) & 0x3fffffff
+}
+pub struct SyncFilter { sync_groups: Vec<str> = [], subscriptions: Vec<u32> = [] }
+pub fn SyncFilter.allows_sync_groups(f: SyncFilter, groups: Vec<str>) -> bool {
+    for g in groups { if f.sync_groups.contains(g) { return true } }
+    groups.is_empty()
+}
+pub fn SyncFilter.allows_subscriptions(f: SyncFilter, hashes: [u32]) -> bool {
+    if f.subscriptions.is_empty() || hashes.len() == 0 { return true }
+    for h in hashes { if f.subscriptions.contains(h) { return true } }
+    false
+}
+pub struct RejectedEvent { client_event_id: str, reason: str }
+pub struct ServerBatch { events: Vec<CommittedEvent> = [], rejected: Vec<RejectedEvent> = [], head_seq: u64 = 0 }
+pub struct AffectedRow { key: RowKey, deleted: bool }
+pub struct AwarenessFrame { channel: str, client_id: str, user_id: str, payload: Vec<u8>, timestamp_ms: u64 }

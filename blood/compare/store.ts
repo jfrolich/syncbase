@@ -130,7 +130,7 @@ function twist(s: string, r: Rng): string {
     case 1: return s.slice(0, at) + s.slice(at + 1);
     case 2: return swap(/(?<=[:[,])\d+/g, r.pick(["-1", "-0", "$.0", "1e3", "0$", "18446744073709551616", "4294967296", "256", "null", '"$"', "true", "$ "]));
     case 3: return swap(/"\w+":/g, r.pick(['"id":', '$0,$', '"x":', '"x":{"y":[1,{}]},$', "$ ", ' $', '"\\u0069d":']));
-    // Not in unknown fields and variants: `core/json.blood` says where Blood is stricter.
+    // Not in unknown fields and variants: `core/json_form.blood` says where Blood is stricter.
     case 4: return swap(/(?<!"(?:dedupMinKey|partitionId|Id|x|kind)":)(?<=:)"[^"\\]*"/g, r.pick(["null", "7", '"\\ud800"', '"\\ud83d\\ude00"', '"\\/\\b\\u00e9"', '"\\q"', '{"rows":1}']));
     case 5: return swap(/\[[^[\]{}]*\]/g, r.pick(["null", "{}", "[1]", "[1,2,3]", "[1,2,]", '["a"]']));
     case 6: return swap(/null/g, r.pick(["{}", "0", '""', "nul"]));

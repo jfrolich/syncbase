@@ -1,6 +1,86 @@
 use super::{slice, write, BinReader, BinWriter, RowState};
 use serde_json::Value as Json;
+use syncbase_core::mutation::*;
+use syncbase_core::schema::*;
 use syncbase_core::{query::compare_values, RowsFrameCursor, Value};
+
+struct Append;
+impl CommandHandler for Append {
+    fn execute(
+        &self,
+        model: &str,
+        id: &str,
+        current: Option<&RowState>,
+        payload: &Value,
+    ) -> syncbase_core::Result<Vec<MutationOp>> {
+        let prev = current
+            .and_then(|v| v.scalar_field("title"))
+            .and_then(Value::to_index_key)
+            .unwrap_or_default();
+        let value = Value::String(prev + &payload.to_index_key().unwrap_or_default());
+        Ok(vec![MutationOp::Patch {
+            model: model.into(),
+            id: id.into(),
+            fields: [("title".into(), value)].into(),
+            sync_groups: None,
+        }])
+    }
+}
+
+fn mutation(r: &mut BinReader<'_>) -> Option<MutationOp> {
+    let model = "m".to_string();
+    let id = "id".to_string();
+    let tag = r.read_u8().ok()?;
+    let name = r.read_str().ok()?;
+    let v = Value::decode(r).ok()?;
+    let sync_groups = match r.read_u8().ok()? {
+        0 => None,
+        1 => Some(vec![]),
+        _ => Some(vec!["z".into(), "a".into(), "a".into()]),
+    };
+    Some(match tag {
+        0 => MutationOp::Put {
+            model,
+            id,
+            fields: [(name, v)].into(),
+            sync_groups: sync_groups.unwrap_or_default(),
+        },
+        1 => MutationOp::Patch {
+            model,
+            id,
+            fields: [(name, v)].into(),
+            sync_groups,
+        },
+        2 => MutationOp::Delete {
+            model,
+            id,
+            sync_groups,
+        },
+        3 => MutationOp::CrdtUpdate {
+            model,
+            id,
+            field: name,
+            update: r.read_bytes().ok()?,
+            sync_groups,
+        },
+        4 => MutationOp::CrdtCheckpoint {
+            model,
+            id,
+            field: name,
+            checkpoint: r.read_bytes().ok()?,
+            covered_seq: r.read_u64().ok()?,
+            sync_groups,
+        },
+        5 => MutationOp::Command {
+            model,
+            id,
+            name,
+            payload: v,
+            sync_groups,
+        },
+        _ => return None,
+    })
+}
 
 // schema_ir's two conversions are private. Keep these adapters in sync with
 // schema_ir.rs:399-432 and delegate parsing and printing to serde_json.
@@ -80,6 +160,205 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
                 c.push_update(seq, bytes);
             }
             c.encode(&mut w);
+        }
+        5 => {
+            for c in std::str::from_utf8(data).ok()?.chars() {
+                w.write_bool(c.is_alphanumeric());
+            }
+            w.write_str(&std::str::from_utf8(data).ok()?.to_lowercase());
+        }
+        6 => {
+            let text = r.read_str().ok()?;
+            let query = r.read_str().ok()?;
+            let (whole, prefix) = full_text_query_terms(&query, r.read_bool().ok()?);
+            let (counts, n) = tokenize_full_text_counts(&text);
+            w.write_u32(full_text_len(&text));
+            w.write_u32(n);
+            for (s, c) in counts {
+                w.write_str(&s);
+                w.write_u32(c);
+            }
+            w.write_bool(full_text_matches(
+                &tokenize_full_text(&text),
+                &whole,
+                prefix.as_deref(),
+            ));
+            for s in whole {
+                w.write_str(&s);
+            }
+            w.write_bool(prefix.is_some());
+            if let Some(s) = prefix {
+                w.write_str(&s);
+            }
+        }
+        7 => {
+            let mut schema = SchemaDescriptor::new();
+            let fields = ["title", "n", "body"]
+                .into_iter()
+                .map(|name| FieldSchema {
+                    name: name.into(),
+                    field_type: FieldType::String,
+                    indexed: name != "body",
+                    lazy: false,
+                    crdt_codec: None,
+                    full_text: name == "title",
+                })
+                .collect();
+            schema.add_model(ModelSchema {
+                name: "m".into(),
+                fields,
+                load_strategy: LoadStrategy::Instant,
+                allowed_sync_group_prefixes: vec![],
+                indexes: vec![
+                    IndexSchema {
+                        name: "both".into(),
+                        fields: vec!["title".into(), "n".into()],
+                    },
+                    IndexSchema {
+                        name: "eq".into(),
+                        fields: vec!["body".into()],
+                    },
+                ],
+            });
+            let name = r.read_str().ok()?;
+            let row = RowState::decode(&mut r).ok()?;
+            for (k, v) in schema.extract_index_keys("m", &row) {
+                w.write_str(&k);
+                w.write_str(&v);
+            }
+            for k in schema.extract_index_keys_for("m", &row, &name) {
+                w.write_str(&k);
+            }
+        }
+        8 => w.write_raw(&syncbase_core::wire::encode_wire(
+            &syncbase_core::wire::decode_wire(data).ok()?,
+        )),
+        9 => {
+            let codec = r.read_str().ok()?;
+            let mut updates = Vec::new();
+            for _ in 0..r.read_u8().ok()? {
+                updates.push(r.read_bytes().ok()?);
+            }
+            w.write_raw(&syncbase_core::crdt::merge_builtin_crdt(&codec, &updates).ok()?);
+        }
+        10 => {
+            let a = r.read_str().ok()?;
+            let b = r.read_str().ok()?;
+            let keys = syncbase_core::crdt::fractional_keys_between(
+                (!a.is_empty()).then_some(&a),
+                (!b.is_empty()).then_some(&b),
+                r.read_u8().ok()? as usize,
+            )
+            .ok()?;
+            for key in keys {
+                w.write_str(&key);
+            }
+        }
+        11 => {
+            let mut buf = [0; 4];
+            for c in std::str::from_utf8(data).ok()?.chars() {
+                w.write_u8(
+                    (syncbase_core::crdt::js_str_cmp(c.encode_utf8(&mut buf), "\u{e000}") as i8 + 1)
+                        as u8,
+                );
+            }
+        }
+        12 | 13 => {
+            let mut row = RowState::decode(&mut r).ok()?;
+            let seq = r.read_u64().ok()?;
+            let mut ops = vec![];
+            for _ in 0..r.read_u8().ok()? {
+                ops.push(mutation(&mut r)?);
+            }
+            if op == 13 {
+                let mut registry = CommandRegistry::new();
+                registry.register("append", Append);
+                let batch = MutationOp::Batch {
+                    model: "m".into(),
+                    id: "id".into(),
+                    ops,
+                    sync_groups: Some(vec!["auth".into()]),
+                };
+                ops = registry
+                    .expand(&batch, seq, &|_| Ok(Some(row.clone())))
+                    .ok()?;
+            }
+            for op in ops {
+                for field in apply_primitive_op(&mut row, seq, &op).ok()? {
+                    w.write_str(&field);
+                    w.write_u32(syncbase_core::subscription_hash("m", &field, "id"));
+                }
+            }
+            row.encode(&mut w);
+        }
+        14 => {
+            let codec = r.read_str().ok()?;
+            let mut c = syncbase_core::CrdtFieldState::decode(&mut r).ok()?;
+            let mut s = SchemaDescriptor::new();
+            s.add_model(ModelSchema {
+                name: "m".into(),
+                load_strategy: LoadStrategy::Instant,
+                indexes: vec![],
+                allowed_sync_group_prefixes: vec![],
+                fields: vec![FieldSchema {
+                    name: "f".into(),
+                    field_type: FieldType::Crdt,
+                    indexed: false,
+                    lazy: false,
+                    crdt_codec: Some(codec),
+                    full_text: false,
+                }],
+            });
+            BuiltInCrdtMerger::new(&s).compact("m", "f", &mut c).ok()?;
+            c.encode(&mut w);
+        }
+        15 | 16 => {
+            use syncbase_core::schema_ir::*;
+            let ir = SchemaIR::from_json(&r.read_str().ok()?).ok()?;
+            w.write_u32(ir.min_client_version);
+            if op == 15 {
+                let current: Json = serde_json::from_str(&r.read_str().ok()?).ok()?;
+                let payload: Json = serde_json::from_str(&r.read_str().ok()?).ok()?;
+                for g in eval_sync_groups(&ir.model("m")?.sync_groups, &current) {
+                    w.write_str(&g);
+                }
+                if let Some(patch) =
+                    eval_declarative_command(&ir.command("cmd")?.op, Some(&current), &payload)
+                        .ok()?
+                {
+                    w.write_str(&Json::Object(patch).to_string());
+                }
+            } else {
+                let row = RowState::decode(&mut r).ok()?;
+                if let Some((key, row)) = migrate_row(
+                    syncbase_core::RowKey::new("m", "id"),
+                    row,
+                    1,
+                    ir.schema_version,
+                    &ir.migrations,
+                )
+                .ok()?
+                {
+                    key.encode(&mut w);
+                    row.encode(&mut w);
+                }
+                let batch = MutationOp::Batch {
+                    model: "m".into(),
+                    id: "id".into(),
+                    sync_groups: None,
+                    ops: vec![mutation(&mut r)?, mutation(&mut r)?],
+                };
+                if let Some(op) =
+                    migrate_mutation_op(batch, 1, ir.schema_version, &ir.migrations).ok()?
+                {
+                    op.row_key().encode(&mut w);
+                    let mut target = RowState::default();
+                    for name in apply_primitive_op(&mut target, 9, &op).ok()? {
+                        w.write_str(&name);
+                    }
+                    target.encode(&mut w);
+                }
+            }
         }
         _ => return None,
     }
