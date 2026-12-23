@@ -4,7 +4,7 @@
  * WebSockets, for both multi-node WAL modes.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, onTestFinished, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1079,7 +1079,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
     }, 30_000);
 
     test("runGc keeps what a compaction replaced while its checkpoint lives, deletes it once expired, and the owner writes on", async () => {
-      const lifetime = 80;
+      const lifetime = 2_000;
       const c = trackCluster(await startCluster(walMode, { gcIntervalMs: 0, checkpointLifetimeMs: lifetime }));
       const ws = "gc-checkpoints";
       const key = workspaceStoragePrefix(ws);
@@ -1110,13 +1110,17 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       // Without grace, but before the checkpoints expire: nothing goes.
       const early = await owner.runGc({ graceMs: 0 });
       expect(early.errors).toEqual([]);
-      if (Date.now() < compactedAt + lifetime) {
-        expect(early.segmentsDeleted).toEqual([]);
-        expect((await objects()).filter((k) => before.includes(k))).toEqual(before);
-      }
+      expect(early.segmentsDeleted).toEqual([]);
+      expect((await objects()).filter((k) => before.includes(k))).toEqual(before);
 
       // Expired: the collector removes the checkpoints from the manifest and deletes what they kept.
-      await until(() => Date.now() > Math.max(...pinned.map((cp) => cp.expiresAtMs!)), "the checkpoints to expire", 10_000);
+      // The clock moves past them; the node leases (5 s) still hold.
+      const now = Date.now;
+      const ahead = Math.max(...pinned.map((cp) => cp.expiresAtMs!)) + 1 - now();
+      Date.now = () => now() + ahead;
+      onTestFinished(() => {
+        Date.now = now;
+      });
       // A dry run reports them and leaves the manifest and every object alone.
       const dry = await owner.runGc({ graceMs: 0, dryRun: true });
       expect(dry.errors).toEqual([]);

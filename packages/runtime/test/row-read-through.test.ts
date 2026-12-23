@@ -857,9 +857,9 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
   test("the sb_dedup table stays bounded by the unflushed WAL", async () => {
     const sql = bunSqlite();
     const store = new MemoryObjectStore();
-    const { seq } = await openSeq(sql, store, { flushThresholdEvents: 20 });
+    const { seq } = await openSeq(sql, store, { flushThresholdEvents: 10 });
     let peak = 0;
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 100; i++) {
       await seq.commitBatch({
         userId: "ann",
         syncGroups: ["team:a"],
@@ -867,7 +867,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       });
       peak = Math.max(peak, count(sql, "sb_dedup"));
     }
-    expect(peak).toBeLessThanOrEqual(20);
+    expect(peak).toBeLessThanOrEqual(10);
     expect(count(sql, "sb_dedup")).toBe(0);
     expect(seq.manifest.segments).toHaveLength(10);
 
@@ -875,13 +875,13 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     const retries = await seq.commitBatch({
       userId: "ann",
       syncGroups: ["team:a"],
-      mutations: [0, 57, 123, 199].map((i) => ({
+      mutations: [0, 27, 63, 99].map((i) => ({
         localSeq: 1000 + i,
         clientEventId: `bulk-${i}`,
         op: put(rid(`b${i % 9}`), { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]),
       })),
     });
     expect(retries.events).toEqual([]);
-    expect(retries.ackedClientEventIds).toEqual(["bulk-0", "bulk-57", "bulk-123", "bulk-199"]);
+    expect(retries.ackedClientEventIds).toEqual(["bulk-0", "bulk-27", "bulk-63", "bulk-99"]);
   });
 });

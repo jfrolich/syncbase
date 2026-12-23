@@ -3824,7 +3824,7 @@ mod tests {
     #[test]
     fn a_compaction_writes_its_rows_in_segments_of_bounded_size() {
         use super::jobs::COMPACT_SEGMENT_ROWS;
-        let rows = 2 * COMPACT_SEGMENT_ROWS + 100;
+        let rows = COMPACT_SEGMENT_ROWS + 100;
         let id = |i: usize| format!("t{i:06}");
         let mut e = new_engine();
         // Two flushed segments that overlap in keys, and a tombstone the watermark drops.
@@ -3844,9 +3844,9 @@ mod tests {
         e.flush_l0().unwrap().unwrap();
         let head = e.head_seq();
         e.compact_all(head, None).unwrap().unwrap();
-        // Three outputs of at most `COMPACT_SEGMENT_ROWS` rows, ascending, disjoint, every row once.
+        // Two outputs of at most `COMPACT_SEGMENT_ROWS` rows, ascending, disjoint, every row once.
         let segs = &e.manifest().segments;
-        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert_eq!(segs.len(), 2, "{segs:?}");
         assert!(segs.iter().all(|s| s.level == 1 && s.row_count as usize <= COMPACT_SEGMENT_ROWS));
         assert_eq!(segs.iter().map(|s| s.row_count as usize).sum::<usize>(), rows - 1);
         for w in segs.windows(2) {

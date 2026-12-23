@@ -82,6 +82,8 @@ class Issue extends Model {
 }
 
 const SCHEMA = buildSchemaDescriptor([Issue]);
+/** `fetch` is replaced; the socket fails at once on this closed port, without a DNS lookup that can take 5 s. */
+const NO_SERVER = "http://127.0.0.1:9";
 const WS = "ws-query-e2e";
 const STATUSES = ["todo", "in_progress", "done"];
 const WORDS = [
@@ -651,7 +653,7 @@ describe("client remote transport <-> local Rust engine parity", () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
       worker.fetch(new Request(input, init), {})) as typeof fetch;
     const transport = new WebSocketSyncTransport({
-      baseUrl: "https://edge.test",
+      baseUrl: NO_SERVER,
       userId: "eng",
       binary,
       autoReconnect: false,
@@ -898,7 +900,7 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
     try {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
         worker.fetch(new Request(input, init), {})) as typeof fetch;
-      const transport = new WebSocketSyncTransport({ baseUrl: "https://edge.test", schemaVersion: 1, binary: false, autoReconnect: false });
+      const transport = new WebSocketSyncTransport({ baseUrl: NO_SERVER, schemaVersion: 1, binary: false, autoReconnect: false });
       const upgradeErr = await transport.remoteQuery({ model: "Task" }).catch((e) => e);
       expect(upgradeErr).toBeInstanceOf(UpgradeRequiredError);
       expect((upgradeErr as UpgradeRequiredError).info.minClientSchemaVersion).toBe(2);

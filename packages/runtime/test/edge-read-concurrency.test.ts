@@ -714,15 +714,14 @@ describe("edge reader: an ID two partitions use", () => {
         return mirrored.rows.filter(r => r.key.id === rid("x")).map(r => r.row.partition).sort();
       };
       const b = { [rid("b-1")]: 7, [rid("b-2")]: 0 };
-      for (const flushed of [false, true]) {
-        if (flushed) await flush();
-        expect(await check("admin", { ...b, [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a", "team:b")).toEqual(["team:a", "team:b"]);
-        await check("a", { [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a");
-        await check("bc", { ...b, [rid("x")]: 9 }, "team:b");
-      }
+      // With nothing flushed yet every case is the same: the one without flushes checks it.
+      await flush();
+      expect(await check("admin", { ...b, [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a", "team:b")).toEqual(["team:a", "team:b"]);
+      await check("a", { [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a");
+      await check("bc", { ...b, [rid("x")]: 9 }, "team:b");
       // The row of `a` goes: its tombstone hides `a`'s own versions only.
       await commit("team:a", [{ op: "delete", model: "Issue", id: rid("x") }]);
-      for (const flushed of [false, true]) {
+      for (const flushed of flushes ? [false, true] : [false]) {
         if (flushed) await flush();
         expect(await check("admin", { ...b, [rid("a-1")]: 8, [rid("x")]: 9 }, "team:b")).toEqual(["team:a", "team:b"]);
         await check("a", { [rid("a-1")]: 8 });

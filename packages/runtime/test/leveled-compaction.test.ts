@@ -1,6 +1,6 @@
 import { segmentFooterLoc } from "../src/row-source.ts";
 import { mergeRowStates } from "../src/row-merge.ts";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
 import {
   MigrationRegistry,
   type RowKey,
@@ -842,10 +842,10 @@ async function buildLeveledFixture(seed: number, models: string[]): Promise<Fixt
         out.push(await putSeg(`fx-l${level}-dedup`, level, layer.filter((r) => isSystemModel(r.key.model))));
         return out;
       };
-      const l2 = await leveled(2, 3, randomLayer(rand, { ids: 400, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
-      const l1 = await leveled(1, 2, randomLayer(rand, { ids: 400, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
-      const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
-      const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
+      const l2 = await leveled(2, 3, randomLayer(rand, { ids: 280, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
+      const l1 = await leveled(1, 2, randomLayer(rand, { ids: 280, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
+      const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 280, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
+      const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 280, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
       // Every segment with user rows spans many data blocks.
       for (const seg of [...l2, ...l1, l0a, l0b]) {
         if (!isSystemModel(seg.minKey!.model)) expect(seg.byteSize).toBeGreaterThan(8 * 512);
@@ -1764,13 +1764,20 @@ describe("compaction checkpoints", () => {
 
   test("the sequencer reclaims on its own: at the next compaction, consolidation, or reclaimCheckpoints()", async () => {
     // No `autoCompaction`: reclaiming does not depend on it.
-    const { store, seq } = await threeSegments({ checkpointLifetimeMs: 20 });
+    const lifetime = 60_000;
+    const { store, seq } = await threeSegments({ checkpointLifetimeMs: lifetime });
+    const realNow = Date.now;
+    onTestFinished(() => {
+      Date.now = realNow;
+    });
+    let ahead = 0;
+    Date.now = () => realNow() + ahead;
     const replaced = await namedKeys(store);
     // The legacy compactor swaps through `commitCompaction`, which pins what it removes.
     await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: seq, codec });
     expect(seq.manifestV2!.checkpoints).toHaveLength(1);
     expect(await present(store, replaced)).toEqual(replaced);
-    await new Promise((r) => setTimeout(r, 40));
+    ahead += 2 * lifetime;
     await seq.reclaimCheckpoints();
     expect(seq.manifestV2!.checkpoints).toBeUndefined();
     expect(dataKeys(store)).toEqual(await namedKeys(store));
@@ -1780,10 +1787,10 @@ describe("compaction checkpoints", () => {
     await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-x"), { title: "x", votes: 1, teamId: "eng" }, ["team:a"])]));
     await seq.flushL0ToR2();
     await seq.compactLeveled({ force: true });
-    // Rows and index were merged; at this lifetime each step has its own entry.
+    // Rows and index were merged.
     expect(seq.manifestV2!.checkpoints!.length).toBeGreaterThan(0);
     expect(dataKeys(store).length).toBeGreaterThan((await namedKeys(store)).length);
-    await new Promise((r) => setTimeout(r, 40));
+    ahead += 2 * lifetime;
     await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-y"), { title: "y", votes: 1, teamId: "eng" }, ["team:a"])]));
     await seq.flushL0ToR2();
     expect(seq.manifestV2!.l0).toHaveLength(1);

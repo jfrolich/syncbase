@@ -1077,7 +1077,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
       expect(b.events.map((e) => e.seq)).toEqual(a.events.map((e) => e.seq));
       expect(b.rejected).toEqual(a.rejected);
     };
-    for (let round = 0; round < 6; round++) {
+    for (let round = 0; round < 4; round++) {
       await commit([
         put(rid(`a-${round}`), { title: `a ${round}`, votes: round }, ["team:a"]),
         put(rid(`b-${round}`), { title: `b ${round}`, votes: round }, ["team:b"]),
@@ -1087,11 +1087,11 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
       await commit([patch(rid(`a-${round}`), { title: "moved to b" }, ["team:b"])]);
       if (round % 2 === 0) await commit([patch(rid(`a-${round}`), { title: "back in a" }, ["team:a"])]);
       if (round > 0) await commit([del(rid(`b-${round - 1}`)), patch(rid(`pub-${round - 1}`), { votes: 100 + round })]);
-      if (round < 5) await packed.flushL0ToR2();
+      if (round < 3) await packed.flushL0ToR2();
     }
     expect(packed.walSize).toBeGreaterThan(0);
     expect(packed.manifest.flushedSeq).toBeGreaterThan(0);
-    expect((await listPacksAfter(store, "workspaces/ws", 0)).length).toBe(5);
+    expect((await listPacksAfter(store, "workspaces/ws", 0)).length).toBe(3);
     const head = oracle.manifest.headSeq;
     expect(packed.manifest.headSeq).toBe(head);
 

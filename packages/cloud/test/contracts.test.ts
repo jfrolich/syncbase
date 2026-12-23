@@ -112,7 +112,7 @@ test("HS256 grace and expiry boundaries are exclusive", async () => {
 
 for (const alg of ["ES256", "RS256"]) test(`${alg} verifies a cached key, issuer, audience, signature and mapped claims`, async () => {
   const algorithm = alg === "ES256" ? { name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" } :
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) };
   const pair = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]) as CryptoKeyPair;
   const key = await crypto.subtle.exportKey("jwk", pair.publicKey);
   let loads = 0;

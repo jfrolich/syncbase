@@ -75,7 +75,7 @@ test("deny-all hides documents across reload until an explicit public grant", as
 
 test("replaying an interrupted multi-chunk ACL rewrite finishes all docs, including a late upsert", async () => {
   const objectStore = new MemoryObjectStore();
-  const sequencer = new WorkspaceSequencer({ ...common, objectStore, sql: bunSqlite(), partitionId: "_search", flushThresholdEvents: 10000 });
+  const sequencer = new WorkspaceSequencer({ ...common, objectStore, sql: bunSqlite(), partitionId: "_search", flushThresholdEvents: 10000, flushThresholdBytes: 0 });
   const stateStore = new ObjectProjectionStateStore(objectStore, "search", 1);
   const first = new SearchProjectionIngestor({ sequencer, targets, stateStore });
   await first.emit(docs(1, 401));

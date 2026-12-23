@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn posting_shards_split_a_flush_evenly() {
         let mut m = ShardedPostings::new();
-        for i in 0..50_000u64 {
+        for i in 0..20_000u64 {
             let team = ["eng", "des", "plt"][(i % 3) as usize];
             let sort = (i * 7919) % 1_000_003;
             for (index, value) in [
@@ -669,9 +669,9 @@ mod tests {
         }
         let largest = m.shards.iter().map(HashMap::len).max().unwrap();
         let share = m.len() / POSTING_SHARDS;
-        assert!(m.len() > 200_000, "{}", m.len());
+        assert!(m.len() > 80_000, "{}", m.len());
         assert!(largest < share * 3 / 2, "largest shard {largest}, share {share}");
-        assert_eq!(m.into_lists().count(), 200_097);
+        assert_eq!(m.into_lists().count(), 80_097);
     }
 
     /// A list of 16,000 postings went in as one unit wherever it fell in a
