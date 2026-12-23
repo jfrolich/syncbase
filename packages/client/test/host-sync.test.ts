@@ -733,7 +733,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   test("groups added while the server is down are bootstrapped when it is back", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
-    const h = open(srv, memoryOpfs());
+    const h = open(srv, memoryOpfs(), { retryBaseDelayMs: 5 });
     const s = tab(h, ["g:1"]);
     await s.connect();
     await settle(h, [s]);
@@ -743,13 +743,14 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     await s.setSyncGroups(["g:1", "g:2"]).catch(() => {});
     await settle(h, [s]);
     srv.down = false;
-    for (const t of srv.transports) t.restore();
+    // The change of groups closed the connection, so only the host's own retry opens it again.
+    const deadline = Date.now() + 3_000;
+    while (h.host.connectionState !== "connected" && Date.now() < deadline) await Bun.sleep(1);
     await settle(h, [s]);
     expect((await s.load(Issue, rid("y")))?.title).toBe(rid("y"));
     s.dispose();
     h.host.dispose();
   });
-
 
   test("a tab's edit of a row it kept from its previous host shows until the new host sends the row", async () => {
     // RFC 0004 10.9: after a host change the tab keeps the rows it shows until the new host sends
