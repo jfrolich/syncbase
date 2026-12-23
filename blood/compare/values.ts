@@ -3,16 +3,17 @@ import { arg, Engine, frame, IDS, keyed, MODELS, rng, row, same, utf8, value, W 
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
-const counts = { values: 0, json: 0, merges: 0, frames: 0, crdt: 0, rejected: 0 };
+const ops = ["values", "json", "merges", "frames", "crdt", "unicode", "tokenize", "indexes"];
+const counts: Record<string, number> = { rejected: 0 };
 let seed = 0;
 function check(op: number, data: Uint8Array) {
   try {
     const a = rust.values(op, data), b = blood.values(op, data);
     same(`seed ${seed}, op ${op}`, a, b);
-    if (typeof a === "number") counts.rejected++;
-    else counts[(["values", "json", "merges", "frames", "crdt"] as const)[op]!]++;
+    const name = typeof a === "number" ? "rejected" : ops[op]!;
+    counts[name] = (counts[name] ?? 0) + 1;
   } catch (err) {
-    console.error(`seed ${seed}, op ${op}, input ${Buffer.from(data).toString("hex")}`);
+    console.error(`seed ${seed}, op ${op}, input ${Buffer.from(data.subarray(0,512)).toString("hex")}`);
     throw err;
   }
 }
@@ -30,6 +31,17 @@ for (const s of json) {
 }
 for (const x of special) check(0, new W().u8(3).num(8, (d, a) => d.setFloat64(a, x, true)).u8(2).u64(1).done());
 
+const words = ["lower", "MiXeD", "İstanbul", "ΟΔΟΣ", "ΣΣ", "Σ́Σ", "中文", "𐐀", "😀", "\0", "123", "\ue000"];
+for (let cp = 0; cp < 0x110000; cp += 4096) {
+  let s = "";
+  for (let i = cp; i < cp + 4096; i++) if (i < 0xd800 || i >= 0xe000) s += String.fromCodePoint(i);
+  check(5, utf8(s));
+}
+function indexed(text: string, n: Uint8Array, name: string) {
+  return new W().str(name).u64(1).u8(0).u64(1).u64(1).u32(0).u32(3)
+    .str("body").u64(1).u8(0).u8(4).str("hello").str("n").u64(1).u8(0).raw(n)
+    .str("title").u64(1).u8(0).u8(4).str(text).done();
+}
 for (seed = 1; seed <= seeds; seed++) {
   const r = rng(seed);
   const bits = new W().u32(r.int(2 ** 32)).u32(r.int(2 ** 32)).done();
@@ -59,5 +71,9 @@ for (seed = 1; seed <= seeds; seed++) {
     crdt.u64(seq).bytes(Uint8Array.of(r.int(2)));
   }
   check(4, crdt.done());
+  const text = Array.from({length:r.int(12)}, () => r.pick(words)).join(r.pick([" ", "-", "", "\0"]));
+  check(6, new W().str(text).str(r.pick([text, r.pick(words), "Σ ", "lower lower"])).u8(r.int(2)).done());
+  const name = r.pick(["__ordx:both", "__ord:n", "__ft:title", "eq", "missing"]);
+  check(7, seed % 3 ? indexed(seed % 101 ? text : "😀".repeat(1024), new W().u8(r.pick([2,3])).raw(bits).done(), name) : new W().str(name).raw(a).done());
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));

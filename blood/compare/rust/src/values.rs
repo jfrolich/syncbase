@@ -1,5 +1,6 @@
 use super::{slice, write, BinReader, BinWriter, RowState};
 use serde_json::Value as Json;
+use syncbase_core::schema::*;
 use syncbase_core::{query::compare_values, RowsFrameCursor, Value};
 
 // schema_ir's two conversions are private. Keep these adapters in sync with
@@ -80,6 +81,75 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
                 c.push_update(seq, bytes);
             }
             c.encode(&mut w);
+        }
+        5 => {
+            for c in std::str::from_utf8(data).ok()?.chars() {
+                w.write_bool(c.is_alphanumeric());
+            }
+            w.write_str(&std::str::from_utf8(data).ok()?.to_lowercase());
+        }
+        6 => {
+            let text = r.read_str().ok()?;
+            let query = r.read_str().ok()?;
+            let (whole, prefix) = full_text_query_terms(&query, r.read_bool().ok()?);
+            let (counts, n) = tokenize_full_text_counts(&text);
+            w.write_u32(full_text_len(&text));
+            w.write_u32(n);
+            for (s, c) in counts {
+                w.write_str(&s);
+                w.write_u32(c);
+            }
+            w.write_bool(full_text_matches(
+                &tokenize_full_text(&text),
+                &whole,
+                prefix.as_deref(),
+            ));
+            for s in whole {
+                w.write_str(&s);
+            }
+            w.write_bool(prefix.is_some());
+            if let Some(s) = prefix {
+                w.write_str(&s);
+            }
+        }
+        7 => {
+            let mut schema = SchemaDescriptor::new();
+            let fields = ["title", "n", "body"]
+                .into_iter()
+                .map(|name| FieldSchema {
+                    name: name.into(),
+                    field_type: FieldType::String,
+                    indexed: name != "body",
+                    lazy: false,
+                    crdt_codec: None,
+                    full_text: name == "title",
+                })
+                .collect();
+            schema.add_model(ModelSchema {
+                name: "m".into(),
+                fields,
+                load_strategy: LoadStrategy::Instant,
+                allowed_sync_group_prefixes: vec![],
+                indexes: vec![
+                    IndexSchema {
+                        name: "both".into(),
+                        fields: vec!["title".into(), "n".into()],
+                    },
+                    IndexSchema {
+                        name: "eq".into(),
+                        fields: vec!["body".into()],
+                    },
+                ],
+            });
+            let name = r.read_str().ok()?;
+            let row = RowState::decode(&mut r).ok()?;
+            for (k, v) in schema.extract_index_keys("m", &row) {
+                w.write_str(&k);
+                w.write_str(&v);
+            }
+            for k in schema.extract_index_keys_for("m", &row, &name) {
+                w.write_str(&k);
+            }
         }
         _ => return None,
     }
