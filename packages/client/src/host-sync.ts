@@ -9,8 +9,9 @@
  * the only rows it receives are the row fills of its live updates.
  *
  * Several tabs share one loop. What they ask for is united: the host syncs
- * the union of the sync groups of its tabs, keeps a partial slice while any
- * tab that loaded it keeps it, and stays online while any tab wants to be.
+ * the union of the sync groups of its tabs, and stays online while any tab
+ * wants to be. The lists and rows they read stay in the replica, and
+ * followed, while the host runs (`Kept`).
  *
  * All sync work that changes the engine runs on one chain, in order: the
  * bootstrap or catch-up, server batches (a batch committed while a catch-up
@@ -151,16 +152,15 @@ export interface HostSyncDeps {
    * ones on the server.
    */
   beforeSliceFetch?(slices: SliceKey[]): Promise<void>;
-  /** Whether a tab's live query binds the slice (it stays loaded while one does). */
-  sliceBound?(slice: SliceKey): boolean;
+  /** The slices the tabs' live queries bind (`sliceKey`): in use now. */
+  boundSlices?(): ReadonlySet<string>;
   /**
    * Slices left the replica (a rebootstrap cleared it): live queries that bind one are held
-   * with the result they show until it is back (RFC 0004 section 6.8); `reload` slices are
-   * loaded again for them, the others the caller loads itself (then `slicesReady`). `cleared`:
-   * every row left, so every query the server answers is held, also one whose window the host
-   * does not follow yet (it runs on the replica's rows until it could ask the server).
+   * with the result they show until it is back (RFC 0004 section 6.8). Every row left, so every
+   * query the server answers is held, also one whose window the host does not follow yet (it
+   * runs on the replica's rows until it could ask the server).
    */
-  slicesDropped?(slices: SliceKey[], reload: ReadonlySet<string>, cleared?: boolean): void;
+  slicesDropped?(slices: SliceKey[]): void;
   /** Slices are in again: the queries held for them run on the replica. */
   slicesReady?(slices: SliceKey[]): void;
   /**
@@ -257,20 +257,10 @@ export class HostSync {
   private _syncing: HostSyncStatus["syncing"] = null;
   private _error: string | null = null;
   private _upgradeRequired: UpgradeRequiredInfo | null = null;
-  /** Tab intent survives a failed replacement. Only loaded slices go to disk. */
-  private readonly _desiredSlices = new Map<string, { slice: SliceKey; tabs: Set<string>; gen: number; loaded: boolean }>();
-  private _sliceGeneration = 0;
-  private readonly _slices = new Map<string, SliceKey>();
   private _readEpoch = 0;
-  /**
-   * Slices the replica holds only a part of (RFC 0004 section 6.8, "windows"): the rows the
-   * server's answers to queries of them named. Subscribed like a loaded slice, so the rows the
-   * replica has of them stay current; never complete, so a query of one is asked of the server.
-   */
-  private readonly _windows = new Map<string, Window>();
-  /** Rows followed by id because this host wrote them (`followWrites`). */
-  private readonly _written = new Map<string, SliceKey>();
-  /** `followWrites` changed the set since the connection was last given it. */
+  /** What of the partial models the replica holds and the server is asked to follow, by `sliceKey`, used longest ago first. */
+  private readonly _kept = new Map<string, Kept>();
+  /** `followWrite` added rows since the connection was last given the set. */
   private _followedAnew = false;
   private _slicesRestored = false;
   private readonly _partialLoads = new Map<string, Promise<void>>();
@@ -408,15 +398,11 @@ export class HostSync {
     this.maybeGoIdle();
   }
 
-  /** A tab went away: its sync groups and slices leave the union. */
+  /** A tab went away: its sync groups leave the union. */
   detach(tabId: string): void {
     this.scopes.releaseTab(tabId);
     if (!this._tabs.delete(tabId)) return;
     if (!this.wantsOnline()) this.scopes.stop();
-    for (const [key, s] of this._desiredSlices) {
-      s.tabs.delete(tabId);
-      if (!s.tabs.size) this.releaseSlice(key);
-    }
     this.maybeGoIdle();
   }
 
@@ -466,19 +452,17 @@ export class HostSync {
 
   /**
    * Fetch partial slices this host has not loaded (one `fetchPartialBatch` round trip for the
-   * ones a tab asked for in one tick) into the engine; the tab keeps them until it unloads them.
+   * ones a tab asked for in one tick) into the engine.
    */
-  async loadPartial(tabId: string, slices: SliceKey[]): Promise<void> {
+  async loadPartial(slices: SliceKey[]): Promise<void> {
     const host = await this._deps.ready();
     this.restoreSlices(host);
     const waits: Promise<void>[] = [];
     const todo: SliceKey[] = [];
     for (const s of slices) {
       const key = sliceKey(s);
-      const desired = this._desiredSlices.get(key);
-      if (desired) desired.tabs.add(tabId);
-      else this._desiredSlices.set(key, { slice: s, tabs: new Set([tabId]), gen: ++this._sliceGeneration, loaded: this._slices.has(key) });
-      if (this._slices.has(key)) continue;
+      this.used(s);
+      if (this.isWhole(s)) continue;
       const inFlight = this._partialLoads.get(key);
       if (inFlight) {
         waits.push(inFlight);
@@ -501,65 +485,36 @@ export class HostSync {
     await Promise.all(waits);
   }
 
-  private releaseSlice(key: string): void {
-    this._desiredSlices.delete(key);
-    this._partialLoads.delete(key);
-  }
-
-  /** A tab dropped slices (dehydration): a slice no tab keeps goes, with its rows (`keys`). */
-  async unloadSlices(tabId: string, slices: SliceKey[], keys: RowKey[]): Promise<number> {
-    const host = await this._deps.ready();
-    // Rows written earlier that one of these slices holds go with it.
-    this.followWrites(host);
-    const dropped: SliceKey[] = [];
-    for (const s of slices) {
-      const e = this._desiredSlices.get(sliceKey(s));
-      const window = this._windows.has(sliceKey(s));
-      e?.tabs.delete(tabId);
-      if (!e?.tabs.size) this.releaseSlice(sliceKey(s));
-      if (!this._slices.has(sliceKey(s)) && !window) continue;
-      // A slice a tab's live query binds stays: no mounted view loses its rows (section 6.8).
-      if ((e?.tabs.size ?? 0) === 0 && !this._deps.sliceBound?.(s)) {
-        this._slices.delete(sliceKey(s));
-        this._windows.delete(sliceKey(s));
-        dropped.push(s);
-      }
+  /** Keep a slice in the replica and followed: whole, or the part of it that answers and writes name. The most recently used goes last. */
+  private keep(host: OpfsWorkerHost, s: SliceKey, rows: Kept["rows"]): void {
+    const key = sliceKey(s);
+    const known = this._kept.get(key);
+    this._kept.delete(key);
+    this._kept.set(key, known ?? { slice: { model: s.model, indexName: s.indexName, keyValue: s.keyValue }, hash: this.hashOf(host, s), rows, facts: new Map() });
+    if (known && (rows === "part" || known.rows === "whole")) return;
+    if (known) {
+      known.rows = rows;
+      known.facts.clear();
     }
-    if (!dropped.length) return 0;
-    this.saveSlices(host);
-    void this.syncSubscriptions();
-    return this.evictUncovered(host, dropped, keys);
+    host.slicesChanged();
   }
 
-  /** Remove the rows of slices no longer followed, and `keys`, unless something else holds them. */
-  private evictUncovered(host: OpfsWorkerHost, dropped: SliceKey[], keys: RowKey[]): Promise<number> {
-    // In line with server batches: one queued before may move a row into a slice that stays.
-    return this.enqueue(async () => {
-      const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
-      // Its rows as the replica holds them, not only the ones the tab knows of (its cache
-      // entry may have gone, or never named them all).
-      for (const s of dropped) {
-        try {
-          for (const r of decodeRows(host.engine!.scanIndex(s.model, s.indexName, s.keyValue))) evict.set(`${r.key.model}\u0000${r.key.id}`, r.key);
-        } catch {}
-      }
-      // An unsent write keeps its row: an eviction would drop the write with it.
-      this.followWrites(host);
-      const covered = this.covering(host);
-      const gone = [...evict.values()].filter(({ model, id }) =>
-        ![host.engine!.get(model, id), host.engine!.getRawConfirmed?.(model, id)].some(row => row && covered({ model, id }, decodeRow(row))));
-      return gone.length ? this.evict(host, gone) : 0;
-    });
+  /** A tab reads a slice now, or stopped (saved with the next flush). */
+  used(s: SliceKey): void {
+    const key = sliceKey(s);
+    const known = this._kept.get(key);
+    if (!known) return;
+    this._kept.delete(key);
+    this._kept.set(key, known);
   }
 
-  /** Whether a loaded slice, a window or a view of the whole model still holds a row, so an unload must leave it. */
-  private covering(host: OpfsWorkerHost, extra: SliceKey[] = []): (key: RowKey, row: RowState) => boolean {
-    const kept = [...this.slices(), ...extra, ...Array.from(this._windows.values(), w => w.slice)]
-      // The window of a model outlives the views that asked for it. Only a mounted one keeps rows.
-      .filter(s => !isModelSlice(s) || this._deps.sliceBound?.(s))
-      .map(s => ({ s, matches: this.sliceFilter(host, s) }));
-    return (key, row) => kept.some(({ s, matches }) => s.model === key.model && (isModelSlice(s) ||
-      (s.indexName === "id" ? key.id === s.keyValue : matches(f => (row.fields[f] as { value?: unknown } | undefined)?.value))));
+  private isWhole(s: SliceKey): boolean {
+    return this._kept.get(sliceKey(s))?.rows === "whole";
+  }
+
+  /** The replica was cleared, its pending writes with it. */
+  forgetSlices(): void {
+    this._kept.clear();
   }
 
   /** Whether the values `read` gives (of every field, or with `partial` of the ones that changed) fit a slice's index key. */
@@ -574,7 +529,7 @@ export class HostSync {
   /** Whether a slice's rows are in the replica (loaded this session, or restored with it). */
   sliceLoaded(host: OpfsWorkerHost, slice: SliceKey): boolean {
     if (host.engine) this.restoreSlices(host);
-    return this._slices.has(sliceKey(slice));
+    return this.isWhole(slice);
   }
 
   /**
@@ -585,12 +540,7 @@ export class HostSync {
   async trackWindow(slice: SliceKey): Promise<void> {
     const host = await this._deps.ready();
     this.restoreSlices(host);
-    const key = sliceKey(slice);
-    this._written.delete(key);
-    if (!this._windows.has(key) && !this._slices.has(key)) {
-      this._windows.set(key, { slice: { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue }, facts: new Map() });
-      this.saveSlices(host);
-    }
+    this.keep(host, slice, "part");
     await this.syncSubscriptions();
   }
 
@@ -686,14 +636,10 @@ export class HostSync {
 
   /**
    * The server's answer to a query was every row of the slice (hydrated, `hydrateAnswer`), and
-   * the host follows the slice: it is loaded, like one fetched whole. No tab keeps it, so a
-   * rebootstrap does not fetch it again (its queries are asked again instead).
+   * the host follows the slice: it is loaded, like one fetched whole.
    */
   windowIsWhole(host: OpfsWorkerHost, slice: SliceKey): void {
-    const key = sliceKey(slice);
-    if (!this._windows.delete(key) || this._slices.has(key)) return;
-    this._slices.set(key, { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue });
-    this.saveSlices(host);
+    if (this._kept.has(sliceKey(slice))) this.keep(host, slice, "whole");
   }
 
   /**
@@ -703,12 +649,12 @@ export class HostSync {
    */
   windowFacts(host: OpfsWorkerHost, slice: SliceKey, query: string): WindowFacts | null {
     if (host.engine) this.restoreSlices(host);
-    return this._windows.get(sliceKey(slice))?.facts.get(query) ?? null;
+    return this._kept.get(sliceKey(slice))?.facts.get(query) ?? null;
   }
 
   saveWindowFacts(host: OpfsWorkerHost, slice: SliceKey, query: string, facts: WindowFacts): void {
-    const w = this._windows.get(sliceKey(slice));
-    if (!w || JSON.stringify(w.facts.get(query)) === JSON.stringify(facts)) return;
+    const w = this._kept.get(sliceKey(slice));
+    if (w?.rows !== "part" || JSON.stringify(w.facts.get(query)) === JSON.stringify(facts)) return;
     // Most recently answered last; the oldest go (a search box asks a query per keystroke).
     w.facts.delete(query);
     w.facts.set(query, facts);
@@ -716,7 +662,7 @@ export class HostSync {
       if (w.facts.size <= WINDOW_FACTS_KEPT) break;
       w.facts.delete(k);
     }
-    this.saveSlices(host);
+    host.slicesChanged();
   }
 
   /** The groups a slice is fetched for (a server answer of a held query covers the same rows). */
@@ -738,9 +684,9 @@ export class HostSync {
     return saved ? [...new Set([...saved, ...this.unionGroups()])].sort() : this.unionGroups();
   }
 
-  /** Slices loaded (any tab's, and restored ones). */
+  /** Slices the replica holds whole. */
   slices(): SliceKey[] {
-    return [...this._slices.values()];
+    return [...this._kept.values()].flatMap((k) => k.rows === "whole" ? [k.slice] : []);
   }
 
   /** Replace the confirmed state with a fresh bootstrap (`store.performRebootstrap()`). */
@@ -947,93 +893,118 @@ export class HostSync {
     return this._replicaRestored;
   }
 
-  private restoreSlices(host: OpfsWorkerHost): void {
+  /**
+   * Take over what the replica was saved with, once: right after the host opened it, before a tab
+   * is answered. `trim`: no tab shows rows of it yet, so the ones used longest ago may go.
+   */
+  restoreSlices(host: OpfsWorkerHost, trim = false): void {
     this.replicaRestored(host);
     if (this._slicesRestored) return;
     this._slicesRestored = true;
-    for (const s of JSON.parse(host.slicesJson || "[]") as SavedSlice[]) {
-      const slice = { model: s.model, indexName: s.indexName, keyValue: s.keyValue };
-      if (s.window) this._windows.set(sliceKey(s), { slice, facts: new Map(Object.entries(s.facts ?? {})) });
-      else this._slices.set(sliceKey(s), slice);
+    for (const { rows = "whole", facts, ...slice } of JSON.parse(host.slicesJson) as SavedSlice[]) {
+      // Of a schema that had it: the server would refuse to fetch it again.
+      if (!this.inSchema(host, slice)) continue;
+      this._kept.set(sliceKey(slice), { slice, hash: this.hashOf(host, slice), rows, facts: new Map(Object.entries(facts ?? {})) });
     }
+    host.saveSlicesFrom(() => this.savedSlices());
+    for (const m of host.liveWrites()) this.followWrite(host, m.op);
+    if (trim) this.trim(host);
   }
 
-  private saveSlices(host: OpfsWorkerHost): void {
-    const windows: SavedSlice[] = [...this._windows.values()].map((w) => ({ ...w.slice, window: true, facts: Object.fromEntries(w.facts) }));
-    host.setSlices(JSON.stringify([...this.slices(), ...windows]));
+  private inSchema(host: OpfsWorkerHost, s: SliceKey): boolean {
+    const m = this.schema(host)?.models[s.model];
+    return m?.loadStrategy === "partial" && (s.indexName === "id" || isModelSlice(s) ||
+      [...m.fields, ...m.indexes ?? []].some((x) => x.name === s.indexName));
+  }
+
+  /** As saved with the replica, in order of use: the ones on screen are in use. */
+  private savedSlices(): string {
+    const bound = this._deps.boundSlices?.() ?? new Set<string>();
+    const saved = (inUse: boolean) => [...this._kept].flatMap(([key, { slice, rows, facts }]): SavedSlice[] =>
+      bound.has(key) !== inUse ? [] : [rows === "whole" ? slice : { ...slice, rows, ...(facts.size > 0 && { facts: Object.fromEntries(facts) }) }]);
+    return JSON.stringify([...saved(false), ...saved(true)]);
+  }
+
+  /**
+   * The only cleanup of the replica: as the app starts, the lists and rows used longest ago leave
+   * it, past `LISTS_KEPT` and `ROWS_KEPT`, with the rows of those lists that nothing kept holds.
+   * A row with a waiting write, which is followed, stays: an eviction drops the write. While the app runs a row
+   * goes only when the server says so or the app asks (`evictRows`).
+   */
+  private trim(host: OpfsWorkerHost): void {
+    const engine = host.engine!;
+    const kept = [...this._kept.values()];
+    const waiting = new Set<string>();
+    for (const m of host.liveWrites()) eachOp(m.op, (op) => waiting.add(rowKey(op)));
+    const ids = kept.filter(({ slice: s }) => s.indexName === "id" && !waiting.has(rowKey({ model: s.model, id: s.keyValue })));
+    const lists = kept.filter(({ slice: s }) => s.indexName !== "id");
+    const dropped = [...ids.slice(0, -ROWS_KEPT), ...lists.slice(0, -LISTS_KEPT)];
+    if (dropped.length === 0) return;
+    for (const { slice } of dropped) this._kept.delete(sliceKey(slice));
+    const covered = this.covering(host);
+    const gone = new Map<string, RowKey>();
+    for (const { slice: s } of dropped) {
+      const one = s.indexName === "id" ? engine.getRawConfirmed?.(s.model, s.keyValue) : undefined;
+      const rows = s.indexName === "id" ? (one ? [{ key: { model: s.model, id: s.keyValue }, row: decodeRow(one) }] : [])
+        : decodeRows(isModelSlice(s) ? engine.scanModel(s.model) : engine.scanIndex(s.model, s.indexName, s.keyValue));
+      for (const { key, row } of rows) if (!covered(key, row)) gone.set(rowKey(key), key);
+    }
+    // A query of the whole model that is kept may have shown some of them.
+    const models = new Set([...gone.values()].map((k) => k.model));
+    for (const k of this._kept.values()) if (isModelSlice(k.slice) && models.has(k.slice.model)) k.facts.clear();
+    host.evictAtOpen([...gone.values()]);
+  }
+
+  /**
+   * Whether a kept list or row by id holds a row. The window of a model holds none: one query
+   * that names no slice would keep every row there ever was.
+   */
+  private covering(host: OpfsWorkerHost): (key: RowKey, row: RowState) => boolean {
+    const lists = [...this._kept.values()].flatMap(({ slice: s }) =>
+      s.indexName === "id" || isModelSlice(s) ? [] : [{ model: s.model, matches: this.sliceFilter(host, s) }]);
+    return ({ model, id }, row) => this._kept.has(sliceKey({ model, indexName: "id", keyValue: id })) ||
+      lists.some((l) => l.model === model && l.matches((f) => (row.fields[f] as { value?: unknown } | undefined)?.value));
+  }
+
+  /** Servers hash a row's typed values, so a key is written as they write it (`"0"` names `false` too). */
+  private hashOf(host: OpfsWorkerHost, s: SliceKey): number {
+    return subscriptionHash(s.model, s.indexName, encodeCompositeIndexKey(indexKeyFields(this.schema(host)!, s.model, s.indexName, s.keyValue).map(([, value]) => value)));
   }
 
   /**
    * The complete subscription set (RFC 0004 section 8.9): the model hash of every model held
-   * whole (the instant ones, which the bootstrap carries), and the hash of every slice loaded,
-   * held in part (a window), being fetched, or watched by a tab. The fan-out sends a connection with a set only the events
-   * carrying one of its hashes.
+   * whole (the instant ones, which the bootstrap carries), and the hash of everything kept
+   * (`Kept`), being fetched, or watched by a tab. The fan-out sends a connection with a set only
+   * the events carrying one of its hashes.
    */
   private sliceHashes(host: OpfsWorkerHost): number[] {
-    this.followWrites(host);
+    this.restoreSlices(host);
     const hashes = new Set<number>(this._deps.subscriptions());
     for (const m of this.instantModels(host)) hashes.add(modelSubscriptionHash(m));
-    // Servers hash a row's typed values, so a key is written as they write it (`"0"` names `false` too).
-    const add = (s: SliceKey) => hashes.add(subscriptionHash(s.model, s.indexName,
-      encodeCompositeIndexKey(indexKeyFields(this.schema(host)!, s.model, s.indexName, s.keyValue).map(([, value]) => value))));
-    for (const s of this._slices.values()) add(s);
-    for (const { slice } of [...this._fetching.values(), ...this._windows.values()]) add(slice);
+    for (const { hash } of this._kept.values()) hashes.add(hash);
+    for (const { slice } of this._fetching.values()) hashes.add(this.hashOf(host, slice));
     return [...hashes].sort((a, b) => a - b);
   }
 
   /**
-   * Follow the rows this host's pending writes change by their ids. The server sends a
-   * connection only the events it subscribes to, its own included, and a row of a partial model
-   * may be in no slice loaded here (or another client moves it out of one before the write
-   * commits). A row stays followed once its write settled, so it does not go stale, unless a
-   * loaded slice holds it or it is gone. Past `WRITTEN_ROWS_KEPT` of them, the next write takes
-   * the ones written longest ago out of the replica. Returns whether the connection lacks the change.
+   * Follow the rows a write of this host changes by their ids. The server sends a connection
+   * only the events it subscribes to, its own included, and a row of a partial model may be in
+   * no slice kept here (or another client moves it out of one before the write commits). It
+   * stays followed once the write settled, so it does not go stale.
    */
-  followWrites(host: OpfsWorkerHost): boolean {
+  followWrite(host: OpfsWorkerHost, op: MutationOp): void {
     this.restoreSlices(host);
-    const rows = new Map<string, SliceKey>();
-    const visit = (op: MutationOp): void => {
-      if (op.op === "batch") return op.ops.forEach(visit);
-      const s = { model: op.model, indexName: "id", keyValue: op.id };
-      if (this.schema(host)?.models[op.model]?.loadStrategy === "partial") rows.set(sliceKey(s), s);
-    };
-    for (const m of host.liveWrites()) if (!m.scopeKey) visit(m.op);
-    let changed = false;
-    const settled = [...this._written].filter(([key]) => !rows.has(key));
-    const followed = settled.flatMap(([key, s]) => {
-      this._written.delete(key);
-      const window = this._windows.get(key);
-      this._windows.delete(key);
-      return window ? [[key, s, window] as const] : [];
+    eachOp(op, ({ model, id }) => {
+      const m = this.schema(host)?.models[model];
+      if (m?.loadStrategy !== "partial" || m.scope) return;
+      const s = { model, indexName: "id", keyValue: id };
+      if (!this._kept.has(sliceKey(s))) this._followedAnew = true;
+      this.keep(host, s, "part");
     });
-    const covered = followed.length ? this.covering(host) : undefined;
-    for (const [key, s, window] of followed) {
-      const raw = host.engine!.getRawConfirmed?.(s.model, s.keyValue);
-      const row = raw && decodeRow(raw);
-      if (row && !row.incomplete && !isRowDeleted(row) && !covered!({ model: s.model, id: s.keyValue }, row)) this._windows.set(key, window);
-      else changed = true;
-    }
-    for (const [key, s] of rows) {
-      if (this._slices.has(key)) continue;
-      const window = this._windows.get(key);
-      // Most recently written last.
-      if (window) this._windows.delete(key);
-      this._windows.set(key, window ?? { slice: s, facts: new Map() });
-      if (window) continue;
-      this._written.set(key, s);
-      changed = true;
-    }
-    const idle = [...this._windows].flatMap(([key, { slice }]) => slice.indexName === "id" && !rows.has(key) && !this._deps.sliceBound?.(slice) ? [slice] : []);
-    const old = idle.slice(0, Math.max(0, idle.length - WRITTEN_ROWS_KEPT));
-    if (old.length) {
-      for (const s of old) this._windows.delete(sliceKey(s));
-      changed = true;
-      void this.evictUncovered(host, old, old.map((s) => ({ model: s.model, id: s.keyValue }))).catch(() => {});
-    }
-    if (changed) {
-      this._followedAnew = true;
-      this.saveSlices(host);
-    }
+  }
+
+  /** The connection was not told yet of rows this host wrote (`followWrite`). */
+  get followedAnew(): boolean {
     return this._followedAnew;
   }
 
@@ -1100,8 +1071,8 @@ export class HostSync {
       const n = host.purge(next);
       this.scopes.parentsChanged(host);
       this._deps.flushLive();
-      for (const w of this._windows.values()) w.facts.clear();
-      this.saveSlices(host);
+      for (const k of this._kept.values()) k.facts.clear();
+      host.slicesChanged();
       this._deps.batchApplied?.(null);
       if (this.hasProvisionalState()) {
         await this.rebootstrap(this._auth.signal);
@@ -1196,10 +1167,9 @@ export class HostSync {
             // The transport owns retries and cancellation for this attempt.
             await this.rebootstrap(signal);
             await this.replayProvisional(host);
-          } else if (target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!))) {
+          } else if (this.missing().length > 0 || target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!))) {
             await this.rebootstrap(signal);
           }
-          await this.reconcileSlices(host, signal);
           await this.catchUp(host, target, signal);
         });
       },
@@ -1246,14 +1216,13 @@ export class HostSync {
     // Whether the replica had the server's state when the host opened it: slices loaded since
     // (before this bootstrap) move the engine's head but do not make it a synced replica.
     const hasCursor = this.replicaRestored(host) || this._bootstrapped;
-    if (hasCursor && this.groupsBehind) await this.rebootstrap(signal);
+    if (hasCursor && (this.groupsBehind || this.missing().length > 0)) await this.rebootstrap(signal);
     else if (hasCursor && transport.fetchDelta && !transport.repairsOnConnect) await this.catchUp(host, undefined, signal);
     // Slices loaded before the first bootstrap (offline, or while it failed) hold their rows as
     // of their fetch: the snapshot's cursor would skip every event of them in between, so their
     // rows are fetched again with it (`sync loop, regression seed 1981513777`).
-    else if (!hasCursor && (this._slices.size > 0 || host.workspaceCursor > 0 || Object.keys(host.partitionSeqs).length)) await this.rebootstrap(signal);
+    else if (!hasCursor && (this.slices().length > 0 || host.workspaceCursor > 0 || Object.keys(host.partitionSeqs).length)) await this.rebootstrap(signal);
     else if (!hasCursor) await this.bootstrap(host, signal);
-    await this.reconcileSlices(host, signal);
     signal.throwIfAborted();
     this._bootstrapped = true;
     host.markSynced();
@@ -1429,9 +1398,6 @@ export class HostSync {
     try {
       const groups = this.groups(host);
       await this.whileLoading(() => this.replaceSnapshot(host, transport, groups, signal));
-      await this.reconcileSlices(host, signal);
-      this.saveSlices(host);
-      // Restored slices no tab keeps went with the clear.
       await this.syncSubscriptions();
       if (this._requestedGroups === groups) {
         this._heldGroups = groups;
@@ -1447,32 +1413,62 @@ export class HostSync {
     const request = this.fetchSignal(signal, false);
     const boot = await readUntilAbort(transport.fetchBootstrap(groups, this.defaultParams().schemaVersion, request), request);
     request.throwIfAborted();
-    const slices = this.slices();
-    // Slices loaded before, fetched again for the tabs that keep them (the others' rows went
-    // with the clear: they are not loaded any more). Live queries of every cleared slice are
-    // held with what they show until their slice is back, so the update that ends the
-    // replace does not show them without it.
-    // The rows of windows went as well: queries of them are held, and asked of the server again.
-    const windows = [...this._windows.values()].map((w) => w.slice);
-    this._basesAsked.clear();
+    let refill = await this.readKept(host, transport, groups, request);
     host.beginReplace();
     try {
       this.scopes.stop();
       await this.write(() => host.clearOpfs(true));
       this.invalidateReads();
-      this._slices.clear();
-      this._windows.clear();
-      this._deps.slicesDropped?.(
-        [...slices, ...windows],
-        new Set([...slices.map(sliceKey).filter(k => !this._desiredSlices.has(k)), ...windows.map(sliceKey)]),
-        true,
-      );
+      this._deps.slicesDropped?.([...this._kept.values()].flatMap((k) => k.rows === "part" ? [k.slice] : []));
       await this.ingestBootstrap(host, boot, false);
+      for (;;) {
+        const epoch = this.readEpoch;
+        await this.hydrateResults(host, refill, epoch, request);
+        if (epoch === this.readEpoch) break;
+        // The catch-up to these rows evicted some: they were read too early.
+        refill = await this.readKept(host, transport, groups, request);
+      }
+      const slices = this.missing();
+      for (const s of slices) this.keep(host, s, "whole");
+      this._deps.slicesReady?.(slices);
       this.scopes.resume(host);
+    } catch (err) {
+      // `goOnline` starts over; until then the queries keep what they show.
+      this._deps.slicesDropped?.(this.missing());
+      throw err;
     } finally {
       host.endReplace();
       this._deps.flushLive();
     }
+  }
+
+  /**
+   * What a rebootstrap clears and its snapshot does not bring back: the slices held whole and the
+   * rows followed by id, fetched before the clear so that no view shows the replica without them
+   * and a failure changes nothing. They are `missing` from here until they are in. What a query
+   * of any other list showed is asked of the server again.
+   */
+  private async readKept(host: OpfsWorkerHost, transport: SyncTransport, groups: string[], signal: AbortSignal): Promise<PartialLoadResult[]> {
+    const read = new Map<Kept, PartialLoadResult>();
+    // Again until nothing is left: a write made meanwhile may follow another row.
+    for (;;) {
+      const todo = [...this._kept.values()].filter((k) => !read.has(k) && (k.rows !== "part" ||
+        (k.slice.indexName === "id" && host.engine!.getRawConfirmed?.(k.slice.model, k.slice.keyValue)))).slice(0, REFETCH_BATCH);
+      if (todo.length === 0) break;
+      const results = await readPartials(transport, todo.map((k) => ({ ...k.slice, syncGroups: groups, schemaVersion: this.defaultParams().schemaVersion })), signal);
+      signal.throwIfAborted();
+      todo.forEach((k, i) => read.set(k, results[i]!));
+    }
+    for (const k of this._kept.values()) {
+      k.facts.clear();
+      if (read.has(k)) k.rows = "missing";
+    }
+    return [...read.values()];
+  }
+
+  /** What a rebootstrap that failed after its clear left out of the replica. */
+  private missing(): SliceKey[] {
+    return [...this._kept.values()].flatMap((k) => k.rows === "missing" ? [k.slice] : []);
   }
 
   private hasGap(host: OpfsWorkerHost, b: ServerBatch): boolean {
@@ -1512,13 +1508,15 @@ export class HostSync {
   }
 
   /** Fold the page's writes before writing anything. Two kinds of row need a point read:
-   * a missing one whose final indexed value enters a loaded slice, and one a put may show
-   * instead of another partition's row with its ID, as a put can name only some of the fields.
+   * a missing one that is followed by id or whose final indexed value enters a loaded slice, and
+   * one a put may show instead of another partition's row with its ID, as a put can name only
+   * some of the fields.
    * A row that is already gone stays incomplete, so hidden, until the log says how it left. */
   private async enteringRows(host: OpfsWorkerHost, b: ServerBatch, fresh: CommittedEvent[], signal?: AbortSignal): Promise<Uint8Array | undefined> {
     const transport = this._deps.transport();
-    if (!transport || !this._slices.size && !fresh.some(ev => ev.partitionId ?? b.partitionId)) return;
-    const slices = this.slices().map(s => ({ s, matches: this.sliceFilter(host, s) }));
+    if (!transport || !this._kept.size && !this._fetching.size && !fresh.some(ev => ev.partitionId ?? b.partitionId)) return;
+    // Also one being fetched: its rows may have been read before this change.
+    const slices = [...this.slices(), ...Array.from(this._fetching.values(), f => f.slice)].map(s => ({ s, matches: this.sliceFilter(host, s) }));
     const instant = new Set(this.instantModels(host));
     const patches = new Map<string, { model: string; id: string; seq: number; pid?: string; put?: boolean; fields: Record<string, unknown> } | null>();
     const keyOf = ({ model, id }: RowKey, pid = "") => `${model}\0${id}\0${pid}`;
@@ -1541,7 +1539,7 @@ export class HostSync {
       if (patch && patch.seq <= (k.seq ?? Infinity)) patches.set(key, null);
     }
     const entering = [...patches.values()].flatMap(patch => {
-      if (!patch || !patch.put && !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) return [];
+      if (!patch || !patch.put && !this._kept.has(sliceKey({ model: patch.model, indexName: "id", keyValue: patch.id })) && !slices.some(({ s, matches }) => s.model === patch.model && matches(f => patch.fields[f], true))) return [];
       const raw = host.engine!.getRawConfirmed?.(patch.model, patch.id);
       const held = raw && decodeRow(raw);
       const foreign = held && patch.pid !== undefined && held.partition !== undefined && held.partition !== patch.pid;
@@ -1695,49 +1693,30 @@ export class HostSync {
       await this.rollbackProvisional();
       await this.enqueue(() => this.catchUp(host));
     }
-    else if (this.groupsBehind && this._bootstrapped) await this.enqueue(() => this.rebootstrap());
+    else if ((this.groupsBehind || this.missing().length > 0) && this._bootstrapped) await this.enqueue(() => this.rebootstrap());
     else await this.enqueue(() => this.catchUp(host));
-    await this.enqueue(() => this.reconcileSlices(host));
     // The pending writes again, on the new connection (the server acknowledges committed ones).
     await this._deps.sendLiveWrites();
   }
 
-  private async reconcileSlices(host: OpfsWorkerHost, signal?: AbortSignal): Promise<void> {
-    const missing = [...this._desiredSlices.values()].filter(s => s.loaded).map(s => s.slice)
-      .filter(s => !this._slices.has(sliceKey(s)) && !this._fetching.has(sliceKey(s)));
-    if (!missing.length) return;
-    await this.fetchSlices(host, missing, true, signal);
-    this._deps.slicesReady?.(missing.filter(s => this._slices.has(sliceKey(s))));
-  }
-
-  private async fetchSlices(host: OpfsWorkerHost, slices: SliceKey[], inChain = false, signal?: AbortSignal): Promise<void> {
-    const generations = new Map(slices.map(s => [sliceKey(s), this._desiredSlices.get(sliceKey(s))!.gen]));
-    const current = (s: SliceKey) => this._desiredSlices.get(sliceKey(s))?.gen === generations.get(sliceKey(s));
+  private async fetchSlices(host: OpfsWorkerHost, slices: SliceKey[]): Promise<void> {
     for (;;) {
-      slices = slices.filter(current);
-      if (!slices.length) return;
       const epoch = this.readEpoch;
-      const socket = inChain ? signal : this._socketSignal?.aborted ? undefined : this._socketSignal;
+      const socket = this._socketSignal?.aborted ? undefined : this._socketSignal;
       try {
-        return await this.fetchSlicesNow(host, slices, current, inChain, socket);
+        return await this.fetchSlicesNow(host, slices, socket);
       } catch (err) {
         // A shared load outlives the socket and its authorization.
-        if (this._disposed || (inChain && socket?.aborted) || (epoch === this.readEpoch && !socket?.aborted)) throw err;
+        if (this._disposed || (epoch === this.readEpoch && !socket?.aborted)) throw err;
       }
     }
   }
 
   /** Fetch slices from the server (one batch round trip), hydrate them in order with server batches, mark them loaded. */
-  private async fetchSlicesNow(host: OpfsWorkerHost, slices: SliceKey[], current: (s: SliceKey) => boolean, inChain: boolean, signal?: AbortSignal): Promise<void> {
+  private async fetchSlicesNow(host: OpfsWorkerHost, slices: SliceKey[], signal?: AbortSignal): Promise<void> {
     const transport = this._deps.transport();
     const mark = () => {
-      for (const s of slices) {
-        if (!current(s)) continue;
-        this._desiredSlices.get(sliceKey(s))!.loaded = true;
-        this._windows.delete(sliceKey(s));
-        this._slices.set(sliceKey(s), s);
-      }
-      this.saveSlices(host);
+      for (const s of slices) this.keep(host, s, "whole");
     };
     if (!transport) {
       mark();
@@ -1758,9 +1737,7 @@ export class HostSync {
       await this.syncSubscriptions();
       trace?.add("slice.subscribe", t, { n: slices.length });
       t = trace?.now() ?? 0;
-      // A window's answer needs the same publication queue we already hold
-      // when restoring slices inside a rebootstrap.
-      if (!inChain) await this._deps.beforeSliceFetch?.(slices);
+      await this._deps.beforeSliceFetch?.(slices);
       trace?.add("slice.awaitRemote", t);
       t = trace?.now() ?? 0;
       signal?.throwIfAborted();
@@ -1768,25 +1745,17 @@ export class HostSync {
       const request = this.fetchSignal(signal, false);
       const p = this.defaultParams();
       const reqs: PartialLoadRequest[] = slices.map((s) => ({ ...s, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
-      const read = async () => {
-        const results = await readPartials(transport, reqs, request);
-        trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
-        return results;
-      };
-      const apply = async (results: PartialLoadResult[]) => {
+      const results = await readPartials(transport, reqs, request);
+      trace?.add("slice.fetch", t, { n: results.reduce((a, r) => a + r.rows.length, 0) });
+      await this.enqueue(async () => {
         request.throwIfAborted();
-        await this.hydrateResults(host, results, epoch, current, slices, request);
+        await this.hydrateResults(host, results, epoch, request);
         if (epoch !== this.readEpoch) throw new Error("slice invalidated");
         mark();
-      };
-      if (inChain) await apply(await this.whileLoading(read));
-      else {
-        const results = await read();
-        await this.enqueue(() => apply(results));
-      }
+      });
     } finally {
       this.doneFetching(slices);
-      if (slices.some(s => !this._slices.has(sliceKey(s)))) void this.syncSubscriptions();
+      if (slices.some(s => !this.isWhole(s))) void this.syncSubscriptions();
     }
   }
 
@@ -1797,51 +1766,31 @@ export class HostSync {
    * that slice only). A load that first catches up (the replica missed events) reaches the tabs
    * as one change.
    */
-  private async hydrateResults(
-    host: OpfsWorkerHost, results: PartialLoadResult[], epoch: number,
-    current: (s: SliceKey) => boolean, slices: SliceKey[], signal: AbortSignal,
-  ): Promise<void> {
+  private async hydrateResults(host: OpfsWorkerHost, results: PartialLoadResult[], epoch: number, signal: AbortSignal): Promise<void> {
     const trace = this._deps.trace;
-    const ingested: number[] = [];
     host.beginReplace();
     try {
-      for (const [i, r] of results.entries()) {
+      for (const r of results) {
         if (epoch !== this.readEpoch) return;
-        if (!current(slices[i]!) || r.rows.length === 0) continue;
-        if (this.behind(host, r)) {
-          // Only as far as the answer: a busy source never runs out of pages.
-          await this.catchUp(host, { headSeq: r.firstSeq, partitionSeqs: r.partitionSeqs }, signal, false);
-          if (epoch !== this.readEpoch) return;
-          if (!current(slices[i]!)) continue;
-        }
-        signal.throwIfAborted();
-        let t = trace?.now() ?? 0;
-        // In parts of a bootstrap chunk: the host's engine holds one at a time (one ingest).
-        const bytes: Uint8Array[] = [];
-        for (let i = 0; i < r.rows.length; i += this._chunk) bytes.push(encodeRows(r.rows.slice(i, i + this._chunk)));
-        trace?.add("slice.encode", t, { n: r.rows.length, bytes: bytes.reduce((n, b) => n + b.byteLength, 0) });
-        t = trace?.now() ?? 0;
-        ingested.push(i);
-        await this.whileLoading(() => host.hydrateRows(bytes));
-        trace?.add("slice.hydrate", t, { n: r.rows.length });
+        if (r.rows.length === 0 || !this.behind(host, r)) continue;
+        // Only as far as the answer: a busy source never runs out of pages.
+        await this.catchUp(host, { headSeq: r.firstSeq, partitionSeqs: r.partitionSeqs }, signal, false);
       }
+      if (epoch !== this.readEpoch) return;
+      signal.throwIfAborted();
+      const rows = results.flatMap((r) => r.rows);
+      if (rows.length === 0) return;
+      let t = trace?.now() ?? 0;
+      // In parts of a bootstrap chunk: the host's engine holds one at a time (one ingest).
+      const bytes: Uint8Array[] = [];
+      for (let i = 0; i < rows.length; i += this._chunk) bytes.push(encodeRows(rows.slice(i, i + this._chunk)));
+      trace?.add("slice.encode", t, { n: rows.length, bytes: bytes.reduce((n, b) => n + b.byteLength, 0) });
+      t = trace?.now() ?? 0;
+      await this.whileLoading(() => host.hydrateRows(bytes));
+      trace?.add("slice.hydrate", t, { n: rows.length });
     } finally {
-      try {
-        // A stepped WASM ingest cannot be interrupted. Before releasing live
-        // updates, drop rows whose last interested tab left during any step.
-        const stale = ingested.filter(i => !current(slices[i]!) && !this._deps.sliceBound?.(slices[i]!));
-        if (stale.length) {
-          const covered = this.covering(host, slices.filter(current));
-          const keys = [];
-          for (const i of stale) {
-            for (const { key, row } of results[i]!.rows) if (!covered(key, row)) keys.push({ ...key, seq: row.updatedSeq, partitionId: row.partition });
-          }
-          if (keys.length) await this.evict(host, keys);
-        }
-      } finally {
-        host.endReplace();
-        this._deps.flushLive();
-      }
+      host.endReplace();
+      this._deps.flushLive();
     }
   }
 
@@ -1963,21 +1912,47 @@ export interface WindowFacts {
   aggregate?: unknown;
 }
 
-/** A slice the replica holds a part of, and what the server last said of each query of it. */
-interface Window {
+/**
+ * A list of a partial model (a slice), or one row of it by id, that the replica holds and the
+ * server is asked to follow. It stays while the host runs, whatever the tabs close: `trim` drops
+ * the ones used longest ago when the app starts.
+ */
+interface Kept {
   slice: SliceKey;
-  /** By query (a hash, `windowQueryKey` in the host). */
+  /** Its subscription hash. */
+  hash: number;
+  /**
+   * `whole`: every row of the slice. `part` (RFC 0004 section 6.8, "windows"): the rows the
+   * server's answers to queries of it named, or a row this host wrote; a query of it is asked of
+   * the server. `missing`: a rebootstrap cleared its rows and has not put them back.
+   */
+  rows: "whole" | "part" | "missing";
+  /** What the server last said of each query of a part, by query (a hash, `windowQueryKey` in the host). */
   facts: Map<string, WindowFacts>;
 }
 
-/** Rows in no loaded slice that stay in the replica, and followed, because this host wrote them. */
-const WRITTEN_ROWS_KEPT = 200;
+/** Lists and rows by id that stay in the replica when the app starts (`trim`). */
+const LISTS_KEPT = 200;
+const ROWS_KEPT = 1_000;
+
+/** Slices asked for at once after a rebootstrap. */
+const REFETCH_BATCH = 100;
 
 /** Queries per window whose facts are kept. */
 const WINDOW_FACTS_KEPT = 32;
 
-/** A slice as saved with the replica: loaded whole, or (`window`) held in part. */
-type SavedSlice = SliceKey & { window?: boolean; facts?: Record<string, WindowFacts> };
+/** `Kept` as saved with the replica (no `rows`: whole). */
+type SavedSlice = SliceKey & { rows?: "part" | "missing" | "whole"; facts?: Record<string, WindowFacts> };
+
+function rowKey({ model, id }: { model: string; id: string }): string {
+  return `${model}\0${id}`;
+}
+
+/** Every write of an op, a batch's one by one. */
+function eachOp(op: MutationOp, visit: (op: Exclude<MutationOp, { op: "batch" }>) => void): void {
+  if (op.op === "batch") for (const child of op.ops) eachOp(child, visit);
+  else visit(op);
+}
 
 export function sliceKey(s: SliceKey): string {
   return `${s.model}\x1f${s.indexName}\x1f${s.keyValue}`;

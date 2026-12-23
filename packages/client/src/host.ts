@@ -481,6 +481,11 @@ export class LiveHostClient {
     this.send({ kind: "overlay", action, name, fromOptimistic });
   }
 
+  /** Forget the messages queued for a host that was replaced. */
+  dropQueued(): void {
+    this._outbox = [];
+  }
+
   /**
    * A new host (leader change, reconnect to a replaced worker, `port` when
    * the tab reaches it on a new port): the tab resubscribes every live
@@ -493,8 +498,8 @@ export class LiveHostClient {
    * are dropped then. Results stay until their new answer arrives.
    */
   rebind(port?: SharedPortLike): void {
-    // Messages queued for the old host: the resubscribes and re-sends below replace them.
-    this._outbox = [];
+    // The resubscribes and re-sends below replace them.
+    this.dropQueued();
     if (port && port !== this._port) {
       this._port.removeEventListener?.("message", this._onMessage);
       this._port = port;

@@ -774,7 +774,7 @@ describe("authorized page prefixes", () => {
     const sync = first.host.sync;
     const params = { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: groups };
     await sync.connect("tab", params);
-    await sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
+    await sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
     const page = await seq.commitBatch(entry("page", [patch(rid("z"), {}, ["team:b"]),
       { op: "batch", model: "Issue", id: rid("x"), ops: [patch(rid("x"), { teamId: "eng" }), patch(rid("y"), { title: "new" })] }]));
     expect(page.headSeq).toBe(5);
@@ -822,7 +822,7 @@ describe("authorized page prefixes", () => {
       const { host } = createInProcessHost({ schema: partial, wasm: hostWasm, dbName: `${how}-${pageSize}`, transport,
         opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
       await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ["team:a"] });
-      await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
+      await host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
       await seq.commitBatch(entry("move", [patch(rid("x"), { teamId: "eng" }), leave]));
       await repair({ headSeq: 3 });
       expect(host.opfsHost!.workspaceCursor).toBe(3);
@@ -859,7 +859,7 @@ describe("authorized page prefixes", () => {
     const { host } = createInProcessHost({ schema: partial, wasm: hostWasm, dbName: "point", transport,
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ALL_GROUPS });
-    await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
+    await host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
     await router.commitBatch(entry("enter", [at("team:a", patch(rid("x"), { teamId: "eng" }, ["team:a"]))]));
     const target = await router.getHeadSeq(ALL_GROUPS);
     await router.commitBatch(entry("leave", [at("team:a", del(rid("x")))]));

@@ -84,7 +84,7 @@ export interface SyncedStoreOptions {
   maxCachedModels?: number;
   /**
    * How long (ms) a query nobody watches keeps its cached result (default 30,000). When set
-   * explicitly, an unwatched partial slice's collection also drops its slice after it.
+   * explicitly, this tab also frees the rows of a partial slice's unwatched collection after it.
    */
   dehydrateAfterMs?: number;
   /** The app's schema version; must equal the host's (default: the lockfile's, else 1). */
@@ -759,36 +759,21 @@ export class SyncedStore {
   }
 
   /**
-   * Dehydrate one unwatched partial slice: its live entry and its rows go, from the host too
-   * (once no other tab keeps the slice), so revisiting re-suspends and fetches it again.
+   * Free what this tab caches of an unwatched collection: its live entries and the rows nothing
+   * else shows. The host keeps the rows and their subscription, so reading the collection again
+   * needs no fetch. Returns how many rows went.
    */
   dehydrateSlice(col: ReactiveCollection<any>): number {
     if (col.isWatched) return 0;
-    const cache = this._cache;
     // The collection's own entries (`hostCollection`: its pages), not another query of the slice.
     const own = this._collectionPages.get(col)?.reset() ?? [];
-    // The rows of its largest page; its entries may have gone already (retention): the slice's
-    // rows this tab still pools.
-    const ids =
-      own.map((e) => e.result?.ids).reduce<readonly string[] | undefined>((a, b) => (b && b.length >= (a?.length ?? 0) ? b : a), undefined) ??
-      [...(this._pool.get(col.modelName)?.values() ?? [])].filter((m) => (m as unknown as Record<string, unknown>)[col.indexName] === col.keyValue).map((m) => m.id);
-    for (const e of own) if (e.watchers === 0 && e.holds === 0) cache.drop(e);
-    // A view still mounted on the slice keeps it, and its rows: the request is refused (RFC 0004
-    // section 6.8: an unloaded slice never empties a mounted view). A cache entry going away
-    // never unloads a slice (section 9): only a request like this one does.
-    if (this.sliceInUse(col.modelName, col.indexName, col.keyValue)) {
-      col.notifyChanged();
-      return 0;
-    }
-    // Protected: rows a watched collection of the model shows.
-    const watched = new Set<string>();
-    for (const other of this._collections.values()) {
-      if (other !== col && other.isWatched && other.modelName === col.modelName) for (const item of other.current) watched.add(item.id);
-    }
-    const evict = ids.filter((id) => !watched.has(id));
-    this.evictSlice(col.modelName, col.indexName, col.keyValue, evict);
+    const ids = new Set(own.flatMap((e) => e.result?.ids ?? []));
+    // Its entries may have gone already (retention).
+    for (const m of this._pool.get(col.modelName)?.values() ?? []) if ((m as unknown as Record<string, unknown>)[col.indexName] === col.keyValue) ids.add(m.id);
+    for (const e of own) if (e.watchers === 0 && e.holds === 0) this._cache.drop(e);
+    const released = this._cache.releaseUnused(col.modelName, [...ids]);
     col.notifyChanged();
-    return evict.length;
+    return released;
   }
 
   /** Release cached rows beyond `targetLimit` (pinned rows of live queries stay). */
@@ -956,10 +941,10 @@ export class SyncedStore {
   }
 
   /** Open the host's engine with this store's schema (once; the host answers at once when open). */
-  private hostInit(): Promise<{ headSeq: number; hasSnapshot: boolean }> {
+  private hostInit(resumed = false): Promise<{ headSeq: number; hasSnapshot: boolean }> {
     const port = this._port;
     this._hostInit ??= (async () => {
-      const init = (await port.request({ type: "init", schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName })) as {
+      const init = (await port.request({ type: "init", schemaJson: JSON.stringify(this.schema), dbName: this._hostDbName, ...(resumed && { resumed }) })) as {
         headSeq: number;
         hasSnapshot: boolean;
         opfs?: boolean;
@@ -992,9 +977,9 @@ export class SyncedStore {
     const st = (await this._port.request({ type: "syncState" })) as { headSeq: number; pending: number; slicesJson: string };
     this.applyHostStatus(st);
     // Slices the host has (restored, or another tab's): this tab reads them without a fetch.
-    // (Not the ones it holds a part of, `window`: a query of those is the server's to answer.)
-    for (const sl of JSON.parse(st.slicesJson || "[]") as Array<SliceKey & { window?: boolean }>) {
-      if (!sl.window) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), { model: sl.model, indexName: sl.indexName, keyValue: sl.keyValue });
+    // (Not the ones it holds only in part, `rows`: a query of those is the server's to answer.)
+    for (const sl of JSON.parse(st.slicesJson || "[]") as Array<SliceKey & { rows?: string }>) {
+      if (!sl.rows) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), { model: sl.model, indexName: sl.indexName, keyValue: sl.keyValue });
     }
   }
 
@@ -1273,19 +1258,23 @@ export class SyncedStore {
   _rebindHost(port?: SharedPortLike): void {
     if (port) this._port.rebind(port);
     this._hostInit = null;
-    // The new host knows nothing of this tab's sync. It is asked to connect before the live
+    // The new host knows nothing of this tab's sync. It hears first that this tab shows rows of
+    // the replica (`resumed`), so it removes none as it opens. It is asked to connect before the live
     // queries are sent again, so a new host with an empty replica holds them for its bootstrap
     // (the views keep their screen, RFC 0004 section 6.8); then the tab's slices.
     const slices = [...this._hostSlices.values()];
     const cache = this._cache;
+    // What was queued for the old host would reach the new one before that; `rebind` sends it again.
+    cache.client.dropQueued();
+    const opened = this.hostInit(true);
     if (!this._hostOnline) cache.client.rebind(port);
     void (async () => {
       if (!this._hostOnline) {
-        await this.hostInit();
+        await opened;
         if (slices.length > 0) await this.hostSync({ kind: "loadPartial", slices });
         return;
       }
-      await this.hostInit().catch(() => {});
+      await opened.catch(() => {});
       const connected = this.hostConnect();
       for (const [scopeKey, count] of this.leases) for (let i = 0; i < count; i++) void this.hostSync({ kind: "attachScope", scopeKey });
       cache.client.rebind(port);
@@ -1474,30 +1463,6 @@ export class SyncedStore {
       },
     });
     return col;
-  }
-
-  /** Whether a live entry that a view watches or a load holds binds this slice. */
-  private sliceInUse(model: string, indexName: string, keyValue: string): boolean {
-    for (const x of this._cache.entries()) {
-      if (x.watchers === 0 && x.holds === 0) continue;
-      const s = x.slice;
-      if (s && s.model === model && s.indexName === indexName && s.keyValue === keyValue) return true;
-    }
-    return false;
-  }
-
-  /** This tab drops a slice: the host evicts its rows once no tab keeps it. */
-  private evictSlice(model: string, indexName: string, keyValue: string, ids: readonly string[]): void {
-    this._hostSlices.delete(this.sliceKey(model, indexName, keyValue));
-    const keys = ids.map((id) => ({ model, id }));
-    for (const id of ids) {
-      const m = this._pool.get(model)?.get(id);
-      if (m && !m.isDirty && !m._isObserved()) {
-        this._pool.get(model)!.delete(id);
-        this._cache.release(m);
-      }
-    }
-    void this.hostSync({ kind: "unloadSlices", slices: [{ model, indexName, keyValue }], keys }).catch(() => {});
   }
 
   private notifyCollectionsForModel(modelName: string): void {

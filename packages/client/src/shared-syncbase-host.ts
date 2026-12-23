@@ -21,7 +21,7 @@ import {
   WebSocketSyncTransport,
 } from "./transport.ts";
 import { OpfsWorkerHost, withPartition, yieldMacrotask, type HostAddress, type OpfsWorkerHostOptions } from "./opfs-worker.ts";
-import { type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
+import { rustJsonToOp, type RustWasmEngineInstance, type RustWasmModule } from "./engine-binding.ts";
 import { jsValueToWireValue, toWireCursor, toWireQuerySpec, type FilterExpr, type QueryCursor, type QuerySpec } from "./query-types.ts";
 import { encodeRows } from "./row-codec.ts";
 import { decodeWire, encodeWire, isSyncbaseBinary } from "./wire.ts";
@@ -38,7 +38,6 @@ export type HostSyncRequest =
   | { kind: "connect"; params: HostSyncTabParams }
   | { kind: "setSyncGroups"; syncGroups: string[] }
   | { kind: "loadPartial"; slices: SliceKey[] }
-  | { kind: "unloadSlices"; slices: SliceKey[]; keys: RowKey[] }
   | { kind: "rebootstrap" }
   | { kind: "status" };
 
@@ -48,7 +47,8 @@ export type HostSyncRequest =
  * only through live queries.
  */
 export type HostEngineRequest =
-  | { type: "init"; schemaJson: string; dbName: string }
+  /** `resumed`: this tab shows rows of the host before this one. */
+  | { type: "init"; schemaJson: string; dbName: string; resumed?: boolean }
   /** The host's sync cursor, pending writes and loaded-slice markers. */
   | { type: "syncState" }
   /** Evict rows (a stepped job); with `atSeq`, rows whose confirmed state is newer stay. Answers with how many changed. */
@@ -395,8 +395,8 @@ export class SharedSyncbaseHost {
       subscriptions: () => this.computeUnionSubscriptions(),
       holdModels: (models) => this.holdModels(models),
       beforeSliceFetch: (slices) => this.remoteAnswersFor(slices),
-      sliceBound: (slice) => this.sliceBound(slice),
-      slicesDropped: (slices, reload, cleared) => this.slicesDropped(slices, reload, cleared),
+      boundSlices: () => this.boundSlices(),
+      slicesDropped: (slices) => this.slicesDropped(slices),
       slicesReady: (slices) => this.slicesReady(slices),
       batchApplied: (batch) => this.refreshWindows(batch),
       trace: this.trace,
@@ -793,7 +793,7 @@ export class SharedSyncbaseHost {
   private async engineRequest(host: OpfsWorkerHost, req: HostEngineRequest): Promise<unknown> {
     switch (req.type) {
       case "init":
-        return host.init(req.schemaJson, req.dbName);
+        return this.openReplica(host, req);
       case "syncState":
         return host.syncState();
       case "evictRows":
@@ -801,10 +801,22 @@ export class SharedSyncbaseHost {
       case "flushL0":
         return host.flushL0();
       case "clearOpfs":
+        this._sync.forgetSlices();
         return host.clearOpfs();
       case "explain":
         return host.explain(req.specJson, req.analyze, req.overlay);
     }
+  }
+
+  /** A tab shows rows of the host before this one. */
+  private _resumed = false;
+
+  /** Open the replica, once, and clean it up unless a tab shows rows of it, before any request reads it. */
+  private async openReplica(host: OpfsWorkerHost, { schemaJson, dbName, resumed }: { schemaJson: string; dbName: string; resumed?: boolean }) {
+    if (resumed) this._resumed = true;
+    const opened = await host.init(schemaJson, dbName);
+    this._sync.restoreSlices(host, !this._resumed && !host.tookOver);
+    return opened;
   }
 
   /** The engine for live tabs, opened with the host's schema if no tab sent `init` yet. */
@@ -812,8 +824,9 @@ export class SharedSyncbaseHost {
     const host = await this.ensureOpfsHost();
     if (!host.engine) {
       if (!this._schema) throw new Error("SharedSyncbaseHost: no engine yet and no schema (pass models to serveSyncbaseHost)");
-      await host.init(JSON.stringify(this._schema), this._dbName);
+      await this.openReplica(host, { schemaJson: JSON.stringify(this._schema), dbName: this._dbName });
     }
+    this._sync.restoreSlices(host, !this._resumed && !host.tookOver);
     const engine = host.engine!;
     if (typeof engine.liveSubscribe !== "function") throw new Error("syncbase-wasm bundle has no live queries (rebuild it)");
     return engine;
@@ -841,6 +854,7 @@ export class SharedSyncbaseHost {
         return;
       case "unsubscribe":
         if (tab.heldSubs.delete(msg.subId)) return;
+        for (const s of slicesOf(tab.liveSubs.get(msg.subId))) this._sync.used(s);
         tab.liveSubs.delete(msg.subId);
         tab.remoteSubs.delete(msg.subId);
         engine.liveUnsubscribe!(t, msg.subId);
@@ -870,6 +884,7 @@ export class SharedSyncbaseHost {
         // `pending.sbw1` (an update acknowledges it only once it is there) and sent upstream once
         // per connection, as the tab wrote it.
         if (pendingJson && msg.overlay === undefined) {
+          this._sync.followWrite(this._opfsHost!, msg.op);
           const { localSeq, partition } = JSON.parse(pendingJson) as { localSeq: number; partition?: string };
           void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: withPartition(msg.op, partition), ...(msg.scopeKey && { scopeKey: msg.scopeKey }) });
           // Not awaited: the queue would wait for the network (queries behind it).
@@ -887,6 +902,7 @@ export class SharedSyncbaseHost {
         else {
           const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
+          for (const p of promoted.pending ?? []) this._sync.followWrite(this._opfsHost!, rustJsonToOp(p.op));
           void this._opfsHost!.adoptLiveWrites(promoted.pending ?? [], msg.name);
           void this.sendLiveWrites();
         }
@@ -920,6 +936,7 @@ export class SharedSyncbaseHost {
   private subscribeLive(tab: TabSession, engine: RustWasmEngineInstance, req: LiveSubscribeRequest): void {
     const { slice, shown, ...rest } = req;
     tab.liveSubs.set(req.subId, req);
+    for (const s of slicesOf(req)) this._sync.used(s);
     engine.liveSubscribe!(tab.liveTab!, JSON.stringify({ ...rest, spec: toWireQuerySpec(req.spec) }));
     if (!slice || !this._transport || !this._opfsHost) return;
     const loaded = this._sync.sliceLoaded(this._opfsHost, slice);
@@ -974,7 +991,7 @@ export class SharedSyncbaseHost {
   /** Load a slice whole (the queries held for it run on the replica once it is in). */
   private loadSlice(slice: SliceKey, tab: TabSession): void {
     if (!this.wantsOnline()) return;
-    void this._sync.loadPartial(tab.id, [slice]).then(
+    void this._sync.loadPartial([slice]).then(
       () => this.slicesReady([slice]),
       () => {},
     );
@@ -1146,20 +1163,18 @@ export class SharedSyncbaseHost {
     if (ready.length > 0) this.slicesReady(ready);
   }
 
-  /** Whether a tab's live query binds `slice`. */
-  private sliceBound(slice: SliceKey): boolean {
-    const k = sliceKey(slice);
-    for (const tab of this._tabs.values()) for (const req of tab.liveSubs.values()) if (req.slice && sliceKey(req.slice) === k) return true;
-    return false;
+  /** The slices the tabs' live queries bind, and the rows they read by id. */
+  private boundSlices(): Set<string> {
+    return new Set([...this._tabs.values()].flatMap((tab) => [...tab.liveSubs.values()].flatMap((req) => slicesOf(req).map(sliceKey))));
   }
 
   /**
    * Slices (or the rows of windows) left the replica: each live query that binds one is held
    * with the result it shows (the engine keeps the rows that result names in the tab) until its
    * slice is back, then runs on the replica and sends only what changed (RFC 0004 section 6.8).
-   * A window's query is asked of the server again; a `reload` slice is loaded again by the caller.
+   * It is asked of the server again.
    */
-  private slicesDropped(slices: SliceKey[], reload: ReadonlySet<string>, cleared = false): void {
+  private slicesDropped(slices: SliceKey[]): void {
     const engine = this._opfsHost?.engine;
     if (!engine?.liveHoldRemote) return;
     const keys = new Set(slices.map(sliceKey));
@@ -1168,8 +1183,8 @@ export class SharedSyncbaseHost {
       for (const [subId, req] of tab.liveSubs) {
         if (!req.slice) continue;
         const known = tab.remoteSubs.get(subId);
-        // `cleared`: also a query that runs on the replica's rows until the server could be asked.
-        if (!keys.has(sliceKey(req.slice)) && !(cleared && known)) continue;
+        // Also a query that runs on the replica's rows until the server could be asked.
+        if (!keys.has(sliceKey(req.slice)) && !known) continue;
         const loads = loadsSlice(req, this._transport);
         if (!known && !loads && !windowEligible(req, this._transport)) continue;
         if (!engine.liveHoldRemote(tab.liveTab, subId)) continue;
@@ -1177,8 +1192,7 @@ export class SharedSyncbaseHost {
         // Its rows left the replica: no page continues from it until the server answered it again.
         w.page = undefined;
         tab.remoteSubs.set(subId, w);
-        // A slice a tab keeps is loaded again by the caller (then `slicesReady`).
-        if (!w.loads || reload.has(sliceKey(req.slice))) this.askWindow(tab, w);
+        this.askWindow(tab, w);
       }
     }
   }
@@ -1229,11 +1243,9 @@ export class SharedSyncbaseHost {
       case "setSyncGroups":
         return this._sync.setSyncGroups(tab.id, req.syncGroups);
       case "loadPartial":
-        await this._sync.loadPartial(tab.id, req.slices);
+        await this._sync.loadPartial(req.slices);
         this.slicesReady(req.slices);
         return null;
-      case "unloadSlices":
-        return this._sync.unloadSlices(tab.id, req.slices, req.keys);
       case "rebootstrap":
         await this._sync.rebootstrapNow();
         return null;
@@ -1284,7 +1296,7 @@ export class SharedSyncbaseHost {
     this.scheduleLiveFlush();
   }
 
-  /** The connection is being told of rows this host wrote (`HostSync.followWrites`). */
+  /** The connection is being told of rows this host wrote (`HostSync.followWrite`). */
   private _following: Promise<void> | null = null;
 
   /**
@@ -1303,7 +1315,7 @@ export class SharedSyncbaseHost {
     for (const p of todo) this._sentLive.add(p.clientEventId);
     // Subscribed first, so the server sends this host the events that confirm the writes. Writes
     // made until it answered go together: a bulk edit does not send the whole set per row.
-    if (this._sync.followWrites(host)) {
+    if (this._sync.followedAnew) {
       const following = this._following = this._sync.syncSubscriptions(host).finally(() => {
         if (this._following !== following) return;
         this._following = null;
@@ -1552,6 +1564,12 @@ function searches(filter: FilterExpr | null | undefined): boolean {
 /** A page ranked by full-text score: the server's BM25 statistics cover rows the replica lacks. */
 function byScore(req: LiveSubscribeRequest): boolean {
   return (req.mode === "rows" || req.mode === "ids") && Boolean(req.spec.sort?.some((s) => s.field === "_score"));
+}
+
+/** What a live query reads of the slices the host keeps: the one it binds, or rows by id. */
+function slicesOf(req: LiveSubscribeRequest | undefined): SliceKey[] {
+  if (req?.slice) return [req.slice];
+  return req?.mode === "get" ? (req.ids ?? []).map((id) => ({ model: req.spec.model, indexName: "id", keyValue: id })) : [];
 }
 
 /** A window query as its saved facts are filed: a hash of the query without its subscription. */

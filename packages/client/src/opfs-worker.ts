@@ -2,7 +2,7 @@ import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, setMigrationWasm, toMigrationRegistry } from "./migration.ts";
 import { isPartitioned, type PartitionResolver } from "./partitions.ts";
-import type { IdClash, MutationOp, PartitionCursorMap, PendingMutation, ServerBatch } from "./types.ts";
+import type { IdClash, MutationOp, PartitionCursorMap, PendingMutation, RowKey, ServerBatch } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
 import { schemaFingerprint } from "./schema.ts";
@@ -74,9 +74,7 @@ type OpfsWorkerHostState =
        */
       livePending: Map<string, PendingMutation>;
       dirtySinceFlush: number;
-      /** Latest loaded partial-slice markers reported by a tab (JSON array). */
-      slicesJson: string;
-      /** Markers as of the last flush: every row they cover is in a segment on disk. */
+      /** `slicesJson` as of the last flush: every row it covers is in a segment on disk. */
       persistedSlicesJson: string;
       /** Engine segment id -> file stem in OPFS, for every segment whose bytes are on disk. */
       objectsOnDisk: Map<string, string>;
@@ -346,7 +344,9 @@ export class OpfsWorkerHost {
   private readonly _address?: HostAddress;
   private readonly _databaseLock?: { locks: WebLocksLike; createChannel: (name: string) => BroadcastChannelLike; ackMs?: number };
   /** The replica locks this host asked for, by name, and the outcome: asked once each. */
-  private readonly _databaseLocks = new Map<string, Promise<{ held: boolean; deniedBy?: HostAddress | null }>>();
+  private readonly _databaseLocks = new Map<string, Promise<LockOutcome>>();
+  /** The replica came from a host that was running: its tabs may still show rows of it. */
+  tookOver = false;
   private readonly _trace?: HostTrace;
 
   get isReady(): boolean {
@@ -557,6 +557,15 @@ export class OpfsWorkerHost {
     });
   }
 
+  /** Take rows out at once, before anything reads the replica just opened, and save it without them. */
+  evictAtOpen(keys: RowKey[]): void {
+    const ready = this.requireReady();
+    ready.engine.evictRows!(JSON.stringify(keys));
+    void this.flushL0Internal(ready, true)
+      .then(() => this.serialized(() => this.removeReplacedObjects(ready)))
+      .catch(() => {});
+  }
+
   /** Drop every row whose non-empty sync groups miss `syncGroups`; returns how many went. */
   purge(syncGroups: string[]): number {
     const ready = this.requireReady();
@@ -572,7 +581,7 @@ export class OpfsWorkerHost {
     return {
       headSeq: Number(ready.engine.headSeq()),
       pending: ready.livePending.size,
-      slicesJson: ready.slicesJson,
+      slicesJson: this.slicesJson,
       resetEpoch: this._resetEpoch,
       opfs: ready.dirs !== null,
     };
@@ -600,7 +609,6 @@ export class OpfsWorkerHost {
     this._resetEpoch++;
     const resetEpoch = this._resetEpoch;
     if (!keepPending) ready.livePending.clear();
-    ready.slicesJson = "[]";
     ready.partitionSeqs = {};
     this.progress = emptyProgress();
     ready.engine.resetConfirmedState?.();
@@ -776,7 +784,6 @@ export class OpfsWorkerHost {
         dirs,
         livePending,
         dirtySinceFlush: 0,
-        slicesJson,
         persistedSlicesJson: slicesJson,
         objectsOnDisk,
         persistedHeadSeq: migrated ? 0 : Number(engine.headSeq()),
@@ -821,7 +828,7 @@ export class OpfsWorkerHost {
       // markers cover is in the frozen memtable, and batches applied while the job steps and
       // the writes below are in flight go to the new memtable, not covered by this cursor.
       const headSeq = Number(ready.engine.headSeq());
-      const slicesJson = ready.slicesJson;
+      const slicesJson = this.slicesJson;
       const partitionSeqs = { ...ready.partitionSeqs };
       const progress = structuredClone(this.progress);
       const done = await this.runJob(ready, "flush");
@@ -1067,16 +1074,20 @@ export class OpfsWorkerHost {
     this.scheduleIdleFlush(ready);
   }
 
-  /** Loaded partial-slice markers (JSON array), saved with the next flush. */
+  private _slices: (() => string) | null = null;
+
+  /** What the replica holds of partial models (JSON array, `HostSync`), saved with every flush. */
   get slicesJson(): string {
-    return this._state.status === "ready" ? this._state.slicesJson : "[]";
+    return this._slices?.() ?? (this._state.status === "ready" ? this._state.persistedSlicesJson : "[]");
   }
 
-  setSlices(slicesJson: string): void {
-    const ready = this.requireReady();
-    if (ready.slicesJson === slicesJson) return;
-    ready.slicesJson = slicesJson;
-    this.scheduleIdleFlush(ready);
+  /** From now on `slices` says what to save. */
+  saveSlicesFrom(slices: () => string): void {
+    this._slices = slices;
+  }
+
+  slicesChanged(): void {
+    this.scheduleIdleFlush(this.requireReady());
   }
 
   /** Whether acknowledged writes survive a restart of this host (it has OPFS). */
@@ -1336,7 +1347,7 @@ export class OpfsWorkerHost {
   }
 
   /** Whether this host holds the replica's lock, or the newer host that denied takeover. */
-  private holdDatabaseLock(name: string): Promise<{ held: boolean; deniedBy?: HostAddress | null }> {
+  private holdDatabaseLock(name: string): Promise<LockOutcome> {
     let held = this._databaseLocks.get(name);
     if (!held) {
       held = acquireLock(name, {
@@ -1366,6 +1377,7 @@ export class OpfsWorkerHost {
           this._onDatabaseUnavailable?.();
           return null;
         }
+        this.tookOver = lock.handedOver === true;
       }
       const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
       const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
@@ -1512,12 +1524,6 @@ export class OpfsWorkerHost {
     const missing = keys.filter((k) => !objectsOnDisk.has(k)).map((k) => [k, engine.exportObject!(k)] as const);
     if (missing.length === 0 && !force) return false;
     for (const [key, bytes] of missing) await this.writeObject(ready, key, bytes);
-    // A slice unloaded since the last flush (its rows evicted) is not claimed: the manifest may
-    // go out with an eviction before the next flush.
-    if (ready.persistedSlicesJson !== ready.slicesJson) {
-      const current = new Set((JSON.parse(ready.slicesJson) as unknown[]).map((x) => JSON.stringify(x)));
-      ready.persistedSlicesJson = JSON.stringify((JSON.parse(ready.persistedSlicesJson) as unknown[]).filter((x) => current.has(JSON.stringify(x))));
-    }
     const manifest: Record<string, unknown> = {
       format: OPFS_FORMAT,
       ...this.savedProgress,
@@ -1623,6 +1629,9 @@ export interface HostAddress {
   buildTime?: number;
 }
 
+/** `held` with `handedOver`: another host had it. Not `held`: another host kept it, with `deniedBy` because it runs a newer build. */
+type LockOutcome = { held: boolean; handedOver?: boolean; deniedBy?: HostAddress | null };
+
 /** What a host posts on the channel named like the replica's lock to ask the holder for the replica, and the holder's answer. */
 const TAKEOVER_MESSAGE = "syncbase:takeover";
 const TAKEOVER_ACK = "syncbase:handing-over";
@@ -1657,7 +1666,7 @@ async function acquireLock(
     createChannel?: (name: string) => BroadcastChannelLike;
     ackMs?: number;
   },
-): Promise<{ held: boolean; deniedBy?: HostAddress | null }> {
+): Promise<LockOutcome> {
   const locks = on.locks ?? (globalThis as { navigator?: { locks?: WebLocksLike } }).navigator?.locks;
   if (!locks) return { held: true };
   const channel: BroadcastChannelLike | null = on.createChannel ? on.createChannel(name) : typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : null;
@@ -1699,8 +1708,8 @@ async function acquireLock(
   let settled = false;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timers: Array<ReturnType<typeof setTimeout>> = [];
-  const result = await new Promise<{ held: boolean; deniedBy?: HostAddress | null }>((resolve) => {
-    const finish = (res: { held: boolean; deniedBy?: HostAddress | null }) => {
+  const result = await new Promise<LockOutcome>((resolve) => {
+    const finish = (res: LockOutcome) => {
       if (settled) return;
       settled = true;
       if (!res.held) {
@@ -1729,7 +1738,7 @@ async function acquireLock(
       .request(name, lockOpts, async () => {
         // Fallback when `locks` ignored `signal` (e.g. a minimal test double): drop the lock immediately.
         if (settled) return;
-        finish({ held: true });
+        finish({ held: true, handedOver: true });
         await hold();
       })
       .catch(() => {

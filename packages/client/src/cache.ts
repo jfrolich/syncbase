@@ -944,19 +944,32 @@ export class HostCache implements RowSource {
     let budget = this._lru.size;
     for (const [vk, r] of this._lru) {
       if (this._pins.size + this._lru.size <= this.maxRows || budget-- <= 0) break;
-      const pool = this.pool(r.view, r.model);
-      const m = pool.get(r.id);
-      if (this._patchByKey.has(vk) || m?._isObserved()) {
-        // Still on screen: kept, and looked at again last.
-        this.lruTouch(vk, r);
-        continue;
-      }
-      this._lru.delete(vk);
-      if (m) this.release(m);
-      pool.delete(r.id);
-      this.client.forget(r.model, r.id, r.view);
-      this.queueRelease(r.view, { model: r.model, id: r.id });
+      // Still on screen: kept, and looked at again last.
+      if (!this.releaseRow(vk, r)) this.lruTouch(vk, r);
     }
+  }
+
+  /** Let go of the rows of `ids` no query, view or write in flight uses; returns how many went. */
+  releaseUnused(model: string, ids: readonly string[]): number {
+    let n = 0;
+    for (const id of ids) {
+      const vk = viewKey(undefined, model, id);
+      const r = this._lru.get(vk);
+      if (r && this.releaseRow(vk, r)) n++;
+    }
+    return n;
+  }
+
+  private releaseRow(vk: string, r: { view?: string; model: string; id: string }): boolean {
+    const pool = this.pool(r.view, r.model);
+    const m = pool.get(r.id);
+    if (this._patchByKey.has(vk) || m?._isObserved()) return false;
+    this._lru.delete(vk);
+    if (m) this.release(m);
+    pool.delete(r.id);
+    this.client.forget(r.model, r.id, r.view);
+    this.queueRelease(r.view, { model: r.model, id: r.id });
+    return true;
   }
 
   private queueRelease(view: string | undefined, key: RowKey): void {

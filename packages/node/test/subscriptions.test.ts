@@ -173,7 +173,7 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
     });
   }, 30_000);
 
-  test("a fresh host gets no events of a slice it never loaded, and none of a slice after it unloads it", async () => {
+  test("a fresh host gets no events of a slice it never loaded, and still those of a list the tab closed", async () => {
     await withServer(async (url) => {
       const bob = writer(url);
       await bob.store.connect();
@@ -190,20 +190,14 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
       await until(() => a.live.includes(rid("team-1")), "the instant model's live update");
       expect(a.live).not.toContain(rid("i-t3-0"));
 
-      // (d) A slice loaded, then unloaded: its events stop.
+      // (d) A slice loaded, then closed: it stays current.
       const col = a.store.where(Issue, "teamId", "t4");
       await col.load();
       await a.settled();
-      await bob.issue(rid("i-t4-0"), "t4");
-      await until(() => a.live.includes(rid("i-t4-0")), "the loaded slice's live update");
       a.store.dehydrateSlice(col);
       await a.settled();
-      await Bun.sleep(50);
-      await bob.issue(rid("i-t4-1"), "t4");
-      await bob.team(rid("team-2"));
-      await until(() => a.live.includes(rid("team-2")), "the event committed after the unloaded slice's");
-      expect(a.live).not.toContain(rid("i-t4-1"));
-      expect(a.confirmed("Issue", rid("i-t4-1"))).toBeNull();
+      await bob.issue(rid("i-t4-0"), "t4");
+      await until(() => a.confirmed("Issue", rid("i-t4-0")) !== null, "the closed list's live update");
 
       a.dispose();
       bob.store.dispose();
@@ -224,7 +218,7 @@ test.each(["live", "after a reconnect"])("a slice of a declared index follows ro
     await edit(rid("outside"), { done: true });
     const a = subject(url, memoryOpfs());
     await a.store.connect();
-    await a.host.host.sync.loadPartial("tab", [
+    await a.host.host.sync.loadPartial([
       // `0` is how the engine's own index keys spell `false`.
       { model: "Issue", indexName: "team_state", keyValue: how === "live" ? encodeCompositeIndexKey(["t1", false]) : "t1\x1f0" },
       { model: "Issue", indexName: "byTitle", keyValue: "renamed" },
@@ -267,10 +261,8 @@ test.each(["live", "offline"])("a host's own writes to rows outside its slices a
     await a.store.connect();
     await a.store.where(Issue, "teamId", "t1").load();
     await a.settled();
-    const [leaves, raced] = [(await a.store.load(Issue, rid("leaves")))!, (await a.store.load(Issue, rid("raced")))!];
-    // Only the slice `t1` holds both rows from here on.
-    for (const id of ["leaves", "raced"]) a.store.dehydrateSlice(a.store.where(Issue, "id", rid(id)));
-    await a.settled();
+    // Only the slice `t1` holds both rows.
+    const [leaves, raced] = ["leaves", "raced"].map((id) => a.store.get(Issue, rid(id))!) as [Issue, Issue];
     if (how === "offline") a.store.disconnect();
 
     await a.store.create(Issue, { title: "far", teamId: "t9" }, { id: rid("far"), syncGroups: GROUPS }).save();
@@ -299,53 +291,6 @@ test.each(["live", "offline"])("a host's own writes to rows outside its slices a
     }
     a.dispose();
     bob.store.dispose();
-  });
-}, 30_000);
-
-test("an edit made offline survives the unload of the slice its row is in", async () => {
-  await withServer(async (url) => {
-    const bob = writer(url);
-    await bob.store.connect();
-    await bob.issue(rid("edited"), "t1");
-    const a = subject(url, memoryOpfs());
-    await a.store.connect();
-    const slice = a.store.where(Issue, "teamId", "t1");
-    await slice.load();
-    const row = (await a.store.load(Issue, rid("edited")))!;
-    a.store.disconnect();
-    row.title = "offline";
-    await row.save();
-    a.store.dehydrateSlice(a.store.where(Issue, "id", rid("edited")));
-    a.store.dehydrateSlice(slice);
-    await a.settled();
-    expect(a.store.pendingCount).toBe(1);
-    await a.store.connect();
-    await until(() => a.store.pendingCount === 0, "the edit to be confirmed");
-    expect(a.confirmed("Issue", rid("edited"))?.fields.title?.value).toBe("offline");
-    a.dispose();
-    bob.store.dispose();
-  });
-}, 30_000);
-
-test("only the rows written last stay followed outside the slices, and no unsent write is dropped", async () => {
-  await withServer(async (url) => {
-    const a = subject(url, memoryOpfs());
-    await a.store.connect();
-    await a.settled();
-    a.store.disconnect();
-    const ids = Array.from({ length: 205 }, (_, i) => rid(`w-${i}`));
-    for (const id of ids) void a.store.create(Issue, { title: "x", teamId: "t9" }, { id, syncGroups: GROUPS }).save();
-    await a.settled();
-    expect(a.store.pendingCount).toBe(ids.length);
-    await a.store.connect();
-    const held = () => ids.filter((id) => a.confirmed("Issue", id));
-    await until(() => a.store.pendingCount === 0 && held().length === ids.length, "the writes to settle");
-    await a.store.create(Issue, { title: "next", teamId: "t9" }, { id: rid("next"), syncGroups: GROUPS }).save();
-    await until(() => a.store.pendingCount === 0 && held().length < ids.length, "the oldest rows to go");
-    await a.settled();
-    expect(held()).toEqual(ids.slice(5));
-    expect((await a.store.load(Issue, ids[0]!))?.title).toBe("x");
-    a.dispose();
   });
 }, 30_000);
 

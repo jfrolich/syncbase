@@ -379,7 +379,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     try {
       await host.sync.connect("tab", { ...params, schemaVersion: 1 });
-      await host.sync.loadPartial("tab", [{ model: "Task", indexName: "teamId", keyValue: "eng" }]);
+      await host.sync.loadPartial([{ model: "Task", indexName: "teamId", keyValue: "eng" }]);
       host.sync.offline("tab");
       deltas.length = 0;
       trimmed = true;

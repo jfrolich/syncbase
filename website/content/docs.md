@@ -641,9 +641,11 @@ A page is a query like any other: on a `partial` model the server answers it and
 
 In a React render, a first page that is still loading suspends for up to `COLLECTION_SUSPEND_MS` (150 ms), then renders the rows in memory (`[]` on a first load) and renders again when the load ends: a fast load never paints an empty list, and a slow one never holds the screen.
 
-A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, it unsubscribes and may be evicted from memory. Rows that another loaded slice or a mounted view of the model holds stay.
+A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, the tab frees its result and may free its rows. The host keeps the rows on the device and keeps following them, so the list opens again without a fetch, also offline.
 
-A client also follows each row of a `partial` model it writes, by ID, even when no loaded slice holds the row. The server's confirmation and later changes by others then reach it. It keeps the 200 such rows written most recently. Load a row to keep an older one. A row with an unsent write always stays, also when its slice unloads.
+The host removes no row while the app runs, except when the server deletes it or takes away access, or when you call `store.evictRows`. The replica is trimmed once, when the app starts and no other tab is open: it keeps the 200 lists and the 1,000 followed rows used most recently. A row that a kept list holds, or that has an unsent write, always stays.
+
+A client also follows each row of a `partial` model it writes, by ID, even when no loaded slice holds the row. The server's confirmation and later changes by others then reach it. Rows you load by ID are followed too.
 
 ## Mutations
 
@@ -1490,7 +1492,7 @@ On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partit
 
 A failed gap repair during the drain restarts the handshake before the client reports a connection. Even a filtered first broadcast signals a missed prefix. Each delta and point read has a 10-second deadline. A snapshot or slice load has no total limit and fails when no data arrives for `handshakeTimeoutMs`. React Native's `fetch` cannot report partial data, so there a load gets six times that long in all. A custom `SyncTransport` must fail stalled `fetchBootstrap` and `fetchPartial` calls itself, and can implement `whileLoading` to pause its own connection deadline. Closing or replacing a socket cancels its requests. If repair fails after connection, the TypeScript host drops queued successors and reconnects with bounded backoff from the last applied cursor. It needs no further broadcast to retry.
 
-After a replacement snapshot, the client checks every target cursor again, even on the first room attach. It fetches the missing prefix or reconnects if repair stalls. The TypeScript host restores previously loaded slices on reconnect. A failed first `store.load` never blocks the socket. Unloading a slice discards its late replies.
+After a replacement snapshot, the client checks every target cursor again, even on the first room attach. It fetches the missing prefix or reconnects if repair stalls. Before it replaces a snapshot, the TypeScript host fetches its loaded slices and followed rows again. If that fails, it keeps the replica it has and tries again. A failed first `store.load` never blocks the socket.
 
 The host fetches any missing base rows before applying a page. A failed or canceled read leaves all edits, evictions and cursors on that page unapplied, even after reopening OPFS. An eviction invalidates outstanding partial and window answers even when `store.evictRows` returns zero.
 

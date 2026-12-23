@@ -212,14 +212,13 @@ function randomSpec(r: Rng): Omit<LiveSubscribeRequest, "subId"> {
 
 /**
  * What the suite does to the host's engine besides the tabs' traffic: server batches, hydrations,
- * flushes, compactions, slice markers and clears, as the host's sync loop does them.
+ * flushes, compactions and clears, as the host's sync loop does them.
  */
 type EngineReq =
   | { type: "applyServerBatch"; batchJson: string }
   | { type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
   | { type: "flushL0" }
   | { type: "compactAll"; tombstoneWatermark: number }
-  | { type: "saveSlices"; slicesJson: string }
   | { type: "clearOpfs"; keepPending?: boolean };
 
 /** A message hop of an in-process port (a microtask), so the host interleaves as with a request. */
@@ -241,9 +240,6 @@ async function engineRequest(host: ReturnType<typeof createInProcessHost>, req: 
       break;
     case "compactAll":
       await h.withEngine((o) => o.compactAll(req.tombstoneWatermark), { stepped: true });
-      break;
-    case "saveSlices":
-      await h.withEngine((o) => o.setSlices(req.slicesJson));
       break;
     case "clearOpfs":
       await h.withEngine((o) => o.clearOpfs(req.keepPending ?? false));
@@ -459,7 +455,7 @@ class World {
       }
       case "purge":
         this.wasmEngine.purgeUnauthorizedRows!(JSON.stringify(["g:1"]));
-        await this.rpc({ type: "saveSlices", slicesJson: "[]" });
+        await this.rpc({ type: "flushL0" });
         break;
       case "flush":
         await this.rpc({ type: "flushL0" });
@@ -1899,7 +1895,7 @@ class SyncWorld extends CacheWorld {
         void store.where(Comment, "issueId", r.pick(SLICE_IDS)).load().catch(() => {});
         break;
       case "sliceUnload":
-        // The tab drops a slice's collection; views still mounted on it keep their rows.
+        // The tab frees a slice's collection; views still mounted on it keep their rows.
         store.dehydrateSlice(store.where(Comment, "issueId", r.pick(SLICE_IDS)));
         break;
       case "sliceExpire":

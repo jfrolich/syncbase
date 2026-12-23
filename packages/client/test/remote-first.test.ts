@@ -21,9 +21,11 @@ import {
   modelSubscriptionHash,
   subscriptionHash,
   type MutationOp,
+  type OpfsWorkerHostOptions,
   type SyncTransport,
   type RustWasmModule,
 } from "../src/index.ts";
+import { createMultiTabEnv } from "./multi-tab-env.ts";
 import { rid } from "./rid.ts";
 
 @model({ name: "Team", loadStrategy: "instant" })
@@ -53,7 +55,7 @@ function setup(rows = 30, opfs = memoryOpfs()) {
 }
 
 /** A host on `opfs` (a new session of the app when the replica was saved there) and its tab. */
-function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>) {
+function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, opfsOptions: OpfsWorkerHostOptions = {}) {
   const transport = srv.transport();
   const host = createInProcessHost({
     schema,
@@ -61,7 +63,7 @@ function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>) {
     dbName: "remote-first",
     transport,
     retryBaseDelayMs: 15,
-    opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 },
+    opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0, ...opfsOptions },
   });
   const store = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
   const quiet = async () => {
@@ -125,7 +127,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
   const slice = { model: "Issue", indexName: "teamId", keyValue: "eng" };
   const params = { clientId: "c", userId: "u", schemaVersion: 1, syncGroups: ["g:1"] };
 
-  test("unloading a pending slice drops its late response and marker", async () => {
+  test("a list loads although its last tab leaves meanwhile", async () => {
     const { host, transport, held, close } = setup(3);
     const sync = host.host.sync;
     await sync.connect("tab", params);
@@ -137,114 +139,124 @@ describe("views of partial models never download their slice (RFC 0004 section 6
       await release.promise;
       return result;
     };
-    const load = sync.loadPartial("tab", [slice]);
+    const load = sync.loadPartial([slice]);
     await started.promise;
-    await sync.unloadSlices("tab", [slice], []);
+    sync.detach("tab");
     release.resolve();
     await load;
-    expect(held()).toEqual([]);
-    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeFalse();
+    expect(held()).toHaveLength(2);
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
     close();
   });
 
-  test("unloading after beginHydrate drops stepped rows but keeps an overlapping slice", async () => {
-    const srv = new ScriptedServer(wasm, schema);
-    srv.commit([put("shared", "eng", 1), put("unloaded", "eng", 2)]);
-    const host = createInProcessHost({ schema, wasm, dbName: "stepped", transport: srv.transport(),
-      opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0, ingestDirectBytes: 0, ingestSlice: 1 } });
-    const sync = host.host.sync;
-    await sync.connect("tab", params);
-    const overlap = { model: "Issue", indexName: "prio", keyValue: "1" };
-    await sync.loadPartial("tab", [overlap]);
-    const replica = host.host.opfsHost!;
-    const started = Promise.withResolvers<void>();
-    const engine = replica.engine!;
-    const begin = engine.beginHydrate.bind(engine);
-    engine.beginHydrate = (rows, head) => {
-      begin(rows, head);
-      started.resolve(); // The host yields before the first ingestStep.
-    };
-    const load = sync.loadPartial("tab", [slice]);
-    await started.promise;
-    await sync.unloadSlices("tab", [slice], []);
-    await load;
-    expect(sync.sliceLoaded(replica, slice)).toBeFalse();
-    expect(sync.sliceLoaded(replica, overlap)).toBeTrue();
-    expect(replica.engine!.get("Issue", "shared")).toBeDefined();
-    expect(replica.engine!.getRawConfirmed!("Issue", "unloaded")).toBeUndefined();
-    host.host.dispose();
-  });
-
-  test("unloading a slice keeps the rows a view of the model shows, or another loaded slice holds", async () => {
-    const { srv, host, store, quiet, held, close } = setup(12);
+  test("closing a list frees this tab's memory only: its rows stay on every other screen, and it opens again without a fetch", async () => {
+    const { srv, transport, host, store, quiet, held, close } = setup(12);
     await store.connect();
-    const sync = host.host.sync;
-    const [tab] = (host.host as unknown as { _tabs: Map<string, unknown> })._tabs.keys();
-    const prio = { model: "Issue", indexName: "prio", keyValue: "1" };
-    await sync.loadPartial(tab!, [slice, prio]);
-    const inPrio = srv.rowIds("Issue").filter((id) => srv.field("Issue", id, "prio") === 1);
-    const byPrio = watch(() => store.query(Issue).orderBy("prio").orderBy("id" as never).limit(3).page({ suspend: true }).items.map((i) => i.id));
+    const other = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
+    await other.connect();
+    const list = store.where(Issue, "teamId", "eng", { pageSize: 50 });
+    const stop = autorun(() => void list.current);
+    await list.load();
     await quiet();
-    const top = shown(byPrio).at(-1)!;
-    expect(top).toHaveLength(3);
-    await sync.unloadSlices(tab!, [slice], []);
+    const rows = serverEng(srv, 50).map((r) => r.split(":")[0]!);
+    const [one] = rows;
+    // On screen: one row by id, and a list by another field, here and in a second tab.
+    const byId = watch(() => store.get(Issue, one!)?.title);
+    const views = [store, other].map((st) => watch(() => st.query(Issue).where("prio", 1).page({ suspend: true }).items.map((i) => i.id).sort()));
+    const byIdThere = watch(() => other.getSuspense(Issue, one!)?.title);
     await quiet();
-    // Never fewer rows, not even until a refetch.
-    expect(shown(byPrio).every((ids) => ids.length === 3)).toBeTrue();
-    expect(shown(byPrio).at(-1)).toEqual(top);
-    byPrio.stop();
-    await sync.loadPartial(tab!, [slice]);
+    await other.settled();
+    const before = [byId, byIdThere, ...views].map((v) => v.values.at(-1));
+    const fetched = { ...transport.calls };
+    store.createOverlay("draft");
+    await store.applyLocalToOverlay("draft", { op: "patch", model: "Issue", id: one!, fields: { title: "drafted" } });
+    stop();
+    expect(store.dehydrateSlice(list)).toBeGreaterThan(0);
     await quiet();
-    store.cache!.sweep(Date.now() + 1e9);
+    await other.settled();
+    expect(list.isHydrated).toBeFalse();
+    expect(held("eng").sort()).toEqual(rows.sort());
+    expect([byId, byIdThere, ...views].map((v) => v.values.at(-1))).toEqual(before);
+    for (const v of [byId, byIdThere, ...views]) v.stop();
+    expect((await list.load()).map((i) => i.id).sort()).toEqual(rows);
+    expect({ ...transport.calls }).toEqual(fetched);
+    await store.promoteOverlay("draft");
     await quiet();
-    await sync.unloadSlices(tab!, [slice], []);
-    expect(held("eng").sort()).toEqual(inPrio.filter((id) => srv.field("Issue", id, "teamId") === "eng").sort());
+    srv.process(() => "commit");
+    expect(srv.field("Issue", one!, "title")).toBe("drafted");
+    other.dispose();
     close();
   });
 
-  test("unloading a slice keeps a row that a queued server batch moves into another slice", async () => {
-    const { srv, host, transport, held, close } = setup(0);
-    srv.commit([put("x", "eng", 1)]);
-    const sync = host.host.sync;
-    await sync.connect("tab", params);
-    const two = { model: "Issue", indexName: "prio", keyValue: "2" };
-    await sync.loadPartial("tab", [slice, two]);
-    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const fetch = transport.fetchDelta.bind(transport);
-    transport.fetchDelta = async (...args) => {
-      started.resolve();
-      await release.promise;
-      return fetch(...args);
-    };
-    // The move is lost, so the next batch makes the host repair the gap first.
-    transport.dropNext = 1;
-    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: { prio: 2 } } as MutationOp }]);
-    srv.commit([put("y", "eng", 2)]);
-    await started.promise;
-    const unload = sync.unloadSlices("tab", [slice], [{ model: "Issue", id: "x" }]);
-    await Promise.resolve();
-    release.resolve();
-    await unload;
-    expect(sync.sliceLoaded(host.host.opfsHost!, two)).toBeTrue();
-    expect(held().sort()).toEqual(["x", "y"]);
-    close();
+  test.each(["the app starts", "a tab comes from the host before", "another build hands over"])("only an app start drops the lists and rows used longest ago (%s)", async (how) => {
+    const opfs = memoryOpfs();
+    const srv = new ScriptedServer(wasm, schema);
+    const list = (i: number) => ({ model: "Issue", indexName: "teamId", keyValue: `l${i}` });
+    const byId = (id: string) => ({ model: "Issue", indexName: "id", keyValue: id });
+    // Most of them name no row.
+    const ids = Array.from({ length: 1_002 }, (_, i) => rid(`x${i}`));
+    srv.commit([
+      ...[0, 1, 2, 3, 4, 201].map((i) => put(rid(`in-l${i}`), `l${i}`, 0)),
+      put(rid("shared"), "l1", 3), put(rid("edited"), "l2", 0),
+      ...[0, 1, 2, 1_001].map((i) => put(ids[i]!, "none", 0)),
+    ]);
+    const locks = createMultiTabEnv();
+    const lock = () => ({ databaseLock: { ...locks, ackMs: 30 }, onDatabaseTakeover: () => first.host.host.opfsHost!.flushL0().then(() => {}) });
+    const first = open(srv, opfs, lock());
+    const rows = srv.rows(["g:1"]).filter((r) => r.key.model === "Issue");
+    first.transport.fetchPartial = async (r) => ({ firstSeq: srv.seq,
+      rows: rows.filter(({ key, row }) => String(r.indexName === "id" ? key.id : (row.fields[r.indexName] as { value: unknown }).value) === r.keyValue) });
+    await first.store.connect();
+    const sync = first.host.host.sync;
+    await sync.loadPartial([...Array.from({ length: 202 }, (_, i) => list(i)), ...ids.map(byId)]);
+    // Used after all the others.
+    await sync.loadPartial([{ model: "Issue", indexName: "prio", keyValue: "3" }, list(0)]);
+    first.store.disconnect();
+    for (const id of [rid("edited"), ids[0]!]) {
+      const row = (await first.store.load(Issue, id))!;
+      row.title = "waits";
+      await row.save();
+    }
+    await first.quiet();
+    if (how === "the app starts") {
+      await first.store.flushPersistence();
+      first.close();
+    }
+    const next = open(srv, opfs, how === "another build hands over" ? lock() : {});
+    if (how === "a tab comes from the host before") {
+      await first.store.flushPersistence();
+      first.host.host.dispose();
+      first.store._rebindHost(next.host.connect());
+      await first.store.settled();
+    }
+    await next.store.restoreLocal();
+    const all = [...srv.rowIds("Issue")].sort();
+    const gone = how === "the app starts" ? [rid("in-l1"), rid("in-l2"), rid("in-l3"), ids[1]!] : [];
+    expect(all.filter((id) => !next.held().includes(id))).toEqual(gone.sort());
+    expect(next.host.host.sync.slices()).toHaveLength(gone.length ? 200 + 1_000 + 2 : 203 + 1_002 + 1);
+    // The waiting writes go out, and what stayed is followed.
+    await next.store.connect();
+    await next.quiet();
+    srv.process(() => "commit");
+    expect([rid("edited"), ids[0]!].map((id) => srv.field("Issue", id, "title"))).toEqual(["waits", "waits"]);
+    next.close();
+    if (how !== "the app starts") first.close();
   });
 
-  test("a composite slice keeps its rows when another slice unloads, and fetches a row a patch moves in", async () => {
+  test("a composite slice fetches a row a patch moves in", async () => {
     const composite = structuredClone(schema);
     composite.models.Issue!.indexes = [{ name: "teamPrio", fields: ["teamId", "prio"] }];
     const srv = new ScriptedServer(wasm, composite);
-    srv.commit([put("both", "eng", 1), put("eng", "eng", 2), put("enters", "des", 1)]);
+    srv.commit([put("enters", "des", 1)]);
     const { host } = createInProcessHost({ schema: composite, wasm, dbName: "composite", transport: srv.transport(),
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     await host.sync.connect("tab", params);
-    await host.sync.loadPartial("tab", [slice, { model: "Issue", indexName: "teamPrio", keyValue: "eng\x1f1" }]);
-    await host.sync.unloadSlices("tab", [slice], []);
+    await host.sync.loadPartial([{ model: "Issue", indexName: "teamPrio", keyValue: "eng\x1f1" }]);
     const title = (id: string) => {
       const row = host.opfsHost!.engine!.get("Issue", id);
       return row && (decodeRow(row).fields.title as { value: unknown }).value;
     };
-    expect([title("both"), title("eng")]).toEqual(["t-both", undefined]);
+    expect(title("enters")).toBeUndefined();
     srv.commit([{ op: { op: "patch", model: "Issue", id: "enters", fields: { teamId: "eng" } } as MutationOp }]);
     await host.sync.idle();
     expect(title("enters")).toBe("t-enters");
@@ -261,6 +273,35 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     await store.connect();
     expect(transport.calls.connect).toBe(2);
     expect(attempts).toBe(1);
+    close();
+  });
+
+  test.each(["load", "rebootstrap"])("a row a patch moves into a slice while it is being fetched is in it (%s)", async (how) => {
+    const { srv, host, transport, close } = setup(0);
+    srv.commit([put("enters", "des", 1), put("in", "eng", 1)]);
+    const sync = host.host.sync;
+    await sync.connect("tab", params);
+    if (how === "rebootstrap") await sync.loadPartial([slice]);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async req => {
+      const result = await fetch(req);
+      if (req.indexName === "teamId") {
+        started.resolve();
+        await release.promise;
+      }
+      return result;
+    };
+    const load = how === "load" ? sync.loadPartial([slice]) : sync.rebootstrapNow();
+    await started.promise;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "enters", fields: { teamId: "eng" } } as MutationOp }]);
+    if (how === "load") await sync.idle();
+    release.resolve();
+    await load;
+    await sync.idle();
+    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
+    const row = host.host.opfsHost!.engine!.get("Issue", "enters");
+    expect(row && (decodeRow(row).fields.title as { value: unknown }).value).toBe("t-enters");
     close();
   });
 
@@ -303,7 +344,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
       await release.promise;
       return result;
     };
-    const load = sync.loadPartial("tab", [slice]);
+    const load = sync.loadPartial([slice]);
     await started.promise;
     srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: {}, syncGroups: ["other"] } }]);
     await sync.idle();
@@ -315,18 +356,17 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
-  test("a failed replacement keeps the tab's slice until reconnect reloads it", async () => {
+  test("a replacement that cannot fetch the kept slices changes nothing", async () => {
     const { host, transport, held, close } = setup(3);
     const sync = host.host.sync;
     await sync.connect("tab", params);
-    await sync.loadPartial("tab", [slice]);
+    await sync.loadPartial([slice]);
     const fetch = transport.fetchPartial.bind(transport);
     transport.fetchPartial = async () => { throw Error("interrupted"); };
     await expect(sync.rebootstrapNow()).rejects.toThrow("interrupted");
-    expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeFalse();
-    sync.offline("tab");
+    expect(held().sort()).toEqual([rid("i001"), rid("i002")]);
     transport.fetchPartial = fetch;
-    await sync.connect("tab", params);
+    await sync.rebootstrapNow();
     expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
     expect(held().sort()).toEqual([rid("i001"), rid("i002")]);
     close();
@@ -340,7 +380,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     let repair!: NonNullable<Parameters<SyncTransport["connect"]>[0]["repair"]>;
     upstream.connect = async p => { repair = p.repair!; };
     await sync.connect("tab", params);
-    await sync.loadPartial("tab", [slice]);
+    await sync.loadPartial([slice]);
     const before = srv.seq;
     srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: { teamId: "eng" } } }]);
     const fetch = transport.fetchPartial.bind(transport);
@@ -370,7 +410,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
       return page;
     };
     const slice = { model: "Issue", indexName: "teamId", keyValue: "eng" };
-    const load = sync.loadPartial("tab", [slice]);
+    const load = sync.loadPartial([slice]);
     await started.promise;
     await sync.setSyncGroups("tab", ["A"]);
     expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeFalse();

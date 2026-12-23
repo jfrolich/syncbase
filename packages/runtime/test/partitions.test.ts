@@ -236,7 +236,7 @@ test("a row that takes the place of another partition's shows all of its fields"
       const c = ws.open();
       await c.store.connect();
       const doing = c.store.where(Card, "list", "doing");
-      await c.host.sync.loadPartial("tab", [{ model: "Card", indexName: "list", keyValue: "doing" }]);
+      await c.host.sync.loadPartial([{ model: "Card", indexName: "list", keyValue: "doing" }]);
       await doing.load();
       await ws.write("team:a", card("a"));
       await c.settled();
