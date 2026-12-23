@@ -6,6 +6,16 @@ pub fn open(client: u32) -> u64 { std.hot.box_new<YrsDocument>(YrsDocument.new(c
 @export("yjs_close")
 pub fn close(h: u64) { std.hot.box_drop<YrsDocument>(h) }
 
+priv fn output(s: str) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_str(s)
+    w.into_vec()
+}
+
+priv fn path_input(data: [u8]) -> Vec<u32> fails { Error } {
+    std.json.decode_bytes<Vec<u32>>(data) catch { std.json.Bad { .. } => fail .Invalid }
+}
+
 priv fn run(mut d: YrsDocument, op: u32, index: u32, len: u32, data: [u8]) -> Vec<u8> fails { Error } {
     match op {
         0 => {
@@ -25,10 +35,21 @@ priv fn run(mut d: YrsDocument, op: u32, index: u32, len: u32, data: [u8]) -> Ve
         2 => d.encode_state_as_update()?
         3 => d.encode_state_vector()
         4 => d.encode_diff(data)?
-        5 => { let w = std.bytes.Bytes.new(); w.push_str(d.get_text("body")); w.into_vec() }
+        5 => output(d.get_text("body"))
         6 => d.insert_text("body", index, text(data)?)?
         7 => d.delete_text("body", index, len)?
         8 => d.set_text("body", text(data)?)?
+        9 => output(d.get_xml_fragment_json("xml")?)
+        10 => output(d.get_xml_fragment_plain_text("xml")?)
+        11 => {
+            let assoc: i8 = if len == 0 { 0 } else { -1 }
+            let pos = d.xml_relative_position_json("xml", path_input(data)?, index, assoc)?
+            match pos { .Some(s) => output(s), .None => [] }
+        }
+        12 => {
+            let pos = d.xml_resolve_relative_position_json("xml", text(data)?)?
+            match pos { .Some(s) => output(s), .None => [] }
+        }
         _ => fail .Invalid
     }
 }

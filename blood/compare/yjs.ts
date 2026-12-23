@@ -11,7 +11,7 @@ const arg = (key: string, fallback: string) => {
 const enc = new TextEncoder(), dec = new TextDecoder();
 const empty = new Uint8Array(0);
 const cap = 4 << 20;
-enum Op { Merge, Apply, Full, Vector, Diff, Text, Insert, Delete, Set }
+enum Op { Merge, Apply, Full, Vector, Diff, Text, Insert, Delete, Set, Xml, Plain, Relative, Resolve, Replace, XmlDelete, Children }
 
 class Wasm {
   e: any;
@@ -108,6 +108,55 @@ class Replica {
   }
 }
 
+const json = (x: unknown) => enc.encode(JSON.stringify(x));
+let xml = 0, positions = 0;
+function rich(random: (n: number) => number) {
+  const author = new Y.Doc();
+  author.clientID = 81;
+  const root = author.getXmlFragment("xml");
+  const quote = new Y.XmlElement("blockquote"), p = new Y.XmlElement("paragraph"), t = new Y.XmlText();
+  root.push([quote]); quote.push([p]); p.push([t]);
+  p.setAttribute("level", (1 + random(5)) as any);
+  t.insert(0, `a😀bcde\u0301${random(100)}`);
+  t.format(1, 4, {bold: {}});
+  t.format(3, 3, {italic: {}});
+  const peer = new Replica(82);
+  peer.apply(Y.encodeStateAsUpdate(author));
+  const path = json([0, 0, 0]);
+  function compare(op: Op, data: Uint8Array = empty, index = 0, n = 0) {
+    const b = blood.call(peer.b, op, data, index, n);
+    const r = rust.call(peer.r, op, data, index, n);
+    same(Op[op], dec.decode(b), dec.decode(r));
+    return b;
+  }
+  function read() {
+    const tree = JSON.parse(dec.decode(compare(Op.Xml)));
+    const leaf = tree[0].children[0].children[0];
+    same("JS deltas", JSON.stringify(leaf.deltas), JSON.stringify(t.toDelta().map((d: any) => ({insert:d.insert, attrs:d.attributes}))));
+    same("JS plain", dec.decode(compare(Op.Plain)), t.toDelta().map((d: any) => d.insert).join(""));
+    xml++;
+  }
+  read();
+  const cursors = [[0,-1], [0,0], [3,0], [t.length,0], [random(t.length),-1]].map(([i, assoc]) => {
+    const pos = compare(Op.Relative, path, i, assoc);
+    const resolved = JSON.parse(dec.decode(compare(Op.Resolve, pos)));
+    same("cursor index", resolved.index, i);
+    positions++;
+    return pos;
+  });
+  const sv = Y.encodeStateVector(author);
+  t.delete(3, 1);
+  peer.apply(Y.encodeStateAsUpdate(author, sv));
+  read();
+  for (const pos of cursors) {
+    const resolved = JSON.parse(dec.decode(compare(Op.Resolve, pos)));
+    const js = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(JSON.parse(dec.decode(pos))), author);
+    same("JS cursor", resolved.index, js?.index);
+    positions++;
+  }
+  peer.close(); author.destroy();
+}
+
 const seeds = Number(arg("seeds", "100"));
 for (seed = 1; seed <= seeds; seed++) {
   let state = seed;
@@ -173,8 +222,9 @@ for (seed = 1; seed <= seeds; seed++) {
   damaged++;
   fresh.close();
   for (const peer of peers) peer.close();
+  if (seed % 10 === 1) rich(random);
 }
-console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} damaged=${damaged}`);
+console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} damaged=${damaged} xml=${xml} positions=${positions}`);
 
 if (process.argv.includes("--bench")) {
   const source = rust.open(31);

@@ -1,0 +1,129 @@
+namespace syncbase.yjs
+
+priv fn visible(b: Block) -> u64 {
+    if b.kind <= 1 || b.kind == 6 { 0 } else { b.size }
+}
+
+priv fn xml_kind(b: Block) -> u8 {
+    if b.kind == 7 && b.data.len() > 0 { b.data[0] } else { 0 }
+}
+
+priv fn target(d: YrsDocument, field: str, path: [u32]) -> u64 fails { Error } {
+    let i: u64 = 0
+    let child = d.first(field, Id {})
+    for index in path {
+        if i != 0 && xml_kind(d.items[i].block) != 3 { fail .Invalid }
+        let n = index.to_u64()
+        while child != 0 {
+            let len = visible(d.items[child].block)
+            if n < len { break }
+            n -= len
+            child = d.items[child].next
+        }
+        if child == 0 || xml_kind(d.items[child].block) == 0 { fail .Invalid }
+        i = child
+        child = d.first("", d.items[i].block.id)
+    }
+    i
+}
+
+priv fn children(d: YrsDocument, field: str, node: u64) -> u64 {
+    if node == 0 { d.first(field, Id {}) } else { d.first("", d.items[node].block.id) }
+}
+
+priv fn length(d: YrsDocument, first: u64) -> u64 {
+    let n: u64 = 0
+    let i = first
+    while i != 0 { n += visible(d.items[i].block); i = d.items[i].next }
+    n
+}
+
+pub fn YrsDocument.xml_relative_position_json(d: YrsDocument, field: str, path: [u32], index: u32, assoc: i8) -> Option<str> fails { Error } {
+    let node = target(d, field, path)?
+    let i = children(d, field, node)
+    let total = length(d, i)
+    let n = std.num.min(index.to_u64(), total)
+    // The binding retries Before when yrs can't anchor After at the end.
+    let before = assoc < 0 || n == total
+    if before && n == 0 {
+        if node == 0 { return .Some("{\"tname\":${std.json.encode(field)},\"assoc\":-1}") }
+        return .Some("{\"type\":${std.json.encode(d.items[node].block.id)},\"assoc\":-1}")
+    }
+    if before { n -= 1 }
+    while i != 0 {
+        let b = d.items[i].block
+        if n < visible(b) {
+            let id = Id { client: b.id.client, clock: b.id.clock + n }
+            let suffix = if before { ",\"assoc\":-1}" } else { ",\"assoc\":0}" }
+            return .Some("{\"item\":${std.json.encode(id)}${suffix}")
+        }
+        n -= visible(b)
+        i = d.items[i].next
+    }
+    .None
+}
+
+priv fn parse_json(json: str) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .Invalid }
+}
+
+priv fn parse_id(value: std.json.DocNode) -> Id fails { Error } {
+    let .Some(c) = value.get("client") else { fail .Invalid }
+    let .Some(k) = value.get("clock") else { fail .Invalid }
+    let .Some(client) = c.as_u64() else { fail .Invalid }
+    let .Some(clock) = k.as_u64() else { fail .Invalid }
+    if clock > 4_294_967_295 { fail .Invalid }
+    Id { client, clock }
+}
+
+pub fn YrsDocument.xml_resolve_relative_position_json(d: YrsDocument, field: str, json: str) -> Option<str> fails { Error } {
+    let parsed = parse_json(json)?
+    let pos = parsed.root()
+    if !pos.is_object() { fail .Invalid }
+    let before = false
+    if pos.get("assoc") is .Some(a) {
+        let .Some(n) = a.as_i64() else { fail .Invalid }
+        if n < -128 || n > 127 { fail .Invalid }
+        before = n < 0
+    }
+    let index: u64 = 0
+    let node: u64 = 0
+    if pos.get("item") is .Some(item) && !item.is_null() {
+        let id = parse_id(item)?
+        let i = d.lookup(id)
+        if i == 0 { return .None }
+        let s = d.branches[d.items[i].seq]
+        if s.parent.present() { node = d.lookup(s.parent); if node == 0 { return .None } }
+        else if s.name != field { return .None }
+        if visible(d.items[i].block) > 0 {
+            index = id.clock - d.items[i].block.id.clock
+            if before { index += 1 }
+        }
+        i = d.items[i].prev
+        while i != 0 { index += visible(d.items[i].block); i = d.items[i].prev }
+    } else if pos.get("type") is .Some(ty) && !ty.is_null() {
+        node = d.lookup(parse_id(ty)?)
+        if node == 0 { return .None }
+    } else {
+        let .Some(t) = pos.get("tname") else { return .None }
+        let .Some(name) = t.as_str() else { fail .Invalid }
+        if name != field { return .None }
+        if !before { index = length(d, d.first(field, Id {})) }
+    }
+    let is_text = node != 0 && xml_kind(d.items[node].block) == 6
+    let path: Vec<u64> = []
+    while node != 0 {
+        if path.len() >= d.items.len() || xml_kind(d.items[node].block) == 0 { return .None }
+        let s = d.branches[d.items[node].seq]
+        if s.keyed { return .None }
+        let i = d.items[node].prev
+        let n: u64 = 0
+        while i != 0 { n += visible(d.items[i].block); i = d.items[i].prev }
+        path.push(n)
+        if !s.parent.present() { if s.name != field { return .None }; break }
+        node = d.lookup(s.parent)
+        if node == 0 { return .None }
+    }
+    path.reverse()
+    .Some("{\"path\":${std.json.encode(path)},\"index\":${index},\"isText\":${is_text}}")
+}

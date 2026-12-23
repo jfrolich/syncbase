@@ -6,14 +6,14 @@ pub enum Error { Invalid, Limit }
 @derive(Copy)
 pub struct Reader { data: [u8], priv pos: u64 = 0 }
 
-priv fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Error } {
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Error } {
     if n > r.data.len() - r.pos { fail .Invalid }
     let at = r.pos
     r.pos += n
     r.data[at..r.pos]
 }
 
-priv fn Reader.byte(mut r: Reader) -> u8 fails { Error } { r.take(1)?[0] }
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Error } { r.take(1)?[0] }
 
 pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
     let x: u64 = 0
@@ -40,7 +40,7 @@ priv fn blob(mut w: std.bytes.Bytes, data: [u8]) {
     w.push_bytes(data)
 }
 
-priv fn Reader.string(mut r: Reader) -> [u8] fails { Error } {
+pub fn Reader.string(mut r: Reader) -> [u8] fails { Error } {
     let n = r.num()?
     let s = r.take(n)?
     std.bytes.validate_utf8(s) catch { std.Malformed { .. } => fail .Invalid }
@@ -86,7 +86,17 @@ priv fn Reader.any_value(mut r: Reader) fails { Error } {
 
 priv fn units(s: [u8]) -> u64 {
     let n: u64 = 0
-    for b in s {
+    let i: u64 = 0
+    // One unit per non-continuation byte, plus one per 1111xxxx lead.
+    while s.len() - i >= 8 {
+        let x = std.bytes.load_u64_le(s, i)
+        let high: u64 = 0x8080808080808080
+        let continuation = x & ~(x << 1) & high
+        let pair = x & (x << 1) & (x << 2) & (x << 3) & high
+        n += 8 - continuation.popcount() + pair.popcount()
+        i += 8
+    }
+    for b in s[i..] {
         if b >= 240 { n += 2 } else if b < 128 || b >= 192 { n += 1 }
     }
     n
@@ -104,7 +114,7 @@ priv fn boundary(s: [u8], offset: u64) -> u64 fails { Error } {
     s.len()
 }
 
-@derive(Copy, Eq, Ord)
+@derive(Copy, Eq, Ord, std.Json)
 pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
 
 pub fn Id.present(id: Id) -> bool { id.client < 4_294_967_296 }
@@ -161,7 +171,9 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
             4 => {
                 let s = r.string()?
                 b.size = units(s)
-                b.data = s.to_vec()
+                let bytes = std.bytes.Bytes.with_capacity(s.len())
+                bytes.push_bytes(s)
+                b.data = bytes.into_vec()
             }
             5 | 6 => {
                 if b.kind == 6 { let _ = r.string()? }

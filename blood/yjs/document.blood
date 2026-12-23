@@ -38,7 +38,7 @@ priv fn clock_for(vector: [Id], client: u64) -> u64 {
     0
 }
 
-priv fn YrsDocument.lookup(d: YrsDocument, id: Id) -> u64 {
+pub fn YrsDocument.lookup(d: YrsDocument, id: Id) -> u64 {
     if !id.present() { return 0 }
     let i = d.items.len()
     while i > 1 {
@@ -156,18 +156,19 @@ priv fn YrsDocument.drain(mut d: YrsDocument) fails { Error } {
     loop {
         let before = d.pending.blocks.len()
         let wait: Vec<Block> = []
-        for i in 0..before {
-            let b = d.pending.blocks[i]
+        d.pending.blocks.reverse()
+        for _ in 0..before {
+            let b = d.pending.blocks.pop() catch { NotFound { .. } => fail .Invalid }
             work += 1
             if work > 1_000_000 { fail .Limit }
             let clock = clock_for(d.vector, b.id.client)
             if b.end() <= clock { continue }
             if b.id.clock > clock || !d.ready(b.origin) || !d.ready(b.right) || !d.ready(b.parent) {
-                wait.push(b.clone())
+                wait.push(move b)
                 continue
             }
-            let part = if clock == b.id.clock { b.clone() } else { b.suffix(clock - b.id.clock)? }
-            d.integrate(move part)?
+            if clock == b.id.clock { d.integrate(move b)? }
+            else { d.integrate(b.suffix(clock - b.id.clock)?)? }
         }
         d.pending.blocks = move wait
         if d.pending.blocks.len() == before { break }
@@ -237,7 +238,7 @@ pub fn YrsDocument.encode_diff(d: YrsDocument, data: [u8]) -> Vec<u8> fails { Er
     d.encode(remote, false)?
 }
 
-priv fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {
+pub fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {
     for s in d.branches {
         if !s.keyed && s.name == field && s.parent == parent { return s.first }
     }
