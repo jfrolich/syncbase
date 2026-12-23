@@ -1,7 +1,7 @@
 /** Cases of live queries that `engine.ts` runs. */
 import { type Engine, frame, keyed, W } from "./shared";
 
-export { repeatedKey, repeatedResult, unknownInBatch };
+export { manyRemote, repeatedKey, repeatedResult, unknownInBatch };
 
 type Count = (name: string, n?: number) => void;
 const json = (x: unknown) => JSON.stringify(x);
@@ -69,5 +69,25 @@ function repeatedResult(engines: [Engine, Engine], count: Count) {
   if (update(x)?.results?.length) throw Error("a result with a NaN was sent again");
   x.drop();
   count("repeatedResult");
+}
+
+/** Answers of the server for many queries in one tab take time in proportion to their rows. */
+function manyRemote(engines: [Engine, Engine], count: Count) {
+  const [rust, blood] = engines.map((e) => {
+    const x = connected(e), empty = new W().u64(1).u8(0).u64(1).u64(1).u32(0).u32(0).done();
+    let ms = 0;
+    for (let id = 1; id <= 24; id++) {
+      subscribe(x, json({ subId: id, mode: "rows", spec: { model: "m" } }));
+      x.step(43, new W().u32(1).u32(id).done());
+      const ids = Array.from({ length: 500 }, (_, i) => `row-${id}-${i}`);
+      const answer = new W().u32(1).u32(id).str(json({ subId: id, ids })).bytes(frame(ids.map((k) => keyed("m", k, empty)))), from = performance.now();
+      if (typeof x.step(45, answer.done()) === "number") throw Error(`${e.name}: an answer was refused`);
+      ms += performance.now() - from;
+    }
+    x.drop();
+    return ms;
+  });
+  if (blood! > 200 + 8 * rust!) throw Error(`answers for many queries took ${Math.round(blood!)} ms, in Rust ${Math.round(rust!)} ms`);
+  count("manyRemote");
 }
 

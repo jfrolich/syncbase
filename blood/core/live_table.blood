@@ -67,9 +67,14 @@ priv fn recheck_members(mut t: Tab, s: Sub) {
 }
 priv fn prune_remote(mut t: Tab) {
     if t.remote_rows.is_empty() { return }
+    let named = std.BTreeSet.new<(LiveView,RowKey)>()
+    for s in t.subs {
+        if s.remote is .Answered(r) {
+            for id in r.ids { let _ = named.insert((s.which.clone(),RowKey { model: s.req.spec.model.clone(), id: id.clone() })) }
+        }
+    }
     for k in move t.remote_rows.keys_cloned() {
-        let keep = t.subs.any { s => s.which == k.0 && s.req.spec.model == k.1.model && s.remote is .Answered(r) && r.ids.contains(k.1.id) }
-        if !keep {
+        if !named.contains(k) {
             let _ = t.remote_rows.remove(k)
             if t.held.contains(k) { let _ = t.touched.insert(move k) }
         }

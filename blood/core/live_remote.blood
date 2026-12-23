@@ -21,8 +21,10 @@ priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move res
         result.sub_id = sub
         if move rows is .Some(items) {
             if !(s.remote is .Local | .LocalFirst) && !(s.which == .Optimistic && e.has_pending_on_model(s.req.spec.model)) {
+                let ids = std.BTreeSet.new<str>()
+                for id in result.ids { let _ = ids.insert(id.clone()) }
                 for pair in move items {
-                    if pair.0.model == s.req.spec.model && result.ids.contains(pair.0.id) {
+                    if pair.0.model == s.req.spec.model && ids.contains(pair.0.id) {
                         t.remote_rows.insert((s.which.clone(),move pair.0),move pair.1)
                     }
                 }
