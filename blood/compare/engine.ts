@@ -1,5 +1,8 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 */
 import { arg, Engine, frame as rowsFrame, keyed, rng, type Rng, row, same, W } from "./shared";
+import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
+import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
+import type { RowState } from "../../packages/client/src/types";
 
 const rust = new Engine("Rust", arg("rust")), blood = new Engine("Blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
@@ -59,8 +62,10 @@ function history(seed: number, r: Rng) {
   const opened = engines.map((e) => { e.objects.clear(); return e.instance()!; });
   const ids = ["a", "b", "c", "😀"], draft = "draft";
   let head = 0, step = 0;
+  const failures = rng(seed^0x5ab313);
   function run(name: string, code: number, input = new W(), fault = -1) {
     const label = `seed ${seed} step ${++step} ${name}`;
+    if (fault<0 && failures.int(8)===0) fault=1+failures.int(4);
     const writes: string[][] = [[],[]];
     const answer = opened.map((instance, i) => {
       const e = engines[i]!;
@@ -95,6 +100,12 @@ function history(seed: number, r: Rng) {
   const key = () => new W().str("m").str(r.pick(ids));
   const local = (id: string) => run("local",1,new W().str(id).str(JSON.stringify(mutation(r,r.pick(ids)))));
   const hydrate = () => rowsFrame(ids.map(id=>keyed("m",id,row(r))));
+  if (seed%7===0) {
+    run("emptyName",5,new W().str("").u8(0));
+    run("missingDraft",7,new W().str(draft));
+    run("brokenImport",23,new W().bytes(Uint8Array.of(1,2,3)).str("bad"));
+    run("brokenFrame",3,new W().bytes(Uint8Array.of(1,0,0,0)).u64(42));
+  }
   run("replica",9,new W().u8(seed%2));
   run("commit",4,new W().str("commit").str(JSON.stringify(put)));
   local("ack"); local("rejected"); local("keep");
@@ -163,6 +174,130 @@ function history(seed: number, r: Rng) {
   }
 }
 
+function liveHistory(seed: number, r: Rng) {
+  const pair = [rust,blood].map(e=>{ e.objects.clear(); return e.instance()!; });
+  const ids = ["a","b","😀","İ"];
+  const req = (subId: number, mode: string, spec: object = {}, extra: object = {}) =>
+    ({subId,mode,spec:{model:"m",...spec},confirmed:false,overlay:undefined as string|undefined,...extra});
+  const tabs = [1,2,3].map(id=>({id, held:new Map<string,RowState>(), results:new Map<number,LiveResult>(),
+    requests:new Map<number,ReturnType<typeof req>>() }));
+  const tab = (n:number)=>new W().u32(n);
+  let step=0;
+  function run(name:string, code:number, data:W, changed=false) {
+    const label = `seed ${seed} live ${++step} ${name}`;
+    const bytes = data.done();
+    const [a,b] = pair.map(x=>x.step(code,bytes));
+    same(label,a,b);
+    if (!(a instanceof Uint8Array)) throw Error(`${label} rejected`);
+    if (changed) same(`${label} state`,pair[0]!.step(0),pair[1]!.step(0));
+    count(name);
+    return a;
+  }
+  function subscribe(n:number,q:ReturnType<typeof req>) {
+    run(`subscribe:${q.mode}`,32,tab(n).str(JSON.stringify(q)));
+    tabs[n-1]!.requests.set(q.subId,q);
+  }
+  function drain(check=true) {
+    for (const t of tabs) {
+      for (let part=0;;part++) {
+        if (part>30) throw Error(`seed ${seed} no progress`);
+        const answer = run("take",34,tab(t.id).u32(r.int(3)));
+        if (answer.length>1) {
+          const frame = decodeUpdateFrame<LiveUpdateHeader>(answer.subarray(1)), h=frame.header;
+          count("updates");
+          if (answer[0]) count("split");
+          for (const x of h.results??[]) t.results.set(x.subId,x);
+          for (const x of h.removed??[]) { t.held.delete(`${x.view}/${x.id}`); count("removed"); }
+          let i=0;
+          for (const range of h.rowViews??[]) for (let j=0;j<range.count;j++) {
+            const {key,row} = frame.rowAt(i++), k=`${range.view}/${key.id}`;
+            const d = h.crdtDeltas?.find(x=>x.view===range.view && x.id===key.id);
+            if (d) count("crdtDelta");
+            t.held.set(k,d ? applyCrdtDelta(t.held.get(k)!,row,d.fields) : row);
+          }
+          same(`seed ${seed} view ranges`,i,frame.rowCount);
+        }
+        if (!answer[0]) break;
+      }
+      if (!check) continue;
+      for (const q of t.requests.values()) {
+        const fresh = decodeUpdateFrame<LiveUpdateHeader>(run("fresh",35,tab(t.id).str(JSON.stringify(q))));
+        const label = `seed ${seed} step ${step} tab ${t.id} sub ${q.subId}`;
+        same(`${label} membership`,JSON.stringify(fresh.header.results![0]),JSON.stringify(t.results.get(q.subId)));
+        if (q.mode!=="rows" && q.mode!=="get") continue;
+        for (let i=0;i<fresh.rowCount;i++) {
+          const {key,row}=fresh.rowAt(i), view=q.overlay??(q.confirmed?"__confirmed":undefined);
+          const held=t.held.get(`${view}/${key.id}`);
+          same(`${label} held ${key.id}`,encodeRow(row),held && encodeRow(held));
+          count("held");
+        }
+      }
+    }
+  }
+  for (const t of tabs) run("connect",30,tab(t.id));
+  run("bound",42,tab(1).u32(1+r.int(3)).u32(1+r.int(2)));
+  run("liveFork",49,tab(1).str("draft"),true);
+  subscribe(1,req(1,"get",{},{ids}));
+  subscribe(2,req(2,"get",{},{ids:[r.pick(ids)],confirmed:true}));
+  subscribe(3,req(3,"get",{},{ids,overlay:"draft"}));
+  const put = (id:string,v="word")=>({op:"put",model:"m",id,fields:{title:{t:"String",v}}});
+  let head=0;
+  function batch(ops:object[], settle=false) {
+    const events=ops.map(op=>({seq:++head,op,clientEventId:settle?"ack":null}));
+    const rejected=settle?[{clientEventId:"reject",reason:"denied"}]:[];
+    run("liveServer",37,tab(1).str(JSON.stringify({events,headSeq:head,rejected})),true);
+  }
+  const write=(seq:number,cid:string,op:object,overlay="")=>run("mutate",36,tab(1).u64(seq).str(cid).str(overlay).str(JSON.stringify(op)),true);
+  batch(ids.map(id=>put(id,r.pick(["word","İ","😀"])))); drain();
+  subscribe(1,req(4,"rows",{sort:[{field:"title"}],limit:1+r.int(3),includeTotal:true}));
+  subscribe(2,req(5,"ids",{filter:{type:"eq",field:"title",value:{t:"String",v:"word"}}},{confirmed:true}));
+  subscribe(2,req(6,"count",{},{syncFilter:{syncGroups:["g"],subscriptions:[]}}));
+  subscribe(3,req(7,"aggregate",{aggregate:{measures:[{name:"n",kind:"countAll"}]}}));
+  drain();
+  // As in a client-side join, hydrate the second subscription from the
+  // IDs delivered by the first; two subscriptions can hold the same rows.
+  const joined = tabs[1]!.results.get(5)!.ids??[];
+  subscribe(2,req(8,"get",{},{ids:joined}));
+  count("join",joined.length);
+  if (seed%4===0) {
+    run("liveFlush",16,new W().u8(0),true);
+    for (let i=0;run("liveStep",52,tab(1).u64(r.int(4)+1),true)[0]===1;i++) {
+      if (i>50) throw Error(`seed ${seed} live flush stalled`);
+    }
+  }
+  write(1,"ack",put(r.pick(ids),"edit")); write(2,"reject",put("b","new")); write(3,"ack",put("a"));
+  write(4,"idea",put("a","draft"),"draft"); drain();
+  write(5,"bad",{model:"m",id:"a",op:"command",name:"missing",payload:{t:"Null"}});
+  write(6,"lost",put("a"),"missing");
+  batch([put("a","confirmed")],true);
+  run("read",40,tab(2).u32(seed).str("m").str(r.pick(ids)));
+  run("release",41,tab(1).str("m").str("a")); tabs[0]!.held.delete("undefined/a");
+  drain();
+  for (let i=0;i<2;i++) { batch([{op:"crdtUpdate",model:"m",id:"a",field:"body",update:[i,r.int(256)]}]); drain(); }
+  subscribe(2,req(9,"rows",{},{confirmed:true}));
+  run("holdRows",43,tab(2).u32(9));
+  run("remoteRows",45,tab(2).u32(9).str(JSON.stringify({subId:9,ids:["remote"]}))
+    .bytes(rowsFrame([keyed("m","remote",row(r)),keyed("other","remote",row(r))])));
+  drain(false);
+  run("unsubscribeRemote",33,tab(2).u32(9)); tabs[1]!.requests.delete(9);
+  run("hold",43,tab(2).u32(5));
+  run("remote",45,tab(2).u32(5).str(JSON.stringify({subId:5,ids:["x"]})).bytes(rowsFrame([])));
+  run("window",44,tab(2).u32(6).str(JSON.stringify({subId:6,count:seed})));
+  run("windowRows",44,tab(1).u32(4).str(JSON.stringify({subId:4,total:9,hasNext:true})));
+  drain(false);
+  write(7,"pending",put("new")); drain(false);
+  for (const [n,id] of [[2,5],[2,6],[1,4]] as const) run("goLocal",46,tab(n).u32(id));
+  run("first",47,tab(1).u32(4));
+  run("unsubscribe",33,tab(3).u32(3)); tabs[2]!.requests.delete(3);
+  run(seed%2?"liveDiscard":"livePromote",seed%2?50:51,tab(3).str("draft"),true);
+  run("liveEvict",39,tab(1).str("m").str(r.pick(ids)),true);
+  run("liveHydrate",38,tab(2).bytes(rowsFrame([keyed("m","x",row(r))])),true);
+  run("invalidate",48,tab(1)); drain();
+  run("liveStats",53,tab(1));
+  for (const t of tabs) run("disconnect",31,tab(t.id));
+  for (const x of pair) x.drop();
+}
+
 const start = Number(arg("start", "1"));
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
@@ -198,13 +333,14 @@ for (let seed = start; seed < start + seeds; seed++) {
   check(seed,"staging",3,stages.done());
   check(seed,"overlays",2,overlay(r));
   history(seed,r);
+  liveHistory(seed,r);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 
 // Same source rows, schema, 5k chunks and eviction strides as bench:engine.
 // Only the trial ABI differs: the batch endpoint takes tagged serde values.
 if (process.argv.includes("--bench")) {
-  const { generateValues, idOf, MODEL, schema, snapshotRows } = await import("../../benchmarks/engine/src/data");
+  const { generateValues, idOf, MODEL, schema, snapshotRows, STATUSES } = await import("../../benchmarks/engine/src/data");
   const { encodeRows } = await import("../../packages/client/src/row-codec");
   const rows = Number(arg("rows", "50000")), values = generateValues(rows);
   const issue = schema.models[MODEL]!;
@@ -231,6 +367,12 @@ if (process.argv.includes("--bench")) {
     for (let i=0; i<Math.floor(rows/10); i++) w.str(MODEL).str(idOf(i*10+offset));
     return w.done();
   });
+  const patch = (i:number,id:string)=>({op:"patch",model:MODEL,id,fields:{status:{t:"String",v:STATUSES[(i+1)%5]}}});
+  const patches = Array.from({length:2000},(_,i)=>new W().str(`c${i}`).str(JSON.stringify(patch(i,idOf(i*31%rows)))).done());
+  const watch = Array.from({length:50},(_,i)=>idOf((i*10+2)%rows));
+  const updates = Array.from({length:1000},(_,i)=>new W().u32(1).str(JSON.stringify({
+    events:[{seq:rows+i+1,clientEventId:null,op:patch(i,watch[i%watch.length]!)}],rejected:[],headSeq:rows+i+1,
+  })).done());
   for (const load of ["hydrate", "batch"]) {
     const inputs = Array.from({length: Math.ceil(rows/5000)}, (_,i)=>chunk(load,i*5000,Math.min(rows,(i+1)*5000)));
     function measure(name: string, path: string) {
@@ -248,17 +390,38 @@ if (process.argv.includes("--bench")) {
       }
       const loadMs = time(()=>{ for (const input of inputs) step(load==="hydrate" ? 3 : 2,input); });
       const memoryMiB = (engine.memory-memory)/1048576;
+      for (const input of patches.slice(0,20)) step(1,input);
+      const patchUs = patches.map(input=>1000*time(()=>step(1,input))).sort((a,b)=>a-b)[1000]!;
       const evictMs = time(()=>step(27,evictions[0]));
       const flushMs = time(()=>step(11));
-      instance.drop();
-      const reopenMs = time(()=>{ instance=engine.instance(descriptor)!; });
+      // Opening an already flushed image lasts ~2ms, so use the median of
+      // independent handles (no engine or cache survives a drop).
+      const reopenMs = Array.from({length:11},()=>{
+        instance.drop();
+        return time(()=>{ instance=engine.instance(descriptor)!; });
+      }).sort((a,b)=>a-b)[5]!;
       const flushedEvictMs = time(()=>step(27,evictions[1]));
+      step(30,new W().u32(1).done());
+      step(32,new W().u32(1).str(JSON.stringify({subId:1,mode:"get",spec:{model:MODEL},ids:watch})).done());
+      const take = new W().u32(1).u32(0).done();
+      step(34,take);
+      const liveMs = time(()=>{ for (const input of updates) { step(37,input); step(34,take); } });
       instance.drop();
-      return { loadMs, memoryMiB, evictMs, flushMs, reopenMs, flushedEvictMs };
+      return { loadMs, memoryMiB, patchUs, evictMs, flushMs, reopenMs, flushedEvictMs, liveMs };
     }
-    const a = measure("Rust",arg("rust")), b = measure("Blood",arg("blood"));
-    for (const metric of Object.keys(a) as (keyof typeof a)[]) {
-      console.log(`${rows} ${load} ${metric} Rust ${a[metric].toFixed(2)} Blood ${b[metric].toFixed(2)} ${(b[metric]/a[metric]).toFixed(2)}x`);
+    // Alternate the first runner to spread load from other work on the orb.
+    type Trial = ReturnType<typeof measure>;
+    const trials: Record<string,Trial[]> = {Rust:[],Blood:[]};
+    for (let i=0;i<3;i++) {
+      for (const name of i%2 ? ["Blood","Rust"] : ["Rust","Blood"]) {
+        trials[name]!.push(measure(name,arg(name.toLowerCase())));
+        Bun.gc(true);
+      }
+    }
+    for (const metric of Object.keys(trials.Rust![0]!) as (keyof Trial)[]) {
+      const median = (runs:Trial[])=>runs.map(t=>t[metric]).sort((a,b)=>a-b)[1]!;
+      const a = median(trials.Rust!), b = median(trials.Blood!);
+      console.log(`${rows} ${load} ${metric} Rust ${a.toFixed(2)} Blood ${b.toFixed(2)} ${(b/a).toFixed(2)}x (median of 3)`);
     }
   }
 }

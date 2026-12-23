@@ -18,7 +18,12 @@ pub fn SubscribeRequest.view(r: SubscribeRequest) -> LiveView {
 pub struct SubResult {
     sub_id: u32, ids: Vec<str> = [], total: Option<u64> = .None, has_next: bool = false,
     next_cursor: Option<QueryCursor> = .None, scores: Option<Vec<Option<f64>>> = .None,
-    count: Option<u64> = .None, aggregate: Option<str> = .None, error: Option<str> = .None
+    count: Option<u64> = .None, aggregate: Option<AggregateResult> = .None, error: Option<str> = .None
+}
+priv fn live_aggregate(a: AggregateResult, mut w: std.json.Writer) {
+    w.begin_object(); w.key("groups"); w.begin_array()
+    for g in a.groups { w.begin_object(); put_field(mut w,"columns",g.columns); w.end_object() }
+    w.end_array(); w.field_u64("totalGroups",a.total_groups); put_field(mut w,"hasNext",a.has_next); w.end_object()
 }
 pub struct LiveReject { local_seq: u64, client_event_id: str, error: str }
 pub struct RowViewRange { view: Option<str> = .None, count: u32 }
@@ -83,7 +88,7 @@ priv fn write_result(x: SubResult, mut w: std.json.Writer) fails { std.json.Bad 
         w.end_array()
     }
     if x.count.is_some() { put_field(mut w,"count",x.count) }
-    if x.aggregate is .Some(json) { w.field_raw("aggregate",json)? }
+    if x.aggregate is .Some(a) { w.key("aggregate"); live_aggregate(a,mut w) }
     if x.error.is_some() { put_field(mut w,"error",x.error) }
     w.end_object()
 }

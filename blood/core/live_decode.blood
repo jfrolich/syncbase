@@ -1,5 +1,24 @@
 namespace syncbase.core
 
+pub fn SubscribeRequest.from_json(data: [u8]) -> SubscribeRequest fails { Error } {
+    let j = Json.parse(data)?
+    let mode: SubMode = match j.string_field("mode")? {
+        "get" => .Get, "rows" => .Rows, "ids" => .Ids, "count" => .Count, "aggregate" => .Aggregate, _ => fail .Corrupt
+    }
+    let req = SubscribeRequest { sub_id: j.member("subId")?.word()?, mode,
+        spec: QuerySpec.from_json(j.member("spec")?.encode())?, overlay: optional_string(j.member("overlay")?)? }
+    if !(j.member("confirmed")? is .Missing) { req.confirmed = j.boolean("confirmed")? }
+    if !(j.member("ids")? is .Missing) { req.ids = j.member("ids")?.strings()? }
+    let f = j.member("syncFilter")?
+    if !f.is_absent() {
+        let groups = f.member("syncGroups")?.strings()?
+        let hashes = [h.word()? for h in f.member("subscriptions")?.array()?]
+        groups.sort(); groups.dedup(); hashes.sort(); hashes.dedup()
+        req.sync_filter = .Some(SyncFilter { sync_groups: move groups, subscriptions: move hashes })
+    }
+    req
+}
+pub fn SubResult.from_json(data: [u8]) -> SubResult fails { Error } { live_result(Json.parse(data)?)? }
 priv fn live_count(j: Json) -> u64 fails { Error } { j.word()?.to_u64() }
 priv fn live_result(j: Json) -> SubResult fails { Error } {
     let s = SubResult { sub_id: j.member("subId")?.word()? }
@@ -24,10 +43,14 @@ priv fn live_result(j: Json) -> SubResult fails { Error } {
     if !count.is_absent() { s.count = .Some(count.unsigned()?) }
     let agg = j.member("aggregate")?
     if !agg.is_absent() {
-        let _ = agg.member("groups")?.array()?
-        let _ = live_count(agg.member("totalGroups")?)?
-        let _ = agg.boolean("hasNext")?
-        s.aggregate = .Some(agg.encode())
+        let groups: Vec<AggregateRow> = []
+        for g in agg.member("groups")?.array()? {
+            let .Object(columns) = g.member("columns")? else { fail .Corrupt }
+            let row = AggregateRow {}
+            for pair in columns { row.columns.insert(pair.0.clone(),pair.1.tagged_value()?) }
+            groups.push(move row)
+        }
+        s.aggregate = .Some(AggregateResult { groups, total_groups: live_count(agg.member("totalGroups")?)?, has_next: agg.boolean("hasNext")? })
     }
     s.error = optional_string(j.member("error")?)?
     s
