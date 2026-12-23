@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build `syncbase-ffi` as a shared library and run the Kotlin JVM test suite
-# linked against it via JNA.
+# linked against it via JNA, with real servers for its end-to-end tests.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,4 +16,4 @@ if [[ ! -f "$LIB_DIR/libsyncbase_ffi.so" && ! -f "$LIB_DIR/libsyncbase_ffi.dylib
 fi
 
 export SYNCBASE_FFI_LIB_DIR="$LIB_DIR"
-gradle -p "$ROOT/packages/kotlin" test --info
+bun "$ROOT/scripts/native-test-server.ts" gradle -p "$ROOT/packages/kotlin" test --info

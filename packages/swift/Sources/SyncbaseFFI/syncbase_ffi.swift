@@ -846,7 +846,20 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      */
     func listOverlays() throws  -> [String]
     
+    /**
+     * The next message of unconfirmed writes after the one numbered `after` (0: from the first):
+     * `{mutations, rows, through}`. `mutations` go to the server as they are, `rows` are the rows
+     * of partial models they change, which the client must follow before it sends them, and
+     * `through` is the `after` of the next call.
+     */
+    func nextWrites(after: UInt64) throws  -> String
+    
     func partitionSeqs() throws  -> String
+    
+    /**
+     * How many local writes the server has not settled.
+     */
+    func pendingCount() throws  -> UInt64
     
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
@@ -1225,9 +1238,33 @@ open func listOverlays()throws  -> [String] {
 })
 }
     
+    /**
+     * The next message of unconfirmed writes after the one numbered `after` (0: from the first):
+     * `{mutations, rows, through}`. `mutations` go to the server as they are, `rows` are the rows
+     * of partial models they change, which the client must follow before it sends them, and
+     * `through` is the `after` of the next call.
+     */
+open func nextWrites(after: UInt64)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(after),$0
+    )
+})
+}
+    
 open func partitionSeqs()throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * How many local writes the server has not settled.
+     */
+open func pendingCount()throws  -> UInt64 {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2520,7 +2557,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes() != 20654) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs() != 2839) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_count() != 59614) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json() != 33901) {

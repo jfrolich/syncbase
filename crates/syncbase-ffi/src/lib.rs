@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
-    CommandOpIR, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
-    LocalWrite, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
+    schema::LoadStrategy, CommandOpIR, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
+    LocalWrite, MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
     SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
 
@@ -221,6 +221,19 @@ type Engine = SyncbaseEngine<AnyObjectStore, AnyWalStore>;
 #[derive(uniffi::Object)]
 pub struct SyncbaseNativeEngine {
     inner: Mutex<Engine>,
+}
+
+/// A server refuses the writes of a message after this many.
+const MAX_MESSAGE_WRITES: usize = 500;
+
+/// The rows `op` names.
+fn follow_rows(op: &MutationOp, out: &mut BTreeSet<RowKey>) {
+    match op {
+        MutationOp::Batch { ops, .. } => ops.iter().for_each(|op| follow_rows(op, out)),
+        _ => {
+            out.insert(op.row_key());
+        }
+    }
 }
 
 impl SyncbaseNativeEngine {
@@ -551,6 +564,34 @@ impl SyncbaseNativeEngine {
     /// Unconfirmed local mutations as `PendingMutation[]`.
     pub fn pending_mutations_json(&self) -> FfiResult<String> {
         to_json(self.lock()?.pending_mutations())
+    }
+
+    /// How many local writes the server has not settled.
+    pub fn pending_count(&self) -> FfiResult<u64> {
+        Ok(self.lock()?.pending_mutations().len() as u64)
+    }
+
+    /// The next message of unconfirmed writes after the one numbered `after` (0: from the first):
+    /// `{mutations, rows, through}`. `mutations` go to the server as they are, `rows` are the rows
+    /// of partial models they change, which the client must follow before it sends them, and
+    /// `through` is the `after` of the next call.
+    pub fn next_writes(&self, after: u64) -> FfiResult<String> {
+        let engine = self.lock()?;
+        let pending = engine.pending_mutations();
+        let start = pending.partition_point(|p| p.local_seq <= after);
+        let part = &pending[start..pending.len().min(start + MAX_MESSAGE_WRITES)];
+        let mut rows = BTreeSet::new();
+        for p in part {
+            follow_rows(&p.op, &mut rows);
+            rows.extend(p.rows.iter().cloned());
+        }
+        let models = &engine.schema().models;
+        rows.retain(|key| models.get(&key.model).is_some_and(|m| m.load_strategy == LoadStrategy::Partial));
+        to_json(&serde_json::json!({
+            "mutations": client_json::mutations_from_engine(&serde_json::to_value(part)?)?,
+            "rows": rows,
+            "through": part.last().map_or(after, |p| p.local_seq),
+        }))
     }
 
     /// Flush the confirmed memtable to an L0 segment. Returns `SegmentMeta`.

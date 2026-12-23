@@ -555,7 +555,7 @@ final class SyncbaseTests: XCTestCase {
         try await bootstrap([], 3)
         XCTAssertNil(client.row("CanvasNode", rid("moved")))
         XCTAssertNil(client.row("CanvasNode", rid("absent")))
-        XCTAssertEqual(try client.pendingMutations().map { $0["clientEventId"] as? String }, edits)
+        XCTAssertEqual((try client.nextWrites(after: 0)["mutations"] as? [[String: Any]])?.compactMap { $0["clientEventId"] as? String }, edits)
         try client.applyBatch(["headSeq": 3, "events": [], "ackedClientEventIds": [edits[1]],
             "rejected": [["clientEventId": edits[0], "reason": "forbidden"]]])
         XCTAssertEqual(client.pendingCount, 0)
@@ -588,7 +588,7 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertThrowsError(try client.delete("CanvasNode", id: rid("far2"))) { error in
             XCTAssertTrue(String(describing: error).contains("partition_required"))
         }
-        let sent = try client.pendingMutations().map { ($0["op"] as? [String: Any])?["partition"] as? String }
+        let sent = (try client.nextWrites(after: 0)["mutations"] as? [[String: Any]])?.compactMap { ($0["op"] as? [String: Any])?["partition"] as? String }
         XCTAssertEqual(sent, ["A", "A", "B", "C"])
     }
 

@@ -171,6 +171,8 @@ protocol LiveQueryRefreshing: AnyObject {
     var model: String { get }
     /// `loaded`: the replica gained rows the server already had (a load), not writes.
     func refresh(loaded: Bool)
+    /// Ask the server again; what is shown stays until it answers.
+    func askAgain()
 }
 
 /// The result of a query, kept current as synced data changes: what
@@ -229,6 +231,16 @@ public final class SyncbaseLiveQuery<Element: SyncbaseRowDecodable>: LiveQueryRe
             cursor = nil
             refresh(loaded: true)
         }
+        ask(grown: grown)
+    }
+
+    func askAgain() {
+        generation += 1
+        cursor = nil
+        ask(grown: nil)
+    }
+
+    private func ask(grown: SyncbaseQuery?) {
         guard let client, client.needsServer(query) else { return }
         let gen = generation
         let q = grown ?? query

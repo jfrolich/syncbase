@@ -1375,6 +1375,44 @@ fn commands_without_a_handler_queue_and_handler_errors_reject() {
     assert_eq!(sheet_row(&plain, "r1")["fields"]["q1"], json!(100));
 }
 
+#[test]
+fn next_writes_names_the_rows_to_follow_and_takes_500_writes_at_a_time() {
+    let lock = include_str!("../../../examples/spreadsheet/syncbase.lock.json");
+    let mut schema: Json = serde_json::from_str(&schema_json_from_lockfile(lock.into()).unwrap()).unwrap();
+    schema["models"]["BudgetRow"]["loadStrategy"] = json!("partial");
+    schema["models"]["Workbook"]["loadStrategy"] = json!("instant");
+    let e = SyncbaseNativeEngine::open_with_commands(schema.to_string(), None, None, vec!["adjustQuarter".into()], Some(Arc::new(AdjustQuarter))).unwrap();
+    hydrate_line(&e, 100.0, "flagged");
+    let next = |after: u64| -> Json { serde_json::from_str(&e.next_writes(after).unwrap()).unwrap() };
+    assert_eq!(next(0), json!({ "mutations": [], "rows": [], "through": 0 }));
+
+    let row = |id: &str| json!({ "model": "BudgetRow", "id": rid(id) });
+    let patch = |model: &str, id: &str| json!({ "op": "patch", "model": model, "id": rid(id), "fields": {} });
+    let op = json!({ "op": "batch", "model": "BudgetRow", "id": rid("r1"), "ops": [
+        command("adjustQuarter", json!({ "quarter": "q1", "delta": 1, "row": rid("r2") })),
+        patch("BudgetRow", "r3"),
+        patch("Workbook", "w1"),
+    ] });
+    local(&e, "me:0", op);
+    let first = next(0);
+    assert_eq!(first["mutations"].as_array().unwrap().len(), 1);
+    assert_eq!(first["mutations"][0]["op"]["ops"][0]["op"], json!("command"));
+    let mut want = [row("r1"), row("r2"), row("r3")];
+    want.sort_by_key(|r| r["id"].to_string());
+    assert_eq!(first["rows"], json!(want));
+
+    for i in 1..=600 {
+        local(&e, &format!("me:{i}"), patch("BudgetRow", "r1"));
+    }
+    assert_eq!(e.pending_count().unwrap(), 601);
+    let ids = |page: &Json| -> Vec<String> { page["mutations"].as_array().unwrap().iter().map(|m| m["clientEventId"].as_str().unwrap().into()).collect() };
+    let (a, b) = (next(0), next(next(0)["through"].as_u64().unwrap()));
+    let all: Vec<String> = (0..=600).map(|i| format!("me:{i}")).collect();
+    assert_eq!((ids(&a), ids(&b)), (all[..500].to_vec(), all[500..].to_vec()));
+    assert_eq!(b["rows"], json!([row("r1")]));
+    assert_eq!(next(b["through"].as_u64().unwrap())["mutations"], json!([]));
+}
+
 /// A handler that (wrongly) calls the engine gets an error instead of deadlocking on its lock.
 struct Reentrant(std::sync::OnceLock<Arc<SyncbaseNativeEngine>>, std::sync::Mutex<Option<bool>>);
 

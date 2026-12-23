@@ -284,10 +284,15 @@ public final class SyncbaseClient {
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private var isDisposed = false
     @ObservationIgnored private var tail: Task<Void, Never> = Task {}
-    @ObservationIgnored private var sentOnSocket: Set<String> = []
+    /// The last pending write this connection carried: the ones after it are to be sent.
+    @ObservationIgnored private var sentThrough: UInt64 = 0
+    /// The one `sendPending` that runs.
+    @ObservationIgnored private var sending: Task<Void, Never>?
     @ObservationIgnored private var subAcks: [Int: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var nextAckId = 1
     @ObservationIgnored private var slices: Set<SyncbaseSlice> = []
+    /// The rows of partial models that this client's writes changed (by `id`).
+    @ObservationIgnored private var written: Set<SyncbaseSlice> = []
     @ObservationIgnored private var windows: Set<UInt32> = []
     @ObservationIgnored private var awarenessLocal: [String: Data] = [:]
     @ObservationIgnored private var awarenessWatched: Set<String> = []
@@ -325,7 +330,7 @@ public final class SyncbaseClient {
         try engine.setSchemaVersion(version: config.schemaVersion)
         headSeq = engine.headSeq()
         partitionSeqs = try parseJSON(engine.partitionSeqs()) as? [String: UInt64] ?? [:]
-        pendingCount = (try? pendingMutations().count) ?? 0
+        pendingCount = Int(try engine.pendingCount())
     }
 
     // MARK: - Connection
@@ -421,8 +426,10 @@ public final class SyncbaseClient {
     // MARK: - Ingest
 
     /// Rows a response carries (`rows: [{key, row}]`), hydrated off the main thread.
+    /// `setHead`: they replace the replica, and `more` bodies join it before anything redraws.
     /// Returns the models that changed and the response's `headSeq`.
-    func hydrate(body: Data, rowsKey: String = "rows", setHead: Bool) async throws -> (Set<String>, UInt64?) {
+    @discardableResult
+    func hydrate(body: Data, rowsKey: String = "rows", setHead: Bool, more: [Data] = []) async throws -> (Set<String>, UInt64?) {
         let box = engineBox
         let (models, head) = try await Task.detached { () throws -> (Set<String>, UInt64?) in
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
@@ -432,7 +439,13 @@ public final class SyncbaseClient {
             let affected = setHead
                 ? try box.engine.replaceReplica(rowsJson: engineRows, headSeq: head ?? 0, partitionsJson: jsonString(obj["partitionSeqs"] ?? [:]))
                 : try box.engine.hydrateRows(rowsJson: engineRows, headSeq: nil)
-            return (Self.affectedModels(affected), head)
+            var models = Self.affectedModels(affected)
+            for body in more {
+                let rows = (try JSONSerialization.jsonObject(with: body) as? [String: Any])?["rows"] ?? []
+                models.formUnion(Self.affectedModels(try box.engine.hydrateRows(
+                    rowsJson: try engineRowsFromServer(rowsJson: try jsonString(rows)), headSeq: nil)))
+            }
+            return (models, head)
         }.value
         changed(models, loaded: true)
         return (models, head)
@@ -448,7 +461,7 @@ public final class SyncbaseClient {
     private func changed(_ models: Set<String>, loaded: Bool = false) {
         headSeq = engine.headSeq()
         partitionSeqs = (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
-        pendingCount = (try? pendingMutations().count) ?? pendingCount
+        pendingCount = (try? Int(engine.pendingCount())) ?? pendingCount
         revision &+= 1
         let dropped = (try? parseJSON(engine.takeDroppedWrites()) as? [[String: Any]]) ?? []
         for case let cid as String in dropped.map({ $0["clientEventId"] }) {
@@ -477,12 +490,17 @@ public final class SyncbaseClient {
         deadline?.pause()
         defer { deadline?.resume() }
         let body = try await fetch("sync/bootstrap", query: [groupsParam], idleTimeout: 10)
-        // Bootstrap carries instant models only. Fetch subscribed slices before
-        // replacing the replica so a failed read leaves the old cursor intact.
-        var partials: [Data] = []
-        for slice in slices { partials.append(try await fetchSlice(slice)) }
-        _ = try await hydrate(body: body, setHead: true)
-        for partial in partials { _ = try await hydrate(body: partial, setHead: false) }
+        // Bootstrap carries instant models only. Fetch the rows of partial ones held here
+        // before replacing the replica so a failed read leaves the old cursor intact.
+        var held = slices.union(written)
+        for model in partialModels {
+            for row in try runLocal(SyncbaseQuery(model)).rows where !slices.contains(where: {
+                $0.model == model && row[$0.field].flatMap(indexKey) == $0.value
+            }) { held.insert(SyncbaseSlice(model: model, field: "id", value: row.id)) }
+        }
+        try await hydrate(body: body, setHead: true, more: try await fetchSlices(Array(held)))
+        // The server's pages and totals may have changed meanwhile.
+        for live in liveQueries { live.query?.askAgain() }
     }
 
     /// A page is small: it gets 10 seconds in all, so a stalled one cannot hold up later sync work.
@@ -542,7 +560,6 @@ public final class SyncbaseClient {
         for r in batch["rejected"] as? [[String: Any]] ?? [] {
             if let cid = r["clientEventId"] as? String {
                 rejections.append(SyncbaseRejection(clientEventId: cid, reason: r["reason"] as? String ?? ""))
-                sentOnSocket.remove(cid)
             }
         }
         changed(models)
@@ -571,7 +588,7 @@ public final class SyncbaseClient {
 
     func openSocket(_ task: any SyncSocket, deadline: Duration = .seconds(10)) async throws {
         socket = task
-        sentOnSocket = []
+        sentThrough = 0
         let work = Task { try await self.repairAndDrain(task) }
         handshake = work
         let timeout = Deadline(after: deadline) { [self] in
@@ -779,11 +796,11 @@ public final class SyncbaseClient {
 
     // MARK: - Subscriptions & partial loading
 
-    /// Instant models (held whole), loaded slices and query windows: the server
+    /// Instant models (held whole), loaded slices, rows written here and query windows: the server
     /// sends this client the events of these and filters out the rest.
     private func subscriptions() -> [UInt32] {
         var set = Set(instantModels.map { subscriptionHash(model: $0, indexName: "*", keyValue: "") })
-        set.formUnion(slices.map(\.subscription))
+        set.formUnion(slices.union(written).map(\.subscription))
         set.formUnion(windows)
         return set.sorted()
     }
@@ -799,16 +816,22 @@ public final class SyncbaseClient {
         }
     }
 
-    private func fetchSlice(_ slice: SyncbaseSlice) async throws -> Data {
-        try await fetch("sync/partial", query: [
-            URLQueryItem(name: "model", value: slice.model),
-            URLQueryItem(name: "index", value: slice.field),
-            URLQueryItem(name: "value", value: slice.value),
-            groupsParam,
-        ], idleTimeout: 10)
+    /// The rows of each slice, as `hydrate` takes them.
+    private func fetchSlices(_ slices: [SyncbaseSlice]) async throws -> [Data] {
+        var results: [Data] = []
+        for start in stride(from: 0, to: slices.count, by: 100) {
+            let requests = slices[start ..< min(start + 100, slices.count)].map {
+                ["model": $0.model, "indexName": $0.field, "keyValue": $0.value, "syncGroups": config.syncGroups] as [String: Any]
+            }
+            let body = try await fetch("sync/partial-batch", body: Data(try jsonString(["requests": requests]).utf8), idleTimeout: 10)
+            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            guard let part = obj?["results"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
+            for result in part { results.append(try JSONSerialization.data(withJSONObject: result)) }
+        }
+        return results
     }
 
-    /// Load a partial model's slice (`/sync/partial`): every row of `model`
+    /// Load a partial model's slice (`/sync/partial-batch`): every row of `model`
     /// whose indexed `field` is `value`, kept current from then on.
     public func loadSlice(_ slice: SyncbaseSlice) async throws {
         guard !slices.contains(slice) else { return }
@@ -816,8 +839,9 @@ public final class SyncbaseClient {
         // Subscribed first: an event committed after the rows were read arrives live.
         await syncSubscriptions()
         do {
-            let body = try await fetchSlice(slice)
-            _ = try await serial { [self] in try await hydrate(body: body, setHead: false) }
+            for body in try await fetchSlices([slice]) {
+                _ = try await serial { [self] in try await hydrate(body: body, setHead: false) }
+            }
         } catch {
             slices.remove(slice)
             throw error
@@ -1047,39 +1071,40 @@ public final class SyncbaseClient {
         return cid
     }
 
-    func pendingMutations() throws -> [[String: Any]] {
-        try parseJSON(try clientMutationsFromEngine(pendingJson: try engine.pendingMutationsJson())) as? [[String: Any]] ?? []
+    /// The pending writes after the one numbered `after` (0: from the first), one message of them:
+    /// `{mutations, rows, through}` (`SyncbaseNativeEngine.nextWrites`).
+    func nextWrites(after: UInt64) throws -> [String: Any] {
+        try parseJSON(try engine.nextWrites(after: after)) as? [String: Any] ?? [:]
     }
 
     /// Send the pending writes this connection has not carried (all of them after a reconnect:
     /// the server acknowledges ones it committed).
     private func sendPending() async {
-        while connectionState == .connected, let pending = try? pendingMutations() {
-            pendingCount = pending.count
-            // A server rejects the writes of a message after the 500th.
-            let part = Array(pending.filter { !sentOnSocket.contains($0["clientEventId"] as? String ?? "") }.prefix(500))
-            guard !part.isEmpty else { return }
+        if let sending { return await sending.value }
+        let work = Task { await sendNextWrites() }
+        sending = work
+        await work.value
+    }
+
+    private func sendNextWrites() async {
+        defer { sending = nil }
+        while connectionState == .connected, let next = try? nextWrites(after: sentThrough),
+              let part = next["mutations"] as? [[String: Any]], !part.isEmpty {
             // The server sends a connection only the events it subscribes to, its own included: a
             // row of a partial model is subscribed by id, so the write's confirmation comes back.
             // Nothing is taken from the queue before the wait, so a later write cannot overtake it.
-            if follow(part.compactMap { $0["op"] as? [String: Any] }) {
+            let rows = (next["rows"] as? [[String: String]] ?? []).compactMap { row -> SyncbaseSlice? in
+                guard let model = row["model"], let id = row["id"] else { return nil }
+                return SyncbaseSlice(model: model, field: "id", value: id)
+            }
+            if !written.isSuperset(of: rows) {
+                written.formUnion(rows)
                 await syncSubscriptions()
                 continue
             }
-            for m in part { if let cid = m["clientEventId"] as? String { sentOnSocket.insert(cid) } }
+            sentThrough = (next["through"] as? NSNumber)?.uint64Value ?? sentThrough
             await send(["type": "mutate", "mutations": part])
         }
-    }
-
-    /// Subscribe to the rows of partial models that writes change. Returns whether one is new.
-    private func follow(_ ops: [[String: Any]]) -> Bool {
-        var added = false
-        for op in ops {
-            if follow(op["ops"] as? [[String: Any]] ?? []) { added = true }
-            guard let model = op["model"] as? String, let id = op["id"] as? String, partialModels.contains(model) else { continue }
-            if windows.insert(subscriptionHash(model: model, indexName: "id", keyValue: id)).inserted { added = true }
-        }
-        return added
     }
 
     /// Send pending writes now (they are sent after every write and on reconnect).

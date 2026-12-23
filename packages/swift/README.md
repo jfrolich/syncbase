@@ -76,7 +76,7 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Query.** `SyncbaseQuery(Model.self)` builds the web client's `QuerySpec`: `.where(field, value)`, `.filter(.range/.isIn/.prefix/.text/.or/.not ...)`, `.orderBy(field, descending:)`, `.limit(n)` (`.limit(0).withTotal()` is a count), `.withTotal()`, and `.select(fields)`, which reads only those fields of each row locally (a list skips decoding CRDT documents; the replica still loads whole rows).
 
-**Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`, which writes that move rows into or out of the query then adjust. Growing `limit` asks only for the next rows, from the server's cursor after the last page. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial`), after which its queries run locally. Nothing else of the model is fetched.
+**Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`, which writes that move rows into or out of the query then adjust. Growing `limit` asks only for the next rows, from the server's cursor after the last page. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial-batch`), after which its queries run locally. Nothing else of the model is fetched.
 
 **Write.** Every row ID is a UUID in lowercase: `UUID().uuidString.lowercased()`. `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
 
@@ -94,12 +94,12 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in Rust, in `crates/syncbase-ffi/src/client_json.rs` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.
 
-Not supported yet: the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). A `rebootstrapRequired` catch-up hydrates the bootstrap over the replica, so rows deleted while it was away can stay. `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
+Not supported yet: the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
 
 ## Build, test, probe
 
 ```bash
-./scripts/test-swift.sh          # builds syncbase-ffi, runs the SwiftPM tests (CI: native-swift)
+./scripts/test-swift.sh          # builds syncbase-ffi, runs the SwiftPM tests, some against real servers (needs Bun and `bun install`; CI: native-swift)
 cargo test -p syncbase-ffi       # the JSON conversions, through the engine
 
 cd packages/swift

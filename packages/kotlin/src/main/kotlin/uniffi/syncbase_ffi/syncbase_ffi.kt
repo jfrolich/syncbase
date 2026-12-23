@@ -884,6 +884,10 @@ internal open class UniffiVTableCallbackInterfaceNativeCommandHandler(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -956,8 +960,12 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_list_overlays(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes(`ptr`: Pointer,`after`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_mutations_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_promote_overlay(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1244,7 +1252,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_count(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json(
     ): Short
@@ -1441,7 +1453,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_next_writes() != 20654.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_partition_seqs() != 2839.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_count() != 59614.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_pending_mutations_json() != 33901.toShort()) {
@@ -2369,7 +2387,20 @@ public interface SyncbaseNativeEngineInterface {
      */
     fun `listOverlays`(): List<kotlin.String>
     
+    /**
+     * The next message of unconfirmed writes after the one numbered `after` (0: from the first):
+     * `{mutations, rows, through}`. `mutations` go to the server as they are, `rows` are the rows
+     * of partial models they change, which the client must follow before it sends them, and
+     * `through` is the `after` of the next call.
+     */
+    fun `nextWrites`(`after`: kotlin.ULong): kotlin.String
+    
     fun `partitionSeqs`(): kotlin.String
+    
+    /**
+     * How many local writes the server has not settled.
+     */
+    fun `pendingCount`(): kotlin.ULong
     
     /**
      * Unconfirmed local mutations as `PendingMutation[]`.
@@ -2826,11 +2857,46 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
 
     
+    /**
+     * The next message of unconfirmed writes after the one numbered `after` (0: from the first):
+     * `{mutations, rows, through}`. `mutations` go to the server as they are, `rows` are the rows
+     * of partial models they change, which the client must follow before it sends them, and
+     * `through` is the `after` of the next call.
+     */
+    @Throws(FfiException::class)override fun `nextWrites`(`after`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes(
+        it, FfiConverterULong.lower(`after`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `partitionSeqs`(): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * How many local writes the server has not settled.
+     */
+    @Throws(FfiException::class)override fun `pendingCount`(): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count(
         it, _status)
 }
     }
