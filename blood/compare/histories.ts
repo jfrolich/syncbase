@@ -2,7 +2,7 @@
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, flushCursor, histories };
+export { cachedReads, flushCursor, histories, keptFooters };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -268,4 +268,16 @@ function cachedReads(engines: [Engine, Engine], count: Count) {
   });
   same("reads of what is cached", reads[0], reads[1]);
   count("cachedReads");
+}
+
+/** Footers that the engine keeps after their files are gone. */
+function keptFooters([, e]: [Engine, Engine], count: Count) {
+  e.objects.clear();
+  const x = e.instance()!;
+  for (let i = 1; i <= 60; i++) { x.step(3, new W().bytes(frame([titled(i, `a${i}`, "x")])).u64(i).done()); x.step(11); if (i % 10 === 0) { x.step(15, new W().u64(0).done()); x.step(21, new W().u32(1000000).done()); } }
+  const kept = new DataView((x.step(80) as Uint8Array).buffer);
+  x.drop();
+  const [held, live] = [0, 8].map((at) => Number(kept.getBigUint64(at, true))) as [number, number];
+  if (held > 2 * live + 16) throw Error(`the engine keeps ${held} footers for ${live} files`);
+  count("keptFooters");
 }

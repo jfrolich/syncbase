@@ -65,6 +65,7 @@ priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudge
     j.written.clear()
     e.manifest = move next
     e.deleted = move deleted
+    e.caches.footers.prune(e.manifest)
     delete_objects(j.obsolete)
     .Some(JobDone { kind: .IndexMerge })
 }
