@@ -5,7 +5,9 @@ use crate::{
     write, BinReader, BinWriter,
 };
 use syncbase_core::{
-    live::{decode_update, encode_update},
+    live::{
+        decode_update, encode_update, run_subscription, LiveTable, SubscribeRequest, UpdateHeader,
+    },
     *,
 };
 
@@ -96,11 +98,11 @@ pub unsafe extern "C" fn sb_engine_open(p: *const u8, n: usize) -> u64 {
         return 0;
     };
     e.register_command("append", Append);
-    Box::into_raw(Box::new(e)) as u64
+    Box::into_raw(Box::new((e, LiveTable::new()))) as u64
 }
 #[no_mangle]
 pub unsafe extern "C" fn sb_engine_drop(h: u64) {
-    drop(Box::from_raw(h as *mut Engine));
+    drop(Box::from_raw(h as *mut (Engine, LiveTable)));
 }
 
 fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
@@ -138,7 +140,15 @@ fn state(e: &Engine, w: &mut BinWriter) -> Result<()> {
     }
     Ok(())
 }
-fn operation(e: &mut Engine, code: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+fn operation(
+    (e, l): &mut (Engine, LiveTable),
+    code: u32,
+    r: &mut BinReader<'_>,
+    w: &mut BinWriter,
+) -> Result<()> {
+    if code >= 30 {
+        return live_operation(e, l, code, r, w);
+    }
     match code {
         0 => state(e, w)?,
         1 => {
@@ -209,6 +219,16 @@ fn operation(e: &mut Engine, code: u32, r: &mut BinReader<'_>, w: &mut BinWriter
             e.import_segment(r.read_bytes()?, r.read_str()?, 0)?;
         }
         24 => w.write_raw(&encode(&e.stored_manifest())),
+        28 => match syncbase_core::index::check::check_index(
+            e.objects(),
+            e.manifest(),
+            e.schema(),
+            true,
+        ) {
+            Ok(report) => w.write_raw(&encode(&report)),
+            Err(message) => w.write_u8(crate::history::rule(&message)),
+        },
+        29 => e.warm_job_keys(vec![RowKey::decode(r)?]),
         27 => {
             let mut keys = vec![];
             for _ in 0..r.read_u32()? {
@@ -250,7 +270,7 @@ pub unsafe extern "C" fn sb_engine_step(
 ) -> i64 {
     let mut w = BinWriter::new();
     match operation(
-        &mut *(h as *mut Engine),
+        &mut *(h as *mut (Engine, LiveTable)),
         code,
         &mut BinReader::new(slice(p, n)),
         &mut w,
@@ -258,6 +278,102 @@ pub unsafe extern "C" fn sb_engine_step(
         Ok(()) => write(w.as_slice(), out, cap),
         Err(_) => -1,
     }
+}
+
+fn live_operation(
+    e: &mut Engine,
+    l: &mut LiveTable,
+    code: u32,
+    r: &mut BinReader<'_>,
+    w: &mut BinWriter,
+) -> Result<()> {
+    let tab = r.read_u32()?;
+    match code {
+        30 => l.connect(tab),
+        31 => l.disconnect(tab),
+        32 => l.subscribe(tab, json(r)?, e.schema())?,
+        33 => l.unsubscribe(tab, r.read_u32()?),
+        34 => {
+            let limit = r.read_u32()?;
+            let calls = std::cell::Cell::new(0);
+            let expired = || {
+                calls.set(calls.get() + 1);
+                calls.get() >= limit
+            };
+            let bytes = if limit == 0 {
+                l.take_update(e, tab)?
+            } else {
+                l.take_update_within(e, tab, Some(&expired))?
+            };
+            w.write_bool(l.has_update(tab));
+            if let Some(data) = bytes {
+                w.write_raw(&data);
+            }
+        }
+        35 => {
+            let req: SubscribeRequest = json(r)?;
+            let (result, rows) = run_subscription(e, &req);
+            w.write_raw(&encode_update(
+                &UpdateHeader {
+                    results: vec![result],
+                    ..Default::default()
+                },
+                rows.iter().map(|(k, v)| (k, v)),
+            )?);
+        }
+        36 => {
+            let seq = r.read_u64()?;
+            let id = r.read_str()?;
+            let overlay = r.read_str()?;
+            let p = l.mutate(
+                e,
+                tab,
+                seq,
+                &id,
+                json(r)?,
+                (!overlay.is_empty()).then_some(overlay.as_str()),
+            );
+            w.write_bool(p.is_some());
+        }
+        37 => affected(w, l.apply_server_batch(e, &json(r)?)?),
+        38 => affected(w, l.hydrate_rows(e, &decode_rows(&r.read_bytes()?)?, None)?),
+        39 => affected(w, l.evict_rows(e, &[RowKey::decode(r)?])?),
+        40 => l.read(tab, r.read_u32()?, None, vec![RowKey::decode(r)?]),
+        41 => l.release(tab, None, &[RowKey::decode(r)?]),
+        42 => {
+            l.set_max_held_rows(r.read_u32()? as usize);
+            l.set_touched_chunk(r.read_u32()? as usize);
+        }
+        43 => w.write_bool(l.hold_remote(tab, r.read_u32()?)),
+        44 => w.write_bool(l.window_answer(e, tab, r.read_u32()?, json(r)?)),
+        45 => w.write_bool(l.remote_answer(
+            e,
+            tab,
+            r.read_u32()?,
+            json(r)?,
+            decode_rows(&r.read_bytes()?)?,
+        )),
+        46 => l.go_local(tab, r.read_u32()?),
+        47 => w.write_bool(l.local_first(tab, r.read_u32()?)),
+        48 => l.invalidate_all(),
+        49 => {
+            let name = r.read_str()?;
+            e.create_overlay(&name, true)?;
+            l.overlay_created(&name);
+        }
+        50 => {
+            let name = r.read_str()?;
+            e.discard_overlay(&name);
+            l.overlay_discarded(&name);
+        }
+        51 => {
+            let (p, a) = l.promote_overlay(e, &r.read_str()?)?;
+            pending(w, &p);
+            affected(w, a);
+        }
+        _ => return Err(Error::Validation("live operation".into())),
+    }
+    Ok(())
 }
 
 fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {

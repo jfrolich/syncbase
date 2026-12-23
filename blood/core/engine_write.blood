@@ -1,10 +1,27 @@
 namespace syncbase.core
 
+// Rust's write base walks the manifest itself, unlike confirmed reads,
+// which order by level/sequence. Mixing scalar and CRDT versions makes
+// the join non-associative. Give ReadView equal sort keys when necessary.
+priv fn write_base(m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey) -> Option<StoredRow>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    for i in 1..m.segments.len() {
+        let a = m.segments[i-1]
+        let b = m.segments[i]
+        if a.level > b.level || (a.level == b.level && a.max_seq <= b.max_seq) { continue }
+        let ordered = Manifest.new()
+        ordered.segments = m.segments.clone()
+        for s in mut ordered.segments { s.level = 0; s.max_seq = 0 }
+        return get_flushed_row_with_doc_id(ordered,t,mut c,key)?
+    }
+    get_flushed_row_with_doc_id(m,t,mut c,key)?
+}
+
 priv fn flushed_lookup(m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey) -> Result<ResolvedRow,Error> needs { ObjectStore, BlockHost } {
     // No need to allocate a negative base per key before the first flush.
     // Imports and publication of a frozen layer refresh overlapping bases.
     if m.segments.is_empty() { return .Ok(ResolvedRow { row: .None }) }
-    let found = get_flushed_row_with_doc_id(m,t,mut c,key) catch { _ => return .Err(.Corrupt) }
+    let found = write_base(m,t,mut c,key) catch { _ => return .Err(.Corrupt) }
     if move found is .Some(item) {
         let .Ok(row) = try item.row.decode() else { return .Err(.Corrupt) }
         return .Ok(ResolvedRow { row: .Some(move row), flushed: true, doc: item.doc })

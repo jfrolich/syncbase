@@ -39,14 +39,18 @@ priv fn engine_state(e: syncbase.core.SyncbaseEngine, mut w: std.bytes.Bytes)
     write_pending(e.pending_mutations(),mut w)
     w.push_bytes(syncbase.core.encode_rows(e.export_confirmed_rows(true)?))
     let caches = syncbase.core.ReadCaches.new()
-    w.push_bytes(e.view().scan_range_frame("m",.None,.None,.None,.None,mut caches)?)
+    write_scanned(e.scan_model("m",.None,mut caches)?,mut w)
     let names = e.list_overlays()
     w.push_u32_le(names.len().to_u32())
     for name in names {
         syncbase.core.write_blob(mut w,name)
         write_pending(e.overlay_pending_mutations(name)?,mut w)
-        w.push_bytes(e.overlay_view(name)?.scan_range_frame("m",.None,.None,.None,.None,mut caches)?)
+        write_scanned(e.scan_model("m",.None,mut caches,.Overlay(name.clone()))?,mut w)
     }
+}
+priv fn write_scanned(rows: Vec<(syncbase.core.RowKey,syncbase.core.Packed)>, mut w: std.bytes.Bytes) {
+    w.push_u32_le(rows.len().to_u32())
+    for pair in rows { pair.0.encode(mut w); w.push_bytes(pair.1.bytes) }
 }
 priv fn engine_op(mut r: syncbase.core.Input) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
     syncbase.core.MutationOp.parse(syncbase.core.Json.parse(r.blob()?)?)?
@@ -108,6 +112,14 @@ priv fn engine_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: 
         22 => write_affected(e.purge_unauthorized_rows([r.text()?])?,mut w)
         23 => { let data = r.blob()?.to_vec(); let _ = e.import_segment(data,r.text()?,0)? }
         24 => w.push_bytes(syncbase.core.to_json(e.stored_manifest()))
+        28 => {
+            let report = syncbase.core.check_index(e.manifest,e.schema,true,e.transformer) catch {
+                syncbase.core.CheckFailure { rule, .. } => { w.push_byte(rule_number(rule)); return }
+                _ => ?
+            }
+            w.push_bytes(syncbase.core.to_json(report))
+        }
+        29 => e.warm_job_keys([r.key()?])
         25 => {
             w.push_u32_le(e.mark_partial_loaded("m","title",r.text()?))
             for hash in e.loaded_subscription_hashes() { w.push_u32_le(hash) }

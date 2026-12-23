@@ -30,6 +30,32 @@ pub fn SyncbaseEngine.get_raw_confirmed(e: SyncbaseEngine, model: str, id: str, 
 pub fn SyncbaseEngine.set_block_cache_bytes(mut e: SyncbaseEngine, n: u64) { e.caches.blocks.data.set_budget(n) }
 pub fn SyncbaseEngine.block_cache_stats(e: SyncbaseEngine) -> view CacheStats { e.caches.blocks.data.stats }
 
+// Rust's model scan joins *both* memtable layers, whereas a point read
+// chooses the active version. Usually identical, except for e.g. a stale
+// tombstone whose sequence predates the recreation in an imported row.
+pub fn SyncbaseEngine.scan_range(e: SyncbaseEngine, model: str, start: Option<str>, end: Option<str>, limit: Option<u64>,
+    filter: Option<SyncFilter>, mut caches: ReadCaches, which: LiveView = .Optimistic) -> Vec<(RowKey,Packed)>
+    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    let v = e.tail_view(which)?
+    let rows = v.scan_range(model,start,end,limit,filter,mut caches)?
+    let .Some(f) = e.frozen else { return move rows }
+    if f.rewritten.is_empty() { return move rows }
+    let lower = MemStack { active: f.mem, frozen: .None }
+    for pair in mut rows {
+        if !f.rewritten.contains(pair.0) || v.overlays.any({ ov => ov.contains_key(pair.0) }) { continue }
+        if get_confirmed_row(lower,e.manifest,e.transformer,mut caches,pair.0)? is .Some(prior) && e.memtable.get(pair.0) is .Some(current) {
+            let row = prior.decode()?
+            row.merge_from(current.decode()?)?
+            pair.1 = Packed.encode(row)
+        }
+    }
+    rows
+}
+pub fn SyncbaseEngine.scan_model(e: SyncbaseEngine, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches,
+    which: LiveView = .Optimistic) -> Vec<(RowKey,Packed)> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    e.scan_range(model,.None,.None,.None,filter,mut caches,which)?
+}
+
 priv fn raw_lookup(v: ReadView, mut caches: ReadCaches, key: RowKey) -> Result<Option<RowState>,Error>
     needs { ObjectStore, BlockHost } {
     let held = v.get_raw(key,mut caches) catch { _ => return .Err(.Corrupt) }

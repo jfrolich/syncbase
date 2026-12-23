@@ -78,6 +78,12 @@ function history(seed: number, r: Rng) {
     if (!(state[0] instanceof Uint8Array)) throw Error(`${label} invalid state`);
     head = Number(new DataView(state[0].buffer).getBigUint64(0,true));
     if (step%5===0) same(`${label} manifest`,logicalManifest(opened[0]!.step(24)),logicalManifest(opened[1]!.step(24)));
+    if (step%11===0) {
+      const reports = opened.map(x=>x.step(28));
+      same(`${label} check`,reports[0],reports[1]);
+      if (typeof reports[0]==="number") throw Error(`${label} store check failed`);
+      count(reports[0]!.length===1 ? `check:rule${reports[0]![0]}` : "check");
+    }
   }
   function send(op: object, eventId: string, fault=-1) {
     const seq = head+1;
@@ -99,6 +105,7 @@ function history(seed: number, r: Rng) {
   run("promote",7,new W().str(draft));
   run("partial",25,new W().str("slice"));
   run("startFlush",16,new W().u8(0));
+  if (seed%2) run("warm",29,new W().str("m").str("a"));
   run("step",17,new W().u64(1));
   send(mutation(r,"a"),"other");
   if (seed%3===0) run("abandon",18);
@@ -144,7 +151,7 @@ function history(seed: number, r: Rng) {
       if(!instance) return -1;
       try {return instance.step(0);} finally {instance.drop();}
     });
-    same(`seed ${seed} cross-open`,states[0],states[1]);
+    same(`seed ${seed} cross-open ${new TextDecoder().decode(image.get("@manifest"))}`,states[0],states[1]);
     count(typeof states[0]==="number" ? "reopen:error" : "reopen");
     return states[0];
   }
@@ -156,7 +163,8 @@ function history(seed: number, r: Rng) {
   }
 }
 
-for (let seed = 1; seed <= seeds; seed++) {
+const start = Number(arg("start", "1"));
+for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
   const budget = new W().u8(r.int(12)).u8(seed % 2).u8(32);
   for (let i = 0; i < 32; i++) budget.u8(r.pick([0, 1, 2, 3, 4, 5, 10, 11, 12, 255]));
