@@ -106,7 +106,9 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     // Blood refuses some damaged segments that Rust reads: those that contradict themselves.
     if (name.startsWith("import~") && got[0] instanceof Uint8Array && got[1] === -1) { count("wide:stricter"); return null; }
     // Blood's jobs read blocks again that Rust finds in its cache.
-    if (name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length > writes[1]!.length)) { count("wide:uncached"); return null; }
+    // A timed step tells in its answer that it failed.
+    const failedStep = name === "timed!read" && got.every((x) => x instanceof Uint8Array) && (got[0] as Uint8Array)[0] === 1 && (got[1] as Uint8Array)[0] === 0;
+    if (failedStep || name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length > writes[1]!.length)) { count("wide:uncached"); return null; }
     same(unlike("answer"), got[0], got[1]);
     // After a failed read the counters in the names of files can differ: the engines had come as far, but not by the same reads.
     const names = writes.map((w) => (kind === "reads" ? JSON.stringify(w).replace(/-\d{6}-/g, "-") : JSON.stringify(w)));
@@ -207,7 +209,9 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
         run("overBase", 65, view().raw(key().done()).raw(row(r)), true);
         run("due", 68, new W(), true);
         return run("garbage", 72, new W(), true);
-      case 30: return run("compactHost", 73, r.int(2) ? new W().u64(r.int(head + 2)).u8(0) : new W().u64(0).u8(1).str(JSON.stringify(migrations(r))));
+      case 30: // Rust finishes a running compaction with its own mergers, Blood with those of the engine.
+        run("finish", 19, new W(), true);
+        return run("compactHost", 73, r.int(2) ? new W().u64(r.int(head + 2)).u8(0) : new W().u64(0).u8(1).str(JSON.stringify(migrations(r))));
       default: return reopen() ? 0 : null;
     }
   }
