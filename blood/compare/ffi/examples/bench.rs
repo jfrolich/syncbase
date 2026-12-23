@@ -1,0 +1,136 @@
+//! Time common calls on both libraries, turn by turn:
+//!
+//!     cargo run --release --example bench -- <the Rust library> <the Blood library> [part of a name]
+
+use serde_json::{json, Value as Json};
+use std::sync::Arc;
+use std::time::Instant;
+use syncbase_ffi_compare::*;
+
+const ROWS: usize = 10_000;
+
+fn schema() -> String {
+    json!({ "models": { "Issue": { "name": "Issue", "fields": [
+        { "name": "title", "fieldType": "string", "fullText": true }, { "name": "priority", "fieldType": "number", "indexed": true },
+        { "name": "teamId", "fieldType": "string", "indexed": true }, { "name": "votes", "fieldType": "crdt", "crdtCodec": "pn-counter" }],
+        "indexes": [{ "name": "team_priority", "fields": ["teamId", "priority"] }] } } }).to_string()
+}
+
+fn put(id: &str, i: usize) -> Json {
+    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": [format!("team:{}", i % 20)], "fields": {
+        "title": { "t": "String", "v": format!("Fix the login flow number {i} of word{}", i % 97) }, "priority": { "t": "I64", "v": i % 5 }, "teamId": { "t": "String", "v": format!("team{}", i % 100) } } })
+}
+
+fn batch(from: usize, n: usize) -> String {
+    let events: Vec<Json> = (from..from + n).map(|i| json!({ "seq": i + 1, "clientEventId": null, "op": put(&format!("i{i:06}"), i) })).collect();
+    json!({ "events": events, "headSeq": from + n }).to_string()
+}
+
+fn filled(dir: Option<String>) -> Arc<SyncbaseNativeEngine> {
+    let e = SyncbaseNativeEngine::open(schema(), dir).unwrap();
+    for from in (0..ROWS).step_by(1000) { e.apply_server_batch(batch(from, 1000)).unwrap(); }
+    e.flush_l0().unwrap();
+    e
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let libs = [Lib::load(&args[1]), Lib::load(&args[2])];
+    let only = args.get(3).cloned().unwrap_or_default();
+    println!("| Call | Rust µs | Blood µs | Blood / Rust |\n| --- | ---: | ---: | ---: |");
+    // The middle time of a call over rounds that change from one library to the other.
+    let bench = |name: &str, calls: usize, setup: &dyn Fn() -> Box<dyn FnMut(usize)>| {
+        if !name.contains(&only) { return }
+        let mut fs = libs.map(|l| with_lib(l, setup));
+        let mut times = [vec![], vec![]];
+        for round in 0..15 {
+            for k in 0..2 {
+                with_lib(libs[k], || {
+                    let start = Instant::now();
+                    for i in 0..calls { fs[k](round * calls + i) }
+                    if round > 0 { times[k].push(start.elapsed().as_secs_f64() * 1e6 / calls as f64) }
+                });
+            }
+        }
+        for t in &mut times { t.sort_by(f64::total_cmp) }
+        let [a, b] = times.map(|t| t[t.len() / 2]);
+        println!("| {name} | {a:.2} | {b:.2} | {:.2} |", b / a);
+    };
+    let engines = libs.map(|l| with_lib(l, || filled(None)));
+    let engine = || engines[(!std::ptr::eq(lib(), libs[0])) as usize].clone();
+    let on = |name: &str, calls: usize, f: &'static dyn Fn(&SyncbaseNativeEngine, usize)| bench(name, calls, &|| { let e = engine(); Box::new(move |i| f(&e, i)) });
+
+    on("headSeq", 20_000, &|e, _| { e.head_seq(); });
+    on("get, a row", 2000, &|e, i| { e.get("Issue".into(), format!("i{:06}", i * 7919 % ROWS)).unwrap().unwrap(); });
+    on("get, no row", 2000, &|e, _| assert!(e.get("Issue".into(), "none".into()).unwrap().is_none()));
+    let eq = |field: &str, v: Json| json!({ "type": "eq", "field": field, "value": v });
+    let team = eq("teamId", json!({ "t": "String", "v": "team7" }));
+    let page = json!({ "model": "Issue", "filter": team, "sort": [{ "field": "priority", "direction": "desc" }], "limit": 20 }).to_string();
+    let all = json!({ "model": "Issue", "filter": team }).to_string();
+    let text = json!({ "model": "Issue", "filter": { "type": "text", "query": "login word13" }, "limit": 20 }).to_string();
+    let groups = json!({ "model": "Issue", "aggregate": { "groups": [{ "name": "team", "field": "teamId", "form": "value" }], "measures": [{ "name": "n", "kind": "countAll" }] } }).to_string();
+    let filter = json!({ "syncGroups": ["team:7"], "subscriptions": [] }).to_string();
+    let query = |name: &str, calls: usize, spec: &str, filter: Option<String>| bench(name, calls, &|| { let (e, s, f) = (engine(), spec.to_string(), filter.clone()); Box::new(move |_| { e.query_json(s.clone(), f.clone()).unwrap(); }) });
+    query("query, first 20 of 100", 100, &page, None);
+    query("query, 100 rows", 100, &all, None);
+    query("query, 100 rows, sync groups", 100, &all, Some(filter));
+    query("query, words", 20, &text, None);
+    bench("count, 100 rows", 200, &|| { let (e, s) = (engine(), all.clone()); Box::new(move |_| assert_eq!(e.count_query_json(s.clone(), None).unwrap(), 100)) });
+    bench("aggregate, 10,000 rows", 5, &|| { let (e, s) = (engine(), groups.clone()); Box::new(move |_| { e.aggregate_json(s.clone(), None).unwrap(); }) });
+    on("scanIndex, 100 rows", 50, &|e, _| assert!(e.scan_index("Issue".into(), "teamId".into(), "team7".into()).unwrap().len() > 9000));
+    on("scanModel, 10,000 rows", 1, &|e, _| assert!(e.scan_model("Issue".into()).unwrap().len() > 900_000));
+    on("searchFullText, 20", 20, &|e, _| assert!(e.search_full_text("Issue".into(), "title".into(), "login word13".into(), Some(20)).unwrap().len() > 1000));
+
+    bench("applyLocal, a put", 50, &|| {
+        let e = SyncbaseNativeEngine::open(schema(), None).unwrap();
+        Box::new(move |i| { e.apply_local(format!("me:{i}"), put(&format!("n{}", i % 50), i).to_string()).unwrap(); })
+    });
+    let batches = |dir: bool, n: usize| move || -> Box<dyn FnMut(usize)> {
+        let d = tempfile::tempdir().unwrap();
+        let e = SyncbaseNativeEngine::open(schema(), dir.then(|| d.path().to_str().unwrap().into())).unwrap();
+        let all: Vec<String> = (0..300).map(|i| batch(i * n, n)).collect();
+        Box::new(move |i| { let _ = &d; e.apply_server_batch(all[i].clone()).unwrap(); })
+    };
+    bench("applyServerBatch, 1 event", 20, &batches(false, 1));
+    bench("applyServerBatch, 100 events", 5, &batches(false, 100));
+    bench("applyServerBatch, 1 event, files", 10, &batches(true, 1));
+    bench("hydrateRows, 1,000 rows", 1, &|| {
+        let rows = serde_json::from_str::<Vec<Json>>(&engine().scan_model("Issue".into()).unwrap()).unwrap();
+        let rows = json!(rows[..1000]).to_string();
+        Box::new(move |_| { SyncbaseNativeEngine::open(schema(), None).unwrap().hydrate_rows(rows.clone(), Some(20_000)).unwrap(); })
+    });
+    bench("flushL0, 1,000 rows", 1, &|| Box::new(|_| {
+        let e = SyncbaseNativeEngine::open(schema(), None).unwrap();
+        e.apply_server_batch(batch(0, 1000)).unwrap();
+        e.flush_l0().unwrap();
+    }));
+    bench("open, 10,000 rows in files", 2, &|| {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().to_str().unwrap().to_string();
+        drop(filled(Some(at.clone())));
+        Box::new(move |_| { let _ = &d; assert_eq!(SyncbaseNativeEngine::open(schema(), Some(at.clone())).unwrap().head_seq(), ROWS as u64); })
+    });
+
+    bench("insertText, 1 letter", 500, &|| { let d = YrsDocument::new(); Box::new(move |i| { d.insert_text("t".into(), i as u32, "x".into()); }) });
+    bench("getText, 10,000 letters", 200, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(2000)); Box::new(move |_| { d.get_text("t".into()); }) });
+    bench("applyUpdate, 1 letter", 200, &|| {
+        let (a, b) = (YrsDocument::new(), YrsDocument::new());
+        let us: Vec<_> = (0..3000).map(|i| a.insert_text("t".into(), i, "x".into())).collect();
+        Box::new(move |i| b.apply_update(us[i].clone()).unwrap())
+    });
+    let nodes = json!((0..50).map(|i| json!({ "kind": "element", "tag": "p", "attrs": { "level": i }, "children": [{ "kind": "text", "deltas": [{ "insert": "Hello " }, { "insert": "world", "attrs": { "bold": {} } }] }] })).collect::<Vec<_>>()).to_string();
+    let rich = |f: fn(&YrsDocument, usize)| { let nodes = nodes.clone(); move || -> Box<dyn FnMut(usize)> { let d = YrsDocument::new(); d.xml_insert_nodes_json("x".into(), vec![], 0, nodes.clone()).unwrap(); Box::new(move |i| f(&d, i)) } };
+    bench("getXmlFragmentJson, 50 blocks", 100, &rich(|d, _| { d.get_xml_fragment_json("x".into()).unwrap(); }));
+    bench("xmlTextInsert, 1 letter", 100, &rich(|d, i| { d.xml_text_insert("x".into(), vec![(i % 50) as u32, 0], 3, "x".into(), None).unwrap(); }));
+    bench("xmlTextFormat", 50, &rich(|d, i| { d.xml_text_format("x".into(), vec![(i % 50) as u32, 0], 1, 4, if i / 50 % 2 == 0 { "{\"i\":true}" } else { "{\"i\":null}" }.into()).unwrap(); }));
+    bench("xmlInsertNodesJson, 50 blocks", 10, &|| { let nodes = nodes.clone(); Box::new(move |_| { YrsDocument::new().xml_insert_nodes_json("x".into(), vec![], 0, nodes.clone()).unwrap(); }) });
+    bench("encodeStateAsUpdate, 50 blocks", 100, &rich(|d, _| { d.encode_state_as_update(); }));
+
+    let event = json!({ "events": [{ "seq": 1, "mutation": { "op": "put", "model": "Issue", "id": "a", "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] } } }], "headSeq": 1 }).to_string();
+    bench("encodeWireJson", 1000, &|| { let j = event.clone(); Box::new(move |_| { encode_wire_json(j.clone()).unwrap(); }) });
+    bench("decodeWireJson", 1000, &|| { let b = encode_wire_json(event.clone()).unwrap(); Box::new(move |_| { decode_wire_json(b.clone()).unwrap(); }) });
+    let op = json!({ "op": "put", "model": "Issue", "id": "a", "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] }, "syncGroups": ["g"] }).to_string();
+    bench("engineOpFromClient", 1000, &|| { let j = op.clone(); Box::new(move |_| { engine_op_from_client(j.clone()).unwrap(); }) });
+    bench("clientRowsFromEngine, 100 rows", 20, &|| { let j = engine().scan_index("Issue".into(), "teamId".into(), "team7".into()).unwrap(); Box::new(move |_| { client_rows_from_engine(j.clone()).unwrap(); }) });
+    bench("evalSyncGroups", 1000, &|| Box::new(|_| { eval_sync_groups("[\"team:{teamId}\"]".into(), "{\"teamId\":\"a\",\"title\":\"b\"}".into()).unwrap(); }));
+}

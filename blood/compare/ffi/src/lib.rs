@@ -313,6 +313,19 @@ macro_rules! call {
     (@ptr $t:expr) => { u64 };
 }
 
+/// What no host sends: an empty buffer where an optional text belongs, which breaks off a call
+/// that has the object locked.
+impl SyncbaseNativeEngine {
+    pub fn try_query_with_broken_filter(&self, spec_json: String) -> Outcome<String> {
+        call!(self.lib, "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json", this self.this(); spec_json => String, String::new() => String; String)
+    }
+}
+impl YrsDocument {
+    pub fn try_insert_with_broken_marks(&self) -> Outcome<Vec<u8>> {
+        call!(self.lib, "uniffi_syncbase_ffi_fn_method_yrsdocument_xml_text_insert", this self.this(); "f".to_string() => String, vec![0u32] => Vec<u32>, 0 => u32, "x".to_string() => String, String::new() => String; Vec<u8>)
+    }
+}
+
 macro_rules! functions {
     ($($name:ident($($a:ident: $t:ty),*) -> $r:ty = $sym:literal;)*) => { $(pub fn $name($($a: $t),*) -> FfiResult<$r> { known(call!(lib(), $sym; $($a => $t),*; $r)) })* };
 }

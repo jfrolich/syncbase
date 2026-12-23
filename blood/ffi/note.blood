@@ -16,7 +16,36 @@ struct Note {
     file: str = ""
 }
 
-fn Note.panicked(n: Note) -> bool { n.command is .Some(.Panic(_)) }
+priv const NOTE_KEY: std.hot.BoxKey<Note> = std.hot.box_key<Note>()
+
+fn new_note() -> u64 fails { Failure } {
+    let .Ok(raw) = std.hot.try_box_new_shared_with_key<Note>(Note {}, NOTE_KEY) else { fail Failure.Panic("no room for another object") }
+    raw
+}
+
+// Every call does these two, so they use the key: `with_box` hashes the type each time.
+fn clear_note(note: u64) {
+    match move std.hot.try_box_lease<Note>(note, NOTE_KEY) {
+        .Claimed(pair) => {
+            let (lease, _) = move pair
+            std.hot.box_restore(move lease, Note {})
+        }
+        .Busy | .Invalid => {}
+    }
+}
+
+/// Why the host is to be told of a panic, if it is.
+fn panic_in(note: u64) -> Option<Failure> {
+    match move std.hot.try_box_lease<Note>(note, NOTE_KEY) {
+        .Claimed(pair) => {
+            let (lease, n) = move pair
+            let why: Option<Failure> = if n.command is .Some(.Panic(_)) { n.command.clone() } else { .None }
+            std.hot.box_restore(move lease, move n)
+            why
+        }
+        .Busy | .Invalid => .Some(.Panic("the note of an engine is not in its place"))
+    }
+}
 
 /// Why a call failed: what was left here, or `other`, which the caller found out.
 fn Note.failure(n: Note, other: Option<Failure>) -> Failure {

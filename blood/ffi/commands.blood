@@ -40,7 +40,7 @@ layer AppCommands(commands: view Vec<(str, AppCommand)>, note: u64): syncbase.co
     fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
     fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> {
         // Where Rust panics it leaves the engine at once: call the app no more.
-        if std.hot.with_box<Note, bool>(note, { n => n.panicked() }) { return .Err(.Corrupt) }
+        if std.hot.with_box<Note, bool>(note, { n => n.command is .Some(.Panic(_)) }) { return .Err(.Corrupt) }
         let result = try run_command(commands[handler.to_u64()].1, key, current, payload)
         match move result {
             .Ok(ops) => {

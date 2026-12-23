@@ -254,6 +254,34 @@ fn a_handler_may_call_back_but_not_an_engine() {
     *h.engine.lock().unwrap() = None;
 }
 
+/// The library itself breaks off: a trap in Blood, a panic in Rust. The process goes on, and so
+/// does every other object. Blood gives up the object; Rust had not locked it yet.
+#[test]
+fn a_call_that_breaks_off_is_reported() {
+    let shared = SyncbaseNativeEngine::open(schema(), None).unwrap();
+    let n = rounds(20);
+    thread::scope(|s| for t in 0..THREADS {
+        let shared = &shared;
+        s.spawn(move || for i in 0..n {
+            let (e, d) = (SyncbaseNativeEngine::open(schema(), None).unwrap(), YrsDocument::new());
+            e.apply_local("a:1".into(), put("x", "x", "x").to_string()).unwrap();
+            d.xml_insert_nodes_json("f".into(), vec![], 0, "[{\"kind\":\"text\",\"deltas\":[]}]".into()).unwrap();
+            let Err(Broken::Panic(why)) = e.try_query_with_broken_filter(json!({ "model": "Issue" }).to_string()) else { panic!("no panic") };
+            assert!(!why.is_empty());
+            if t + i == 0 { eprintln!("the engine: {why}") }
+            let after = e.get("Issue".into(), "x".into());
+            assert!(matches!(after, Ok(Some(_)) | Err(FfiError::Poisoned)), "{after:?}");
+            let Err(Broken::Panic(why)) = d.try_insert_with_broken_marks() else { panic!("no panic") };
+            assert!(!why.is_empty());
+            let after = d.try_encode_diff(vec![0]);
+            if t + i == 0 { eprintln!("the document: {why}, then {}", shown(&after)) }
+            assert!(!matches!(after, Err(Broken::Error(_))));
+            shared.apply_local(format!("{t}:{i}"), put(&format!("{t}-{i}"), "x", "a").to_string()).unwrap();
+        });
+    });
+    assert_eq!(titles(&shared.scan_model("Issue".into()).unwrap()).len(), THREADS * n);
+}
+
 /// Blood keeps every object in a table of 65,536 places. What does not fit is refused, and
 /// room comes back.
 #[test]

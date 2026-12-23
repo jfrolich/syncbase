@@ -1,7 +1,10 @@
 /// `SyncbaseNativeEngine`.
 namespace syncbase.ffi
 
-const ENGINE_KEY: std.hot.BoxKey<NativeEngine> = std.hot.box_key<NativeEngine>()
+const ENGINE_KEY: std.hot.BoxKey<EngineCell> = std.hot.box_key<EngineCell>()
+
+/// One engine. Every call moves what is in the box out and back, and an engine is kilobytes.
+pub struct EngineCell { one: Vec<NativeEngine> }
 
 pub enum Stores {
     /// The `std.hot` boxes of the objects and of the log.
@@ -34,7 +37,8 @@ priv fn free_handler(handler: Option<u64>) needs { State, Host, std.Unsafe } {
 
 /// The host let go of the engine for the last time. After a trap there is nothing in the box.
 fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
-    let .Some(e) = std.hot.try_box_into_inner<NativeEngine>(raw) else { return }
+    let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return }
+    let e = cell.one.pop() catch { _ => return }
     e.stores.drop_boxes()
     let _ = std.hot.try_box_drop<Note>(e.note)
     free_handler(e.handler)
@@ -48,11 +52,12 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
         if op == OP_SCHEMA_VERSION { return .Number(1) }
         fail e
     } }
-    let (lease, e) = take(raw, ENGINE_KEY)?
-    std.hot.with_box_mut<Note, ()>(e.note, { mut n => n = Note {} })
-    let result = try with_stores(mut e, op, x, move request)
-    let panic: Option<Failure> = std.hot.with_box<Note, Option<Failure>>(e.note, { n => if n.panicked() { n.command.clone() } else { .None } })
-    std.hot.box_restore(move lease, move e)
+    let (lease, cell) = take(raw, ENGINE_KEY)?
+    let note = cell.one[0].note
+    clear_note(note)
+    let result = try with_stores(mut cell.one[0], op, x, move request)
+    let panic = panic_in(note)
+    std.hot.box_restore(move lease, move cell)
     State.object_unlock(this, if panic.is_some() { 1 } else { 0 })
     if panic is .Some(f) { fail f }
     match move result { .Ok(a) => a, .Err(f) => fail f }
@@ -83,7 +88,7 @@ priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, st
     let lock: Option<[u8]> = if all { maybe_text(x.c) } else { .None }
     let result = try new_engine(x, lock, handled, handler)
     match move result {
-        .Ok(e) => give(move e, ENGINE_KEY)?
+        .Ok(e) => give(EngineCell { one: [move e] }, ENGINE_KEY)?
         .Err(f) => {
             free_handler(handler)
             fail f
@@ -95,7 +100,7 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
     let named = app_commands(lock, handled, handler)?
     let schema = syncbase.core.SchemaDescriptor.from_json(x.a) catch { _ => fail json_failure(x.a) }
     let dir = maybe_owned(x.b)?
-    let note = std.hot.box_new_shared<Note>(Note {})
+    let note = new_note()?
     let stores: Stores = if dir is .Some(root) { .Files(root) } else {
         .Memory(std.hot.box_new_shared<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new()), std.hot.box_new_shared<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new()))
     }
