@@ -115,3 +115,42 @@ pub fn decode_wire(data: [u8]) -> WireValue fails { Error } {
     let r = Input { data, pos: 4 }
     r.read_wire(0)?
 }
+
+// Counters and LWW sets are two numeric objects. Consume these directly
+// without allocating a WireValue tree for each log entry. Larger objects
+// can contain ignored fields and shadowed names; use normal lookup there.
+priv fn read_maxima(mut r: Input, mut target: JsObject<f64>) fails { Error } {
+    if r.byte()? != 9 { fail .Corrupt }
+    let n = r.wire_size()?
+    for _ in 0..n {
+        let key = r.wire_text()?
+        let value = match r.byte()? {
+            4 => r.word()?.to_i32().to_f64()
+            5 => std.f64.from_bits(r.long()?)
+            _ => fail .Corrupt
+        }
+        if value > count(target,key) { target.insert(key,value)? }
+    }
+}
+priv fn merge_wire_maxima(data: [u8], a: str, mut left: JsObject<f64>, b: str, mut right: JsObject<f64>) fails { Error } {
+    if !is_syncbase_binary(data) { fail .Corrupt }
+    let r = Input { data, pos: 4 }
+    if r.byte()? != 9 { fail .Corrupt }
+    if r.wire_size()? != 2 {
+        let state = decode_wire(data)?
+        merge_max(mut left,state,a)?
+        merge_max(mut right,state,b)?
+        return
+    }
+    let first = r.wire_text()?
+    if first == a {
+        read_maxima(mut r,mut left)?
+        if r.wire_text()? != b { fail .Corrupt }
+        read_maxima(mut r,mut right)?
+    } else {
+        if first != b { fail .Corrupt }
+        read_maxima(mut r,mut right)?
+        if r.wire_text()? != a { fail .Corrupt }
+        read_maxima(mut r,mut left)?
+    }
+}

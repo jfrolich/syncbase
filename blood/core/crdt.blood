@@ -163,10 +163,9 @@ pub fn merge_builtin_crdt(codec: str, updates: [Vec<u8>]) -> Vec<u8> fails { Err
     let order = FractionalOrder {}
     for bytes in updates {
         if bytes.is_empty() { continue }
-        let state = decode_wire(bytes)?
-        if codec == "pn_counter" { counter.merge_state(state)? }
-        else if codec == "lww_set" { set.merge_state(state)? }
-        else if codec == "fractional_order" { order.merge_state(state)? }
+        if codec == "pn_counter" { merge_wire_maxima(bytes,"p",mut counter.p,"n",mut counter.n)? }
+        else if codec == "lww_set" { merge_wire_maxima(bytes,"adds",mut set.adds,"removes",mut set.removes)? }
+        else if codec == "fractional_order" { order.merge_state(decode_wire(bytes)?)? }
         else { fail .Corrupt }
     }
     if codec == "pn_counter" { return encode_wire(counter.to_state()) }

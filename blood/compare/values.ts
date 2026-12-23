@@ -63,6 +63,12 @@ function logs(codec: string, states: Uint8Array[]) {
   return w.done();
 }
 for (const depth of [512,513]) check(8, utf8("SBW\x01"+"\x08\x01".repeat(depth)+"\x00"));
+// Numeric logs may reverse fields, include extensions, or shadow a field.
+for (const state of [
+  wire({n:{b:1.5},p:{a:Infinity,c:NaN}}), wire({p:{a:42},ignored:["x"],n:{}}),
+  wire({p:{},n:{bad:false}}), wire({n:{},other:{}}),
+  new W().raw(utf8("SBW\x01\x09\x03\x01p\x00")).raw(wire({n:{},p:{x:1}}).subarray(6)).done(),
+]) check(9,logs("pn_counter",[state]));
 const bounds = ["", "", "Zz", "a0", "a0V", "a0W", "a1", "az", "b00", "A"+"0".repeat(26)+"1", "z".repeat(27), "a00", "☃"];
 function indexed(text: string, n: Uint8Array, name: string) {
   return new W().str(name).u64(1).u8(0).u64(1).u64(1).u32(0).u32(3)
