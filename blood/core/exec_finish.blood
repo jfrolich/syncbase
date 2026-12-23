@@ -11,11 +11,10 @@ fn IndexExecution.resolve_ids(mut e: IndexExecution, s: Supply, mut c: ReadCache
     if !e.tables_begun {
         e.tables_begun = true
         for f in 0..e.io.files.len() {
-            let m = e.io.files[f].meta
-            if key < m.min_key || key > m.max_key { continue }
-            let .Some(i) = m.doc_ranges.find_index({ r => r.model == key.model }) else { continue }
+            if key < e.io.files[f].min_key || key > e.io.files[f].max_key { continue }
+            let .Some(r) = e.io.files[f].docs else { continue }
             let slot = if e.io.cache.blocks { c.tables.take_pin(e.table_name(f)) ?? NO_PIN } else { NO_PIN }
-            e.tables.push(IdTable { file: f, lo: m.doc_ranges[i].first, hi: m.doc_ranges[i].last, slot })
+            e.tables.push(IdTable { file: f, lo: r.first, hi: r.last, slot })
         }
         e.missing_ids = e.unknown_ids(c)
     }
@@ -90,25 +89,12 @@ fn IndexExecution.table_name(e: IndexExecution, file: u64) -> str {
     out
 }
 
-/// The documents of `need_ids` that no table has. A table without gaps needs no search.
+/// The documents of `need_ids` that no table has.
 fn IndexExecution.unknown_ids(e: IndexExecution, c: ReadCaches) -> DocSet64 {
-    let rest = e.need_ids.clone()
-    for x in e.tables {
-        if x.slot == NO_PIN { continue }
-        let .Some(t) = c.tables.at(x.slot) else { continue }
-        if t.len() == 0 || rest.is_empty() { continue }
-        let known = DocSet64 {}
-        let from: u64 = 0
-        let at = rest.seek(std.num.max(x.lo, t.docs[0]))
-        while rest.next(mut at) is .Some(d) {
-            if d > x.hi || d > t.docs[t.len() - 1] { break }
-            if t.is_dense() { let _ = known.insert(d) } else if t.find(d, from) is .Some(i) {
-                from = i
-                let _ = known.insert(d)
-            }
-        }
-        rest = rest.difference(known)
-    }
+    let rest = DocSet64 {}
+    let hints: Vec<u64> = Vec.filled(e.tables.len(), 0)
+    let at = e.need_ids.seek(0)
+    while e.need_ids.next(mut at) is .Some(d) { if e.locate(d, mut hints, c).is_none() { let _ = rest.insert(d) } }
     rest
 }
 
@@ -126,6 +112,13 @@ fn IndexExecution.id_place(e: IndexExecution, doc: u64, mut hints: Vec<u64>, c: 
 
 @inline
 priv fn id_at(p: IdPlace, t: TailRows, c: ReadCaches) -> view str from { t, c } { if p.table == IN_MEMORY { t.id(p.pos) } else { c.doc_id(p.table, p.pos) } }
+
+/// The order of two row ids. The ids of a table that is one run ascend with their places.
+@inline
+priv fn compare_ids(a: IdPlace, b: IdPlace, t: TailRows, c: ReadCaches) -> Ordering {
+    if a.table == b.table && a.table != IN_MEMORY && c.tables.at(a.table) is .Some(x) && x.runs.len() == 1 { return a.pos.cmp(b.pos) }
+    id_at(a, t, c).cmp(id_at(b, t, c))
+}
 
 /// What orders a document without its row. `rank` is the place of its key in a walk.
 @derive(Copy)
@@ -155,12 +148,12 @@ fn IndexExecution.compare_known(e: IndexExecution, a: Known, b: Known, t: TailRo
         if f.field == "_score" {
             if a.score is .Some(x) && b.score is .Some(y) { order = compare_scores(x, y, f.direction == .Desc) }
         } else {
-            order = id_at(a.id, t, c).cmp(id_at(b.id, t, c))
+            order = compare_ids(a.id, b.id, t, c)
             if f.direction == .Desc { order = order.reverse() }
         }
         if order != .Equal { return order }
     }
-    id_at(a.id, t, c).cmp(id_at(b.id, t, c))
+    compare_ids(a.id, b.id, t, c)
 }
 
 /// Whether a document comes after the cursor.

@@ -15,7 +15,7 @@ use syncbase_core::query::index_exec::{
 };
 use syncbase_core::query::{QueryLimits, QueryResult, QuerySpec};
 use syncbase_core::{
-    decode_rows, encode_rows, BlockCache, FieldStats, BlockTransformerRef, Error, Manifest, ObjectStore, PartitionedExecution, PartitionedKind, PartitionedOutput, ReadView, Result, RowKey, RowState,
+    decode_rows, encode_row, encode_rows, BlockCache, FieldStats, BlockTransformerRef, Error, Manifest, ObjectStore, PartitionedExecution, PartitionedKind, PartitionedOutput, ReadView, Result, RowKey, RowState,
     SchemaDescriptor, SyncFilter,
 };
 
@@ -407,3 +407,38 @@ fn partitions(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     }
     Ok(())
 }
+
+/// A view with calls to time: 0 a query as a frame, 1 a count, 2 an index scan as a frame, 3 a point read.
+struct Bench { schema: SchemaDescriptor, manifest: Manifest, footers: SegmentFooters, active: MemLayer, masks: TailMasks, caches: ReadCaches, calls: Vec<(u8, String, String)> }
+
+impl Bench {
+    fn load(r: &mut BinReader<'_>) -> Result<Self> {
+        let (schema, manifest): (SchemaDescriptor, Manifest) = (json(r)?, json(r)?);
+        let (footers, active) = (SegmentFooters::new(transformer(0)), layer(r, &schema)?);
+        let masks = masks(&active, None, &manifest, &footers, &schema)?;
+        let calls = (0..r.read_u32()?).map(|_| Ok((r.read_u8()?, r.read_str()?, r.read_str()?))).collect::<Result<_>>()?;
+        Ok(Self { schema, manifest, footers, active, masks, caches: ReadCaches::new(Arc::new(BlockCache::default())), calls })
+    }
+    fn call(&self, i: u32) -> Result<i64> {
+        let v = ReadView::new(&self.schema, &S, &self.manifest, &self.footers, MemStack::new(None, &self.active), Vec::new(), [None, Some(&self.masks)], &self.caches);
+        let (code, a, b) = &self.calls[i as usize];
+        let spec = || serde_json::from_str::<QuerySpec>(a).map_err(|e| Error::InvalidQuery(e.to_string()));
+        let limits = QueryLimits::default();
+        Ok(match code {
+            0 => result_frame(view_exec::query(&v, &spec()?, None, &limits)?).len() as i64,
+            1 => view_exec::count(&v, &spec()?, None, &limits)? as i64,
+            2 => v.scan_index_frame("Issue", a, b, None)?.len() as i64,
+            _ => v.get("Issue", a)?.map_or(0, |x| encode_row(&x).len() as i64),
+        })
+    }
+}
+
+/// # Safety
+/// The range is valid.
+#[no_mangle]
+pub unsafe extern "C" fn sb_view_open(p: *const u8, n: usize) -> u64 { Box::into_raw(Box::new(Bench::load(&mut BinReader::new(crate::slice(p, n))).unwrap())) as u64 }
+
+/// # Safety
+/// `h` came from `sb_view_open`.
+#[no_mangle]
+pub unsafe extern "C" fn sb_view_run(h: u64, from: u32, to: u32) -> i64 { let b = &*(h as *const Bench); (from..to).map(|i| b.call(i).unwrap()).sum() }

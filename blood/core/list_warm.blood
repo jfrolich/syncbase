@@ -19,7 +19,7 @@ pub fn ListWarm.plan(schema: SchemaDescriptor, manifest: Manifest, meta: IndexFi
     let out: Vec<ListWarm> = []
     for q in reqs {
         if c.lists.contains(q.name_in(object)) { continue }
-        let (first, end) = q.blocks_in(meta, footer)
+        let (first, end) = if q.may_be_in(meta.min_key, meta.max_key) { q.blocks_in(footer) } else { (0u64, 0u64) }
         if first < end { out.push(ListWarm { req: q.clone(), first, end }) }
     }
     out
