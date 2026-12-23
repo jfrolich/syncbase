@@ -3,7 +3,7 @@
  * document sets, index files, merges and the block cache. Each engine also reads what the other
  * wrote. Fails on the first different answer; then times both.
  *
- *   bun blood/compare/index.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--bench]
+ *   bun blood/compare/index.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only merges,segments] [--bench]
  *
  * Compression may differ, so files are compared by what readers find in them. `compare/rust/src/index.rs`
  * answers -5 for an input that Rust reads and Blood refuses on purpose: Blood must answer -1.
@@ -85,14 +85,15 @@ function files() {
   }
 
   function damage(x: Uint8Array, r: Rng): Uint8Array {
-    const k = r.int(6), at = r.int(x.length);
+    const k = r.int(7), at = r.int(x.length);
     if (k === 0) return Uint8Array.from([...x, ...Array.from({ length: 1 + r.int(4) }, () => r.int(256))]);
     if (k === 1) return x.slice(0, at);
     const y = x.slice();
     if (k === 2) y[at] = r.int(256);
     else if (k === 3) y[at]! += r.pick([1, 255]);
     else if (k === 4) y[at] = r.pick([0, 0x7f, 0x80, 0xff]);
-    else y[Math.min(at, r.int(12))]! += r.pick([1, 255]); // counts, sizes and first tokens
+    else if (k === 5) y[Math.min(at, r.int(12))]! += r.pick([1, 255]); // counts, sizes and first tokens
+    else y[x.length - 1 - Math.min(at, r.int(3))]! ^= r.pick([1, 16, 128]); // the end, padded in bit-packed frames
     return y;
   }
 
