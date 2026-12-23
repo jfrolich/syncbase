@@ -57,7 +57,7 @@ def note(space, events):
 
 
 class Fragment(Exception):
-    """Rust's log has a patch for a row that this listener never had."""
+    """Rust sent a part of a row that this listener never had, or took one that it should keep."""
 
 
 class Now:
@@ -82,6 +82,7 @@ class Writer(threading.Thread):
         self.n, self.rng, self.space, self.ws = n, rng, SPACES[n % len(SPACES)], n % 3 == 2
         self.rows = {}   # key -> (fields, groups), or None once deleted
         self.count, self.server, self.conn = 0, None, None
+        self.over = set()  # commits sent to more than one server
 
     def close(self):
         if self.conn:
@@ -101,6 +102,8 @@ class Writer(threading.Thread):
                 if not m:
                     raise OSError('closed')
                 if m['type'] in ('result', 'error') and m.get('id') == self.count:
+                    if m['type'] == 'error' and m['status'] == 500 and self.server.stopping:
+                        raise OSError('stopping')
                     check(m['type'] == 'result', m)
                     return m['result']
         c = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=timeout*opts.slow) if self.ws or not self.conn else self.conn
@@ -126,7 +129,7 @@ class Writer(threading.Thread):
 
     def commit(self, mutations):
         """Until the server says what became of it: over kills, a retry has the same id."""
-        tries = 0
+        tries, servers = 0, set()
         while not Now.stop.is_set():
             self.count += 1
             try:
@@ -135,7 +138,10 @@ class Writer(threading.Thread):
                 tries += 1
                 self.close()
                 time.sleep(.05)
+                servers.add(self.server)
                 continue
+            if servers-{self.server}:
+                self.over.update(m['clientEventId'] for m in mutations)
             counts['commits'] += 1
             counts['retries'] += tries > 0
             counts['retries known'] += bool(tries and r.get('ackedClientEventIds'))
@@ -247,8 +253,9 @@ class Listener(threading.Thread):
         super().__init__(daemon=True)
         self.n, self.rng, self.space = n, rng, SPACES[n % len(SPACES)]
         self.groups = rng.choice(['a', 'b', 'a,b', 'c', 'a,b,c'])
-        self.rows, self.cursor, self.heard, self.paged, self.unsure = None, 0, None, False, False
+        self.rows, self.cursor, self.heard, self.unsure = None, 0, None, False
         self.past = collections.defaultdict(lambda: collections.deque(maxlen=8))  # what became of each row
+        self.trail = collections.deque(maxlen=12)  # what the listener did
 
     def http(self, route, body):
         return self.server.call(route, body, groups=self.groups, workspace=self.space, timeout=20*opts.slow)
@@ -257,12 +264,14 @@ class Listener(threading.Thread):
         r = self.http('bootstrap', dict(models=['Team', 'Issue']))
         self.rows = {(x['key']['model'], x['key']['id']): [x['row']['updatedSeq'], *row_of(x['row'])] for x in r['rows'] if x['row']['deletedAt'] is None}
         self.cursor, self.unsure = r['headSeq'], False
+        self.trail.append(('loaded', self.cursor))
         for k, v in self.rows.items():
             self.past[k].append(('loaded', v[0]))
         counts['listeners loaded'] += 1
 
-    def take(self, events, evicted, seq):
+    def take(self, events, evicted, seq, delta=False):
         note(self.space, events)
+        self.latest = {(e['op']['model'], e['op']['id']) for e in events}
         last = 0
         for e in events:
             check(e['seq'] > last, 'order', last, e['seq'])
@@ -284,11 +293,12 @@ class Listener(threading.Thread):
                 if not old and op['op'] == 'patch' and self.server.exe == opts.rust and not key[1].startswith('shared'):
                     counts['fragments from Rust'] += 1
                     raise Fragment()
-                # In a catch-up the row can have left again by a later commit.
-                later = self.paged or key in [(k['model'], k['id']) for k in evicted] or any(
-                    (x['op']['model'], x['op']['id']) == key and x['seq'] > last for x in events)
-                check(op['op'] == 'patch' and (old or key[1].startswith('shared') or later),
-                      self.space, 'listener', self.n, 'of', self.groups, 'has no row for', e, list(self.past[key]))
+                fine = op['op'] == 'patch' and (key[1].startswith('shared') or old)
+                if not fine and op['op'] == 'patch' and delta:
+                    # The row has left again since: what follows must say so, or the copies differ.
+                    counts['parts of rows that left again'] += 1
+                    fine = True
+                check(fine, self.space, 'listener', self.n, 'of', self.groups, 'has no row for', e, list(self.past[key]), list(self.trail), self.cursor, history(self.space, key))
                 self.rows[key] = [last, {**(old[1] if old else {}), **op['fields']}, groups]
             counts['events heard'] += 1
         for k in evicted:
@@ -308,11 +318,11 @@ class Listener(threading.Thread):
                 counts['heads that Rust took back'] += 1
                 return self.load()
             check(r['headSeq'] >= self.cursor, self.space, 'head', r['headSeq'], 'after', self.cursor)
-            self.paged |= r['hasMore']
-            self.take(r['events'], r.get('evictedKeys') or [], r['headSeq']+1)
+            self.trail.append(('delta', self.cursor, r['headSeq'], len(r['events']), r['hasMore']))
+            self.take(r['events'], r.get('evictedKeys') or [], r['headSeq']+1, True)
             counts['catch-ups'] += 1
             if not r['hasMore']:
-                self.cursor, self.paged = r['headSeq'], False
+                self.cursor = r['headSeq']
                 return
             self.cursor = r['events'][-1]['seq']
 
@@ -320,6 +330,7 @@ class Listener(threading.Thread):
         self.server = Now.server
         if self.rows is None or self.unsure or self.rng.random() < .1:
             self.load()
+        self.trail.append(('joins', Path(self.server.exe).name, self.cursor))
         with Peer(self.server, f'l{self.n}&workspace={self.space}', after=self.cursor, groups=self.groups, timeout=.5) as p:
             p.send(type='hello', subscriptions=[], lastSeq=self.cursor, schemaVersion=1, ackId=1)
             if self.server.exe == opts.rust:
@@ -337,6 +348,10 @@ class Listener(threading.Thread):
                     return
                 self.unsure = False
                 if m['type'] == 'evict':
+                    if self.server.exe == opts.rust and any((k['model'], k['id']) in self.latest for k in m['keys']):
+                        # Rust also names a row that came back with the same commits.
+                        counts['rows that Rust drops wrongly'] += 1
+                        raise Fragment()
                     if m['headSeq'] >= self.cursor:
                         self.take([], m['keys'], m['seq'])
                     continue
@@ -345,6 +360,7 @@ class Listener(threading.Thread):
                 b = m['batch']
                 if b['prevSeq'] > self.cursor:
                     counts['gaps'] += 1
+                    self.trail.append(('gap', b['prevSeq'], b['headSeq']))
                     self.catch_up()
                 elif b['headSeq'] > self.cursor:
                     self.take(b['events'], b.get('evictedKeys') or [], b['headSeq']+1)
@@ -490,8 +506,10 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
         shutil.rmtree(keep, ignore_errors=True)
         shutil.copytree(d, keep)
 twice = {k: v for k, v in commits.items() if len(v) > 1}
+# A server that starts knows the commits in its log, which a flush empties. Without a restart none may repeat.
+known = set().union(*(w.over for w in writers))
+errors += [f'{k} committed at {v} without a restart' for k, v in twice.items() if k[1] not in known]
 counts['committed twice'] = len(twice)
 print(dict(counts))
-print('some committed twice:', list(twice.items())[:5]) if twice else None
 print('\n'.join(errors) if errors else f'PASS {time.time()-start:.0f} s, seed {opts.seed}')
 sys.exit(bool(errors))
