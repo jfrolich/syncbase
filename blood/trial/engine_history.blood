@@ -164,7 +164,8 @@ pub fn sb_engine_step(h: u64, code: u32, data: [u8], mut out: [u8]) -> i64 {
         } catch {
             // The store failed: the call may succeed later.
             syncbase.core.ObjectError.Storage | syncbase.core.ObjectError.NotFound => failed = -2
-            _ => failed = -1
+            syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform |
+                syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => failed = -1
         }
         std.hot.box_put(h,move e)
         if failed != 0 { return failed }
