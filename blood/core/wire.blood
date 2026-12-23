@@ -31,7 +31,7 @@ priv fn wire_blob(mut w: std.bytes.Bytes, b: [u8]) {
     write_varint(mut w, b.len())
     w.push_bytes(b)
 }
-priv fn write_wire(mut w: std.bytes.Bytes, v: WireValue) {
+pub fn write_wire(mut w: std.bytes.Bytes, v: WireValue) {
     match v {
         .Null => w.push_byte(0)
         .Undefined => w.push_byte(1)

@@ -47,32 +47,42 @@ priv fn js_string(j: Json) -> str {
         .Object(_) => "[object Object]"
     }
 }
-pub fn eval_sync_groups(templates: Vec<str>, row: Json) -> Vec<str> {
-    let groups: Vec<str> = []
-    for tpl in templates {
-        let out: str = ""
-        let i: u64 = 0
-        let start: u64 = 0
-        while i < tpl.len() {
-            if tpl.byte(i) != '{' { i += 1; continue }
-            let at = i
-            i += 1
-            while i < tpl.len() {
-                let b = tpl.byte(i)
-                if b >= 128 || (b != '_' && !rust_alphanumeric(b.to_u32())) { break }
-                i += 1
-            }
-            if i > at+1 && i < tpl.len() && tpl.byte(i) == '}' {
-                out.push(tpl[start..at])
-                out.push(js_string(row.get(tpl[at+1..i])))
-                i += 1
-                start = i
-            }
+/// `js_string` of a member of `row`, the last by that name.
+priv fn push_member(mut out: str, row: Json, name: str) {
+    if row is .Object(entries) {
+        let i = entries.len()
+        while i > 0 {
+            i -= 1
+            if entries[i].0 != name { continue }
+            if entries[i].1 is .String(s) { out.push(s) } else { out.push(js_string(entries[i].1)) }
+            return
         }
-        out.push(tpl[start..])
-        groups.push(move out)
     }
-    groups
+    out.push("undefined")
+}
+pub fn eval_sync_groups(templates: Vec<str>, row: Json) -> Vec<str> { [eval_sync_group(tpl, row) for tpl in templates] }
+pub fn eval_sync_group(tpl: str, row: Json) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < tpl.len() {
+        if tpl.byte(i) != '{' { i += 1; continue }
+        let at = i
+        i += 1
+        while i < tpl.len() {
+            let b = tpl.byte(i)
+            if b >= 128 || (b != '_' && !rust_alphanumeric(b.to_u32())) { break }
+            i += 1
+        }
+        if i > at+1 && i < tpl.len() && tpl.byte(i) == '}' {
+            out.push(tpl[start..at])
+            push_member(mut out, row, tpl[at+1..i])
+            i += 1
+            start = i
+        }
+    }
+    out.push(tpl[start..])
+    out
 }
 
 // serde_json compares integer and floating variants separately, but -0.0

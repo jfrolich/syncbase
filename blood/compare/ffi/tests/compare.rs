@@ -350,6 +350,8 @@ fn functions_answer_the_same_text() {
         both(&format!("client rows {j}"), || result(client_rows_from_engine(j.into())));
         both(&format!("result {j}"), || result(client_query_result_from_engine(j.into(), "M".into())));
         both(&format!("lock {j}"), || result(schema_json_from_lockfile(j.into())));
+        both(&format!("groups of {j}"), || result(eval_sync_groups(j.into(), "{\"a\":1.5,\"a\":[1,null,{}]}".into())));
+        both(&format!("groups of [{j},..]"), || result(eval_sync_groups(format!("[\"é{{a}}\\n{{}}\",{j}]"), "{\"a\":1.5,\"a\":[1,null,{}]}".into())));
         both(&format!("groups {j}"), || result(eval_sync_groups("[\"a:{b}\",\"{x}\",\"{\"]".into(), j.into())));
         for op in ["increment", "set", "setAdd", "setRemove", "append", "serverOnly", "wat"] {
             both(&format!("command {op} {j}"), || result(eval_declarative_command(json!({ "kind": op, "field": "a", "byPayloadField": "b", "fromPayloadField": "b", "payloadField": "b" }).to_string(), Some(j.into()), "{\"b\":2}".into())));
