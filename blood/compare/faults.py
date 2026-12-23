@@ -343,6 +343,29 @@ def a_row_that_comes_back_is_not_evicted(exe, d, probe):
 
 
 @case
+def reads_show_no_commit_that_can_be_lost(exe, d, probe):
+    """A head that a client got from a read is in the log: `/sync/delta` knows it too."""
+    with Server(exe, d) as s:
+        stop = threading.Event()
+        def work(c):
+            n = 0
+            while not stop.is_set():
+                s.put(f'{c}-{n}')
+                n += 1
+        early = 0
+        reads = [('bootstrap', None), ('query', dict(model='Team', limit=1)), ('partial?model=Team&index=id&value=0-0', None)]
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            tasks = [pool.submit(work, c) for c in range(4)]
+            for i in range(300):
+                r = s.call(*reads[i % 3])
+                early += s.call('delta', dict(lastSeq=1 << 50))['headSeq'] < r.get('headSeq', r.get('firstSeq'))
+            stop.set()
+            for t in tasks:
+                t.result()
+    return blood_only(exe, early == 0, f'{early} of 300 too early')
+
+
+@case
 def a_slow_disk_does_not_stop_the_sockets(exe, d, probe):
     """Pings are answered while mutations of other sockets wait for the disk."""
     with Server(exe, d) as s:

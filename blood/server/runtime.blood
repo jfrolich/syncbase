@@ -75,12 +75,13 @@ fn Runtime.commit(rt: Runtime, move commit: Commit, move reply: Reply) needs { s
         .Err(e) => match e { .Full { item } | .Closed { item } => item.refuse(rt.post) }
     }
 }
-fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { std.sys.Fs } {
+fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     if s.failed.load(.Acquire) { return error_answer() }
+    let head: u64 = 0
     let value: Option<syncbase.core.WireValue> = match call {
         .Delta(after,limit) => { let batch: Option<Batch> = try s.delta(after,user.sync_groups,limit,opts); if batch is .Some(b) { .Some(server_batch(b)) } else { .None } }
         .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
-            s.look { e,mut c => { let v: Option<syncbase.core.WireValue> = try bootstrap(e,mut c,models,user.sync_groups,opts.schema_version); v } }
+            s.look { e,mut c => { head = e.head_seq(); let v: Option<syncbase.core.WireValue> = try bootstrap(e,mut c,models,user.sync_groups,opts.schema_version); v } }
         }
         .Point(model,id) => {
             // Decode and format the row after others have the engine again.
@@ -90,11 +91,16 @@ fn read_call(s: Space, user: User, call: Call, opts: Options) -> Answer needs { 
                     if move row is .Some(r) { .Some((move r,e.head_seq())) } else { .None }
                 }
             }
-            if found is .Some(pair) { let v: Option<syncbase.core.WireValue> = try point_result(pair.0,model,id,user.sync_groups,pair.1,opts.schema_version); v } else { .None }
+            if found is .Some(pair) {
+                // The row was the same at every head since its last change.
+                if pair.0 is .Some(row) { head = row.updated() }
+                let v: Option<syncbase.core.WireValue> = try point_result(pair.0,model,id,user.sync_groups,std.num.max(head,std.num.min(pair.1,s.head())),opts.schema_version); v
+            } else { .None }
         }
         .Partial(spec) => return s.read("partial",spec,user.sync_groups,false,opts.schema_version)
         .Read(kind,body) => return s.read(kind,body.spec,user.sync_groups,body.analyze,opts.schema_version)
     }
+    if !s.durable(head) { return error_answer() }
     if move value is .Some(v) { Answer { value: move v } } else { error_answer() }
 }
 
@@ -117,7 +123,7 @@ fn Runtime.command(rt: Runtime, name: str, workspace: Option<str>) -> str needs 
         for line in lines { if line != "ok" { return line.clone() } }
         "ok"
 }
-fn Runtime.request(rt: Runtime, user: User, call: Call) -> Answer needs { std.sys.Fs } {
+fn Runtime.request(rt: Runtime, user: User, call: Call) -> Answer needs { std.sys.Fs, std.sys.Clock } {
         let .Some(space) = rt.space(user.workspace_id) else { return error_answer() }
         let answer = space.with { s => read_call(s,user,call,rt.opts) }
         let_go(move space)

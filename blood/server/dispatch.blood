@@ -27,7 +27,7 @@ fn count_of(n: f64) -> u64 {
     if n >= 18446744073709551616.0 { return std.u64.MAX }
     n.to_u64()
 }
-priv fn partial(rt: Runtime, user: User, model: str, index: str, key: str, limit: Option<f64>, cursor: Option<syncbase.core.WireValue>) -> Answer needs { std.sys.Fs } {
+priv fn partial(rt: Runtime, user: User, model: str, index: str, key: str, limit: Option<f64>, cursor: Option<syncbase.core.WireValue>) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     if rt.opts.schema.get_model(model) is .None { return bad("unknown model: $model") }
     if (index == "id" || index == "_id") && limit.is_none() && cursor.is_none() { return rt.request(user,.Point(model.clone(),key.clone())) }
     let .Ok(spec) = try partial_spec(rt.opts.schema,model,index,key,limit,cursor) else { return bad("invalid query") }
@@ -35,7 +35,7 @@ priv fn partial(rt: Runtime, user: User, model: str, index: str, key: str, limit
 }
 /// The answer to a request, or the commit that will answer it.
 enum Step { Answer(Answer), Commit(Vec<Mutation>) }
-fn dispatch(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Step needs { std.sys.Fs } {
+fn dispatch(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Step needs { std.sys.Fs, std.sys.Clock } {
     if kind == "mutate" {
         return try { .Commit(mutations_of(body)?) } catch { InvalidMutation { reason } => .Answer(bad(reason)) }
     }
@@ -52,7 +52,7 @@ priv fn mutations_of(body: syncbase.core.WireValue) -> Vec<Mutation> fails { Inv
     }
     mutations
 }
-priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Answer from {} needs { std.sys.Fs } {
+priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Answer from {} needs { std.sys.Fs, std.sys.Clock } {
     if kind == "delta" {
         let after = num(query,body,"lastSeq") ?? (num(query,body,"afterSeq") ?? 0.0)
         if !after.is_finite() || after < 0.0 { return bad("lastSeq must be a non-negative number") }

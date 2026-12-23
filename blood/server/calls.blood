@@ -123,7 +123,7 @@ priv fn answer_http(rt: Runtime, move job: http.OffloadJob<http.Outcome>, req: h
 /// More than the reactor takes connections, each with one request at a time.
 priv const MAX_CALLS: u64 = 65536
 
-priv fn on_words(rt: Runtime, peer: u64, user: User, words: Words, binary: bool, answer: bool) needs { std.sys.Fs } {
+priv fn on_words(rt: Runtime, peer: u64, user: User, words: Words, binary: bool, answer: bool) needs { std.sys.Fs, std.sys.Clock } {
     let msg: syncbase.core.WireValue = .Null
     match words {
         .Parsed(v) => msg = v.clone()

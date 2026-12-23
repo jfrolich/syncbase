@@ -45,13 +45,15 @@ priv fn execute(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches
     query_result(hits,x.has_next,x.total,x.next_cursor,head)?
 }
 
-fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32) -> Answer needs { std.sys.Fs } {
-    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
-        s.look { e,mut c => try { Answer { value: execute(e,mut c,kind,spec,groups,analyze,version)? } } catch {
+fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    let head: u64 = 0
+    let answer = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        s.look { e,mut c => head = e.head_seq(); try { Answer { value: execute(e,mut c,kind,spec,groups,analyze,version)? } } catch {
             syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => Answer { status: 400, value: .Object([("error",.String("invalid query"))]) }
             syncbase.core.Error.Corrupt | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Checksum |
             syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage |
             syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform => Answer { status: 500, value: .Object([("error",.String("storage error"))]) }
         } }
     }
+    if s.durable(head) { answer } else { error_answer() }
 }
