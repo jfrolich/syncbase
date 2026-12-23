@@ -1,7 +1,7 @@
 /** Cases of live queries that `engine.ts` runs. */
-import { type Engine, W } from "./shared";
+import { type Engine, frame, keyed, W } from "./shared";
 
-export { repeatedKey, unknownInBatch };
+export { repeatedKey, repeatedResult, unknownInBatch };
 
 type Count = (name: string, n?: number) => void;
 const json = (x: unknown) => JSON.stringify(x);
@@ -47,5 +47,27 @@ function unknownInBatch(engines: [Engine, Engine], count: Count) {
     x.drop();
   }
   count("unknownInBatch");
+}
+
+/** A rerun that finds the same result does not send it, also if -0 took the place of 0 or, in Blood, if it has a NaN. */
+function repeatedResult(engines: [Engine, Engine], count: Count) {
+  for (const e of engines) {
+    const x = connected(e), f64 = (v: number) => ({ n: { t: "F64", v } });
+    write(x, 1, put("a", f64(0))); write(x, 2, put("b", f64(1)));
+    subscribe(x, json({ subId: 1, mode: "ids", spec: { model: "m", sort: [{ field: "n" }], limit: 1 } }));
+    subscribe(x, json({ subId: 2, mode: "aggregate", spec: { model: "m", aggregate: { groups: [], measures: [{ name: "min", kind: "min", field: "n" }] } } }));
+    if (update(x)?.results?.length !== 2) throw Error(`${e.name}: no first results`);
+    write(x, 3, { op: "patch", model: "m", id: "a", fields: { n: { t: "F64", v: "NEG" } } } as object);
+    if (update(x)?.results?.length) throw Error(`${e.name}: a result was sent again for -0`);
+    x.drop();
+  }
+  const blood = engines[1], x = connected(blood), nan = new W().u64(1).u8(0).u64(1).u64(1).u32(0).u32(1).str("n").u64(1).u8(0).u8(3).num(8, (d, a) => d.setFloat64(a, NaN, true)).done();
+  const hydrated = x.step(38, new W().u32(1).bytes(frame(["a", "b"].map((id) => keyed("m", id, nan)))).done());
+  subscribe(x, json({ subId: 1, mode: "ids", spec: { model: "m", sort: [{ field: "n" }], limit: 1 } }));
+  if (typeof hydrated === "number" || !update(x)?.results?.[0]?.nextCursor) throw Error("no cursor with a NaN");
+  x.step(48, new W().u32(1).done());
+  if (update(x)?.results?.length) throw Error("a result with a NaN was sent again");
+  x.drop();
+  count("repeatedResult");
 }
 
