@@ -271,6 +271,8 @@ impl SyncbaseNativeEngine {
             ),
         };
         let mut engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
+        // The clients hold part of the server's rows.
+        engine.set_replica(true)?;
         for (name, command) in commands {
             engine.register_command(name, command);
         }
@@ -348,6 +350,11 @@ impl SyncbaseNativeEngine {
     /// Rows of two partitions with one ID met since the last call, as `IdClash[]`.
     pub fn take_id_clashes(&self) -> FfiResult<String> {
         to_json(&self.lock()?.take_id_clashes())
+    }
+
+    /// Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+    pub fn take_dropped_writes(&self) -> FfiResult<String> {
+        to_json(&self.lock()?.take_dropped_writes())
     }
 
     pub fn partition_seqs(&self) -> FfiResult<String> {

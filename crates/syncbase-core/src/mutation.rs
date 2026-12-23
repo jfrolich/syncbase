@@ -541,7 +541,8 @@ impl CommandRegistry {
                 let current = match scratch.get(&key) {
                     Some(r) => Some(r.clone()),
                     None => lookup(&key)?,
-                };
+                }
+                .filter(|row| !row.incomplete);
                 for prim in self.execute(name, model, id, current.as_ref(), payload)? {
                     if let MutationOp::Command { name: inner, .. } = &prim {
                         return Err(Error::Validation(format!(

@@ -458,7 +458,6 @@ pub(super) struct EvictJob {
     keys: BTreeSet<RowKey>,
     replacement: Option<Vec<(RowKey, RowState)>>,
     cursors: Option<(u64, BTreeMap<String, u64>)>,
-    retained: BTreeSet<RowKey>,
     allowed_groups: Option<BTreeSet<String>>,
     phase: EvictPhase,
     /// Segments still to scan (key range and Bloom filter admit a key).
@@ -1506,6 +1505,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.publish_rows(keys, rows, None)
     }
 
+    /// Replace every confirmed row and the cursors with a bootstrap's. Pending writes stay, also on
+    /// rows it lacks (they may be of a slice hydrated next): the server answers them.
     pub fn replace_replica(&mut self, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>) -> Result<Vec<AffectedRow>> {
         self.finish_jobs()?;
         let mut clashes = Clashes::default();
@@ -1516,13 +1517,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(affected)
     }
 
+    /// Take `keys` out and put `rows` in, in one publication: what the server says. Pending writes
+    /// stay, also on a row that goes, until the server answers them.
     pub(super) fn publish_rows(&mut self, mut keys: BTreeSet<RowKey>, rows: Vec<(RowKey, RowState)>, cursors: Option<(u64, BTreeMap<String, u64>)>) -> Result<Vec<AffectedRow>> {
         keys.extend(rows.iter().map(|(k, _)| k.clone()));
         let Some(Job::Evict(mut job)) = self.start_evict(keys, None)? else {
             return Ok(Vec::new());
         };
         job.cursors = cursors;
-        job.retained.extend(rows.iter().map(|(key, _)| key.clone()));
         job.replacement = Some(rows);
         self.job = Some(Job::Evict(job));
         loop {
@@ -1556,7 +1558,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             keys,
             replacement: None,
             cursors: None,
-            retained: BTreeSet::new(),
             allowed_groups,
             phase: EvictPhase::Scan,
             todo,
@@ -1879,7 +1880,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             })
         };
         let drop_pending = |p: &PendingMutation| {
-            op_any(&p.op, &mut |o| evict.contains(&o.row_key()) && !j.retained.contains(&o.row_key())) || assigns_unauthorized(&p.op)
+            op_any(&p.op, &mut |o| evict.contains(&o.row_key())) || assigns_unauthorized(&p.op)
         };
         let mut rebase = replacing;
         for ov in std::iter::once(&mut self.overlay).chain(self.named_overlays.values_mut()) {
@@ -1889,8 +1890,14 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     rebase = true;
                 }
             }
-            if !replacing || j.cursors.is_some() {
-                rebase |= ov.drop_pending_where(drop_pending) > 0;
+            if !replacing {
+                for p in ov.drop_pending_where(drop_pending) {
+                    rebase = true;
+                    // A draft forked from the default view holds copies of its writes.
+                    if self.dropped.iter().all(|d| d.client_event_id != p.client_event_id) {
+                        self.dropped.push(p);
+                    }
+                }
             }
             rebase |= ov.pending().iter().any(|p| {
                 op_any(&p.op, &mut |o| matches!(o, MutationOp::Command { .. }))

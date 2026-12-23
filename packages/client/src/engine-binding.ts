@@ -149,6 +149,8 @@ export interface RustWasmEngineInstance {
   setBlockCacheBytes?(bytes: number): void;
   /** JSON `IdClash[]`: the IDs two partitions share, met since the last call. */
   takeIdClashes?(): string | undefined;
+  /** JSON `PendingMutation[]`: unconfirmed writes that went with their row since the last call. */
+  takeDroppedWrites?(): string | undefined;
   countQueryJson?(specJson: string, filterJson?: string | null): number;
   countQueryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): number;
   aggregateJson?(specJson: string, filterJson?: string | null): string;

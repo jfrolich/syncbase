@@ -318,6 +318,11 @@ export class WasmEngine {
      */
     storedObjectKeys(): string;
     /**
+     * Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
+     * JSON), or `undefined`.
+     */
+    takeDroppedWrites(): string | undefined;
+    /**
      * Rows of two partitions with one ID met since the last call (`IdClash[]` JSON), or
      * `undefined`.
      */
@@ -850,6 +855,7 @@ export interface InitOutput {
     readonly wasmengine_stepJob: (a: number, b: number) => [number, number, number, number];
     readonly wasmengine_storedManifestJson: (a: number) => [number, number, number, number];
     readonly wasmengine_storedObjectKeys: (a: number) => [number, number, number, number];
+    readonly wasmengine_takeDroppedWrites: (a: number) => [number, number, number, number];
     readonly wasmengine_takeIdClashes: (a: number) => [number, number, number, number];
     readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
     readonly wasmexecutormanifest_new: (a: number, b: number) => [number, number, number];

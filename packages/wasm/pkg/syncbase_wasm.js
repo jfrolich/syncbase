@@ -1955,6 +1955,23 @@ export class WasmEngine {
         }
     }
     /**
+     * Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
+     * JSON), or `undefined`.
+     * @returns {string | undefined}
+     */
+    takeDroppedWrites() {
+        const ret = wasm.wasmengine_takeDroppedWrites(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
      * Rows of two partitions with one ID met since the last call (`IdClash[]` JSON), or
      * `undefined`.
      * @returns {string | undefined}

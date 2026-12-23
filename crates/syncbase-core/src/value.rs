@@ -266,8 +266,8 @@ impl FieldEntry {
 /// out of nothing (a patch of a row this engine does not hold: one it
 /// evicted, or one whose slice has not arrived yet) is `incomplete` and
 /// hidden from reads like a tombstone until a `Put` or a merge with a
-/// complete row (a hydration) completes it (RFC 0004 section 10.9). An
-/// optimistic overlay starts a row it lacks as a complete one, as before.
+/// complete row (a hydration) completes it (RFC 0004 section 10.9). A pending
+/// write makes one of a row the replica lacks too.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RowState {
     pub fields: BTreeMap<String, FieldEntry>,

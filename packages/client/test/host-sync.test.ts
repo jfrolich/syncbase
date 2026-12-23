@@ -446,6 +446,37 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     expect(store.get(Issue, rid("z"))).toBeUndefined();
     host.host.dispose();
   });
+
+  test("an unsent edit of a row the client lost is answered by the server, or reported when the client gave up its groups", async () => {
+    const rejects: StoreReject[] = [];
+    const { srv, transport, host, store } = setup({ groups: ["g:1", "g:2"], onReject: (r) => rejects.push(r) });
+    const settled = async () => { await host.settled(); await store.settled(); await host.settled(); };
+    srv.commit(["g:1", "g:2"].map((g) => ({ op: { op: "put", model: "Issue", id: rid(g), fields: { title: g, status: "todo", prio: 1 }, syncGroups: [g] } as MutationOp })));
+    await store.connect();
+    await settled();
+    const rows = new Map<string, Issue>();
+    for (const g of ["g:1", "g:2"]) rows.set(g, (await store.load(Issue, rid(g)))!);
+    transport.drop();
+    for (const g of ["g:1", "g:2"]) {
+      const row = rows.get(g)!;
+      row.title = "edited offline";
+      await row.save();
+    }
+    srv.commit([{ op: { op: "patch", model: "Issue", id: rid("g:1"), fields: {}, syncGroups: ["g:3"] } as MutationOp }]);
+    transport.restore();
+    await settled();
+    // The row is gone from the screen, whole, while its edit waits for the server's answer.
+    expect([store.get(Issue, rid("g:1")), host.host.opfsHost!.engine!.get("Issue", rid("g:1"))]).toEqual([undefined, undefined]);
+    srv.process((m) => m.op.id === rid("g:1") ? "reject" : "keep");
+    await settled();
+    expect(rejects.map((r) => r.op)).toMatchObject([{ id: rid("g:1"), fields: { title: "edited offline" } }]);
+    expect(store.hostSyncStatus?.droppedWrites).toBeUndefined();
+    await store.setSyncGroups(["g:1"]);
+    await settled();
+    expect(store.pendingCount).toBe(0);
+    expect(store.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("g:2"), fields: { title: "edited offline" } }, error: expect.stringContaining("access to it ended") }]);
+    host.host.dispose();
+  });
 });
 
 /** The text codec, logging the size of every update a tab's doc applies. */
@@ -608,7 +639,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     second.host.dispose();
   });
 
-  test("after a reload, the first tab to connect does not purge the other tabs' groups (nor their pending writes)", async () => {
+  test("after a reload, the first tab to connect does not purge the other tabs' groups (nor their pending writes), and reports one the server then refuses", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
     const opfs = memoryOpfs();
@@ -634,6 +665,11 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     await settle(h2, [a2]);
     expect(pending(h2).map((o) => o.id)).toEqual([rid("y")]);
     expect(h2.host.opfsHost!.engine!.get("Issue", rid("y"))).toBeDefined();
+    // The tab that wrote it is gone, so the store lists the edit when the server refuses it.
+    srv.process(() => "reject");
+    await settle(h2, [a2]);
+    expect(pending(h2)).toEqual([]);
+    expect(a2.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("y"), fields: { title: "edited offline" } }, error: expect.stringContaining("denied") }]);
     a2.dispose();
     h2.host.dispose();
   });
@@ -894,6 +930,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       await edit(title);
       srv.process();
     }
+    await host.host.opfsHost!.flushL0();
     srv.down = true;
     for (const transport of srv.transports) transport.drop();
     const offline = ["offline 1", "offline 2", "reload 1", "reload 2"];

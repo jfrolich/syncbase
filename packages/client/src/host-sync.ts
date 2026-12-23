@@ -1486,6 +1486,7 @@ export class HostSync {
     const { batchJson, fresh, advance } = this.engineBatch(host, b, scope);
     const authorization = this._auth.signal;
     const completions = scope ? undefined : await this.enteringRows(host, b, fresh, signal);
+    const refused = host.refusedWrites(b.rejected);
     await this.write(() => host.applySyncPage(engine => {
       // A purge or socket replacement may have canceled the page while it
       // waited behind a flush. Check inside the same turn as publication.
@@ -1498,6 +1499,11 @@ export class HostSync {
       if (batchJson) engine.applyServerBatch(batchJson, completions);
       advance();
     }));
+    if (refused.length) {
+      await host.liveDurable();
+      host.reportDropped(refused);
+      this.pushStatus();
+    }
     if (scope) return;
     this.scopes.parentsChanged(host, [...b.events.flatMap(({ op }) => op.op === "batch" ? op.ops : [op]), ...b.evictedKeys ?? []]);
     if (tracks) this.advanceDurable(b.durableSeq!);

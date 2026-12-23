@@ -132,6 +132,21 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     garbage: Vec<jobs::Garbage>,
     /// Clashing rows met since [`Self::take_id_clashes`].
     clashes: Clashes,
+    /// Pending writes that went with their row since [`Self::take_dropped_writes`].
+    dropped: Vec<PendingMutation>,
+}
+
+/// The row a pending write starts from. As for confirmed ops ([`SyncbaseEngine::set_replica`]), what
+/// a write other than a put makes of a row a replica lacks is incomplete, so hidden.
+fn overlay_base<O: ObjectStore>(
+    memtable: MemStack<'_>,
+    objects: &O,
+    manifest: &Manifest,
+    footers: &SegmentFooters,
+    key: &RowKey,
+) -> Result<Option<RowState>> {
+    let row = get_confirmed_row(memtable, objects, manifest, footers, key)?;
+    Ok(row.or_else(|| manifest.replica.then(RowState::absent)))
 }
 
 /// The read layers of the memtable from the engine's fields (a free
@@ -219,6 +234,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             defer_jobs: false,
             garbage: Vec::new(),
             clashes: Clashes::default(),
+            dropped: Vec::new(),
         };
         // Objects of a job interrupted before it published (RFC 0004
         // section 10.3): nothing names them.
@@ -511,7 +527,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             confirmed_head,
             schema,
             commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            |key| overlay_base(memtable, objects, manifest, footer_cache, key),
         )?;
 
         let view = self.overlay_view(name)?;
@@ -570,7 +586,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 confirmed_head,
                 schema,
                 commands,
-                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+                |key| overlay_base(memtable, objects, manifest, footer_cache, key),
             )?;
             promoted.push(new_pending);
             touched.extend(sub);
@@ -606,7 +622,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             confirmed_head,
             schema,
             &self.commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            |key| overlay_base(memtable, objects, manifest, footer_cache, key),
         )?;
 
         let affected = self.affected_rows(touched)?;
@@ -640,6 +656,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .into_iter()
             .map(|(key, (shown, hidden))| IdClash { key, shown, hidden })
             .collect()
+    }
+
+    /// Unconfirmed writes of any view that `evict_rows` or a purge dropped with their row, each
+    /// reported once. No server will see one that was not sent before. A row the server takes away
+    /// (`ServerBatch::evicted_keys`) keeps its pending writes: the server answers them.
+    pub fn take_dropped_writes(&mut self) -> Vec<PendingMutation> {
+        std::mem::take(&mut self.dropped)
     }
 
     /// Whether a row of `keys` is held for another partition than the one given with it.
@@ -1606,7 +1629,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                         if k == key {
                             Ok(Some(merged.clone()))
                         } else {
-                            get_confirmed_row(memtable, objects, manifest, footers, k)
+                            overlay_base(memtable, objects, manifest, footers, k)
                         }
                     },
                 )?
@@ -1947,7 +1970,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             confirmed_head,
             schema,
             &self.commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            |key| overlay_base(memtable, objects, manifest, footer_cache, key),
         )
     }
 
@@ -1971,7 +1994,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         for ov in self.named_overlays.values_mut() {
             if ov.pending_len() > 0 || !ov.layer().is_empty() {
                 ov.rebase(done_ids, confirmed_head, schema, commands, |key| {
-                    get_confirmed_row(memtable, objects, manifest, footer_cache, key)
+                    overlay_base(memtable, objects, manifest, footer_cache, key)
                 })?;
             }
         }
@@ -4160,6 +4183,8 @@ mod tests {
         assert!(affected.iter().any(|a| a.key.id == rid("t1") && a.deleted));
         let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
         assert_eq!(ids, vec!["p3"]);
+        let dropped = |e: &mut SyncbaseEngine<_, _>| e.take_dropped_writes().into_iter().map(|p| p.client_event_id).collect::<Vec<_>>();
+        assert_eq!(dropped(&mut e), ["p1", "p2"]);
         assert_eq!(e.overlay_pending_mutations("draft").unwrap().len(), 1);
         assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
         assert!(e.overlay_view("draft").unwrap().get("Todo", &rid("t1")).unwrap().is_none());
@@ -4186,7 +4211,21 @@ mod tests {
         assert!(affected.iter().any(|a| a.key.id == rid("t9") && a.deleted));
         let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
         assert!(!ids.contains(&"p4") && !ids.contains(&"p5"), "{ids:?}");
+        assert_eq!(dropped(&mut e), ["p3", "p4", "p5"]);
         assert!(e.get("Todo", &rid("t9")).unwrap().is_none());
         assert!(e.get("Todo", &rid("t2")).unwrap().is_none(), "t2 was moved to team:hr optimistically");
+    }
+
+    #[test]
+    fn a_row_the_server_takes_away_keeps_its_pending_writes() {
+        let mut e = replica_engine();
+        e.apply_server_batch(&batch_of(1, vec![CommittedEvent::new(1, None, put("t1", "a", &["team:eng"]))])).unwrap();
+        e.apply_local("p1", patch("t1", "local")).unwrap();
+        let mut page = batch_of(2, vec![]);
+        page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("t1")), partition_id: None, seq: Some(2) }];
+        e.apply_server_batch(&page).unwrap();
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
+        assert_eq!(e.pending_mutations().len(), 1);
+        assert!(e.take_dropped_writes().is_empty());
     }
 }

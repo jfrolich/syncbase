@@ -882,6 +882,8 @@ internal open class UniffiVTableCallbackInterfaceNativeCommandHandler(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -980,6 +982,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version(`ptr`: Pointer,`version`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_id_clashes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_clone_yrsdocument(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1266,6 +1270,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_yrsdocument_apply_update(
@@ -1472,6 +1478,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 47670.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes() != 31583.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes() != 758.toShort()) {
@@ -2422,6 +2431,11 @@ public interface SyncbaseNativeEngineInterface {
     fun `setSchemaVersion`(`version`: kotlin.UInt)
     
     /**
+     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     */
+    fun `takeDroppedWrites`(): kotlin.String
+    
+    /**
      * Rows of two partitions with one ID met since the last call, as `IdClash[]`.
      */
     fun `takeIdClashes`(): kotlin.String
@@ -3011,6 +3025,22 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 }
     }
     
+    
+
+    
+    /**
+     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     */
+    @Throws(FfiException::class)override fun `takeDroppedWrites`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes(
+        it, _status)
+}
+    }
+    )
+    }
     
 
     

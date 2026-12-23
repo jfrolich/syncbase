@@ -396,6 +396,17 @@ impl WasmEngine {
         serde_json::to_string(&clashes).map(Some).map_err(to_js_err)
     }
 
+    /// Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
+    /// JSON), or `undefined`.
+    #[wasm_bindgen(js_name = takeDroppedWrites)]
+    pub fn take_dropped_writes(&mut self) -> Result<Option<String>, JsValue> {
+        let dropped = self.inner.take_dropped_writes();
+        if dropped.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&dropped).map(Some).map_err(to_js_err)
+    }
+
     /// Register a command (`JsCommand`): writes and server events naming it
     /// expand through `apply`, and pending ones re-expand on every rebase.
     #[wasm_bindgen(js_name = registerCommand)]

@@ -908,6 +908,11 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func setSchemaVersion(version: UInt32) throws 
     
     /**
+     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     */
+    func takeDroppedWrites() throws  -> String
+    
+    /**
      * Rows of two partitions with one ID met since the last call, as `IdClash[]`.
      */
     func takeIdClashes() throws  -> String
@@ -1370,6 +1375,16 @@ open func setSchemaVersion(version: UInt32)throws  {try rustCallWithError(FfiCon
         FfiConverterUInt32.lower(version),$0
     )
 }
+}
+    
+    /**
+     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     */
+open func takeDroppedWrites()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes(self.uniffiClonePointer(),$0
+    )
+})
 }
     
     /**
@@ -2542,6 +2557,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 47670) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes() != 31583) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes() != 758) {

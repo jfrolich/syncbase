@@ -259,8 +259,8 @@ fn optimistic_overlay_accessors() {
     );
     assert!(ov.get(&RowKey::new("M", rid("2"))).is_none());
 
-    assert_eq!(ov.drop_pending_where(|p| p.client_event_id == "p1"), 1);
-    assert_eq!(ov.drop_pending_where(|_| false), 0);
+    assert_eq!(ov.drop_pending_where(|p| p.client_event_id == "p1").len(), 1);
+    assert!(ov.drop_pending_where(|_| false).is_empty());
     assert_eq!(ov.pending_len(), 2);
 
     ov.clear_materialized();

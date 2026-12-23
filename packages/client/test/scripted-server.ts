@@ -191,6 +191,8 @@ export class ScriptedServer {
     for (const t of this.transports) {
       const b = t.batchFor(events);
       if (b) batches.push(b);
+      // As the runtime's fanout: a write whose event the connection does not get is acknowledged.
+      for (const ev of events) if (ev.clientEventId && !shownTo(ev, new Set(t.groups))) t.ack(ev.clientEventId);
     }
     return batches;
   }

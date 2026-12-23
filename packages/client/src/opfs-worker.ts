@@ -214,7 +214,7 @@ interface JobStepResult {
   affectedCount?: number;
 }
 
-/** A saved write that could not be restored: no server will see it. */
+/** A write that will not reach the server, or that it refused after the app restarted. */
 export interface DroppedWrite {
   clientEventId: string;
   op: MutationOp;
@@ -297,7 +297,9 @@ export class OpfsWorkerHost {
 
   /** IDs two partitions share, as met since this host opened (the first `MAX_NOTICES`). */
   readonly idClashes = new Map<string, IdClash>();
-  /** Saved writes that could not be restored (the first `MAX_NOTICES`). */
+  /** Writes `pending.sbw1` held when this host opened: the tab that would hear of a reject may be gone. */
+  private readonly _restored = new Set<string>();
+  /** Writes this client gave up (the first `MAX_NOTICES`). */
   readonly droppedWrites: DroppedWrite[] = [];
 
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
@@ -768,7 +770,10 @@ export class OpfsWorkerHost {
         for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
           const refused = this.restoreWrite(engine, p);
           if (refused) dropped.push(refused);
-          else livePending.set(p.clientEventId, p);
+          else {
+            livePending.set(p.clientEventId, p);
+            this._restored.add(p.clientEventId);
+          }
         }
         // Saved before anything reports a drop: a later open could take the write and send it.
         if (dirs && dropped.length) await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire([...livePending.values()]));
@@ -986,10 +991,18 @@ export class OpfsWorkerHost {
     }
   }
 
+  /** The restored writes among those the server refused, to report once the batch that says so applied. */
+  refusedWrites(rejected: ServerBatch["rejected"]): DroppedWrite[] {
+    return rejected.flatMap(({ clientEventId, reason }) => {
+      const p = this._restored.has(clientEventId) && this._state.status === "ready" ? this._state.livePending.get(clientEventId) : undefined;
+      return p ? [{ clientEventId, op: p.op, error: reason }] : [];
+    });
+  }
+
   /** Report writes that were dropped, once `pending.sbw1` no longer lists them. */
   reportDropped(dropped: DroppedWrite[]): void {
     for (const d of dropped) {
-      console.warn(`syncbase: dropped a saved write to ${d.op.model} '${d.op.id}': ${d.error}`);
+      console.warn(`syncbase: dropped a write to ${d.op.model} '${d.op.id}': ${d.error}`);
       if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
     }
   }
@@ -1152,6 +1165,16 @@ export class OpfsWorkerHost {
 
   /** Forget live writes the engine no longer has pending (confirmed, rejected, dropped); whether any went. */
   private settleLiveWrites(ready: ReadyHost): boolean {
+    const dropped = ready.engine.takeDroppedWrites?.();
+    if (dropped) {
+      const error = "its row left this client before the server confirmed the write: access to it ended, or the app evicted it";
+      // Reported once saved: a restart that still found the write would send it.
+      void this.savePendingFile(ready).then(() => {
+        this.reportDropped((JSON.parse(dropped) as Array<{ clientEventId: string; op: Record<string, any>; partition?: string }>)
+          .map((p) => ({ clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), error })));
+        this._onNotice?.();
+      });
+    }
     if (ready.livePending.size === 0) return false;
     const json = ready.engine.pendingClientEventIds?.() ?? "[]";
     if (json === this._pendingIds) return false;

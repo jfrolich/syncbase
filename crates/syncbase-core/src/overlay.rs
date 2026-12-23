@@ -56,11 +56,11 @@ impl OptimisticOverlay {
     }
 
     /// Drop pending mutations matching `pred` (the layer is rebuilt on the next
-    /// `rebase`). Returns how many were dropped.
-    pub fn drop_pending_where(&mut self, pred: impl Fn(&PendingMutation) -> bool) -> usize {
-        let before = self.pending.len();
-        self.pending.retain(|p| !pred(p));
-        before - self.pending.len()
+    /// `rebase`) and return them.
+    pub fn drop_pending_where(&mut self, pred: impl Fn(&PendingMutation) -> bool) -> Vec<PendingMutation> {
+        let (dropped, kept) = std::mem::take(&mut self.pending).into_iter().partition(pred);
+        self.pending = kept;
+        dropped
     }
 
     /// Rebuild the layer's postings for a new schema.

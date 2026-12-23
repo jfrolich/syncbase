@@ -261,7 +261,8 @@ public final class SyncbaseClient {
     public private(set) var revision: UInt64 = 0
     /// Local writes the server has not confirmed yet.
     public private(set) var pendingCount = 0
-    /// Writes the server rejected, oldest first.
+    /// Writes the server rejected, and unconfirmed ones that went with a row this client lost
+    /// access to, oldest first.
     public private(set) var rejections: [SyncbaseRejection] = []
     /// IDs two partitions share, as met since this client opened (up to 100).
     public private(set) var idClashes: [SyncbaseIdClash] = []
@@ -449,6 +450,10 @@ public final class SyncbaseClient {
         partitionSeqs = (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
         pendingCount = (try? pendingMutations().count) ?? pendingCount
         revision &+= 1
+        let dropped = (try? parseJSON(engine.takeDroppedWrites()) as? [[String: Any]]) ?? []
+        for case let cid as String in dropped.map({ $0["clientEventId"] }) {
+            rejections.append(SyncbaseRejection(clientEventId: cid, reason: "access to its row ended before the server confirmed it"))
+        }
         takeIdClashes()
         liveQueries.removeAll { $0.query == nil }
         for live in liveQueries {
