@@ -1208,12 +1208,8 @@ fn js_key(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
         Value::Bool(b) => Some(b.to_string()),
-        Value::I64(i) => Some(i.to_string()),
-        Value::F64(f) => {
-            let mut e = crate::emit::Json::default();
-            crate::emit::Emit::num(&mut e, *f);
-            String::from_utf8(e.finish()).ok()
-        }
+        Value::I64(i) => Some(js_number(*i as f64)),
+        Value::F64(f) => Some(js_number(*f)),
         Value::String(s) | Value::Json(s) => Some(s.clone()),
         Value::Bytes(b) => Some(
             b.iter()
@@ -1222,6 +1218,12 @@ fn js_key(v: &Value) -> Option<String> {
                 .join(","),
         ),
     }
+}
+
+fn js_number(x: f64) -> String {
+    let mut out = String::new();
+    syncbase_core::value::write_number(&mut out, x);
+    out
 }
 
 fn push_hash(hashes: &mut Vec<u32>, h: u32) {

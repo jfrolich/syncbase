@@ -622,6 +622,31 @@ async fn subscription_prefixes_match_the_mirror_and_packs_after_restart() {
 }
 
 #[tokio::test]
+async fn a_slice_keyed_by_a_number_uses_its_javascript_spelling() {
+    let dir = TempDir::new("numbers");
+    let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
+    // `String(x)` in JavaScript, on both sides of where it changes notation.
+    let keys = [
+        (json!(1e-6), "0.000001"),
+        (json!(1e-7), "1e-7"),
+        (json!(-2.5e-10), "-2.5e-10"),
+        (json!(1e20), "100000000000000000000"),
+        (json!(1e21), "1e+21"),
+        (json!(9007199254740993_i64), "9007199254740992"),
+        (json!(-7), "-7"),
+    ];
+    for (i, (priority, key)) in keys.iter().enumerate() {
+        let id = format!("n{i}");
+        let op = json!({"op": "put", "model": "Issue", "id": &id, "fields": {"priority": priority}, "syncGroups": ["a"]});
+        ws.commit(commit_req(&["a"], vec![(&id, op)])).await.unwrap();
+        let slice = [subscription_hash("Issue", "priority", key)].into();
+        let page = ws.delta_for(0, &["a".into()], 100, &slice, u64::MAX).unwrap();
+        assert_eq!(seqs(&page), vec![i as u64 + 1], "{key}");
+    }
+    ws.close();
+}
+
+#[tokio::test]
 async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
     Box::pin(async move {
