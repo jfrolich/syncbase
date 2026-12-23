@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use syncbase_core::{RowKey, RowState};
@@ -324,9 +324,11 @@ macro_rules! object {
     ($name:ident, $clone:literal, $free:literal) => {
         impl $name {
             fn this(&self) -> u64 { known(call!(self.lib, $clone, this self.at; ; u64)).unwrap() }
+            /// Free the host's reference now, though calls may be under way; none may follow.
+            pub fn let_go(&self) { if !self.gone.swap(true, Ordering::SeqCst) { known(call!(self.lib, $free, this self.at; ; ())).unwrap() } }
         }
         impl Drop for $name {
-            fn drop(&mut self) { known(call!(self.lib, $free, this self.at; ; ())).unwrap() }
+            fn drop(&mut self) { self.let_go() }
         }
     };
 }
@@ -348,6 +350,7 @@ macro_rules! sure_methods {
 pub struct SyncbaseNativeEngine {
     lib: &'static Lib,
     at: u64,
+    gone: AtomicBool,
     #[cfg_attr(not(test), allow(dead_code))]
     opened: (String, Option<String>),
 }
@@ -357,14 +360,14 @@ impl SyncbaseNativeEngine {
     pub fn open(schema_json: String, storage_dir: Option<String>) -> FfiResult<Arc<Self>> {
         let opened = (schema_json.clone(), storage_dir.clone());
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open"; schema_json => String, storage_dir => Option<String>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, opened }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), opened }))
     }
     pub fn open_with_commands(schema_json: String, storage_dir: Option<String>, commands_json: Option<String>, handled: Vec<String>, handler: Option<Arc<dyn NativeCommandHandler>>) -> FfiResult<Arc<Self>> {
         let opened = (schema_json.clone(), storage_dir.clone());
         let handle = handler.map(keep_handler);
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands";
             schema_json => String, storage_dir => Option<String>, commands_json => Option<String>, handled => Vec<String>, handle => Option<u64>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, opened }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), opened }))
     }
     sure_methods! {
         head_seq() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq";
@@ -437,6 +440,7 @@ impl View<'_> {
 pub struct YrsDocument {
     lib: &'static Lib,
     at: u64,
+    gone: AtomicBool,
 }
 object!(YrsDocument, "uniffi_syncbase_ffi_fn_clone_yrsdocument", "uniffi_syncbase_ffi_fn_free_yrsdocument");
 
@@ -444,11 +448,11 @@ impl YrsDocument {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Arc<Self> {
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_yrsdocument_new"; ; u64)).unwrap();
-        Arc::new(Self { lib: lib(), at })
+        Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false) })
     }
     pub fn from_update(update: Vec<u8>) -> FfiResult<Arc<Self>> {
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_yrsdocument_from_update"; update => Vec<u8>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false) }))
     }
     sure_methods! {
         client_id() -> u64 = "uniffi_syncbase_ffi_fn_method_yrsdocument_client_id";

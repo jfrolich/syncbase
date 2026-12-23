@@ -449,3 +449,54 @@ fn file_stores_fail_with_the_same_text() {
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); std::fs::write(d.join("wal"), "").unwrap(); shown(&e.try_set_schema_version(4)) });
     finish();
 }
+
+/// On a stack of 512 KB, as Apple's threads other than the first have. Development builds of
+/// either library need more: `SYNCBASE_FFI_STACK_KB=8192`.
+#[test]
+fn deep_nesting_is_refused_with_the_same_text() {
+    let Some(l) = libs() else { return };
+    let small = move || {
+        let [a, b] = l.map(|l| with_lib(l, engine));
+        for n in [100, 126, 127, 128, 129, 200, 1000, 200_000] {
+            for (open, core, close) in [("[", "1", "]"), ("{\"a\":", "1", "}"), ("[{\"a\":", "[]", "}]")] {
+                let s = || open.repeat(n) + core + &close.repeat(n);
+                let name = |what: &str| format!("{what} {n} {open}");
+                both(&name("encode"), || result(encode_wire_json(s()).map(|_| ())));
+                both(&name("round"), || result(encode_wire_json(s()).and_then(decode_wire_json).map(|s| s.len())));
+                both(&name("groups"), || result(eval_sync_groups("[\"a\"]".into(), s())));
+                both(&name("op"), || result(engine_op_from_client(format!("{{\"op\":\"put\",\"model\":\"Issue\",\"id\":\"a\",\"fields\":{{\"tags\":{}}}}}", s())).map(|s| s.len())));
+                both(&name("lock"), || result(schema_json_from_lockfile(s())));
+                both(&name("xml"), || shown(&YrsDocument::new().try_xml_insert_nodes_json("f".into(), vec![], 0, s()).map(|_| ())));
+                for (what, f) in [("query", &(|e: &SyncbaseNativeEngine| shown(&e.try_query_json(s(), None))) as &dyn Fn(&SyncbaseNativeEngine) -> String), ("apply", &|e| shown(&e.try_apply_local("a".into(), s()))), ("batch", &|e| shown(&e.try_apply_server_batch(s())))] {
+                    same(&name(what), f(&a), f(&b));
+                }
+            }
+            let filter = |kind: &str| (0..n.min(1000)).fold("{\"type\":\"all\"}".to_string(), |f, _| if kind == "not" { format!("{{\"type\":\"not\",\"clause\":{f}}}") } else { format!("{{\"type\":\"and\",\"clauses\":[{f}]}}") });
+            let op = (0..n.min(1000)).fold(put("n", "n", 1, "eng").to_string(), |op, _| format!("{{\"op\":\"batch\",\"model\":\"Issue\",\"id\":\"n\",\"ops\":[{op}]}}"));
+            let nodes = "[{\"kind\":\"element\",\"tag\":\"p\",\"children\":".repeat(n) + "[]" + &"}]".repeat(n);
+            for kind in ["not", "and"] {
+                let spec = format!("{{\"model\":\"Issue\",\"filter\":{}}}", filter(kind));
+                same(&format!("filter {kind} {n}"), shown(&a.try_count_query_json(spec.clone(), None)), shown(&b.try_count_query_json(spec.clone(), None)));
+                both(&format!("client filter {kind} {n}"), || result(engine_query_spec_from_client(spec.clone()).map(|s| s.len())));
+            }
+            same(&format!("batches {n}"), shown(&a.try_apply_local("b".into(), op.clone())), shown(&b.try_apply_local("b".into(), op.clone())));
+            both(&format!("nodes {n}"), || {
+                let d = YrsDocument::new();
+                format!("{} {}", shown(&d.try_xml_insert_nodes_json("f".into(), vec![], 0, nodes.clone()).map(|_| ())), d.get_xml_fragment_json("f".into()).unwrap())
+            });
+        }
+        for n in [60, 63, 64, 65, 127, 128, 129, 1000, 100_000] {
+            both(&format!("frame {n}"), || result(decode_wire_json([&b"SBW\x01"[..], &[8, 1].repeat(n), &[4, 1, 0, 0, 0]].concat()).map(|s| s.len())));
+        }
+        both("tall document", || {
+            let d = YrsDocument::new();
+            for n in 0..400 { d.xml_insert_nodes_json("f".into(), vec![0; n], 0, "[{\"kind\":\"element\",\"tag\":\"p\"}]".into()).unwrap(); }
+            let again = YrsDocument::from_update(d.encode_state_as_update()).unwrap();
+            assert_eq!(d.get_xml_fragment_json("f".into()).unwrap(), again.get_xml_fragment_json("f".into()).unwrap());
+            again.xml_delete_children("f".into(), vec![], 0, 1).unwrap();
+            format!("{} {}", d.get_xml_fragment_json("f".into()).unwrap(), again.get_xml_fragment_json("f".into()).unwrap())
+        });
+        finish();
+    };
+    std::thread::Builder::new().stack_size(std::env::var("SYNCBASE_FFI_STACK_KB").map_or(512, |s| s.parse().unwrap()) << 10).spawn(small).unwrap().join().unwrap();
+}
