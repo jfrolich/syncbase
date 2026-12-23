@@ -2,7 +2,7 @@
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, flushCursor, histories, keptFooters, lateSaves, reusedImport };
+export { cachedReads, flushCursor, histories, keptFooters, lateSaves, refusedSave, reusedImport };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -268,6 +268,33 @@ function lateSaves([, e]: [Engine, Engine], count: Count) {
     x.drop();
     count(`late:${name}`);
   }
+}
+
+/** A reset that stops part way leaves a stored manifest newer than the engine's. A flush whose save is
+ * then refused still deletes the files it wrote. */
+function refusedSave(engines: [Engine, Engine], count: Count) {
+  const rows = (seq: number) => new W().bytes(frame([titled(seq, "a", `t${seq}`)])).u64(seq).done();
+  for (const landed of [1, 2]) {
+    const left = engines.map((e) => {
+      e.objects.clear();
+      const x = e.instance()!;
+      x.step(3, rows(1)); x.step(11); x.step(3, rows(2));
+      let saves = 0;
+      e.fault = (op, key) => (op === 0 && key.startsWith("@") && ++saves > landed ? "refuse" : undefined);
+      if (typeof x.step(14) !== "number") throw Error(`${e.name}: a reset without its write ${landed + 1} succeeded`);
+      delete e.fault;
+      const before = [...e.objects.keys()].sort().join();
+      e.fault = (op, key) => (op === 0 && key === "@manifest" ? "refuse" : undefined);
+      if (typeof x.step(11) !== "number") throw Error(`${e.name}: a flush without its save succeeded`);
+      delete e.fault;
+      const after = [...e.objects.keys()].sort().join();
+      if (after !== before) throw Error(`${e.name}: a refused flush after ${landed} writes of a reset left files: ${after}, before ${before}`);
+      x.drop();
+      return after;
+    });
+    same("files after a refused flush", left[0], left[1]);
+  }
+  count("refusedSave");
 }
 
 /** An import under an id that is taken, which Blood refuses, or that waits for its release. */

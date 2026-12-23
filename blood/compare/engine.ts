@@ -1,6 +1,6 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 */
 import { arg, Engine, frame as rowsFrame, keyed, rng, type Rng, row, same, W } from "./shared";
-import { cachedReads, flushCursor, histories, keptFooters, lateSaves, reusedImport } from "./histories";
+import { cachedReads, flushCursor, histories, keptFooters, lateSaves, refusedSave, reusedImport } from "./histories";
 import { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
 import { misshapen } from "./programs";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
@@ -302,7 +302,7 @@ function liveHistory(seed: number, r: Rng) {
 }
 
 const start = Number(arg("start", "1")), both: [Engine, Engine] = [rust, blood];
-for (const fixed of [cachedReads,keptFooters,lateSaves,reusedImport,repeatedKey,repeatedResult,unknownInBatch,manyRemote]) fixed(both,count);
+for (const fixed of [cachedReads,keptFooters,lateSaves,refusedSave,reusedImport,repeatedKey,repeatedResult,unknownInBatch,manyRemote]) fixed(both,count);
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
   const budget = new W().u8(r.int(12)).u8(seed % 2).u8(32);

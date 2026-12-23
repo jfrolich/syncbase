@@ -34,12 +34,14 @@ priv fn sweep_orphans(m: Manifest) needs { ObjectStore } {
 }
 
 // Publish a manifest that names the files in `written`. A save can report a failure and still
-// land. Its files then stay: a reopen needs them. If it did not land, the job deletes them; a
-// store that does not answer leaves them to the sweep of the next open.
+// land. The files that the stored manifest names then stay: a reopen needs them. The job deletes
+// the others; a store that does not answer leaves them to the sweep of the next open.
 priv fn save_files(next: Manifest, mut written: Vec<str>) needs { WalStore } fails { ObjectError } {
     WalStore.save_manifest(next) catch { e => {
-        let stored = try WalStore.load_manifest()
-        if !(stored is .Ok(m) && m.generation < next.generation) { written.clear() }
+        if (try WalStore.load_manifest()) is .Ok(m) {
+            let named = engine_objects(m,true)
+            written.retain { key => !named.contains(key) }
+        } else { written.clear() }
         fail e
     } }
     written.clear()
