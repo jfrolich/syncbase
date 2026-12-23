@@ -205,9 +205,6 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const locks = createMultiTabEnv();
     const lock = () => ({ databaseLock: { ...locks, ackMs: 30 }, onDatabaseTakeover: () => first.host.host.opfsHost!.flushL0().then(() => {}) });
     const first = open(srv, opfs, lock());
-    const rows = srv.rows(["g:1"]).filter((r) => r.key.model === "Issue");
-    first.transport.fetchPartial = async (r) => ({ firstSeq: srv.seq,
-      rows: rows.filter(({ key, row }) => String(r.indexName === "id" ? key.id : (row.fields[r.indexName] as { value: unknown }).value) === r.keyValue) });
     await first.store.connect();
     const sync = first.host.host.sync;
     await sync.loadPartial([...Array.from({ length: 202 }, (_, i) => list(i)), ...ids.map(byId)]);

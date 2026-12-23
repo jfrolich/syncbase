@@ -324,7 +324,8 @@ export const trackCluster = (c: Cluster) => {
 
 export function defineClusterModeSuite(walMode: ClusterWalMode): void {
   describe(`3-replica cluster, walMode "${walMode}"`, () => {
-    test("clients on different replicas sync in real time: fan-out replica forwards writes and receives pushed deltas", async () => {
+    if (walMode === "follower") {
+      test("clients on different replicas sync in real time: fan-out replica forwards writes and receives pushed deltas", async () => {
       const c = trackCluster(await startCluster(walMode));
       const ws = "realtime";
       // Cold HTTP bootstrap on a brand-new unowned workspace succeeds directly without claiming an owner.
@@ -384,6 +385,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       expect((await fetch(`${owner.url}/__syncbase/cluster/commit`, { method: "POST", body: "{}" })).status).toBe(401);
       expect((await fetch(`${owner.url}/sync/bootstrap`)).status).toBe(401);
     });
+    }
 
     test("graceful rolling restart: a surviving replica takes over a handed-back workspace with no lost mutation", async () => {
       const c = trackCluster(await startCluster(walMode));

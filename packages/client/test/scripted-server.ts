@@ -130,10 +130,16 @@ export class ScriptedServer {
     return b ? decodeRow(b) : null;
   }
 
+  /** The live rows as of the last commit. */
+  private live(): Array<{ key: RowKey; row: RowState }> {
+    return (this._live ??= decodeRows(this.engine.exportConfirmedRows!(false)).filter((r) => !isRowDeleted(r.row)));
+  }
+  private _live: Array<{ key: RowKey; row: RowState }> | null = null;
+
   /** Ids of the live rows of `model`. */
   rowIds(model: string): string[] {
-    return decodeRows(this.engine.exportConfirmedRows!(false))
-      .filter((r) => r.key.model === model && !isRowDeleted(r.row))
+    return this.live()
+      .filter((r) => r.key.model === model)
       .map((r) => r.key.id);
   }
 
@@ -146,7 +152,7 @@ export class ScriptedServer {
   /** Live rows visible to `groups`. */
   rows(groups: readonly string[]): Array<{ key: RowKey; row: RowState }> {
     const allowed = new Set(groups);
-    return decodeRows(this.engine.exportConfirmedRows!(false)).filter((r) => !isRowDeleted(r.row) && visibleTo(r.row.syncGroups, allowed));
+    return this.live().filter((r) => visibleTo(r.row.syncGroups, allowed));
   }
 
   private partitionOf(key: RowKey): string | undefined {
@@ -168,6 +174,7 @@ export class ScriptedServer {
       const before = this.row(key)?.syncGroups ?? [];
       const pid = this.partitionOf(key);
       const seq = pid ? ++this.partitionSeqs[pid]! : ++this.seq;
+      this._live = null;
       this.engine.applyServerBatch(
         JSON.stringify({ events: [{ seq, partitionId: pid, clientEventId: clientEventId ?? null, op: opToRustJson(op) }],
           rejected: [], headSeq: seq, partitionSeqs: pid ? { [pid]: seq } : undefined }),
