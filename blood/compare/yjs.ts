@@ -1,0 +1,200 @@
+// bun compare/yjs.ts --seeds 20000 [--bench] from blood/ after building both Wasm modules.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type * as Yjs from "../../examples/docs/node_modules/yjs";
+
+const Y: typeof Yjs = require(process.env.YJS_PATH ?? resolve(import.meta.dir, "../../examples/docs/node_modules/yjs"));
+const arg = (key: string, fallback: string) => {
+  const i = process.argv.indexOf(`--${key}`);
+  return i < 0 ? fallback : process.argv[i + 1]!;
+};
+const enc = new TextEncoder(), dec = new TextDecoder();
+const empty = new Uint8Array(0);
+const cap = 4 << 20;
+enum Op { Merge, Apply, Full, Vector, Diff, Text, Insert, Delete, Set }
+
+class Wasm {
+  e: any;
+  input: number;
+  output: number;
+  constructor(path: string) {
+    const mod = new WebAssembly.Module(readFileSync(path));
+    const imports: WebAssembly.Imports = {};
+    for (const { module, name } of WebAssembly.Module.imports(mod)) {
+      if (!module.startsWith("__wbindgen")) throw Error(module);
+      (imports[module] ??= {})[name] = name.startsWith("__wbg_getRandomValues_")
+        ? (ptr: number, len: number) => { crypto.getRandomValues(new Uint8Array(this.e.memory.buffer, ptr, len)); }
+        : () => { throw Error(`unexpected wasm-bindgen call ${name}`); };
+    }
+    this.e = new WebAssembly.Instance(mod, imports).exports;
+    this.e.__wasm_call_ctors?.();
+    const alloc = () => this.e.buffer ? this.e.buffer(cap) : this.e.blood_alloc(cap, 16);
+    this.input = alloc();
+    this.output = alloc();
+  }
+  open(id: number) { return (this.e.yjs_open ?? this.e.open)(id) as bigint; }
+  close(h: bigint) { (this.e.yjs_close ?? this.e.close)(h); }
+  call(h: bigint, op: Op, data: Uint8Array = empty, i = 0, n = 0, reject = false) {
+    if (data.length > cap) throw Error("oversize request");
+    new Uint8Array(this.e.memory.buffer, this.input, data.length).set(data);
+    const size = (this.e.yjs_call ?? this.e.call)(h, op, i, n, this.input, data.length, this.output, cap);
+    if (reject && size === -1) return empty;
+    if (reject || size < 0) throw Error(`${Op[op]} returned ${size}, input ${data.slice(0, 100)}`);
+    return new Uint8Array(this.e.memory.buffer, this.output, size).slice();
+  }
+}
+
+const blood = new Wasm(arg("blood", "/tmp/yjs-blood.wasm"));
+const rust = new Wasm(arg("rust", "/tmp/yjs-rust/wasm32-unknown-unknown/release/yjs_rust.wasm"));
+function frame(log: Uint8Array[]) {
+  const data = new Uint8Array(log.reduce((n, b) => n + b.length + 4, 0));
+  let p = 0;
+  for (const b of log) {
+    new DataView(data.buffer).setUint32(p, b.length, true);
+    data.set(b, p + 4);
+    p += b.length + 4;
+  }
+  return data;
+}
+let seed = 0, edits = 0, deliveries = 0, merges = 0, exact = 0, damaged = 0;
+function same(label: string, a: unknown, b: unknown) {
+  if (String(a) !== String(b)) throw Error(`seed ${seed}, ${label}: ${a} != ${b}`);
+}
+const vector = (bytes: Uint8Array) => JSON.stringify([...Y.decodeStateVector(bytes)].sort());
+// yrs iterates its client hash table when writing a delete set. Re-encode
+// multi-client sets in lib0 order before comparing the update bytes.
+const ordered = (b: Uint8Array) => Y.mergeUpdates([b, Uint8Array.of(0, 0)]);
+class Replica {
+  js = new Y.Doc();
+  b: bigint;
+  r: bigint;
+  constructor(id: number) {
+    this.b = blood.open(id);
+    this.r = rust.open(id);
+    this.js.clientID = id;
+  }
+  close() { blood.close(this.b); rust.close(this.r); this.js.destroy(); }
+  check() {
+    const value = this.js.getText("body").toString();
+    same("Rust text", dec.decode(rust.call(this.r, Op.Text)), value);
+    same("Blood text", dec.decode(blood.call(this.b, Op.Text)), value);
+    const sv = vector(Y.encodeStateVector(this.js));
+    same("Rust vector", vector(rust.call(this.r, Op.Vector)), sv);
+    same("Blood vector", vector(blood.call(this.b, Op.Vector)), sv);
+  }
+  apply(data: Uint8Array) {
+    blood.call(this.b, Op.Apply, data);
+    rust.call(this.r, Op.Apply, data);
+    Y.applyUpdate(this.js, data);
+    deliveries++;
+  }
+  edit(op: Op, index: number, count: number, str: string) {
+    const text = this.js.getText("body");
+    const sv = Y.encodeStateVector(this.js);
+    const data = enc.encode(str);
+    const b = blood.call(this.b, op, data, index, count);
+    const r = rust.call(this.r, op, data, index, count);
+    if (op === Op.Delete) same("delete update", ordered(b), ordered(r));
+    else {
+      same("edit update", b, r);
+      same("local full", blood.call(this.b, Op.Full), rust.call(this.r, Op.Full));
+    }
+    if (op === Op.Delete) text.delete(index, count);
+    else text.insert(Math.min(index, text.length), str);
+    const j = Y.encodeStateAsUpdate(this.js, sv);
+    edits++;
+    this.check();
+    return [b, r, j];
+  }
+}
+
+const seeds = Number(arg("seeds", "100"));
+for (seed = 1; seed <= seeds; seed++) {
+  let state = seed;
+  const random = (n: number) => {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    return (state >>> 0) % n;
+  };
+  const peers = [new Replica(10), new Replica(21), new Replica(32)];
+  const a = peers[0]!;
+  const base = a.edit(Op.Set, 0, 0, `a😀e\u0301${random(100)}z`);
+  peers[1]!.apply(base[0]!); peers[2]!.apply(base[1]!);
+  const log = [base[2]!];
+  for (const peer of peers) {
+    for (let k = 0; k < 2; k++) {
+      const s = peer.js.getText("body").toString();
+      const offsets = [0];
+      for (const c of s) offsets.push(offsets.at(-1)! + c.length);
+      const p = random(offsets.length);
+      const i = offsets[p]!;
+      const del = k === 1 && i < s.length && random(2) === 0;
+      const n = del ? offsets[p + 1 + random(offsets.length - p - 1)]! - i : 0;
+      const chunk = ["🚀", "Z", "a\u0308", "λ", "ab"][random(5)]!;
+      const updates = peer.edit(del ? Op.Delete : Op.Insert, i, n, del ? "" : chunk);
+      log.push(updates[random(3)]!);
+    }
+  }
+  const batch = frame(log);
+  const merged = blood.call(a.b, Op.Merge, batch);
+  const reference = rust.call(a.r, Op.Merge, batch);
+  merges++;
+  if (Y.decodeUpdate(reference).ds.clients.size <= 1) { same("merge bytes", merged, reference); exact++; }
+  else same("merge ordered", ordered(merged), ordered(reference));
+  const all = [merged, reference, Y.mergeUpdates(log)];
+  for (let i = 0; i < peers.length; i++) {
+    const peer = peers[i]!;
+    const j = 2 + 2 * ((i + 1) % peers.length);
+    peer.apply(log[j]!); peer.apply(log[j]!); peer.apply(log[j - 1]!);
+    peer.apply(all[i]!);
+    peer.check();
+    same("convergence", peer.js.getText("body"), a.js.getText("body"));
+  }
+  const fresh = new Replica(77);
+  fresh.apply(merged);
+  fresh.check();
+  same("checkpoint", fresh.js.getText("body"), a.js.getText("body"));
+  const sv = Y.encodeStateVector(fresh.js);
+  fresh.apply(blood.call(a.b, Op.Diff, sv));
+  const rf = rust.call(a.r, Op.Full), bf = blood.call(a.b, Op.Full);
+  // After concurrent deletes the two engines can squash adjacent tombstones
+  // differently. Replay each checkpoint alone, not over an already synced doc.
+  if (!Y.decodeUpdate(rf).ds.clients.size) same("full", bf, rf);
+  for (const full of [rf, bf]) {
+    const restored = new Replica(78);
+    restored.apply(full);
+    restored.check();
+    same("full replay", restored.js.getText("body"), a.js.getText("body"));
+    same("full clocks", vector(Y.encodeStateVector(restored.js)), vector(sv));
+    restored.close();
+  }
+  fresh.check();
+  const bad = merged.slice(0, random(merged.length));
+  for (const [impl, h] of [[blood, fresh.b], [rust, fresh.r]] as const) impl.call(h, Op.Apply, bad, 0, 0, true);
+  damaged++;
+  fresh.close();
+  for (const peer of peers) peer.close();
+}
+console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} damaged=${damaged}`);
+
+if (process.argv.includes("--bench")) {
+  const source = rust.open(31);
+  const large = rust.call(source, Op.Set, enc.encode("abcdefgh😀".repeat(100000)));
+  const x = enc.encode("x");
+  const batch = frame(Array.from({length: 1000}, (_, i) => rust.call(source, Op.Insert, x, 1000000 + i)));
+  rust.close(source);
+  for (const op of [Op.Insert, Op.Apply, Op.Merge]) {
+    const times = [rust, blood].map(impl => {
+      const samples: number[] = [];
+      for (let k = 0; k < 7; k++) {
+        const h = impl.open(1);
+        const start = performance.now();
+        if (op === Op.Insert) for (let i = 0; i < 10000; i++) impl.call(h, op, x, i);
+        else impl.call(h, op, op === Op.Apply ? large : batch);
+        samples.push(performance.now() - start);
+        impl.close(h);
+      }
+      return samples.sort((a,b) => a-b)[3]!;
+    });
+    console.log(`${Op[op]} yrs=${times[0]!.toFixed(3)}ms Blood=${times[1]!.toFixed(3)}ms ratio=${(times[1]! / times[0]!).toFixed(2)}`);
+  }
+}

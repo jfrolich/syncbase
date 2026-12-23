@@ -705,6 +705,8 @@ Local edits on `controller.doc` are captured automatically (via the codec's `onL
 
 The experimental Blood package `syncbase.yjs` is separate from the default Rust engine. `validate_yrs_v1_update` checks v1 framing and `merge_updates_v1` merges a log without opening a document. They reject trailing data, invalid UTF-8, zero-length blocks and clock overflow. A merge accepts up to 16 MiB of input, 100,000 blocks and 100,000 deletion ranges. Nested lib0 values have a 1,024-frame decoding limit.
 
+`YrsDocument.new(client)` and `YrsDocument.from_update(client, bytes)` take a caller-assigned unique 32-bit client ID. `get_text`, `set_text`, `insert_text` and `delete_text` use named fields and UTF-16 offsets; splitting a surrogate pair returns `Error.Invalid`. Edits return binary v1 updates. Exchange `encode_state_vector` and `encode_diff`, receive with `apply_update`, and checkpoint with `encode_state_as_update`. This prototype limits a document to 100,000 arena slots and 16 MiB of cumulative updates, including duplicates, and can return `Error.Limit` on dependency-heavy input. It is not the native bindings' rich-text implementation.
+
 **Custom codecs** implement:
 
 ```ts

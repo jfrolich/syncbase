@@ -1,1 +1,6 @@
-Package { name: "syncbase.yjs", caps: [], deps: [] }
+Package {
+    name: "syncbase.yjs"
+    caps: []
+    deps: []
+    ffi: Ffi { symbols: ["yjs_*"] }
+}

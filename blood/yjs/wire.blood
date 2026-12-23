@@ -220,7 +220,7 @@ pub fn Block.cut(b: Block, offset: u64) -> u64 fails { Error } {
 
 pub fn Block.suffix(b: Block, offset: u64) -> Block fails { Error } {
     let at = b.cut(offset)?
-    let part = b.clone()
+    let part = Block { id: b.id, size: b.size, kind: b.kind, right: b.right, keyed: b.keyed }
     part.id.clock += offset
     part.size -= offset
     if b.kind != 0 && b.kind != 10 { part.origin = Id { client: b.id.client, clock: part.id.clock - 1 } }

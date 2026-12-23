@@ -1,0 +1,324 @@
+namespace syncbase.yjs
+
+// Zero is the null link. Arena slots stay stable across vector reallocations.
+priv struct Item { block: Block, seq: u64, prev: u64, next: u64 }
+priv struct Sequence {
+    name: str
+    parent: Id
+    keyed: bool
+    key: str
+    first: u64 = 0
+}
+
+pub struct YrsDocument {
+    priv client: u64
+    priv items: Vec<Item> = []
+    priv branches: Vec<Sequence> = []
+    priv vector: Vec<Id> = []
+    priv pending: Update = Update {}
+    priv budget: u64 = 16_777_216
+}
+
+pub fn YrsDocument.new(client: u32) -> YrsDocument {
+    let d = YrsDocument { client: client.to_u64() }
+    d.items.push(Item { block: Block { id: Id {}, kind: 0 }, seq: 0, prev: 0, next: 0 })
+    d
+}
+
+pub fn YrsDocument.client_id(d: YrsDocument) -> u64 { d.client }
+
+pub fn YrsDocument.from_update(client: u32, data: [u8]) -> YrsDocument fails { Error } {
+    let d = YrsDocument.new(client)
+    d.apply_update(data)?
+    d
+}
+
+priv fn clock_for(vector: [Id], client: u64) -> u64 {
+    for id in vector { if id.client == client { return id.clock } }
+    0
+}
+
+priv fn YrsDocument.lookup(d: YrsDocument, id: Id) -> u64 {
+    if !id.present() { return 0 }
+    let i = d.items.len()
+    while i > 1 {
+        i -= 1
+        let b = d.items[i].block
+        if b.id.client == id.client && b.id.clock <= id.clock && id.clock < b.end() { return i }
+    }
+    0
+}
+
+priv fn YrsDocument.link(mut d: YrsDocument, seq: u64, prev: u64, move b: Block) fails { Error } {
+    let i = d.items.len()
+    if i > 100_000 { fail .Limit }
+    let next = if prev == 0 { d.branches[seq].first } else { d.items[prev].next }
+    d.items.push(Item { block: move b, seq, prev, next })
+    if prev == 0 { d.branches[seq].first = i } else { d.items[prev].next = i }
+    if next != 0 { d.items[next].prev = i }
+}
+
+priv fn YrsDocument.split(mut d: YrsDocument, i: u64, offset: u64) -> u64 fails { Error } {
+    if offset == 0 { return i }
+    if offset == d.items[i].block.size { return d.items[i].next }
+    if offset > d.items[i].block.size { fail .Invalid }
+    let part = d.items[i].block.suffix(offset)?
+    let at = d.items[i].block.data.len() - part.data.len()
+    let seq = d.items[i].seq
+    let j = d.items.len()
+    d.link(seq, i, move part)?
+    let prefix = d.items[i].block.data[..at].to_vec()
+    d.items[i].block.data = move prefix
+    d.items[i].block.size = offset
+    j
+}
+
+priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 {
+    for i in 0..d.branches.len() {
+        let s = d.branches[i]
+        if s.parent == b.parent && s.name == b.root && s.keyed == b.keyed && s.key == b.key { return i }
+    }
+    let seq = d.branches.len()
+    d.branches.push(Sequence { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone() })
+    seq
+}
+
+// YATA: order equal origins by client. An intervening descendant follows its
+// origin only when that origin is before the current conflict interval.
+priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error } {
+    let left = d.lookup(b.origin)
+    if left != 0 {
+        let n = b.origin.clock + 1 - d.items[left].block.id.clock
+        let _ = d.split(left, n)?
+    }
+    let right = d.lookup(b.right)
+    if right != 0 {
+        let n = b.right.clock - d.items[right].block.id.clock
+        right = d.split(right, n)?
+    }
+    let seq = if left != 0 { d.items[left].seq } else if right != 0 { d.items[right].seq } else { d.sequence(b) }
+    if right != 0 && d.items[right].seq != seq { fail .Invalid }
+    let cur = if left == 0 { d.branches[seq].first } else { d.items[left].next }
+    let seen: Vec<u64> = []
+    let accepted: u64 = 0
+    while cur != 0 && cur != right {
+        seen.push(cur)
+        let other = d.items[cur].block
+        if other.origin == b.origin {
+            if other.id.client < b.id.client { left = cur; accepted = seen.len() }
+            else if other.right == b.right { break }
+        } else {
+            let origin = d.lookup(other.origin)
+            let p: u64 = 0
+            while p < seen.len() && seen[p] != origin { p += 1 }
+            if p == seen.len() { break }
+            if p < accepted { left = cur; accepted = seen.len() }
+        }
+        cur = d.items[cur].next
+    }
+    let id = Id { client: b.id.client, clock: b.end() }
+    let v: u64 = 0
+    while v < d.vector.len() && d.vector[v].client != id.client { v += 1 }
+    if v == d.vector.len() { d.vector.push(id) } else { d.vector[v] = id }
+    if left != 0 && b.kind == 4 && d.items[left].block.kind == 4 &&
+        d.items[left].block.id.client == b.id.client && d.items[left].block.end() == b.id.clock &&
+        b.origin.client == b.id.client && b.origin.clock + 1 == b.id.clock && d.items[left].block.right == b.right {
+        d.items[left].block.data.append_copy(b.data)
+        d.items[left].block.size += b.size
+        return
+    }
+    d.link(seq, left, move b)?
+}
+
+priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion) fails { Error } {
+    let id = range.id
+    while id.clock < range.end {
+        let i = d.lookup(id)
+        if i == 0 { break }
+        let offset = id.clock - d.items[i].block.id.clock
+        i = d.split(i, offset)?
+        let n = std.num.min(range.end - id.clock, d.items[i].block.size)
+        let _ = d.split(i, n)?
+        if d.items[i].block.kind != 0 {
+            d.items[i].block.kind = 1
+            d.items[i].block.data = []
+        }
+        id.clock += n
+    }
+}
+
+priv fn YrsDocument.ready(d: YrsDocument, id: Id) -> bool {
+    !id.present() || clock_for(d.vector, id.client) > id.clock
+}
+
+priv fn YrsDocument.drain(mut d: YrsDocument) fails { Error } {
+    let work: u64 = 0
+    loop {
+        let before = d.pending.blocks.len()
+        let wait: Vec<Block> = []
+        for i in 0..before {
+            let b = d.pending.blocks[i]
+            work += 1
+            if work > 1_000_000 { fail .Limit }
+            let clock = clock_for(d.vector, b.id.client)
+            if b.end() <= clock { continue }
+            if b.id.clock > clock || !d.ready(b.origin) || !d.ready(b.right) || !d.ready(b.parent) {
+                wait.push(b.clone())
+                continue
+            }
+            let part = if clock == b.id.clock { b.clone() } else { b.suffix(clock - b.id.clock)? }
+            d.integrate(move part)?
+        }
+        d.pending.blocks = move wait
+        if d.pending.blocks.len() == before { break }
+    }
+    normalize(mut d.pending.deletes)
+    let rest: Vec<Deletion> = []
+    for i in 0..d.pending.deletes.len() {
+        let r = d.pending.deletes[i]
+        d.erase(r)?
+        let clock = clock_for(d.vector, r.id.client)
+        if clock < r.end { rest.push(Deletion { id: Id { client: r.id.client, clock: std.num.max(clock, r.id.clock) }, end: r.end }) }
+    }
+    d.pending.deletes = move rest
+}
+
+pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } {
+    if data.len() > d.budget { fail .Limit }
+    let next = d.clone()
+    next.pending.read(data)?
+    next.drain()?
+    next.budget -= data.len()
+    d = move next
+}
+
+pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    put(mut w, d.vector.len())
+    for id in d.vector { id.write(mut w) }
+    w.into_vec()
+}
+
+priv fn YrsDocument.encode(d: YrsDocument, remote: [Id], full: bool) -> Vec<u8> fails { Error } {
+    let u = if full { d.pending.clone() } else { Update {} }
+    for s in d.branches {
+        let i = s.first
+        while i != 0 {
+            let b = d.items[i].block.clone()
+            i = d.items[i].next
+            while i != 0 && b.kind == 1 {
+                let next = d.items[i].block
+                if next.kind != 1 || next.id.client != b.id.client || next.id.clock != b.end() ||
+                    next.origin.client != b.id.client || next.origin.clock + 1 != b.end() || next.right != b.right { break }
+                b.size += next.size
+                i = d.items[i].next
+            }
+            if b.kind <= 1 { u.deletes.push(Deletion { id: b.id, end: b.end() }) }
+            let clock = clock_for(remote, b.id.client)
+            if clock <= b.id.clock { u.blocks.push(move b) }
+            else if clock < b.end() { u.blocks.push(b.suffix(clock - b.id.clock)?) }
+        }
+    }
+    u.encode()?
+}
+
+pub fn YrsDocument.encode_state_as_update(d: YrsDocument) -> Vec<u8> fails { Error } {
+    let empty: Vec<Id> = []
+    d.encode(empty, true)?
+}
+
+pub fn YrsDocument.encode_diff(d: YrsDocument, data: [u8]) -> Vec<u8> fails { Error } {
+    let r = Reader { data }
+    let n = r.num()?
+    if n > 100_000 { fail .Limit }
+    let remote: Vec<Id> = []
+    for _ in 0..n { remote.push(r.id()?) }
+    if r.pos != data.len() { fail .Invalid }
+    d.encode(remote, false)?
+}
+
+priv fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {
+    for s in d.branches {
+        if !s.keyed && s.name == field && s.parent == parent { return s.first }
+    }
+    0
+}
+
+pub fn YrsDocument.get_text(d: YrsDocument, field: str) -> str {
+    let i = d.first(field, Id {})
+    let w = std.bytes.Bytes.new()
+    while i != 0 {
+        if d.items[i].block.kind == 4 { w.push_bytes(d.items[i].block.data) }
+        i = d.items[i].next
+    }
+    w.into_str_lossy()
+}
+
+priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, chunk: [u8]) -> Vec<u8> fails { Error } {
+    let u = Update {}
+    let i = d.first(field, Id {})
+    let skip = index.to_u64()
+    let remove = len.to_u64()
+    let left = Id {}
+    let right = Id {}
+    while i != 0 {
+        let b = d.items[i].block
+        let count = if b.kind <= 1 || b.kind == 6 { 0 } else { b.size }
+        if skip >= count {
+            skip -= count
+            left = Id { client: b.id.client, clock: b.end() - 1 }
+        } else if remove > 0 {
+            let n = std.num.min(remove, count - skip)
+            let id = Id { client: b.id.client, clock: b.id.clock + skip }
+            u.deletes.push(Deletion { id, end: id.clock + n })
+            remove -= n
+            skip = 0
+            left = Id { client: id.client, clock: id.clock + n - 1 }
+            if id.clock + n < b.end() { right = Id { client: id.client, clock: id.clock + n }; break }
+        } else {
+            right = Id { client: b.id.client, clock: b.id.clock + skip }
+            if skip > 0 { left = Id { client: b.id.client, clock: right.clock - 1 } }
+            break
+        }
+        i = d.items[i].next
+    }
+    if chunk.len() > 0 {
+        let id = Id { client: d.client, clock: clock_for(d.vector, d.client) }
+        let size = units(chunk)
+        if id.clock + size > 4_294_967_295 { fail .Limit }
+        let b = Block { id, size, kind: 4, origin: left, right, data: chunk.to_vec() }
+        if !left.present() && !right.present() { b.root = field.clone() }
+        u.blocks.push(move b)
+    }
+    let bytes = u.encode()?
+    // Consecutive typing at the tail needs neither a rollback snapshot nor a
+    // second decoding pass. All fallible checks precede the in-place append.
+    if u.blocks.len() == 1 && u.deletes.len() == 0 && !right.present() && left.client == d.client &&
+        d.pending.blocks.len() == 0 && d.pending.deletes.len() == 0 && left.clock + 1 == u.blocks[0].id.clock {
+        let tail = d.lookup(left)
+        if tail != 0 && d.items[tail].block.kind == 4 && !d.items[tail].block.right.present() {
+            if bytes.len() > d.budget { fail .Limit }
+            d.budget -= bytes.len()
+            d.items[tail].block.data.append_copy(u.blocks[0].data)
+            d.items[tail].block.size += u.blocks[0].size
+            for v in 0..d.vector.len() {
+                if d.vector[v].client == d.client { d.vector[v].clock += u.blocks[0].size; break }
+            }
+            return bytes
+        }
+    }
+    d.apply_update(bytes)?
+    bytes
+}
+
+pub fn YrsDocument.insert_text(mut d: YrsDocument, field: str, index: u32, chunk: str) -> Vec<u8> fails { Error } {
+    d.edit(field, index, 0, chunk)?
+}
+
+pub fn YrsDocument.delete_text(mut d: YrsDocument, field: str, index: u32, len: u32) -> Vec<u8> fails { Error } {
+    d.edit(field, index, len, "")?
+}
+
+pub fn YrsDocument.set_text(mut d: YrsDocument, field: str, value: str) -> Vec<u8> fails { Error } {
+    d.edit(field, 0, 4_294_967_295, value)?
+}
