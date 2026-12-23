@@ -335,6 +335,7 @@ crates/
   syncbase-core/        Rust storage engine, indexes, full-text search, segments, CRDTs
   syncbase-wasm/        WebAssembly target for browsers, Workers, Bun, and Node
   syncbase-ffi/         UniFFI bindings for Swift and Kotlin
+blood/                  The same engine in Blood, not published; see blood/README.md
 packages/               TypeScript npm packages (@syncbase/*) + Swift & Kotlin bindings
 examples/               Linear, Agent Orchestrator, Canvas, Docs, Spreadsheet, and Cloudflare host
 templates/              Starter templates for Cloudflare Workers and Docker

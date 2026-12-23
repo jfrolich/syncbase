@@ -19,5 +19,5 @@ benchmarks/search/.cache/
 # Database comparison scratch data (benchmarks/compare)
 benchmarks/compare/.cache/
 
-# The Blood engine's module, built by scripts/build-wasm-blood.sh and not committed yet
+# The Blood engine's module, built by scripts/build-wasm-blood.sh
 packages/wasm-blood/pkg/
