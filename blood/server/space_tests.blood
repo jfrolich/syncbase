@@ -8,7 +8,7 @@ test "the engine recovers grouped server events, persists the flush and remember
         opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
         let user = User { user_id: "a", workspace_id: "a/b", sync_groups: ["g"] }
         let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([("x",.I64(1))]), groups: .Some(["g"]) }
-        let m = Mutation { client_event_id: "a", coalesced: [], op }
+        let m = Mutation { client_event_id: "a", coalesced: [], op: .Ok(op) }
         let req = Commit { user, mutations: [m.clone(),m.clone()] }
         {
             let s = Space.open(tmp.path(),"a/b",opts)?
@@ -39,8 +39,8 @@ test "the writer and syncer acknowledge a retry after a durable publication" {
         let opts = Options { auth: .Dev }
         opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
         let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
-        let m = Mutation { client_event_id: "a", coalesced: [], op: syncbase.core.MutationOp {
-            key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) } }
+        let m = Mutation { client_event_id: "a", coalesced: [], op: .Ok(syncbase.core.MutationOp {
+            key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }) }
         let rt = Runtime.new(tmp.path(),opts)
         match rt { Runtime { state, writes, syncs, jobs, live } => {
             defer { let finished = Runtime { state, writes, syncs, jobs, live }; finished.close() }

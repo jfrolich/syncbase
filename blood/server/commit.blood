@@ -87,30 +87,32 @@ priv fn plan(mut s: Space, requests: Vec<Commit>, mut answers: Vec<Batch>, mut p
         for m in requests[i].mutations {
             let ids: Vec<str> = [m.client_event_id.clone()]
             for c in m.coalesced { if c != m.client_event_id { ids.push(c.clone()) } }
-            let models: Vec<str> = [m.op.key.model.clone()]
-            if m.op.action is .Batch(children) { for c in children { models.push(c.key.model.clone()) } }
+            if m.op is .Err(e) { reject(mut answers[i],ids,"invalid mutation: ${e.reason}"); continue }
+            let .Ok(op) = m.op else { fail syncbase.core.Error.Corrupt }
+            let models: Vec<str> = [op.key.model.clone()]
+            if op.action is .Batch(children) { for c in children { models.push(c.key.model.clone()) } }
             if models.any({ name => name.starts_with("__sb_") }) { reject(mut answers[i],ids,"forbidden: reserved system model"); continue }
             if !ids.any({ id => !s.ids.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
             let unknown: Option<str> = .None
             for name in models { if s.engine.schema.get_model(name) is .None { unknown = .Some(name.clone()); break } }
             if unknown is .Some(name) { reject(mut answers[i],ids,"unknown model: $name"); continue }
-            if m.op.action is .Command(name,_) { reject(mut answers[i],ids,"unknown command '$name'"); continue }
-            let k = m.op.row_key()
+            if op.action is .Command(name,_) { reject(mut answers[i],ids,"unknown command '$name'"); continue }
+            let k = op.row_key()
             let .Some(model) = s.engine.schema.get_model(k.model) else { fail syncbase.core.Error.Corrupt }
             let prev = staged.get_cloned(k) ?? previous(model,k,s.engine.get_raw_confirmed(k.model,k.id,mut s.reads)?)?
-            if refusal(model,m.op,prev,requests[i].user.sync_groups) is .Some(reason) { reject(mut answers[i],ids,reason); continue }
+            if refusal(model,op,prev,requests[i].user.sync_groups) is .Some(reason) { reject(mut answers[i],ids,reason); continue }
             let after = prev.groups.clone()
-            if m.op.groups is .Some(target) && !target.is_empty() && !(m.op.action is .Delete) { after = target.clone(); after.sort(); after.dedup() }
-            let deleted = if m.op.action is .Delete { true } else if m.op.action is .Put(_) { false } else { prev.deleted }
+            if op.groups is .Some(target) && !target.is_empty() && !(op.action is .Delete) { after = target.clone(); after.sort(); after.dedup() }
+            let deleted = if op.action is .Delete { true } else if op.action is .Put(_) { false } else { prev.deleted }
             let removed: Vec<str> = [g.clone() for g in prev.groups if !after.contains(g)]
             let materialize = prev.exists && !deleted && (prev.deleted || (!prev.groups.is_empty() && (after.is_empty() || after.any({ g => !prev.groups.contains(g) }))))
-            op_hashes(mut prev.hashes,model,m.op)
+            op_hashes(mut prev.hashes,model,op)
             staged.insert(k,Previous { groups: after.clone(), deleted, exists: true, hashes: prev.hashes.clone() })
             plans.push(Plan { groups: EventGroups { after, removed }, hashes: prev.hashes, materialize, request: i })
             if batch.head_seq == std.u64.MAX { fail syncbase.core.Error.Corrupt }
             batch.head_seq += 1
             for id in ids { seen.insert(id.clone()) }
-            let ev = syncbase.core.CommittedEvent.new(batch.head_seq,.Some(m.client_event_id.clone()),m.op.clone())
+            let ev = syncbase.core.CommittedEvent.new(batch.head_seq,.Some(m.client_event_id.clone()),op.clone())
             if ids.len() > 1 { ev.coalesced_client_event_ids = .Some(ids) }
             batch.events.push(ev)
         }

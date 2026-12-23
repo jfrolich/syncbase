@@ -1,6 +1,6 @@
 namespace syncbase.server
 
-pub struct Mutation { client_event_id: str, coalesced: Vec<str>, op: syncbase.core.MutationOp }
+pub struct Mutation { client_event_id: str, coalesced: Vec<str>, op: Result<syncbase.core.MutationOp,InvalidMutation> }
 pub enum Call {
     Delta(u64,u64), Bootstrap(Vec<str>), Commit(Vec<Mutation>), Partial(syncbase.core.QuerySpec), Read(str,ReadBody)
 }
@@ -76,8 +76,7 @@ fn dispatch(opts: Options, user: User, kind: str, query: Vec<(str,str)>, body: s
             for m in items {
                 let .Some(id) = field(m,"clientEventId") else { return bad("every mutation needs a clientEventId") }
                 let .Some(raw) = m.get("op") else { return bad("every mutation needs an op") }
-                for k in ["op","model","id"] { if field(raw,k) is .None { return bad("mutation op needs `$k`") } }
-                let .Ok(op) = try mutation_op(raw) else { return bad("invalid mutation op") }
+                let op: Result<syncbase.core.MutationOp,InvalidMutation> = try mutation_op(raw)
                 mutations.push(Mutation { client_event_id: id, coalesced: strings_of(m,"coalescedClientEventIds") ?? [], op })
             }
         } else { return bad("request body must be { mutations: PendingMutation[] }") }
@@ -88,6 +87,7 @@ fn dispatch(opts: Options, user: User, kind: str, query: Vec<(str,str)>, body: s
         if !(body.get("spec") is .Some(.Object(_))) { return bad("request body must be a QuerySpec or { spec: QuerySpec }") }
         if body.get("spec") is .Some(s) && (field(s,"model") ?? "") == "" { return bad("spec.model must be a non-empty string") }
     } else if field(body,"model") is .Some(s) && s == "" { return bad("spec.model must be a non-empty string") }
+    if body.get("analyze") is .Some(a) && !(a is .Undefined) && !(a is .Bool(_)) { return bad("analyze must be a boolean") }
     let .Ok(read) = try read_body(body) else { return bad("invalid query") }
     if opts.schema.get_model(read.spec.model) is .None { return bad("unknown model: ${read.spec.model}") }
     if kind == "aggregate" && read.spec.aggregate is .None { return bad("invalid query: POST /sync/aggregate requires spec.aggregate") }

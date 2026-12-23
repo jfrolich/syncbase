@@ -132,7 +132,7 @@ def ids(port):
 
 
 @contextlib.contextmanager
-def peer(port, name, groups, after=0, token='', status=101, binary=False, version=1):
+def peer(port, name, groups, after=0, token='', status=101, binary=False, version=1, ping=True):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as s, s.makefile('rb') as f:
         s.sendall(f'GET /sync/ws?workspace=default&user={name}&clientId=c{name}&groups={groups}&lastSeq={after}&token={token} HTTP/1.1\r\nHost: x\r\n'
                   'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
@@ -168,11 +168,17 @@ def peer(port, name, groups, after=0, token='', status=101, binary=False, versio
             return json.loads(raw)
 
         send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=version)
-        if version == 0:
+        if not ping:
             yield send, recv
             return
         send(type='ping')
-        assert recv()['type'] == 'pong'
+        frame = recv()
+        # A disconnect in the preceding scope can be noticed after the
+        # watcher upgrades. Never consume a delta here, even on reconnect.
+        while name == 'watch' and frame['type'] == 'awareness':
+            assert frame['frame']['kind'] == 'gone' and frame['frame']['userId'] in ('a','b')
+            frame = recv()
+        assert frame['type'] == 'pong', frame
         yield send, recv
 
 
@@ -221,7 +227,7 @@ def authentication(exe, directory):
                     assert result['schemaVersion'] == 3
                 counts['lock'] += 1
             c.close()
-            with peer(port,'old','a',version=0) as (_,recv):
+            with peer(port,'old','upgrade',version=1,ping=False) as (_,recv):
                 reason = recv()
                 assert reason['type'] == 'upgrade_required' and reason['minClientSchemaVersion'] == 2
                 assert recv() == dict(type='close',code=4426)
@@ -342,6 +348,18 @@ def wire(exe, directory):
                 assert q['total'] == 2 and q['hasNext'] and q['hits'][0]['id'] == 'i2' and q['nextCursor']
         assert b'requires spec.aggregate' in post('aggregate',b'{"spec":{"model":"Issue"}}',status=400)
         post('query',b'{"model":"Nope"}',status=400)
+        post('explain',b'{"spec":{"model":"Issue"},"analyze":"yes"}',status=400)
+        invalid = [{},dict(op='put'),dict(op='delete',model='Team')]
+        invalid.extend(dict(model='Team',id='bad',**body) for body in [
+            dict(op='put'),dict(op='delete',syncGroups=[1]),dict(op='delete',syncGroups='a'),
+            dict(op='patch',fields=[]),dict(op='sum'),dict(op='batch',ops=[{}]),
+            dict(op='crdtUpdate',field='doc',update=[256]),dict(op='crdtUpdate')])
+        ops = [dict(clientEventId=f'bad{i}',op=op) for i,op in enumerate(invalid)]
+        ops[0]['coalescedClientEventIds'] = ['bad0','extra']
+        ops.insert(3, mutation('valid','valid',groups=['a']))
+        batch = json.loads(post('mutate',json.dumps(dict(mutations=ops)).encode()))
+        assert len(batch['rejected']) == len(invalid)+1
+        assert batch['headSeq'] == 3 and batch['events'][0]['clientEventId'] == 'valid'
         c.close()
     return responses
 
@@ -442,7 +460,7 @@ def retries(exe, directory):
 
 
 def live(exe, directory):
-    with running(exe, directory) as (_, port):
+    with running(exe, directory, '--flush-rows','16','--compact-l0','2') as (_, port):
         with peer(port, 'a', 'a,b', binary=True) as (send, sender), peer(port, 'b', 'a') as (reply, receiver):
             send(type='mutate', mutations=[mutation('m1','x1',groups=['a']),mutation('m2','x2',groups=['b'])])
             assert [e['op']['id'] for e in sender()['batch']['events']] == ['x1','x2']
@@ -502,6 +520,29 @@ def live(exe, directory):
                 assert set(heard) == written.keys()
                 counts['live'] += len(heard)
                 counts['reconnect'] += 1
+        # Drop the socket with writes in flight. Recover the unread suffix
+        # from the last fully consumed group, including any jobs run meanwhile.
+        for cut in random.Random(107).sample(range(1,16),3):
+            start = cursor
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                with peer(port,'watch','a,b',cursor) as (_,recv):
+                    pending = [pool.submit(put,port,i) for i in range(start+1,start+33)]
+                    while cursor-start < cut:
+                        batch = recv()['batch']
+                        assert batch['prevSeq'] == cursor
+                        for e in batch['events']:
+                            cursor += 1
+                            assert e['seq'] == cursor
+                written = dict(task.result() for task in pending)
+            with peer(port,'watch','a,b',cursor) as (send,recv):
+                send(type='delta',lastSeq=cursor)
+                batch = recv()['batch']
+                assert not batch['rebootstrapRequired']
+                for e in batch['events']:
+                    cursor += 1
+                    assert e['seq'] == cursor == written[e['op']['id']]
+                assert cursor == start+32 == batch['headSeq']
+                counts['interrupted_stream'] += 1
 
 
 def stall(exe, directory):
