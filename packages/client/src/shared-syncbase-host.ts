@@ -426,7 +426,10 @@ export class SharedSyncbaseHost {
       for (const tab of this._tabs.values()) {
         for (const w of tab.remoteSubs.values()) if (w.due || !w.answered) this.askWindow(tab, w);
       }
-    } else this._sentLive.clear();
+    } else {
+      this._sentLive.clear();
+      this._following = null;
+    }
     this._sync.onConnectionState(state);
     this.broadcast({ type: "connectionState", state });
   }
@@ -1281,6 +1284,9 @@ export class SharedSyncbaseHost {
     this.scheduleLiveFlush();
   }
 
+  /** The connection is being told of rows this host wrote (`HostSync.followWrites`). */
+  private _following: Promise<void> | null = null;
+
   /**
    * Send the live writes the engine still has pending and this connection has not carried yet
    * (all of them after a reconnect or a restart of the host, which restores them from
@@ -1291,10 +1297,19 @@ export class SharedSyncbaseHost {
     const host = this._opfsHost;
     if (!host) return;
     this._sync.scopes.sendPending(host);
-    if (!transport || this._connectionState !== "connected") return;
+    if (!transport || this._connectionState !== "connected" || this._following) return;
     const todo = host.liveWrites().filter((p) => !p.scopeKey && !this._sentLive.has(p.clientEventId));
     if (todo.length === 0) return;
     for (const p of todo) this._sentLive.add(p.clientEventId);
+    // Subscribed first, so the server sends this host the events that confirm the writes. Writes
+    // made until it answered go together: a bulk edit does not send the whole set per row.
+    if (this._sync.followWrites(host)) {
+      const following = this._following = this._sync.syncSubscriptions(host).finally(() => {
+        if (this._following !== following) return;
+        this._following = null;
+        void this.sendLiveWrites();
+      });
+    }
     if (await transport.sendMutations(todo).catch(() => false) === false) {
       for (const p of todo) this._sentLive.delete(p.clientEventId);
     }

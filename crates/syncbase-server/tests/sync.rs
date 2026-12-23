@@ -926,6 +926,13 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
         put("m6", "Issue", "y2", json!({"title": "elsewhere", "teamId": "t-z", "status": "open", "priority": 1}), &["a"]),
     ]})).await;
     assert_eq!(event_ids(next(&mut b).await.get("batch").unwrap()), vec!["y1"]);
+    // B's own write outside its slice has no event for B, so B gets an acknowledgement.
+    send_json(&mut b, json!({"type": "mutate", "mutations": [
+        put("own", "Issue", "y3", json!({"title": "own", "teamId": "t-z", "status": "open", "priority": 1}), &["a"]),
+    ]})).await;
+    let own = next(&mut b).await;
+    let own = own.get("batch").unwrap();
+    assert_eq!((event_ids(own), arr(own.get("ackedClientEventIds")).iter().map(|c| s(Some(c))).collect()), (vec![], vec!["own".to_string()]));
     // A moves y2 into the slice: B hears it (its old and new keys both count).
     send_bin(&mut a, json!({"type": "mutate", "mutations": [
         {"clientEventId": "m7", "op": {"op": "patch", "model": "Issue", "id": "y2", "fields": {"teamId": "t-a"}}},
@@ -937,7 +944,7 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     let res = next(&mut b).await;
     assert_eq!((s(res.get("type")), num(res.get("id"))), ("result".into(), 1.0));
     let hits: Vec<String> = arr(res.get("result").and_then(|r| r.get("hits"))).iter().map(|h| name_of(&s(h.get("id")))).collect();
-    assert_eq!(hits, vec!["y1", "y2"]);
+    assert_eq!(hits, vec!["y1", "y2", "y3"]);
     send_json(&mut b, json!({"type": "delta", "lastSeq": 0})).await;
     let d = next(&mut b).await;
     assert_eq!(s(d.get("type")), "delta");
@@ -946,7 +953,7 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     let mut frames = [next(&mut b).await, next(&mut b).await];
     frames.sort_by_key(|f| s(f.get("type")));
     assert_eq!(s(frames[1].get("type")), "result");
-    assert_eq!(num(frames[1].get("result").and_then(|r| r.get("headSeq"))), 8.0);
+    assert_eq!(num(frames[1].get("result").and_then(|r| r.get("headSeq"))), 9.0);
     assert_eq!(event_ids(frames[0].get("batch").unwrap()), vec!["z1"]);
     send_json(&mut b, json!({"type": "aggregate", "id": 2, "spec": {"model": "Issue"}})).await;
     let res = next(&mut b).await;

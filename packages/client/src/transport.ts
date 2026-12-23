@@ -23,6 +23,9 @@ import {
   isSyncbaseBinary,
 } from "./wire.ts";
 
+/** Subscription hashes a `/sync/delta` URL carries at most (about 5 KB of them); more go in the body of a `POST`. */
+const MAX_URL_SUBSCRIPTIONS = 500;
+
 /** Writes in one `mutate` message: servers reject the ones after the 500th (`maxMutationsPerBatch`). */
 const MAX_MESSAGE_MUTATIONS = 500;
 
@@ -846,13 +849,17 @@ export class WebSocketSyncTransport implements SyncTransport {
       syncGroups: checkedSyncGroups(syncGroups).join(","),
     });
     if (options?.limit) qs.set("limit", String(options.limit));
-    if (options?.subscriptions?.length) qs.set("subscriptions", options.subscriptions.join(","));
+    // Servers refuse a URL over about 16 KB, so a large set goes in the body.
+    const { subscriptions = [] } = options ?? {};
+    const body = subscriptions.length > MAX_URL_SUBSCRIPTIONS ? { subscriptions } : undefined;
+    if (subscriptions.length && !body) qs.set("subscriptions", subscriptions.join(","));
     if (options?.through) qs.set("through", JSON.stringify({ headSeq: options.through.headSeq, partitionSeqs: options.through.partitionSeqs }));
     if (options?.partitionSeqs) {
       qs.set("partitionSeqs", JSON.stringify(options.partitionSeqs));
     }
     const res = await fetch(`${this._baseUrl}/delta?${qs.toString()}`, {
-      headers: this.authHeaders(options?.schemaVersion),
+      ...(body && { method: "POST", body: this._useBinary ? encodeWire(body) : JSON.stringify(body) }),
+      headers: { ...this.authHeaders(options?.schemaVersion), ...(body && { "Content-Type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json" }) },
       signal: options?.signal,
     });
     options?.signal?.throwIfAborted();

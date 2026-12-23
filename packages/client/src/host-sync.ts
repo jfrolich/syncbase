@@ -268,6 +268,10 @@ export class HostSync {
    * replica has of them stay current; never complete, so a query of one is asked of the server.
    */
   private readonly _windows = new Map<string, Window>();
+  /** Rows followed by id because this host wrote them (`followWrites`). */
+  private readonly _written = new Map<string, SliceKey>();
+  /** `followWrites` changed the set since the connection was last given it. */
+  private _followedAnew = false;
   private _slicesRestored = false;
   private readonly _partialLoads = new Map<string, Promise<void>>();
   /** Slices being fetched: subscribed before their rows are asked for (section 8.9). */
@@ -505,7 +509,8 @@ export class HostSync {
   /** A tab dropped slices (dehydration): a slice no tab keeps goes, with its rows (`keys`). */
   async unloadSlices(tabId: string, slices: SliceKey[], keys: RowKey[]): Promise<number> {
     const host = await this._deps.ready();
-    this.restoreSlices(host);
+    // Rows written earlier that one of these slices holds go with it.
+    this.followWrites(host);
     const dropped: SliceKey[] = [];
     for (const s of slices) {
       const e = this._desiredSlices.get(sliceKey(s));
@@ -523,6 +528,11 @@ export class HostSync {
     if (!dropped.length) return 0;
     this.saveSlices(host);
     void this.syncSubscriptions();
+    return this.evictUncovered(host, dropped, keys);
+  }
+
+  /** Remove the rows of slices no longer followed, and `keys`, unless something else holds them. */
+  private evictUncovered(host: OpfsWorkerHost, dropped: SliceKey[], keys: RowKey[]): Promise<number> {
     // In line with server batches: one queued before may move a row into a slice that stays.
     return this.enqueue(async () => {
       const evict = new Map<string, RowKey>(keys.map((k) => [`${k.model}\u0000${k.id}`, k]));
@@ -533,6 +543,8 @@ export class HostSync {
           for (const r of decodeRows(host.engine!.scanIndex(s.model, s.indexName, s.keyValue))) evict.set(`${r.key.model}\u0000${r.key.id}`, r.key);
         } catch {}
       }
+      // An unsent write keeps its row: an eviction would drop the write with it.
+      this.followWrites(host);
       const covered = this.covering(host);
       const gone = [...evict.values()].filter(({ model, id }) =>
         ![host.engine!.get(model, id), host.engine!.getRawConfirmed?.(model, id)].some(row => row && covered({ model, id }, decodeRow(row))));
@@ -574,6 +586,7 @@ export class HostSync {
     const host = await this._deps.ready();
     this.restoreSlices(host);
     const key = sliceKey(slice);
+    this._written.delete(key);
     if (!this._windows.has(key) && !this._slices.has(key)) {
       this._windows.set(key, { slice: { model: slice.model, indexName: slice.indexName, keyValue: slice.keyValue }, facts: new Map() });
       this.saveSlices(host);
@@ -957,6 +970,7 @@ export class HostSync {
    * carrying one of its hashes.
    */
   private sliceHashes(host: OpfsWorkerHost): number[] {
+    this.followWrites(host);
     const hashes = new Set<number>(this._deps.subscriptions());
     for (const m of this.instantModels(host)) hashes.add(modelSubscriptionHash(m));
     // Servers hash a row's typed values, so a key is written as they write it (`"0"` names `false` too).
@@ -965,6 +979,62 @@ export class HostSync {
     for (const s of this._slices.values()) add(s);
     for (const { slice } of [...this._fetching.values(), ...this._windows.values()]) add(slice);
     return [...hashes].sort((a, b) => a - b);
+  }
+
+  /**
+   * Follow the rows this host's pending writes change by their ids. The server sends a
+   * connection only the events it subscribes to, its own included, and a row of a partial model
+   * may be in no slice loaded here (or another client moves it out of one before the write
+   * commits). A row stays followed once its write settled, so it does not go stale, unless a
+   * loaded slice holds it or it is gone. Past `WRITTEN_ROWS_KEPT` of them, the next write takes
+   * the ones written longest ago out of the replica. Returns whether the connection lacks the change.
+   */
+  followWrites(host: OpfsWorkerHost): boolean {
+    this.restoreSlices(host);
+    const rows = new Map<string, SliceKey>();
+    const visit = (op: MutationOp): void => {
+      if (op.op === "batch") return op.ops.forEach(visit);
+      const s = { model: op.model, indexName: "id", keyValue: op.id };
+      if (this.schema(host)?.models[op.model]?.loadStrategy === "partial") rows.set(sliceKey(s), s);
+    };
+    for (const m of host.liveWrites()) if (!m.scopeKey) visit(m.op);
+    let changed = false;
+    const settled = [...this._written].filter(([key]) => !rows.has(key));
+    const followed = settled.flatMap(([key, s]) => {
+      this._written.delete(key);
+      const window = this._windows.get(key);
+      this._windows.delete(key);
+      return window ? [[key, s, window] as const] : [];
+    });
+    const covered = followed.length ? this.covering(host) : undefined;
+    for (const [key, s, window] of followed) {
+      const raw = host.engine!.getRawConfirmed?.(s.model, s.keyValue);
+      const row = raw && decodeRow(raw);
+      if (row && !row.incomplete && !isRowDeleted(row) && !covered!({ model: s.model, id: s.keyValue }, row)) this._windows.set(key, window);
+      else changed = true;
+    }
+    for (const [key, s] of rows) {
+      if (this._slices.has(key)) continue;
+      const window = this._windows.get(key);
+      // Most recently written last.
+      if (window) this._windows.delete(key);
+      this._windows.set(key, window ?? { slice: s, facts: new Map() });
+      if (window) continue;
+      this._written.set(key, s);
+      changed = true;
+    }
+    const idle = [...this._windows].flatMap(([key, { slice }]) => slice.indexName === "id" && !rows.has(key) && !this._deps.sliceBound?.(slice) ? [slice] : []);
+    const old = idle.slice(0, Math.max(0, idle.length - WRITTEN_ROWS_KEPT));
+    if (old.length) {
+      for (const s of old) this._windows.delete(sliceKey(s));
+      changed = true;
+      void this.evictUncovered(host, old, old.map((s) => ({ model: s.model, id: s.keyValue }))).catch(() => {});
+    }
+    if (changed) {
+      this._followedAnew = true;
+      this.saveSlices(host);
+    }
+    return this._followedAnew;
   }
 
   /** The app's schema, once the engine is open with it (a host never changes it). */
@@ -983,13 +1053,15 @@ export class HostSync {
   /**
    * Give the transport the subscription set when it changed (a slice loaded or dropped, a tab
    * joined or left); resolves once the server filters by it. A transport without an open
-   * connection keeps it for its next `connect`.
+   * connection keeps it for its next `connect`. With `open`, the host's open engine, the set is
+   * on its way before this returns: what the caller sends next comes after it.
    */
-  async syncSubscriptions(): Promise<void> {
+  async syncSubscriptions(open?: OpfsWorkerHost): Promise<void> {
     const transport = this._deps.transport();
     if (!transport || !this._active) return;
-    const host = await this._deps.ready();
+    const host = open ?? await this._deps.ready();
     const next = this.sliceHashes(host);
+    this._followedAnew = false;
     const key = next.join(",");
     if (key === this._sentSubs) return;
     this._sentSubs = key;
@@ -1151,6 +1223,7 @@ export class HostSync {
 
   private subscriptionsForConnect(host: OpfsWorkerHost): number[] {
     const set = this.sliceHashes(host);
+    this._followedAnew = false;
     this._sentSubs = set.join(",");
     return set;
   }
@@ -1896,6 +1969,9 @@ interface Window {
   /** By query (a hash, `windowQueryKey` in the host). */
   facts: Map<string, WindowFacts>;
 }
+
+/** Rows in no loaded slice that stay in the replica, and followed, because this host wrote them. */
+const WRITTEN_ROWS_KEPT = 200;
 
 /** Queries per window whose facts are kept. */
 const WINDOW_FACTS_KEPT = 32;

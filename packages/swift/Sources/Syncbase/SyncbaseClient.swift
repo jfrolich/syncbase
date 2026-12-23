@@ -482,7 +482,11 @@ public final class SyncbaseClient {
 
     /// A page is small: it gets 10 seconds in all, so a stalled one cannot hold up later sync work.
     private func fetchDelta(_ query: [URLQueryItem]) async throws -> Data {
-        let work = Task { try await fetch("sync/delta", query: query) }
+        // Servers refuse a URL over about 16 KB, so a large set goes in the body.
+        let hashes = subscriptions()
+        let body = hashes.count > 500 ? Data(try jsonString(["subscriptions": hashes]).utf8) : nil
+        let set = URLQueryItem(name: "subscriptions", value: hashes.map(String.init).joined(separator: ","))
+        let work = Task { try await fetch("sync/delta", query: body == nil ? query + [set] : query, body: body) }
         let deadline = Deadline(after: .seconds(10)) { work.cancel() }
         defer { deadline.stop() }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -498,7 +502,6 @@ public final class SyncbaseClient {
             let old = partitionSeqs
             let from = engine.headSeq()
             var items = [groupsParam, URLQueryItem(name: "lastSeq", value: String(from)),
-                         URLQueryItem(name: "subscriptions", value: subscriptions().map(String.init).joined(separator: ",")),
                          URLQueryItem(name: "limit", value: "250")]
             if vector != nil || !old.isEmpty {
                 items.append(URLQueryItem(name: "partitionSeqs", value: try jsonString(old)))
@@ -1035,16 +1038,7 @@ public final class SyncbaseClient {
         let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOp(op))
         let affected = (try? parseJSON(res) as? [String: Any])?["affected"] as? [Any] ?? []
         changed(Self.affectedModels((try? jsonString(affected)) ?? "[]"))
-        // The server sends a connection only the events it subscribes to, its own included: a
-        // row of a partial model is subscribed by id, so the write's confirmation comes back.
-        var subscribe = false
-        if let model = op["model"] as? String, let id = op["id"] as? String, partialModels.contains(model) {
-            subscribe = windows.insert(subscriptionHash(model: model, indexName: "id", keyValue: id)).inserted
-        }
-        Task {
-            if subscribe { await syncSubscriptions() }
-            await sendPending()
-        }
+        Task { await sendPending() }
         return cid
     }
 
@@ -1055,12 +1049,32 @@ public final class SyncbaseClient {
     /// Send the pending writes this connection has not carried (all of them after a reconnect:
     /// the server acknowledges ones it committed).
     private func sendPending() async {
-        guard connectionState == .connected, let pending = try? pendingMutations() else { return }
-        pendingCount = pending.count
-        let fresh = pending.filter { !sentOnSocket.contains($0["clientEventId"] as? String ?? "") }
-        guard !fresh.isEmpty else { return }
-        for m in fresh { if let cid = m["clientEventId"] as? String { sentOnSocket.insert(cid) } }
-        await send(["type": "mutate", "mutations": fresh])
+        while connectionState == .connected, let pending = try? pendingMutations() {
+            pendingCount = pending.count
+            // A server rejects the writes of a message after the 500th.
+            let part = Array(pending.filter { !sentOnSocket.contains($0["clientEventId"] as? String ?? "") }.prefix(500))
+            guard !part.isEmpty else { return }
+            // The server sends a connection only the events it subscribes to, its own included: a
+            // row of a partial model is subscribed by id, so the write's confirmation comes back.
+            // Nothing is taken from the queue before the wait, so a later write cannot overtake it.
+            if follow(part.compactMap { $0["op"] as? [String: Any] }) {
+                await syncSubscriptions()
+                continue
+            }
+            for m in part { if let cid = m["clientEventId"] as? String { sentOnSocket.insert(cid) } }
+            await send(["type": "mutate", "mutations": part])
+        }
+    }
+
+    /// Subscribe to the rows of partial models that writes change. Returns whether one is new.
+    private func follow(_ ops: [[String: Any]]) -> Bool {
+        var added = false
+        for op in ops {
+            if follow(op["ops"] as? [[String: Any]] ?? []) { added = true }
+            guard let model = op["model"] as? String, let id = op["id"] as? String, partialModels.contains(model) else { continue }
+            if windows.insert(subscriptionHash(model: model, indexName: "id", keyValue: id)).inserted { added = true }
+        }
+        return added
     }
 
     /// Send pending writes now (they are sent after every write and on reconnect).

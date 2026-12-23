@@ -549,6 +549,7 @@ const COLD_READ_GET_PATHS = new Set([
   "/sync/delta",
 ]);
 const COLD_READ_POST_PATHS = new Set([
+  "/sync/delta",
   "/sync/partial-batch",
   "/sync/query",
   "/sync/aggregate",

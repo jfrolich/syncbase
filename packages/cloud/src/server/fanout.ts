@@ -63,7 +63,7 @@ export class FanoutDO extends DurableObject {
       commitMultiUserBatch: entries => commit(this.env, this.config!, entries),
     }, { wasm: wasm(), schema: c.schema, schemaVersion: c.schemaVersion, adaptiveLingerMs: 2 });
   }
-  async submit(c: EngineConfig, identity: Identity, entry: CommitBatchEntry): Promise<ServerBatch> {
+  async submit(c: EngineConfig, identity: Identity, entry: CommitBatchEntry, socket?: Socket): Promise<ServerBatch> {
     this.configure(c);
     check(Array.isArray(entry.mutations) && entry.mutations.length <= 500);
     const groups = new Set(entry.syncGroups);
@@ -78,7 +78,7 @@ export class FanoutDO extends DurableObject {
       return { events: [], headSeq: 0, rejected: Array.from(ids, clientEventId => ({ clientEventId, reason: "coalescedClientEventIds is not accepted from a client: send each write on its own" })) };
     }
     // Authenticated role sets must stay separate even for two tokens for the same user.
-    const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion });
+    const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion }, socket);
     if (!identity.trusted) batch.events = batch.events.filter(e => !e.syncGroups?.length || e.syncGroups.some(g => groups.has(g)));
     return batch;
   }
@@ -208,7 +208,7 @@ export class FanoutDO extends DurableObject {
       }
       if (message.type !== "mutate") return await this.get().onWebSocketMessage(ws, raw);
       const config = found(this.config);
-      const batch = await this.submit(config, client.identity, { userId: client.userId, syncGroups: client.syncGroups, mutations: message.mutations ?? [] });
+      const batch = await this.submit(config, client.identity, { userId: client.userId, syncGroups: client.syncGroups, mutations: message.mutations ?? [] }, ws);
       if (config.hasWebhooks && batch.events.length) {
         const control = this.env.PROJECT.getByName(config.projectId);
         this.ctx.waitUntil(control.listWebhooks().then(list => dispatchBatchWebhooks(list, config.projectId, config.workspaceId, batch,

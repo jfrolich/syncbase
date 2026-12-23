@@ -6,7 +6,7 @@
 //!   total?, nextCursor?, headSeq }` | `{ groups, totalGroups, hasNext, headSeq }`
 //!   | `{ ...ExplainReport, text, headSeq }`
 //! - `POST /sync/mutate` -> `{ events, rejected, headSeq, ackedClientEventIds? }`
-//! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit? }`) -> a
+//! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit?, subscriptions? }`) -> a
 //!   `ServerBatch` of the caller's events after the cursor, `rebootstrapRequired`
 //!   when the cursor is older than the history kept
 //! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion }`
@@ -449,13 +449,21 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             };
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
             let limit = num("limit").unwrap_or(0.0);
-            let subscriptions = param(&query, "subscriptions")
-                .unwrap_or("")
-                .trim_matches(['[', ']'])
-                .split(',')
-                .filter(|h| !h.is_empty())
-                .map(|h| h.trim().parse::<u32>())
-                .collect::<Result<_, _>>();
+            // A set too large for a URL comes in the body of a POST.
+            let subscriptions = match body.get("subscriptions") {
+                Some(WireValue::Array(hashes)) => hashes
+                    .iter()
+                    .map(|h| h.as_f64().filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n)).map(|n| n as u32))
+                    .collect::<Option<_>>(),
+                Some(_) => None,
+                None => param(&query, "subscriptions")
+                    .unwrap_or("")
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .filter(|h| !h.is_empty())
+                    .map(|h| h.trim().parse::<u32>().ok())
+                    .collect(),
+            };
             let through = param(&query, "through")
                 .map(|text| {
                     serde_json::from_str::<serde_json::Value>(text)
@@ -465,7 +473,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 })
                 .unwrap_or(Ok(u64::MAX));
             subscriptions
-                .map_err(|_| bad("invalid subscriptions"))
+                .ok_or_else(|| bad("invalid subscriptions"))
                 .and_then(|subs| delta_for(&ws, after, limit, &groups, &subs, through?))
                 .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
         }

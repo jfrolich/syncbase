@@ -597,6 +597,8 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #2 CRD
       })),
     };
     expect(serverBatch.events[0].coalescedClientEventIds.length).toBe(20);
+    // The event confirms every write merged into it: none is acknowledged on its own as well.
+    expect([wsAlice, wsBob].flatMap((ws) => ws.parsedMessages().flatMap((m) => m.batch?.ackedClientEventIds ?? []))).toEqual([]);
 
     await wasmEngine.applyServerBatch(serverBatch);
     expect(wasmEngine.pendingMutations().length).toBe(0);

@@ -481,6 +481,7 @@ fn on_message(
             };
             let ws = ws.clone();
             let out = out.clone();
+            let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
             tokio::spawn(async move {
                 let result = ws.commit(req).await;
                 let frames = match (result, id) {
@@ -508,11 +509,20 @@ fn on_message(
                                 },
                             ));
                         }
-                        if !o.acked_client_event_ids.is_empty() {
+                        // A commit the sender's own filter hides from it has no event to
+                        // confirm it.
+                        let mut acked = o.acked_client_event_ids;
+                        for r in &o.events {
+                            let seen = filter_prefix(std::slice::from_ref(r), r.event.seq, &sender_groups, &subscriptions, 0);
+                            if seen.events.is_empty() {
+                                acked.extend(r.event.client_event_id.iter().chain(r.event.coalesced_client_event_ids.iter().flatten()).cloned());
+                            }
+                        }
+                        if !acked.is_empty() {
                             f.push(batch_frame(
                                 binary,
                                 &Batch {
-                                    acked: &o.acked_client_event_ids,
+                                    acked: &acked,
                                     ..Batch::new(&[], 0)
                                 },
                             ));

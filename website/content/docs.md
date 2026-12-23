@@ -643,6 +643,8 @@ In a React render, a first page that is still loading suspends for up to `COLLEC
 
 A watched collection holds a server subscription (an FNV-1a hash of `(model, index, key)`). When nothing watches it for `dehydrateAfterMs`, it unsubscribes and may be evicted from memory. Rows that another loaded slice or a mounted view of the model holds stay.
 
+A client also follows each row of a `partial` model it writes, by ID, even when no loaded slice holds the row. The server's confirmation and later changes by others then reach it. It keeps the 200 such rows written most recently. Load a row to keep an older one. A row with an unsent write always stays, also when its slice unloads.
+
 ## Mutations
 
 ### Field edits
@@ -1465,7 +1467,7 @@ await compactor.sweepOrphans();   // unreferenced objects, including what its ow
 | `/sync/query` | POST | Declarative `QuerySpec` over authorized model rows in segments + hot rows; returns hits, paging and `headSeq`. |
 | `/sync/aggregate` | POST | `QuerySpec` with required `aggregate`; returns groups, `totalGroups`, `hasNext` and `headSeq`. |
 | `/sync/explain` | POST | Query plan; `analyze: true` also executes it and reports I/O and row counts. |
-| `/sync/delta` | GET | Catch up from `lastSeq`. |
+| `/sync/delta` | GET, POST | Catch up from `lastSeq`. |
 | `/sync/mutate` | POST | Submit mutations over HTTP (coalesced by fan-out). |
 | `/sync/files` | POST | Raw body with `Content-Type`, optional `name` and repeated `syncGroup` query parameters. Returns JSON (201), or 413 over the limit. |
 | `/sync/files/:id` | GET, DELETE | Download the bytes as an attachment or delete the file (204). Missing and unreadable files both return 404. |
@@ -1478,11 +1480,11 @@ On the TypeScript Worker, Node and Rust servers, bootstrap, delta, partial reads
 
 **Sync group names must be non-empty and cannot contain commas.** `syncGroups=A,B` requests two groups. Use `[]` (`syncGroups=` in a URL) for public rows only. Both `[""]` and `["A,B"]` are invalid. Scoped reads check the current room ACL against the narrowed groups, including each batch item and each query, aggregate or explain request. If any item lacks access, the server rejects the whole batch with HTTP 403.
 
-Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
+Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`. When a connection's subscriptions hide everything its own write changed, the server sends the write's ID in `ackedClientEventIds` instead of an event. To receive the row too, subscribe to `(model, "id", rowId)` before sending the write.
 
 Apply each live `delta` or HTTP page as one change: apply its events, remove `evictedKeys`, and save its `headSeq` and any `partitionSeqs` together. A row that leaves and returns within that page stays present. A newly visible row arrives in full. While `hasMore` is true, request another page even if `events` is empty. Reject a page that claims more without advancing a cursor. A partition missing from an existing vector starts at zero, regardless of the scalar head. Drop its rows and cursor when access ends.
 
-`GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. An event carries the hashes of the indexes its server knew when it committed, so load a slice again after you add its index. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
+`GET /sync/delta` accepts `lastSeq`, `limit`, optional JSON `partitionSeqs`, and optional `subscriptions` (comma-separated numeric hashes). A set too large for a URL goes in the body of a `POST` instead, as `{ subscriptions: number[] }`; the other options stay in the URL. Hashes narrow delivery per row, including inside batches. They never grant access. Bootstrap each newly subscribed slice separately. An event carries the hashes of the indexes its server knew when it committed, so load a slice again after you add its index. If history lacks the old and new routing information, `rebootstrapRequired: true` means replace the replica from a fresh snapshot.
 
 On reconnect, `hello_ack` supplies a durable target. Pass its `{ headSeq, partitionSeqs? }` as JSON in `through` to finish HTTP repair at that point even while writes continue. Drain buffered live frames before sending pending edits. The 10-second handshake deadline (`handshakeTimeoutMs`) starts when the socket is created and covers connecting, the acknowledgement, deltas and the buffer drain together. It pauses while a snapshot or slices load. Clients cancel the attempt and reconnect on timeout or if buffered frames exceed 1 MiB. A server that cannot read the current head, such as Syncbase Cloud, answers the `ackId: 0` probe with `subscribed` without the `hello_ack` capability, which selects ordinary HTTP catch-up. A cluster shard that cannot reach its owner closes with code `1012`.
 

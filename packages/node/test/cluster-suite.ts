@@ -16,6 +16,7 @@ import {
   buildSchemaDescriptor,
   field,
   model,
+  subscriptionHash,
 } from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
 import {
@@ -366,6 +367,19 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
       // HTTP hits the non-owner too: it forwards to the owner.
       const delta = (await (await c.get(other, ws, "/sync/delta?lastSeq=0")).json()) as ServerBatch;
       expect(delta.events.map((e) => e.op.id)).toEqual([rid("m1"), rid("m2")]);
+
+      // A connection there that follows only `m4`: its writes are confirmed by the event, or acknowledged.
+      const narrow = new WebSocketSyncTransport({ baseUrl: other.url, token: `${ws}|carol`, userId: "carol" });
+      const heard: Array<Pick<ServerBatch, "ackedClientEventIds"> & { events: string[] }> = [];
+      narrow.onServerBatch((b) => heard.push({ events: b.events.map((e) => e.op.id), ackedClientEventIds: b.ackedClientEventIds }));
+      const subscriptions = [subscriptionHash("Memo", "id", rid("m4")), ...Array.from({ length: 2_000 }, (_, i) => 4_000_000_000 + i)];
+      await narrow.connect({ clientId: "carol", userId: "carol", syncGroups: GROUPS, lastSeq: 2, subscriptions });
+      await narrow.sendMutations(["m3", "m4"].map((id, i) => ({ localSeq: i + 1, clientEventId: `carol-${id}`, op: { op: "put", model: "Memo", id: rid(id), fields: { text: id }, syncGroups: GROUPS } })));
+      await until(() => heard.some((b) => b.events.length > 0) && heard.some((b) => b.ackedClientEventIds), "both answers");
+      expect(heard.flatMap((b) => b.events)).toEqual([rid("m4")]);
+      expect(heard.flatMap((b) => b.ackedClientEventIds ?? [])).toEqual(["carol-m3"]);
+      expect((await narrow.fetchDelta(0, GROUPS, { subscriptions })).events.map((e) => e.op.id)).toEqual([rid("m4")]);
+      narrow.disconnect();
       // Internal endpoints are closed without the cluster secret.
       expect((await fetch(`${owner.url}/__syncbase/cluster/commit`, { method: "POST", body: "{}" })).status).toBe(401);
       expect((await fetch(`${owner.url}/sync/bootstrap`)).status).toBe(401);

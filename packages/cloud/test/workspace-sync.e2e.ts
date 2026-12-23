@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { QueryResult, ServerBatch } from "@syncbase/client";
+import { type QueryResult, type ServerBatch, subscriptionHash } from "@syncbase/client";
 import { Response as GatewayResponse } from "miniflare";
 import type { WebhookPayload } from "../src/server/webhooks.ts";
 import { rid } from "../../client/test/rid.ts";
@@ -137,6 +137,31 @@ test("same-origin sockets see new groups only as admin and reject preview writes
     await call(`${member}/mutate`, mutations(put("webhook", "blue")));
     expect(await delivery.promise).toMatchObject({ type: "put", model: "Note", record: { syncGroups: ["blue"] } });
   } finally { for (const socket of sockets) socket.close(); }
+});
+
+test("a socket's write outside its subscriptions is acknowledged, and a large set of them fits a catch-up", async () => {
+  const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+  const socket = new Socket(origin.replace("http", "ws") + admin + "/ws", { headers: { ...owner, origin } });
+  await new Promise(resolve => { socket.onopen = resolve; });
+  const batches: ServerBatch[] = [];
+  const answered = Promise.withResolvers<void>();
+  socket.onmessage = e => {
+    const message = JSON.parse(e.data);
+    if (message.type !== "delta") return;
+    batches.push(message.batch);
+    // The event and the acknowledgement come in either order.
+    if (batches.some(b => b.ackedClientEventIds) && batches.some(b => b.events.length)) answered.resolve();
+  };
+  const subscriptions = [subscriptionHash("Note", "id", rid("followed")), ...Array.from({ length: 5_000 }, (_, i) => 4_000_000_000 + i)];
+  socket.send(JSON.stringify({ type: "subscribe", subscriptions, ackId: 1 }));
+  const body = mutations(put("followed"), put("unfollowed"));
+  socket.send(JSON.stringify({ type: "mutate", ...body }));
+  await answered.promise;
+  socket.close();
+  expect(batches.flatMap(b => b.events.map(e => e.clientEventId))).toEqual([body.mutations[0]!.clientEventId]);
+  expect(batches.flatMap(b => b.ackedClientEventIds ?? [])).toEqual([body.mutations[1]!.clientEventId]);
+  const { events } = await call(`${admin}/delta?lastSeq=0`, { subscriptions });
+  expect(events.map((e: { op: { id: string } }) => e.op.id)).toEqual([rid("followed")]);
 });
 
 test("disabled users and non-members cannot even read public rows, join sync, or mutate", async () => {

@@ -110,6 +110,8 @@ export interface FanoutHotRowsLookupResult {
 }
 
 interface HttpWaiter {
+  /** The connection the writes came from, when its host answers it from the result (Cloud). */
+  socket?: HibernatableWebSocket;
   eventIds: Set<string>;
   resolve: (batch: ServerBatch) => void;
   reject: (err: unknown) => void;
@@ -280,7 +282,8 @@ export class WorkspaceFanout implements FanoutTarget {
    * Submit mutations from an HTTP endpoint (`/sync/mutate`) through this Fan-out DO's
    * cross-user coalescing write queue so HTTP writes benefit from batching too.
    */
-  submitMutations(params: CommitBatchEntry): Promise<ServerBatch> {
+  /** With `socket`, the result also acknowledges the writes whose events that connection does not get. */
+  submitMutations(params: CommitBatchEntry, socket?: HibernatableWebSocket): Promise<ServerBatch> {
     if (params.mutations.length === 0) {
       return Promise.resolve({ events: [], rejected: [], headSeq: this.currentHeadSeq() });
     }
@@ -293,7 +296,7 @@ export class WorkspaceFanout implements FanoutTarget {
         }
       }
       const write = {
-        httpWaiter: { eventIds, resolve, reject },
+        httpWaiter: { eventIds, resolve, reject, socket },
         userId: params.userId,
         syncGroups: params.syncGroups,
         mutations: params.mutations,
@@ -1161,6 +1164,23 @@ export class WorkspaceFanout implements FanoutTarget {
       ackedClientEventIds: results.flatMap(r => r.ackedClientEventIds) }, owners, waiters);
   }
 
+  /** Whether `broadcastDelta` sends a connection nothing of an event (asked once per event, in commit order). */
+  private hiddenEvents() {
+    const folds = new Map<HibernatableWebSocket, Map<string, DeltaFold>>();
+    return (ws: HibernatableWebSocket, ev: CommittedEvent): boolean => {
+      const att = this.readAttachment(ws);
+      if (att.scopeAuthorized || !ev.routes) return false;
+      let own = folds.get(ws);
+      if (!own) folds.set(ws, own = new Map());
+      const pid = ev.partitionId ?? "";
+      let fold = own.get(pid);
+      if (!fold) own.set(pid, fold = new DeltaFold(att.allSyncGroups ? undefined : att.syncGroups, 0, att));
+      const sent = fold.events.length;
+      fold.push(ev);
+      return fold.events.length === sent;
+    };
+  }
+
   private routeBatchResults(
     res: ServerBatch,
     ownerByEventId: Map<string, HibernatableWebSocket>,
@@ -1186,9 +1206,18 @@ export class WorkspaceFanout implements FanoutTarget {
 
     // Route idempotent retry acknowledgements back to originating sockets so
     // pending mutations whose original broadcast was lost or rebootstrapped drain cleanly.
-    if (res.ackedClientEventIds && res.ackedClientEventIds.length > 0) {
+    // A commit its sender's filter hides from it (a command that only changed rows outside its
+    // slices) has no event to confirm it either.
+    const hides = this.hiddenEvents();
+    const hidden = res.events.flatMap(ev => {
+      const ids = writeIds(ev);
+      const blind = new Set([...new Set(ids.map(cid => ownerByEventId.get(cid)))].filter(owner => owner && hides(owner, ev)));
+      return ids.filter(cid => blind.has(ownerByEventId.get(cid)));
+    });
+    const ackedIds = [...res.ackedClientEventIds ?? [], ...hidden];
+    if (ackedIds.length > 0) {
       const acksByOwner = new Map<HibernatableWebSocket, string[]>();
-      for (const cid of res.ackedClientEventIds) {
+      for (const cid of ackedIds) {
         const owner = ownerByEventId.get(cid);
         if (!owner) continue;
         let list = acksByOwner.get(owner);
@@ -1221,15 +1250,16 @@ export class WorkspaceFanout implements FanoutTarget {
           Boolean(ev.coalescedClientEventIds?.some((cid) => w.eventIds.has(cid))),
       );
       const matchedRejected = res.rejected.filter((r) => w.eventIds.has(r.clientEventId));
-      const acked = res.ackedClientEventIds?.filter(id => w.eventIds.has(id));
-      if (!matchedEvents.length && (acked?.length || matchedRejected.length)) {
-        w.resolve({ events: [], rejected: matchedRejected, ...(acked?.length && { ackedClientEventIds: acked }), headSeq: 0 });
+      const acked = res.ackedClientEventIds?.filter(id => w.eventIds.has(id)) ?? [];
+      if (w.socket) for (const ev of matchedEvents) if (hides(w.socket, ev)) acked.push(...writeIds(ev));
+      if (!matchedEvents.length && (acked.length || matchedRejected.length)) {
+        w.resolve({ events: [], rejected: matchedRejected, ...(acked.length && { ackedClientEventIds: acked }), headSeq: 0 });
         continue;
       }
       w.resolve({
         events: matchedEvents.map(({ routes: _, ...ev }) => ev),
         rejected: matchedRejected,
-        ...(acked?.length && { ackedClientEventIds: acked }),
+        ...(acked.length && { ackedClientEventIds: acked }),
         headSeq: res.headSeq,
         ...(res.partitionId ? { partitionId: res.partitionId } : {}),
         ...(res.partitionSeqs ? { partitionSeqs: res.partitionSeqs } : {}),
@@ -1342,6 +1372,11 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     );
   }
+}
+
+/** The ids of the client writes an event carries. */
+function writeIds(ev: CommittedEvent): string[] {
+  return [...new Set([...ev.clientEventId ? [ev.clientEventId] : [], ...ev.coalescedClientEventIds ?? []])];
 }
 
 function serializeOpForJson(op: CommittedEvent["op"]): unknown {

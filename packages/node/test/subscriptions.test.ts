@@ -21,6 +21,7 @@ import {
   encodeCompositeIndexKey,
   field,
   model,
+  subscriptionHash,
 } from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
 import { hostStore, memoryOpfs } from "../../runtime/test/host-helpers.ts";
@@ -56,11 +57,18 @@ async function until(cond: () => boolean, what: string, timeoutMs = 5_000): Prom
   }
 }
 
+const addIssue = defineCommand<string>({
+  name: "addIssue",
+  model: "Team",
+  apply: ({ payload }) => [{ op: "put", model: "Issue", id: payload, fields: { title: "added", teamId: "t9" }, syncGroups: GROUPS }],
+});
+
 async function withServer(run: (url: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-subscriptions-"));
   const srv = await createStandaloneSyncbaseServer({
     workspaceId: WS,
     models: [Team, Issue],
+    commands: [addIssue],
     dataDir: dir,
     port: 0,
     authenticate: (req) => {
@@ -83,7 +91,7 @@ function subject(url: string, opfs: ReturnType<typeof memoryOpfs>) {
   transport.onServerBatch((b: ServerBatch) => {
     for (const ev of b.events) live.push(ev.op.id);
   });
-  const h = hostStore({ models: [Team, Issue], transport, opfs, userId: "alice", syncGroups: GROUPS, clientId: "alice-host" });
+  const h = hostStore({ models: [Team, Issue], commands: [addIssue], transport, opfs, userId: "alice", syncGroups: GROUPS, clientId: "alice-host" });
   return { ...h, live };
 }
 
@@ -250,6 +258,97 @@ test.each(["live", "after a reconnect"])("a slice of a declared index follows ro
   });
 }, 30_000);
 
+test.each(["live", "offline"])("a host's own writes to rows outside its slices are confirmed, and it follows those rows (%s)", async (how) => {
+  await withServer(async (url) => {
+    const bob = writer(url);
+    await bob.store.connect();
+    for (const id of ["leaves", "raced"]) await bob.issue(rid(id), "t1", id);
+    const a = subject(url, memoryOpfs());
+    await a.store.connect();
+    await a.store.where(Issue, "teamId", "t1").load();
+    await a.settled();
+    const [leaves, raced] = [(await a.store.load(Issue, rid("leaves")))!, (await a.store.load(Issue, rid("raced")))!];
+    // Only the slice `t1` holds both rows from here on.
+    for (const id of ["leaves", "raced"]) a.store.dehydrateSlice(a.store.where(Issue, "id", rid(id)));
+    await a.settled();
+    if (how === "offline") a.store.disconnect();
+
+    await a.store.create(Issue, { title: "far", teamId: "t9" }, { id: rid("far"), syncGroups: GROUPS }).save();
+    leaves.teamId = "t9";
+    await leaves.save();
+    raced.title = "mine";
+    await raced.save();
+    // Another client takes the row out of the slice; the server may see that write first.
+    const moved = (await bob.store.load(Issue, rid("raced")))!;
+    moved.teamId = "t9";
+    await moved.save();
+    if (how === "offline") await a.store.connect();
+
+    await until(() => a.store.pendingCount === 0, "the writes to be confirmed");
+    const held = (id: string) => {
+      const fields = a.confirmed("Issue", rid(id))?.fields;
+      return fields && [fields.title?.value, fields.teamId?.value];
+    };
+    await until(() => held("raced")?.join() === "mine,t9", "both changes of the raced row");
+    expect([held("far"), held("leaves")]).toEqual([["far", "t9"], ["leaves", "t9"]]);
+    for (const id of ["far", "leaves", "raced"]) {
+      const row = (await bob.store.load(Issue, rid(id)))!;
+      row.title = `${id} again`;
+      await row.save();
+      await until(() => held(id)?.[0] === `${id} again`, `another client's change of ${id}`);
+    }
+    a.dispose();
+    bob.store.dispose();
+  });
+}, 30_000);
+
+test("an edit made offline survives the unload of the slice its row is in", async () => {
+  await withServer(async (url) => {
+    const bob = writer(url);
+    await bob.store.connect();
+    await bob.issue(rid("edited"), "t1");
+    const a = subject(url, memoryOpfs());
+    await a.store.connect();
+    const slice = a.store.where(Issue, "teamId", "t1");
+    await slice.load();
+    const row = (await a.store.load(Issue, rid("edited")))!;
+    a.store.disconnect();
+    row.title = "offline";
+    await row.save();
+    a.store.dehydrateSlice(a.store.where(Issue, "id", rid("edited")));
+    a.store.dehydrateSlice(slice);
+    await a.settled();
+    expect(a.store.pendingCount).toBe(1);
+    await a.store.connect();
+    await until(() => a.store.pendingCount === 0, "the edit to be confirmed");
+    expect(a.confirmed("Issue", rid("edited"))?.fields.title?.value).toBe("offline");
+    a.dispose();
+    bob.store.dispose();
+  });
+}, 30_000);
+
+test("only the rows written last stay followed outside the slices, and no unsent write is dropped", async () => {
+  await withServer(async (url) => {
+    const a = subject(url, memoryOpfs());
+    await a.store.connect();
+    await a.settled();
+    a.store.disconnect();
+    const ids = Array.from({ length: 205 }, (_, i) => rid(`w-${i}`));
+    for (const id of ids) void a.store.create(Issue, { title: "x", teamId: "t9" }, { id, syncGroups: GROUPS }).save();
+    await a.settled();
+    expect(a.store.pendingCount).toBe(ids.length);
+    await a.store.connect();
+    const held = () => ids.filter((id) => a.confirmed("Issue", id));
+    await until(() => a.store.pendingCount === 0 && held().length === ids.length, "the writes to settle");
+    await a.store.create(Issue, { title: "next", teamId: "t9" }, { id: rid("next"), syncGroups: GROUPS }).save();
+    await until(() => a.store.pendingCount === 0 && held().length < ids.length, "the oldest rows to go");
+    await a.settled();
+    expect(held()).toEqual(ids.slice(5));
+    expect((await a.store.load(Issue, ids[0]!))?.title).toBe("x");
+    a.dispose();
+  });
+}, 30_000);
+
 test("more writes than a server takes in one message all commit", async () => {
   await withServer(async (url) => {
     const transport = new WebSocketSyncTransport({ baseUrl: url, token: "alice", userId: "alice" });
@@ -260,6 +359,33 @@ test("more writes than a server takes in one message all commit", async () => {
     await transport.sendMutations(ids.map((id, i) => ({ localSeq: i + 1, clientEventId: id, op: { op: "put", model: "Team", id, fields: { name: "n" }, syncGroups: GROUPS } })));
     await until(() => committed.size === ids.length, "every write's event");
     transport.disconnect();
+  });
+}, 30_000);
+
+test("a command that changes only rows outside the sender's slices is acknowledged", async () => {
+  await withServer(async (url) => {
+    const a = subject(url, memoryOpfs());
+    await a.store.connect();
+    await a.store.create(Team, { name: "team" }, { id: rid("team"), syncGroups: GROUPS }).save();
+    await a.store.runCommand(addIssue, rid("team"), rid("added"));
+    await until(() => a.store.pendingCount === 0, "the command to be acknowledged");
+    expect(a.live).not.toContain(rid("added"));
+    expect((await a.store.load(Issue, rid("added")))?.title).toBe("added");
+    a.dispose();
+  });
+}, 30_000);
+
+test.each([true, false])("a catch-up with more subscriptions than a URL holds is still filtered (binary: %s)", async (binary) => {
+  await withServer(async (url) => {
+    const bob = writer(url);
+    await bob.store.connect();
+    await bob.issue(rid("in"), "t1");
+    await bob.issue(rid("out"), "t2");
+    const transport = new WebSocketSyncTransport({ baseUrl: url, token: "alice", userId: "alice", binary });
+    const subscriptions = [subscriptionHash("Issue", "teamId", "t1"), ...Array.from({ length: 5_000 }, (_, i) => 4_000_000_000 + i)];
+    const delta = await transport.fetchDelta(0, GROUPS, { subscriptions });
+    expect(delta.events.map((ev) => ev.op.id)).toEqual([rid("in")]);
+    bob.store.dispose();
   });
 }, 30_000);
 

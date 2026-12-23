@@ -43,7 +43,8 @@ export function mutationResponse(batch: ServerBatch): ServerBatch {
   return { ...batch, events: batch.events.map(({ routes: _, ...event }) => event) };
 }
 
-export function deltaOptions(url: URL): import("@syncbase/client").DeltaOptions | null {
+/** The options of a `/sync/delta` request. A `POST` names its `subscriptions` in the body: a large set does not fit a URL. */
+export async function deltaOptions(url: URL, request: Request): Promise<import("@syncbase/client").DeltaOptions | null> {
   const p = url.searchParams;
   const parse = (name: string) => p.has(name) ? JSON.parse(p.get(name)!) : undefined;
   const valid = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
@@ -53,7 +54,10 @@ export function deltaOptions(url: URL): import("@syncbase/client").DeltaOptions 
     const partitionSeqs = parse("partitionSeqs");
     const through = parse("through");
     const raw = p.get("subscriptions");
-    const subscriptions = raw ? raw.startsWith("[") ? parse("subscriptions") : raw.split(",").map(Number) : undefined;
+    const binary = request.headers.get("content-type")?.includes(SYNCBASE_BINARY_MIME);
+    const subscriptions = request.method === "POST"
+      ? (binary ? decodeWire<{ subscriptions?: number[] }>(new Uint8Array(await request.arrayBuffer())) : await request.json() as { subscriptions?: number[] }).subscriptions
+      : raw ? raw.startsWith("[") ? parse("subscriptions") : raw.split(",").map(Number) : undefined;
     if (!valid(limit) || !valid(Number(p.get("lastSeq"))) || !vector(partitionSeqs) ||
         (through !== undefined && (!valid(through.headSeq) || !vector(through.partitionSeqs))) ||
         (subscriptions !== undefined && (!Array.isArray(subscriptions) || !subscriptions.every(valid)))) return null;
@@ -337,9 +341,9 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
           return wireOrJsonResponse({ ...result, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq } }, wantsBinary);
         }
-        if (url.pathname === "/sync/delta" && request.method === "GET") {
+        if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
           const after = Number(url.searchParams.get("lastSeq") ?? 0);
-          const options = deltaOptions(url);
+          const options = await deltaOptions(url, request);
           if (!options) return new Response("Invalid delta options", { status: 400 });
           const { limit, through } = options;
           let delta = await room!.readScopeDelta(after, { limit, through });
@@ -587,9 +591,9 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         });
       }
 
-      if (url.pathname === "/sync/delta" && request.method === "GET") {
+      if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
-        const options = deltaOptions(url);
+        const options = await deltaOptions(url, request);
         if (!options) return new Response("Invalid delta options", { status: 400 });
         const { limit, partitionSeqs, subscriptions, through } = options;
         // An owner certifies the handshake cut and the set of authorized partitions.

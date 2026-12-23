@@ -140,6 +140,34 @@ final class SyncbaseTests: XCTestCase {
     }
 
     @MainActor
+    func testManyOfflineWritesFitTheServersLimits() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        let lockfile = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: try Data(contentsOf: lockfile), userId: "me", syncGroups: ["team:eng"]), session: URLSession(configuration: session))
+        var written: [String] = []
+        for i in 0 ..< 501 {
+            written.append(try client.write(["op": "patch", "model": "Issue", "id": rid("w\(i)"), "fields": ["title": "t"]]))
+        }
+        let socket = ScriptedSocket([#"{"type":"hello_ack","headSeq":0}"#])
+        try await client.openSocket(socket)
+        for _ in 0 ..< 500 { if await socket.mutates.joined().count >= 501 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let sent = await socket.mutates
+        XCTAssertEqual(sent.map(\.count), [500, 1])
+        XCTAssertEqual(Array(sent.joined()), written)
+
+        // Each written row is followed by id: the next catch-up names them in its body, not its URL.
+        client.disconnect()
+        StubServer.requests = []
+        try? await client.openSocket(ScriptedSocket([#"{"type":"hello_ack","headSeq":1}"#]), deadline: .milliseconds(200))
+        XCTAssertEqual(StubServer.requests.first?["method"] as? String, "POST")
+        XCTAssertFalse(try XCTUnwrap(StubServer.requests.first?["url"] as? String).contains("subscriptions"))
+        client.disconnect()
+    }
+
+    @MainActor
     func testDisconnectCancelsInitialLoad() async throws {
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [StubServer.self]
@@ -872,10 +900,20 @@ final class SyncbaseTests: XCTestCase {
 
 private actor ScriptedSocket: SyncSocket {
     var messages: [String]
+    /// The writes of each `mutate` message the client sent.
+    var mutates: [[String]] = []
     init(_ messages: [String]) { self.messages = messages }
-    func send(_ message: URLSessionWebSocketTask.Message) async throws {}
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        guard case let .data(data) = message,
+              let msg = try JSONSerialization.jsonObject(with: Data(try decodeWireJson(bytes: data).utf8)) as? [String: Any] else { return }
+        if msg["type"] as? String == "subscribe", let ack = msg["ackId"] as? Int, ack > 0 {
+            messages.append(#"{"type":"subscribed","ackId":\#(ack)}"#)
+        }
+        if let writes = msg["mutations"] as? [[String: Any]] { mutates.append(writes.compactMap { $0["clientEventId"] as? String }) }
+    }
     func receive() async throws -> URLSessionWebSocketTask.Message {
-        if messages.isEmpty { try await Task.sleep(for: .seconds(5)); throw URLError(.timedOut) }
+        for _ in 0 ..< 1000 where messages.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        if messages.isEmpty { throw URLError(.timedOut) }
         return .string(messages.removeFirst())
     }
     nonisolated func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
@@ -904,7 +942,7 @@ private final class StubServer: URLProtocol {
             return answer(["rows": [], "headSeq": 1])
         }
         if request.url?.path == "/sync/delta" {
-            StubServer.requests.append([:])
+            StubServer.requests.append(["method": request.httpMethod ?? "", "url": request.url?.absoluteString ?? ""])
             if StubServer.failDelta { client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost)) }
             return // Hold the HTTP repair until the handshake cancels it.
         }
