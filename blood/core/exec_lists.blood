@@ -98,6 +98,13 @@ fn FileList.add_to(l: FileList, i: u64, mut out: DocSet64) {
     if l.entries[i].set != NO_SET { out.union_with(l.set(i)) } else { for j in l.first_doc(i)..l.entries[i].doc_end { let _ = out.insert(l.docs[j]) } }
 }
 
+/// Add the documents of every key to `out`.
+fn FileList.add_all_to(l: FileList, mut out: DocSet64) {
+    let sets: Vec<view DocSet64> = []
+    for i in 0..l.entries.len() { if l.entries[i].set != NO_SET { sets.push(l.set(i)) } else { l.add_to(i, mut out) } }
+    out.union_all(sets)
+}
+
 /// How many documents of key number `i` are in `s`.
 fn FileList.count_in(l: FileList, i: u64, s: DocSet64) -> u64 {
     if l.entries[i].set != NO_SET { return l.set(i).intersect_len(s) }
