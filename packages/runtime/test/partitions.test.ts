@@ -259,8 +259,20 @@ test("writes saved before partitions were named get one on upgrade, or are repor
     const file = [...ws.opfs.files.keys()].find(k => k.endsWith("pending.sbw1"))!;
     const saved = decodeWire<PendingMutation[]>(ws.opfs.files.get(file)!);
     expect(saved.map(m => m.op.partition)).toEqual(["team:b", "team:a", "team:b"]);
-    ws.opfs.files.set(file, encodeWire(saved.map(({ op: { partition: _, ...op }, ...m }) => ({ ...m, op }))));
+    const unnamed = saved.map(({ op: { partition: _, ...op }, ...m }) => ({ ...m, op }));
+    const dropped = [{ op: { op: "command", id: "far" }, error: expect.stringContaining("partition_required") }];
 
+    // The writes that stay are saved with the partition they got, and so is their backup.
+    ws.opfs.files.set(file, encodeWire(unnamed));
+    ws.opfs.files.set(`${file}.bak`, encodeWire(unnamed));
+    const offline = ws.open();
+    await offline.store.connect();
+    expect(offline.store.hostSyncStatus?.droppedWrites).toMatchObject(dropped);
+    for (const name of [file, `${file}.bak`]) {
+      expect(decodeWire<PendingMutation[]>(ws.opfs.files.get(name)!).map(m => [m.op.id, m.op.partition])).toEqual([["held", "team:b"], ["made", "team:a"]]);
+    }
+    await offline.settled();
+    offline.close();
     ws.setOnline(true);
     const after = ws.open();
     await after.store.connect();
@@ -268,10 +280,23 @@ test("writes saved before partitions were named get one on upgrade, or are repor
     expect(await ws.stored("team:b", "held")).toMatchObject({ title: "offline" });
     expect(await ws.stored("team:a", "made")).toMatchObject({ title: "made offline" });
     expect(after.store.pendingCount).toBe(0);
-    const dropped = after.store.hostSyncStatus?.droppedWrites;
-    expect(dropped).toHaveLength(1);
-    expect(dropped![0]).toMatchObject({ op: { op: "command", id: "far" }, error: expect.stringContaining("partition_required") });
     after.close();
+
+    // The only saved write is dropped: once reported, it stays gone, also when a later session has its row.
+    ws.opfs.files.set(file, encodeWire(unnamed.slice(2)));
+    const first = ws.open();
+    await first.store.connect();
+    expect(first.store.hostSyncStatus?.droppedWrites).toMatchObject(dropped);
+    await ws.write("team:b", task("far", "b", "far"));
+    await first.settled();
+    await first.host.opfsHost!.flushL0();
+    first.close();
+    const second = ws.open();
+    await second.store.connect();
+    await second.settled();
+    expect((await second.store.load(Task, "far"))?.votes).toBe(0);
+    expect(second.store.hostSyncStatus?.droppedWrites).toBeUndefined();
+    second.close();
 
     // A client that names none (an older build) gets the reason for each write.
     const old = ws.open(null);

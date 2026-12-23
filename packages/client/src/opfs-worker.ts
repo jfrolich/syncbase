@@ -756,15 +756,24 @@ export class OpfsWorkerHost {
       // The pending writes go back into the engine (commands are registered).
       const livePending = new Map<string, PendingMutation>();
       if (pendingBytes && pendingBytes.length > 0) {
+        const dropped: DroppedWrite[] = [];
+        let changed = false;
         for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
           try {
-            livePending.set(p.clientEventId, this.restoreWrite(engine, p, syncGroups ?? []));
+            const restored = this.restoreWrite(engine, p, syncGroups ?? []);
+            livePending.set(p.clientEventId, restored);
+            changed ||= restored.op.partition !== p.op.partition;
           } catch (err) {
             // Refused now (an unknown command, no partition to send it to): dropped, as a reject would.
-            const error = err instanceof Error ? err.message : String(err);
-            console.warn(`syncbase: dropped a saved write to ${p.op.model} '${p.op.id}': ${error}`);
-            if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push({ clientEventId: p.clientEventId, op: p.op, error });
+            dropped.push({ clientEventId: p.clientEventId, op: p.op, error: err instanceof Error ? err.message : String(err) });
           }
+        }
+        // Saved before anything reports a drop: a later open may hold the row a dropped write lacked
+        // and would send it then, or give a write another partition than it was sent with.
+        if (dirs && (changed || dropped.length)) await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire([...livePending.values()]));
+        for (const d of dropped) {
+          console.warn(`syncbase: dropped a saved write to ${d.op.model} '${d.op.id}': ${d.error}`);
+          if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
         }
       }
       // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
