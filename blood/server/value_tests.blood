@@ -1,0 +1,12 @@
+namespace syncbase.server
+
+test "lockfile codecs and ordered JSON and SBW1 mutations" {
+    let schema = load_schema("{\"lockfileVersion\":1,\"schemaVersion\":9,\"ir\":{\"models\":[{\"name\":\"M\",\"crdtFields\":[{\"name\":\"doc\",\"codec\":\" YJS \"}]}]}}")?
+    assert schema.schema_version == 9 && schema.descriptor.codec_for("M","doc") is .Some(s) && s == "yrs"
+    let body = "{\"op\":\"crdtUpdate\",\"model\":\"M\",\"id\":\"x\",\"field\":\"doc\",\"update\":{\"__u8\":[1,255]}}"
+    let v = parse_json(body)?
+    let decoded = parse_body(emit(v,true),true)?
+    assert to_json(decoded) == body
+    assert mutation_op(decoded)?.action is .CrdtUpdate(f,b) && f == "doc" && b == [1,255]
+    assert (try parse_json("{\"__u8\":[256]}")) is .Err(_)
+}

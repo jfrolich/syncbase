@@ -1,0 +1,41 @@
+namespace syncbase.server
+
+priv fn json(mut out: str, v: syncbase.core.WireValue) {
+    match v {
+        .Null | .Undefined => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n.to_i64())
+        .Float(x) => {
+            if !x.is_finite() { out.push("null") }
+            else if x == 0.0 { out.push("0") }
+            else { out.push(syncbase.core.float_text(x,false)) }
+        }
+        .String(s) => out.push(std.json.encode(s))
+        .Bytes(b) => { out.push("{\"__u8\":"); out.push(std.json.encode(b)); out.push("}") }
+        .Array(items) => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(",") }; json(mut out,items[i]) }
+            out.push("]")
+        }
+        .Object(items) => {
+            out.push("{")
+            let comma = false
+            for pair in items {
+                if pair.1 is .Undefined { continue }
+                if comma { out.push(",") }
+                comma = true
+                out.push(std.json.encode(pair.0)); out.push(":"); json(mut out,pair.1)
+            }
+            out.push("}")
+        }
+    }
+}
+pub fn to_json(v: syncbase.core.WireValue) -> str {
+    let out = ""
+    json(mut out,v)
+    out
+}
+pub fn emit(v: syncbase.core.WireValue, binary: bool) -> Vec<u8> {
+    if binary { return syncbase.core.encode_wire(v) }
+    syncbase.core.copy_bytes(to_json(v))
+}
