@@ -4,21 +4,24 @@ namespace syncbase.trial
 
 @export("sb_query")
 pub fn sb_query(op: u32, data: [u8], mut out: [u8]) -> i64 {
-    let r = syncbase.core.Input.new(data)
-    let w = std.bytes.Bytes.new()
-    try { query_op(op, mut r, mut w)? } catch {
-        syncbase.core.StoreError.Invalid => return -3
-        syncbase.core.StoreError.Transform => return -4
-        syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => return -1
+    provide { ObjectCalls, Host, JsBlockHost } {
+        let r = syncbase.core.Input.new(data)
+        let w = std.bytes.Bytes.new()
+        try { query_op(op, mut r, mut w)? } catch {
+            syncbase.core.StoreError.Invalid => return -3
+            syncbase.core.StoreError.Transform => return -4
+            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => return -1
+            syncbase.core.ObjectError.NotFound | syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage => return -1
+        }
+        if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
+        w.len().to_i64()
     }
-    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
-    w.len().to_i64()
 }
 
-priv fn query_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error, syncbase.core.StoreError } {
+priv fn query_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { ObjectCalls, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     match op {
         0 => layers(mut r, mut w)?
-        _ => fail syncbase.core.StoreError.Invalid
+        _ => provide { JsObjectHost, syncbase.core.ObjectStore.Content } { session_op(op, mut r, mut w)? }
     }
 }
 

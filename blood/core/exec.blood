@@ -171,7 +171,7 @@ pub fn query_binding_hash(q: QuerySpec) -> str {
     out
 }
 
-/// A row that matched. `row` is there unless the query selects fields.
+/// A row that matched: `row`, or if the query selects fields only those, in `fields`.
 pub struct QueryHit { id: str, score: Option<f64> = .None, fields: std.BTreeMap<str, Value> = std.BTreeMap.new<str, Value>(), row: Option<Packed> = .None }
 
 pub struct QueryResult { hits: Vec<QueryHit>, total: Option<u64> = .None, has_next: bool = false, next_cursor: Option<QueryCursor> = .None }
@@ -213,7 +213,6 @@ pub fn materialize_hit(move r: ScoredRow, select: Option<Vec<str>>) -> QueryHit 
         }
         return hit
     }
-    r.row.each_scalar({ name, v => hit.fields.insert(name.clone(), v.clone()) })?
     hit.row = .Some(move r.row)
     hit
 }

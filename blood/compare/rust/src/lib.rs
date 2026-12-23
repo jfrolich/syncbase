@@ -4,6 +4,7 @@
 mod history;
 mod index;
 mod query;
+mod session;
 mod store;
 mod values;
 
