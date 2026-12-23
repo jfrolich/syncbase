@@ -187,7 +187,7 @@ fn a_binary_record_of_another_version_is_refused_and_kept() {
     let file = wal_files(&dir.0)[0].clone();
     let mut bytes = std::fs::read(&file).unwrap();
     let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    bytes[11] = 1;
+    bytes[11] = 2; // The version before `EventGroups` lost its `removed` list.
     let crc = crc32fast::hash(&bytes[8..8 + len]).to_le_bytes();
     bytes[4..8].copy_from_slice(&crc);
     std::fs::write(&file, &bytes).unwrap();

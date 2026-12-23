@@ -38,7 +38,7 @@ const ROTATE_BYTES: u64 = 16 << 20;
 pub const PREALLOC_BYTES: u64 = 4 << 20;
 const HEADER: usize = 8;
 /// First bytes of a binary event list (a JSON array starts with `[`).
-pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x02";
+pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x03";
 
 /// What the server knows of a committed event beyond the event: the row's
 /// sync groups after it, and each row's audience before and after. Kept in the WAL record, so
