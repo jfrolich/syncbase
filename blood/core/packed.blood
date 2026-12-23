@@ -1,0 +1,68 @@
+namespace syncbase.core
+
+// Validated canonical RowState. Only joins and noncanonical input require
+// materializing the field tree. Visibility depends solely on the header.
+pub struct Packed { bytes: Vec<u8>, visible: bool }
+
+pub fn Packed.encode(row: RowState) -> Packed {
+    let w = std.bytes.Bytes.new()
+    row.encode(mut w)
+    Packed { bytes: w.into_vec(), visible: row.visible() }
+}
+
+pub fn Packed.decode(p: Packed) -> RowState fails { Error } {
+    let r = Input { data: p.bytes }
+    r.row()?
+}
+
+priv fn Input.skip_text(mut r: Input) fails { Error } {
+    let b = r.blob()?
+    std.bytes.validate_utf8(b) catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+priv fn Input.ordered_names(mut r: Input, fields: bool) -> bool fails { Error } {
+    let n = r.count(if fields { 14 } else { 4 })?
+    let canonical = true
+    let prev: u64 = 0
+    let end: u64 = 0
+    for i in 0..n {
+        let pos = r.pos + 4
+        r.skip_text()?
+        if i > 0 && std.bytes.cmp(r.data[prev..end], r.data[pos..r.pos]) != .Less { canonical = false }
+        prev = pos
+        end = r.pos
+        if fields {
+            let _ = r.take(8)?
+            if r.flag()? {
+                let _ = r.take(8)?
+                let _ = r.blob()?
+                let count = r.count(12)?
+                for _ in 0..count {
+                    let _ = r.take(8)?
+                    let _ = r.blob()?
+                }
+            } else { r.skip_scalar()? }
+        }
+    }
+    canonical
+}
+
+pub fn Input.packed(mut r: Input) -> Packed fails { Error } {
+    let start = r.pos
+    let _ = r.take(8)?
+    let flags = r.byte()?
+    if flags > 7 { fail .InvalidTag }
+    let deleted = (flags & 1) != 0
+    let at = if deleted { r.long()? } else { 0 }
+    if (flags & 4) != 0 { r.skip_text()? }
+    let recreated = r.long()?
+    let _ = r.take(8)?
+    let groups = r.ordered_names(false)?
+    let fields = r.ordered_names(true)?
+    let data = r.data[start..r.pos]
+    if !groups || !fields {
+        let full = Input { data }
+        return Packed.encode(full.row()?)
+    }
+    Packed { bytes: copy_bytes(data), visible: (flags & 2) == 0 && (!deleted || at < recreated) }
+}

@@ -1,0 +1,208 @@
+namespace syncbase.core
+
+// Short ids fit inline in str. For long shared prefixes, retain only a
+// UTF-8-aligned suffix and a link to the row supplying its prefix.
+pub struct Record { model: u64, suffix: str, shared: u64, parent: u64, row: Packed }
+
+pub struct Entry {
+    first: RowKey
+    last: RowKey
+    offset: u64
+    size: u64
+    crc: u32
+    compressed: bool
+    slot: u64 = std.u64.MAX
+}
+
+pub struct Segment {
+    bytes: Vec<u8>
+    entries: Vec<Entry>
+    bloom: bool
+    seed: u64
+    lanes: u64
+    blocks: u64
+}
+
+pub fn Segment.read(data: [u8]) -> Segment fails { Error } {
+    if data.len() < 40 || std.bytes.cmp(data[data.len() - 8..], "SBSEG001") != .Equal { fail .Corrupt }
+    let end = data.len() - 32
+    let t = Input { data: data[end..] }
+    let start = t.long()?
+    let length = t.word()?.to_u64()
+    let checksum = t.word()?
+    if t.word()? != 8 || start > end || length > end - start { fail .Corrupt }
+    let footer = data[start..start + length]
+    if std.hash.crc32(footer) != checksum { fail .Checksum }
+    let r = Input { data: footer }
+    if r.word()? != 8 { fail .Corrupt }
+    let _ = r.take(24)? // min/max sequence and total rows
+    let n = r.count(36)?
+    let entries: Vec<Entry> = []
+    for _ in 0..n {
+        let first = r.key()?
+        let last = r.key()?
+        let offset = r.long()?
+        let size = r.word()?.to_u64()
+        let crc = r.word()?
+        let _ = r.word()? // row count is advisory
+        let compressed = r.flag()?
+        // Reads search these ranges and stream the blocks in order.
+        if last < first || (!entries.is_empty() && first <= entries[entries.len() - 1].last) { fail .Corrupt }
+        entries.push(Entry { first, last, offset, size, crc, compressed })
+    }
+    let groups = r.count(4)?
+    for _ in 0..groups { let _ = r.text()? }
+    let _ = r.word()? // schema version
+    let bloom = r.flag()?
+    let seed: u64 = 0
+    let lanes: u64 = 0
+    let blocks: u64 = 0
+    if bloom {
+        seed = r.long()?
+        blocks = r.count(32)?
+        if blocks > 16_777_216 { fail .Corrupt }
+        lanes = start + r.pos
+        let _ = r.take(blocks * 32)?
+    }
+    Segment { bytes: copy_bytes(data), entries, bloom, seed, lanes, blocks }
+}
+
+// SplitMix64 and the eight Parquet lane probes deliberately multiply modulo 2^N.
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn key_hash(seed: u64, key: RowKey) -> u64 {
+    let bytes = std.bytes.Bytes.new()
+    write_blob(mut bytes, key.model)
+    bytes.push_str(key.id)
+    let h = mix(seed ^ bytes.len().wrapping_mul(0xff51afd7ed558ccd))
+    let rd = std.bytes.Reader.new(bytes)
+    while rd.remaining() >= 8 { h = mix(h ^ (rd.u64_le() ?? 0)) }
+    if rd.remaining() != 0 {
+        let tail: u64 = 0x8000000000000000
+        for i in 0..rd.remaining() { tail ^= (rd.u8() ?? 0).to_u64() << (8 * i) }
+        h = mix(h ^ tail)
+    }
+    mix(h)
+}
+
+pub fn Segment.may_contain(s: Segment, key: RowKey) -> bool {
+    if !s.bloom { return true }
+    if s.blocks == 0 { return false }
+    let h = key_hash(s.seed, key)
+    let base = s.lanes + (((h >> 32) * s.blocks) >> 32) * 32
+    let salts: [u32; 8] = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d,
+        0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]
+    let rd = std.bytes.Reader.new(s.bytes.view_of()[base..])
+    for salt in salts {
+        let bit = h.to_u32().wrapping_mul(salt) >> 27
+        if ((rd.u32_le() ?? 0) & (1 << bit)) == 0 { return false }
+    }
+    true
+}
+
+pub fn Segment.seek(s: Segment, key: RowKey) -> u64 {
+    let lo: u64 = 0
+    let hi = s.entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.entries[mid].last < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Raw LZ4 with the little-endian size prefix used by lz4_flex.
+pub fn unpack(data: [u8]) -> std.bytes.Bytes fails { Error } {
+    let r = Input { data }
+    let size = r.word()?.to_u64()
+    if size > 67_108_864 || size > (data.len() - 4) * 256 + 4096 { fail .Corrupt }
+    let out = std.bytes.Bytes.zeroed(size)
+    let dst = out.slice_mut(0, size)
+    let written = lz4.decompress_block_slice(data[4..], mut dst) catch { _ => fail .Corrupt }
+    out.resize(written, 0) // the prefix is an upper bound, as in lz4_flex
+    out
+}
+
+pub struct Block { models: Vec<str>, rows: Vec<Record>, weight: u64 }
+
+pub fn Block.id(b: Block, pos: u64) -> str fails { Error } {
+    if b.rows[pos].shared == 0 { return b.rows[pos].suffix.clone() }
+    let end = b.rows[pos].shared + b.rows[pos].suffix.len()
+    let bytes = std.bytes.Bytes.zeroed(end)
+    let at = pos
+    while end > 0 {
+        let rec = b.rows[at]
+        bytes.copy_from_slice(rec.shared, rec.suffix, 0, end - rec.shared)
+        end = rec.shared
+        at = rec.parent
+    }
+    utf8(bytes)?
+}
+
+pub fn Block.compare(b: Block, pos: u64, key: RowKey) -> Ordering fails { Error } {
+    let rec = b.rows[pos]
+    let order = b.models[rec.model].cmp(key.model)
+    if order != .Equal { return order }
+    if rec.shared == 0 { return rec.suffix.cmp(key.id) }
+    b.id(pos)?.cmp(key.id)
+}
+
+pub fn decode_block(data: [u8]) -> Block fails { Error } {
+    let r = Input { data }
+    let count = r.count(20)?
+    let rows: Vec<Record> = []
+    let models: Vec<str> = []
+    let id = std.bytes.Bytes.new()
+    for i in 0..count {
+        let p = r.varint()?
+        let shared: u64 = 0
+        if p == 0 {
+            let n = r.varint()?
+            let next = utf8(r.take(n)?)?
+            if i != 0 && next <= models[models.len() - 1] { fail .Corrupt }
+            models.push(move next)
+            id.clear()
+        } else {
+            shared = p - 1
+            if i == 0 || shared > id.len() { fail .Corrupt }
+        }
+        let n = r.varint()?
+        let suffix = r.take(n)?
+        if p != 0 && std.bytes.cmp(suffix, id.view_of()[shared..]) != .Greater { fail .Corrupt }
+        let split = shared
+        // Everything before the split was already validated. Back up over
+        // continuation bytes so a split inside a codepoint is checked too.
+        if shared <= 23 { shared = 0 }
+        while shared > 0 && shared < id.len() && (id.view_of()[shared] & 192) == 128 { shared -= 1 }
+        id.resize(split, 0)
+        id.push_bytes(suffix)
+        let tail = utf8(id.view_of()[shared..])?
+        let parent: u64 = 0
+        if shared > 0 {
+            parent = i - 1
+            while rows[parent].shared >= shared { parent = rows[parent].parent }
+        }
+        let row = r.packed()?
+        if r.flag()? { let _ = r.varint()? }
+        rows.push(Record { model: models.len() - 1, suffix: tail, shared, parent, row })
+    }
+    Block { models, rows, weight: data.len() }
+}
+
+pub fn Segment.load(s: Segment, index: u64) -> Block fails { Error } {
+    let b = s.entries[index]
+    if b.offset > s.bytes.len() || b.size > s.bytes.len() - b.offset { fail .Eof }
+    let data = s.bytes.view_of()[b.offset..b.offset + b.size]
+    if std.hash.crc32(data) != b.crc { fail .Checksum }
+    let block = if b.compressed { decode_block(unpack(data)?)? } else { decode_block(data)? }
+    let n = block.rows.len()
+    // Keys ascend within a block, so its ends bound every row. A row outside
+    // the footer's range would be lost or returned out of order.
+    if n != 0 && (block.compare(0, b.first)? == .Less || block.compare(n - 1, b.last)? == .Greater) { fail .Corrupt }
+    block
+}

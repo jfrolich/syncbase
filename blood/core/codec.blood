@@ -1,0 +1,103 @@
+namespace syncbase.core
+
+@derive(Copy)
+pub enum Error { Eof, InvalidTag, Corrupt, Checksum }
+
+@derive(Copy)
+pub struct Input { data: [u8], priv pos: u64 = 0 }
+
+pub fn Input.take(mut r: Input, n: u64) -> [u8] fails { Error } {
+    if r.pos > r.data.len() || n > r.data.len() - r.pos { fail .Eof }
+    let start = r.pos
+    r.pos += n
+    r.data[start..r.pos]
+}
+
+pub fn Input.byte(mut r: Input) -> u8 fails { Error } { r.take(1)?[0] }
+
+pub fn Input.flag(mut r: Input) -> bool fails { Error } {
+    match r.byte()? { 0 => false, 1 => true, _ => fail .InvalidTag }
+}
+
+pub fn Input.word(mut r: Input) -> u32 fails { Error } {
+    std.bytes.load_u32_le(r.take(4)?, 0)
+}
+
+pub fn Input.long(mut r: Input) -> u64 fails { Error } {
+    std.bytes.load_u64_le(r.take(8)?, 0)
+}
+
+pub fn Input.varint(mut r: Input) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in 0..10 {
+        let b = r.byte()?
+        if i == 9 && b > 1 { fail .Corrupt }
+        v |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return v }
+    }
+    fail .Corrupt
+}
+
+pub fn Input.count(mut r: Input, min_size: u64) -> u64 fails { Error } {
+    let n = r.word()?.to_u64()
+    if n > (r.data.len() - r.pos) / std.num.max(1, min_size) { fail .Eof }
+    n
+}
+
+pub fn Input.blob(mut r: Input) -> [u8] fails { Error } {
+    let n = r.word()?.to_u64()
+    if n > 67_108_864 { fail .Corrupt }
+    r.take(n)?
+}
+
+pub fn utf8(data: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+pub fn Input.text(mut r: Input) -> str fails { Error } { utf8(r.blob()?)? }
+
+pub fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
+    w.push_u32_le(b.len().to_u32())
+    w.push_bytes(b)
+}
+
+@derive(Eq, Ord)
+pub struct RowKey { model: str, id: str }
+
+pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
+    RowKey { model: r.text()?, id: r.text()? }
+}
+
+pub fn RowKey.encode(k: RowKey, mut w: std.bytes.Bytes) {
+    write_blob(mut w, k.model)
+    write_blob(mut w, k.id)
+}
+
+// Keep the canonical Value bytes (including the scalar tag) so ties compare
+// exactly as encoded, preserving signed zero and every NaN payload.
+pub fn Input.skip_scalar(mut r: Input) fails { Error } {
+    match r.byte()? {
+        0 => {}
+        1 => { let _ = r.flag()? }
+        2 | 3 => { let _ = r.take(8)? }
+        4 | 6 => {
+            let b = r.blob()?
+            std.bytes.validate_utf8(b) catch { std.Malformed { .. } => fail .Corrupt }
+        }
+        5 => { let _ = r.blob()? }
+        _ => fail .InvalidTag
+    }
+}
+
+// Unlike generic slice.to_vec(), push_bytes performs a bulk copy.
+pub fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(data.len())
+    w.push_bytes(data)
+    w.into_vec()
+}
+
+pub fn Input.scalar(mut r: Input) -> Vec<u8> fails { Error } {
+    let start = r.pos
+    r.skip_scalar()?
+    copy_bytes(r.data[start..r.pos])
+}

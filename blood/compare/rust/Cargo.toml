@@ -1,0 +1,21 @@
+# The Rust engine behind the exports of `blood/trial`, so `../compare.ts` can drive both.
+[package]
+name = "syncbase-trial-rust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+syncbase-core = { path = "../../../crates/syncbase-core" }
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

@@ -1,0 +1,5 @@
+Package {
+    name: "syncbase.core"
+    caps: []
+    deps: [Dep { name: "lz4", source: .Blood, caps: [] }]
+}

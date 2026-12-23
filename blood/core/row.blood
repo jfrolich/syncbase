@@ -1,0 +1,171 @@
+namespace syncbase.core
+
+@derive(Eq, Ord)
+priv struct Update { seq: u64, bytes: Vec<u8> }
+
+priv struct CrdtFieldState {
+    covered: u64 = 0
+    checkpoint: Vec<u8> = []
+    updates: Vec<Update> = []
+}
+
+priv fn CrdtFieldState.merge_from(mut a: CrdtFieldState, b: CrdtFieldState) fails { Error } {
+    if b.covered > a.covered || (b.covered == a.covered && b.checkpoint > a.checkpoint) {
+        a.covered = b.covered
+        a.checkpoint = b.checkpoint.clone()
+    }
+    let covered = a.covered
+    for item in b.updates {
+        if item.seq <= covered { continue }
+        // Mirror slice::binary_search, including its right-biased probe order.
+        let pos: u64 = 0
+        let size = a.updates.len()
+        while size > 1 {
+            let half = size / 2
+            if a.updates[pos + half] <= item { pos += half }
+            size -= half
+        }
+        if size != 0 {
+            if a.updates[pos] == item { continue }
+            if a.updates[pos] < item { pos += 1 }
+        }
+        a.updates.insert(pos, item.clone()) catch { NotFound { .. } => fail .Corrupt }
+    }
+    a.updates.retain { x => x.seq > covered }
+}
+
+// An encoded scalar is never empty. Empty scalar selects the CRDT payload.
+priv struct FieldEntry {
+    name: str
+    seq: u64
+    scalar: Vec<u8> = []
+    crdt: CrdtFieldState = CrdtFieldState {}
+}
+
+priv fn Input.field(mut r: Input) -> FieldEntry fails { Error } {
+    let name = r.text()?
+    let seq = r.long()?
+    if !r.flag()? { return FieldEntry { name, seq, scalar: r.scalar()? } }
+    let covered = r.long()?
+    let checkpoint = r.blob()?.to_vec()
+    let n = r.count(12)?
+    let updates: Vec<Update> = []
+    for _ in 0..n { updates.push(Update { seq: r.long()?, bytes: r.blob()?.to_vec() }) }
+    FieldEntry { name, seq, crdt: CrdtFieldState { covered, checkpoint, updates } }
+}
+
+priv fn FieldEntry.encode(f: FieldEntry, mut w: std.bytes.Bytes) {
+    write_blob(mut w, f.name)
+    w.push_u64_le(f.seq)
+    if f.scalar.is_empty() {
+        w.push_byte(1)
+        w.push_u64_le(f.crdt.covered)
+        write_blob(mut w, f.crdt.checkpoint)
+        w.push_u32_le(f.crdt.updates.len().to_u32())
+        for u in f.crdt.updates {
+            w.push_u64_le(u.seq)
+            write_blob(mut w, u.bytes)
+        }
+    } else {
+        w.push_byte(0)
+        w.push_bytes(f.scalar)
+    }
+}
+
+pub struct RowState {
+    updated: u64 = 0
+    deleted: bool = false
+    deleted_at: u64 = 0
+    incomplete: bool = false
+    partitioned: bool = false
+    partition: str = ""
+    recreated: u64 = 0
+    groups_seq: u64 = 0
+    groups: Vec<str> = []
+    fields: Vec<FieldEntry> = []
+}
+
+pub fn RowState.visible(a: RowState) -> bool {
+    !a.incomplete && (!a.deleted || a.deleted_at < a.recreated)
+}
+
+pub fn RowState.merge_from(mut a: RowState, b: RowState) fails { Error } {
+    a.updated = std.num.max(a.updated, b.updated)
+    let higher = b.partitioned && (!a.partitioned || b.partition > a.partition)
+    if b.recreated > a.recreated || (b.recreated == a.recreated && higher) {
+        a.partitioned = b.partitioned
+        a.partition = b.partition.clone()
+    }
+    a.recreated = std.num.max(a.recreated, b.recreated)
+    a.incomplete = a.incomplete && b.incomplete
+    a.deleted_at = std.num.max(a.deleted_at, b.deleted_at)
+    a.deleted = (a.deleted || b.deleted) && a.deleted_at >= a.recreated
+    if b.groups_seq > a.groups_seq || (b.groups_seq == a.groups_seq && b.groups > a.groups) {
+        a.groups_seq = b.groups_seq
+        a.groups = b.groups.clone()
+    }
+    let i: u64 = 0
+    for f in b.fields {
+        while i < a.fields.len() && a.fields[i].name < f.name { i += 1 }
+        if i == a.fields.len() || a.fields[i].name != f.name {
+            a.fields.insert(i, f.clone()) catch { NotFound { .. } => fail .Corrupt }
+        } else if a.fields[i].scalar.is_empty() && f.scalar.is_empty() {
+            a.fields[i].crdt.merge_from(f.crdt)?
+            a.fields[i].seq = std.num.max(a.fields[i].seq, f.seq)
+        } else if f.seq > a.fields[i].seq || (f.seq == a.fields[i].seq &&
+            (f.scalar.is_empty() || (!a.fields[i].scalar.is_empty() && f.scalar > a.fields[i].scalar))) {
+            a.fields[i] = f.clone()
+        }
+        i += 1
+    }
+}
+
+pub fn RowState.encode(a: RowState, mut w: std.bytes.Bytes) {
+    w.push_u64_le(a.updated)
+    let flags: u8 = 0
+    if a.deleted { flags |= 1 }
+    if a.incomplete { flags |= 2 }
+    if a.partitioned { flags |= 4 }
+    w.push_byte(flags)
+    if a.deleted { w.push_u64_le(a.deleted_at) }
+    if a.partitioned { write_blob(mut w, a.partition) }
+    w.push_u64_le(a.recreated)
+    w.push_u64_le(a.groups_seq)
+    w.push_u32_le(a.groups.len().to_u32())
+    for g in a.groups { write_blob(mut w, g) }
+    w.push_u32_le(a.fields.len().to_u32())
+    for f in a.fields { f.encode(mut w) }
+}
+
+pub fn Input.row(mut r: Input) -> RowState fails { Error } {
+    let updated = r.long()?
+    let flags = r.byte()?
+    if flags > 7 { fail .InvalidTag }
+    let deleted = (flags & 1) != 0
+    let incomplete = (flags & 2) != 0
+    let partitioned = (flags & 4) != 0
+    let deleted_at = if deleted { r.long()? } else { 0 }
+    let partition = if partitioned { r.text()? } else { "" }
+    let recreated = r.long()?
+    let groups_seq = r.long()?
+    let groups: Vec<str> = []
+    let ng = r.count(4)?
+    for _ in 0..ng { groups.push(r.text()?) }
+    if ng > 1 { groups.sort(); groups.dedup() }
+    let fields: Vec<FieldEntry> = []
+    let nf = r.count(14)?
+    let ordered = true
+    for i in 0..nf {
+        let f = r.field()?
+        if i > 0 && fields[i - 1].name >= f.name { ordered = false }
+        fields.push(move f)
+    }
+    if !ordered {
+        // BTreeMap::insert keeps the last of duplicate names.
+        fields.reverse()
+        fields.sort_by { a, b => a.name.cmp(b.name) }
+        fields.dedup_by { a, b => a.name == b.name }
+    }
+    RowState { updated, deleted, deleted_at, incomplete, partitioned, partition,
+        recreated, groups_seq, groups, fields }
+}

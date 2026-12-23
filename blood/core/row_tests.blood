@@ -1,0 +1,79 @@
+namespace syncbase.core
+
+test "key and v5 partitioned scalar row match hand-derived bytes" {
+    let expected: Vec<u8> = [
+        1,0,0,0,109, 1,0,0,0,97,
+        2,1,0,0,0,0,0,0, 4, 1,0,0,0,112,
+        3,0,0,0,0,0,0,0, 4,0,0,0,0,0,0,0,
+        1,0,0,0, 1,0,0,0,103,
+        1,0,0,0, 1,0,0,0,120, 5,0,0,0,0,0,0,0, 0,1,1]
+    let r = Input { data: expected }
+    let key = r.key()?
+    let row = r.row()?
+    assert key.model == "m" && key.id == "a"
+    assert row.updated == 258 && row.partition == "p" && row.recreated == 3
+    assert row.groups_seq == 4 && row.groups[0] == "g"
+    assert row.fields[0].name == "x" && row.fields[0].seq == 5
+    let w = std.bytes.Bytes.new()
+    key.encode(mut w)
+    row.encode(mut w)
+    assert w.into_vec() == expected
+    let e = Engine.new()
+    for i in 0..expected.len() { assert (try e.put_row(expected.view_of()[..i])).is_err() }
+    expected[expected.len() - 1] = 2
+    assert (try e.put_row(expected)).is_err()
+}
+
+test "packed rows canonicalize groups and keep the last duplicate field" {
+    let row = RowState { groups: ["z", "a", "z"], fields: [
+        FieldEntry { name: "b", seq: 9, scalar: [0] },
+        FieldEntry { name: "a", seq: 8, scalar: [0] },
+        FieldEntry { name: "b", seq: 2, scalar: [1, 1] }] }
+    let w = std.bytes.Bytes.new()
+    row.encode(mut w)
+    let r = Input { data: w }
+    let packed = r.packed()?
+    let expected = RowState { groups: ["a", "z"], fields: [
+        FieldEntry { name: "a", seq: 8, scalar: [0] },
+        FieldEntry { name: "b", seq: 2, scalar: [1, 1] }] }
+    assert packed.bytes == Packed.encode(expected).bytes
+}
+
+test "equal sequence compares scalar wire bytes, not decoded integers" {
+    let a = RowState { partitioned: true, partition: "a", groups: ["z"],
+        fields: [FieldEntry { name: "x", seq: 9, scalar: [2,0,1,0,0,0,0,0,0] }] }
+    let b = RowState { partitioned: true, partition: "b", groups: ["a"],
+        fields: [FieldEntry { name: "x", seq: 9, scalar: [2,1,0,0,0,0,0,0,0] }] }
+    a.merge_from(b)?
+    assert a.fields[0].scalar[1] == 1
+    assert a.partition == "b" && a.groups[0] == "z"
+}
+
+test "delete wins ties; only a newer put revives; completeness joins" {
+    let row = RowState { incomplete: true, updated: 8 }
+    row.merge_from(RowState { incomplete: true, updated: 9 })?
+    assert !row.visible()
+    row.merge_from(RowState { recreated: 4 })?
+    assert row.visible()
+    row.merge_from(RowState { deleted: true, deleted_at: 4 })?
+    row.merge_from(RowState { updated: 10, incomplete: true })?
+    assert !row.visible()
+    row.merge_from(RowState { recreated: 5 })?
+    assert row.visible() && !row.deleted && row.updated == 10
+}
+
+test "CRDT checkpoint, duplicate deltas and equal-sequence ordering" {
+    let a = RowState { fields: [FieldEntry { name: "x", seq: 7, crdt: CrdtFieldState {
+        updates: [Update { seq: 2, bytes: [0] }, Update { seq: 7, bytes: [2] }] } }] }
+    let b = RowState { fields: [FieldEntry { name: "x", seq: 6, crdt: CrdtFieldState {
+        covered: 3, checkpoint: [99], updates: [Update { seq: 7, bytes: [1] }, Update { seq: 7, bytes: [2] }] } }] }
+    a.merge_from(b)?
+    let w = std.bytes.Bytes.new()
+    a.encode(mut w)
+    let expected: Vec<u8> = [1,0,0,0, 1,0,0,0,120, 7,0,0,0,0,0,0,0, 1,
+        3,0,0,0,0,0,0,0, 1,0,0,0,99, 2,0,0,0,
+        7,0,0,0,0,0,0,0, 1,0,0,0,1, 7,0,0,0,0,0,0,0, 1,0,0,0,2]
+    assert std.bytes.cmp(w.view_of()[29..], expected) == .Equal
+    let r = Input { data: w }
+    assert r.row()?.fields[0].crdt.updates.len() == 2
+}

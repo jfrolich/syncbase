@@ -1,0 +1,6 @@
+Package {
+    name: "syncbase.trial"
+    caps: []
+    deps: [Dep { name: "syncbase.core", caps: [] }]
+    ffi: Ffi { symbols: ["sb_*"] }
+}

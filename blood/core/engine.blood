@@ -1,0 +1,235 @@
+namespace syncbase.core
+
+priv struct Cached { segment: u64, index: u64, block: Block }
+
+pub struct Engine {
+    priv mem: Vec<Packed> = []
+    priv index: std.BTreeMap<RowKey, u64> = std.BTreeMap.new<RowKey, u64>()
+    priv segments: Vec<Segment> = []
+    priv cache: Vec<Cached> = []
+    priv used: u64 = 0
+    priv hand: u64 = 0
+}
+
+pub fn Engine.new() -> Engine { Engine {} }
+
+pub fn Engine.add_segment(mut e: Engine, bytes: [u8]) fails { Error } {
+    e.segments.push(Segment.read(bytes)?)
+}
+
+priv fn lower(block: Block, key: RowKey) -> u64 fails { Error } {
+    let lo: u64 = 0
+    let hi = block.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if block.compare(mid, key)? == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Engine.put_row(mut e: Engine, bytes: [u8]) fails { Error } {
+    let r = Input { data: bytes }
+    let key = r.key()?
+    let row = r.packed()?
+    if r.pos != bytes.len() { fail .Corrupt }
+    if e.index.get_cloned(key) is .Some(i) {
+        let old = e.mem[i].decode()?
+        old.merge_from(row.decode()?)?
+        e.mem[i] = Packed.encode(old)
+    } else {
+        e.index.insert(move key, e.mem.len())
+        e.mem.push(move row)
+    }
+}
+
+priv const CACHE_BYTES: u64 = 33_554_432
+
+// Entry.slot is a table index, never a pointer. A cursor saves the immutable
+// (segment, index) pair and resolves it again after any possible eviction.
+priv fn Engine.resolve(mut e: Engine, segment: u64, index: u64) -> u64 fails { Error } {
+    let slot = e.segments[segment].entries[index].slot
+    if slot != std.u64.MAX { return slot }
+    let block = e.segments[segment].load(index)?
+    while e.used + block.weight > CACHE_BYTES && !e.cache.is_empty() {
+        let at = e.hand % e.cache.len()
+        let old = e.cache.swap_remove(at) catch { NotFound { .. } => fail .Corrupt }
+        e.used -= old.block.weight
+        e.segments[old.segment].entries[old.index].slot = std.u64.MAX
+        if at < e.cache.len() {
+            e.segments[e.cache[at].segment].entries[e.cache[at].index].slot = at
+        }
+        e.hand = at + 1
+    }
+    let next = e.cache.len()
+    e.used += block.weight
+    e.cache.push(Cached { segment, index, block })
+    e.segments[segment].entries[index].slot = next
+    next
+}
+
+// A single oversize block may serve as scratch during one operation only.
+priv fn Engine.release_scratch(mut e: Engine) {
+    if e.used > CACHE_BYTES {
+        e.segments[e.cache[0].segment].entries[e.cache[0].index].slot = std.u64.MAX
+        e.cache.clear()
+        e.used = 0
+    }
+}
+
+@derive(Copy)
+priv struct Location { segment: u64, index: u64 = 0, pos: u64 = 0 }
+
+priv fn emit_row(row: Packed, key: RowKey, framed: bool, mut w: std.bytes.Bytes) -> bool {
+    if !row.visible { return false }
+    if framed { key.encode(mut w) }
+    w.push_bytes(row.bytes)
+    true
+}
+
+// The common single-hit case encodes straight from the borrowed row. Only
+// a real cross-layer join needs a mutable copy of the first contribution.
+priv fn Engine.emit(mut e: Engine, hits: Vec<Location>, key: RowKey, framed: bool, mut w: std.bytes.Bytes) -> bool fails { Error } {
+    if hits.is_empty() { return false }
+    let first = hits[0]
+    if first.segment == e.segments.len() { return emit_row(e.mem[first.pos], key, framed, mut w) }
+    let slot = e.resolve(first.segment, first.index)?
+    if hits.len() == 1 {
+        return emit_row(e.cache[slot].block.rows[first.pos].row, key, framed, mut w)
+    }
+    let row = e.cache[slot].block.rows[first.pos].row.decode()?
+    for i in 1..hits.len() {
+        let loc = hits[i]
+        if loc.segment == e.segments.len() {
+            row.merge_from(e.mem[loc.pos].decode()?)?
+        } else {
+            let other = e.resolve(loc.segment, loc.index)?
+            row.merge_from(e.cache[other].block.rows[loc.pos].row.decode()?)?
+        }
+    }
+    if !row.visible() { return false }
+    if framed { key.encode(mut w) }
+    row.encode(mut w)
+    true
+}
+
+priv fn deliver(bytes: [u8], mut out: [u8]) -> i64 {
+    if bytes.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    bytes.len().to_i64()
+}
+
+pub fn Engine.get(mut e: Engine, model: [u8], id: [u8], mut out: [u8]) -> i64 fails { Error } {
+    defer Engine.release_scratch(mut e)
+    let key = RowKey { model: utf8(model)?, id: utf8(id)? }
+    let hits: Vec<Location> = []
+    for segment in 0..e.segments.len() {
+        let index = e.segments[segment].seek(key)
+        if index == e.segments[segment].entries.len() || key < e.segments[segment].entries[index].first { continue }
+        if !e.segments[segment].may_contain(key) { continue }
+        let slot = e.resolve(segment, index)?
+        let block = e.cache[slot].block
+        let pos = lower(block, key)?
+        if pos < block.rows.len() && block.compare(pos, key)? == .Equal { hits.push(Location { segment, index, pos }) }
+    }
+    if e.index.get_cloned(key) is .Some(pos) { hits.push(Location { segment: e.segments.len(), pos }) }
+    let w = std.bytes.Bytes.new()
+    if !e.emit(hits, key, false, mut w)? { return -1 }
+    deliver(w, mut out)
+}
+
+priv struct Cursor { loc: Location, ready: bool = false, done: bool = false, id: str = "" }
+
+priv fn Cursor.peek(mut c: Cursor, block: Block, start: RowKey) fails { Error } {
+    if c.loc.pos == 0 {
+        c.loc.pos = lower(block, start)?
+        if !start.id.is_empty() && c.loc.pos < block.rows.len() && block.compare(c.loc.pos, start)? == .Equal { c.loc.pos += 1 }
+    }
+    if c.loc.pos < block.rows.len() {
+        if block.models[block.rows[c.loc.pos].model] != start.model { c.done = true } else {
+            c.id = block.id(c.loc.pos)?
+            c.ready = true
+        }
+    }
+}
+
+// BTreeMap exposes ranges by callback, not a storable iterator. Stop after
+// the first successor; resume strictly above it on the next refill.
+@derive(Copy)
+priv struct Found {}
+
+priv fn stop_range() fails { Found } { fail Found {} }
+
+priv fn Engine.peek_mem(e: Engine, mut c: Cursor, start: RowKey) fails { Found } {
+    let lo: std.Bound<RowKey> = if c.loc.pos == 0 {
+        if start.id.is_empty() { .Included(start.clone()) } else { .Excluded(start.clone()) }
+    } else { .Excluded(RowKey { model: start.model.clone(), id: c.id.clone() }) }
+    std.BTreeMap.for_each_range<RowKey, u64>(e.index, lo, .Unbounded, { key, pos =>
+        if key.model == start.model {
+            c.id = key.id.clone()
+            c.loc.pos = pos
+            c.ready = true
+        }
+        stop_range()?
+    })
+}
+
+priv fn Engine.fill(mut e: Engine, mut c: Cursor, start: RowKey) fails { Error } {
+    let s = c.loc.segment
+    if s == e.segments.len() {
+        if (try e.peek_mem(mut c, start)).is_ok() || !c.ready { c.done = true }
+        return
+    }
+    while c.loc.index < e.segments[s].entries.len() {
+        if e.segments[s].entries[c.loc.index].first.model > start.model { break }
+        let slot = e.resolve(s, c.loc.index)?
+        c.peek(e.cache[slot].block, start)?
+        if c.ready || c.done { return }
+        c.loc.index += 1
+        c.loc.pos = 0
+    }
+    c.done = true
+}
+
+pub fn Engine.scan(mut e: Engine, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> i64 fails { Error } {
+    defer Engine.release_scratch(mut e)
+    let start = RowKey { model: utf8(model)?, id: utf8(after)? }
+    let cursors: Vec<Cursor> = []
+    for segment in 0..e.segments.len() {
+        let index = e.segments[segment].seek(start)
+        // `after` itself is excluded: a block that ends with it holds nothing to read.
+        if !start.id.is_empty() && index < e.segments[segment].entries.len() && e.segments[segment].entries[index].last == start { index += 1 }
+        cursors.push(Cursor { loc: Location { segment, index } })
+    }
+    cursors.push(Cursor { loc: Location { segment: e.segments.len() } })
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(0)
+    let count: u32 = 0
+    let required: u64 = 0
+    let hits: Vec<Location> = []
+    while count < limit {
+        let best = cursors.len()
+        for i in 0..cursors.len() {
+            if !cursors[i].ready && !cursors[i].done { e.fill(mut cursors[i], start)? }
+            if cursors[i].ready && (best == cursors.len() || cursors[i].id < cursors[best].id) { best = i }
+        }
+        if best == cursors.len() { break }
+        let key = RowKey { model: start.model.clone(), id: cursors[best].id.clone() }
+        hits.clear()
+        for c in mut cursors {
+            if c.ready && c.id == key.id {
+                hits.push(c.loc)
+                c.loc.pos += 1
+                c.ready = false
+            }
+        }
+        if e.emit(hits, key, true, mut w)? { count += 1 }
+        // Once the frame cannot fit, only count subsequent rows. Keep one
+        // row of scratch instead of building an arbitrarily large frame.
+        if required != 0 || w.len() > out.len() {
+            required += w.len()
+            w.clear()
+        }
+    }
+    if required != 0 { return required.to_i64() }
+    w.put_u32_le(0, count)
+    deliver(w, mut out)
+}
