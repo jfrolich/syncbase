@@ -144,18 +144,18 @@ priv fn Space.events_after(s: Space, after: u64, head: u64) -> Option<Vec<Histor
 /// that follows too, and the event stays as it is.
 priv fn Space.complete(s: Space, mut out: Batch, allowed: syncbase.core.SyncFilter, opts: Options) needs { std.sys.Fs, std.sys.Clock } fails { syncbase.core.ObjectError } {
     let seen: u64 = 0
-    for h in mut out.events {
-        let g = h.groups.clone() ?? EventGroups {}
-        let key = h.event.op.key.clone()
-        let model = opts.schema.get_model(key.model)
-        let whole = h.event.op.action is .Put(_) && !(model is .Some(m) && m.fields.any({ f => f.field_type is .Crdt }))
-        if !h.moved || whole || (!g.removed.is_empty() && allowed.allows_sync_groups(g.removed)) { continue }
-        let found: Option<Option<syncbase.core.RowState>> = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
-            s.look { e,mut c => { let row: Option<Option<syncbase.core.RowState>> = try e.get_raw_confirmed(key.model,key.id,mut c); seen = std.num.max(seen,e.head_seq()); row } }
-        }
-        let .Some(row) = move found else { fail .Storage }
-        if move row is .Some(r) && !r.is_deleted() && allowed.allows_sync_groups(r.groups) {
-            h.event.op = full_row(key,r,g.after) catch { _ => fail .Storage }
+    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        for h in mut out.events {
+            let g = h.groups.clone() ?? EventGroups {}
+            let key = h.event.op.key.clone()
+            let model = opts.schema.get_model(key.model)
+            let whole = h.event.op.action is .Put(_) && !(model is .Some(m) && m.fields.any({ f => f.field_type is .Crdt }))
+            if !h.moved || whole || (!g.removed.is_empty() && allowed.allows_sync_groups(g.removed)) { continue }
+            let found = s.look { e,mut c => { let row: Option<Option<syncbase.core.RowState>> = try e.get_raw_confirmed(key.model,key.id,mut c); seen = std.num.max(seen,e.head_seq()); row } }
+            let .Some(row) = move found else { fail .Storage }
+            if move row is .Some(r) && !r.is_deleted() && allowed.allows_sync_groups(r.groups) {
+                h.event.op = full_row(key,r,g.after) catch { _ => fail .Storage }
+            }
         }
     }
     if !s.durable(seen) { fail .Storage }
