@@ -250,6 +250,19 @@ test.each(["live", "after a reconnect"])("a slice of a declared index follows ro
   });
 }, 30_000);
 
+test("more writes than a server takes in one message all commit", async () => {
+  await withServer(async (url) => {
+    const transport = new WebSocketSyncTransport({ baseUrl: url, token: "alice", userId: "alice" });
+    const committed = new Set<string>();
+    transport.onServerBatch((b) => b.events.forEach((ev) => committed.add(ev.op.id)));
+    await transport.connect({ clientId: "a", userId: "alice", syncGroups: GROUPS, lastSeq: 0, subscriptions: [] });
+    const ids = Array.from({ length: 501 }, (_, i) => rid(`w-${i}`));
+    await transport.sendMutations(ids.map((id, i) => ({ localSeq: i + 1, clientEventId: id, op: { op: "put", model: "Team", id, fields: { name: "n" }, syncGroups: GROUPS } })));
+    await until(() => committed.size === ids.length, "every write's event");
+    transport.disconnect();
+  });
+}, 30_000);
+
 describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)", () => {
   const touchBoth = defineCommand<string>({
     name: "touchBoth",

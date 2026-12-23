@@ -23,6 +23,9 @@ import {
   isSyncbaseBinary,
 } from "./wire.ts";
 
+/** Writes in one `mutate` message: servers reject the ones after the 500th (`maxMutationsPerBatch`). */
+const MAX_MESSAGE_MUTATIONS = 500;
+
 export type ConnectionState = "disconnected" | "connecting" | "connected";
 
 /** URLs use commas as separators and the empty string denotes public access. */
@@ -751,10 +754,13 @@ export class WebSocketSyncTransport implements SyncTransport {
   async sendMutations(mutations: PendingMutation[]): Promise<boolean> {
     const ws = this.openWs();
     if (!ws) return false;
-    if (this._useBinary) {
-      ws.send(encodeWire({ type: "mutate", mutations }));
-    } else {
-      ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(mutations) }));
+    for (let i = 0; i < mutations.length; i += MAX_MESSAGE_MUTATIONS) {
+      const part = mutations.slice(i, i + MAX_MESSAGE_MUTATIONS);
+      if (this._useBinary) {
+        ws.send(encodeWire({ type: "mutate", mutations: part }));
+      } else {
+        ws.send(JSON.stringify({ type: "mutate", mutations: serializeMutations(part) }));
+      }
     }
     return true;
   }
