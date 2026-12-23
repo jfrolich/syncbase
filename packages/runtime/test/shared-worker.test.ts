@@ -552,7 +552,8 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const head = first.store.headSeq;
     expect(head).toBeGreaterThan(0);
     // No flushPersistence() and no 40-batch threshold: the idle flush alone must leave a full replica.
-    await Bun.sleep(20);
+    // The manifest is written last: with it, the rows and their cursor are saved.
+    while (!opfs.files.get("syncbase-reopen-db/manifest.json")?.byteLength) await Bun.sleep(1);
     expect(Array.from(opfs.files.keys()).some((k) => k.endsWith(".sbseg"))).toBe(true);
     first.store.dispose();
     first.host.dispose();
