@@ -102,6 +102,8 @@ class Engine {
     });
     try {
       return this.e[fn]!(...lead, ...inputs.flatMap((b, i) => [ptrs[i]!, b.length]), ...tail);
+    } catch (e) {
+      throw new Error(`${this.name} trapped in ${fn}(${lead})`, { cause: e });
     } finally {
       inputs.forEach((b, i) => this.free(ptrs[i]!, b.length));
     }
@@ -131,6 +133,7 @@ class Engine {
   indexLen(op: number, data: Uint8Array) { return this.call("sb_index", [op], [data], [this.out, OUT]); }
   index(op: number, data: Uint8Array) { return this.result(this.indexLen(op, data)); }
   store(op: number, data: Uint8Array) { return this.result(this.call("sb_store", [op], [data], [this.out, OUT])); }
+  query(op: number, data: Uint8Array) { return this.result(this.call("sb_query", [op], [data], [this.out, OUT])); }
   values(op: number, data: Uint8Array) { return this.result(this.call("sb_values", [op], [data], [this.out, OUT])); }
   /** Loads the input of a timed run; `run` answers a number that depends on the result. */
   bench(op: number, data: Uint8Array) {
@@ -321,5 +324,10 @@ function issueRow(r: Rng, i: number, seq: number): Uint8Array {
 const show = (x: unknown) => (x instanceof Uint8Array ? `${x.length} bytes ${Buffer.from(x).toString("hex").slice(0, 400)}` : String(x));
 function same(what: string, a: unknown, b: unknown) {
   const eq = a instanceof Uint8Array && b instanceof Uint8Array ? Buffer.compare(a, b) === 0 : a === b;
-  if (!eq) throw new Error(`${what}\n  rust  ${show(a)}\n  blood ${show(b)}`);
+  if (eq) return;
+  let at = 0;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) while (a[at] === b[at] && at < a.length) at++;
+  // What comes shortly before the first difference tells where it is.
+  const near = (x: unknown) => (x instanceof Uint8Array && at > 200 ? `${show(x)}\n        at ${at}: ${JSON.stringify(Buffer.from(x.subarray(at - 120, at + 60)).toString("latin1"))}` : show(x));
+  throw new Error(`${what}\n  rust  ${near(a)}\n  blood ${near(b)}`);
 }

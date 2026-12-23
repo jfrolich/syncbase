@@ -3,6 +3,7 @@
 
 mod history;
 mod index;
+mod query;
 mod store;
 mod values;
 
