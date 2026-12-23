@@ -474,10 +474,10 @@ pub fn add_dead_sets(mut runs: Vec<IndexRun>, gone: std.BTreeMap<str, DocSet64>)
 /// Store the file of a write and add it to `runs` and `deleted`, the state after the write.
 /// They become true only with the manifest the caller saves next.
 pub fn publish_index_file(mut runs: Vec<IndexRun>, mut deleted: std.BTreeMap<str, DocSet64>, move file: Option<IndexOutput>, gone: std.BTreeMap<str, DocSet64>) needs { ObjectStore } fails { ObjectError } {
+    add_dead_sets(mut runs, gone)
+    extend_delete_sets(mut deleted, gone)
     if move file is .Some(f) {
         ObjectStore.put(index_object_key(f.meta.id), f.bytes)?
-        add_dead_sets(mut runs, gone)
         if IndexRun.new(0, [f.meta]) is .Some(run) { runs.push(run) }
-    } else { add_dead_sets(mut runs, gone) }
-    extend_delete_sets(mut deleted, gone)
+    }
 }

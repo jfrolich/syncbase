@@ -504,6 +504,12 @@ function history(r: Rng) {
     if (exact) rest("reads of a segment", must("reads of a segment", 17, (s) => new W().u32(t).str(all[stores.indexOf(s)]![k]!).raw(w.done())));
   };
 
+  /** Writing an index file in steps that stop after some work, at times with lists that want a step of their own. */
+  const inSteps = () => {
+    const times = r.pick([1, 1, 1, flag(0.2) ? 40 : 2]), budget = r.pick([1, 8, 100, 2 ** 40]);
+    rest("index files written in steps", must("index files written in steps", 19, (s) => putStore(s).u32(times).u64(budget)));
+  };
+
   /** Rows, index contents and the check of the store. */
   function verify() {
     rest("rows and lists", must("comparisons of whole stores", 15, putStore));
@@ -537,20 +543,32 @@ function history(r: Rng) {
 
   flush();
   for (let i = 4 + r.int(14); i > 0; i--) {
-    r.pick([flush, flush, flush, flush, compact, mergeRows, mergeRows, indexJob, indexJob, indexJob, rebuild, migrate, evict, reads, swap, share, collect, verify])();
+    r.pick([flush, flush, flush, flush, compact, mergeRows, mergeRows, indexJob, indexJob, indexJob, rebuild, migrate, evict, reads, inSteps, swap, share, collect, verify])();
   }
   if (!built) built = rebuild(false);
   collect(); swap(); verify();
   tally("histories");
   const again = (s: Store) => { const w = putStore(s).str("again").str("again").u32(4096).u32(30); for (let i = 0; i < 30; i++) change(w, i < 15 ? "Issue" : "Team", `row-${i}`); return w; };
-  if (built) damage(r, t, stores, (s) => putStore(s).u8(1), again, share);
+  const one = (key: string) => putSchema(new W().u32(t)).u8(2).u32(512).u32(version).str("again").u64(1).u64(2000).u32(64).u32(1).u32(1).str(key).u8(0).u8(0).u8(0).u32(0).u8(0).u8(0).u8(1).u8(0);
+  if (built) damage(r, t, stores, (s) => putStore(s).u8(1), again, one, share);
 }
 
 /** Checks of a store that is not whole: both must name the same rule. */
-function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, again: (s: Store) => W, share: () => void) {
+function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, again: (s: Store) => W, one: (key: string) => W, share: () => void) {
   share();
   const store = stores[0]!, files = rust.objects;
   if (!files.size) return;
+  /** Jobs that read the damaged segment `key`: both fail, or neither does. Blood may fail where Rust reads on or traps. */
+  const work = (s: Store, key: string, refused: boolean) => {
+    const all = input(s).done().slice(0, -1), merge = one(key).done();
+    for (const [what, op, data] of [["compaction", 9, new W().raw(all).u64(0).u8(0).u8(0).str("again").u8(1).u8(r.int(2)).done()], ["row merge", 10, merge], ["rebuild", 13, new W().raw(all).u64(3000).u64(1).str("again").u8(0).done()]] as const) {
+      let a: Answer | "trap" = "trap";
+      try { a = rust.store(op, data); } catch { tally(`traps of Rust in a damaged ${what}`); }
+      const b = blood.store(op, data);
+      if (typeof b === "number" && (a === "trap" || (refused && typeof a !== "number"))) { tally(`damaged ${what}s that only Blood refuses`); continue; }
+      if (typeof a === "number" || typeof b === "number") { same(`seed ${seed}: ${what} over damage fails`, typeof a, typeof b); tally(`damaged ${what}s that fail`); } else tally(`damaged ${what}s that succeed`);
+    }
+  };
   for (let i = 0; i < 6; i++) {
     const s: Store = { ...store, chains: store.chains.map((c) => [...c]) }, undo = new Map(files), key = r.pick([...files.keys()]), hurt = r.int(files.get(key)!.length);
     const num = (text: string, of: RegExp) => { const all = [...text.matchAll(of)]; if (!all.length) return text; const m = r.pick(all), at = m.index + m[0].length - m[1]!.length; return text.slice(0, at) + String(BigInt(m[1]!) + r.pick([1n, 1n, BigInt(m[1]!) ? -1n : 1n])) + text.slice(at + m[1]!.length); };
@@ -579,6 +597,7 @@ function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, agai
     else same(`seed ${seed}: check of a damaged store`, a, b);
     if (!refused && a instanceof Uint8Array) tally(a.length > 1 ? "damaged stores that pass" : `stores that break rule ${a[0]}`);
     if (typeof a === "number") tally("manifests that name no files");
+    if (bad && key[0] !== "i") work(s, key, refused || (!t && rust.index(1, new W().u32(0).str(key).str("").str("").bytes(bad).done()) === -5));
     for (const e of engines) { e.objects.clear(); for (const [k, v] of undo) e.objects.set(k, v); }
   }
 }

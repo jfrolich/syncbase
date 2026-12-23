@@ -1,18 +1,18 @@
 //! Steps in the life of a whole store, for `../store.ts`: the files are objects of the host, and
 //! the runner holds the manifest as JSON text. Mirrored by `blood/trial/history.blood`.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 use serde::Serialize;
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::index::check::check_index_with;
-use syncbase_core::index::maintain::{load_delete_sets, publish_index_file, recount_stats, DocChanges};
+use syncbase_core::index::maintain::{load_delete_sets, publish_index_file, recount_stats, DocChanges, ListPace};
 use syncbase_core::index::server::*;
 use syncbase_core::index::{index_object_key, pick_run_job, DeleteSets, IndexFileMeta, IndexMergeJob, IndexMergeSpec, IndexBytes, IndexFileBuilder, MergeStep};
 use syncbase_core::manifest::{IndexManifest, SegmentMeta};
 use syncbase_core::mutation::BuiltInCrdtMerger;
 use syncbase_core::{
-    compact_segment_rows, compact_segments_with_migrations, BlockTransformerRef, CrdtFieldState, CrdtMerger, Error, FieldSchema, FieldType,
+    compact_segment_rows, compact_segments_with_migrations, BlockTransformerRef, Error, FieldSchema, FieldType,
     FooterCache, FooterLoc, IndexSchema, KeyRange, LoadStrategy, MemoryObjectStore, ModelSchema, ObjectStore, Result, RowKey, RowMergeFile, RowMergeJob, RowMergeSpec,
     RowMergeStep, RowState, SchemaDescriptor, SchemaIR, SegmentBuilder, SegmentReader,
 };
@@ -79,17 +79,25 @@ impl Store {
     fn runs(&self) -> Result<Vec<syncbase_core::index::IndexRun>> {
         resolve_runs(&self.index, self.levels.as_ref())
     }
-    /// Every row with its largest document id; nothing is dropped or folded.
+    /// Every row, merged, with its largest document id; nothing is dropped, folded or migrated.
     fn rows(&self) -> Result<Vec<(RowKey, RowState, Option<u64>)>> {
-        let mut c = compact_segment_rows(&S, &self.ids(), 0, &Keep, None, &[], &self.t)?;
-        Ok(c.rows.into_iter().map(|(k, row)| { let doc = c.doc_ids.remove(&k); (k, row, doc) }).collect())
+        let mut out: BTreeMap<RowKey, (RowState, Option<u64>)> = BTreeMap::new();
+        for id in self.ids() {
+            let footer = SegmentReader::read_footer_with(&S, &id, &self.t)?;
+            for x in SegmentReader::iter_rows_with_doc_ids(&S, id, footer) {
+                let (k, row, doc) = x?;
+                match out.entry(k) {
+                    Entry::Vacant(e) => { e.insert((row, doc)); }
+                    Entry::Occupied(mut e) => {
+                        let old = e.get_mut();
+                        old.0.merge_from(&row);
+                        old.1 = old.1.max(doc);
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().map(|(k, (row, doc))| (k, row, doc)).collect())
     }
-}
-
-/// A merger that leaves CRDT fields as they are.
-struct Keep;
-impl CrdtMerger for Keep {
-    fn compact(&self, _: &str, _: &str, _: &mut CrdtFieldState) -> Result<()> { Ok(()) }
 }
 
 pub fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
@@ -104,6 +112,7 @@ pub fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         15 => dump_store(r, w),
         16 => evict(r, w),
         17 => read_segment(r, w),
+        19 => write_in_steps(r, w),
         18 => {
             match r.read_u8()? {
                 0 => put_json(w, &json::<ServerIndex>(r)?),
@@ -470,6 +479,40 @@ fn read_segment(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         let (start, end) = (opt(r, |r| r.read_str())?, opt(r, |r| r.read_str())?);
         for (k, row) in SegmentReader::scan_range(&S, &id, &f, &model, start.as_deref(), end.as_deref())? { k.encode(w); row.encode(w) }
         w.write_u32(u32::MAX);
+    }
+    Ok(())
+}
+
+fn write_in_steps(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let s = Store::read(r)?;
+    let (times, budget) = (r.read_u32()?, r.read_u64()?);
+    let base = IndexManifest { next_doc_id: s.index.next_doc_id.clone(), ..IndexManifest::default() };
+    let mut changes = DocChanges::new(&s.schema, &base).with_block_transformer(s.t.clone());
+    for _ in 0..times {
+        for (k, row, _) in s.rows()? { put_doc(w, changes.apply(&k, None, &row)) }
+    }
+    w.write_u64(changes.posting_lists() as u64);
+    let Some(mut out) = changes.file_writer("steps") else { return Ok(()) };
+    loop {
+        let mut spent = 0;
+        let done = out.add_lists_while(|pace| match pace {
+            ListPace::Spent(n) => {
+                w.write_u64(n);
+                spent += n;
+                spent < budget
+            }
+            ListPace::Large => {
+                w.write_u64(0);
+                spent == 0
+            }
+        })?;
+        if done { break }
+        w.write_u64(u64::MAX);
+    }
+    let (bytes, _) = out.finish()?;
+    for (key, postings) in IndexBytes::open_with(&bytes, index_object_key("steps"), &s.t)?.read_all()? {
+        put_key(w, &key);
+        put_postings(w, &postings);
     }
     Ok(())
 }

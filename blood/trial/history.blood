@@ -75,6 +75,7 @@ priv fn history(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) nee
         16 => evict(mut r, mut w)?
         17 => read_segment(mut r, mut w)?
         18 => index_json(mut r, mut w)?
+        19 => write_in_steps(mut r, mut w)?
         _ => fail syncbase.core.StoreError.Invalid
     }
 }
@@ -425,6 +426,43 @@ priv fn read_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
             w.push_bytes(x.1.bytes)
         }
         w.push_u32_le(0xffff_ffff)
+    }
+}
+
+/// Index every row, `times` over, and write the file in steps of `budget` units of work.
+priv fn write_in_steps(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    let s = read_store(mut r)?
+    let (times, budget) = (r.word()?, r.long()?)
+    let changes = syncbase.core.DocChanges.new(s.index.next_doc_id, std.BTreeMap.new<str, std.BTreeMap<str, syncbase.core.FieldStats>>())
+    for _ in 0..times {
+        let cache = syncbase.core.BlockCache.new(0)
+        let m = s.merge(mut cache)?
+        while m.next(mut cache)? is .Some(x) { put_doc(mut w, changes.apply(s.schema, x.key, .None, x.row.decode()?)?) }
+    }
+    w.push_u64_le(changes.lists())
+    let .Some(out) = changes.file_writer("steps", s.schema, s.transformer)? else { return }
+    loop {
+        let spent: u64 = 0
+        let done = out.write_while({ pace =>
+            match pace {
+                .Spent(n) => {
+                    w.push_u64_le(n)
+                    spent += n
+                    spent < budget
+                }
+                .Large => {
+                    w.push_u64_le(0)
+                    spent == 0
+                }
+            }
+        })?
+        if done { break }
+        w.push_u64_le(std.u64.MAX)
+    }
+    let file = out.finish()?
+    for l in syncbase.core.IndexFile.read(file.bytes, syncbase.core.index_object_key("steps"), s.transformer)?.read_all()? {
+        l.key.encode(mut w)
+        put_postings(mut w, l.postings)?
     }
 }
 
