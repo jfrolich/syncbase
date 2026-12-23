@@ -156,7 +156,10 @@ fn an_engine_let_go_of_in_use_lives_until_the_call_ends() {
         // As in the hosts, each call has a reference of its own.
         let writes = s.spawn(|| e.try_apply_local("a:1".into(), run(json!({}))));
         entered.recv().unwrap();
+        let before = e.calls();
         let reads = s.spawn(|| e.try_get("Issue".into(), "y".into()));
+        // A host never frees an object that a call has yet to refer to, however slow its thread is.
+        while e.calls() == before { thread::yield_now() }
         thread::sleep(std::time::Duration::from_millis(20));
         assert!(!reads.is_finished(), "a call went past the lock");
         e.let_go();
