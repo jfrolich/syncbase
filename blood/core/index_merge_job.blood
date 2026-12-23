@@ -54,7 +54,7 @@ pub struct IndexMergeSpec {
 }
 
 /// A byte range of an object.
-@derive(Eq)
+@derive(Eq, Ord)
 pub struct BlockRequest { object: str, offset: u64, len: u64 }
 
 pub enum MergeStep {
@@ -150,8 +150,8 @@ pub fn IndexMergeJob.new(move spec: IndexMergeSpec, cache: FooterCache = FooterC
     job.evict = total > MAX_KEPT_FOOTERS
     for f in mut job.files {
         if f.file.byte_size < 8 + TRAILER_BYTES { fail .Invalid }
-        if !job.evict && cache.index.get_cloned(f.file.object) is .Some(footer) {
-            f.footer = footer
+        if !job.evict && cache.index.get_view(f.file.object) is .Some(footer) {
+            f.footer = footer.to_owned()
             f.loaded = true
         }
     }

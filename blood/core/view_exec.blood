@@ -45,3 +45,349 @@ pub fn full_text_lens(schema: SchemaDescriptor, model: str, row: RowState) -> Ve
     out.sort_by { a, b => a.0.cmp(b.0) }
     out
 }
+
+/// The rows in memory of a view, for a query of `model`.
+fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let out = Tail {}
+    if v.memtable.frozen is .Some(f) { out.layers.push(move f) }
+    out.layers.push(move v.memtable.active)
+    for l in v.overlays.clone() { out.layers.push(move l) }
+    // Rows without postings: the host queries them as a tail of its own.
+    for l in out.layers { if l.rows_only() { fail QueryError.Invalid } }
+    if v.masked_frozen is .Some(m) { add_masks(m, model, mut out.masked, mut out.stats) }
+    if v.masked_active is .Some(m) { add_masks(m, model, mut out.masked, mut out.stats) }
+    if v.overlays.is_empty() { return out }
+    let versions: Vec<u64> = [l.version() for l in out.layers]
+    // Taken out, since a miss reads through the caches.
+    let cache = std.mem.replace(mut caches.versions, FlushedVersions {})
+    cache.settle(v.manifest)
+    let at = cache.views.find_index({ x => x.0 == model && x.1 == versions }) ?? cache.views.len()
+    if at == cache.views.len() {
+        let add = v.overlay_masks(model, mut cache, mut caches)?
+        if cache.views.len() >= MOST_VIEWS { drop_first(mut cache.views, 1) }
+        cache.views.push((model.clone(), versions, add))
+        at = cache.views.len() - 1
+    }
+    out.masked.union_with(cache.views[at].2.ids)
+    add_stats(mut out.stats, cache.views[at].2.stats)
+    caches.versions = cache
+    out
+}
+
+/// Views whose masks are kept.
+const MOST_VIEWS: u64 = 8
+
+priv fn add_masks(m: TailMasks, model: str, mut ids: DocSet64, mut stats: SortedMap<str, FieldStats>) {
+    if m.ids.get_view(model) is .Some(s) { ids.union_with(s) }
+    if m.stats.get_view(model) is .Some(s) { add_stats(mut stats, s) }
+}
+
+priv fn add_stats(mut to: SortedMap<str, FieldStats>, from: SortedMap<str, FieldStats>) {
+    let p = from.first()
+    while !from.at_end(p) {
+        to.add(from.key(p).to_owned(), from.value(p).to_owned())
+        p = from.next(p)
+    }
+}
+
+/// The live flushed versions of overlay rows that the memtable does not hold; those of its
+/// own rows are in the masks of the engine.
+priv fn ReadView.overlay_masks(v: ReadView, model: str, mut cache: FlushedVersions, mut caches: ReadCaches) -> OverlayMasks needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let out = OverlayMasks {}
+    for l in v.overlays {
+        let .Some(m) = l.model(model) else { continue }
+        let r = m.rows()
+        while !r.is_empty() {
+            let key = RowKey { model: model.clone(), id: m.id_at(r.p).to_owned() }
+            r.p = m.next(r.p)
+            if v.memtable.contains_key(key) { continue }
+            if !cache.rows.contains(key) {
+                let found: Option<FlushedVersion> = .None
+                if get_flushed_row_with_doc_id(v.manifest, v.transformer, mut caches, key)? is .Some(s) && s.row.visible && s.doc is .Some(doc) {
+                    found = .Some(FlushedVersion { doc, lens: full_text_lens(v.schema, model, s.row.decode()?)? })
+                }
+                let _ = cache.rows.insert(key.clone(), found)
+            }
+            // A row in two overlays adds its version once.
+            if cache.rows.get_view(key) is .Some(x) && x is .Some(f) && out.ids.insert(f.doc) { for n in f.lens { out.stats.add(n.0, FieldStats { docs: 1, tokens: n.1.to_u64() }) } }
+        }
+    }
+    out
+}
+
+/// A query of the view that is not begun, for callers that step it themselves. The layers to
+/// step it with are `layers()`.
+pub fn ReadView.execution(v: ReadView, kind: QueryKind, spec: QuerySpec, filter: Option<SyncFilter>, limits: QueryLimits, mut caches: ReadCaches, move cache: CacheUse = CacheUse {}) -> IndexExecution needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    spec.validate(limits)?
+    if v.schema.get_model(spec.model).is_none() { fail QueryError.UnknownModel }
+    let tail = v.tail(spec.model, mut caches)?
+    IndexExecution.new(kind, v.schema, v.manifest, spec.clone(), filter, tail, limits, cache, v.transformer)?
+}
+
+/// The same for a scan. Not for an index without lists of its own, which `scan` answers from others.
+pub fn ReadView.scan_execution(v: ReadView, scan: ScanSpec, count: bool, filter: Option<SyncFilter>, mut caches: ReadCaches, move cache: CacheUse = CacheUse {}) -> IndexExecution needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    if v.schema.get_model(scan.model).is_none() { fail QueryError.UnknownModel }
+    let tail = v.tail(scan.model, mut caches)?
+    IndexExecution.scan(v.schema, v.manifest, scan, count, filter, tail, cache, v.transformer)?
+}
+
+/// The layers of the view from the bottom up.
+pub fn ReadView.layers(v: ReadView) -> Vec<view MemLayer> {
+    let out: Vec<view MemLayer> = []
+    if v.memtable.frozen is .Some(f) { out.push(move f) }
+    out.push(move v.memtable.active)
+    for l in v.overlays.clone() { out.push(move l) }
+    out
+}
+
+/// Run an execution of this view to its end.
+priv fn ReadView.finish(v: ReadView, mut e: IndexExecution, mut caches: ReadCaches) -> QueryOutput needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let out = e.run(v.layers(), mut caches)?
+    caches.footers.prune(v.manifest)
+    out
+}
+
+pub fn ReadView.query(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>, mut caches: ReadCaches, limits: QueryLimits = QueryLimits {}) -> QueryResult needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let e = v.execution(.Query, spec, filter, limits, mut caches)?
+    defer e.close(mut caches)
+    let .Query { result } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
+    result
+}
+
+/// The number of rows that match the filter, or of the values of `distinct_by` among them.
+pub fn ReadView.count_query(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>, mut caches: ReadCaches, limits: QueryLimits = QueryLimits {}) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let e = v.execution(.Count, spec, filter, limits, mut caches)?
+    defer e.close(mut caches)
+    let .Count { n } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
+    n
+}
+
+pub fn ReadView.aggregate(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>, mut caches: ReadCaches, limits: QueryLimits = QueryLimits {}) -> AggregateResult needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let e = v.execution(.Aggregate, spec, filter, limits, mut caches)?
+    defer e.close(mut caches)
+    let .Aggregate { result } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
+    result
+}
+
+/// The plan of a query or an aggregate; with `analyze` it is run, and the report has its cost.
+pub fn ReadView.explain(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>, analyze: bool, mut caches: ReadCaches, limits: QueryLimits = QueryLimits {}) -> IndexExplain needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let e = v.execution(if spec.aggregate.is_some() { .Aggregate } else { .Query }, spec, filter, limits, mut caches)?
+    defer e.close(mut caches)
+    if analyze { let _ = v.finish(mut e, mut caches)? }
+    e.explain()
+}
+
+/// The fields of an index that keeps no lists of equal values, since ordered lists stand in
+/// for them; none if it has lists.
+priv fn derived_sources(schema: SchemaDescriptor, s: ScanSpec) -> Vec<Vec<str>> {
+    let .Some(m) = schema.get_model(s.model) else { return [] }
+    if m.stores_equality_list(s.index) { [] } else { m.equality_sources(s.index) }
+}
+
+/// The rows of a list or a range of lists.
+pub fn ReadView.scan(v: ReadView, s: ScanSpec, filter: Option<SyncFilter>, mut caches: ReadCaches) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let sources = derived_sources(v.schema, s)
+    if !sources.is_empty() {
+        if v.derived_point(s, sources, filter, mut caches)? is .Some(rows) { return rows }
+        return v.derived_scan(s, sources, filter, mut caches)?
+    }
+    let e = v.scan_execution(s, false, filter, mut caches)?
+    defer e.close(mut caches)
+    let .Rows { rows } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
+    rows
+}
+
+/// `scan` as an encoded rows frame.
+pub fn ReadView.scan_frame(v: ReadView, s: ScanSpec, filter: Option<SyncFilter>, mut caches: ReadCaches) -> std.bytes.Bytes needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_le(0)
+    let n: u32 = 0
+    if !derived_sources(v.schema, s).is_empty() {
+        for r in v.scan(s, filter, mut caches)? {
+            r.0.encode(mut w)
+            w.push_bytes(r.1.bytes)
+            n += 1
+        }
+    } else {
+        let e = v.scan_execution(s, false, filter, mut caches)?
+        defer e.close(mut caches)
+        e.lend = true
+        let _ = v.finish(mut e, mut caches)?
+        e.each_row(tail_rows(v.layers(), s.model), caches, { id, row =>
+            write_blob(mut w, s.model)
+            write_blob(mut w, id)
+            w.push_bytes(row.bytes)
+            n += 1
+        })?
+    }
+    w.put_u32_le(0, n)
+    w
+}
+
+/// The number of rows of a scan.
+pub fn ReadView.scan_count(v: ReadView, s: ScanSpec, filter: Option<SyncFilter>, mut caches: ReadCaches) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    if !derived_sources(v.schema, s).is_empty() { return v.scan(s, filter, mut caches)?.len() }
+    let e = v.scan_execution(s, true, filter, mut caches)?
+    defer e.close(mut caches)
+    let .Count { n } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
+    n
+}
+
+/// The live rows with `key` in `index`: a field's or an index's equality key (the parts of a
+/// compound one joined by `\x1f`), or a key of an `__ord:`, `__ft:` or `__sg` list. By id.
+pub fn ReadView.scan_index(v: ReadView, model: str, index: str, key: str, filter: Option<SyncFilter>, mut caches: ReadCaches) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    v.scan(ScanSpec.key(model, index, key), filter, mut caches)?
+}
+
+pub fn ReadView.scan_index_frame(v: ReadView, model: str, index: str, key: str, filter: Option<SyncFilter>, mut caches: ReadCaches) -> std.bytes.Bytes needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    v.scan_frame(ScanSpec.key(model, index, key), filter, mut caches)?
+}
+
+pub fn ReadView.count_index(v: ReadView, model: str, index: str, key: str, filter: Option<SyncFilter>, mut caches: ReadCaches) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    v.scan_count(ScanSpec.key(model, index, key), filter, mut caches)?
+}
+
+/// The live rows of a sync group, of one model or of all.
+pub fn ReadView.scan_sync_group(v: ReadView, group: str, model: Option<str>, mut caches: ReadCaches) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let models: Vec<str> = if model is .Some(m) { [m.clone()] } else { v.schema.models.keys_cloned() }
+    let out: Vec<(RowKey, Packed)> = []
+    for m in models { out.append_move(v.scan(ScanSpec.key(m, SYNC_GROUP_INDEX, group), .None, mut caches)?) }
+    out
+}
+
+/// The equality keys that a row has under an index, ascending.
+priv fn equality_keys(sources: Vec<Vec<str>>, row: Packed) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for fields in sources {
+        let parts: Vec<str> = []
+        for f in fields { if row.read_field(f)? is .Some(x) && x.to_index_key() is .Some(k) { parts.push(k) } }
+        if parts.len() == fields.len() { out.push(std.text.join(parts, "\x1f")) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// A value of each type that may print as `key`. Rows with others do not have that key.
+/// `None` for a number that no filter may name.
+priv fn equality_candidates(key: str) -> Option<Vec<Value>> {
+    if key == "NaN" || key == "inf" || key == "-inf" { return .None }
+    let out: Vec<Value> = [.String(key.clone()), .Json(key.clone())]
+    if key == "0" || key == "1" { out.push(.Bool(key == "1")) }
+    let whole: Option<i64> = try std.num.parse_i64(key)
+    if whole is .Some(x) { out.push(.I64(x)) }
+    let float: Option<f64> = try std.num.parse_f64(key)
+    if float is .Some(x) && x.is_finite() { out.push(.F64(x)) }
+    if from_hex(key) is .Some(b) { out.push(.Bytes(b)) }
+    .Some(out)
+}
+
+/// Bytes print in lowercase, so uppercase digits name no bytes.
+priv fn from_hex(key: str) -> Option<Vec<u8>> {
+    for i in 0..key.len() { if key.byte(i) >= 65u8 && key.byte(i) <= 70u8 { return .None } }
+    try std.enc.hex_decode_vec(key)
+}
+
+/// The rows of one equality key of an indexed field, by id: those of the ordered lists of the
+/// values that print as `key`. `None` for anything else, or a value too long for a list key.
+priv fn ReadView.derived_point(v: ReadView, s: ScanSpec, sources: Vec<Vec<str>>, filter: Option<SyncFilter>, mut caches: ReadCaches) -> Option<Vec<(RowKey, Packed)>> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let .Some(key) = s.point() else { return .None }
+    if sources.len() != 1 || sources[0].len() != 1 || s.limit.is_some() { return .None }
+    let field = sources[0][0].clone()
+    let values = equality_candidates(key) ?? [.F64(if key == "NaN" { std.f64.NAN } else if key == "inf" { std.f64.INFINITY } else { -std.f64.INFINITY }), .String(key.clone()), .Json(key.clone())]
+    let keys: Vec<str> = []
+    for x in values {
+        let .Some(k) = encode_ordered_index_key(x) else { continue }
+        if ordered_key_is_lossy(k) { return .None }
+        if !keys.contains(k) { keys.push(k) }
+    }
+    let out: Vec<(RowKey, Packed)> = []
+    for k in keys {
+        let e = v.scan_execution(ScanSpec.key(s.model, ordered_index_name(field), k), false, filter, mut caches)?
+        defer e.close(mut caches)
+        let .Rows { rows } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
+        // The key of a number stands for others that print otherwise.
+        for r in move rows { if r.1.read_field(field)? is .Some(x) && x.to_index_key() == .Some(key.clone()) { out.push(r) } }
+    }
+    if keys.len() > 1 { out.sort_by { a, b => a.0.id.cmp(b.0.id) } }
+    if s.descending { out.reverse() }
+    .Some(out)
+}
+
+/// A filter that every row with `key` under `fields` matches. A part may hold the separator
+/// itself, so each way to split the key counts; `None` if there are many.
+priv fn equality_filter(fields: Vec<str>, key: str) -> Option<FilterExpr> {
+    let pieces: Vec<str> = std.text.split(key, "\x1f")
+    let n = fields.len()
+    if pieces.len() < n { return .Some(.Or { clauses: [] }) }
+    let out: Vec<FilterExpr> = []
+    // Where each part but the first starts, as in an odometer.
+    let at: Vec<u64> = [i for i in 1..n]
+    loop {
+        if out.len() == 64 { return .None }
+        let all: Vec<FilterExpr> = []
+        for i in 0..n {
+            let (from, to) = (if i == 0 { 0 } else { at[i - 1] }, if i + 1 == n { pieces.len() } else { at[i] })
+            let part: Vec<str> = [pieces[j].clone() for j in from..to]
+            let values = equality_candidates(std.text.join(part, "\x1f"))?
+            all.push(.Or { clauses: [.Eq { field: fields[i].clone(), value: x.clone() } for x in values] })
+        }
+        out.push(.And { clauses: all })
+        let i = n - 1
+        loop {
+            if i == 0 { return .Some(.Or { clauses: out }) }
+            i -= 1
+            if at[i] + (n - 1 - i) < pieces.len() { break }
+        }
+        at[i] += 1
+        for j in i + 1..n - 1 { at[j] = at[j - 1] + 1 }
+    }
+}
+
+/// A scan of equality keys that no list holds: the rows that may have them, by a query over
+/// the ordered lists, then those that do, in the order of a list.
+priv fn ReadView.derived_scan(v: ReadView, s: ScanSpec, sources: Vec<Vec<str>>, filter: Option<SyncFilter>, mut caches: ReadCaches) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let clauses: Vec<FilterExpr> = []
+    for fields in sources {
+        let exact: Option<FilterExpr> = if s.point() is .Some(key) { equality_filter(fields, key) } else { .None }
+        clauses.push(exact ?? .And { clauses: [.Exists { field: f.clone() } for f in fields] })
+    }
+    let q = QuerySpec { model: s.model.clone(), filter: .Some(.Or { clauses }), sort: [SortField { field: "_id" }] }
+    let r = v.query(q, filter, mut caches, QueryLimits { max_clauses: std.u64.MAX })?
+    let range = PostingRange { model: "", index: "", min: scan_end(s.lo), max: scan_end(s.hi) }
+    let found: Vec<(str, RowKey, Packed)> = []
+    for h in move r.hits {
+        let .Some(row) = move h.row else { continue }
+        let keys = equality_keys(sources, row)?
+        if s.descending { keys.reverse() }
+        for k in keys {
+            if !range.contains(PostingKey { model: "", index: "", key: k.clone() }) { continue }
+            found.push((k.clone(), RowKey { model: s.model.clone(), id: h.id.clone() }, row))
+            break
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0).then(a.1.id.cmp(b.1.id)) }
+    if s.descending { found.reverse() }
+    if s.limit is .Some(n) { found.truncate(n) }
+    [(x.1.clone(), x.2.clone()) for x in found]
+}
+
+/// A query of a manifest's files and the rows above them, without a view and with no caches.
+pub fn execute_index_query(schema: SchemaDescriptor, manifest: Manifest, spec: QuerySpec, filter: Option<SyncFilter>, rows: Vec<TailRow>, limits: QueryLimits) -> QueryResult needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let .Query { result } = execute_index(.Query, schema, manifest, spec, filter, rows, limits)? else { fail QueryError.Invalid }
+    result
+}
+
+pub fn execute_index_aggregate(schema: SchemaDescriptor, manifest: Manifest, spec: QuerySpec, filter: Option<SyncFilter>, rows: Vec<TailRow>, limits: QueryLimits) -> AggregateResult needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let .Aggregate { result } = execute_index(.Aggregate, schema, manifest, spec, filter, rows, limits)? else { fail QueryError.Invalid }
+    result
+}
+
+priv fn execute_index(kind: QueryKind, schema: SchemaDescriptor, manifest: Manifest, spec: QuerySpec, filter: Option<SyncFilter>, rows: Vec<TailRow>, limits: QueryLimits) -> QueryOutput needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let (h, caches) = (HostLayers {}, ReadCaches.new(0))
+    let t = HostTail.new(spec.model, mut h)
+    t.apply(mut h, schema, rows, [])?
+    let tail = t.snapshot(mut h).tail(h)
+    let e = IndexExecution.new(kind, schema, manifest, spec.clone(), filter, tail, limits, CacheUse { blocks: false })?
+    e.run(tail.layers, mut caches)?
+}

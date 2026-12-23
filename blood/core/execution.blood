@@ -1,0 +1,668 @@
+/// Runs one query, count, aggregate or scan of a list over the files a manifest names and the
+/// rows in memory above them: Rust's `query/index_exec/mod.rs`.
+///
+/// It reads nothing itself. A step answers the byte ranges it needs next, all of them at
+/// once, or the result:
+///
+///     let step = e.step([], [], tail.layers, mut caches)?
+///     // .Need: fetch every range, in any order, and pass them to the next step
+///     e.close(mut caches)
+///
+/// The rounds of a query that finds nothing in the caches are: the footers of the index
+/// files; the posting blocks of its lists; for a walk in sort order, the list of the sort
+/// field; the row ids of the documents that may be on the page; the footers of their
+/// segments; their data blocks. Rows asked for by `_id` are read alongside the first two.
+///
+/// Rows in memory are documents too: slot `s` in the layer at place `l` is document
+/// `(0x8000_0000 | l) << 32 | s`, above all those of index files. So filters, deletes,
+/// authorization, scores and walks work on one kind of set. The flushed version of a row in
+/// memory counts as deleted, as does a row that a layer above also has.
+namespace syncbase.core
+
+const TAIL_HIGH: u32 = 0x8000_0000
+
+@inline(always)
+priv fn tail_doc(layer: u64, slot: u32) -> u64 { (0x8000_0000 | layer) << 32 | slot.to_u64() }
+@inline(always)
+priv fn is_tail(doc: u64) -> bool { doc >> 63 == 1 }
+@inline(always)
+priv fn tail_slot(doc: u64) -> u32 { (doc & 0xffff_ffff).to_u32() }
+@inline(always)
+priv fn tail_layer(doc: u64) -> u64 { doc >> 32 & 0x7fff_ffff }
+
+/// Without the rows in memory.
+priv fn flushed_part(s: DocSet64) -> DocSet64 {
+    let out = s.clone()
+    let _ = out.split_off(TAIL_HIGH)
+    out
+}
+
+/// The rows in memory: the layers from the bottom up, the flushed documents of the queried
+/// model that they supersede, and the statistics of those.
+pub struct Tail {
+    layers: Vec<view MemLayer> = []
+    masked: DocSet64 = DocSet64 {}
+    stats: SortedMap<str, FieldStats> = SortedMap.new<str, FieldStats>()
+}
+
+/// The parts of the layers that hold the queried model, for one step.
+struct TailRows { models: Vec<view ModelPostings> = [] }
+
+priv fn tail_rows(layers: Vec<view MemLayer>, model: str) -> TailRows {
+    let out = TailRows {}
+    for l in layers { if l.model(model) is .Some(m) { out.models.push(move m) } }
+    out
+}
+
+@inline(always)
+fn TailRows.row(t: TailRows, doc: u64) -> view Packed { t.models[tail_layer(doc)].row(tail_slot(doc)) }
+@inline(always)
+fn TailRows.id(t: TailRows, doc: u64) -> view str { t.models[tail_layer(doc)].id(tail_slot(doc)) }
+
+/// The top row of `id`, deleted or not.
+fn TailRows.find(t: TailRows, id: str) -> Option<u64> {
+    let i = t.models.len()
+    while i > 0 {
+        i -= 1
+        if t.models[i].slot(id) is .Some(slot) { return .Some(tail_doc(i, slot)) }
+    }
+    .None
+}
+
+fn TailRows.is_live(t: TailRows, doc: u64) -> bool { t.models[tail_layer(doc)].live.contains(tail_slot(doc)) }
+
+/// Add the live rows; those that a layer above hides too.
+fn TailRows.add_all(t: TailRows, mut out: DocSet64) { for i in 0..t.models.len() { out.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), t.models[i].live.clone())) } }
+
+/// Add the rows with `key` in `index`; hidden ones too.
+fn TailRows.add_list(t: TailRows, index: str, key: str, mut out: DocSet64) {
+    for i in 0..t.models.len() { if t.models[i].list(index, key) is .Some(s) { out.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), s.to_owned())) } }
+}
+
+/// What the executor did with documents and rows.
+@derive(Copy, Eq)
+pub struct ExecCounts {
+    /// Documents that match by the index alone, and rows in memory that do.
+    sure_docs: u64 = 0
+    /// Flushed documents whose rows have to be checked.
+    maybe_docs: u64 = 0
+    /// Documents whose row id was looked up.
+    docs_resolved: u64 = 0
+    /// Rows looked up in segments.
+    rows_fetched: u64 = 0
+    /// Live rows of the model in memory.
+    tail_rows: u64 = 0
+    rows_matched: u64 = 0
+    rows_returned: u64 = 0
+}
+
+pub enum QueryOutput {
+    Query { result: QueryResult },
+    Aggregate { result: AggregateResult },
+    Count { n: u64 },
+    Rows { rows: Vec<(RowKey, Packed)> },
+}
+
+pub enum ExecStep {
+    /// Fetch the ranges, ascending, and pass their bytes to the next step.
+    Need { requests: Vec<BlockRequest> },
+    Done { output: QueryOutput },
+}
+
+@derive(Copy, Eq)
+pub enum QueryKind { Query, Count, Aggregate }
+
+@derive(Copy, Eq)
+enum ExecMode { Query, Count, Aggregate, Scan, ScanCount }
+
+/// How a query picks the documents that can be on its page.
+@derive(Copy, Eq)
+enum Selector {
+    /// By score, which the lists give.
+    ScoreWindow,
+    /// Walk the list of the first sort field in its order until enough documents match.
+    Ordered,
+    /// Every candidate.
+    All,
+}
+
+/// A list of a file, once it is decoded, or the blocks `first..end` it is in.
+@derive(Copy)
+struct ListSource { file: u64, first: u64, end: u64, slot: u64 = NO_PIN }
+
+/// Row ids of the documents `lo..=hi` of an index file; no slot while none is known.
+@derive(Copy)
+struct IdTable { file: u64, lo: u64, hi: u64, slot: u64 = NO_PIN }
+
+/// A walk of a compound index whose leading fields the filter binds. In the keys from `lo`
+/// up to but without `hi` the last field is what follows `lo`.
+struct CompoundWalk { index: str, lo: str, hi: str }
+
+/// A page before it is projected, for merging with those of other partitions.
+pub struct RawPage {
+    rows: Vec<ScoredRow>
+    matched: u64
+    has_next: bool
+    /// What a page sorted by `_score` was scored with.
+    stats: Option<ScoreStats> = .None
+}
+
+/// Documents that surely match, and those whose rows have to be checked.
+struct DocAnswer { sure: DocSet64 = DocSet64 {}, maybe: DocSet64 = DocSet64 {} }
+
+pub struct IndexExecution {
+    priv mode: ExecMode
+    priv model: ModelSchema
+    priv spec: QuerySpec
+    priv scan: ScanSpec
+    priv filter: Option<SyncFilter>
+    priv limits: QueryLimits
+    priv io: ExecIo
+    priv counts: ExecCounts = ExecCounts {}
+    /// Of the index, by full-text field, and how many documents it may have at most.
+    priv stats: std.BTreeMap<str, FieldStats> = std.BTreeMap.new<str, FieldStats>()
+    priv flushed_docs: u64 = 0
+    /// The versions of the layers, which must not change between steps.
+    priv layers: Vec<u64> = []
+    priv masked: DocSet64 = DocSet64 {}
+    priv masked_stats: SortedMap<str, FieldStats> = SortedMap.new<str, FieldStats>()
+    /// Rows in memory that a layer above has too, or that were removed.
+    priv hidden: DocSet64 = DocSet64 {}
+    priv tail_stats: SortedMap<str, FieldStats> = SortedMap.new<str, FieldStats>()
+    priv lowered: Lowered
+    /// An aggregate that only counts rows is answered from the lists: of `count_group`, or
+    /// without a group key from the number of matches.
+    priv counts_only: bool = false
+    priv count_group: Option<str> = .None
+
+    /// Rows found by `_id`, ascending.
+    priv ids: Vec<str> = []
+    priv id_rows: Vec<Found> = []
+    /// Whether these are all the rows there can be, so that no index is read.
+    priv direct: bool = false
+    /// Look up the current versions of `ids` and nothing else.
+    priv versions: bool = false
+
+    /// A slot of `ReadCaches.auth`.
+    priv auth: u64 = NO_PIN
+    /// Ascending, but for the list of a walk, which may come last.
+    priv reqs: Vec<ListReq> = []
+    priv lists: Vec<Vec<ListSource>> = []
+    priv begun: bool = false
+    priv listed: bool = false
+
+    priv evaluated: bool = false
+    priv found: DocAnswer = DocAnswer {}
+    /// With text: every candidate, ascending, and its score.
+    priv docs: Vec<u64> = []
+    priv scores: Vec<f64> = []
+    priv score_stats: ScoreStats = ScoreStats {}
+
+    priv strategy: Option<Selector> = .None
+    /// For tests: walk in sort order whenever possible, or never.
+    priv forced: Option<bool> = .None
+    priv compound: Option<CompoundWalk> = .None
+    /// The list to walk, in `reqs`.
+    priv walked: Option<u64> = .None
+
+    priv selected: bool = false
+    priv window: DocSet64 = DocSet64 {}
+    /// Flushed documents whose row ids are needed.
+    priv need_ids: DocSet64 = DocSet64 {}
+    /// Of a scan: the documents of each key, in the order of the walk.
+    priv order: Vec<DocSet64> = []
+    /// Of a walk whose order needs no rows: the place of each document's key, ascending by
+    /// document, and that of the cursor's key.
+    priv ranked: bool = false
+    priv ranks: Vec<(u64, u32)> = []
+    priv cursor_rank: Option<u32> = .None
+
+    priv tables_begun: bool = false
+    priv tables: Vec<IdTable> = []
+    priv missing_ids: DocSet64 = DocSet64 {}
+    priv resolved: bool = false
+
+    priv planned: bool = false
+    /// Documents whose rows are fetched, ascending.
+    priv row_docs: Vec<u64> = []
+    priv rows: Vec<Found> = []
+    /// Documents that can be on the page by what is known without rows, if that orders them.
+    priv candidates: Option<DocSet64> = .None
+
+    /// Leave merging and projecting to a caller that has other partitions.
+    priv raw: bool = false
+    priv raw_page: Option<RawPage> = .None
+    /// A scan leaves its rows where they are, as documents.
+    priv lend: bool = false
+    priv page: Vec<u64> = []
+    priv finished: bool = false
+    priv failed: bool = false
+}
+
+pub fn IndexExecution.io(e: IndexExecution) -> view IoStats { e.io.stats }
+pub fn IndexExecution.counts(e: IndexExecution) -> ExecCounts { e.counts }
+
+/// Refuse a cursor of another query.
+priv fn check_cursor(q: QuerySpec) fails { QueryError } {
+    if q.after is .Some(c) && (c.model != q.model || c.binding_hash != query_binding_hash(q)) { fail .Invalid }
+}
+
+/// A query, or a count or an aggregate of its matches.
+pub fn IndexExecution.new(
+    kind: QueryKind, schema: SchemaDescriptor, manifest: Manifest, move spec: QuerySpec, filter: Option<SyncFilter>, tail: Tail, limits: QueryLimits,
+    move cache: CacheUse, transformer: Transformer = Transformer {}
+) -> IndexExecution fails { QueryError } {
+    spec.validate(limits)?
+    if (kind == .Query && spec.aggregate.is_some()) || (kind == .Aggregate && spec.aggregate.is_none()) { fail .Invalid }
+    if kind == .Query { check_cursor(spec)? }
+    let mode: ExecMode = match kind { .Query => .Query, .Count => .Count, .Aggregate => .Aggregate }
+    begin(mode, schema, manifest, spec, .None, filter, tail, limits, cache, transformer)?
+}
+
+/// The rows that match, ascending by id, without regard to order and page.
+fn IndexExecution.matched_rows(schema: SchemaDescriptor, manifest: Manifest, spec: QuerySpec, filter: Option<SyncFilter>, tail: Tail, limits: QueryLimits, move cache: CacheUse, transformer: Transformer) -> IndexExecution fails { QueryError } {
+    let e = begin(.Aggregate, schema, manifest, QuerySpec { model: spec.model.clone(), filter: spec.filter.clone() }, .None, filter, tail, limits, cache, transformer)?
+    e.raw = true
+    e
+}
+
+/// The rows of a list or a range of lists, or only their number.
+pub fn IndexExecution.scan(schema: SchemaDescriptor, manifest: Manifest, scan: ScanSpec, count: bool, filter: Option<SyncFilter>, tail: Tail, move cache: CacheUse, transformer: Transformer = Transformer {}) -> IndexExecution fails { QueryError } {
+    begin(if count { .ScanCount } else { .Scan }, schema, manifest, QuerySpec { model: scan.model.clone() }, .Some(scan.clone()), filter, tail, QueryLimits {}, cache, transformer)?
+}
+
+priv fn begin(
+    mode: ExecMode, schema: SchemaDescriptor, manifest: Manifest, move spec: QuerySpec, scan: Option<ScanSpec>, filter: Option<SyncFilter>, tail: Tail, limits: QueryLimits,
+    move cache: CacheUse, transformer: Transformer
+) -> IndexExecution fails { QueryError } {
+    let .Some(m) = schema.get_model(spec.model) else { fail .UnknownModel }
+    if spec.distinct_by is .Some(f) && f != "_id" && !m.fields.any({ x => x.name == f && x.field_type != .Crdt }) { fail .Invalid }
+    let name = spec.model.clone()
+    let io = ExecIo { cache, transformer, files: [], segments: [] }
+    let flushed: u64 = 0
+    for r in manifest.index.runs {
+        for f in r.files {
+            if f.min_key.model > name || name > f.max_key.model { continue }
+            let object = index_object_key(f.id)
+            io.files.push(ExecFile { meta: f.clone(), name: io.cache.name(object), object })
+        }
+        for d in r.doc_ranges { if d.model == name { flushed = flushed.saturating_add(d.last.saturating_sub(d.first).saturating_add(1)) } }
+    }
+    for i in ordered_segments(manifest) {
+        let s = manifest.segments[i]
+        if s.min_key is .Some(lo) && s.max_key is .Some(hi) && (lo.model > name || name > hi.model) { continue }
+        io.segments.push(ExecSegment { meta: s.clone(), name: io.cache.name(s.id) })
+    }
+    let lowered = if scan is .Some(s) { lower_scan(s) } else { lower(m, spec.filter) }
+    let e = IndexExecution {
+        mode, model: m.to_owned(), scan: scan.clone() ?? ScanSpec { model: "", index: "" }, filter: filter.clone(), limits: limits.clone(), io,
+        flushed_docs: flushed, layers: [l.version() for l in tail.layers], masked: tail.masked.clone(), masked_stats: tail.stats.clone(), lowered, spec
+    }
+    if manifest.index.stats.get_view(name) is .Some(s) { e.stats = s.to_owned() }
+    let t = tail_rows(tail.layers, name)
+    e.hide(t)
+    let live = DocSet64 {}
+    t.add_all(mut live)
+    e.counts.tail_rows = live.difference(e.hidden).len()
+    if mode == .Aggregate { e.plan_counts() }
+    if mode == .Query && e.spec.limit.is_some() { e.compound = compound_walk(e.model, e.spec) }
+    for leaf in e.lowered.leaves { if leaf is .Ids(ids) { e.ids.append_cloned(ids) } }
+    if e.direct_ids() is .Some(ids) {
+        e.direct = true
+        e.ids = ids
+    }
+    e.ids.sort()
+    e.ids.dedup()
+    e.id_rows = [Found.Unknown for _ in e.ids]
+    e
+}
+
+/// Find the rows that a layer above has too, and the statistics of the others.
+fn IndexExecution.hide(mut e: IndexExecution, t: TailRows) {
+    for i in 0..t.models.len() {
+        let m = t.models[i]
+        for k in 0..m.text_fields() {
+            let f = m.text_field(k).to_owned()
+            if m.field_stats(f) is .Some(s) { e.tail_stats.add(f, s) }
+        }
+        e.hidden.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), m.dead.clone()))
+    }
+    for j in 1..std.num.max(t.models.len(), 1) {
+        let upper = t.models[j]
+        let r = upper.rows()
+        while !r.is_empty() {
+            let id = upper.id_at(r.p)
+            for i in 0..j {
+                let m = t.models[i]
+                let .Some(slot) = m.slot(id) else { continue }
+                if !e.hidden.insert(tail_doc(i, slot)) || !m.live.contains(slot) { continue }
+                for f in e.model.fields {
+                    if !f.full_text { continue }
+                    if m.text(f.name, slot) is .Some(doc) { e.tail_stats.take(f.name, FieldStats { docs: 1, tokens: doc.len.to_u64() }) }
+                }
+            }
+            r.p = upper.next(r.p)
+        }
+    }
+}
+
+fn SortedMap.add(mut m: SortedMap<str, FieldStats>, field: str, s: FieldStats) {
+    let old = m.stats_of(field)
+    let _ = m.insert(field.clone(), FieldStats { docs: old.docs + s.docs, tokens: old.tokens + s.tokens })
+}
+
+fn SortedMap.take(mut m: SortedMap<str, FieldStats>, field: str, s: FieldStats) {
+    let old = m.stats_of(field)
+    let _ = m.insert(field.clone(), FieldStats { docs: old.docs.saturating_sub(s.docs), tokens: old.tokens.saturating_sub(s.tokens) })
+}
+
+fn SortedMap.stats_of(m: SortedMap<str, FieldStats>, field: str) -> FieldStats { if m.get_view(field) is .Some(s) { s.to_owned() } else { FieldStats {} } }
+
+/// Whether an aggregate that only counts rows can be answered from the lists: with no group
+/// key, or one on an indexed field.
+fn IndexExecution.plan_counts(mut e: IndexExecution) {
+    let .Some(a) = e.spec.aggregate else { return }
+    if a.measures.any({ m => m.kind != .CountAll }) || a.groups.len() > 1 { return }
+    if a.groups.len() == 1 {
+        if a.groups[0].form != .Value || !is_ordered(e.model, a.groups[0].field) { return }
+        e.count_group = .Some(ordered_index_name(a.groups[0].field))
+    }
+    e.counts_only = true
+}
+
+fn IndexExecution.counts_from_lists(e: IndexExecution) -> bool { e.counts_only && !e.raw }
+
+/// The ids that a query without text is confined to: those of an `_id` lookup that is its
+/// filter or one clause of the outermost `and`. Its rows are found without the index.
+fn IndexExecution.direct_ids(e: IndexExecution) -> Option<Vec<str>> {
+    if e.lowered.has_text || e.mode is .Scan | .ScanCount { return .None }
+    let best: Option<u64> = .None
+    let least = std.u64.MAX
+    match e.lowered.root {
+        .Leaf(i) => { if e.lowered.leaves[i] is .Ids(_) { best = .Some(i) } }
+        .And(list) => for n in list {
+            if n is .Leaf(i) && e.lowered.leaves[i] is .Ids(ids) && ids.len() < least {
+                best = .Some(i)
+                least = ids.len()
+            }
+        }
+        _ => {}
+    }
+    if best is .Some(i) && e.lowered.leaves[i] is .Ids(ids) { .Some(ids.clone()) } else { .None }
+}
+
+/// Go on with the bytes of ranges that earlier steps asked for: any of them, in any order,
+/// each once. `layers` are those of the tail the execution was made with, unchanged. Any
+/// failure is final.
+pub fn IndexExecution.step(mut e: IndexExecution, requests: Vec<BlockRequest>, bytes: Vec<[u8]>, layers: Vec<view MemLayer>, mut c: ReadCaches) -> ExecStep needs { BlockHost } fails { Error, StoreError, QueryError } {
+    if e.failed || e.finished { fail StoreError.Invalid }
+    e.failed = true
+    if e.layers != [l.version() for l in layers] { fail StoreError.Invalid }
+    let supply = Supply { wants: e.io.accept(requests, bytes)?, bytes }
+    let t = tail_rows(layers, e.spec.model)
+    let out = e.advance(supply, t, mut c)?
+    e.counts.rows_fetched = e.io.rows_fetched
+    e.failed = false
+    if move out is .Some(output) {
+        e.finished = true
+        return .Done { output }
+    }
+    if e.io.missing.is_empty() { fail StoreError.Invalid }
+    .Need { requests: e.io.ask() }
+}
+
+/// Whether the last step asked for `r`, which was not supplied since.
+fn IndexExecution.wants(e: IndexExecution, r: BlockRequest) -> bool { e.io.find_asked(r).is_some() }
+
+/// Let go of what the execution holds in the caches. Call it at the end, after a failure too.
+pub fn IndexExecution.close(mut e: IndexExecution, mut c: ReadCaches) {
+    e.finished = true
+    e.io.close(mut c)
+    for list in e.lists { for s in list { if s.slot != NO_PIN { c.lists.unpin(s.slot) } } }
+    e.lists.clear()
+    for t in e.tables { if t.slot != NO_PIN { c.tables.unpin(t.slot) } }
+    e.tables.clear()
+    if e.auth != NO_PIN { c.auth.unpin(e.auth) }
+    e.auth = NO_PIN
+}
+
+priv fn slices(bytes: Vec<Vec<u8>>) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    for b in bytes { out.push(move b[..]) }
+    out
+}
+
+/// Step to the end over the object store.
+pub fn IndexExecution.run(mut e: IndexExecution, layers: Vec<view MemLayer>, mut c: ReadCaches) -> QueryOutput needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    let requests: Vec<BlockRequest> = []
+    let bytes: Vec<Vec<u8>> = []
+    loop {
+        match e.step(requests, slices(bytes), layers, mut c)? {
+            .Done { output } => return output
+            .Need { requests: next } => {
+                requests = next
+                bytes.clear()
+                for r in requests { bytes.push(ObjectStore.get_range(r.object, r.offset, r.len)?) }
+            }
+        }
+    }
+}
+
+fn IndexExecution.advance(mut e: IndexExecution, s: Supply, t: TailRows, mut c: ReadCaches) -> Option<QueryOutput> needs { BlockHost } fails { Error, StoreError, QueryError } {
+    let ids_ready = e.find_ids(s, t, mut c)?
+    if e.versions || e.direct {
+        if !ids_ready { return .None }
+        return .Some(if e.versions { e.finish_versions(t, c)? } else { e.finish_direct(t, c)? })
+    }
+    if !e.io.index_footers(s, mut c)? { return .None }
+    if !e.listed {
+        if !e.begun {
+            e.begun = true
+            if e.io.cache.blocks { e.auth = c.auth.take_pin(e.auth_name()) ?? NO_PIN }
+            e.reqs = e.list_requests()
+        }
+        if !e.read_lists(s, mut c)? || !ids_ready { return .None }
+        if e.auth == NO_PIN { e.merge_auth(mut c) }
+        e.listed = true
+    }
+    if !e.evaluated {
+        e.evaluate(t, c)?
+        e.evaluated = true
+        e.counts.sure_docs = e.found.sure.len()
+        e.counts.maybe_docs = e.found.maybe.len()
+    }
+    if e.counts_from_lists() {
+        let res = e.count_lists(t, c)?
+        if move res is .Some(result) { return .Some(.Aggregate { result }) }
+        // The lists do not tell: fold the rows.
+        e.counts_only = false
+    }
+    if e.spec.distinct_by.is_none() {
+        if e.mode is .Count | .ScanCount && e.found.maybe.is_empty() {
+            e.counts.rows_matched = e.found.sure.len()
+            return .Some(.Count { n: e.counts.rows_matched })
+        }
+        if e.mode == .Query && e.strategy.is_none() { e.strategy = .Some(e.choose_strategy()) }
+    }
+    if e.strategy == .Some(.Ordered) || (e.mode == .Scan && e.scan.point().is_none()) {
+        if e.walked.is_none() {
+            let w = e.walk_list()
+            let q = ListReq { range: true, model: e.spec.model.clone(), index: w.index.clone(), lo: bound_key(w.lo), hi: bound_key(w.hi) }
+            e.walked = .Some(e.reqs.find_index({ x => x == q }) ?? e.reqs.len())
+            if e.walked == .Some(e.reqs.len()) { e.reqs.push(q) }
+        }
+        if !e.read_lists(s, mut c)? { return .None }
+    }
+    if !e.selected {
+        e.select_window(t, c)
+        e.selected = true
+    }
+    if !e.resolved {
+        if !e.resolve_ids(s, mut c)? { return .None }
+        e.resolved = true
+    }
+    if !e.planned {
+        e.plan_rows(t, c)
+        e.rows = [Found.Unknown for _ in e.row_docs]
+        e.planned = true
+    }
+    if !e.find_rows(s, mut c)? { return .None }
+    .Some(e.finish(t, c)?)
+}
+
+/// Look up the rows of `ids`. Those of a direct query that are in memory are there already.
+fn IndexExecution.find_ids(mut e: IndexExecution, s: Supply, t: TailRows, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
+    let complete = true
+    for i in 0..e.ids.len() {
+        if !(e.id_rows[i] is .Unknown) { continue }
+        if (e.direct || e.versions) && t.find(e.ids[i]) is .Some(doc) {
+            e.id_rows[i] = .Tail(doc)
+            continue
+        }
+        e.id_rows[i] = e.io.find_row(RowKey { model: e.spec.model.clone(), id: e.ids[i].clone() }, s, mut c)?
+        if e.id_rows[i] is .Unknown { complete = false }
+    }
+    complete
+}
+
+/// Look up the rows of `row_docs`.
+fn IndexExecution.find_rows(mut e: IndexExecution, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
+    let complete = true
+    let key = RowKey { model: e.spec.model.clone(), id: "" }
+    let hints: Vec<u64> = Vec.filled(e.tables.len(), 0)
+    for i in 0..e.row_docs.len() {
+        if !(e.rows[i] is .Unknown) { continue }
+        let .Some((table, pos)) = e.locate(e.row_docs[i], mut hints, c) else { fail Error.Corrupt }
+        key.id = c.doc_id(e.tables[table].slot, pos).to_owned()
+        if (try e.ids.binary_search(key.id)) is .Ok(at) {
+            e.rows[i] = e.id_rows[at]
+            continue
+        }
+        e.rows[i] = e.io.find_row(key, s, mut c)?
+        if e.rows[i] is .Unknown { complete = false }
+    }
+    complete
+}
+
+fn ReadCaches.doc_id(c: ReadCaches, slot: u64, pos: u64) -> view str { if c.tables.at(slot) is .Some(t) { t.id(pos) } else { "" } }
+
+/// The table and the place in it of a flushed document's row id. `hints` keeps the last
+/// place in each table, for documents that ascend.
+@inline
+fn IndexExecution.locate(e: IndexExecution, doc: u64, mut hints: Vec<u64>, c: ReadCaches) -> Option<(u64, u64)> {
+    for i in 0..e.tables.len() {
+        let x = e.tables[i]
+        if doc < x.lo || doc > x.hi || x.slot == NO_PIN { continue }
+        if c.tables.at(x.slot) is .Some(t) && t.find(doc, hints[i]) is .Some(pos) {
+            hints[i] = pos
+            return .Some((i, pos))
+        }
+    }
+    .None
+}
+
+/// The caller's name in the cache of what callers may see: the model, the files, the groups.
+/// Every part says how long it is, so no two callers have one name.
+fn IndexExecution.auth_name(e: IndexExecution) -> str {
+    let out = e.io.cache.name("")
+    push_name(mut out, e.spec.model)
+    out.push("${e.io.files.len()};")
+    for f in e.io.files { push_name(mut out, f.meta.id) }
+    if e.filter is .Some(f) { for g in f.sync_groups { push_name(mut out, g) } } else { out.push("*") }
+    out
+}
+
+/// The lists that the filter, deletes and authorization need.
+fn IndexExecution.list_requests(e: IndexExecution) -> Vec<ListReq> {
+    let out: Vec<ListReq> = []
+    if e.io.files.is_empty() { return out }
+    let m = e.spec.model
+    if e.auth == NO_PIN {
+        out.push(ListReq.key(m, DELETE_INDEX, ""))
+        if e.filter is .Some(f) {
+            out.push(ListReq.key(m, SYNC_GROUP_INDEX, ""))
+            for g in f.sync_groups { out.push(ListReq.key(m, SYNC_GROUP_INDEX, g)) }
+        }
+    }
+    if e.filter.is_none() && e.lowered.root.needs_universe() { out.push(ListReq.whole(m, SYNC_GROUP_INDEX)) }
+    if e.counts_from_lists() && e.count_group is .Some(index) { out.push(ListReq.whole(m, index)) }
+    for leaf in e.lowered.leaves {
+        match leaf {
+            .Key { key, .. } => out.push(ListReq.key(m, key.index, key.key))
+            .OrdRange { index, lo, hi, .. } => out.push(ListReq { range: true, model: m.clone(), index: index.clone(), lo: ord_key(lo), hi: ord_key(hi) })
+            .Ids(_) => {}
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn ord_key(b: Option<OrdBound>) -> Option<str> { if b is .Some(x) { .Some(x.key.clone()) } else { .None } }
+priv fn bound_key(b: std.Bound<str>) -> Option<str> { match b { .Unbounded => .None, .Included(k) | .Excluded(k) => .Some(k.clone()) } }
+
+/// Pin every list of `reqs`, decoded; false after asking for blocks.
+fn IndexExecution.read_lists(mut e: IndexExecution, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
+    while e.lists.len() < e.reqs.len() {
+        let q = e.reqs[e.lists.len()]
+        let sources: Vec<ListSource> = []
+        for f in 0..e.io.files.len() {
+            let .Some(footer) = c.footers.index.at(e.io.files[f].footer) else { fail Error.Corrupt }
+            let (first, end) = q.blocks_in(e.io.files[f].meta, footer)
+            if first == end { continue }
+            let slot = if e.io.cache.blocks { c.lists.take_pin(q.name_in(e.io.files[f].name)) ?? NO_PIN } else { NO_PIN }
+            if slot != NO_PIN { e.io.stats.block_cache_hits += 1 }
+            sources.push(ListSource { file: f, first, end, slot })
+        }
+        e.lists.push(sources)
+    }
+    let complete = true
+    for list in e.lists {
+        for x in list {
+            if x.slot != NO_PIN { continue }
+            for b in x.first..x.end { if e.io.index_block(x.file, b, s, mut c)?.is_none() { complete = false } }
+        }
+    }
+    if !complete { return false }
+    let frame = Frame {}
+    for i in 0..e.lists.len() {
+        for k in 0..e.lists[i].len() {
+            let x = e.lists[i][k]
+            if x.slot != NO_PIN { continue }
+            let l = FileList {}
+            for b in x.first..x.end {
+                let .Some(slot) = e.io.index_block(x.file, b, s, mut c)? else { fail Error.Corrupt }
+                let .Some(block) = c.index_blocks.at(slot) else { fail Error.Corrupt }
+                l.add_block(e.reqs[i], block, mut frame)?
+            }
+            let name: Option<str> = if e.io.cache.blocks { .Some(e.reqs[i].name_in(e.io.files[x.file].name)) } else { .None }
+            let (w, most) = (l.weight(), c.lists.budget / 4)
+            e.lists[i][k].slot = keep(mut c.lists, name, l, w, most)
+            c.rebalance()
+        }
+    }
+    true
+}
+
+/// The list of one key over all files, added to `out`.
+fn IndexExecution.add_key(e: IndexExecution, q: ListReq, c: ReadCaches, mut out: DocSet64) {
+    let .Some(i) = e.reqs.find_index({ x => x == q }) else { return }
+    for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { out.union_with(l.ids) } }
+}
+
+/// Join what the files say about deletes and the caller's groups.
+fn IndexExecution.merge_auth(mut e: IndexExecution, mut c: ReadCaches) {
+    let m = e.spec.model
+    let a = FlushedAuth {}
+    e.add_key(ListReq.key(m, DELETE_INDEX, ""), c, mut a.deleted)
+    if e.filter is .Some(f) {
+        let may = DocSet64 {}
+        e.add_key(ListReq.key(m, SYNC_GROUP_INDEX, ""), c, mut may)
+        for g in f.sync_groups { e.add_key(ListReq.key(m, SYNC_GROUP_INDEX, g), c, mut may) }
+        a.authorized = .Some(may)
+    }
+    let name = e.auth_name()
+    let (w, most) = (a.weight() + name.len(), c.lists.budget / 4)
+    e.auth = keep(mut c.auth, if e.io.cache.blocks { .Some(name) } else { .None }, a, w, most)
+    c.rebalance()
+}

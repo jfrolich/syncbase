@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-export { arg, Engine, EMPTY, files, frame, IDS, issueId, issueRow, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
+export { arg, Engine, EMPTY, files, frame, IDS, issueId, In, issueRow, type Json, jsonText, keyed, MODELS, rng, type Rng, row, same, transforms, utf8, W, value };
 
 const arg = (name: string, fallback?: string) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -160,6 +160,15 @@ class Engine {
   get memory() { return this.e.memory.buffer.byteLength; }
 }
 
+type Json = null | boolean | number | bigint | string | Json[] | { [k: string]: Json };
+/** JSON text with bigints as integers, as serde_json writes them. */
+const jsonText = (x: Json): string => {
+  if (typeof x === "bigint") return String(x);
+  if (Array.isArray(x)) return `[${x.map(jsonText).join()}]`;
+  if (x === null || typeof x !== "object") return JSON.stringify(x);
+  return `{${Object.entries(x).map(([k, v]) => `${JSON.stringify(k)}:${jsonText(v)}`).join()}}`;
+};
+
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const EMPTY = new Uint8Array();
 
@@ -184,6 +193,21 @@ class W {
   bytes(x: Uint8Array) { return this.u32(x.length).raw(x); }
   str(s: string) { return this.bytes(utf8(s)); }
   done() { return this.b.slice(0, this.n); }
+}
+
+/** Reads the records of an answer. */
+class In {
+  private at = 0;
+  private readonly d: DataView;
+  constructor(readonly x: Uint8Array) { this.d = new DataView(x.buffer, x.byteOffset, x.length); }
+  get left() { return this.x.length - this.at; }
+  u8() { return this.x[this.at++]!; }
+  u32() { this.at += 4; return this.d.getUint32(this.at - 4, true); }
+  blob() { const n = this.u32(); this.at += n; return this.x.subarray(this.at - n, this.at); }
+  text() { return Buffer.from(this.blob()).toString(); }
+  u64() { this.at += 8; return this.d.getBigUint64(this.at - 8, true); }
+  skip(n: number) { this.at += n; }
+  rest() { return this.x.slice(this.at); }
 }
 
 function rng(seed: number) {
