@@ -1,0 +1,36 @@
+namespace syncbase.server
+
+test "group recovery, zero fill, torn tail and fresh file on reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = "$root/wal/00000000000000000001.wal"
+        let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "k" }, action: .Delete }
+        let e = syncbase.core.CommittedEvent { seq: 1, op }
+        {
+            let log = ServerWal.open(root,true)?
+            defer log.close()
+            log.stage_groups(1, EventGroups { after: ["a"], removed: ["b"] })
+            log.append([e.clone()])?
+            log.sync()?
+            assert std.sys.Fs.stat(path)?.len == PREALLOC_BYTES
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let n = std.bytes.load_u32_le(bytes,0).to_u64()+8
+        bytes.truncate(n+2)
+        bytes[n] = 5
+        std.sys.Fs.write(path,bytes)?
+        let log = ServerWal.open(root,false)?
+        defer log.close()
+        let events = log.read_history(0)?
+        assert events.len() == 1 && events[0].event.to_json() == e.to_json()
+        assert events[0].groups is .Some(g) && g.after == ["a"] && g.removed == ["b"]
+        assert std.sys.Fs.stat(path)?.len == n
+        e.seq = 2
+        log.append([e])?
+        log.trim_up_to(1)?
+        assert log.first_seq() is .Some(2)
+        assert log.read_history(0)?.len() == 1
+    }
+}

@@ -1,0 +1,98 @@
+namespace syncbase.native_store
+
+fn encode(key: [u8]) -> str {
+    if key.len() == 0 { return "%" }
+    let out = ""
+    for b in key {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || (b == 46 && out != "") {
+            out.push_char(std.text.Char(b.to_u32()))
+        } else {
+            out.push("%")
+            out.push(std.enc.hex_str_in([b], .Upper))
+        }
+    }
+    out
+}
+
+priv fn decode(name: [u8]) -> Option<str> {
+    if name.len() == 1 && name[0] == 37 { return .Some("") }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < name.len() {
+        if name[i] != 37 { out.push_byte(name[i]); i += 1; continue }
+        if name.len() - i < 3 { return .None }
+        let .Some(a) = std.enc.hex_nibble(name[i+1]) else { return .None }
+        let .Some(b) = std.enc.hex_nibble(name[i+2]) else { return .None }
+        out.push_byte(a * 16 + b)
+        i += 3
+    }
+    .Some(std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn keys(root: str, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let entries = std.sys.Fs.list_lossless(root) catch { _ => fail .Storage }
+    let out: Vec<str> = []
+    for entry in entries.entries {
+        if decode(entry.name) is .Some(key) && key.starts_with(prefix) { out.push(key.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub layer FsObjectStore(root: str): syncbase.core.ObjectStore needs { std.sys.Fs } {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } { replace(root, encode(key), data)? }
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } {
+        let .Some(data) = read_optional("$root/${encode(key)}")? else { fail .NotFound }
+        data
+    }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } {
+        let fd = std.sys.Fs.open("$root/${encode(key)}", .Read) catch { e => { if e.kind is .NotFound { fail .NotFound }; fail .Storage } }
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd) catch { _ => fail .Storage }
+        if offset > size || len > size - offset { fail .Range }
+        let out = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, offset, len, mut out) catch { _ => fail .Storage }
+        if n != len { fail .Storage }
+        out.into_vec()
+    }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$root/${encode(key)}")) catch { e => { if e.kind is .NotFound { fail .NotFound }; fail .Storage } }
+        st.len
+    }
+    fn delete(key: str) fails { syncbase.core.ObjectError } {
+        std.sys.Fs.remove("$root/${encode(key)}") catch { e => { if e.kind is .NotFound { return }; fail .Storage } }
+        sync_dir(root)?
+    }
+    fn list(prefix: str) -> Vec<str> fails { syncbase.core.ObjectError } { keys(root, prefix)? }
+    fn put_if(key: str, data: [u8], cond: syncbase.core.PutCondition) -> str fails { syncbase.core.ObjectError } {
+        let fd = exclusive(root)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let name = encode(key)
+        let old = read_optional("$root/$name")?
+        match cond {
+            .IfAbsent => if old is .Some(_) { fail .Conflict }
+            .IfMatch(expected) => {
+                let .Some(bytes) = old else { fail .Conflict }
+                if syncbase.core.content_etag(bytes) != expected { fail .Conflict }
+            }
+        }
+        replace(root, name, data)?
+        syncbase.core.content_etag(data)
+    }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> syncbase.core.ConditionalRead fails { syncbase.core.ObjectError } {
+        let .Some(data) = read_optional("$root/${encode(key)}")? else { return .NotFound }
+        let etag = syncbase.core.content_etag(data)
+        if if_none_match is .Some(known) && known == etag { return .NotModified }
+        .Hit(syncbase.core.ObjectRead { data, etag })
+    }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<syncbase.core.ObjectEntry> fails { syncbase.core.ObjectError } {
+        let out: Vec<syncbase.core.ObjectEntry> = []
+        for key in keys(root, prefix)? {
+            if start_after is .Some(s) && key <= s { continue }
+            if out.len() >= (limit ?? std.u64.MAX) { break }
+            let .Some(data) = read_optional("$root/${encode(key)}")? else { continue }
+            out.push(syncbase.core.ObjectEntry { key: key.clone(), size: data.len(), etag: syncbase.core.content_etag(data) })
+        }
+        out
+    }
+}

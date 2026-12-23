@@ -1,0 +1,119 @@
+namespace syncbase.server
+
+priv fn read_value(mut p: std.json.Pull, depth: u64) -> syncbase.core.WireValue fails { syncbase.core.Error, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; .Null }
+        .Bool => .Bool(p.read_bool()?)
+        .Number => {
+            let x = p.read_f64()?
+            if !x.is_finite() { fail syncbase.core.Error.Corrupt }
+            syncbase.core.WireValue.number(x)
+        }
+        .Str => .String(p.read_str()?)
+        .Array => {
+            if depth >= 127 { fail syncbase.core.Error.Corrupt }
+            p.enter_array()?
+            let out: Vec<syncbase.core.WireValue> = []
+            while p.next_elem_kind()?.is_some() { out.push(read_value(mut p,depth+1)?) }
+            .Array(move out)
+        }
+        .Object => {
+            if depth >= 127 { fail syncbase.core.Error.Corrupt }
+            p.enter_object()?
+            let entries: Vec<(str,syncbase.core.WireValue)> = []
+            while p.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                entries.push((name,read_value(mut p,depth+1)?))
+            }
+            if entries.len() == 1 && entries[0].0 == "__u8" && entries[0].1 is .Array(items) {
+                let bytes: Vec<u8> = []
+                for item in items {
+                    let .Int(b) = item else { fail syncbase.core.Error.Corrupt }
+                    if b < 0 || b > 255 { fail syncbase.core.Error.Corrupt }
+                    bytes.push(b.to_u8())
+                }
+                return .Bytes(bytes)
+            }
+            .Object(move entries)
+        }
+    }
+}
+pub fn parse_json(data: [u8]) -> syncbase.core.WireValue fails { syncbase.core.Error } {
+    let p = std.json.Pull.with_surrogates(data,.Reject)
+    let result = read_value(mut p,0) catch { _ => fail .Corrupt }
+    if !p.at_end() { fail .Corrupt }
+    result
+}
+pub fn parse_body(data: [u8], binary: bool) -> syncbase.core.WireValue fails { syncbase.core.Error } {
+    if binary { return syncbase.core.decode_wire(data)? }
+    parse_json(data)?
+}
+pub fn js_of(v: syncbase.core.Value) -> syncbase.core.WireValue {
+    match v {
+        .Null => .Null, .Bool(b) => .Bool(b), .String(s) => .String(s.clone()), .Bytes(b) => .Bytes(b.clone())
+        .I64(i) => syncbase.core.WireValue.number(i.to_f64())
+        .F64(f) => syncbase.core.WireValue.number(f)
+        .Json(text) => parse_json(text) ?? syncbase.core.WireValue.String(text.clone())
+    }
+}
+priv fn scalar(v: syncbase.core.WireValue, limit: f64) -> syncbase.core.Value {
+    match v {
+        .Null | .Undefined => .Null, .Bool(b) => .Bool(b), .String(s) => .String(s.clone()), .Bytes(b) => .Bytes(b.clone())
+        .Int(i) => .I64(i.to_i64())
+        .Float(f) => if f > -limit && f < limit && f.to_i64().to_f64() == f { .I64(f.to_i64()) } else { .F64(f) }
+        .Array(_) | .Object(_) => .Json(to_json(v))
+    }
+}
+pub fn row_value(v: syncbase.core.WireValue) -> syncbase.core.Value { scalar(v,9223372036854775808.0) }
+pub fn query_value(v: syncbase.core.WireValue) -> syncbase.core.Value { scalar(v,9007199254740992.0) }
+
+priv fn required(v: syncbase.core.WireValue, name: str) -> str fails { syncbase.core.Error } {
+    if v.get(name) is .Some(s) && s is .String(text) { return text.clone() }
+    fail .Corrupt
+}
+priv fn update_bytes(v: syncbase.core.WireValue) -> Vec<u8> fails { syncbase.core.Error } {
+    if v is .Bytes(b) { return b.clone() }
+    let .Array(items) = v else { fail .Corrupt }
+    let bytes: Vec<u8> = []
+    for i in items {
+        let n = i.as_f64() ?? -1.0
+        if !(n >= 0.0 && n <= 255.0) { fail .Corrupt }
+        bytes.push(n.to_u64().to_u8())
+    }
+    bytes
+}
+pub fn mutation_op(v: syncbase.core.WireValue) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    let op = required(v,"op")?
+    let key = syncbase.core.RowKey { model: required(v,"model")?, id: required(v,"id")? }
+    let groups: Option<Vec<str>> = .None
+    if v.get("syncGroups") is .Some(g) && !(g is .Null) && !(g is .Undefined) {
+        let .Array(items) = g else { fail .Corrupt }
+        let list: Vec<str> = []
+        for item in items { let .String(s) = item else { fail .Corrupt }; list.push(s.clone()) }
+        groups = .Some(list)
+    }
+    let action: syncbase.core.Action = .Delete
+    if op == "put" || op == "patch" {
+        let .Some(f) = v.get("fields") else { fail .Corrupt }
+        let .Object(entries) = f else { fail .Corrupt }
+        let fields = std.BTreeMap.new<str,syncbase.core.Value>()
+        for p in entries { if !(p.1 is .Undefined) { fields.insert(p.0.clone(),row_value(p.1)) } }
+        let pairs: Vec<(str,syncbase.core.Value)> = []
+        fields.for_each { k,val => pairs.push((k.clone(),val.clone())) }
+        if op == "put" { action = .Put(pairs); if groups is .None { groups = .Some([]) } } else { action = .Patch(pairs) }
+    } else if op == "crdtUpdate" {
+        if v.get("field") is .None { fail .Corrupt }
+        let .Some(update) = v.get("update") else { fail .Corrupt }
+        action = .CrdtUpdate(required(v,"field") ?? "",update_bytes(update)?)
+    } else if op == "batch" {
+        let .Some(children) = v.get("ops") else { fail .Corrupt }
+        let .Array(items) = children else { fail .Corrupt }
+        let ops: Vec<syncbase.core.MutationOp> = []
+        for item in items { ops.push(mutation_op(item)?) }
+        action = .Batch(ops)
+    } else if op == "command" {
+        let payload: syncbase.core.Value = if v.get("payload") is .Some(p) { row_value(p) } else { .Null }
+        action = .Command(required(v,"name") ?? "",payload)
+    } else if op != "delete" { fail .InvalidTag }
+    syncbase.core.MutationOp { key, action, groups }
+}
