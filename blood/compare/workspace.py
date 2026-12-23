@@ -1,5 +1,6 @@
 """Run in blood/: python compare/workspace.py BLOOD_SERVER RUST_SERVER [--bench]."""
 import asyncio
+import ast
 import base64
 import collections
 import concurrent.futures
@@ -206,6 +207,71 @@ def authentication(exe, directory):
             c.close()
 
 
+def reads(exe, directory):
+    results = []
+    with running(exe, directory) as (_, port):
+        def req(route, *args):
+            result = call(port, route, *args)
+            results.append(result)
+            return result
+
+        def row_ids(batch):
+            return [r['key']['id'] for r in batch['rows']]
+
+        section = sync.split('async fn bootstrap_partial_loads_and_explain')[1].split('let row_ids')[0]
+        ops = [dict(clientEventId=cid, op=dict(op='put', model=model, id=key, fields=json.loads(fields), syncGroups=[group]))
+               for cid, model, key, fields, group in re.findall(r'put\("(.*?)", "(.*?)", "(.*?)", json!\((.*?)\), &\["(.*?)"\]\)',section)]
+        assert req('mutate',dict(mutations=ops))['headSeq'] == 5
+        assert row_ids(req('bootstrap',{},'a')) == ['ta']
+        assert row_ids(req('bootstrap',dict(models=['Issue']),'a')) == ['i1','i2']
+        url = 'partial?model=Issue&index='
+        for key, expected in [('teamId&value=a',['i1','i2']), ('team_status&value=a%1Fdone',['i2']), ('priority&value=3',['i3'])]:
+            assert row_ids(req(url+key)) == expected
+        assert row_ids(req(url+'teamId&value=b',{},'a')) == []
+        page = req(url+'teamId&value=a&limit=1')
+        assert row_ids(page) == ['i1']
+        encoded = ''.join(f'%{b:02X}' for b in json.dumps(page['nextCursor']).encode())
+        assert row_ids(req(url+'teamId&value=a&limit=1&cursor='+encoded)) == ['i2']
+        rows = req('partial-batch',dict(requests=[dict(model='Issue',indexName=k,keyValue=v) for k,v in [('teamId','a'),('status','open')]]))
+        assert list(map(row_ids,rows['results'])) == [['i1','i2'],['i1','i3']]
+        spec = dict(model='Issue',filter=dict(type='eq',field='status',value='open'))
+        x = req('explain',dict(spec=spec, analyze=True),'a')
+        assert x['done'] and x['counts']['rowsReturned'] == 1 and x['headSeq'] == 5
+        assert x['text'].startswith('explain Issue (analyzed)')
+        with peer(port,'reader','a') as (send, recv):
+            send(type='query',id=1,spec=spec)
+            assert [h['id'] for h in recv()['result']['hits']] == ['i1']
+            send(type='aggregate',id=2,spec=dict(model='Issue'))
+            assert recv()['status'] == 400
+    section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn queries_sort_page_count_search_and_aggregate')[1].split('#[tokio::test')[0]
+    rows = ast.literal_eval(re.search(r'let rows = (\[.*?\]);',section,re.S)[1])
+    specs = [json.loads(raw) for raw in re.findall(r'r#"(\{.*?\})"#',section)]
+    with running(exe,directory.parent/(directory.name+'-search')) as (_,port):
+        ops = [dict(clientEventId='c-'+k,op=dict(op='put',model='Issue',id=k,syncGroups=[t],fields=dict(teamId=t,status=s,priority=p,title=title))) for k,t,s,p,title in rows]
+        assert req('mutate',dict(mutations=ops))['headSeq'] == 5
+        for phase in range(2):
+            if phase:
+                req('/_admin/flush')
+            spec = specs[0].copy()
+            seen = []
+            for _ in range(3):
+                page = req('query',spec)
+                assert page['total'] == 5
+                seen.extend(h['id'] for h in page['hits'])
+                if 'nextCursor' not in page:
+                    break
+                spec['after'] = page['nextCursor']
+            assert seen == ['r3','r5','r1','r2','r4']
+            assert [h['id'] for h in req('query',specs[1])['hits']] == ['r1','r4']
+            assert req('query',specs[2])['total'] == 3
+            hits = [h['id'] for h in req('query',specs[3])['hits']]
+            assert hits[0] == 'r5' and set(hits) == {'r1','r2','r5'}
+            assert [h['id'] for h in req('query',specs[4],'a')['hits']] == ['r1']
+            groups = req('aggregate',specs[5],'a')['groups']
+            assert {g['columns']['status']:g['columns']['n'] for g in groups} == {'open':2,'done':1}
+    return results
+
+
 def live(exe, directory):
     with running(exe, directory) as (_, port):
         with peer(port, 'a', 'a,b') as (send, sender), peer(port, 'b', 'a') as (reply, receiver):
@@ -389,6 +455,9 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
         with running(exe, root/d) as (_, port):
             assert ids(port) == {'a', 'b'}
             counts['cross_read'] += 1
+    for i, (a,b) in enumerate(zip(reads(blood,root/'read-b'), reads(rust,root/'read-r'), strict=True)):
+        assert a == b, (i,a,b)
+        counts['read'] += 1
     for name, exe in [('blood',blood), ('rust',rust)]:
         authentication(exe, root/('auth-'+name))
         torn(rust if exe == blood else blood, exe, root/('torn-'+name))

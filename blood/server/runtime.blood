@@ -153,7 +153,9 @@ priv fn read_call(mut db: Registry, user: User, call: Call) -> Answer needs { st
             let .Some(v) = move result else { return error_answer() }
             v
         }
-        _ => return Answer { status: 501, value: .Object([("error",.String("query executor unavailable"))]) }
+        .Partial(spec) => return db.spaces[i].read("partial",spec,user.sync_groups,false,db.opts.schema_version)
+        .Read(kind,body) => return db.spaces[i].read(kind,body.spec,user.sync_groups,body.analyze,db.opts.schema_version)
+        .Commit(_) => return error_answer()
     }
     Answer { value }
 }
