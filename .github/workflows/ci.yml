@@ -42,6 +42,8 @@ jobs:
       - run: bun run --cwd examples/spreadsheet vectors --check
       - run: bun run --cwd examples/docs vectors --check
       - run: bun run test
+      # Syncbase Cloud on a local Workers runtime (Miniflare).
+      - run: bun run --cwd packages/cloud e2e
       - run: bun run --cwd examples/linear build:web
       - run: bun run --cwd examples/agent-orchestrator build:web
       - run: bun run --cwd examples/canvas build:web

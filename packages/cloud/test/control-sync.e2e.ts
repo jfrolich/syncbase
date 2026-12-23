@@ -44,7 +44,7 @@ beforeAll(async () => {
   created = await call("/api/projects", { name: "Control" });
   project = `/api/projects/${created.project.id}`;
   sync = `${project}/control/sync`;
-});
+}, 20_000);
 afterAll(async () => { await server.dispose(); });
 
 test("first read seeds a private replica and repeated reads never project themselves", async () => {
