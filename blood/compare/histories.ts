@@ -1,0 +1,371 @@
+/** Histories of whole engines that `engine.ts` runs beside its own: calls that hosts make less
+ * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
+import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
+
+export { cachedReads, flushCursor, histories, keptFooters, lateSaves, refusedSave, reusedImport };
+
+type Count = (name: string, n?: number) => void;
+type Input = Uint8Array | W;
+const { reseal } = files();
+const bytesOf = (x: Input) => (x instanceof W ? x.done() : x);
+const json = (x: unknown) => new W().str(JSON.stringify(x));
+
+/** Titles and bodies, a counter, a set and a field with a codec of the host, and a composite index. */
+const SCHEMA = (() => {
+  const w = new W().u32(2);
+  for (const model of ["m", "p"]) {
+    w.str(model).u32(5).str("title").u8(1).u8(1).u8(0).str("n").u8(1).u8(0).u8(0);
+    for (const [field, codec] of [["c", "pn_counter"], ["s", "lww_set"], ["j", "joined_text"]] as const) w.str(field).u8(0).u8(0).u8(1).str(codec);
+    w.u32(1).str("both").u32(2).str("title").str("n");
+  }
+  return w.done();
+})();
+/** Opens an engine whose blocks go through the host's transformer `id`. */
+const opened = (id: number) => new W().raw(Uint8Array.of(0xff, 0xff, 0xff, 0xfe)).u32(id).raw(SCHEMA).done();
+
+const titled = (seq: number, id: string, title: string) => keyed("m", id,
+  new W().u64(seq).u8(0).u64(seq).u64(0).u32(0).u32(1).str("title").u64(seq).u8(0).u8(4).str(title).done());
+
+/** A counter's update: SBW1 of `{n:{},p:{x:1}}`. */
+const counter = (r: Rng) => new W().raw(utf8("SBW\x01")).u8(9).u8(2).u8(1).raw(utf8("n")).u8(9).u8(0).u8(1).raw(utf8("p")).u8(9).u8(1).u8(1)
+  .raw(utf8(r.pick(["x", "y"]))).u8(4).u32(r.int(9)).done();
+
+function mutation(r: Rng, id: string, ids: string[], depth = 0): object {
+  const base = { model: r.int(5) ? "m" : "p", id };
+  const v = r.pick([{ t: "String", v: r.pick(["", "word two", "x", "😀"]) }, { t: "I64", v: r.int(5) }, { t: "Null" }, { t: "F64", v: 1.5 },
+    { t: "Bool", v: true }, { t: "Json", v: '{"a":1}' }, { t: "Bytes", v: [1, 2] }]);
+  const sync_groups = r.pick([undefined, ["g"], ["h"], ["g", "h"], []]);
+  const fields = r.pick([{ title: v }, { n: v }, { title: v, n: { t: "I64", v: 3 } }, {}]);
+  return r.pick([
+    { ...base, op: "put", fields, sync_groups }, { ...base, op: "put", fields, sync_groups },
+    { ...base, op: "patch", fields, sync_groups }, { ...base, op: "patch", fields }, { ...base, op: "delete" },
+    { ...base, op: "command", name: "append", payload: { t: "String", v: "+" } },
+    { ...base, op: "crdtUpdate", field: r.pick(["c", "title"]), update: r.int(6) ? [...counter(r)] : [1, 2] },
+    { ...base, op: "crdtUpdate", field: "j", update: [r.pick([1, 2, 3, 3, 3, 255])] },
+    { ...base, op: "crdtCheckpoint", field: "c", checkpoint: [...counter(r)], covered_seq: r.int(12) },
+    depth < 2 ? { ...base, op: "batch", ops: Array.from({ length: r.int(4) }, () => mutation(r, r.pick([...ids.slice(0, 2), id]), ids, depth + 1)), sync_groups } : { ...base, op: "delete" },
+    { ...base, op: "command", name: "nope", payload: v },
+  ]);
+}
+
+const migrations = (r: Rng) => ({ irVersion: 1, schemaVersion: 3, schemaHash: "v3", models: [], commands: [], migrations: [1, 2].map((fromVersion) => ({
+  fromVersion, toVersion: fromVersion + 1, steps: Array.from({ length: r.int(3) }, () => r.pick([
+    { kind: "addField", model: "m", field: "added", defaultValue: 1 }, { kind: "renameField", model: "m", from: "n", to: "title" },
+    { kind: "dropField", model: "m", field: "title" }, { kind: "castField", model: "m", field: "n", toKind: r.pick(["string", "int", "bool"]) },
+    { kind: "renameModel", from: "p", to: "m" }, { kind: "dropModel", model: "p" }, { kind: "reindex", model: "m" },
+    { kind: "recomputeSyncGroups", model: "m", templates: ["g", "t:{n}"] },
+  ])) })) });
+
+/** How a history goes wrong, by its seed. */
+const KINDS = ["crash", "faults", "reads", "damage", "wide"] as const;
+
+function histories(engines: [Engine, Engine], count: Count, seed: number) {
+  const r = rng(seed ^ 0x3c6ef372), kind = KINDS[seed % KINDS.length]!, [rust] = engines;
+  // Late in a history: opening is also tried with another key, and with one that cannot write.
+  const transformer = r.int(4) ? 0 : r.pick([5, 5, 9]);
+  const ids = kind === "wide" ? Array.from({ length: 400 }, (_, i) => `k${String((i * 7919) % 1000).padStart(4, "0")}`) : ["a", "b", "c", "d", "e", "😀"];
+  const log: string[] = [];
+  for (const e of engines) e.objects.clear();
+  let instances = engines.map((e) => e.instance(opened(transformer))!), head = 0, n = 0;
+  const pending: string[] = [], unlike = (what: string) => `history ${seed} (${kind}) ${what} after ${log.slice(-12).join(" ")}`;
+  const rows = () => frame(Array.from({ length: kind === "wide" ? 1 + r.int(300) : r.int(6) }, () => {
+    if (!r.int(3)) return keyed("m", r.pick(ids), row(r));
+    const seq = 1 + r.int(head + 4), w = new W().u64(seq).u8(0).u64(seq).u64(0), groups = r.pick([[], ["g"], ["h"]]), crdt = r.int(4) === 0;
+    w.u32(groups.length);
+    for (const g of groups) w.str(g);
+    w.u32(crdt ? 2 : 1);
+    if (crdt) w.str("c").u64(seq).u8(1).u64(r.int(seq)).bytes(r.int(2) ? counter(r) : new Uint8Array()).u32(1).u64(seq).bytes(counter(r));
+    return keyed(r.int(5) ? "m" : "p", r.pick(ids), w.str("title").u64(seq).u8(0).u8(4).str(r.pick(["scope", "word", "x y"])).done());
+  }));
+  const images: Map<string, Uint8Array>[][] = [[], []];
+  /** One call in both engines, perhaps with a failing store. */
+  function run(name: string, code: number, input: Input = new W(), quiet = false) {
+    let data = bytesOf(input);
+    if (kind === "damage" && !quiet && data.length && r.int(6) === 0) {
+      if (r.int(2)) { data = data.slice(); data[r.int(data.length)] = r.int(256); } else data = data.slice(0, r.int(data.length));
+      name += "~";
+    }
+    const failing = !quiet && r.int(4) === 0, at = r.int(5), late = r.int(2) === 1, writes: string[][] = [[], []];
+    if (failing && kind === "faults") name += late ? `!late${at}` : `!${at}`;
+    if (failing && kind === "reads") name += "!read";
+    log.push(name);
+    const got = instances.map((instance, i) => {
+      const e = engines[i]!;
+      let k = 0;
+      e.fault = (op, key) => {
+        if (op === 0 || op === 3) {
+          writes[i]!.push(`${op}${key}`);
+          // A manifest save that lands and reports a failure: `keptFiles`.
+          if (failing && kind === "faults" && k++ === at) return late && key !== "@manifest" ? "late" : "refuse";
+        } else if (failing && kind === "reads" && op !== 4 && !key.startsWith("@")) return "refuse";
+        return undefined;
+      };
+      if (kind === "crash" && !quiet) e.afterWrite = () => images[i]!.push(new Map(e.objects));
+      try { return instance.step(code, data); } finally { delete e.fault; delete e.afterWrite; }
+    });
+    // Blood refuses some damaged segments that Rust reads: those that contradict themselves.
+    if (name.startsWith("import~") && got[0] instanceof Uint8Array && got[1] === -1) { count("wide:stricter"); return null; }
+    // Blood's jobs read blocks again that Rust finds in its cache.
+    // A timed step tells in its answer that it failed.
+    const failedStep = name === "timed!read" && got.every((x) => x instanceof Uint8Array) && (got[0] as Uint8Array)[0] === 1 && (got[1] as Uint8Array)[0] === 0;
+    if (failedStep || name.endsWith("!read") && got[1] === -2 && (got[0] !== -2 || writes[0]!.length > writes[1]!.length)) { count("wide:uncached"); return null; }
+    same(unlike("answer"), got[0], got[1]);
+    // After a failed read the counters in the names of files can differ: the engines had come as far, but not by the same reads.
+    const names = writes.map((w) => (kind === "reads" ? JSON.stringify(w).replace(/-\d{6}-/g, "-") : JSON.stringify(w)));
+    same(unlike("writes"), names[0], names[1]);
+    count(`wide:${name.replace(/[~!].*/, "")}${name.includes("!") ? "!" : name.includes("~") ? "~" : ""}${typeof got[0] === "number" ? `:${got[0] === -2 ? "store" : "error"}` : ""}`);
+    return got[0]!;
+  }
+  function state(what: string) {
+    const s = instances.map((x) => x.step(0));
+    same(unlike(`state ${what}`), s[0], s[1]);
+    if (s[0] instanceof Uint8Array) head = Math.min(1e9, Number(new DataView(s[0].buffer).getBigUint64(0, true)));
+  }
+  const load = (e: Engine, image: Map<string, Uint8Array>) => { e.objects.clear(); for (const [k, v] of image) e.objects.set(k, v); };
+  const key = () => new W().str(r.int(5) ? "m" : "p").str(r.pick(ids));
+  const view = () => new W().u8(r.int(3)).str("d");
+  const budget = () => new W().u64(r.pick([0, 1, 2, 7, 50, 150, 100000]));
+  /** Close and open again: as it is, or only what a host that keeps no log stores, or damaged. */
+  function reopen() {
+    let name = "reopen", id = transformer;
+    if (r.int(4) === 0) {
+      const stored = instances.map((x) => x.step(24) as Uint8Array);
+      engines.forEach((e, i) => { e.objects.set("@manifest", stored[i]!); e.objects.delete("@wal"); });
+      name = "stored";
+    }
+    for (const x of instances) x.drop();
+    instances = [];
+    if (kind === "damage" && r.int(2)) {
+      const at = r.pick([...rust.objects.keys()]);
+      if (at) {
+        const file = /^(seg|imp|index)/.test(at), whole = rust.objects.get(at)!;
+        let bad = file && !transformer ? reseal(whole, r) : whole.slice();
+        if (!file || transformer) { if (r.int(2)) bad[r.int(bad.length)] = r.int(256); else bad = bad.slice(0, r.int(bad.length)); }
+        const image = new Map(rust.objects).set(at, bad);
+        for (const e of engines) load(e, image);
+        name += `~${at.replace(/[-0-9].*/, "")}`;
+      }
+    } else if (transformer && r.int(8) === 0) { id = r.pick([0, 6]); name += "~key"; }
+    log.push(name);
+    const next = engines.map((e) => e.instance(opened(id)));
+    count(`wide:${name}${next[0] ? "" : ":error"}`);
+    // The same stricter reading of damaged files.
+    if (name.includes("~") && next[0] && !next[1]) { count("wide:stricter"); next[0].drop(); return false; }
+    same(unlike("open"), !!next[0], !!next[1]);
+    if (!next[0]) return false;
+    instances = next as typeof instances;
+    return true;
+  }
+  /** Open what one of the last call's writes left, and perhaps go on from there. */
+  function crash() {
+    same(unlike("write count"), images[0]!.length, images[1]!.length);
+    const at = r.int(images[0]!.length), now = engines.map((e) => new Map(e.objects));
+    const next = engines.map((e, i) => { load(e, images[i]![at]!); return e.instance(opened(transformer)); });
+    same(unlike(`crash after write ${at + 1}`), next[0]?.step(0) ?? -1, next[1]?.step(0) ?? -1);
+    count(`wide:crash${next[0] ? "" : ":error"}`);
+    if (next[0] && r.int(4) === 0) {
+      for (const x of instances) x.drop();
+      instances = next as typeof instances;
+      log.push(`crashed${at + 1}`);
+    } else {
+      for (const x of next) x?.drop();
+      engines.forEach((e, i) => load(e, now[i]!));
+    }
+  }
+  function step() {
+    const id = r.pick(ids), event = () => mutation(r, r.pick(ids), ids);
+    switch (r.int(32)) {
+      case 0: case 1: pending.push(`e${n}`); return run("local", 1, new W().str(`e${n}`).str(JSON.stringify(mutation(r, id, ids))));
+      case 2: case 3: case 4: case 5: { // gaps, repeats, disorder, and a head above or below the events
+        const events = Array.from({ length: r.int(5) }, (_, i) => ({ seq: Math.max(0, head + 1 + i + r.pick([0, 0, 0, 1, 5, -1, -3])), clientEventId: r.pick([...pending.slice(-3), null, "zz"]), op: event(),
+          partitionId: r.pick([undefined, "a"]), syncGroups: r.pick([undefined, ["g"], ["q"]]), coalescedClientEventIds: r.pick([undefined, pending.slice(-2)]) }));
+        if (r.int(4) === 0) events.reverse();
+        return run("server", 2, json({ events, headSeq: Math.max(0, head + events.length + r.pick([0, 0, 0, 3, -2])), rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no" })) }));
+      }
+      case 6: case 7: return run("hydrate", 3, new W().bytes(rows()).u64(Math.max(0, head + r.pick([0, 1, -1]))));
+      case 8: return run("hydrateAsIs", 69, new W().bytes(rows()));
+      case 9: case 10: return run("commit", 4, new W().str(`c${n}`).str(JSON.stringify(mutation(r, id, ids))));
+      case 11: case 12: return run("flush", 11);
+      case 13: return run("evict", 13, key());
+      case 14: return run("compact", 15, new W().u64(r.int(head + 2)));
+      case 15: return run("checkpoint", 12);
+      case 16: { const job = r.int(4), w = new W().u8(job); if (job === 2) w.u64(r.int(head + 2)); if (job === 3) w.u8(r.int(2)); return run(`start${job}`, 16, w); }
+      case 17: { const w = new W(); if (r.int(2)) w.u8(1).str("g"); else w.u8(0); const k = 1 + r.int(4); w.u32(k); for (let i = 0; i < k; i++) w.raw(key().done()); return run("startEvict", 66, w); }
+      case 18: case 19: return run("step", 17, budget());
+      case 20: return run("timed", 67, new W().u64(1 + r.int(6)));
+      case 21: case 22: return run("rowsOnly", 60, new W().u8(r.int(2)));
+      case 23: return run("scope", 62, new W().str("title").str("scope").bytes(frame(Array.from({ length: r.int(3) }, () => titled(1 + r.int(head + 3), r.pick(ids), "scope")))));
+      case 24: {
+        const damaged = kind === "damage" && r.int(2) === 1, segment = rust.build(rows(), 512);
+        return run(damaged ? "import~" : "import", 23, new W().bytes(damaged ? reseal(segment, r) : segment).str(`imp-${n}`), true);
+      }
+      case 25: return run(...r.pick<[string, number, W?]>([["abandon", 18], ["finish", 19], ["reclaim", 21, new W().u32(r.pick(kind === "wide" ? [0, 10000000] : [0, 1, 100, 100000])) /* what one unit frees of a layer differs */], ["defer", 20, new W().u8(r.int(2))]]));
+      case 26: return r.int(3) ? run("purge", 22, new W().str("g")) : run("reset", 14);
+      case 27: return run(...r.pick<[string, number, W]>([["replica", 9, new W().u8(r.int(2))], ["unlogged", 61, new W().u8(Number(r.int(4) === 0))]]));
+      case 28: return run(...r.pick<[string, number, W]>([["fork", 5, new W().str("d").u8(r.int(2))], ["draft", 6, new W().str("d").str(`d${n}`).str(JSON.stringify(event()))], ["promote", 7, new W().str("d")]]));
+      case 29:
+        run("tailRows", 63, view(), true);
+        run("opKeys", 64, view().str(JSON.stringify(event())), true);
+        run("overBase", 65, view().raw(key().done()).raw(row(r)), true);
+        run("due", 68, new W(), true);
+        return run("garbage", 72, new W(), true);
+      case 30: // Rust finishes a running compaction with its own mergers, Blood with those of the engine.
+        run("finish", 19, new W(), true);
+        return run("compactHost", 73, r.int(2) ? new W().u64(r.int(head + 2)).u8(0) : new W().u64(0).u8(1).str(JSON.stringify(migrations(r))));
+      default: return reopen() ? 0 : null;
+    }
+  }
+  for (const steps = 14 + r.int(26); n < steps; n++) {
+    images[0] = []; images[1] = [];
+    if (step() === null) break;
+    state("");
+    if (images[0].length) { crash(); state("crash"); }
+    if (n % 6 === 5 && kind !== "damage" && kind !== "reads" && kind !== "faults") run("check", 28, new W(), true);
+  }
+  for (const x of instances) x.drop();
+}
+
+/** A flush stopped at any row while the frozen layer is rebuilt: ascending ids split its chunks
+ * where a rebuild does not, descending ones the other way round. */
+function flushCursor(engines: [Engine, Engine], count: Count, seed: number) {
+  const r = rng(seed), many = 65 + r.int(200), at = 1 + r.int(many), down = r.int(3) > 0;
+  const ids = Array.from({ length: many }, (_, i) => `k${String(down ? many - i : i).padStart(4, "0")}`);
+  const states = engines.map((e) => {
+    e.objects.clear();
+    const first = e.instance()!;
+    for (const id of ids) first.step(3, new W().bytes(frame([titled(1, id, "t")])).u64(1).done());
+    first.step(16, new W().u8(0).done());
+    first.step(17, new W().u64(at).done());
+    first.step(60, new W().u8(1).done());
+    first.step(19);
+    first.drop();
+    const again = e.instance()!, state = again.step(0);
+    again.drop();
+    return state;
+  });
+  same(`flush cursor ${seed}: ${many} rows ${down ? "down" : "up"}, stop after ${at}`, states[0], states[1]);
+  count("flushCursor");
+}
+
+/** Files of a manifest that was saved although the save reported a failure: Blood keeps them.
+ * Rust deletes them, and refuses to open the store. */
+function lateSaves([, e]: [Engine, Engine], count: Count) {
+  const hydrate = (seq: number, ...ids: string[]) => new W().bytes(frame(ids.map((id) => titled(seq, id, `t${seq}`)))).u64(seq).done();
+  const jobs: [string, number, W][] = [["flush", 11, new W()], ["checkpoint", 12, new W()], ["evict", 13, new W().str("m").str("a")],
+    ["compact", 15, new W().u64(0)], ["merge", 16, new W().u8(3).u8(1)]];
+  for (const [name, code, input] of jobs) for (const failed of [1, 2]) {
+    e.objects.clear();
+    let x = e.instance()!, saves = 0;
+    for (const seq of [1, 2]) { x.step(3, hydrate(seq, "a", "b", `c${seq}`)); if (seq === 1 || code > 12) x.step(11); }
+    e.fault = (op, key) => (op === 0 && key === "@manifest" && ++saves === failed ? "late" : undefined);
+    const answer = x.step(code, input.done()), end = code === 16 ? x.step(19) : answer;
+    delete e.fault;
+    const rows = rowsOf(x);
+    x.drop();
+    if (saves < failed) continue;
+    if (typeof end !== "number") throw Error(`${name}: the failed save ${failed} was not reported`);
+    const again = e.instance();
+    if (!again) throw Error(`${name}: refused to open after save ${failed} landed and failed`);
+    x = again;
+    // The eviction took effect in the store, which the engine could not know.
+    if (name !== "evict") same(`${name}: rows after save ${failed}`, rows, rowsOf(x));
+    x.drop();
+    count(`late:${name}`);
+  }
+}
+
+/** A reset that stops part way leaves a stored manifest newer than the engine's. A flush whose save is
+ * then refused still deletes the files it wrote. */
+function refusedSave(engines: [Engine, Engine], count: Count) {
+  const rows = (seq: number) => new W().bytes(frame([titled(seq, "a", `t${seq}`)])).u64(seq).done();
+  for (const landed of [1, 2]) {
+    const left = engines.map((e) => {
+      e.objects.clear();
+      const x = e.instance()!;
+      x.step(3, rows(1)); x.step(11); x.step(3, rows(2));
+      let saves = 0;
+      e.fault = (op, key) => (op === 0 && key.startsWith("@") && ++saves > landed ? "refuse" : undefined);
+      if (typeof x.step(14) !== "number") throw Error(`${e.name}: a reset without its write ${landed + 1} succeeded`);
+      delete e.fault;
+      const before = [...e.objects.keys()].sort().join();
+      e.fault = (op, key) => (op === 0 && key === "@manifest" ? "refuse" : undefined);
+      if (typeof x.step(11) !== "number") throw Error(`${e.name}: a flush without its save succeeded`);
+      delete e.fault;
+      const after = [...e.objects.keys()].sort().join();
+      if (after !== before) throw Error(`${e.name}: a refused flush after ${landed} writes of a reset left files: ${after}, before ${before}`);
+      x.drop();
+      return after;
+    });
+    same("files after a refused flush", left[0], left[1]);
+  }
+  count("refusedSave");
+}
+
+/** An import under an id that is taken, which Blood refuses, or that waits for its release. */
+function reusedImport([rust, e]: [Engine, Engine], count: Count) {
+  e.objects.clear();
+  let x = e.instance()!;
+  const segment = (seq: number, ...ids: string[]) => new W().bytes(rust.build(frame(ids.map((id) => titled(seq, id, `t${seq}`))), 512)).str("x").done();
+  x.step(20, new W().u8(1).done());
+  x.step(23, segment(1, "a", "b"));
+  const rows = rowsOf(x); // its blocks are in the cache now
+  if (x.step(23, segment(2, "c")) !== -1) throw Error("an import took the id of a live segment");
+  same("rows after a refused import", rows, rowsOf(x));
+  x.step(27, new W().u32(2).str("m").str("a").str("m").str("b").done());
+  if (typeof x.step(23, segment(3, "a", "c")) === "number") throw Error("an import after an eviction was refused");
+  const imported = rowsOf(x);
+  while ((x.step(21, new W().u32(1000000).done()) as Uint8Array)[0] !== 1);
+  same("rows after the release", imported, rowsOf(x));
+  x.drop();
+  x = e.instance()!;
+  same("rows of a reused id after a reopen", imported, rowsOf(x));
+  x.drop();
+  count("reusedImport");
+}
+
+/** The confirmed rows in the state of an engine without pending writes. */
+function rowsOf(x: NonNullable<ReturnType<Engine["instance"]>>) {
+  const s = x.step(0) as Uint8Array, d = new DataView(s.buffer, s.byteOffset);
+  const at = 17 + d.getUint32(13, true) + 1; // after the phase of a job, and whether a layer is frozen
+  if (d.getUint32(at, true)) throw Error("pending writes");
+  return s.slice(at + 4);
+}
+
+/** Reads of the store by calls whose footers and blocks the engine holds. */
+function cachedReads(engines: [Engine, Engine], count: Count) {
+  const calls: [string, number, W][] = [
+    ["evict", 13, new W().str("m").str("zz")], ["fork", 5, new W().str("d").u8(0)],
+    ["local", 1, new W().str("w").str(JSON.stringify({ model: "m", id: "a1", op: "patch", fields: { title: { t: "String", v: "y" } } }))],
+    ["draft", 6, new W().str("d").str("v").str(JSON.stringify({ model: "m", id: "a2", op: "patch", fields: { title: { t: "String", v: "y" } } }))],
+    ["reject", 2, json({ events: [], headSeq: 2, rejected: [{ clientEventId: "w", reason: "no" }] })],
+    ["promote", 7, new W().str("d")], ["compact", 16, new W().u8(2).u64(0)],
+  ];
+  const reads = engines.map((e) => {
+    e.objects.clear();
+    const x = e.instance()!;
+    for (let i = 1; i < 3; i++) { x.step(3, new W().bytes(frame([titled(i, `a${i}`, "x")])).u64(i).done()); x.step(11); }
+    const counted = calls.map(([name, code, data]) => {
+      let n = 0;
+      e.fault = (op) => { if (op === 1) n++; return undefined; };
+      if (typeof x.step(code, data.done()) === "number") throw Error(`${name} failed`);
+      delete e.fault;
+      return `${name} ${n}`;
+    });
+    x.drop();
+    return counted.join();
+  });
+  same("reads of what is cached", reads[0], reads[1]);
+  count("cachedReads");
+}
+
+/** Footers that the engine keeps after their files are gone. */
+function keptFooters([, e]: [Engine, Engine], count: Count) {
+  e.objects.clear();
+  const x = e.instance()!;
+  for (let i = 1; i <= 60; i++) { x.step(3, new W().bytes(frame([titled(i, `a${i}`, "x")])).u64(i).done()); x.step(11); if (i % 10 === 0) { x.step(15, new W().u64(0).done()); x.step(21, new W().u32(1000000).done()); } }
+  const kept = new DataView((x.step(80) as Uint8Array).buffer);
+  x.drop();
+  const [held, live] = [0, 8].map((at) => Number(kept.getBigUint64(at, true))) as [number, number];
+  if (held > 2 * live + 16) throw Error(`the engine keeps ${held} footers for ${live} files`);
+  count("keptFooters");
+}

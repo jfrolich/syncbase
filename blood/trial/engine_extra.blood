@@ -1,0 +1,101 @@
+namespace syncbase.trial
+
+// A host merger, for a codec that is not built in: the inputs one after another, and their
+// number. It refuses an input that starts with 255.
+layer JoinedText: syncbase.core.CrdtHost {
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, syncbase.core.Error> {
+        let out: Vec<u8> = []
+        for x in inputs {
+            if !x.is_empty() && x[0] == 255 { return .Err(.Corrupt) }
+            out.append_copy(x)
+        }
+        out.push((inputs.len() & 255).to_u8())
+        .Ok(move out)
+    }
+}
+
+priv fn view_name(mut r: syncbase.core.Input) -> syncbase.core.LiveView fails { syncbase.core.Error } {
+    let n = r.byte()?
+    let name = r.text()?
+    match n { 0 => .Optimistic, 1 => .Confirmed, _ => .Overlay(move name) }
+}
+priv fn due_name(e: syncbase.core.SyncbaseEngine) -> str {
+    match e.due_job() {
+        .None => "", .Some(j) => match j { .Flush => "flush", .Checkpoint => "checkpoint", .Compact(_) => "compact", .IndexMerge(_) => "merge", .Evict(_,_) => "evict" }
+    }
+}
+
+// Calls that hosts make less often, for histories with faults, crashes and damage.
+priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CommandHost }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    match code {
+        60 => h.engine.set_rows_only(r.flag()?)?
+        61 => h.engine.set_unlogged(r.flag()?)
+        62 => {
+            let field = r.text()?
+            let id = r.text()?
+            write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.replace_scope_confirmed([("m",move field)],id,r.blob()?)? },mut w)
+        }
+        63 => w.push_bytes(syncbase.core.encode_rows(h.engine.tail_rows(view_name(mut r)?,mut h.caches)?))
+        64 => {
+            let v = view_name(mut r)?
+            let op = engine_op(mut r)?
+            if h.engine.op_row_keys(op,v,mut h.caches) is .Some(keys) {
+                w.push_byte(1)
+                for k in keys.to_vec_cloned() { k.encode(mut w) }
+            } else { w.push_byte(0) }
+        }
+        65 => {
+            let v = view_name(mut r)?
+            let k = r.key()?
+            let b = r.row()?
+            if h.engine.row_over_base(k,b,v,mut h.caches)? is .Some(x) { w.push_byte(1); x.encode(mut w) } else { w.push_byte(0) }
+        }
+        66 => {
+            let allowed: Option<Vec<str>> = if r.flag()? { .Some([r.text()?]) } else { .None }
+            let keys: Vec<syncbase.core.RowKey> = []
+            for _ in 0..r.count(2)? { keys.push(r.key()?) }
+            w.push_byte(if h.engine.start_job(.Evict(move keys,move allowed))? { 1 } else { 0 })
+        }
+        67 => {
+            let budget = syncbase.core.StepBudget.timed(r.long()?)
+            let calls = std.hot.box_new<u64>(0)
+            defer std.hot.box_drop<u64>(calls)
+            provide { TrialClock(calls), syncbase.core.CrdtHost.None } {
+                let step: Option<syncbase.core.JobStep> = try h.engine.step_job(mut budget)
+                w.push_byte(if step.is_some() { 1 } else { 0 })
+                if move step is .Some(s) && move s is .Done(d) { write_affected(d.affected,mut w) }
+            }
+            syncbase.core.write_blob(mut w,h.engine.job_phase() ?? "")
+            let total = std.hot.box_take<u64>(calls)
+            std.hot.box_put(calls,total)
+            w.push_u64_le(total)
+        }
+        68 => syncbase.core.write_blob(mut w,due_name(h.engine))
+        69 => write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_rows_frame(r.blob()?,.None)? },mut w)
+        72 => for k in h.engine.objects_pending_release() { syncbase.core.write_blob(mut w,k) }
+        73 => {
+            let watermark = r.long()?
+            h.engine.crdts.register("joined_text",3)
+            let meta: Option<syncbase.core.SegmentMeta> = .None
+            provide { JoinedText } { try {
+                if r.flag()? {
+                    let ir = syncbase.core.SchemaIR.from_json(r.blob()?)?
+                    let schema = h.engine.schema.clone()
+                    meta = h.engine.compact_all_with_migrations(move schema,ir.schema_version,move ir.migrations,watermark)?
+                } else { meta = h.engine.compact_all(watermark)? }
+            } catch { err => { h.engine.crdts = syncbase.core.CrdtRegistry.new(); fail err } } }
+            h.engine.crdts = syncbase.core.CrdtRegistry.new()
+            w.push_byte(if meta.is_some() { 1 } else { 0 })
+        }
+        // Blood only: how many footers the engine keeps, and how many files it has.
+        80 => {
+            let files: u64 = h.engine.manifest.segments.len()
+            for run in h.engine.manifest.index.runs { files += run.files.len() }
+            w.push_u64_le(h.engine.caches.footers.len())
+            w.push_u64_le(files)
+        }
+        _ => fail syncbase.core.Error.Corrupt
+    }
+}

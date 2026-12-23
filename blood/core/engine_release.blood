@@ -11,6 +11,24 @@ pub fn SyncbaseEngine.objects_pending_release(e: SyncbaseEngine) -> Vec<str> {
     out
 }
 
+/// Release a segment that waits for it now, since a new one takes its id: a later release would
+/// delete the new object, and reads would find the old blocks.
+priv fn release_id(mut e: SyncbaseEngine, id: str) needs { ObjectStore } {
+    let waits = false
+    for g in move std.mem.take(mut e.garbage) {
+        match move g {
+            .Segments(ids) => {
+                if ids.contains(id) { waits = true }
+                ids.retain { x => x != id }
+                if !ids.is_empty() { e.garbage.push(.Segments(move ids)) }
+            }
+            other => e.garbage.push(move other)
+        }
+    }
+    if waits { delete_objects([id.clone()]) }
+    let _ = e.caches.forget_segment(id)
+}
+
 pub fn SyncbaseEngine.reclaim_step(mut e: SyncbaseEngine, max: u64) -> bool needs { ObjectStore } fails { Error } {
     let left = max
     while left > 0 {

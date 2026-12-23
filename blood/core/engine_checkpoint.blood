@@ -79,8 +79,7 @@ priv fn step_checkpoint(mut e: SyncbaseEngine, mut j: CheckpointJob, mut budget:
     let old = take_replay_prefix(mut next,j.records)
     let record = ReplayRecord { seq: j.head, kind: .Checkpoint, object: j.object.clone(), count: j.count.to_u64() }
     next.replay.insert(0,move record) catch { _ => fail Error.Corrupt }
-    WalStore.save_manifest(next)?
-    j.written.clear()
+    save_files(next,mut j.written)?
     e.manifest = move next
     e.replay_logged = e.replay_logged.saturating_sub(j.logged)+j.count.to_u64()
     delete_objects(old)

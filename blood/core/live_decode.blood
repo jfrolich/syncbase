@@ -6,7 +6,7 @@ pub fn SubscribeRequest.from_json(data: [u8]) -> SubscribeRequest fails { Error 
         "get" => .Get, "rows" => .Rows, "ids" => .Ids, "count" => .Count, "aggregate" => .Aggregate, _ => fail .Corrupt
     }
     let req = SubscribeRequest { sub_id: j.member("subId")?.word()?, mode,
-        spec: QuerySpec.from_json(j.member("spec")?.encode())?, overlay: optional_string(j.member("overlay")?)? }
+        spec: QuerySpec.of(j.member("spec")?)?, overlay: optional_string(j.member("overlay")?)? }
     if !(j.member("confirmed")? is .Missing) { req.confirmed = j.boolean("confirmed")? }
     if !(j.member("ids")? is .Missing) { req.ids = j.member("ids")?.strings()? }
     let f = j.member("syncFilter")?

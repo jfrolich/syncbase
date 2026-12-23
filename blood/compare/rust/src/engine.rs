@@ -13,7 +13,7 @@ use syncbase_core::{
 
 // Keep durable state in the caller. A snapshot taken by host_object after a
 // successful put/delete can be handed to either implementation on reopen.
-struct HostLog;
+pub struct HostLog;
 fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
@@ -65,7 +65,7 @@ impl WalStore for HostLog {
         JsObjects.put("@manifest", encode(m))
     }
 }
-type Engine = SyncbaseEngine<JsObjects, HostLog>;
+pub type Engine = SyncbaseEngine<JsObjects, HostLog>;
 fn schema() -> SchemaDescriptor {
     let mut s = SchemaDescriptor::new();
     s.add_model(ModelSchema {
@@ -86,15 +86,25 @@ fn schema() -> SchemaDescriptor {
 }
 #[no_mangle]
 pub unsafe extern "C" fn sb_engine_open(p: *const u8, n: usize) -> u64 {
-    let schema = if n == 0 {
+    let raw = slice(p, n);
+    let (raw, transformer) = match raw {
+        [0xff, 0xff, 0xff, 0xfe, id, _, _, _, rest @ ..] => (rest, u32::from(*id)),
+        _ => (raw, 0),
+    };
+    let schema = if raw.is_empty() {
         schema()
     } else {
-        let Ok(s) = crate::history::read_schema(&mut BinReader::new(slice(p, n))) else {
+        let Ok(s) = crate::history::read_schema(&mut BinReader::new(raw)) else {
             return 0;
         };
         s
     };
-    let Ok(mut e) = SyncbaseEngine::open(schema, JsObjects, HostLog) else {
+    let Ok(mut e) = SyncbaseEngine::open_with_block_transformer(
+        schema,
+        JsObjects,
+        HostLog,
+        crate::index::transformer(transformer),
+    ) else {
         return 0;
     };
     e.register_command("append", Append);
@@ -113,7 +123,7 @@ fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
         w.write_bytes(&encode(&p.op));
     }
 }
-fn affected(w: &mut BinWriter, rows: Vec<AffectedRow>) {
+pub fn affected(w: &mut BinWriter, rows: Vec<AffectedRow>) {
     w.write_u32(rows.len() as u32);
     for a in rows {
         a.key.encode(w);
@@ -146,6 +156,9 @@ fn operation(
     r: &mut BinReader<'_>,
     w: &mut BinWriter,
 ) -> Result<()> {
+    if code >= 60 {
+        return crate::extra::operation(e, code, r, w);
+    }
     if code >= 30 {
         return live_operation(e, l, code, r, w);
     }
@@ -219,11 +232,12 @@ fn operation(
             e.import_segment(r.read_bytes()?, r.read_str()?, 0)?;
         }
         24 => w.write_raw(&encode(&e.stored_manifest())),
-        28 => match syncbase_core::index::check::check_index(
+        28 => match syncbase_core::index::check::check_index_with(
             e.objects(),
             e.manifest(),
             e.schema(),
             true,
+            e.block_transformer(),
         ) {
             Ok(report) => w.write_raw(&encode(&report)),
             Err(message) => w.write_u8(crate::history::rule(&message)),
@@ -276,6 +290,8 @@ pub unsafe extern "C" fn sb_engine_step(
         &mut w,
     ) {
         Ok(()) => write(w.as_slice(), out, cap),
+        // The store failed: the call may succeed later.
+        Err(Error::Storage(_) | Error::NotFound(_)) => -2,
         Err(_) => -1,
     }
 }

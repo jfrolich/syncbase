@@ -22,7 +22,7 @@ pub fn SyncbaseEngine.export_confirmed_rows(e: SyncbaseEngine, include_tombstone
     let all = std.BTreeMap.new<RowKey,RowState>()
     let cache = BlockCache.new(0)
     for meta in e.manifest.segments {
-        let s = StoredSegment.open(meta.id,e.transformer,mut cache)?
+        let s = StoredSegment.open_kept(meta.id,e.transformer,e.caches.footers,mut cache)?
         let cursor = StoredCursor {}
         while cursor.fill(s,mut cache)? {
             let key = cursor.key()?

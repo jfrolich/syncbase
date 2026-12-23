@@ -1,0 +1,147 @@
+namespace syncbase.trial
+
+// Random programs over the epoch log. The nth call of a step to the store fails: kind 0 before
+// it does anything, 1 after a write landed, 2 as a conflict, 3 as if the object were gone.
+priv struct FaultyObjects { inner: syncbase.core.MemoryObjects, n: u32 = 0, kind: u32 = 0 }
+priv fn FaultyObjects.hit(mut f: FaultyObjects, read: bool) -> bool fails { syncbase.core.ObjectError } {
+    if f.n == 0 { return false }
+    f.n -= 1
+    if f.n > 0 { return false }
+    if f.kind == 0 || (f.kind == 1 && read) { fail .Storage }
+    if f.kind == 1 { return true }
+    if f.kind == 2 { fail .Conflict }
+    fail .NotFound
+}
+layer FaultyStore(h: u64): syncbase.core.ObjectStore {
+    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        let late = f.hit(false)?
+        let _ = f.inner.put(key,data)
+        if late { fail .Storage }
+    }
+    fn get(key: str) -> Vec<u8> fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        let _ = f.hit(true)?
+        f.inner.get(key)?
+    }
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        f.inner.get_range(key,offset,len)?
+    }
+    fn size(key: str) -> u64 fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        f.inner.size(key)?
+    }
+    fn delete(key: str) fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        let late = f.hit(false)?
+        f.inner.delete(key)
+        if late { fail .Storage }
+    }
+    fn list(prefix: str) -> Vec<str> fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        [e.key.clone() for e in f.inner.list_after(prefix,.None,.None)]
+    }
+    fn put_if(key: str, data: [u8], cond: syncbase.core.PutCondition) -> str fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        let late = f.hit(false)?
+        let tag = f.inner.put_if(key,data,cond)?
+        if late { fail .Storage }
+        tag
+    }
+    fn get_if_modified(key: str, if_none_match: Option<str>) -> syncbase.core.ConditionalRead fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        let _ = f.hit(true)?
+        f.inner.get_if_modified(key,if_none_match)
+    }
+    fn list_after(prefix: str, start_after: Option<str>, limit: Option<u64>) -> Vec<syncbase.core.ObjectEntry> fails { syncbase.core.ObjectError } {
+        let f = std.hot.box_take<FaultyObjects>(h)
+        defer std.hot.box_put(h, move f)
+        let _ = f.hit(true)?
+        f.inner.list_after(prefix,start_after,limit)
+    }
+}
+priv struct HeldRecords { owners: Vec<syncbase.core.Versioned<syncbase.core.OwnershipRecord>> = [], leases: Vec<syncbase.core.Versioned<syncbase.core.NodeLease>> = [] }
+priv fn arm_fault(h: u64, n: u32, kind: u32) {
+    let f = std.hot.box_take<FaultyObjects>(h)
+    f.n = n
+    f.kind = kind
+    std.hot.box_put(h, move f)
+}
+priv fn epoch_step(h: u64, mut r: syncbase.core.Input, mut w: std.bytes.Bytes, mut held: HeldRecords) needs { syncbase.core.ObjectStore } fails { syncbase.core.ObjectError, syncbase.core.Error, syncbase.core.EpochError } {
+    let wal = syncbase.core.ObjectEpochWalStore { prefix: "ws" }
+    let key = syncbase.core.manifest_key("ws")
+    let op = r.byte()?
+    let a = r.long()?
+    let b = r.long()?
+    let c = r.long()?
+    let data = r.blob()?.to_vec()
+    let n = r.word()?
+    let kind = r.word()?
+    arm_fault(h,n,kind)
+    match op {
+        0 => wal.append(a,b,syncbase.core.EpochWalBatch.from_json(data)?)?
+        1 => {
+            let t = wal.takeover_fencing(key,a,b,c)?
+            w.push_u64_le(t.head_seq); w.push_u64_le(t.next_batch_num)
+            for e in t.events { w.push_u64_le(e.seq) }
+            w.push_u64_le(t.manifest.value.epoch); w.push_u64_le(t.manifest.value.flushed_seq)
+        }
+        2 => wal.trim(a,b)?
+        3 => wal.trim_through_batch(a,b)?
+        4 => wal.purge_sealed_epochs(a)?
+        5 => if syncbase.core.read_manifest(key)? is .Some(m) {
+            let v = m.value.clone()
+            v.flushed_seq = b
+            if a > 0 { v.epoch = a }
+            let _ = syncbase.core.swap_manifest(key,m.etag,v)?
+        }
+        6 => syncbase.core.ObjectStore.put(r.text()?,data)?
+        7 => syncbase.core.ObjectStore.delete(syncbase.core.utf8(data)?)?
+        8 => for x in wal.seal_and_recover_epoch(a,b)? { w.push_u64_le(x.batch_num) }
+        9 => { let l = syncbase.core.acquire_lease(syncbase.core.utf8(data)?,"u",a,b)?; w.push_u64_le(l.value.expires_at_ms); held.leases.push(move l) }
+        10 => {
+            let me = syncbase.core.NodeLease { node_id: syncbase.core.utf8(data)?.clone(), owner_url: "u", expires_at_ms: 0 }
+            let o = if b == 0 { syncbase.core.acquire_ownership("ws",me,a)? } else { syncbase.core.takeover_ownership("ws",me)? }
+            w.push_u64_le(o.value.epoch); held.owners.push(move o)
+        }
+        11 => if a < held.owners.len() { syncbase.core.release_ownership("ws",held.owners[a])? }
+        12 => if a < held.leases.len() { let x = syncbase.core.renew_lease(held.leases[a],b,c)?; held.leases.push(move x) }
+        _ => if a < held.leases.len() { syncbase.core.release_lease(held.leases[a])? }
+    }
+}
+priv fn epoch_random(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let h = std.hot.box_new<FaultyObjects>(FaultyObjects { inner: syncbase.core.MemoryObjects.new() })
+    defer std.hot.box_drop<FaultyObjects>(h)
+    let held = HeldRecords {}
+    provide { FaultyStore(h) } {
+        for _ in 0..r.word()? {
+            let body = syncbase.core.Input.new(r.blob()?)
+            let out = std.bytes.Bytes.new()
+            let code: u8 = 0
+            try { epoch_step(h,mut body,mut out,mut held)? } catch {
+                syncbase.core.EpochError.Fenced(_) => code = 1
+                syncbase.core.ObjectError.Conflict => code = 2
+                syncbase.core.ObjectError.NotFound => code = 3
+                syncbase.core.EpochError.Invalid | syncbase.core.ObjectError.Range | syncbase.core.ObjectError.Storage => code = 4
+                syncbase.core.Error.Corrupt | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Checksum => code = 4
+            }
+            w.push_byte(code)
+            if code == 0 { w.push_bytes(out) }
+            arm_fault(h,0,0)
+            let keys = syncbase.core.ObjectStore.list("") catch { _ => fail .Corrupt }
+            for k in keys {
+                syncbase.core.write_blob(mut w,k)
+                syncbase.core.write_blob(mut w,syncbase.core.ObjectStore.get(k) catch { _ => fail .Corrupt })
+            }
+        }
+    }
+}

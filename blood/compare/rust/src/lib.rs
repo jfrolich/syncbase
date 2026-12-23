@@ -2,6 +2,8 @@
 //! are, a confirmed memtable, point reads and model scans through `ReadView`.
 
 mod engine;
+mod epoch;
+mod extra;
 mod history;
 mod index;
 mod query;

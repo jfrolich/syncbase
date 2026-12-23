@@ -58,6 +58,8 @@ class Engine {
   // A write callback can refuse a write or save a crash image after it lands.
   beforeWrite?: (key: string) => boolean;
   afterWrite?: (key: string) => void;
+  /** Fails a call to the store: before it does anything, or after its write landed. */
+  fault?: (op: number, key: string) => "refuse" | "late" | undefined;
   private vanishing = "";
   /**
    * The host's object store: 0 put, 1 read a range, 2 size, 3 delete, 4 list, 5 delete `key` after the
@@ -71,12 +73,14 @@ class Engine {
     const answer = (x: Uint8Array) => { if (x.length <= n[8]!) at(7).set(x); return BigInt(x.length); };
     if (op === 5) { this.vanishing = key; return 0n; }
     if (key.includes("!")) return -3n;
+    const fault = this.fault?.(op, key);
+    if (fault === "refuse") return -3n;
     if (op === 0 || op === 3) {
       if (this.beforeWrite?.(key) === false) return -3n;
       if (op === 0) this.objects.set(key, at(5).slice());
       else this.objects.delete(key);
       this.afterWrite?.(key);
-      return 0n;
+      return fault ? -3n : 0n;
     }
     if (op === 4) {
       const keys = [...this.objects.keys()].filter((k) => k.startsWith(key)), w = new W().u32(keys.length);

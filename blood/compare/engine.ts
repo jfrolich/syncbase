@@ -1,5 +1,8 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 */
 import { arg, Engine, frame as rowsFrame, keyed, rng, type Rng, row, same, W } from "./shared";
+import { cachedReads, flushCursor, histories, keptFooters, lateSaves, refusedSave, reusedImport } from "./histories";
+import { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
+import { misshapen } from "./programs";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
 import type { RowState } from "../../packages/client/src/types";
@@ -11,7 +14,7 @@ function count(name: string, n = 1) { counts[name] = (counts[name] ?? 0) + n; }
 function check(seed: number, kind: string, op: number, bytes: Uint8Array) {
   const a = rust.engine(op, bytes), b = blood.engine(op, bytes);
   same(`seed ${seed} ${kind}`, a, b);
-  if (typeof a === "number" && kind !== "truncated") throw Error(`seed ${seed}: invalid ${kind} fixture`);
+  if (typeof a === "number" && kind !== "truncated" && kind !== "misshapen") throw Error(`seed ${seed}: invalid ${kind} fixture`);
   count(kind);
 }
 
@@ -298,7 +301,8 @@ function liveHistory(seed: number, r: Rng) {
   for (const x of pair) x.drop();
 }
 
-const start = Number(arg("start", "1"));
+const start = Number(arg("start", "1")), both: [Engine, Engine] = [rust, blood];
+for (const fixed of [cachedReads,keptFooters,lateSaves,refusedSave,reusedImport,repeatedKey,repeatedResult,unknownInBatch,manyRemote]) fixed(both,count);
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
   const budget = new W().u8(r.int(12)).u8(seed % 2).u8(32);
@@ -331,9 +335,15 @@ for (let seed = start; seed < start + seeds; seed++) {
     count("stagedBatches");
   }
   check(seed,"staging",3,stages.done());
+  const event = {seq:1,clientEventId:"c",op:mutation(r,"a"),partitionId:"p",coalescedClientEventIds:["q"],syncGroups:["g"]};
+  const odd = misshapen({events:[event],headSeq:1,rejected:[{clientEventId:"x",reason:"no"}]},r);
+  check(seed,"misshapen",3,new W().u8(0).u8(1).str(odd).done());
   check(seed,"overlays",2,overlay(r));
   history(seed,r);
   liveHistory(seed,r);
+  if (seed%4===0) flushCursor(both,count,seed);
+  histories(both,count,seed);
+  liveHistories(both,count,seed);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 

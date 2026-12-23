@@ -1,14 +1,34 @@
 namespace syncbase.core
 
+// Floats count as the same by value, so 0.0 and -0.0 do. Two NaNs do too, or a result
+// that holds one would be sent again on every rerun.
+priv fn same_value(a: Value, b: Value) -> bool {
+    if a is .F64(x) && b is .F64(y) { return x == y || (x != x && y != y) }
+    to_json(a).into_vec() == to_json(b).into_vec()
+}
+priv fn same_columns(a: AggregateRow, b: AggregateRow) -> bool {
+    if a.columns.len() != b.columns.len() { return false }
+    let same = true
+    a.columns.for_each { name, x =>
+        if b.columns.get_view(name) is .Some(y) { same = same && same_value(x,y) } else { same = false }
+    }
+    same
+}
+priv fn same_cursor(a: QueryCursor, b: QueryCursor) -> bool {
+    if a.sort_values.len() != b.sort_values.len() { return false }
+    for i in 0..a.sort_values.len() { if !same_value(a.sort_values[i],b.sort_values[i]) { return false } }
+    let left = a.clone(); let right = b.clone()
+    left.sort_values = []; right.sort_values = []
+    to_json(left).into_vec() == to_json(right).into_vec()
+}
 priv fn same_result(a: SubResult, b: SubResult) -> bool {
     if a.ids != b.ids || a.count != b.count || a.total != b.total || a.has_next != b.has_next ||
         a.error != b.error || a.aggregate.is_some() != b.aggregate.is_some() || a.scores != b.scores { return false }
     if a.aggregate is .Some(p) && b.aggregate is .Some(q) {
-        let left = std.json.Writer.new(); let right = std.json.Writer.new()
-        live_aggregate(p,mut left); live_aggregate(q,mut right)
-        if left.finish_bytes().into_vec() != right.finish_bytes().into_vec() { return false }
+        if p.total_groups != q.total_groups || p.has_next != q.has_next || p.groups.len() != q.groups.len() { return false }
+        for i in 0..p.groups.len() { if !same_columns(p.groups[i],q.groups[i]) { return false } }
     }
-    if a.next_cursor is .Some(x) && b.next_cursor is .Some(y) { return to_json(x).into_vec() == to_json(y).into_vec() }
+    if a.next_cursor is .Some(x) && b.next_cursor is .Some(y) { return same_cursor(x,y) }
     a.next_cursor.is_none() && b.next_cursor.is_none()
 }
 

@@ -151,7 +151,12 @@ priv fn cast_value(v: Value, kind: MigrationCastKind) -> Value {
         .Bool(b) => if b { 1.0 } else { 0.0 }
         .I64(i) => i.to_f64()
         .F64(x) => x
-        .String(s) => std.num.parse_f64(rust_trim(s)) ?? 0.0
+        .String(s) => {
+            let t = rust_trim(s)
+            let x = std.num.parse_f64(t) ?? 0.0
+            // Rust keeps the sign of "-nan", and every replica must store the same bytes.
+            if x.is_nan() && t.byte(0) == '-' { std.f64.from_bits(0xfff8_0000_0000_0000) } else { x }
+        }
         _ => 0.0
     }
     if kind == .Float { return .F64(f) }

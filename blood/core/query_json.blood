@@ -318,8 +318,9 @@ impl ToJson for AggregateSpec {
     }
 }
 
-pub fn QuerySpec.from_json(data: [u8]) -> QuerySpec fails { Error } {
-    let j = Json.parse(data)?
+pub fn QuerySpec.from_json(data: [u8]) -> QuerySpec fails { Error } { QuerySpec.of(Json.parse(data)?)? }
+
+pub fn QuerySpec.of(j: Json) -> QuerySpec fails { Error } {
     let out = QuerySpec {
         model: j.string_field("model")?, distinct_by: j.opt_text("distinctBy")?, sort: sort_fields(j.member("sort")?)?,
         limit: j.opt_count("limit")?, offset: j.opt_count("offset")?, include_total: j.flag_or_false("includeTotal")?
