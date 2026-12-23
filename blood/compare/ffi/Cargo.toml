@@ -1,0 +1,22 @@
+# Drives either native library through its C interface: the tests of `crates/syncbase-ffi`
+# unchanged, and comparisons of the two. See `../../ffi/README.md`.
+[package]
+name = "syncbase-ffi-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+syncbase-core = { path = "../../../crates/syncbase-core", features = ["yrs"] }
+libloading = "0.8"
+serde_json = "1"
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[workspace]
