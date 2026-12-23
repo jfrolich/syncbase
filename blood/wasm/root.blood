@@ -27,7 +27,8 @@ pub fn Slab.drop<T>(mut s: Slab<T>, at: u32) {
 }
 
 priv struct Root {
-    engines: Slab<Engine> = Slab {}
+    /// Each in a list of its own: an engine is large, and every call takes one out.
+    engines: Slab<Vec<Engine>> = Slab {}
     server: Server = Server {}
 }
 
@@ -92,9 +93,9 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
     // A command may call other engines while this one works.
     std.hot.box_put(h, move root)
     let s = match move taken { .Ok(x) => x, .Err(e) => fail e }
-    let store = s.store
+    let store = s[0].store
     provide { JsObjects(store), JsCommands, JsClock, NoLog(0), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } {
-        engine_op(mut s, op, mut r) catch { e => {
+        engine_op(mut s[0], op, mut r) catch { e => {
             put_engine(h, id, move s)
             fail e
         } }
@@ -102,7 +103,7 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
     put_engine(h, id, move s)
 }
 
-priv fn put_engine(h: u64, id: u32, move s: Engine) {
+priv fn put_engine(h: u64, id: u32, move s: Vec<Engine>) {
     let root = std.hot.box_take<Root>(h)
     root.engines.put(id, move s)
     std.hot.box_put(h, move root)
@@ -116,7 +117,7 @@ priv fn open_engine(h: u64, mut r: syncbase.core.Input) needs { Js } fails { Ref
     if arg_opt(mut r)? is .Some(data) { saved = std.hot.box_new<syncbase.core.Manifest>(manifest_arg(data)?) }
     let s = new_engine(schema, store, saved)?
     let root = std.hot.box_take<Root>(h)
-    let id = root.engines.add(s)
+    let id = root.engines.add([s])
     std.hot.box_put(h, move root)
     put_count(id.to_u64())
 }
