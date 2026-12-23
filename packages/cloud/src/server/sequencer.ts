@@ -66,7 +66,9 @@ export class SequencerDO extends DurableObject {
         if (field && currentRow && "fields" in op && field in op.fields && currentRow.fields[field]?.value !== op.fields[field]) {
           return { ok: false, reason: "immutable_partition_key" };
         }
-        if (c.partitions.strategy === "syncGroup" && op.syncGroups !== undefined &&
+        // A row stays where it is while its partition's group is one of its groups, in any order.
+        // The claim below keeps a new row out of a partition the directory did not choose.
+        if (c.partitions.strategy === "syncGroup" && op.syncGroups !== undefined && !op.syncGroups.includes(pid) &&
             resolver(c.partitions).resolveOp(op, [...context.userSyncGroups]) !== pid) {
           return { ok: false, reason: "immutable_partition_key" };
         }

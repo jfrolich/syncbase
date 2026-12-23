@@ -53,7 +53,7 @@ function validate(c: EngineConfig, op: MutationOp) {
 export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntry[]): Promise<ServerBatch> {
   const base = resolver(c.partitions);
   const owners = new Map<MutationOp, string>();
-  const puts = new Map<string, string>();
+  const puts = new Map<string, string | Promise<string>>();
   const rejected: ServerBatch["rejected"] = [];
   const requests: Promise<void>[] = [];
   for (const entry of entries) {
@@ -62,20 +62,31 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
         const op = m.op;
         validate(c, op);
         const key = JSON.stringify([op.model, op.id]);
-        const dynamic = c.partitions.strategy === "syncGroup" || (c.partitions.strategy === "field" && c.partitions.fields[op.model]);
-        if (dynamic && op.op !== "put") {
-          const known = puts.get(key);
-          if (known) owners.set(op, known);
-          else requests.push(env.FANOUT.getByName(shardName(c, key)).locate(key).then(pid => {
-            if (pid) owners.set(op, pid);
-            else rejected.push({ clientEventId: m.clientEventId, reason: "Row not found" });
-          }));
+        const locate = () => puts.get(key) ?? env.FANOUT.getByName(shardName(c, key)).locate(key);
+        let owner: string | undefined | Promise<string | undefined>;
+        if (op.op !== "put" && (c.partitions.strategy === "syncGroup" || (c.partitions.strategy === "field" && c.partitions.fields[op.model]))) {
+          owner = locate();
         } else {
           const pid = base.resolveOp(op, entry.syncGroups);
-          if (c.partitions.strategy === "syncGroup") partition.parse(pid);
-          if (op.op === "put") puts.set(key, pid);
-          owners.set(op, pid);
+          let target: string | Promise<string> = pid;
+          if (c.partitions.strategy === "syncGroup") {
+            partition.parse(pid);
+            // A stored row lists its groups sorted: the one it was created with need not come first.
+            const groups = op.syncGroups ?? [];
+            if (groups.length > 1) target = Promise.resolve(locate()).then(held => held !== undefined && groups.includes(held) ? held : pid);
+          }
+          if (op.op === "put") puts.set(key, target);
+          owner = target;
         }
+        requests.push(Promise.resolve(owner).then(pid => {
+          // The directory decides. A client may name the partition too, and must then be right.
+          const reason = pid === undefined ? "Row not found" : (op.partition ?? pid) !== pid ? "cross-partition write" : undefined;
+          if (reason) rejected.push({ clientEventId: m.clientEventId, reason });
+          else {
+            delete op.partition;
+            owners.set(op, pid!);
+          }
+        }));
         return true;
       } catch {
         rejected.push({ clientEventId: m.clientEventId, reason: "Invalid mutation or partition field" });

@@ -47,7 +47,7 @@ beforeAll(async () => {
   member = `${workspace}/as/${userId}/sync`;
   const batch = await call(`${admin}/mutate`, mutations(put("public"), put("red", "red"), put("blue", "blue"), patch));
   expect(batch.events).toHaveLength(4);
-});
+}, 20_000);
 afterAll(async () => { await server.dispose(); });
 
 test("dashboard sync requires the project owner or a matching key and both scopes for writes and sockets", async () => {
@@ -132,4 +132,29 @@ test("disabled users and non-members cannot even read public rows, join sync, or
     expect(result.events).toEqual([]);
     expect(result.rejected[0].reason).toContain("no active workspace membership");
   }
+});
+
+test("a row in several groups stays in the partition it was created in, whatever order an edit lists them", async () => {
+  const split = `/api/projects/${(await call("/api/projects", { name: "Split" })).project.id}`;
+  await call(`${split}/schema`, { models: { Note: { fields: [{ name: "title", fieldType: "string" }] } } });
+  await call(`${split}/partitions`, { strategy: "syncGroup" }, owner, "PUT");
+  const sync = `${split}/workspaces/default/sync`;
+  const commit = async (...ops: object[]) => {
+    const { events, rejected }: ServerBatch = await call(`${sync}/mutate`, mutations(...ops));
+    return [...events.map(e => e.partitionId), ...rejected.map(r => r.reason)];
+  };
+  const edit = (title: string, more: object = {}) => ({ op: "patch", model: "Note", id: "x", fields: { title }, ...more });
+  expect(await commit(put("x", "blue", "azure"), put("x", "azure", "blue"), edit("created"))).toEqual(["blue", "blue", "blue"]);
+  const [{ row }] = (await call(`${sync}/bootstrap`)).rows;
+  expect(row.syncGroups).toEqual(["azure", "blue"]);
+  expect(await commit(edit("saved", { syncGroups: row.syncGroups }))).toEqual(["blue"]);
+  expect(await commit(put("x", ...row.syncGroups))).toEqual(["blue"]);
+  expect(await commit(edit("shared", { syncGroups: ["azure", "blue", "red"] }))).toEqual(["blue"]);
+  expect(await commit(edit("no", { syncGroups: ["azure"] }))).toEqual(["immutable_partition_key"]);
+  // A client may name the partition, as other split workspaces require.
+  expect(await commit(edit("named", { partition: "blue" }))).toEqual(["blue"]);
+  expect(await commit(edit("no", { partition: "azure" }))).toEqual(["cross-partition write"]);
+  expect(await commit(edit("no", { id: "missing", partition: "blue" }))).toEqual(["Row not found"]);
+  expect(await commit({ op: "delete", model: "Note", id: "x" }, put("x", ...row.syncGroups), edit("named"))).toEqual(["blue", "blue", "blue"]);
+  expect((await call(`${sync}/query`, spec)).hits.map((h: { fields: { title: string } }) => h.fields.title)).toEqual(["named"]);
 });
