@@ -1,5 +1,5 @@
-import { PartitionedWorkspaceSequencer, type CommitBatchEntry, type PartitionSequencerTarget, type SequencerWorkerClient } from "@syncbase/cf";
-import type { MutationOp } from "@syncbase/client";
+import { PartitionedWorkspaceSequencer, type CommitBatchEntry, type PartitionSequencerTarget, type RequestResult, type SequencerWorkerClient } from "@syncbase/cf";
+import type { MutationOp, PendingMutation } from "@syncbase/client";
 import type { ServerBatch } from "../shared/types.ts";
 import { label } from "../shared/schema.ts";
 import { check } from "./http.ts";
@@ -55,8 +55,14 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
   const owners = new Map<MutationOp, string>();
   const puts = new Map<string, string | Promise<string>>();
   const rejected: ServerBatch["rejected"] = [];
+  const refusals: RequestResult[] = [];
   const requests: Promise<void>[] = [];
   for (const entry of entries) {
+    const refuse = (m: PendingMutation, reason: string) => {
+      const refused = [...new Set([m.clientEventId, ...m.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason }));
+      rejected.push(...refused);
+      if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected: refused, ackedClientEventIds: [], seqs: [] });
+    };
     entry.mutations = entry.mutations.filter(m => {
       try {
         const op = m.op;
@@ -81,7 +87,7 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
         requests.push(Promise.resolve(owner).then(pid => {
           // The directory decides. A client may name the partition too, and must then be right.
           const reason = pid === undefined ? "Row not found" : (op.partition ?? pid) !== pid ? "cross-partition write" : undefined;
-          if (reason) rejected.push({ clientEventId: m.clientEventId, reason });
+          if (reason) refuse(m, reason);
           else {
             delete op.partition;
             owners.set(op, pid!);
@@ -89,19 +95,21 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
         }));
         return true;
       } catch {
-        rejected.push({ clientEventId: m.clientEventId, reason: "Invalid mutation or partition field" });
+        refuse(m, "Invalid mutation or partition field");
         return false;
       }
     });
   }
   await Promise.all(requests);
   for (const entry of entries) entry.mutations = entry.mutations.filter(m => owners.has(m.op));
-  const batch = c.partitions.strategy === "single" ? await sequencer(env, c, "").commit(c, "", entries) :
+  const batch: ServerBatch & { requestResults?: RequestResult[] } = c.partitions.strategy === "single" ? await sequencer(env, c, "").commit(c, "", entries) :
     await new PartitionedWorkspaceSequencer({ workspaceId: root(c), resolver: { fixedByKey: true, resolveOp: op => owners.get(op)!,
       // Each partition checks the caller's groups and the model's policy on the row itself.
       partitionsForUser: () => [...owners.values()] },
       getPartition: pid => target(env, c, pid) }).commitMultiUserBatch(entries);
   batch.rejected.push(...rejected);
+  // The fan-out answers each caller from its own request's results.
+  if (refusals.length) batch.requestResults = [...batch.requestResults ?? [], ...refusals];
   return batch;
 }
 

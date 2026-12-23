@@ -156,5 +156,17 @@ test("a row in several groups stays in the partition it was created in, whatever
   expect(await commit(edit("no", { partition: "azure" }))).toEqual(["cross-partition write"]);
   expect(await commit(edit("no", { id: "missing", partition: "blue" }))).toEqual(["Row not found"]);
   expect(await commit({ op: "delete", model: "Note", id: "x" }, put("x", ...row.syncGroups), edit("named"))).toEqual(["blue", "blue", "blue"]);
+  // Every refusal reaches the caller, also beside a write the workspace accepts, and only a retry is acknowledged.
+  const mixed = mutations(edit("no", { partition: "azure" }), edit("no", { id: "missing" }), edit("no", { fields: { unknown: 1 } }), edit("named"));
+  const [hint, missing, invalid, valid] = mixed.mutations.map(m => m.clientEventId);
+  const refused = [{ clientEventId: hint, reason: "cross-partition write" }, { clientEventId: missing, reason: "Row not found" },
+    { clientEventId: invalid, reason: "Invalid mutation or partition field" }];
+  for (const answer of [{ events: [{ clientEventId: valid }] }, { events: [], ackedClientEventIds: [valid] }]) {
+    const batch: ServerBatch = await call(`${sync}/mutate`, structuredClone(mixed));
+    expect(batch).toMatchObject(answer);
+    expect(batch.ackedClientEventIds ?? []).not.toContain(hint);
+    expect(batch.rejected).toHaveLength(3);
+    expect(batch.rejected).toEqual(expect.arrayContaining(refused));
+  }
   expect((await call(`${sync}/query`, spec)).hits.map((h: { fields: { title: string } }) => h.fields.title)).toEqual(["named"]);
 });

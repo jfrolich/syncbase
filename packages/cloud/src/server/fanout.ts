@@ -74,11 +74,6 @@ export class FanoutDO extends DurableObject {
     });
     // Authenticated role sets must stay separate even for two tokens for the same user.
     const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion });
-    // The coalescer's HTTP slice returns events and rejections only. A retry
-    // already in the log produces neither, and must still drain the SDK queue.
-    const answered = new Set([...batch.events, ...batch.rejected].map(item => item.clientEventId));
-    const retries = mutations.map(m => m.clientEventId).filter(key => !answered.has(key));
-    if (retries.length) batch.ackedClientEventIds = retries;
     if (!identity.trusted) batch.events = batch.events.filter(e => !e.syncGroups?.length || e.syncGroups.some(g => groups.has(g)));
     return batch;
   }
