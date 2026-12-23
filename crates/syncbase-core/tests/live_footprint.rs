@@ -28,6 +28,10 @@
 //! `footprint_rerun_share` (not asserted here; the worker benchmark reports
 //! it for the benchmark workload).
 
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{rid};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
@@ -118,7 +122,7 @@ fn fields() -> impl Strategy<Value = Fields> {
 fn put(id: &str, f: &Fields, group: &str) -> MutationOp {
     MutationOp::Put {
         model: "Issue".into(),
-        id: id.into(),
+        id: rid(id),
         fields: [
             ("title".to_string(), Value::String(f.title.clone())),
             ("status".to_string(), Value::String(f.status.into())),
@@ -143,7 +147,7 @@ fn patch(id: &str, field: usize, f: &Fields) -> MutationOp {
     };
     MutationOp::Patch {
         model: "Issue".into(),
-        id: id.into(),
+        id: rid(id),
         fields: [(name.to_string(), v)].into(),
         sync_groups: None,
     }
@@ -152,7 +156,7 @@ fn patch(id: &str, field: usize, f: &Fields) -> MutationOp {
 fn del(id: &str) -> MutationOp {
     MutationOp::Delete {
         model: "Issue".into(),
-        id: id.into(),
+        id: rid(id),
         sync_groups: None,
     }
 }
@@ -253,7 +257,7 @@ fn spec_json(g: &SubGen) -> serde_json::Value {
         }
         8 => serde_json::json!({"type": "in", "field": "prio", "values": [pv(p), pv((p + 2) % 4)]}),
         9 => serde_json::json!({"type": "prefix", "field": "title", "prefix": &w[..2]}),
-        10 => serde_json::json!({"type": "eq", "field": "_id", "value": sv(IDS[g.value])}),
+        10 => serde_json::json!({"type": "eq", "field": "_id", "value": sv(&rid(IDS[g.value]))}),
         _ => serde_json::json!({"type": "and", "clauses": [
             {"type": "eq", "field": "note", "value": sv("x")}, {"type": "text", "field": "title", "query": w}]}),
     };
@@ -301,7 +305,7 @@ fn request(sub_id: u32, g: &SubGen) -> SubscribeRequest {
         mode,
         overlay: (g.view == 3).then(|| OVERLAY.to_string()),
         confirmed: g.view == 2,
-        ids: g.ids.iter().map(|i| IDS[*i].to_string()).collect(),
+        ids: g.ids.iter().map(|i| rid(IDS[*i])).collect(),
         sync_filter: g.filtered.then(|| SyncFilter {
             sync_groups: BTreeSet::from(["g:1".to_string()]),
             subscriptions: BTreeSet::new(),
@@ -476,7 +480,7 @@ impl World {
                 let ops = vec![patch(IDS[*a], 2, f), patch(IDS[*b], 1, f)];
                 let op = MutationOp::Batch {
                     model: "Issue".into(),
-                    id: IDS[*a].into(),
+                    id: rid(IDS[*a]),
                     ops,
                     sync_groups: None,
                 };
@@ -505,7 +509,7 @@ impl World {
                     if *deleted {
                         apply_primitive_op(&mut r, s, &del(IDS[*i])).unwrap();
                     }
-                    out.push((RowKey::new("Issue", IDS[*i]), r));
+                    out.push((RowKey::new("Issue", rid(IDS[*i])), r));
                 }
                 out.sort_by(|a, b| a.0.cmp(&b.0));
                 out.dedup_by(|a, b| a.0 == b.0);
@@ -514,7 +518,7 @@ impl World {
                     .unwrap();
             }
             Op::Evict(ids) => {
-                let keys: Vec<RowKey> = ids.iter().map(|i| RowKey::new("Issue", IDS[*i])).collect();
+                let keys: Vec<RowKey> = ids.iter().map(|i| RowKey::new("Issue", rid(IDS[*i]))).collect();
                 self.live.evict_rows(&mut self.e, &keys).unwrap();
             }
             Op::Purge => {
@@ -542,7 +546,7 @@ impl World {
                     2 => JobRequest::IndexMerge { force: true },
                     3 => JobRequest::Checkpoint,
                     4 => JobRequest::Evict {
-                        keys: ids.iter().map(|i| RowKey::new("Issue", IDS[*i])).collect(),
+                        keys: ids.iter().map(|i| RowKey::new("Issue", rid(IDS[*i]))).collect(),
                         allowed_groups: None,
                     },
                     _ => match self.e.due_job() {

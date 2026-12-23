@@ -160,11 +160,7 @@ impl CommandHandler for AppCommand {
         ops.iter()
             .map(|op| {
                 let engine_op = op_to_engine(op).map_err(|e| err(&e))?;
-                let op: MutationOp = serde_json::from_value(engine_op).map_err(|e| err(&e))?;
-                match syncbase_core::row_id_error(&op.row_key().id) {
-                    Some(invalid) => Err(err(&invalid)),
-                    None => Ok(op),
-                }
+                serde_json::from_value::<MutationOp>(engine_op).map_err(|e| err(&e))
             })
             .collect()
     }

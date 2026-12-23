@@ -758,20 +758,13 @@ export class OpfsWorkerHost {
       if (pendingBytes && pendingBytes.length > 0) {
         const dropped: DroppedWrite[] = [];
         for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
-          try {
-            this.restoreWrite(engine, p);
-            livePending.set(p.clientEventId, p);
-          } catch (err) {
-            // Refused now (an unknown command): dropped, as a reject would.
-            dropped.push({ clientEventId: p.clientEventId, op: p.op, error: err instanceof Error ? err.message : String(err) });
-          }
+          const refused = this.restoreWrite(engine, p);
+          if (refused) dropped.push(refused);
+          else livePending.set(p.clientEventId, p);
         }
         // Saved before anything reports a drop: a later open could take the write and send it.
         if (dirs && dropped.length) await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire([...livePending.values()]));
-        for (const d of dropped) {
-          console.warn(`syncbase: dropped a saved write to ${d.op.model} '${d.op.id}': ${d.error}`);
-          if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
-        }
+        this.reportDropped(dropped);
       }
       // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
       engine.setDeferJobs(true);
@@ -973,9 +966,25 @@ export class OpfsWorkerHost {
     }
   }
 
-  /** Put a write the engine had accepted before back into it, in the partition it had. */
-  restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation): void {
-    engine.applyLocal(p.clientEventId, JSON.stringify({ ...opToRustJson(p.op), ...(p.op.partition !== undefined && { partition: p.op.partition }) }));
+  /**
+   * Put a write the engine had accepted before back into it, in the partition it had. The engine
+   * may refuse it now (an unknown command, or one that expands to an invalid write): then it is
+   * returned, to be dropped as a reject would.
+   */
+  restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation): DroppedWrite | undefined {
+    try {
+      engine.applyLocal(p.clientEventId, JSON.stringify({ ...opToRustJson(p.op), ...(p.op.partition !== undefined && { partition: p.op.partition }) }));
+    } catch (err) {
+      return { clientEventId: p.clientEventId, op: p.op, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** Report writes that were dropped, once `pending.sbw1` no longer lists them. */
+  reportDropped(dropped: DroppedWrite[]): void {
+    for (const d of dropped) {
+      console.warn(`syncbase: dropped a saved write to ${d.op.model} '${d.op.id}': ${d.error}`);
+      if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
+    }
   }
 
   private takeIdClashes(ready: ReadyHost): void {

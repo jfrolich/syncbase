@@ -19,6 +19,10 @@ use syncbase_core::{
     SyncbaseEngine, Value,
 };
 
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{rid};
+
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
 
 const IDS: usize = 12;
@@ -51,7 +55,7 @@ fn schema() -> SchemaDescriptor {
 }
 
 fn id(i: usize) -> String {
-    format!("i{i:02}")
+    rid(&format!("i{i:02}"))
 }
 
 fn put(i: usize, team: &str, prio: i64, title: &str) -> MutationOp {

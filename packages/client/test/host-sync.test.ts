@@ -23,6 +23,7 @@ import {
   SimpleTextCrdtCodec,
   SimpleTextDoc,
   crdtField,
+  defineCommand,
 } from "../src/index.ts";
 import { decodeWire, isSyncbaseBinary } from "../src/wire.ts";
 import { decodeRow, encodeRows } from "../src/row-codec.ts";
@@ -241,6 +242,41 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
       await params.repair!({ headSeq: 1 }, new AbortController().signal);
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    host.host.dispose();
+  });
+
+  test("a write that no longer applies after a rollback is dropped and reported; the others are sent again", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([{ op: { op: "put", model: "Issue", id: rid("x"), fields: { title: "x" }, syncGroups: [] } }]);
+    // Valid only while its row is there.
+    const close = defineCommand({ name: "close", model: "Issue", apply: ({ model, id, current }) => [{ op: "patch", model, id: current ? id : "none", fields: { status: "done" } }] });
+    const transport = srv.transport();
+    const host = createInProcessHost({ schema, wasm, dbName: "rollback", transport, commands: [close], opfsOptions: { getOpfsRoot: async () => null } });
+    const sync = host.host.sync;
+    await sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    const client = host.connectClient();
+    const writes: MutationOp[] = [
+      { op: "command", name: "close", model: "Issue", id: rid("x"), payload: null },
+      { op: "put", model: "Issue", id: rid("y"), fields: { title: "y" }, syncGroups: [] },
+    ];
+    writes.forEach((op, i) => client.mutate(op, { clientEventId: `w${i}` }));
+    await host.settled();
+    const engine = host.host.opfsHost!.engine!;
+    const pending = () => (JSON.parse(engine.pendingMutations!()) as Array<{ clientEventId: string }>).map((p) => p.clientEventId);
+    expect(pending()).toEqual(["w0", "w1"]);
+    // The owner relays both before they are durable, and is lost. Its successor has no row `x`.
+    sync.onServerBatch({ events: [
+      { seq: 2, clientEventId: "w0", op: { op: "patch", model: "Issue", id: rid("x"), fields: { status: "done" } } },
+      { seq: 3, clientEventId: "w1", op: writes[1]! },
+    ], rejected: [], headSeq: 3, durableSeq: 1 });
+    await sync.idle();
+    expect(pending()).toEqual([]);
+    transport.fetchBootstrap = async () => ({ headSeq: 1, rows: [] });
+    sync.onReconnect();
+    await sync.idle();
+    await host.settled();
+    expect(pending()).toEqual(["w1"]);
+    expect(sync.status(host.host.opfsHost!).droppedWrites).toMatchObject([{ clientEventId: "w0", error: expect.stringContaining("invalid row ID 'none'") }]);
     host.host.dispose();
   });
 
@@ -822,18 +858,20 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     const x = await s1.load(Issue, rid("x"));
     x!.title = "v1 title";
     await x!.save();
+    await s1.create(Issue, { title: "refused in v2" }, { id: rid("y"), syncGroups: ["g:1"] }).save();
     await settle(h1, [s1]);
     expect((opfs as unknown as { keys(): string[] }).keys().some((k) => k.endsWith("manifest.json"))).toBe(false);
     s1.dispose();
     h1.host.dispose();
 
-    const migrations = [{ fromVersion: 1, toVersion: 2, up: (row: never) => row, upOp: (op: MutationOp) => (op.op === "patch" ? ({ ...op, fields: { ...op.fields, title: `${String(op.fields.title)} (v2)` } } as MutationOp) : op) }];
+    const migrations = [{ fromVersion: 1, toVersion: 2, up: (row: never) => row, upOp: (op: MutationOp) => (op.op === "patch" ? ({ ...op, fields: { ...op.fields, title: `${String(op.fields.title)} (v2)` } } as MutationOp) : { ...op, id: "y" }) }];
     const h2 = open(srv, opfs, { schemaVersion: 2, migrations });
     const s2 = tab(h2, ["g:1"], 2);
     await s2.connect();
     await settle(h2, [s2]);
     expect(h2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
-    expect(pending(h2)[0]?.fields?.title).toEqual({ t: "String", v: "v1 title (v2)" });
+    expect(pending(h2).map((p) => p.fields?.title)).toEqual([{ t: "String", v: "v1 title (v2)" }]);
+    expect(s2.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: "y" }, error: expect.stringContaining("invalid row ID 'y'") }]);
     s2.dispose();
     h2.host.dispose();
   });

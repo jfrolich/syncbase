@@ -1827,15 +1827,23 @@ export class HostSync {
     const held = [...this._provisional.values()].sort((a, b) => a.mutation.localSeq - b.mutation.localSeq);
     this._provisional.clear();
     const pending = new Set(JSON.parse(host.engine!.pendingClientEventIds?.() ?? "[]") as string[]);
+    const dropped: DroppedWrite[] = [];
     for (const { mutation } of held) {
       if (pending.has(mutation.clientEventId)) continue;
+      let refused: DroppedWrite | undefined;
       await this._deps.run(0, async () => {
-        host.restoreWrite(host.engine!, mutation);
+        refused = host.restoreWrite(host.engine!, mutation);
       });
-      await host.trackLiveWrite(mutation);
+      if (refused) dropped.push(refused);
+      else await host.trackLiveWrite(mutation);
     }
     this._deps.flushLive();
     host.setProvisional(false, []);
+    if (dropped.length) {
+      await host.liveDurable();
+      host.reportDropped(dropped);
+      this.pushStatus();
+    }
     await this._deps.sendLiveWrites();
   }
 

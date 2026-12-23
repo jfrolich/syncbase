@@ -92,7 +92,7 @@ fn radix36(mut n: u32) -> String {
 }
 
 fn id_of(i: usize) -> String {
-    format!("i{i:07}")
+    format!("00000000-0000-0000-0000-{i:012}")
 }
 
 fn snapshot_row(i: usize, v: &[(&'static str, Value)]) -> (RowKey, RowState) {

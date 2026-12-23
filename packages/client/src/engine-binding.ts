@@ -7,7 +7,7 @@
 import type { CommandDefinition } from "./command.ts";
 import { type QueryResult, type WireQueryResult, fromWireQueryResult } from "./query-types.ts";
 import { decodeQueryFrame, decodeRow } from "./row-codec.ts";
-import { type CrdtFieldState, type FieldEntry, type MutationOp, type RowState, type ScalarValue, rowIdError } from "./types.ts";
+import { type CrdtFieldState, type FieldEntry, type MutationOp, type RowState, type ScalarValue } from "./types.ts";
 
 /**
  * Structural interface matching the compiled `syncbase-wasm` `WasmEngine` class.
@@ -344,12 +344,7 @@ export function commandApply(
   def: CommandDefinition<any>,
 ): (model: string, id: string, row: Uint8Array | undefined, payloadJson: string) => string {
   return (model, id, row, payloadJson) => {
-    const ops = def.apply({ model, id, current: row ? decodeRow(row) : null, payload: rustValueToScalar(JSON.parse(payloadJson) as RustValueJson) });
-    for (const op of ops) {
-      const invalid = rowIdError(op.id);
-      if (invalid) throw new Error(invalid);
-    }
-    return JSON.stringify(ops.map(opToRustJson));
+    return JSON.stringify(def.apply({ model, id, current: row ? decodeRow(row) : null, payload: rustValueToScalar(JSON.parse(payloadJson) as RustValueJson) }).map(opToRustJson));
   };
 }
 

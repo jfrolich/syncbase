@@ -25,6 +25,7 @@ import {
   type PendingMutation,
   type RustWasmModule,
 } from "../src/index.ts";
+import { rid } from "./rid.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
 class Note extends Model {
@@ -191,7 +192,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed v1"));
     await host1.idle();
 
-    const p1 = makePending("offline-1", "Unsent offline draft 1");
+    const p1 = makePending(rid("offline-1"), "Unsent offline draft 1");
     host1.engine!.applyLocal(p1.clientEventId, JSON.stringify(opToRustJson(p1.op)));
     await host1.trackLiveWrite(p1);
     await host1.idle();
@@ -216,7 +217,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
         throw new DOMException("Quota exceeded", "QuotaExceededError");
       }
     });
-    const p2 = makePending("offline-2", "Unsent offline draft 2");
+    const p2 = makePending(rid("offline-2"), "Unsent offline draft 2");
     host1.engine!.applyLocal(p2.clientEventId, JSON.stringify(opToRustJson(p2.op)));
     await host1.trackLiveWrite(p2);
     await host1.idle();
@@ -239,8 +240,8 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
 
     const restoredPending = host2.liveWrites();
     expect(restoredPending.map((p) => p.clientEventId).sort()).toEqual([
-      "ce-offline-1",
-      "ce-offline-2",
+      `ce-${rid("offline-1")}`,
+      `ce-${rid("offline-2")}`,
     ]);
   });
 
@@ -292,7 +293,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     await host1.init(SCHEMA_JSON, "chaos-corrupt-db");
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed"));
     await host1.idle();
-    const pending = makePending("offline-keep", "Must survive corrupt cache");
+    const pending = makePending(rid("offline-keep"), "Must survive corrupt cache");
     host1.engine!.applyLocal(pending.clientEventId, JSON.stringify(opToRustJson(pending.op)));
     await host1.trackLiveWrite(pending);
     await host1.idle();
@@ -313,6 +314,6 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     });
     const opened = await host2.init(SCHEMA_JSON, "chaos-corrupt-db");
     expect(opened.headSeq).toBe(0);
-    expect(host2.liveWrites().map((p) => p.clientEventId)).toEqual(["ce-offline-keep"]);
+    expect(host2.liveWrites().map((p) => p.clientEventId)).toEqual([`ce-${rid("offline-keep")}`]);
   });
 });

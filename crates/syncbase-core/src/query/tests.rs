@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::SyncbaseEngine;
+use crate::ids::{name_of, rid};
 use crate::mutation::{CommittedEvent, MutationOp};
 use crate::protocol::{ServerBatch, SyncFilter};
 use crate::query::ast::{
@@ -124,7 +125,7 @@ fn make_issue(
     fields.insert("createdAt".into(), Value::String(created_at.into()));
     MutationOp::Put {
         model: "Issue".into(),
-        id: id.into(),
+        id: rid(id),
         fields,
         sync_groups: vec![format!("team:{team}")],
     }
@@ -235,7 +236,7 @@ fn seed_engine() -> SyncbaseEngine<MemoryObjectStore, MemoryWalStore> {
                 Some("seed-6".into()),
                 MutationOp::Patch {
                     model: "Issue".into(),
-                    id: "iss-1".into(),
+                    id: rid("iss-1"),
                     fields: patch_fields,
                     sync_groups: None,
                 },
@@ -373,7 +374,7 @@ fn end_to_end_query_across_segments_memtable_optimistic_and_fork_overlays() {
         FilterExpr::eq("status", Value::String("todo".into())),
     ]));
     let res = engine.view().query(&todo_spec, None).unwrap();
-    let ids: Vec<&str> = res.hits.iter().map(|h| h.id.as_str()).collect();
+    let ids: Vec<String> = res.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(ids, vec!["iss-5"]);
 
     // Now apply an UNCONFIRMED optimistic edit moving `iss-2` to `status = "todo"`
@@ -386,7 +387,7 @@ fn end_to_end_query_across_segments_memtable_optimistic_and_fork_overlays() {
             "opt-1",
             MutationOp::Patch {
                 model: "Issue".into(),
-                id: "iss-2".into(),
+                id: rid("iss-2"),
                 fields: opt_patch,
                 sync_groups: None,
             },
@@ -397,19 +398,19 @@ fn end_to_end_query_across_segments_memtable_optimistic_and_fork_overlays() {
             "opt-2",
             MutationOp::Delete {
                 model: "Issue".into(),
-                id: "iss-5".into(),
+                id: rid("iss-5"),
                 sync_groups: None,
             },
         )
         .unwrap();
 
     let opt_res = engine.view().query(&todo_spec, None).unwrap();
-    let opt_ids: Vec<&str> = opt_res.hits.iter().map(|h| h.id.as_str()).collect();
+    let opt_ids: Vec<String> = opt_res.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(opt_ids, vec!["iss-2"]);
 
     // Confirmed view still sees `iss-5` untouched!
     let conf_res = engine.confirmed_view().query(&todo_spec, None).unwrap();
-    let conf_ids: Vec<&str> = conf_res.hits.iter().map(|h| h.id.as_str()).collect();
+    let conf_ids: Vec<String> = conf_res.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(conf_ids, vec!["iss-5"]);
 
     // Named fork overlay ("draft-branch") starts clean and adds a brand-new issue `iss-6`.
@@ -437,7 +438,7 @@ fn end_to_end_query_across_segments_memtable_optimistic_and_fork_overlays() {
         .unwrap()
         .query(&todo_spec, None)
         .unwrap();
-    let fork_ids: Vec<&str> = fork_res.hits.iter().map(|h| h.id.as_str()).collect();
+    let fork_ids: Vec<String> = fork_res.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(fork_ids, vec!["iss-5", "iss-6"]);
 
     // SyncFilter scopes results cleanly.
@@ -452,7 +453,7 @@ fn end_to_end_query_across_segments_memtable_optimistic_and_fork_overlays() {
         .query(&QuerySpec::new("Issue"), Some(&design_filter))
         .unwrap();
     assert_eq!(all_design.hits.len(), 1);
-    assert_eq!(all_design.hits[0].id, "iss-4");
+    assert_eq!(all_design.hits[0].id, rid("iss-4"));
 }
 
 #[test]
@@ -468,7 +469,7 @@ fn keyset_cursor_pagination_and_bm25_text_search() {
     let page1 = engine.view().query(&base_spec, None).unwrap();
     assert_eq!(page1.total, Some(5));
     assert!(page1.has_next);
-    let p1_ids: Vec<&str> = page1.hits.iter().map(|h| h.id.as_str()).collect();
+    let p1_ids: Vec<String> = page1.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(p1_ids, vec!["iss-2", "iss-5"]); // both priority 1, ordered by _id
 
     let page2 = engine
@@ -476,7 +477,7 @@ fn keyset_cursor_pagination_and_bm25_text_search() {
         .query(&base_spec.clone().with_after(page1.next_cursor.unwrap()), None)
         .unwrap();
     assert!(page2.has_next);
-    let p2_ids: Vec<&str> = page2.hits.iter().map(|h| h.id.as_str()).collect();
+    let p2_ids: Vec<String> = page2.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(p2_ids, vec!["iss-1", "iss-3"]); // priorities 2 and 3
 
     let page3 = engine
@@ -485,7 +486,7 @@ fn keyset_cursor_pagination_and_bm25_text_search() {
         .unwrap();
     assert!(!page3.has_next);
     assert!(page3.next_cursor.is_none());
-    let p3_ids: Vec<&str> = page3.hits.iter().map(|h| h.id.as_str()).collect();
+    let p3_ids: Vec<String> = page3.hits.iter().map(|h| name_of(&h.id)).collect();
     assert_eq!(p3_ids, vec!["iss-4"]); // priority 4
 
     // BM25 text search: `iss-5` repeats "query" 3x so it should outrank single-hit docs!
@@ -494,7 +495,7 @@ fn keyset_cursor_pagination_and_bm25_text_search() {
         .with_sort(vec![SortField::desc("_score")]);
     let search_res = engine.view().query(&search_spec, None).unwrap();
     assert_eq!(search_res.hits.len(), 3); // iss-1, iss-2, iss-5
-    assert_eq!(search_res.hits[0].id, "iss-5");
+    assert_eq!(search_res.hits[0].id, rid("iss-5"));
     assert!(search_res.hits[0].score.unwrap() > search_res.hits[1].score.unwrap());
 }
 

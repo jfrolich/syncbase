@@ -22,6 +22,10 @@ pub mod storage;
 pub mod value;
 pub mod wire;
 
+#[cfg(test)]
+#[path = "../tests/common/ids.rs"]
+mod ids;
+
 pub use block_cache::{
     BlockCache, BlockCacheStats, CachePolicy, CacheRole, CacheRoleStats, DEFAULT_BLOCK_CACHE_BYTES,
 };
@@ -47,7 +51,7 @@ pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
-    row_id_error, write_error, LocalWrite, PendingMutation, Route,
+    write_error, LocalWrite, PendingMutation, Route,
 };
 pub use overlay::OptimisticOverlay;
 pub use protocol::{

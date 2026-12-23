@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::layer::MemLayer;
-use crate::mutation::{apply_primitive_op, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route};
+use crate::mutation::{
+    apply_primitive_op, write_error, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route,
+};
 use crate::schema::SchemaDescriptor;
 use crate::value::{RowBytes, RowKey, RowState};
 
@@ -73,6 +75,7 @@ impl OptimisticOverlay {
     /// Push a new local optimistic mutation, apply it into the indexed overlay
     /// layer on top of `base_lookup`, and return `(PendingMutation, changed_rows_and_fields)`.
     ///
+    /// Fails a write the server would refuse (`write_error`), and a command that expands to one.
     /// Atomic: on `Err`, `next_local_seq`, `pending`, and the layer are unchanged.
     pub fn push_local<F>(
         &mut self,
@@ -88,6 +91,9 @@ impl OptimisticOverlay {
     {
         let local_seq = self.next_local_seq;
         let LocalWrite { op, mut partition, route } = write.into();
+        if let Some(reason) = write_error(schema, &op) {
+            return Err(Error::Validation(reason));
+        }
         if let Some(Route { partition: named, data_partition }) = route {
             let key = op.row_key();
             let shown = match self.layer.row(&key) {
@@ -117,7 +123,7 @@ impl OptimisticOverlay {
             partition,
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
-        let staged = stage_one(&self.layer, &pending, eff_seq, commands, &base_lookup)??;
+        let staged = stage_one(&self.layer, &pending, eff_seq, schema, commands, &base_lookup)??;
         let touched = commit_staged(&mut self.layer, staged, schema);
         self.next_local_seq += 1;
         self.pending.push(pending.clone());
@@ -158,7 +164,7 @@ impl OptimisticOverlay {
         for p in &remaining {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
             // Inner `Err`: stale against the new confirmed state, skip it.
-            if let Ok(staged) = stage_one(&layer, p, eff_seq, commands, &base_lookup)? {
+            if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, &base_lookup)? {
                 touched.extend(commit_staged(&mut layer, staged, schema));
             }
         }
@@ -186,7 +192,7 @@ impl OptimisticOverlay {
         let mut layer = MemLayer::new();
         for p in &self.pending {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            if let Ok(staged) = stage_one(&layer, p, eff_seq, commands, &base_lookup)? {
+            if let Ok(staged) = stage_one(&layer, p, eff_seq, schema, commands, &base_lookup)? {
                 commit_staged(&mut layer, staged, schema);
             }
         }
@@ -209,6 +215,7 @@ fn stage_one<F>(
     layer: &MemLayer,
     pending: &PendingMutation,
     eff_seq: u64,
+    schema: &SchemaDescriptor,
     commands: &CommandRegistry,
     base_lookup: &F,
 ) -> Result<Result<Staged>>
@@ -250,6 +257,9 @@ where
 
     let mut staged: Staged = BTreeMap::new();
     for prim in &expanded {
+        if let Some(reason) = write_error(schema, prim) {
+            return Ok(Err(Error::Validation(reason)));
+        }
         let key = prim.row_key();
         if !staged.contains_key(&key) {
             let mut base = resolve(&key)?.unwrap_or_default();

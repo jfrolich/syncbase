@@ -11,6 +11,7 @@ use proptest::prelude::*;
 use super::score::{det_ln, quantized_len, ScoreStats, B, K1};
 use super::*;
 use crate::engine::{SyncbaseEngine, TailView};
+use crate::ids::rid;
 use crate::index::IndexBytes;
 use crate::layer::ReadView;
 use crate::mutation::{apply_primitive_op, CommittedEvent, MutationOp};
@@ -213,7 +214,7 @@ fn arb_groups() -> impl Strategy<Value = Vec<String>> {
 }
 
 fn arb_id() -> impl Strategy<Value = String> {
-    (0..14u8).prop_map(|i| format!("t{i:02}"))
+    (0..14u8).prop_map(|i| rid(&format!("t{i:02}")))
 }
 
 fn arb_mutation() -> impl Strategy<Value = MutationOp> {
@@ -649,7 +650,7 @@ fn arb_leaf() -> impl Strategy<Value = FilterExpr> {
         1 => (
             prop::sample::select(vec!["status", "team", "title", "rank", "_id", "kind"]),
             prop_oneof![
-                prop::sample::select(vec!["", "d", "do", "don", "s", "e", "sss", "t0"]).prop_map(str::to_string),
+                prop::sample::select(vec!["", "d", "do", "don", "s", "e", "sss", "7430"]).prop_map(str::to_string),
                 Just("s".repeat(ORDERED_KEY_MAX_CHARS + 5)),
             ]
         )
@@ -2714,7 +2715,7 @@ fn multi_block_store_matches_the_oracle() {
     };
     let n = 4000;
     for i in 0..n {
-        let id = format!("t{i:05}");
+        let id = rid(&format!("t{i:05}"));
         let mut title = String::new();
         for _ in 0..(2 + rnd(6)) {
             let w = rnd(40);
@@ -2760,13 +2761,13 @@ fn multi_block_store_matches_the_oracle() {
         let op = if i % 3 == 0 {
             MutationOp::Delete {
                 model: MODEL.into(),
-                id: format!("t{i:05}"),
+                id: rid(&format!("t{i:05}")),
                 sync_groups: None,
             }
         } else {
             MutationOp::Patch {
                 model: MODEL.into(),
-                id: format!("t{i:05}"),
+                id: rid(&format!("t{i:05}")),
                 fields: [(
                     "title".to_string(),
                     Value::String("beta beta planner".into()),
@@ -2781,14 +2782,14 @@ fn multi_block_store_matches_the_oracle() {
         }
     }
     for i in 0..30 {
-        let _ = engine.apply_local(
+        engine.apply_local(
             format!("l{i}"),
             put(
-                &format!("t{:05}", i * 11),
+                &rid(&format!("t{:05}", i * 11)),
                 &[("title", Value::String("query delta".into()))],
                 &["g:a"],
             ),
-        );
+        ).unwrap();
     }
     let blocks: usize = engine
         .manifest()

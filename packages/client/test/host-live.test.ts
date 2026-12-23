@@ -211,18 +211,33 @@ describe("engine host live queries: protocol", () => {
     h.host.dispose();
   });
 
-  test("a command the host does not know, or one that names a bad row ID, is rejected at mutate", async () => {
-    const mint = defineCommand({ name: "mint", model: "Issue", apply: () => [{ op: "put", model: "Issue", id: "short", fields: {}, syncGroups: [] }] });
-    const h = createInProcessHost({ schema, wasm, dbName: "nocmd", commands: [...commands, mint], opfsOptions: { getOpfsRoot: async () => null } });
+  test("the host rejects a command it does not know and every write the server would refuse", async () => {
+    // Returns the ops it is given.
+    const run = defineCommand<string>({ name: "run", model: "Issue", apply: ({ payload }) => JSON.parse(payload) as MutationOp[] });
+    const issue = schema.models.Issue!;
+    const withDocument = { ...schema, models: { Issue: { ...issue, fields: [...issue.fields, { name: "body", fieldType: "crdt" as const, indexed: false, lazy: false }] } } };
+    const h = createInProcessHost({ schema: withDocument, wasm, dbName: "refused", commands: [run], opfsOptions: { getOpfsRoot: async () => null } });
     const tab = h.connectClient();
-    tab.subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
-    tab.mutate({ op: "command", name: "nope", model: "Issue", id: rid("i1"), payload: 1 } as MutationOp, { clientEventId: "c1" });
-    tab.mutate({ op: "command", name: "mint", model: "Issue", id: rid("i1"), payload: 1 }, { clientEventId: "c2" });
+    const sub = tab.subscribe({ spec: { model: "Issue" } as QuerySpec, mode: "rows" });
+    tab.mutate({ op: "put", model: "Issue", id: rid("i1"), fields: { title: "kept" }, syncGroups: [] }, { clientEventId: "ok" });
+    const command = (name: string, payload: string): MutationOp => ({ op: "command", name, model: "Issue", id: rid("i1"), payload });
+    const badId: MutationOp = { op: "put", model: "Issue", id: "short", fields: { title: "x" }, syncGroups: [] };
+    const erase: MutationOp = { op: "patch", model: "Issue", id: rid("i1"), fields: { title: "lost", body: null } };
+    const refused: Array<[MutationOp, string]> = [
+      [command("nope", ""), "nope"],
+      [badId, "invalid row ID 'short'"],
+      [erase, "'Issue.body' is a CRDT field"],
+      [{ op: "batch", model: "Issue", id: rid("i1"), ops: [badId] }, "invalid row ID 'short'"],
+      [command("run", JSON.stringify([badId])), "invalid row ID 'short'"],
+      [command("run", JSON.stringify([erase])), "'Issue.body' is a CRDT field"],
+    ];
+    refused.forEach(([op], i) => tab.mutate(op, { clientEventId: `c${i}` }));
     await h.settled();
-    expect(tab.rejects.map((r) => r.clientEventId)).toEqual(["c1", "c2"]);
-    expect(tab.rejects[1]!.error).toContain("invalid row ID 'short'");
-    expect(tab.appliedLocalSeq).toBe(2);
-    expect(defaultPending(h.host.opfsHost!.engine!)).toEqual([]);
+    expect(tab.rejects).toEqual(refused.map(([, error], i) => ({ localSeq: i + 2, clientEventId: `c${i}`, error: expect.stringContaining(error) })));
+    expect(tab.result(sub)?.ids).toEqual([rid("i1")]);
+    expect(tab.row("Issue", rid("i1"))?.fields).toMatchObject({ title: { value: "kept" } });
+    expect(tab.row("Issue", rid("i1"))?.fields.body).toBeUndefined();
+    expect(defaultPending(h.host.opfsHost!.engine!)).toEqual(["ok"]);
     h.host.dispose();
   });
 });

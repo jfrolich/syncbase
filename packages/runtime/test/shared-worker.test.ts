@@ -663,7 +663,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     expect(segs.length).toBeGreaterThan(0);
     const unsent: PendingMutation[] = [
       // Written by the host (its own queue, restored into its engine; section 6.5 of RFC 0004).
-      { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: "offline-1", fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
+      { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: rid("offline-1"), fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
     ];
     opfs.files.set("syncbase-pre-v8/pending.sbw1", encodeWire(unsent));
 
@@ -681,13 +681,13 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     expect(second.store.headSeq).toBe(0);
     expect(Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"))).toEqual([]);
     expect(opfs.files.get("syncbase-pre-v8/pending.sbw1")).toEqual(encodeWire(unsent));
-    expect((await second.store.load(Card, "offline-1"))?.title).toBe("Offline");
+    expect((await second.store.load(Card, rid("offline-1")))?.title).toBe("Offline");
     expect(second.store.pendingCount).toBe(1);
     await second.store.connect();
     await Bun.sleep(20);
     expect((await second.store.load(Card, rid("seed-1")))?.title).toBe("Seeded");
     expect(second.store.pendingCount).toBe(0);
-    expect(seeder.get(Card, "offline-1")?.title).toBe("Offline");
+    expect(seeder.get(Card, rid("offline-1"))?.title).toBe("Offline");
     await second.close();
     seeder.dispose();
   });

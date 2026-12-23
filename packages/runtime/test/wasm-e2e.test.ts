@@ -222,14 +222,14 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
       JSON.stringify({
         op: "put",
         model: "Issue",
-        id: "w-1",
+        id: rid("w-1"),
         fields: { title: { t: "String", v: "Stored in Worker" }, teamId: { t: "String", v: "eng" } },
         sync_groups: ["team:eng"],
       }),
     );
     await host.flushL0();
 
-    const raw = host.engine!.get("Issue", "w-1");
+    const raw = host.engine!.get("Issue", rid("w-1"));
     expect(raw).toBeDefined();
     const row = decodeRow(raw!);
     expect(row.fields.title).toEqual({ seq: 1, kind: "scalar", value: "Stored in Worker" });
@@ -271,7 +271,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
           op: {
             op: "put",
             model: "Issue",
-            id: "i2",
+            id: rid("i2"),
             fields: { title: "Hot memtable issue", teamId: "eng", priority: 2 },
             syncGroups: ["team:eng"],
           },
@@ -290,31 +290,31 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     await engine.applyLocal("ov-2", {
       op: "delete",
       model: "Issue",
-      id: "i2",
+      id: rid("i2"),
     });
     await engine.applyLocal("ov-3", {
       op: "put",
       model: "Issue",
-      id: "i3",
+      id: rid("i3"),
       fields: { title: "Unconfirmed issue", teamId: "eng", priority: 3 },
       syncGroups: ["team:eng"],
     });
 
     // Posting-list index scans, sync-group scans, and range scans all see the overlay automatically!
-    expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual(["i3"]);
+    expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual([rid("i3")]);
     expect(engine.scanIndex("Issue", "teamId", "design").map((r) => r.key.id)).toEqual([rid("i1")]);
-    expect(engine.scanSyncGroup("team:eng", "Issue").map((r) => r.key.id)).toEqual(["i3"]);
+    expect(engine.scanSyncGroup("team:eng", "Issue").map((r) => r.key.id)).toEqual([rid("i3")]);
     expect(engine.scanSyncGroup("team:design", "Issue").map((r) => r.key.id)).toEqual([rid("i1")]);
     expect(
-      engine.scanRange("Issue", { startId: rid("i1"), endId: "i4", limit: 10 }).map((r) => r.key.id),
-    ).toEqual([rid("i1"), "i3"]);
+      engine.scanRange("Issue", { startId: rid("i1"), endId: rid("i4"), limit: 10 }).map((r) => r.key.id),
+    ).toEqual([rid("i1"), rid("i3")]);
     // Confirmed base is untouched by the overlay.
     expect(engine.getConfirmed("Issue", rid("i1"))?.fields.teamId).toEqual({
       seq: 1,
       kind: "scalar",
       value: "eng",
     });
-    expect(engine.getConfirmed("Issue", "i2")).not.toBeNull();
+    expect(engine.getConfirmed("Issue", rid("i2"))).not.toBeNull();
 
     // Named fork overlays share the same confirmed base (segments + memtable) with full isolation!
     engine.createOverlay("agent-draft");
@@ -322,14 +322,14 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     await engine.applyLocalToOverlay("agent-draft", "draft-1", {
       op: "patch",
       model: "Issue",
-      id: "i2",
+      id: rid("i2"),
       fields: { teamId: "ops", title: "Moved in draft" },
       syncGroups: ["team:ops"],
     });
 
     expect(
       engine.scanIndexInOverlay("agent-draft", "Issue", "teamId", "ops").map((r) => r.key.id),
-    ).toEqual(["i2"]);
+    ).toEqual([rid("i2")]);
     expect(
       engine.scanIndexInOverlay("agent-draft", "Issue", "teamId", "eng").map((r) => r.key.id),
     ).toEqual([rid("i1")]);
@@ -341,12 +341,12 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
       rejected: [{ clientEventId: "ov-2", reason: "denied" }],
       events: [],
     });
-    expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual(["i2", "i3"]);
+    expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual([rid("i2"), rid("i3")]);
 
     await engine.promoteOverlay("agent-draft");
     expect(engine.listOverlays()).toEqual([]);
-    expect(engine.scanIndex("Issue", "teamId", "ops").map((r) => r.key.id)).toEqual(["i2"]);
-    expect(engine.get("Issue", "i2")?.fields.teamId).toMatchObject({ value: "ops" });
-    expect(engine.get("Issue", "i2")?.fields.title).toMatchObject({ value: "Moved in draft" });
+    expect(engine.scanIndex("Issue", "teamId", "ops").map((r) => r.key.id)).toEqual([rid("i2")]);
+    expect(engine.get("Issue", rid("i2"))?.fields.teamId).toMatchObject({ value: "ops" });
+    expect(engine.get("Issue", rid("i2"))?.fields.title).toMatchObject({ value: "Moved in draft" });
   });
 });

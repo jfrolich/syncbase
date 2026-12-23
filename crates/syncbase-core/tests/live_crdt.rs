@@ -12,6 +12,10 @@ use syncbase_core::{
     SchemaDescriptor, ServerBatch, SyncbaseEngine, TailView, Value,
 };
 
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{rid};
+
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
 
 fn schema() -> SchemaDescriptor {
@@ -30,7 +34,7 @@ fn schema() -> SchemaDescriptor {
             },
             FieldSchema {
                 name: "body".into(),
-                field_type: FieldType::Bytes,
+                field_type: FieldType::Crdt,
                 indexed: false,
                 lazy: false,
                 crdt_codec: Some("append-only".into()),
@@ -68,7 +72,7 @@ impl World {
                 mode: SubMode::Get,
                 overlay: None,
                 confirmed: false,
-                ids: vec!["d".into()],
+                ids: vec![rid("d")],
                 sync_filter: None,
             },
             &schema(),
@@ -162,14 +166,14 @@ impl World {
         self.e
             .tail_view(TailView::Optimistic)
             .unwrap()
-            .get_raw(&RowKey::new("Doc", "d"))
+            .get_raw(&RowKey::new("Doc", rid("d")))
             .unwrap()
             .unwrap()
     }
 
     fn check(&self) {
         assert_eq!(
-            self.held.get(&RowKey::new("Doc", "d")),
+            self.held.get(&RowKey::new("Doc", rid("d"))),
             Some(&self.engine_row())
         );
     }
@@ -178,7 +182,7 @@ impl World {
 fn update(bytes: &[u8]) -> MutationOp {
     MutationOp::CrdtUpdate {
         model: "Doc".into(),
-        id: "d".into(),
+        id: rid("d"),
         field: "body".into(),
         update: bytes.to_vec(),
         sync_groups: None,
@@ -193,7 +197,7 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
         (
             MutationOp::Put {
                 model: "Doc".into(),
-                id: "d".into(),
+                id: rid("d"),
                 fields: BTreeMap::from([("title".to_string(), Value::String("t".into()))]),
                 sync_groups: vec![],
             },
@@ -202,7 +206,7 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
         (
             MutationOp::CrdtCheckpoint {
                 model: "Doc".into(),
-                id: "d".into(),
+                id: rid("d"),
                 field: "body".into(),
                 checkpoint: big.clone(),
                 covered_seq: 0,
@@ -238,7 +242,7 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
     w.server(vec![(
         MutationOp::CrdtCheckpoint {
             model: "Doc".into(),
-            id: "d".into(),
+            id: rid("d"),
             field: "body".into(),
             checkpoint: vec![5u8; 10],
             covered_seq: w.seq,
@@ -254,7 +258,7 @@ fn held_crdt_fields_go_as_deltas_and_rebuild_the_engine_row() {
     w.server(vec![(
         MutationOp::Patch {
             model: "Doc".into(),
-            id: "d".into(),
+            id: rid("d"),
             fields: BTreeMap::from([("title".to_string(), Value::String("u".into()))]),
             sync_groups: None,
         },

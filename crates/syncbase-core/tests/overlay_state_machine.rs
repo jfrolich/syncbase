@@ -21,6 +21,10 @@
 #[path = "common/index_invariants.rs"]
 mod inv;
 
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{rid};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
@@ -235,7 +239,7 @@ enum Action {
 }
 
 fn key() -> impl Strategy<Value = String> {
-    prop::sample::select(&IDS[..]).prop_map(String::from)
+    prop::sample::select(&IDS[..]).prop_map(rid)
 }
 
 fn groups() -> impl Strategy<Value = Vec<String>> {
@@ -539,7 +543,7 @@ fn stale_pending_command_is_skipped_not_fatal() {
     let inc = MutationOp::Command {
         name: "inc".into(),
         model: "Todo".into(),
-        id: "a".into(),
+        id: rid("a"),
         payload: Value::Null,
         sync_groups: None,
     };
@@ -548,7 +552,7 @@ fn stale_pending_command_is_skipped_not_fatal() {
         "p2",
         MutationOp::Patch {
             model: "Todo".into(),
-            id: "a".into(),
+            id: rid("a"),
             fields: [("title".to_string(), Value::String("mine".into()))].into(),
             sync_groups: None,
         },
@@ -560,7 +564,7 @@ fn stale_pending_command_is_skipped_not_fatal() {
             None,
             MutationOp::Put {
                 model: "Todo".into(),
-                id: "a".into(),
+                id: rid("a"),
                 fields: [("votes".to_string(), Value::I64(VOTE_CAP))].into(),
                 sync_groups: vec![],
             },
@@ -572,9 +576,59 @@ fn stale_pending_command_is_skipped_not_fatal() {
     e.apply_server_batch(&batch).unwrap();
     assert_eq!(e.head_seq(), 1);
     assert_eq!(e.pending_mutations().len(), 2);
-    let row = e.get("Todo", "a").unwrap().unwrap();
+    let row = e.get("Todo", &rid("a")).unwrap().unwrap();
     assert_eq!(row.scalar_field("votes"), Some(&Value::I64(VOTE_CAP)));
     assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+}
+
+/// Puts its payload into the document field, or a title when there is none.
+struct Fill;
+
+impl CommandHandler for Fill {
+    fn execute(&self, model: &str, id: &str, _: Option<&RowState>, payload: &Value) -> Result<Vec<MutationOp>> {
+        let field = if matches!(payload, Value::Null) { "body" } else { "title" };
+        Ok(vec![MutationOp::Patch {
+            model: model.into(),
+            id: id.into(),
+            fields: [(field.to_string(), payload.clone())].into(),
+            sync_groups: None,
+        }])
+    }
+}
+
+/// A write the server would refuse, or a command that expands to one, is neither shown nor kept
+/// in any view. An event of the log is not checked again.
+#[test]
+fn a_write_the_server_would_refuse_is_neither_shown_nor_pending() {
+    let mut e = new_engine();
+    e.register_command("fill", Fill);
+    e.create_overlay("draft", false).unwrap();
+    let document = |id: String| MutationOp::Patch {
+        model: "Todo".into(),
+        id,
+        fields: [("body".to_string(), Value::Null)].into(),
+        sync_groups: None,
+    };
+    let fill = |payload| MutationOp::Command { name: "fill".into(), model: "Todo".into(), id: rid("a"), payload, sync_groups: None };
+    let batch = |ops| MutationOp::Batch { model: "Todo".into(), id: rid("a"), ops, sync_groups: None };
+    let title = |id: String| MutationOp::Delete { model: "Todo".into(), id, sync_groups: None };
+    for (op, reason) in [
+        (title("a".into()), "invalid row ID 'a'"),
+        (batch(vec![title(rid("a")), title("b".into())]), "invalid row ID 'b'"),
+        (document(rid("a")), "'Todo.body' is a CRDT field"),
+        (fill(Value::Null), "'Todo.body' is a CRDT field"),
+        (batch(vec![fill(Value::String("t".into())), fill(Value::Null)]), "'Todo.body' is a CRDT field"),
+    ] {
+        let before = snapshot(&e);
+        for err in [e.apply_local("p", op.clone()).unwrap_err(), e.apply_local_to_overlay("draft", "p", op).unwrap_err()] {
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+        assert_eq!(snapshot(&e), before);
+    }
+    e.apply_local("p", fill(Value::String("t".into()))).unwrap();
+    let logged = CommittedEvent::new(1, None, document("a".into()));
+    e.apply_server_batch(&ServerBatch { events: vec![logged], rejected: vec![], head_seq: 1, ..Default::default() }).unwrap();
+    assert_eq!(e.head_seq(), 1);
 }
 
 /// A draft forked from the optimistic view, promoted: the default view's
@@ -586,18 +640,18 @@ fn promoting_a_fork_of_the_optimistic_view_applies_each_write_once() {
     let mut e = new_engine();
     let put = |id: &str, votes: i64| MutationOp::Put {
         model: "Todo".into(),
-        id: id.into(),
+        id: rid(id),
         fields: BTreeMap::from([("title".into(), Value::String(id.into())), ("votes".into(), Value::I64(votes))]),
         sync_groups: vec!["g:1".into()],
     };
     let vote = |id: &str| MutationOp::Command {
         name: "inc".into(),
         model: "Todo".into(),
-        id: id.into(),
+        id: rid(id),
         payload: Value::Null,
         sync_groups: None,
     };
-    let votes = |e: &Engine| match e.view().get("Todo", "a").unwrap().unwrap().scalar_field("votes") {
+    let votes = |e: &Engine| match e.view().get("Todo", &rid("a")).unwrap().unwrap().scalar_field("votes") {
         Some(Value::I64(v)) => *v,
         other => panic!("votes {other:?}"),
     };

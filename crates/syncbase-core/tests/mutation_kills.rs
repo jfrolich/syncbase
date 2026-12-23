@@ -9,6 +9,10 @@ use syncbase_core::{
     Value,
 };
 
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{rid};
+
 fn scalar(seq: u64, v: Value) -> FieldEntry {
     FieldEntry {
         seq,
@@ -230,14 +234,14 @@ fn optimistic_overlay_accessors() {
     let commands = CommandRegistry::new();
     let mut ov = OptimisticOverlay::new();
     assert_eq!(ov.pending_len(), 0);
-    let key = RowKey::new("M", "1");
+    let key = RowKey::new("M", rid("1"));
     assert!(ov.get(&key).is_none());
     for (i, title) in ["a", "b", "c"].iter().enumerate() {
         ov.push_local(
             format!("p{i}"),
             MutationOp::Patch {
                 model: "M".into(),
-                id: "1".into(),
+                id: rid("1"),
                 fields: BTreeMap::from([("t".to_string(), Value::String(title.to_string()))]),
                 sync_groups: None,
             },
@@ -253,7 +257,7 @@ fn optimistic_overlay_accessors() {
         ov.get(&key).unwrap().scalar_field("t"),
         Some(&Value::String("c".into()))
     );
-    assert!(ov.get(&RowKey::new("M", "2")).is_none());
+    assert!(ov.get(&RowKey::new("M", rid("2"))).is_none());
 
     assert_eq!(ov.drop_pending_where(|p| p.client_event_id == "p1"), 1);
     assert_eq!(ov.drop_pending_where(|_| false), 0);
@@ -516,7 +520,7 @@ mod engine {
     fn put(id: &str, fields: &[(&str, &str)], groups: &[&str]) -> MutationOp {
         MutationOp::Put {
             model: "Todo".into(),
-            id: id.into(),
+            id: rid(id),
             fields: fields.iter().map(|(k, v)| (k.to_string(), Value::String(v.to_string()))).collect(),
             sync_groups: groups.iter().map(|g| g.to_string()).collect(),
         }
@@ -525,7 +529,7 @@ mod engine {
     fn patch(id: &str, field: &str, v: &str, groups: Option<&[&str]>) -> MutationOp {
         MutationOp::Patch {
             model: "Todo".into(),
-            id: id.into(),
+            id: rid(id),
             fields: BTreeMap::from([(field.to_string(), Value::String(v.into()))]),
             sync_groups: groups.map(|g| g.iter().map(|s| s.to_string()).collect()),
         }
@@ -538,7 +542,7 @@ mod engine {
     }
 
     fn field(e: &MemEngine, id: &str, f: &str) -> Option<Value> {
-        e.get("Todo", id).unwrap().and_then(|r| r.scalar_field(f).cloned())
+        e.get("Todo", &rid(id)).unwrap().and_then(|r| r.scalar_field(f).cloned())
     }
 
     fn s(v: &str) -> Option<Value> {
@@ -580,9 +584,9 @@ mod engine {
             assert_eq!(e.wal().load_manifest().unwrap().generation, g, "{what} not durable");
             gen = g;
         };
-        e.hydrate_rows(&[(RowKey::new("Todo", "h1"), seed(1, &[("title", "one")]))], Some(1)).unwrap();
+        e.hydrate_rows(&[(RowKey::new("Todo", rid("h1")), seed(1, &[("title", "one")]))], Some(1)).unwrap();
         bumped(&e, "hydrate");
-        e.hydrate_rows(&[(RowKey::new("Todo", "h2"), seed(1, &[("title", "two")]))], Some(1)).unwrap();
+        e.hydrate_rows(&[(RowKey::new("Todo", rid("h2")), seed(1, &[("title", "two")]))], Some(1)).unwrap();
         bumped(&e, "second hydrate at same head");
         assert_eq!(field(&e, "h1", "title"), s("one"), "second hydration overwrote the first");
         let ids: BTreeSet<&str> = e.manifest().replay.iter().map(|r| r.object.as_str()).collect();
@@ -591,17 +595,17 @@ mod engine {
         e.commit_authoritative(None, put("t1", &[("title", "a")], &[])).unwrap();
         e.flush_l0().unwrap();
         bumped(&e, "flush");
-        e.hydrate_rows(&[(RowKey::new("Todo", "h2"), seed(1, &[("title", "two")]))], Some(1)).unwrap();
+        e.hydrate_rows(&[(RowKey::new("Todo", rid("h2")), seed(1, &[("title", "two")]))], Some(1)).unwrap();
         bumped(&e, "hydrate after flush");
         e.flush_l0().unwrap();
         bumped(&e, "second flush");
-        let rows = BTreeMap::from([(RowKey::new("Todo", "i1"), seed(1, &[("title", "imp")]))]);
+        let rows = BTreeMap::from([(RowKey::new("Todo", rid("i1")), seed(1, &[("title", "imp")]))]);
         let (bytes, _) = SegmentBuilder::default().build("imp", 0, &rows, &todo_schema("title"));
         e.import_segment(bytes, "imp", 0).unwrap();
         bumped(&e, "import");
         e.compact_all(0, None).unwrap().unwrap();
         bumped(&e, "compact");
-        e.evict_rows(&[RowKey::new("Todo", "h2")]).unwrap();
+        e.evict_rows(&[RowKey::new("Todo", rid("h2"))]).unwrap();
         bumped(&e, "evict");
         e.reset_confirmed_state().unwrap();
         bumped(&e, "reset");
@@ -668,7 +672,7 @@ mod engine {
         e.apply_local("p1", patch("t1", "status", "mine", None)).unwrap();
 
         // Import a segment that adds a field to the same row.
-        let rows = BTreeMap::from([(RowKey::new("Todo", "t1"), seed(1, &[("note", "imported")]))]);
+        let rows = BTreeMap::from([(RowKey::new("Todo", rid("t1")), seed(1, &[("note", "imported")]))]);
         let (bytes, _) = SegmentBuilder::default().build("imp", 0, &rows, &todo_schema("title"));
         e.import_segment(bytes, "imp", 0).unwrap();
         assert_eq!(field(&e, "t1", "note"), s("imported"));
@@ -705,7 +709,7 @@ mod engine {
         assert_eq!(ids, vec!["keep-allowed", "keep-mixed", "keep-plain", "keep-public"]);
         assert_eq!(field(&e, "t1", "title"), s("d"));
         assert_eq!(field(&e, "t3", "title"), s("f"));
-        assert!(e.get("Todo", "t2").unwrap().is_none());
+        assert!(e.get("Todo", &rid("t2")).unwrap().is_none());
     }
 
     /// Reset keeps the schema version, and new writes after it survive reopen.
@@ -723,7 +727,7 @@ mod engine {
         let e = reopen(e, todo_schema("title"));
         assert_eq!(e.schema_version(), 3);
         assert_eq!(field(&e, "n1", "title"), s("new"));
-        assert!(e.get("Todo", "t1").unwrap().is_none());
-        assert!(e.get("Todo", "t2").unwrap().is_none());
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
+        assert!(e.get("Todo", &rid("t2")).unwrap().is_none());
     }
 }

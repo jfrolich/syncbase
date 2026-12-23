@@ -100,7 +100,7 @@ impl MutationOp {
 }
 
 /// Why `id` cannot be a row's ID, if it cannot. One spelling only, or one UUID could name two rows.
-pub fn row_id_error(id: &str) -> Option<String> {
+fn row_id_error(id: &str) -> Option<String> {
     let valid = id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

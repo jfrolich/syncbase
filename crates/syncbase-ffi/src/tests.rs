@@ -1289,8 +1289,9 @@ impl NativeCommandHandler for AdjustQuarter {
 fn sheet_engine(handler: Option<Arc<dyn NativeCommandHandler>>) -> Arc<SyncbaseNativeEngine> {
     let lock = include_str!("../../../examples/spreadsheet/syncbase.lock.json");
     let commands: Json = serde_json::from_str::<Json>(lock).unwrap()["ir"]["commands"].clone();
-    let schema = schema_json_from_lockfile(lock.into()).unwrap();
-    SyncbaseNativeEngine::open_with_commands(schema, None, Some(commands.to_string()), vec!["adjustQuarter".into()], handler)
+    let mut schema: Json = serde_json::from_str(&schema_json_from_lockfile(lock.into()).unwrap()).unwrap();
+    schema["models"]["BudgetRow"]["fields"].as_array_mut().unwrap().push(json!({ "name": "log", "fieldType": "crdt" }));
+    SyncbaseNativeEngine::open_with_commands(schema.to_string(), None, Some(commands.to_string()), vec!["adjustQuarter".into()], handler)
         .unwrap()
 }
 
@@ -1358,8 +1359,13 @@ fn commands_without_a_handler_queue_and_handler_errors_reject() {
     let bad = |op: Json| e.apply_local("me:x".into(), engine_op_from_client(op.to_string()).unwrap());
     assert!(bad(command("adjustQuarter", json!({ "quarter": "q1", "delta": "lots" }))).is_err());
     assert!(bad(command("noSuchCommand", json!({}))).is_err());
-    let short = bad(command("adjustQuarter", json!({ "quarter": "q1", "delta": 1, "row": "r2" }))).unwrap_err();
-    assert!(short.to_string().contains("invalid row ID 'r2'"), "{short}");
+    for (payload, reason) in [
+        (json!({ "quarter": "q1", "delta": 1, "row": "r2" }), "invalid row ID 'r2'"),
+        (json!({ "quarter": "log", "delta": 1 }), "'BudgetRow.log' is a CRDT field"),
+    ] {
+        let err = bad(command("adjustQuarter", payload)).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
     assert_eq!(pending_ids(&e), ["me:1"]);
 
     // Without a handler, the lockfile's serverOnly `adjustQuarter` queues too.

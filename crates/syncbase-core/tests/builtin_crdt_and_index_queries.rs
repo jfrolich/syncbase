@@ -10,6 +10,10 @@ use syncbase_core::{
     FilterExpr, QuerySpec, SegmentReader, SyncFilter, SyncbaseEngine, Value,
 };
 
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{name_of, rid};
+
 type Engine = SyncbaseEngine<MemoryObjectStore, MemoryWalStore>;
 
 fn field(name: &str, field_type: FieldType) -> FieldSchema {
@@ -94,7 +98,7 @@ fn put_in(
 ) -> MutationOp {
     MutationOp::Put {
         model: "Doc".into(),
-        id: id.into(),
+        id: rid(id),
         fields: fields(&[
             ("title", Value::String(title.into())),
             ("priority", Value::I64(priority)),
@@ -108,7 +112,7 @@ fn put_in(
 fn patch(id: &str, pairs: &[(&str, Value)]) -> MutationOp {
     MutationOp::Patch {
         model: "Doc".into(),
-        id: id.into(),
+        id: rid(id),
         fields: fields(pairs),
         sync_groups: None,
     }
@@ -117,7 +121,7 @@ fn patch(id: &str, pairs: &[(&str, Value)]) -> MutationOp {
 fn del(id: &str) -> MutationOp {
     MutationOp::Delete {
         model: "Doc".into(),
-        id: id.into(),
+        id: rid(id),
         sync_groups: None,
     }
 }
@@ -125,7 +129,7 @@ fn del(id: &str) -> MutationOp {
 fn crdt(id: &str, field: &str, update: Vec<u8>) -> MutationOp {
     MutationOp::CrdtUpdate {
         model: "Doc".into(),
-        id: id.into(),
+        id: rid(id),
         field: field.into(),
         update,
         sync_groups: None,
@@ -137,7 +141,7 @@ fn commit(e: &mut Engine, op: MutationOp) {
 }
 
 fn ids(rows: &[(RowKey, syncbase_core::RowState)]) -> Vec<String> {
-    rows.iter().map(|(k, _)| k.id.clone()).collect()
+    rows.iter().map(|(k, _)| name_of(&k.id)).collect()
 }
 
 /// Ids of the optimistic view's rows whose title holds every token of `q`,
@@ -146,11 +150,11 @@ fn search(e: &Engine, q: &str, limit: Option<usize>, sf: Option<&SyncFilter>) ->
     let mut spec = QuerySpec::new("Doc").with_filter(FilterExpr::text(Some("title".into()), q));
     spec.limit = limit;
     let res = e.view().query(&spec, sf).unwrap();
-    res.hits.into_iter().map(|h| h.id).collect()
+    res.hits.into_iter().map(|h| name_of(&h.id)).collect()
 }
 
 fn crdt_state(e: &Engine, id: &str, field: &str) -> syncbase_core::CrdtFieldState {
-    let row = e.get_raw_confirmed("Doc", id).unwrap().unwrap();
+    let row = e.get_raw_confirmed("Doc", &rid(id)).unwrap().unwrap();
     match &row.fields[field].value {
         FieldValue::Crdt(s) => s.clone(),
         other => panic!("expected CRDT field, got {other:?}"),
@@ -285,7 +289,7 @@ fn stateless_compact_segments_with_builtin_merger() {
     let store = MemoryObjectStore::new();
     store.put("out", bytes).unwrap();
     let footer = SegmentReader::read_footer(&store, "out").unwrap();
-    let row = SegmentReader::get(&store, "out", &footer, &RowKey::new("Doc", "d1"))
+    let row = SegmentReader::get(&store, "out", &footer, &RowKey::new("Doc", rid("d1")))
         .unwrap()
         .unwrap();
     let FieldValue::Crdt(state) = &row.fields["votes"].value else {
