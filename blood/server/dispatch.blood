@@ -2,7 +2,7 @@ namespace syncbase.server
 
 pub struct Mutation { client_event_id: str, coalesced: Vec<str>, op: Result<syncbase.core.MutationOp,InvalidMutation> }
 pub enum Call {
-    Delta(u64,u64), Bootstrap(Vec<str>), Commit(Vec<Mutation>), Partial(syncbase.core.QuerySpec), Read(str,ReadBody)
+    Delta(u64,u64), Bootstrap(Vec<str>), Commit(Vec<Mutation>), Point(str,str), Partial(syncbase.core.QuerySpec), Read(str,ReadBody)
 }
 priv fn bad(message: str) -> Answer { Answer { status: 400, value: .Object([("error",.String(message.clone()))]) } }
 priv fn field(v: syncbase.core.WireValue, k: str) -> Option<str> {
@@ -29,6 +29,7 @@ fn count_of(n: f64) -> u64 {
 }
 priv fn partial(opts: Options, user: User, model: str, index: str, key: str, limit: Option<f64>, cursor: Option<syncbase.core.WireValue>) -> Answer needs { Workspace } {
     if opts.schema.get_model(model) is .None { return bad("unknown model: $model") }
+    if (index == "id" || index == "_id") && limit.is_none() && cursor.is_none() { return Workspace.request(user,.Point(model.clone(),key.clone())) }
     let .Ok(spec) = try partial_spec(opts.schema,model,index,key,limit,cursor) else { return bad("invalid query") }
     Workspace.request(user,.Partial(spec))
 }

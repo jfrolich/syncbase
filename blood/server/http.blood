@@ -31,7 +31,7 @@ pub layer Stub: Workspace {
             .Delta(_,_) => server_batch(Batch { head_seq: 0, delta: .Some((false,false)) })
             .Commit(_) => server_batch(Batch { head_seq: 0 })
             .Bootstrap(_) => .Object([("rows",.Array([])),("headSeq",.Int(0)),("schemaVersion",.Int(1))])
-            .Partial(_) => .Object([("rows",.Array([])),("firstSeq",.Int(0)),("schemaVersion",.Int(1))])
+            .Partial(_) | .Point(_,_) => .Object([("rows",.Array([])),("firstSeq",.Int(0)),("schemaVersion",.Int(1))])
             .Read(_,_) => .Object([])
         }
         Answer { value }

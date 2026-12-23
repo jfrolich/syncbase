@@ -148,14 +148,9 @@ priv fn read_call(mut db: Registry, user: User, call: Call) -> Answer needs { st
             let .Some(v) = move result else { return error_answer() }
             v
         }
-        .Partial(syncbase.core.QuerySpec { model, after: .None, limit: .None, filter: .Some(.Eq { field, value: .String(id) }), .. }) if field == "_id" => provide { syncbase.native_store.FsObjectStore(db.spaces[i].objects.clone()), syncbase.core.BlockHost.None } {
-            let result: Option<syncbase.core.WireValue> = try db.spaces[i].point(model,id,user.sync_groups,db.opts.schema_version)
-            let .Some(v) = move result else { return error_answer() }
-            v
-        }
         .Partial(spec) => return db.spaces[i].read("partial",spec,user.sync_groups,false,db.opts.schema_version)
         .Read(kind,body) => return db.spaces[i].read(kind,body.spec,user.sync_groups,body.analyze,db.opts.schema_version)
-        .Commit(_) => return error_answer()
+        .Commit(_) | .Point(_,_) => return error_answer()
     }
     Answer { value }
 }
@@ -194,6 +189,22 @@ layer Native(state: std.sync.Mutex<Registry>, writes: std.sync.Channel<Ticket>, 
     fn command(name: str, workspace: Option<str>) -> str { command_all(state,name,workspace) }
     fn request(user: User, call: Call) -> Answer {
         if call is .Commit(mutations) { return submit(writes,user,mutations) }
+        if call is .Point(model,id) {
+            // Take the owned row and matching sequence together. The worker
+            // can decode and format it without holding the engine lock.
+            let snapshot: Option<(Option<syncbase.core.Packed>,u64,u32)> = state.with { mut db =>
+                let .Some(i) = index(mut db,user.workspace_id) else { return .None }
+                if db.spaces[i].failed { return .None }
+                provide { syncbase.native_store.FsObjectStore(db.spaces[i].objects.clone()), syncbase.core.BlockHost.None } {
+                    let result: Option<Option<syncbase.core.Packed>> = try db.spaces[i].engine.confirmed_view().get(model,id,mut db.spaces[i].reads)
+                    let .Some(row) = move result else { return .None }
+                    .Some((row,db.spaces[i].engine.head_seq(),db.opts.schema_version))
+                }
+            }
+            let .Some((row,head,version)) = move snapshot else { return error_answer() }
+            let .Ok(value) = try point_result(row,model,id,user.sync_groups,head,version) else { return error_answer() }
+            return Answer { value }
+        }
         state.with { mut db => read_call(mut db,user,call) }
     }
     fn broadcast_head(workspace: str) -> u64 {
