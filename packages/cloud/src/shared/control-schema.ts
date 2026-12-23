@@ -1,3 +1,4 @@
+import { stableId } from "@syncbase/client";
 import type {
   EndUser, JwksConfig, LogEntry, Project, ProjectKey, Provision, RowState, SchemaDescriptor, SchemaVersion,
   Snapshot, StorageBucket, Webhook, WebhookDelivery, Workspace,
@@ -36,13 +37,14 @@ const columns = {
 export const CONTROL_SCHEMA: SchemaDescriptor = {
   models: Object.fromEntries(Object.entries(columns).map(([name, fields]) => [name, {
     name, loadStrategy: "instant", indexes: [], allowedSyncGroupPrefixes: [],
-    fields: Object.entries(fields).map(([name, field]) => ({ name, ...field, lazy: false })),
+    fields: Object.entries({ key: string, ...fields }).map(([name, field]) => ({ name, ...field, lazy: false })),
   }])),
 };
 
 type Scalars = { string: string; number: number; boolean: boolean };
 type Fields<T> = { [K in keyof T]: T[K] extends { fieldType: infer F extends keyof Scalars } ? Scalars[F] : never };
 type Model = keyof typeof columns;
+/** `id` is the project's own name for the item. The replica stores it as `key`, under a UUID made from it. */
 export type ControlRow = {
   [M in Model]: { model: M; id: string; fields: Fields<typeof columns[M]> }
 }[Model];
@@ -137,8 +139,10 @@ export function controlSnapshotToRows(s: ControlSnapshotPayload): ControlRow[] {
   return rows;
 }
 
-export function controlRow(model: string, id: string, row: RowState): ControlRow {
-  const fields = Object.fromEntries(Object.entries(row.fields).map(([name, entry]) => [name, entry.value]));
+export const controlRowId = ({ model, id }: Pick<ControlRow, "model" | "id">) => stableId(model, id);
+
+export function controlRow(model: string, row: RowState): ControlRow {
+  const { key: id, ...fields } = Object.fromEntries(Object.entries(row.fields).map(([name, entry]) => [name, entry.value]));
   return { model, id, fields } as ControlRow;
 }
 

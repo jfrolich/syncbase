@@ -4,6 +4,7 @@ import { createCloudflareSyncbase, MemoryR2Bucket, type CloudflareBindings } fro
 import { acl, scoped } from "../../runtime/test/scope-helpers.ts";
 import { bunSqlite, entry, failAdoption, put } from "../../runtime/test/phase3-helpers.ts";
 import { deferred } from "../../runtime/test/wal-test-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const env: CloudflareBindings = { SYNCBASE_R2: new MemoryR2Bucket(),
   SEQUENCER: { getByName() { throw Error("unexpected RPC"); } }, FANOUT: { getByName() { throw Error("unexpected RPC"); } } };
@@ -35,7 +36,7 @@ test("a commit racing an idle alarm deletion waits for a fresh heartbeat before 
   ctx.storage.deleteAlarm = async () => { deleting.resolve(); await resume.promise; await remove(); };
   await seq.alarm();
   await deleting.promise;
-  const write = seq.commitBatch(entry("x", [{ op: "command", model: "Team", id: "t", name: "start", payload: {} }]));
+  const write = seq.commitBatch(entry("x", [{ op: "command", model: "Team", id: rid("t"), name: "start", payload: {} }]));
   resume.resolve();
   await prepared.promise;
   expect(await ctx.storage.getAlarm()).toBeGreaterThan(Date.now());
@@ -50,7 +51,7 @@ test("a failed SQLite adoption preserves a wake and aborts the owner before recr
   let aborted = false;
   const ctx = { ...state(JSON.stringify(["w", "session:eng"])), abort() { aborted = true; } };
   const host = createCloudflareSyncbase({ schema: scoped,
-    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put("a", { teamId: "eng" }, [])],
+    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put(rid("a"), { teamId: "eng" }, [])],
       outbox: [{ id: "job", topic: "mail", payload: {} }] }) }],
     outbox: { handlers: [{ topic: "mail", async run(_, ctx) { await ctx.ack(); } }] } }, options);
   const room = new host.ScopedRoomDO(ctx, env);
@@ -59,7 +60,7 @@ test("a failed SQLite adoption preserves a wake and aborts the owner before recr
   await room.alarm();
   await ctx.idle();
   await expect(failAdoption(() => room.submitMutations(entry("x", [
-    { op: "command", model: "Issue", id: "a", name: "start", payload: {} },
+    { op: "command", model: "Issue", id: rid("a"), name: "start", payload: {} },
   ])))).rejects.toThrow("adoption failed");
   await ctx.idle();
   expect(aborted).toBeTrue();
@@ -75,13 +76,13 @@ test("a blocked search sink cannot starve the scoped runner; hibernation boot do
   const ctx = state(JSON.stringify(["w", "session:eng"])), search = deferred(), started = deferred(), done = deferred();
   const host = createCloudflareSyncbase({ schema: scoped,
     serverCommands: [{ name: "start", model: "Issue", execute() {
-      return { mutations: [put("a", { teamId: "eng" }, [])], outbox: [{ id: "job", topic: "mail", payload: {} }] };
+      return { mutations: [put(rid("a"), { teamId: "eng" }, [])], outbox: [{ id: "job", topic: "mail", payload: {} }] };
     } }], searchProjection: { projector: () => ({ upserts: [], deletes: [] }), sink: { async emit() { started.resolve(); await search.promise; } } },
     outbox: { handlers: [{ topic: "mail", async run(_, ctx) { await ctx.ack(); done.resolve(); } }] } }, options);
   let room = new host.ScopedRoomDO(ctx, env);
   await ctx.idle();
   await room.updateScopeAcl(acl);
-  await room.submitMutations(entry("x", [{ op: "command", model: "Issue", id: "a", name: "start", payload: {} }]));
+  await room.submitMutations(entry("x", [{ op: "command", model: "Issue", id: rid("a"), name: "start", payload: {} }]));
   await ctx.idle();
   room = new host.ScopedRoomDO(ctx, env);
   await ctx.idle();

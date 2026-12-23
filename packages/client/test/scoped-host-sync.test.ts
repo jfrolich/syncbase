@@ -4,6 +4,7 @@ import { setup, Session, Message, key, row } from "./scoped-helpers.ts";
 import { memoryOpfs } from "./scripted-server.ts";
 import { decodeRow, encodeRows } from "../src/row-codec.ts";
 import type { SyncTransport } from "../src/transport.ts";
+import { rid } from "./rid.ts";
 
 test("a cold room repairs after both its first snapshot and a trimmed delta", async () => {
   const { socket, store, host, wait } = await setup();
@@ -48,12 +49,12 @@ test("crash after cursor removal reopens cold and replaces still-present rows", 
   await first.host.host.withEngine(h => h.forgetScope(key), { stepped: true });
   first.host.host.dispose();
   const next = await setup(root);
-  expect((await next.store.load(Message, "m"))?.text).toBe("initial");
+  expect((await next.store.load(Message, rid("m")))?.text).toBe("initial");
   next.scope.commit([{ op: { ...row, op: "delete" } }]);
   next.store.attachScope(key);
   await next.wait("live");
   expect(next.socket.calls.bootstrap).toBe(1);
-  expect(await next.store.load(Message, "m")).toBeUndefined();
+  expect(await next.store.load(Message, rid("m"))).toBeUndefined();
   next.host.host.dispose();
 });
 
@@ -63,7 +64,7 @@ test("a replica saved in another layout is replaced from snapshots and keeps its
   first.store.attachScope(key);
   await first.wait("live");
   await first.host.host.withEngine(h => h.flushL0(), { stepped: true });
-  const message = (await first.store.load(Message, "m"))!;
+  const message = (await first.store.load(Message, rid("m")))!;
   message.text = "pending";
   await message.save();
   await first.settle();
@@ -81,7 +82,7 @@ test("a replica saved in another layout is replaced from snapshots and keeps its
   next.store.attachScope(key);
   await next.wait("live");
   expect([next.transport.calls.bootstrap, next.socket.calls.bootstrap]).toEqual([1, 1]);
-  expect((await next.store.load(Message, "m"))?.text).toBe("pending");
+  expect((await next.store.load(Message, rid("m")))?.text).toBe("pending");
   expect(next.scope.inbox.map(m => m.scopeKey)).toEqual([key]);
   next.host.host.dispose();
 });
@@ -92,7 +93,7 @@ test("optimistic delete survives migration and a snapshot that omits the hidden 
   first.store.attachScope(key);
   await first.wait("live");
   await first.host.host.withEngine(h => h.flushL0(), { stepped: true });
-  await (await first.store.load(Message, "m"))!.delete();
+  await (await first.store.load(Message, rid("m")))!.delete();
   await first.settle();
   await first.host.host.withEngine(h => h.forgetScope(key), { stepped: true });
   first.host.host.dispose();
@@ -105,7 +106,7 @@ test("optimistic delete survives migration and a snapshot that omits the hidden 
   await next.host.host.withEngine(h => h.replaceScopeConfirmed(key, encodeRows([])), { stepped: true });
   next.scope.process(() => "reject");
   await next.settle();
-  expect(await next.store.load(Message, "m")).toBeUndefined();
+  expect(await next.store.load(Message, rid("m"))).toBeUndefined();
   next.host.host.dispose();
 });
 
@@ -123,13 +124,13 @@ test("workspace 10, scope 900 and intervening 901, workspace 11, detached parent
   workspace.commit([{ op: { op: "patch", model: "Session", id: "a", fields: { title: "eleven" } } }]);
   await settle();
   expect((await store.load(Session, "a"))?.title).toBe("eleven");
-  expect((await store.load(Message, "m"))?.text).toBe("intervening");
+  expect((await store.load(Message, rid("m")))?.text).toBe("intervening");
   expect(transport.calls.partial).toBe(0);
   detach(); offline();
   await wait("detached");
   workspace.commit([{ op: { op: "delete", model: "Session", id: "a" } }]);
   await wait("revoked");
-  expect(await store.load(Message, "m")).toBeUndefined();
+  expect(await store.load(Message, rid("m"))).toBeUndefined();
   host.host.dispose();
 });
 
@@ -138,13 +139,13 @@ test("one collection lease covers load + watcher and a detached cache can be evi
   const col = store.where(Message, "sessionId", "a");
   const loading = col.load();
   const stop = autorun(() => { try { void col.items; } catch (e) { if (!(e instanceof Promise)) throw e; } });
-  expect((await loading).map(m => m.id)).toEqual(["m"]);
+  expect((await loading).map(m => m.id)).toEqual([rid("m")]);
   expect(socket.calls.connect).toBe(1);
   stop();
   await wait("detached");
   await settle();
   expect(socket.connected).toBeFalse();
-  expect(await store.load(Message, "m")).toBeUndefined();
+  expect(await store.load(Message, rid("m"))).toBeUndefined();
   host.host.dispose();
 });
 
@@ -168,7 +169,7 @@ test("row versions reject late relays across restart and a multi-row terminal co
   const first = await setup(root);
   first.store.attachScope(key);
   await first.wait("live");
-  const m = (await first.store.load(Message, "m"))!;
+  const m = (await first.store.load(Message, rid("m")))!;
   // The workspace clock runs ahead of the room before the next room patch.
   first.workspace.seq = 1500;
   first.workspace.commit([{ op: { op: "patch", model: "Session", id: "a", fields: { title: "ahead" } } }]);
@@ -186,7 +187,7 @@ test("row versions reject late relays across restart and a multi-row terminal co
   const next = await setup(root, 2, 1, first.scope);
   next.store.attachScope(key);
   await next.wait("live");
-  const reopened = (await next.store.load(Message, "m"))!;
+  const reopened = (await next.store.load(Message, rid("m")))!;
   next.stream(100, "still late");
   await next.settle();
   expect(reopened.text).toBe("final");
@@ -207,7 +208,7 @@ test("row versions reject late relays across restart and a multi-row terminal co
   const last = await setup(root, 2, 1, next.scope);
   last.store.attachScope(key);
   await last.wait("live");
-  const final = (await last.store.load(Message, "m"))!;
+  const final = (await last.store.load(Message, rid("m")))!;
   last.stream(102, "late second", 901, 3);
   await last.settle();
   expect(final.text).toBe("done");
@@ -218,7 +219,7 @@ test("stream values ignore stale frames, yield to optimistic edits and clear on 
   const { store, scope, stream, host, wait, settle } = await setup();
   const detach = store.attachScope(key);
   await wait("live");
-  const message = (await store.load(Message, "m"))!;
+  const message = (await store.load(Message, rid("m")))!;
   stream(2, "two"); stream(1, "one");
   await settle();
   expect(message.text).toBe("two");
@@ -245,7 +246,7 @@ test("rebootstrap rebases a named overlay, promotion and optimistic delete retai
   const { store, scope, socket, host, wait, settle } = await setup();
   const detach = store.attachScope(key);
   await wait("live");
-  await store.load(Message, "m");
+  await store.load(Message, rid("m"));
   store.createOverlay("draft");
   await store.applyLocalToOverlay("draft", { op: "patch", ...row, fields: { text: "draft" } });
   detach();
@@ -257,8 +258,8 @@ test("rebootstrap rebases a named overlay, promotion and optimistic delete retai
   expect(socket.calls.bootstrap).toBe(2);
   await store.promoteOverlay("draft");
   await settle();
-  expect(store.get(Message, "m")?.text).toBe("draft");
-  await store.get(Message, "m")!.delete();
+  expect(store.get(Message, rid("m"))?.text).toBe("draft");
+  await store.get(Message, rid("m"))!.delete();
   await settle();
   expect(scope.inbox.map(w => w.scopeKey)).toEqual([key, key]);
   host.host.dispose();

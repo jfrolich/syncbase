@@ -11,6 +11,7 @@ import type {
   ObjectStoreListResult,
   ObjectStorePutOptions,
 } from "../src/object-store.ts";
+import { rid } from "../../client/test/rid.ts";
 
 export function deferred<T = void>() {
   let resolve!: (v: T) => void;
@@ -28,7 +29,7 @@ export function ev(seq: number, extra: Partial<CommittedEvent> = {}): CommittedE
   return {
     seq,
     clientEventId: `c-${seq}`,
-    op: { op: "patch", model: "Issue", id: `i${seq}`, fields: { title: `t${seq}` } },
+    op: { op: "patch", model: "Issue", id: rid(`i${seq}`), fields: { title: `t${seq}` } },
     ...extra,
   };
 }

@@ -5,7 +5,8 @@ import Syncbase
 
 // The plan's vocabulary, as `src/shared/plan.ts` and `models.ts` define it for the web app.
 
-let workbookId = "fy2026"
+/// `WORKBOOK_ID` in `plan.ts`: `stableId("fy2026")`.
+let workbookId = "62915d04-96d6-5a27-addf-554a9e6348f9"
 let sheetGroup = "sheet:\(workbookId)"
 
 struct Person: Identifiable, Hashable {

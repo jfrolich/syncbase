@@ -14,10 +14,11 @@ final class BudgetCommandsTests: XCTestCase {
         let commands = Dictionary(uniqueKeysWithValues: BudgetCommands.all.map { ($0.name, $0) })
         for v in vectors {
             let name = try XCTUnwrap(v["name"] as? String)
+            let id = try XCTUnwrap(v["id"] as? String)
             let current = (v["current"] as? [String: Any]).map { fields in
-                SyncbaseRow(model: "BudgetRow", id: "r1", fields: fields.mapValues(Self.value))
+                SyncbaseRow(model: "BudgetRow", id: id, fields: fields.mapValues(Self.value))
             }
-            let ctx = SyncbaseCommandContext(model: "BudgetRow", id: "r1", current: current, payload: Self.value(v["payload"] as Any))
+            let ctx = SyncbaseCommandContext(model: "BudgetRow", id: id, current: current, payload: Self.value(v["payload"] as Any))
             let ops = try XCTUnwrap(commands[name]).expand(ctx)
             // Through JSON both ways, so 3 and 3.0 compare equal as they do on the wire.
             let got = try JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: ops)) as? NSArray
@@ -49,18 +50,19 @@ final class BudgetCommandsTests: XCTestCase {
         let lockfile = try Data(contentsOf: Self.example.appendingPathComponent("syncbase.lock.json"))
         func open(_ user: String) async throws -> SyncbaseClient {
             let client = try SyncbaseClient(
-                config: SyncbaseClientConfig(baseURL: room, lockfile: lockfile, userId: user, syncGroups: ["sheet:fy2026"]),
+                config: SyncbaseClientConfig(baseURL: room, lockfile: lockfile, userId: user, syncGroups: ["sheet:62915d04-96d6-5a27-addf-554a9e6348f9"]),
                 commands: BudgetCommands.all
             )
             try await client.connect()
             return client
         }
         let a = try await open("elena"), b = try await open("marcus")
-        let q3 = { (c: SyncbaseClient) in c.row("BudgetRow", "r07")?["q3"]?.doubleValue }
+        let line = "bf45ae47-6032-5957-abd4-9d16e3fa9ffa" // stableId("r07")
+        let q3 = { (c: SyncbaseClient) in c.row("BudgetRow", line)?["q3"]?.doubleValue }
         let start = try XCTUnwrap(q3(a))
 
-        try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r07", payload: ["quarter": "q3", "delta": 5000])
-        try b.runCommand("adjustQuarter", model: "BudgetRow", id: "r07", payload: ["quarter": "q3", "delta": -2000])
+        try a.runCommand("adjustQuarter", model: "BudgetRow", id: line, payload: ["quarter": "q3", "delta": 5000])
+        try b.runCommand("adjustQuarter", model: "BudgetRow", id: line, payload: ["quarter": "q3", "delta": -2000])
         XCTAssertEqual(q3(a), start + 5000, "predicted at once")
         XCTAssertEqual(q3(b), start - 2000, "predicted at once")
 

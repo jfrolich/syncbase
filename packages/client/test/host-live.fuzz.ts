@@ -40,6 +40,7 @@
 import { describe, expect, test } from "bun:test";
 import { autorun } from "@syncbase/reactive";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
+import { rid } from "./rid.ts";
 import { ScriptedServer, memoryOpfs, type ScriptedTransport } from "./scripted-server.ts";
 import { queryResultFromFrame } from "../src/engine-binding.ts";
 import {
@@ -116,7 +117,7 @@ const spread = defineCommand<string>({
 const commands = [bump, spread];
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
-const IDS = ["a", "b", "c", "d", "e", "f"];
+const IDS = ["a", "b", "c", "d", "e", "f"].map(rid);
 const WORDS = ["rust", "merge", "sync", "fast"];
 const STATUSES = ["todo", "done"];
 const GROUPS = ["", "g:1", "g:2"];
@@ -1272,7 +1273,7 @@ type SliceAction = (typeof SLICE_ACTIONS)[number];
 const ONE_CHANGE_SLICE = new Set<SliceAction>(["sliceMount", "sliceLoad", "sliceUnload", "sliceExpire", "commentServer", "commentLocal"]);
 const sliceCovered = new Map<SliceAction, number>();
 const SLICE_IDS = IDS.slice(0, 4);
-const COMMENT_IDS = ["c0", "c1", "c2", "c3", "c4", "c5"];
+const COMMENT_IDS = ["c0", "c1", "c2", "c3", "c4", "c5"].map(rid);
 
 /** A server answer to `POST /sync/query` as the scripted server gave it. */
 interface Answer {
@@ -1390,7 +1391,7 @@ class SyncWorld extends CacheWorld {
   override async start(): Promise<void> {
     // The server has rows before the first host opens: the first bootstrap brings them.
     this.srv.commit(IDS.map((id) => ({ op: { op: "put", model: "Issue", id, fields: fieldsOf(this.r), syncGroups: this.r.chance(0.3) ? [this.r.pick(["g:1", "g:2"])] : [] } as MutationOp })));
-    this.srv.commit(IDS.slice(0, 3).map((id, i) => ({ op: { op: "put", model: "Comment", id: `c${i}`, fields: { issueId: id, text: "hi" }, syncGroups: [] } as MutationOp })));
+    this.srv.commit(IDS.slice(0, 3).map((id, i) => ({ op: { op: "put", model: "Comment", id: rid(`c${i}`), fields: { issueId: id, text: "hi" }, syncGroups: [] } as MutationOp })));
     await super.start();
     // Connect while views are mounted, and mount more while the first bootstrap runs.
     const connecting = this.stores.map((st) => st.connect().catch(() => {}));
@@ -1499,7 +1500,7 @@ class SyncWorld extends CacheWorld {
       case "hydrate":
       case "partial": {
         const id = r.pick(IDS);
-        if (r.chance(0.5)) this.srv.commit([{ op: { op: "put", model: "Comment", id: `c${r.int(8)}`, fields: { issueId: id, text: r.pick(WORDS) }, syncGroups: [] } as MutationOp }]);
+        if (r.chance(0.5)) this.srv.commit([{ op: { op: "put", model: "Comment", id: rid(`c${r.int(8)}`), fields: { issueId: id, text: r.pick(WORDS) }, syncGroups: [] } as MutationOp }]);
         // Not awaited: offline, a slice the replica lacks stays pending (RFC 0004 section 6.8).
         void store.where(Comment, "issueId", id).load().catch(() => {});
         break;

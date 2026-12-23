@@ -6,11 +6,11 @@
 // period while its sockets are still attached, the object was evicted and woken by the write.
 import { WebSocketSyncTransport } from "@syncbase/client";
 import { hostStore } from "./host-store.ts";
-import { LINEAR_COMMANDS, LINEAR_MODELS, Issue } from "../../linear/src/shared/models.ts";
+import { LINEAR_COMMANDS, LINEAR_MODELS, Issue, TEAM_GROUPS, TEAM_IDS } from "../../linear/src/shared/models.ts";
 
 const BASE = (process.argv[2] ?? "http://127.0.0.1:8799").replace(/\/+$/, "");
 const IDLE_S = Number(process.argv[3] ?? "45");
-const GROUPS = ["team:eng", "team:des", "team:plt"];
+const GROUPS = TEAM_GROUPS;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const redirect = await fetch(`${BASE}/linear/?new`, { redirect: "manual" });
@@ -31,7 +31,7 @@ const connect = async (userId: string) => {
     if (s === "disconnected") drops++;
   });
   await store.connect();
-  const eng = store.where(Issue, "teamId", "eng");
+  const eng = store.where(Issue, "teamId", TEAM_IDS.eng);
   await eng.load();
   return { store, eng, drops: () => drops };
 };

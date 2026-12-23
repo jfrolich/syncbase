@@ -9,6 +9,7 @@ import {
   field,
   hasMany,
   model,
+  stableId,
 } from "@syncbase/client";
 
 export const yjsCodec = createYjsCodec(Y);
@@ -46,6 +47,10 @@ export interface InlineToolCall {
   status: "running" | "done" | "error";
   output?: string;
 }
+
+/** The project the demo opens, and the sync group its runs live in. */
+export const PROJECT_ID = stableId("syncbase");
+export const PROJECT_GROUP = `proj:${PROJECT_ID}`;
 
 @model({ name: "Project" })
 export class Project extends Model {

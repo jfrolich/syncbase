@@ -15,6 +15,7 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, entry, sortRows, uniqueTag } from "./phase3-helpers.ts";
 import { issueSchema, loadIndexWasm } from "./search-index-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 export const GROUPS = ["team:a", "team:b"];
 export const schema = issueSchema();
@@ -82,7 +83,7 @@ export function compactorOn(w: Workspace, store: ObjectStoreLike = w.store, opti
 export async function flushRounds(seq: WorkspaceSequencer, tag: string, count: number): Promise<void> {
   for (let i = 0; i < count; i++) {
     await seq.commitBatch(
-      entry(uniqueTag(tag), [put(`${tag}-${i}`, `rust range ${i}`), ...(i > 0 ? [put(`${tag}-0`, `merge index ${i}`)] : [])], GROUPS),
+      entry(uniqueTag(tag), [put(rid(`${tag}-${i}`), `rust range ${i}`), ...(i > 0 ? [put(rid(`${tag}-0`), `merge index ${i}`)] : [])], GROUPS),
     );
     await seq.flushL0ToR2();
   }

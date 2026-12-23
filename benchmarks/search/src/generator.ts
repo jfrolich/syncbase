@@ -159,7 +159,7 @@ function pickCdf(cdf: readonly number[], u: number): number {
   return cdf.length - 1;
 }
 
-export const rowId = (i: number) => `iss-${String(i).padStart(7, "0")}`;
+export const rowId = (i: number) => `00000000-0000-0000-0000-${String(i).padStart(12, "0")}`;
 
 /** Generates rows and, as a side effect, exact per-rank document frequencies. */
 export class IssueGenerator {

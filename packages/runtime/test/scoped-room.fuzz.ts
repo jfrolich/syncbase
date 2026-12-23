@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { MemoryObjectStore, ScopedSyncRoom, deleteScope, createSyncbaseWorker, objectStoreAsR2Bucket } from "../src/index.ts";
 import { acl, common } from "./scope-helpers.ts";
 import { bunSqlite, entry, put, patch } from "./phase3-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 test("50 independent rooms: changing ACLs, FIFO writes, cold reads and deletes", async () => {
   const objectStore = new MemoryObjectStore();
   await Promise.all(Array.from({ length: 50 }, async (_, n) => {
-    const id = `s${n}`, scopeKey = `session:${id}`;
+    const id = rid(`s${n}`), scopeKey = `session:${id}`;
     const room = new ScopedSyncRoom({ ...common, objectStore, scopeKey, acl, sql: bunSqlite() });
     const worker = createSyncbaseWorker({ ...common, getObjectStore: () => objectStore, getR2: () => objectStoreAsR2Bucket(objectStore),
       authenticate: async () => ({ workspaceId: "org", userId: "u", syncGroups: room.acl.syncGroups }),

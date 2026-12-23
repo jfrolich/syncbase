@@ -25,6 +25,7 @@ import {
   WorkspaceSequencer,
   compactWorkspaceR2,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -207,7 +208,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Initial", votes: 1, teamId: "eng" },
             syncGroups: ["team:eng"],
           },
@@ -221,11 +222,11 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 2, clientEventId: "c-2", op: { op: "delete", model: "Issue", id: "i1" } },
+        { localSeq: 2, clientEventId: "c-2", op: { op: "delete", model: "Issue", id: rid("i1") } },
         {
           localSeq: 3,
           clientEventId: "c-3",
-          op: { op: "patch", model: "Issue", id: "i1", fields: { title: "Late patch" } },
+          op: { op: "patch", model: "Issue", id: rid("i1"), fields: { title: "Late patch" } },
         },
       ],
     });
@@ -242,7 +243,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       flushThresholdEvents: 100,
     });
     await restarted.ensureInitialized();
-    expect(await restarted.getAuthoritativeRow("Issue", "i1")).toBeNull();
+    expect(await restarted.getAuthoritativeRow("Issue", rid("i1"))).toBeNull();
 
     // EdgeSegmentReader must NOT return the deleted+patched row
     const edge = new EdgeSegmentReader(r2);
@@ -260,7 +261,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Revived", votes: 2, teamId: "eng" },
             syncGroups: ["team:eng"],
           },
@@ -334,7 +335,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Cmd test", votes: 10, teamId: "eng" },
             syncGroups: ["team:eng"],
           },
@@ -346,7 +347,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
             op: "command",
             name: "upvote",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             payload: { by: 5 },
           },
         },
@@ -362,7 +363,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     // A client with NO command handler registered can still apply the broadcast batch!
     const dumbClient = new RustEngine((await loadSyncbaseWasm()) as unknown as RustWasmModule, schema);
     await dumbClient.applyServerBatch(broadcastEvents[0]!);
-    expect(dumbClient.get("Issue", "i1")?.fields.votes).toEqual({
+    expect(dumbClient.get("Issue", rid("i1"))?.fields.votes).toEqual({
       seq: 2,
       kind: "scalar",
       value: 15,
@@ -395,7 +396,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         {
           localSeq: 1,
           clientEventId: "closing-1",
-          op: { op: "put", model: "Issue", id: "i1", fields: { title: "Heard", votes: 0, teamId: "eng" }, syncGroups: ["team:eng"] },
+          op: { op: "put", model: "Issue", id: rid("i1"), fields: { title: "Heard", votes: 0, teamId: "eng" }, syncGroups: ["team:eng"] },
         },
       ],
     });
@@ -447,7 +448,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "s1",
+            id: rid("s1"),
             fields: { title: "Injected", votes: 0, teamId: "secret" },
             syncGroups: ["team:secret"],
           },
@@ -470,7 +471,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "s1",
+            id: rid("s1"),
             fields: { title: "Top Secret", votes: 0, teamId: "secret" },
             syncGroups: ["team:secret"],
           },
@@ -478,7 +479,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         {
           localSeq: 2,
           clientEventId: "sec-2",
-          op: { op: "patch", model: "Issue", id: "s1", fields: { title: "Still Secret" } },
+          op: { op: "patch", model: "Issue", id: rid("s1"), fields: { title: "Still Secret" } },
         },
       ],
     });
@@ -501,7 +502,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "shared-1",
+            id: rid("shared-1"),
             fields: { title: "Shared", votes: 0, teamId: "eng" },
             syncGroups: ["team:eng", "team:secret"],
           },
@@ -521,7 +522,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "patch",
             model: "Issue",
-            id: "shared-1",
+            id: rid("shared-1"),
             fields: { title: "Now Secret Only" },
             syncGroups: ["team:secret"],
           },
@@ -529,7 +530,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       ],
     });
     expect(engSock.sent.some(m => m.type === "evict")).toBe(false);
-    expect(engSock.sent.at(-1)?.batch.evictedKeys).toEqual([{ model: "Issue", id: "shared-1" }]);
+    expect(engSock.sent.at(-1)?.batch.evictedKeys).toEqual([{ model: "Issue", id: rid("shared-1") }]);
   });
 
   test("Bug 6: Fan-out prevSeq detects dropped frames without false positives on filtered events", async () => {
@@ -566,28 +567,28 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 1, clientEventId: "g1", op: { op: "put", model: "Issue", id: "i1", fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 1, clientEventId: "g1", op: { op: "put", model: "Issue", id: rid("i1"), fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
     await seq.commitBatch({
       userId: "bob",
       syncGroups: ["team:other"],
       mutations: [
-        { localSeq: 1, clientEventId: "g2", op: { op: "put", model: "Issue", id: "o1", fields: { title: "Other", teamId: "other" }, syncGroups: ["team:other"] } },
+        { localSeq: 1, clientEventId: "g2", op: { op: "put", model: "Issue", id: rid("o1"), fields: { title: "Other", teamId: "other" }, syncGroups: ["team:other"] } },
       ],
     });
     await seq.commitBatch({
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 2, clientEventId: "g3", op: { op: "put", model: "Issue", id: "i3", fields: { title: "Three", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 2, clientEventId: "g3", op: { op: "put", model: "Issue", id: rid("i3"), fields: { title: "Three", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
     await seq.commitBatch({
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 3, clientEventId: "g4", op: { op: "put", model: "Issue", id: "i4", fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 3, clientEventId: "g4", op: { op: "put", model: "Issue", id: rid("i4"), fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
 
@@ -649,10 +650,10 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     expect(fetchDeltaCalls).toBe(2);
     expect(sync().headSeq).toBe(4);
     expect(store.headSeq).toBe(4);
-    expect(await title("i1")).toBe("One");
-    expect(await title("i3")).toBe("Three");
-    expect(await title("i4")).toBe("Four");
-    expect(await store.load(IssueModel, "o1")).toBeUndefined();
+    expect(await title(rid("i1"))).toBe("One");
+    expect(await title(rid("i3"))).toBe("Three");
+    expect(await title(rid("i4"))).toBe("Four");
+    expect(await store.load(IssueModel, rid("o1"))).toBeUndefined();
     store.dispose();
     host.host.dispose();
   });

@@ -34,6 +34,7 @@ import {
   compactWorkspaceR2,
   syncGroupPartitionResolver,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 // ---------------------------------------------------------------------------
 // Deterministic Seeded PRNG (mulberry32)
@@ -446,7 +447,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     for (const n of nodes) {
       const allowed = new Set(n.syncGroups);
       // Check every confirmed row in the host's engine directly!
-      for (const id of ["i1", "i2", "i3", "i4", "s1"]) {
+      for (const id of [rid("i1"), rid("i2"), rid("i3"), rid("i4"), rid("s1")]) {
         const conf = n.tab.confirmed("SimIssue", id);
         if (conf && conf.syncGroups.length > 0) {
           expect(conf.syncGroups.some((g) => allowed.has(g))).toBe(true);
@@ -456,7 +457,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   };
 
   // Run 40 simulation ticks with mixed client ops, network faults, DO restarts, flushes & compactions!
-  const rowIds = ["i1", "i2", "i3", "i4"];
+  const rowIds = [rid("i1"), rid("i2"), rid("i3"), rid("i4")];
   let writeSeq = 0;
 
   for (tick = 1; tick <= 40; tick++) {
@@ -465,7 +466,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     if (action <= 5) {
       // Client mutation (Put, Patch, Delete, Command, CRDT counter, or unauthorized attempt)
       const node = rng.pick(nodes);
-      const id = node.userId === "dave" ? "s1" : rng.pick(rowIds);
+      const id = node.userId === "dave" ? rid("s1") : rng.pick(rowIds);
       const opKind = rng.int(0, 6);
 
       if (opKind === 0) {
@@ -539,7 +540,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
           .create(
             SimIssue,
             { title: "HACK", teamId: "secret", votes: 999 },
-            { id: "s1", syncGroups: ["team:secret"] },
+            { id: rid("s1"), syncGroups: ["team:secret"] },
           )
           .save();
       }
@@ -658,7 +659,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   await authoritative.ensureInitialized();
 
   const serverLive = new Map<string, RowState>();
-  for (const id of [...rowIds, "s1"]) {
+  for (const id of [...rowIds, rid("s1")]) {
     const row = await authoritative.getAuthoritativeRow("SimIssue", id);
     if (row && !isRowDeleted(row)) {
       serverLive.set(id, row);
@@ -666,7 +667,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   }
 
   // Invariant: Alice's unauthorized HACK write must NEVER exist on the server!
-  const s1Server = serverLive.get("s1");
+  const s1Server = serverLive.get(rid("s1"));
   if (s1Server) {
     expect(s1Server.fields.title).not.toMatchObject({ value: "HACK" });
   }
@@ -805,7 +806,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
         const row = rng.chance(0.7) && held.length > 0 ? await live.store.load(SimIssue, rng.pick(held).key.id) : null;
         if (!row) {
           const g = rng.pick(mine);
-          await live.store.create(SimIssue, { title: `c${step}`, teamId: g.slice(5), votes: step }, { id: `own-${step}`, syncGroups: [g] }).save();
+          await live.store.create(SimIssue, { title: `c${step}`, teamId: g.slice(5), votes: step }, { id: rid(`own-${step}`), syncGroups: [g] }).save();
         } else if (rng.chance(0.2)) {
           await row.delete();
         } else {
@@ -816,7 +817,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
       } else if (act <= 2) {
         const g = rng.pick(groups);
         const clash = rng.chance(0.4);
-        const id = clash ? `clash-${rng.int(1, 2)}` : `${g.replace("team:", "")}-${rng.int(1, 3)}`;
+        const id = rid(clash ? `clash-${rng.int(1, 2)}` : `${g.replace("team:", "")}-${rng.int(1, 3)}`);
         if (clash && rng.chance(0.2)) {
           deliver(await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [
             { localSeq: ++mutId, clientEventId: `pm-${mutId}`, op: { op: "delete", partition: g, model: "SimIssue", id } }] }), faults);
@@ -847,14 +848,14 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
       } else if (act === 4) {
         const src = getPartition("team:eng");
         await src.ensureInitialized();
-        const cand = await src.getAuthoritativeRow("SimIssue", "eng-1");
+        const cand = await src.getAuthoritativeRow("SimIssue", rid("eng-1"));
         if (cand && !isRowDeleted(cand)) {
           const conflict = await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [{
             clientEventId: `foreign-${step}`, localSeq: ++mutId,
-            op: { op: "patch", partition: "team:eng", model: "SimIssue", id: "eng-1", fields: {}, syncGroups: ["team:design"] },
+            op: { op: "patch", partition: "team:eng", model: "SimIssue", id: rid("eng-1"), fields: {}, syncGroups: ["team:design"] },
           }] });
           // The connected client may have deleted the row meanwhile.
-          const still = await src.getAuthoritativeRow("SimIssue", "eng-1");
+          const still = await src.getAuthoritativeRow("SimIssue", rid("eng-1"));
           if (still && !isRowDeleted(still)) expect(conflict.rejected[0]?.reason).toBe("immutable_partition_key");
           expect(conflict.rejected).toHaveLength(1);
         }
@@ -878,10 +879,10 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
     // One more write in each of its partitions shows the client what it missed.
     for (const g of mine) {
       deliver(await sharded.commitBatch({ userId: "admin", syncGroups: groups, mutations: [{ localSeq: ++mutId, clientEventId: `pm-${mutId}`,
-        op: { op: "put", partition: g, model: "SimIssue", id: `last-${g}`, fields: { title: "last", teamId: g.slice(5), votes: 0 }, syncGroups: [g] } }] }));
+        op: { op: "put", partition: g, model: "SimIssue", id: rid(`last-${g}`), fields: { title: "last", teamId: g.slice(5), votes: 0 }, syncGroups: [g] } }] }));
     }
     const { partitionSeqs } = await sharded.getHeadSeq(mine);
-    await until(() => !live.store.hostSyncStatus!.error && mine.every((g) => live.confirmed("SimIssue", `last-${g}`)));
+    await until(() => !live.store.hostSyncStatus!.error && mine.every((g) => live.confirmed("SimIssue", rid(`last-${g}`))));
     const status = live.store.hostSyncStatus!;
     expect(status).toMatchObject({ error: null, pending: 0 });
     // A snapshot's rows can be ahead of its cursor.
@@ -903,7 +904,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
     }
     for (const [id, rows] of stored) {
       // The hidden row of a clash stays out until its next put when the shown one was deleted.
-      if (!id.startsWith("clash-") || rows.length === 2) expect([id, shown.get(id)?.partition]).toEqual([id, rows[0]![0]]);
+      if (![rid("clash-1"), rid("clash-2")].includes(id) || rows.length === 2) expect([id, shown.get(id)?.partition]).toEqual([id, rows[0]![0]]);
       if (rows.length === 2) {
         expect(status.idClashes?.map((c) => [c.key.id, c.shown, c.hidden])).toContainEqual([id, ...mine]);
       }
@@ -952,7 +953,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
           op: "put" as const,
           partition: g,
           model: "SimIssue",
-          id: `tail-${mutId}`,
+          id: rid(`tail-${mutId}`),
           fields: { title: "tail", teamId: g.replace("team:", ""), votes: 1 },
           syncGroups: [g],
         },

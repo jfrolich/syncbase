@@ -15,6 +15,7 @@ import {
   model,
 } from "../src/index.ts";
 import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
+import { rid } from "./rid.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -43,10 +44,10 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
   test("SyncbaseQuery supports where, whereIn, whereRange, search, orderBy, offset, limit, first, count", async () => {
     const store = hostStore(["team:eng", "team:design"]);
     const rows = [
-      { id: "t1", title: "Rust segment range reader", teamId: "eng", priority: 1, status: "in_progress" },
-      { id: "t2", title: "Cloudflare R2 range cache", teamId: "eng", priority: 2, status: "todo" },
-      { id: "t3", title: "Linear dark theme polish", teamId: "design", priority: 3, status: "done" },
-      { id: "t4", title: "OPFS offline queue replay", teamId: "eng", priority: 4, status: "todo" },
+      { id: rid("t1"), title: "Rust segment range reader", teamId: "eng", priority: 1, status: "in_progress" },
+      { id: rid("t2"), title: "Cloudflare R2 range cache", teamId: "eng", priority: 2, status: "todo" },
+      { id: rid("t3"), title: "Linear dark theme polish", teamId: "design", priority: 3, status: "done" },
+      { id: rid("t4"), title: "OPFS offline queue replay", teamId: "eng", priority: 4, status: "todo" },
     ];
     for (const r of rows) {
       const m = store.create(Task, r, { id: r.id, syncGroups: [`team:${r.teamId}`] });
@@ -66,12 +67,12 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     expect(store.queryStatus(q)).toBe("pending");
     await store.preload(q);
     expect(store.queryStatus(q)).toBe("ready");
-    expect(q.all().map((t) => t.id)).toEqual(["t2", "t1"]);
-    expect((await cached(store, () => q.first()))?.id).toBe("t2");
+    expect(q.all().map((t) => t.id)).toEqual([rid("t2"), rid("t1")]);
+    expect((await cached(store, () => q.first()))?.id).toBe(rid("t2"));
     expect(await cached(store, () => q.count())).toBe(2);
     const paged = store.query(Task).orderBy("priority", "asc").offset(1).limit(2);
     await store.preload(paged);
-    expect(paged.all().map((t) => t.id)).toEqual(["t2", "t3"]);
+    expect(paged.all().map((t) => t.id)).toEqual([rid("t2"), rid("t3")]);
     store.dispose();
   });
 
@@ -80,7 +81,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     const opfs = memoryOpfs();
     const srv = new ScriptedServer(wasm, buildSchemaDescriptor([Task]));
     srv.commit([
-      { op: { op: "put", model: "Task", id: "t1", fields: { title: "Legacy task", teamId: "eng", status: "open", priority: 1 }, syncGroups: ["team:eng"] } as MutationOp },
+      { op: { op: "put", model: "Task", id: rid("t1"), fields: { title: "Legacy task", teamId: "eng", status: "open", priority: 1 }, syncGroups: ["team:eng"] } as MutationOp },
     ]);
     const open = (schemaVersion: number, migrations?: SchemaMigration[], transport = true) =>
       createInProcessHost({
@@ -97,7 +98,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     const hostV1 = open(1);
     const storeV1 = new SyncedStore({ models: [Task], host: hostV1, schemaVersion: 1, syncGroups: ["team:eng"] });
     await storeV1.connect();
-    expect((await storeV1.load(Task, "t1"))?.status).toBe("open");
+    expect((await storeV1.load(Task, rid("t1")))?.status).toBe("open");
     await hostV1.host.opfsHost!.flushL0();
     storeV1.dispose();
     hostV1.host.dispose();
@@ -123,7 +124,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     // v2, offline: the host migrates the replica as it opens it; the tab reads it at once.
     const hostV2 = open(2, [migrateOpenToTodo], false);
     const storeV2 = new SyncedStore({ models: [Task], host: hostV2, schemaVersion: 2, syncGroups: ["team:eng"] });
-    expect((await storeV2.load(Task, "t1"))?.status).toBe("todo");
+    expect((await storeV2.load(Task, rid("t1")))?.status).toBe("todo");
     expect(hostV2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
     // A tab of the old version is refused by the new host.
     const oldTab = new SyncedStore({ models: [Task], host: hostV2, schemaVersion: 1, syncGroups: ["team:eng"] });
@@ -137,7 +138,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     // The migrated replica was saved at v2: reopening v2 needs no migration.
     const hostV2b = open(2, [migrateOpenToTodo], false);
     const storeV2b = new SyncedStore({ models: [Task], host: hostV2b, schemaVersion: 2 });
-    expect((await storeV2b.load(Task, "t1"))?.status).toBe("todo");
+    expect((await storeV2b.load(Task, rid("t1")))?.status).toBe("todo");
     expect(hostV2b.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "same" });
     storeV2b.dispose();
     hostV2b.host.dispose();
@@ -145,7 +146,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     // Downgrade to v1 without a migration path: the replica is discarded, not misread.
     const hostDown = open(1, undefined, false);
     const storeDown = new SyncedStore({ models: [Task], host: hostDown, schemaVersion: 1 });
-    expect(await storeDown.load(Task, "t1")).toBeUndefined();
+    expect(await storeDown.load(Task, rid("t1"))).toBeUndefined();
     expect(hostDown.host.opfsHost!.openedReplica).toEqual({ savedVersion: 2, outcome: "discarded" });
     storeDown.dispose();
     hostDown.host.dispose();
@@ -176,9 +177,9 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
       op: { op: "put", model: name, id, fields, syncGroups: ["team:eng"] } as MutationOp,
     });
     srv.commit([
-      put("Card", "c1", { title: "Alpha", status: "todo", rank: 2 }),
+      put("Card", rid("c1"), { title: "Alpha", status: "todo", rank: 2 }),
       put("Card", "c2", { title: "Beta", status: "done", rank: 5 }),
-      put("Label", "l1", { cardId: "c1" }),
+      put("Label", "l1", { cardId: rid("c1") }),
     ]);
     const open = (models: ModelClass[], online: boolean) =>
       createInProcessHost({
@@ -206,7 +207,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
     const offline = open([CardV1], false);
     const second = new SyncedStore({ models: [CardV1], host: offline, syncGroups: ["team:eng"] });
-    const c1 = await second.load(CardV1, "c1");
+    const c1 = await second.load(CardV1, rid("c1"));
     expect(offline.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "same" });
     c1!.status = "done";
     void c1!.save();
@@ -222,15 +223,15 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
       await settle(host, store);
       return f();
     };
-    await store.load(Card, "c1");
+    await store.load(Card, rid("c1"));
     expect(host.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "rebuilt" });
     const ids = (rows: ReadonlyArray<Model>) => rows.map((r) => r.id).sort();
     // The confirmed rows, by the indexes this schema added; the unsent write over them.
-    expect(ids(await read(() => store.query(Card).where("status", "done").all()))).toEqual(["c1", "c2"]);
+    expect(ids(await read(() => store.query(Card).where("status", "done").all()))).toEqual([rid("c1"), "c2"]);
     expect(ids(await read(() => store.query(Card).where("status", "todo").all()))).toEqual([]);
     expect(ids(await read(() => store.query(Card).where("rank", 5).all()))).toEqual(["c2"]);
-    expect(ids(await read(() => store.query(Card).whereRange("rank", { gte: 2 }).all()))).toEqual(["c1", "c2"]);
-    expect(ids(await read(() => store.query(Label).where("cardId", "c1").all()))).toEqual(["l1"]);
+    expect(ids(await read(() => store.query(Card).whereRange("rank", { gte: 2 }).all()))).toEqual([rid("c1"), "c2"]);
+    expect(ids(await read(() => store.query(Label).where("cardId", rid("c1")).all()))).toEqual(["l1"]);
     expect(store.pendingCount).toBe(1);
     await host.host.opfsHost!.flushL0();
     store.dispose();
@@ -239,7 +240,7 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
     // Saved under the new schema now: the next open takes it as it is.
     const again = open([Card, Label], false);
     const last = new SyncedStore({ models: [Card, Label], host: again, syncGroups: ["team:eng"] });
-    await last.load(Card, "c1");
+    await last.load(Card, rid("c1"));
     expect(again.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "same" });
     expect(ids(await (async () => {
       last.query(Card).where("rank", 5).all();
@@ -270,14 +271,14 @@ describe("@syncbase/client query builder, schema migrations & sync-group revocat
 
   test("revokeSyncGroups purges unauthorized cached rows immediately", async () => {
     const store = hostStore(["team:eng", "team:secret"]);
-    await store.create(Task, { title: "Public eng", teamId: "eng" }, { id: "t1", syncGroups: ["team:eng"] }).save();
-    await store.create(Task, { title: "Top secret", teamId: "secret" }, { id: "t2", syncGroups: ["team:secret"] }).save();
+    await store.create(Task, { title: "Public eng", teamId: "eng" }, { id: rid("t1"), syncGroups: ["team:eng"] }).save();
+    await store.create(Task, { title: "Top secret", teamId: "secret" }, { id: rid("t2"), syncGroups: ["team:secret"] }).save();
 
     expect((await cached(store, () => store.all(Task))).length).toBe(2);
     const evicted = await store.revokeSyncGroups(["team:secret"]);
     expect(evicted).toBe(1);
-    expect(store.all(Task).map((t) => t.id)).toEqual(["t1"]);
-    expect(store.get(Task, "t2")).toBeUndefined();
+    expect(store.all(Task).map((t) => t.id)).toEqual([rid("t1")]);
+    expect(store.get(Task, rid("t2"))).toBeUndefined();
     store.dispose();
   });
 });

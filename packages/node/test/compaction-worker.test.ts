@@ -5,6 +5,7 @@ import path from "node:path";
 import type { SchemaDescriptor } from "@syncbase/client";
 import { MemoryObjectStore, type ObjectStoreLike, type SyncbaseMetricEvent } from "@syncbase/runtime";
 import { type ClusterSyncbaseServer, FileSystemObjectStore, createClusterSyncbaseServer } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const SCHEMA: SchemaDescriptor = {
   models: {
@@ -67,7 +68,7 @@ async function writeWorkload(mutate: (user: string, op: unknown) => Promise<unkn
   await Promise.all(
     Array.from({ length: 4 }, async (_, w) => {
       for (let i = 0; i < 3; i++) {
-        const id = `r${round}-${w}-${i}`;
+        const id = rid(`r${round}-${w}-${i}`);
         await mutate(`w${w}`, {
           op: "put",
           model: "Note",

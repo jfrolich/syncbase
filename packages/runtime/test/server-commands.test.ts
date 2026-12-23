@@ -9,11 +9,12 @@ import {
 } from "../src/index.ts";
 import { at, bunSqlite, entry, put, patch, schema } from "./phase3-helpers.ts";
 import { deferred, PausableStore } from "./wal-test-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const wasm = await loadSyncbaseWasm();
 const workspaceId = "ws";
 const prefix = "workspaces/ws";
-const command = (payload: unknown): MutationOp => ({ op: "command", name: "add", model: "Issue", id: "a", payload });
+const command = (payload: unknown): MutationOp => ({ op: "command", name: "add", model: "Issue", id: rid("a"), payload });
 const add = defineServerCommand<number>({ name: "add", model: "Issue", execute(ctx) {
   if (ctx.payload < 0) ctx.reject("negative");
   return { mutations: [patch(ctx.id, { votes: Number(ctx.current?.fields.votes?.value ?? 0) + ctx.payload })] };
@@ -21,7 +22,7 @@ const add = defineServerCommand<number>({ name: "add", model: "Issue", execute(c
 /** Commits a receipt and a far-off job, and no domain event. */
 const later = defineServerCommand({ name: "later", model: "Issue",
   execute: ({ id }) => ({ mutations: [], outbox: [{ id, topic: "later", payload: null, deliverAt: Date.now() + 1e9 }] }) });
-const quiet = (id: string) => entry(id, [{ op: "command", name: "later", model: "Issue", id, payload: null }]);
+const quiet = (id: string) => entry(id, [{ op: "command", name: "later", model: "Issue", id: rid(id), payload: null }]);
 
 test("a cold read sees earlier staged writes, but readers and an alarm cannot see the staged prefix", async () => {
   const sql = bunSqlite();
@@ -29,7 +30,7 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
   const segmentCodec = createWasmSegmentCodec(wasm);
   const base = { workspaceId, schema, sql, segmentCodec };
   const first = new WorkspaceSequencer({ ...base, objectStore: store });
-  await first.commitBatch(entry("seed", [put("cold", { votes: 5 }, ["team:b"])]));
+  await first.commitBatch(entry("seed", [put(rid("cold"), { votes: 5 }, ["team:b"])]));
   await first.flushL0ToR2();
   const started = deferred(), resume = deferred();
   const slow = new PausableStore(store);
@@ -39,14 +40,14 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
     return read(key, opts);
   };
   const copy = defineServerCommand({ name: "copy", model: "Issue", async execute(ctx) {
-    const cold = await ctx.getRow("Issue", "cold");
-    const earlier = await ctx.getRow("Issue", "a");
+    const cold = await ctx.getRow("Issue", rid("cold"));
+    const earlier = await ctx.getRow("Issue", rid("a"));
     return { mutations: [patch(ctx.id, { votes: Number(cold?.fields.votes?.value) + Number(earlier?.fields.votes?.value) })] };
   } });
   const seq = new WorkspaceSequencer({ ...base, objectStore: slow, serverCommands: [add, copy] });
   const pending = seq.commitMultiUserBatch([entry("one", [command(3)]),
     { ...entry("two", [command(-8)]), userId: "bob" },
-    entry("three", [{ op: "command", model: "Issue", id: "b", name: "copy", payload: null }], ["team:a"])]);
+    entry("three", [{ op: "command", model: "Issue", id: rid("b"), name: "copy", payload: null }], ["team:a"])]);
   await started.promise;
   let flushed = false;
   const alarm = seq.onAlarm().then(() => { flushed = true; });
@@ -55,7 +56,7 @@ test("a cold read sees earlier staged writes, but readers and an alarm cannot se
   expect(seq.readHotRows(undefined)).toEqual([]);
   const result = await new EdgeSegmentReader(store, segmentCodec).readDeclarativeQuery({ workspaceId, schema,
     spec: { model: "Issue" }, syncGroups: ["team:b"], tail: m => seq.readTail(m) });
-  expect(result.hits.map(h => h.id)).toEqual(["cold"]);
+  expect(result.hits.map(h => h.id)).toEqual([rid("cold")]);
   expect(flushed).toBe(false);
   resume.resolve();
   const batch = await pending;
@@ -71,7 +72,7 @@ test("caller-qualified receipts settle invisible commands, rejections and duplic
   const start = deferred(), release = deferred();
   const redirect = defineServerCommand({ name: "add", model: "Issue", execute(ctx) {
     if (ctx.userId === "bob") ctx.reject("no");
-    return { mutations: [put("b", { teamId: "b" }, ["team:b"])] };
+    return { mutations: [put(rid("b"), { teamId: "b" }, ["team:b"])] };
   } });
   const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
     serverCommands: [redirect], fanoutTargets: [{ broadcastDelta: async (...args) => fanout.broadcastDelta(...args) }] });
@@ -86,7 +87,7 @@ test("caller-qualified receipts settle invisible commands, rejections and duplic
     serializeAttachment(value) { attachment = value; }, deserializeAttachment: () => attachment };
   fanout.acceptClient(ws, { userId: "alice", clientId: "tab", syncGroups: ["team:a", "team:b"],
     subscriptions: [subscriptionHash("Issue", "teamId", "a")] });
-  const blocker = fanout.submitMutations({ ...entry("x", [patch("z", {})]), userId: "block" });
+  const blocker = fanout.submitMutations({ ...entry("x", [patch(rid("z"), {})]), userId: "block" });
   await start.promise;
   const request = entry("same", [command({ x: 1, y: 2 })]);
   const wsWrite = fanout.onWebSocketMessage(ws, JSON.stringify({ type: "mutate", mutations: request.mutations }));
@@ -108,7 +109,7 @@ test("trusted writes and projections respect router ownership before staging out
   const resolver = syncGroupPartitionResolver();
   const objectStore = new MemoryObjectStore();
   const sql = bunSqlite();
-  const foreign = put("x", { title: "foreign" }, ["team:a"]);
+  const foreign = put(rid("x"), { title: "foreign" }, ["team:a"]);
   const project = defineServerCommand({ name: "project", model: "Issue", execute: () => ({
     mutations: [foreign], outbox: [{ id: "mail", topic: "mail", payload: {} }],
   }) });
@@ -116,9 +117,9 @@ test("trusted writes and projections respect router ownership before staging out
   const a = new WorkspaceSequencer({ ...options, partitionId: "team:a", sql: bunSqlite() });
   const b = new WorkspaceSequencer({ ...options, partitionId: "team:b", sql, serverCommands: [project] });
   const router = new PartitionedWorkspaceSequencer({ workspaceId, resolver, getPartition: pid => pid === "team:a" ? a : b });
-  expect((await router.commitBatch(entry("seed", [at("team:a", put("x", {}, ["team:a"]))]))).events).toHaveLength(1);
+  expect((await router.commitBatch(entry("seed", [at("team:a", put(rid("x"), {}, ["team:a"]))]))).events).toHaveLength(1);
   expect((await b.commitTrusted(entry("direct", [foreign]))).rejected[0]?.reason).toContain("belongs in 'team:a', not 'team:b'");
-  const result = await b.commitProjection("room", { name: "project", id: "x", payload: {}, idempotencyKey: "project" });
+  const result = await b.commitProjection("room", { name: "project", id: rid("x"), payload: {}, idempotencyKey: "project" });
   expect(result.rejected[0]?.reason).toContain("belongs in 'team:a', not 'team:b'");
   expect(sql.count("sb_outbox")).toBe(0);
   expect(b.durableSeq).toBe(0);
@@ -129,18 +130,18 @@ test("trusted entry points bypass client policy, never partition, tombstone or p
     execute: ctx => ({ mutations: [ctx.payload === "nested" ? command(1) : patch(ctx.payload, { votes: 7 })] }) });
   const options = { workspaceId, wasm, schema, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
     serverCommands: [internal], partitionId: "local", 
-    partitions: { fixedByKey: true, resolveOp: (op: MutationOp) => op.id === "remote" ? "other" : "local", partitionsForUser: () => ["local", "other"] } };
+    partitions: { fixedByKey: true, resolveOp: (op: MutationOp) => op.id === rid("remote") ? "other" : "local", partitionsForUser: () => ["local", "other"] } };
   expect(() => new WorkspaceSequencer({ ...options, speculativeRelay: true })).toThrow("speculativeRelay");
   const seq = new WorkspaceSequencer({ ...options, policies: { Issue: { serverOnlyFields: ["votes"],
     beforeWrite: ({ op }) => op.op === "patch" ? { ok: true, op: patch(op.id, { votes: 99 }) } : { ok: true } } } });
-  const request = entry("same", [command("a")]);
+  const request = entry("same", [command(rid("a"))]);
   expect((await seq.commitBatch({ ...request, trusted: true } as typeof request)).rejected[0]?.reason).toContain("internalOnly");
-  expect((await seq.commitBatch(entry("client", [patch("a", { title: "x" })]))).rejected[0]?.reason).toContain("server-only field");
+  expect((await seq.commitBatch(entry("client", [patch(rid("a"), { title: "x" })]))).rejected[0]?.reason).toContain("server-only field");
   expect((await seq.commitTrusted(request)).events).toHaveLength(1);
-  expect((await seq.commitTrusted(entry("move", [command("remote")]))).rejected[0]?.reason).toContain("cross-partition");
+  expect((await seq.commitTrusted(entry("move", [command(rid("remote"))]))).rejected[0]?.reason).toContain("cross-partition");
   expect((await seq.commitTrusted(entry("nested", [command("nested")]))).rejected[0]?.reason).toContain("primitive");
-  await seq.commitBatch(entry("del", [{ op: "delete", model: "Issue", id: "a" }]));
-  expect((await seq.commitTrusted(entry("gone", [command("a")]))).rejected[0]?.reason).toContain("deleted");
+  await seq.commitBatch(entry("del", [{ op: "delete", model: "Issue", id: rid("a") }]));
+  expect((await seq.commitTrusted(entry("gone", [command(rid("a"))]))).rejected[0]?.reason).toContain("deleted");
   expect(seq.durableSeq).toBe(2);
 });
 
@@ -149,61 +150,61 @@ test("beforeWrite cannot assign a group the caller lacks; a server command can",
   const audit = defineServerCommand({ name: "audit", model: "Issue", execute: ({ id }) => [put(id, {}, groups)] });
   const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(), serverCommands: [audit],
     beforeWrite: ({ op }) => op.op === "put" ? { ok: true, op: { ...op, syncGroups: groups } } : { ok: true } });
-  expect((await seq.commitBatch(entry("hook", [put("a", {}, ["team:a"])], ["team:a"]))).rejected[0]?.reason).toContain("cannot assign sync group 'team:audit'");
-  expect((await seq.commitBatch(entry("cmd", [{ op: "command", name: "audit", model: "Issue", id: "a", payload: null }], ["team:a"]))).events[0]?.syncGroups).toEqual(groups);
+  expect((await seq.commitBatch(entry("hook", [put(rid("a"), {}, ["team:a"])], ["team:a"]))).rejected[0]?.reason).toContain("cannot assign sync group 'team:audit'");
+  expect((await seq.commitBatch(entry("cmd", [{ op: "command", name: "audit", model: "Issue", id: rid("a"), payload: null }], ["team:a"]))).events[0]?.syncGroups).toEqual(groups);
 });
 
 test("a CRDT write never replaces a plain field, whoever produced it", async () => {
   const bytes = PnCounterCrdtCodec.createDoc().increment("alice", 4);
-  const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: "a", field, update: bytes });
-  const checkpoint: MutationOp = { op: "crdtCheckpoint", model: "Issue", id: "a", field: "teamId", checkpoint: bytes, coveredSeq: 0 };
+  const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: rid("a"), field, update: bytes });
+  const checkpoint: MutationOp = { op: "crdtCheckpoint", model: "Issue", id: rid("a"), field: "teamId", checkpoint: bytes, coveredSeq: 0 };
   const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
     commands: [defineCommand({ name: "shared", model: "Issue", apply: () => [write("teamId")] })],
-    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch("a", { title: "x" }), write("teamId")] })],
+    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch(rid("a"), { title: "x" }), write("teamId")] })],
     beforeWrite: ({ op }) => ({ ok: true, op: op.op === "crdtUpdate" && op.field === "counter" ? { ...op, field: "votes" } : op }) });
-  await seq.commitBatch(entry("create", [put("a", { teamId: "a", votes: 1 }, ["team:a"])]));
-  const run = (name: string): MutationOp => ({ op: "command", name, model: "Issue", id: "a", payload: null });
-  const ops: MutationOp[] = [write("teamId"), checkpoint, write("unknown"), { op: "batch", model: "Issue", id: "a", ops: [patch("a", { title: "x" }), checkpoint] },
+  await seq.commitBatch(entry("create", [put(rid("a"), { teamId: "a", votes: 1 }, ["team:a"])]));
+  const run = (name: string): MutationOp => ({ op: "command", name, model: "Issue", id: rid("a"), payload: null });
+  const ops: MutationOp[] = [write("teamId"), checkpoint, write("unknown"), { op: "batch", model: "Issue", id: rid("a"), ops: [patch(rid("a"), { title: "x" }), checkpoint] },
     run("shared"), run("server"), write("counter")];
   const { events, rejected } = await seq.commitBatch(entry("crdt", ops));
   expect(events).toEqual([]);
   expect(rejected.map(r => r.reason)).toEqual(["teamId", "teamId", "unknown", "teamId", "teamId", "teamId", "votes"]
     .map(f => `invalid CRDT field: 'Issue.${f}' is not one`));
   expect((await seq.commitTrusted(entry("trusted", [write("teamId"), write("counter")]))).rejected).toHaveLength(1);
-  const fields = (await seq.getAuthoritativeRow("Issue", "a"))!.fields;
+  const fields = (await seq.getAuthoritativeRow("Issue", rid("a")))!.fields;
   expect([fields.teamId, fields.votes, fields.counter]).toMatchObject([{ value: "a" }, { value: 1 }, { kind: "crdt" }]);
 });
 
 test("a plain write never replaces a CRDT document, whoever produced it", async () => {
-  const erase = (fields = { counter: "erased" }): MutationOp => patch("a", fields);
+  const erase = (fields = { counter: "erased" }): MutationOp => patch(rid("a"), fields);
   const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
     commands: [defineCommand({ name: "shared", model: "Issue", apply: () => [erase()] })],
-    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch("a", { title: "x" }), erase()] })],
+    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch(rid("a"), { title: "x" }), erase()] })],
     beforeWrite: ({ op }) => ({ ok: true, op: op.op === "patch" && op.fields.title === "hook" ? erase() : op }) });
-  await seq.commitBatch(entry("create", [put("a", { title: "x" }, ["team:a"]),
-    { op: "crdtUpdate", model: "Issue", id: "a", field: "counter", update: PnCounterCrdtCodec.createDoc().increment("alice", 4) }]));
-  const document = (await seq.getAuthoritativeRow("Issue", "a"))!.fields.counter;
-  const run = (name: string): MutationOp => ({ op: "command", name, model: "Issue", id: "a", payload: null });
-  const ops: MutationOp[] = [erase(), { op: "patch", model: "Issue", id: "a", fields: { counter: null } }, put("a", { counter: "erased" }, ["team:a"]),
-    put("new", { counter: "erased" }, ["team:a"]), { op: "batch", model: "Issue", id: "a", ops: [patch("a", { title: "x" }), erase()] },
-    run("shared"), run("server"), patch("a", { title: "hook" })];
+  await seq.commitBatch(entry("create", [put(rid("a"), { title: "x" }, ["team:a"]),
+    { op: "crdtUpdate", model: "Issue", id: rid("a"), field: "counter", update: PnCounterCrdtCodec.createDoc().increment("alice", 4) }]));
+  const document = (await seq.getAuthoritativeRow("Issue", rid("a")))!.fields.counter;
+  const run = (name: string): MutationOp => ({ op: "command", name, model: "Issue", id: rid("a"), payload: null });
+  const ops: MutationOp[] = [erase(), { op: "patch", model: "Issue", id: rid("a"), fields: { counter: null } }, put(rid("a"), { counter: "erased" }, ["team:a"]),
+    put(rid("new"), { counter: "erased" }, ["team:a"]), { op: "batch", model: "Issue", id: rid("a"), ops: [patch(rid("a"), { title: "x" }), erase()] },
+    run("shared"), run("server"), patch(rid("a"), { title: "hook" })];
   const { events, rejected } = await seq.commitBatch(entry("plain", ops));
   expect(events).toEqual([]);
   expect(rejected.map(r => r.reason)).toEqual(ops.map(() => "invalid write: 'Issue.counter' is a CRDT field, which takes only CRDT updates"));
-  expect((await seq.commitTrusted(entry("trusted", [erase(), put("a", { title: "kept" }, ["team:a"])]))).rejected).toHaveLength(1);
-  expect((await seq.getAuthoritativeRow("Issue", "a"))!.fields).toMatchObject({ title: { value: "kept" }, counter: document });
+  expect((await seq.commitTrusted(entry("trusted", [erase(), put(rid("a"), { title: "kept" }, ["team:a"])]))).rejected).toHaveLength(1);
+  expect((await seq.getAuthoritativeRow("Issue", rid("a")))!.fields).toMatchObject({ title: { value: "kept" }, counter: document });
 });
 
 test("an older client's edit of a renamed CRDT field is checked after the migration", async () => {
   const update = PnCounterCrdtCodec.createDoc().increment("alice", 4);
-  const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: "a", field, update });
+  const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: rid("a"), field, update });
   for (const migration of [
     { fromVersion: 1, toVersion: 2, steps: [{ kind: "renameField" as const, model: "Issue", from: "tally", to: "counter" }] },
     { fromVersion: 1, toVersion: 2, up: (row: RowState) => row, upOp: (op: MutationOp) => op.op === "crdtUpdate" && op.field === "tally" ? { ...op, field: "counter" } : op },
   ]) {
     const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
       schemaVersion: 2, minClientSchemaVersion: 1, migrations: [migration] });
-    await seq.commitBatch(entry("create", [put("a", { title: "x" }, ["team:a"])]));
+    await seq.commitBatch(entry("create", [put(rid("a"), { title: "x" }, ["team:a"])]));
     const old = await seq.commitBatch({ ...entry("old", [write("tally"), write("votes")]), clientSchemaVersion: 1 });
     expect(old.events.map(e => e.op)).toEqual([write("counter")]);
     expect(old.rejected.map(r => r.reason)).toEqual(["invalid CRDT field: 'Issue.votes' is not one"]);
@@ -248,14 +249,14 @@ test("a rejection leaves no receipt, so the same request succeeds once its cause
   const project = defineServerCommand({ name: "project", model: "Issue", execute: ({ id }) => ({ mutations: [patch(id, { votes: 1 })] }) });
   const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql, objectStore: new MemoryObjectStore(), rateLimitPerSec: 2,
     serverCommands: [add, project] });
-  await seq.commitBatch(entry("put", [put("a", { votes: 0 }, ["team:a"]), put("gone", {}, ["team:a"])]));
+  await seq.commitBatch(entry("put", [put(rid("a"), { votes: 0 }, ["team:a"]), put(rid("gone"), {}, ["team:a"])]));
   const limited = entry("limited", [command(5)]);
   expect((await seq.commitBatch(limited)).rejected[0]?.reason).toBe("rate limit exceeded");
-  const summary = { name: "project", id: "gone", payload: {}, idempotencyKey: "k" };
-  await seq.commitTrusted({ ...entry("del", [{ op: "delete", model: "Issue", id: "gone" }]), userId: "bob" });
+  const summary = { name: "project", id: rid("gone"), payload: {}, idempotencyKey: "k" };
+  await seq.commitTrusted({ ...entry("del", [{ op: "delete", model: "Issue", id: rid("gone") }]), userId: "bob" });
   expect((await seq.commitProjection("room", summary)).rejected[0]?.reason).toContain("deleted");
   expect(sql.count("sb_receipts")).toBe(0);
-  await seq.commitTrusted({ ...entry("back", [put("gone", {}, ["team:a"])]), userId: "bob" });
+  await seq.commitTrusted({ ...entry("back", [put(rid("gone"), {}, ["team:a"])]), userId: "bob" });
   expect((await seq.commitProjection("room", summary)).events).toHaveLength(1);
   try {
     setSystemTime(new Date(Date.now() + 5000));
@@ -278,7 +279,7 @@ test("SQLite: a command from before receipts is acknowledged; a later plain writ
   for (const tag of ["cold", "hot"]) {
     expect(await seq.commitBatch(entry(tag, [command(1)]))).toMatchObject({ events: [], ackedClientEventIds: [`${tag}-0`] });
   }
-  await seq.commitBatch(entry("plain", [patch("b", { votes: 1 })]));
+  await seq.commitBatch(entry("plain", [patch(rid("b"), { votes: 1 })]));
   expect((await seq.commitBatch({ ...entry("plain", [command(1)]), userId: "bob" })).events[0]?.op).toMatchObject({ fields: { votes: 3 } });
   // Receipts stay on once a source has them, or a deploy without the option would run its commands again.
   const without = new WorkspaceSequencer(options);
@@ -324,7 +325,7 @@ for (const mode of ["epoch", "follower"]) {
     const objectStore = new MemoryObjectStore();
     const options = { workspaceId, schema, wasm, objectStore };
     const legacy = new WorkspaceSequencer({ ...options, ownerEpoch: 1, walStore: external(mode, objectStore), commands: [inc] });
-    await legacy.commitBatch(entry("old", [command(1), patch("b", { votes: 2 })]));
+    await legacy.commitBatch(entry("old", [command(1), patch(rid("b"), { votes: 2 })]));
     const upgraded = new WorkspaceSequencer({ ...options, ownerEpoch: 2, walStore: external(mode, objectStore), serverCommands: [add] });
     expect(await upgraded.commitBatch(entry("old", [command(1)]))).toMatchObject({ events: [], ackedClientEventIds: ["old-0"] });
     const result = await upgraded.commitBatch(entry("new", [command(3)]));

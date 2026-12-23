@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { type LwwSetDoc, fractionalKeyBetween } from "@syncbase/client";
+import { type LwwSetDoc, fractionalKeyBetween, generateId } from "@syncbase/client";
 import { useCrdt, useQuery, useReactive, useSyncbase, useYjsAwareness } from "@syncbase/react";
 import {
   Avatar,
@@ -152,7 +152,7 @@ export function PageView({
       openComments: comments.all().filter((c) => !c.resolved).map((c) => c.id),
       by: userId,
       at: Date.now(),
-      newPageId: `${page.id}-followup-${Date.now().toString(36)}`,
+      newPageId: generateId(),
       // The follow-up goes after the page's last subpage.
       newPageSortKey: fractionalKeyBetween(children.at(-1)?.sortKey || null, null),
     });

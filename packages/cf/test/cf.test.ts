@@ -19,6 +19,7 @@ import {
   createCloudflareSyncbase,
   createSyncbaseWorker,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 /** Real SQLite adapter using `bun:sqlite` matching Cloudflare DO `ctx.storage.sql`. */
 function createBunSqliteStorage(): SqlStorageLike {
@@ -99,7 +100,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
       SEQUENCER: { getByName: () => owner }, FANOUT: { getByName: () => fanout } };
     let owner = new host.SequencerDO(ctx, env);
     const fanout = new host.FanoutDO(state(), env);
-    const op = { op: "command", name: "claim", model: "Todo", id: "t", payload: {} };
+    const op = { op: "command", name: "claim", model: "Todo", id: rid("t"), payload: {} };
     const submit = async () => (await host.fetch(new Request("https://example.org/sync/mutate", { method: "POST",
       body: JSON.stringify({ mutations: [{ op, localSeq: 1, clientEventId: "x" }] }) }), env)).json();
     expect(await submit()).toMatchObject({ ackedClientEventIds: ["x"], events: [], headSeq: 0 });
@@ -209,7 +210,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
           op: {
             op: "put",
             model: "Todo",
-            id: "t1",
+            id: rid("t1"),
             fields: { title: "Ship R2 segments", teamId: "eng", votes: 1 },
             syncGroups: ["team:eng"],
           },
@@ -220,7 +221,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
           op: {
             op: "put",
             model: "Todo",
-            id: "t2",
+            id: rid("t2"),
             fields: { title: "Design icons", teamId: "design", votes: 0 },
             syncGroups: ["team:design"],
           },
@@ -240,12 +241,12 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
         {
           localSeq: 3,
           clientEventId: "e3",
-          op: { op: "command", name: "incrementVotes", model: "Todo", id: "t1", payload: { delta: 4 } },
+          op: { op: "command", name: "incrementVotes", model: "Todo", id: rid("t1"), payload: { delta: 4 } },
         },
         {
           localSeq: 4,
           clientEventId: "e4",
-          op: { op: "patch", model: "Todo", id: "t1", fields: { title: "Ship R2 v2" } },
+          op: { op: "patch", model: "Todo", id: rid("t1"), fields: { title: "Ship R2 v2" } },
         },
       ],
     });
@@ -265,7 +266,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     const reader = new EdgeSegmentReader(r2);
     const engBoot = await reader.readBootstrap("ws-1", ["team:eng"]);
     expect(engBoot.rows.length).toBe(1);
-    expect(engBoot.rows[0]!.key.id).toBe("t1");
+    expect(engBoot.rows[0]!.key.id).toBe(rid("t1"));
     expect(engBoot.rows[0]!.row.fields.title).toEqual({
       seq: 4,
       kind: "scalar",
@@ -295,7 +296,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as { rows: Array<{ key: { id: string } }> };
-    expect(body.rows.map((r) => r.key.id)).toEqual(["t2"]);
+    expect(body.rows.map((r) => r.key.id)).toEqual([rid("t2")]);
 
     // Verify binary SBW1 content negotiation on the same Edge Worker endpoint
     const { SYNCBASE_BINARY_MIME, decodeWire } = await import("@syncbase/client");
@@ -310,7 +311,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     const binBody = decodeWire<{ rows: Array<{ key: { id: string } }> }>(
       new Uint8Array(await binRes.arrayBuffer()),
     );
-    expect(binBody.rows.map((r) => r.key.id)).toEqual(["t2"]);
+    expect(binBody.rows.map((r) => r.key.id)).toEqual([rid("t2")]);
   });
 
   test("Fan-out DO says who an awareness frame is from and reports closed connections", async () => {
@@ -430,7 +431,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
           {
             localSeq: 1,
             clientEventId: "m1",
-            op: { op: "put", model: "Todo", id: "t1", fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] },
+            op: { op: "put", model: "Todo", id: rid("t1"), fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] },
           },
         ],
       }),
@@ -443,7 +444,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
           {
             localSeq: 2,
             clientEventId: "m2",
-            op: { op: "put", model: "Todo", id: "t2", fields: { title: "Two", teamId: "eng" }, syncGroups: ["team:eng"] },
+            op: { op: "put", model: "Todo", id: rid("t2"), fields: { title: "Two", teamId: "eng" }, syncGroups: ["team:eng"] },
           },
         ],
       }),
@@ -456,7 +457,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
           {
             localSeq: 3,
             clientEventId: "m3-bad",
-            op: { op: "put", model: "Todo", id: "t3", fields: { title: "BAD", teamId: "eng" }, syncGroups: ["team:eng"] },
+            op: { op: "put", model: "Todo", id: rid("t3"), fields: { title: "BAD", teamId: "eng" }, syncGroups: ["team:eng"] },
           },
         ],
       }),
@@ -469,7 +470,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
           {
             localSeq: 4,
             clientEventId: "m4",
-            op: { op: "put", model: "Todo", id: "t4", fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] },
+            op: { op: "put", model: "Todo", id: rid("t4"), fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] },
           },
         ],
       }),
@@ -483,7 +484,7 @@ describe("@syncbase/cf (DO Sequencer + R2 segments + Compactor + Fan-out DO)", (
     const bobIds = wsBob.sent
       .map((s) => JSON.parse(s))
       .flatMap((m) => m.batch.events.map((e: any) => e.op.id));
-    expect(bobIds).toEqual(["t1", "t2", "t4"]);
+    expect(bobIds).toEqual([rid("t1"), rid("t2"), rid("t4")]);
     expect(wsDesign.sent.length).toBe(0);
 
     // Alice received the targeted rejection for m3-bad while m2 & m4 still succeeded!

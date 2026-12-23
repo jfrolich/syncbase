@@ -24,6 +24,7 @@ import {
   type SyncTransport,
   type RustWasmModule,
 } from "../src/index.ts";
+import { rid } from "./rid.ts";
 
 @model({ name: "Team", loadStrategy: "instant" })
 class Team extends Model {
@@ -47,7 +48,7 @@ const put = (id: string, teamId: string, prio: number, title = `t-${id}`): { op:
 function setup(rows = 30, opfs = memoryOpfs()) {
   const srv = new ScriptedServer(wasm, schema);
   srv.commit([{ op: { op: "put", model: "Team", id: "eng", fields: { name: "Eng" }, syncGroups: ["g:1"] } as MutationOp }]);
-  srv.commit(Array.from({ length: rows }, (_, i) => put(`i${String(i).padStart(3, "0")}`, i % 3 === 0 ? "des" : "eng", i % 4)));
+  srv.commit(Array.from({ length: rows }, (_, i) => put(rid(`i${String(i).padStart(3, "0")}`), i % 3 === 0 ? "des" : "eng", i % 4)));
   return { srv, opfs, ...open(srv, opfs) };
 }
 
@@ -327,7 +328,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     transport.fetchPartial = fetch;
     await sync.connect("tab", params);
     expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
-    expect(held().sort()).toEqual(["i001", "i002"]);
+    expect(held().sort()).toEqual([rid("i001"), rid("i002")]);
     close();
   });
 
@@ -520,22 +521,22 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     expect(count.values.at(-1)).toBe(20);
     // A new issue that sorts first, and the page's first row moved to another team. The server
     // has not processed either (`srv.process` below).
-    const created = store.create(Issue, { teamId: "eng", prio: -5, title: "mine" }, { id: "mine", syncGroups: ["g:1"] });
+    const created = store.create(Issue, { teamId: "eng", prio: -5, title: "mine" }, { id: rid("mine"), syncGroups: ["g:1"] });
     void created.save();
     const moved = store.query(Issue).where("teamId", "eng").orderBy("prio").orderBy("id" as never).limit(10).page().items.find((i) => i.id === first[0]!.split(":")[0])!;
     moved.teamId = "des";
     void moved.save();
     await quiet();
     const now = shown(view).at(-1)!;
-    expect(now[0]).toBe("mine:-5:mine");
-    expect(now).toEqual(["mine:-5:mine", ...first.slice(1)]);
+    expect(now[0]).toBe(`${rid("mine")}:-5:mine`);
+    expect(now).toEqual([`${rid("mine")}:-5:mine`, ...first.slice(1)]);
     expect(count.values.at(-1)).toBe(20);
     expect(des.values.at(-1)).toBe(11);
     // The server takes the writes: nothing the view shows goes back, and it ends as the server has it.
     srv.process();
     await quiet();
-    expect(srv.field("Issue", "mine", "teamId")).toBe("eng");
-    for (const v of shown(view).slice(shown(view).indexOf(now))) expect(v[0]).toBe("mine:-5:mine");
+    expect(srv.field("Issue", rid("mine"), "teamId")).toBe("eng");
+    for (const v of shown(view).slice(shown(view).indexOf(now))) expect(v[0]).toBe(`${rid("mine")}:-5:mine`);
     expect(shown(view).at(-1)).toEqual(serverEng(srv));
     expect(count.values.at(-1)).toBe(20);
     expect(des.values.at(-1)).toBe(11);
@@ -828,19 +829,19 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     expect(seen.values.slice(from)).toEqual([`${all.slice(0, 12).join(",")}|20|true`]);
     expect(held("eng").length).toBe(12);
     // Another client adds a row after the loaded ones: the count follows, the rows do not.
-    srv.commit([put("zzz", "eng", 9)]);
+    srv.commit([put(rid("zzz"), "eng", 9)]);
     await quiet();
     expect(seen.values.at(-1)).toBe(`${all.slice(0, 12).join(",")}|21|true`);
     // This tab adds one that sorts first: it shows at once (the server has not processed it).
-    void store.create(Issue, { teamId: "eng", prio: -1, title: "mine" }, { id: "mine", syncGroups: ["g:1"] }).save();
+    void store.create(Issue, { teamId: "eng", prio: -1, title: "mine" }, { id: rid("mine"), syncGroups: ["g:1"] }).save();
     await quiet();
-    expect(seen.values.at(-1)).toBe(`mine,${all.slice(0, 11).join(",")}|22|true`);
+    expect(seen.values.at(-1)).toBe(`${rid("mine")},${all.slice(0, 11).join(",")}|22|true`);
     srv.process();
     await quiet();
     // To the end: no more rows, and what was asked for is all the server ever sent.
     await col.loadMore(100);
     await quiet();
-    expect(seen.values.at(-1)).toBe(`mine,${all.join(",")},zzz|22|false`);
+    expect(seen.values.at(-1)).toBe(`${rid("mine")},${all.join(",")}${"," + rid("zzz")}|22|false`);
     expect(transport.calls.partial).toBe(0);
     seen.stop();
     close();

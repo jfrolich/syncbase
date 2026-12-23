@@ -46,6 +46,7 @@ import {
   createSyncbaseWorker,
   createWasmSegmentCodec,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 // v2 client Model for offline persistence upgrade test
 @model({
@@ -146,7 +147,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     const wasm = await loadSyncbaseWasm();
     setMigrationWasm(wasm);
     const rowV1 = {
-      key: { model: "Todo", id: "t1" },
+      key: { model: "Todo", id: rid("t1") },
       row: {
         fields: {
           label: { seq: 5, kind: "scalar" as const, value: "Ship migrations" },
@@ -176,7 +177,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     const v1Patch = {
       op: "patch" as const,
       model: "Todo",
-      id: "t1",
+      id: rid("t1"),
       fields: { label: "Offline edit", priority: "2", legacy: "gone" },
     };
     const tsOp = tsReg.migrateMutationOp(v1Patch, 1, 2);
@@ -191,7 +192,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(tsOp).toEqual({
       op: "patch",
       model: "Todo",
-      id: "t1",
+      id: rid("t1"),
       fields: { title: "Offline edit", priority: 2 },
     });
     expect(rustOp.fields.title).toEqual({ t: "String", v: "Offline edit" });
@@ -227,7 +228,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
           op: {
             op: "put",
             model: "Todo",
-            id: "t1",
+            id: rid("t1"),
             fields: { label: "Initial v1 row", priority: "1", teamId: "eng", legacy: "old" },
             syncGroups: [],
           },
@@ -303,7 +304,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
           op: {
             op: "patch",
             model: "Todo",
-            id: "t1",
+            id: rid("t1"),
             fields: { label: "Patched by v1 client", priority: "2" },
           },
         },
@@ -314,7 +315,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(commitRes.events[0]!.op).toEqual({
       op: "patch",
       model: "Todo",
-      id: "t1",
+      id: rid("t1"),
       fields: { title: "Patched by v1 client", priority: 2 },
     });
     await seqV2.flushL0ToR2();
@@ -448,7 +449,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     const tabV1 = v1.connectClient();
     await tabV1.sync();
     const confirmed = {
-      key: { model: "Todo", id: "t1" },
+      key: { model: "Todo", id: rid("t1") },
       row: {
         fields: {
           label: { seq: 10, kind: "scalar", value: "Confirmed v1 title" },
@@ -463,7 +464,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     } as unknown as { key: RowKey; row: RowState };
     await v1.host.opfsHost!.hydrateRows(encodeRows([confirmed]), 10);
     tabV1.mutate(
-      { op: "patch", model: "Todo", id: "t1", fields: { label: "Offline v1 edit", priority: "4", legacy: "drop" } } as MutationOp,
+      { op: "patch", model: "Todo", id: rid("t1"), fields: { label: "Offline v1 edit", priority: "4", legacy: "drop" } } as MutationOp,
       { clientEventId: "offline-v1-1" },
     );
     await tabV1.sync();
@@ -473,7 +474,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     // v2: the host migrates the replica as it opens it.
     const v2 = open(2, { models: [TodoV2], migrations: ir2.migrations });
     const store = new SyncedStore({ models: [TodoV2], host: v2, schemaVersion: 2 });
-    const todo = (await store.load(TodoV2, "t1"))!;
+    const todo = (await store.load(TodoV2, rid("t1")))!;
     expect(v2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
     expect(todo.title).toBe("Offline v1 edit");
     expect(todo.priority).toBe(4);
@@ -486,7 +487,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
     expect(pending[0]!.op).toEqual({
       op: "patch",
       model: "Todo",
-      id: "t1",
+      id: rid("t1"),
       fields: { title: "Offline v1 edit", priority: 4 },
     });
     store.dispose();
@@ -523,7 +524,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
             op: {
               op: "put",
               model: "Todo",
-              id: "t1",
+              id: rid("t1"),
               fields: { label: "Disk v1 row", priority: "5", teamId: "eng", legacy: "x" },
               syncGroups: [],
             },

@@ -10,11 +10,12 @@ import { deferred, PausableStore } from "../../runtime/test/wal-test-helpers.ts"
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 import { WorkMarker } from "../src/work-marker.ts";
 import { startCluster, until } from "./cluster-suite.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const serverCommands = [defineServerCommand<number>({ name: "start", model: "Issue", execute: ({ id, payload }) => ({
   mutations: [], outbox: [{ id, topic: "job", payload: {}, deliverAt: payload }],
 }) })];
-const start = (id: string, payload: number) => entry(id, [{ op: "command", name: "start", model: "Issue", id, payload }]);
+const start = (id: string, payload: number) => entry(id, [{ op: "command", name: "start", model: "Issue", id: rid(id), payload }]);
 const tomorrow = Date.now() + 86400000;
 
 test("a paused flush cannot roll back the SQLite head after failed adoption", async () => {
@@ -22,13 +23,13 @@ test("a paused flush cannot roll back the SQLite head after failed adoption", as
   const done = deferred(), uploading = deferred(), release = deferred();
   const objectStore = new MemoryObjectStore();
   const open = () => createStandaloneSyncbaseServer({ workspaceId: "org", schema, dataDir, objectStore, authenticate: () => null,
-    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put("a", { title: "saved" }, [])],
+    serverCommands: [{ name: "start", model: "Issue", execute: () => ({ mutations: [put(rid("a"), { title: "saved" }, [])],
       outbox: [{ id: "job", topic: "job", payload: {} }] }) }],
     outbox: { handlers: [{ topic: "job", async run(_, ctx) { await ctx.ack(); done.resolve(); } }] } });
   let server = await open();
   try {
     const owner = server.sequencer;
-    await owner.commitBatch(entry("one", [put("seed", { title: "one" }, [])]));
+    await owner.commitBatch(entry("one", [put(rid("seed"), { title: "one" }, [])]));
     const upload = objectStore.put.bind(objectStore);
     objectStore.put = async (...args) => {
       uploading.resolve();
@@ -46,11 +47,11 @@ test("a paused flush cannot roll back the SQLite head after failed adoption", as
     expect(server.sequencer).not.toBe(owner);
     expect(server.sequencer.durableSeq).toBe(2);
     expect((await server.sequencer.readDelta(1, [])).events.map(e => e.seq)).toEqual([2]);
-    expect((await server.sequencer.commitBatch(entry("three", [put("b", {}, [])]))).headSeq).toBe(3);
+    expect((await server.sequencer.commitBatch(entry("three", [put(rid("b"), {}, [])]))).headSeq).toBe(3);
     server.close();
     server = await open();
     expect(server.sequencer.durableSeq).toBe(3);
-    expect((await server.sequencer.commitBatch(entry("four", [put("c", {}, [])]))).headSeq).toBe(4);
+    expect((await server.sequencer.commitBatch(entry("four", [put(rid("c"), {}, [])]))).headSeq).toBe(4);
   } finally { release.resolve(); server.close(); rmSync(dataDir, { recursive: true, force: true }); }
 });
 
@@ -61,7 +62,7 @@ for (const outbox of ["empty", "absent"]) test(`standalone resumes a pending sco
   let server = await open();
   try {
     const room = server.scopeRoom("session:eng", acl);
-    await room.commitBatch(entry("a", [put("a", { teamId: "eng" }, [])]));
+    await room.commitBatch(entry("a", [put(rid("a"), { teamId: "eng" }, [])]));
     const segment = await room.flushL0ToR2();
     const key = (await objectStore.list({ prefix: "" })).objects.find(o => o.key.includes(segment!.id))!.key;
     // Keep the sweep pending through shutdown, then reopen past its deadline.
@@ -131,7 +132,7 @@ for (const failure of ["before marker", "after marker", "after WAL"]) test(`admi
   marker.stop();
   store.put = put;
   const jobs = (await open(2).outboxRunner.listOutbox()).jobs;
-  expect(jobs.map(j => j.id)).toEqual(failure === "after WAL" ? ["later", "now"] : ["later"]);
+  expect(jobs.map(j => j.id)).toEqual(failure === "after WAL" ? [rid("later"), rid("now")] : [rid("later")]);
   expect((await read()).nextWakeAt).toBe(failure === "before marker" ? tomorrow : 0);
 });
 

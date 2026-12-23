@@ -38,6 +38,7 @@ import {
   workspaceStoragePrefix,
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const schema: SchemaDescriptor = {
   models: {
@@ -199,7 +200,7 @@ async function fixture(n: number, seed = 5) {
   const batch = 75;
   for (let start = 0; start < n; start += batch) {
     const ops = Array.from({ length: Math.min(batch, n - start) }, (_, i) => {
-      const id = `i-${String(start + i).padStart(6, "0")}`;
+      const id = rid(`i-${String(start + i).padStart(6, "0")}`);
       // "needle" is rare: a selective text query.
       const t = (start + i) % 199 === 3 ? `needle ${title()}` : title();
       return {
@@ -216,7 +217,7 @@ async function fixture(n: number, seed = 5) {
   // Rewrite and delete some rows over a few more consolidations.
   for (let round = 0; round < 3; round++) {
     const ops = Array.from({ length: 60 }, () => {
-      const id = `i-${String(rand(n)).padStart(6, "0")}`;
+      const id = rid(`i-${String(rand(n)).padStart(6, "0")}`);
       return rand(4) === 0
         ? { op: "delete" as const, model: "Issue", id }
         : { op: "patch" as const, model: "Issue", id, fields: { title: title(), votes: rand(100) } };
@@ -227,7 +228,7 @@ async function fixture(n: number, seed = 5) {
   await seq.waitForBackgroundWork();
   // Hot tail: changes not consolidated yet.
   const hotOps = Array.from({ length: 20 }, (_, i) => {
-    const id = i < 10 ? `i-${String(rand(n)).padStart(6, "0")}` : `hot-${i}`;
+    const id = i < 10 ? rid(`i-${String(rand(n)).padStart(6, "0")}`) : rid(`hot-${i}`);
     return i % 7 === 0 && i < 10
       ? { op: "delete" as const, model: "Issue", id }
       : {
@@ -396,7 +397,7 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
         if (action < 6) {
           // Rows of the index and of the tail, rewritten or deleted, and new ones.
           const ops = Array.from({ length: 1 + rand(4) }, () => {
-            const id = rand(3) === 0 ? `new-${rand(30)}` : rand(2) === 0 ? `hot-${10 + rand(10)}` : `i-${String(rand(80)).padStart(6, "0")}`;
+            const id = rand(3) === 0 ? rid(`new-${rand(30)}`) : rand(2) === 0 ? rid(`hot-${10 + rand(10)}`) : rid(`i-${String(rand(80)).padStart(6, "0")}`);
             return rand(5) === 0
               ? { op: "delete" as const, model: "Issue", id }
               : {
@@ -455,11 +456,11 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
     });
     await seq.commitBatch(
       entry(uniqueTag("pin"), [
-        { op: "put", model: "Issue", id: "gone", fields: { title: "needle", votes: 1, teamId: "t1" }, syncGroups: ["team:a"] },
+        { op: "put", model: "Issue", id: rid("gone"), fields: { title: "needle", votes: 1, teamId: "t1" }, syncGroups: ["team:a"] },
       ], ["team:a"]),
     );
     await seq.flushL0ToR2();
-    await seq.commitBatch(entry(uniqueTag("pin"), [{ op: "delete", model: "Issue", id: "gone" }], ["team:a"]));
+    await seq.commitBatch(entry(uniqueTag("pin"), [{ op: "delete", model: "Issue", id: rid("gone") }], ["team:a"]));
     await seq.flushL0ToR2();
     const result = await new EdgeSegmentReader(objectStoreAsR2Bucket(inner), codec).readDeclarativeQuery({
       workspaceId: "ws-pin",

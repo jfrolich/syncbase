@@ -274,7 +274,7 @@ final class Planner {
     }
 
     func addLine() {
-        let id = "r-" + UUID().uuidString.prefix(8).lowercased()
+        let id = UUID().uuidString.lowercased()
         var department = "Operations"
         if case let .department(d) = filter { department = d }
         guard let sortKey = try? FractionalOrder.keyBetween(allLines.items.last.flatMap { $0.sortKey.isEmpty ? nil : $0.sortKey }, nil) else { return }
@@ -301,7 +301,7 @@ final class Planner {
     func addComment(_ body: String, to rowId: String) {
         let text = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        _ = try? client.create(LineComment.modelName, id: "c-" + UUID().uuidString.prefix(10).lowercased(), fields: [
+        _ = try? client.create(LineComment.modelName, id: UUID().uuidString.lowercased(), fields: [
             "workbookId": .string(workbookId), "rowId": .string(rowId), "authorId": .string(me), "body": .string(text),
             "createdAt": .double((Date().timeIntervalSince1970 * 1000).rounded()),
         ])

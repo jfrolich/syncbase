@@ -153,7 +153,7 @@ export class SequencerDO extends DurableObject {
     const seq = await this.get(c, "");
     const reader = new EdgeSegmentReader(storage(this.env.SEGMENTS, c), segmentCodec(), { keyPrefixMode: "hashed" });
     const { rows } = await reader.readBootstrap(root(c), [], seq.readHotRows([]));
-    return rows.map(({ key, row }) => controlRow(key.model, key.id, row));
+    return rows.map(({ key, row }) => controlRow(key.model, row));
   }
   groups() { return this.db.list<string>("group:"); }
   async tail(c: EngineConfig, pid: string, model: string) { return (await this.get(c, pid)).readTail(model); }

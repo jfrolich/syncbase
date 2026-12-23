@@ -2,6 +2,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { Model, SyncedStore, buildSchemaDescriptor, createInProcessHost, field, model,
   type RustWasmModule, type StreamRelayFrame } from "../src/index.ts";
 import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
+import { rid } from "./rid.ts";
 
 @model({ name: "Session" })
 export class Session extends Model {
@@ -16,7 +17,7 @@ const models = [Session, Message];
 const schema = buildSchemaDescriptor(models);
 const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
 export const key = "session:a";
-export const row = { model: "Message", id: "m" };
+export const row = { model: "Message", id: rid("m") };
 
 export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer, workspaceSeq = 10) {
   const workspace = new ScriptedServer(wasm, schema);

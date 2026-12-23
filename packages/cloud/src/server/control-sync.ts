@@ -1,5 +1,5 @@
 import {
-  CONTROL_SCHEMA, CONTROL_SCHEMA_VERSION, CONTROL_WORKSPACE_ID, controlSnapshotToRows,
+  CONTROL_SCHEMA, CONTROL_SCHEMA_VERSION, CONTROL_WORKSPACE_ID, controlRowId, controlSnapshotToRows,
   type ControlRow, type ControlSnapshotPayload,
 } from "../shared/control-schema.ts";
 import type { MutationOp } from "../shared/types.ts";
@@ -31,11 +31,11 @@ export function diffControlRows(current: ControlRow[], desired: ControlRow[]): M
     const previous = remaining.get(key(row));
     remaining.delete(key(row));
     if (previous && Object.entries(row.fields).every(([name, value]) => Reflect.get(previous.fields, name) === value)) continue;
-    const op: MutationOp = { op: "put", ...row, syncGroups: [] };
+    const op: MutationOp = { op: "put", model: row.model, id: controlRowId(row), fields: { key: row.id, ...row.fields }, syncGroups: [] };
     if (row.model === "ControlProject") marker = op;
     else ops.push(op);
   }
-  for (const { model, id } of remaining.values()) ops.push({ op: "delete", model, id });
+  for (const row of remaining.values()) ops.push({ op: "delete", model: row.model, id: controlRowId(row) });
   // A restart between batches must see an old revision until every row is confirmed.
   if (marker) ops.push(marker);
   return ops;

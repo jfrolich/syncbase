@@ -9,6 +9,7 @@ import {
   WorkspaceSequencer,
   syncGroupPartitionResolver,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function createSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -86,7 +87,7 @@ describe("Partitioned sequencer immutable partition keys", () => {
           op: "put",
           partition: "team:eng",
           model: "SimIssue",
-          id: i === 20 ? "moved-1" : `other-${i}`,
+          id: i === 20 ? rid("moved-1") : rid(`other-${i}`),
           fields: { title: `t${i}`, teamId: "eng", votes: i },
           syncGroups: ["team:eng"],
         },
@@ -101,7 +102,7 @@ describe("Partitioned sequencer immutable partition keys", () => {
     await sharded.flushAllL0ToR2();
     const conflict = await sharded.commitBatch({ userId: "bob", syncGroups: ["team:eng", "team:design"],
       mutations: (["patch", "put"] as const).map((op, i) => ({ localSeq: i + 1, clientEventId: op,
-        op: { op, partition: "team:eng", model: "SimIssue", id: "moved-1", fields: { title: "foreign" }, syncGroups: ["team:design"] } })) });
+        op: { op, partition: "team:eng", model: "SimIssue", id: rid("moved-1"), fields: { title: "foreign" }, syncGroups: ["team:design"] } })) });
     expect(conflict.events).toEqual([]);
     expect(conflict.rejected.map(r => r.reason)).toEqual(["immutable_partition_key", "immutable_partition_key"]);
     expect(await sharded.getHeadSeq(["team:eng", "team:design"])).toMatchObject({ partitionSeqs: { "team:eng": 20, "team:design": 0 } });
@@ -111,7 +112,7 @@ describe("Partitioned sequencer immutable partition keys", () => {
       ["team:eng", "team:design"],
       ["team:eng", "team:design"],
     );
-    const moved = boot.rows.find((r) => r.key.id === "moved-1");
+    const moved = boot.rows.find((r) => r.key.id === rid("moved-1"));
     expect(moved).toBeDefined();
     expect(moved!.row.syncGroups).toEqual(["team:eng"]);
   });

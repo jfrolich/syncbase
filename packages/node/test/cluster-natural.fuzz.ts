@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { registerClusterCleanup, settled, startCluster, texts, trackCluster, until, write } from "./cluster-suite.ts";
+import { rid } from "../../client/test/rid.ts";
 
 registerClusterCleanup();
 
@@ -11,7 +12,7 @@ for (const mode of ["epoch", "follower"] as const) {
     const workspace = "natural-expiry";
     const client = cluster.client(workspace, "alice");
     await client.connect();
-    await write(client, "a", "before");
+    await write(client, rid("a"), "before");
     await until(() => settled(client) && texts(client).length === 1, "first durable write");
     const owner = cluster.ownerOf(workspace)!;
     expect(owner.compactionWorker).not.toBeNull();
@@ -20,7 +21,7 @@ for (const mode of ["epoch", "follower"] as const) {
     const next = cluster.ownerOf(workspace)!;
     expect(next).not.toBe(owner);
     expect(next.compactionWorker).not.toBeNull();
-    await write(client, "b", "after");
+    await write(client, rid("b"), "after");
     await until(() => settled(client) && texts(client).length === 2, "post-takeover write");
     const fresh = cluster.client(workspace, "bob");
     await fresh.connect();

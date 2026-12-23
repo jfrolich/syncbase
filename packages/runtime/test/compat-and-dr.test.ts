@@ -34,6 +34,7 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { issueSchema, loadIndexWasm, upperTitles } from "./search-index-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const FIXTURES_DIR = join(import.meta.dir, "fixtures/compat");
 
@@ -116,7 +117,7 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
         {
           op: "put",
           model: "Issue",
-          id: "i-roll-1",
+          id: rid("i-roll-1"),
           fields: { title: "lowercase title", votes: 3, teamId: "a" },
           syncGroups: ["team:a"],
         },
@@ -146,7 +147,7 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
         {
           op: "put",
           model: "Issue",
-          id: "i-roll-2",
+          id: rid("i-roll-2"),
           fields: { title: "SECOND ROW", votes: 9, teamId: "a" },
           syncGroups: ["team:a"],
         },
@@ -155,9 +156,9 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
     });
     await seqV2.flushL0ToR2();
 
-    const row1 = await seqV2.getAuthoritativeRow("Issue", "i-roll-1");
+    const row1 = await seqV2.getAuthoritativeRow("Issue", rid("i-roll-1"));
     expect((row1?.fields.title as { value?: string })?.value).toBe("LOWERCASE TITLE");
-    const row2 = await seqV2.getAuthoritativeRow("Issue", "i-roll-2");
+    const row2 = await seqV2.getAuthoritativeRow("Issue", rid("i-roll-2"));
     expect((row2?.fields.title as { value?: string })?.value).toBe("SECOND ROW");
 
     const verified = await verifyWorkspace(store, prefix, {
@@ -194,7 +195,7 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
           {
             op: "put",
             model: "Issue",
-            id: `i-${i}`,
+            id: rid(`i-${i}`),
             fields: { title: `t1 item ${i}`, votes: i * 10, teamId: "a" },
             syncGroups: ["team:a"],
           },
@@ -218,7 +219,7 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
 
     // Phase 2: Bad operator / accidental delete occurs at T2 in live R2!
     await seqOrig.commitBatch({
-      ...entry(uniqueTag("bad-op"), [{ op: "delete", model: "Issue", id: "i-1" }]),
+      ...entry(uniqueTag("bad-op"), [{ op: "delete", model: "Issue", id: rid("i-1") }]),
       syncGroups: ["team:a"],
     });
     await seqOrig.flushL0ToR2();
@@ -245,7 +246,7 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
     expect(seqRecovered.manifest.flushedSeq).toBe(t1Seq);
     expect(seqRecovered.manifest.headSeq).toBe(t1Seq);
     for (let i = 1; i <= 5; i++) {
-      const row = await seqRecovered.getAuthoritativeRow("Issue", `i-${i}`);
+      const row = await seqRecovered.getAuthoritativeRow("Issue", rid(`i-${i}`));
       expect(row).not.toBeNull();
       expect((row!.fields.title as { value?: string })?.value).toBe(`t1 item ${i}`);
       expect((row!.fields.votes as { value?: number })?.value).toBe(i * 10);
@@ -257,7 +258,7 @@ describe("Compatibility corpus, N-1/N+1 rolling upgrades, and DR drills", () => 
         {
           op: "put",
           model: "Issue",
-          id: "i-6",
+          id: rid("i-6"),
           fields: { title: "recovered and writing", votes: 60, teamId: "a" },
           syncGroups: ["team:a"],
         },

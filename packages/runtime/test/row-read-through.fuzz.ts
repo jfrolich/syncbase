@@ -24,6 +24,7 @@ import {
   createWasmSegmentCodec,
   isSystemModel,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -142,7 +143,7 @@ const USERS: Array<{ userId: string; syncGroups: string[] }> = [
   { userId: "cy", syncGroups: ["team:b", "team:c"] },
   { userId: "dee", syncGroups: [] },
 ];
-const IDS = Array.from({ length: 28 }, (_, i) => `iss-${String(i).padStart(2, "0")}`);
+const IDS = Array.from({ length: 28 }, (_, i) => rid(`iss-${String(i).padStart(2, "0")}`));
 
 function generateScript(seed: number, steps: number): Step[] {
   const rnd = mulberry32(seed);

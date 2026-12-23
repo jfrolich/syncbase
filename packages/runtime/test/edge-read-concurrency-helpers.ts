@@ -26,6 +26,7 @@ import {
   objectStoreAsR2Bucket,
 } from "../src/index.ts";
 import { QueryOracle } from "./query-oracle.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const rustWasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -81,7 +82,7 @@ export function rng(seed: number) {
 }
 export type Rng = ReturnType<typeof rng>;
 
-export const idOf = (n: number) => `i-${String(n).padStart(3, "0")}`;
+export const idOf = (n: number) => rid(`i-${String(n).padStart(3, "0")}`);
 
 export function randomOp(r: Rng, ids: number, groups: readonly string[]): MutationOp {
   const id = idOf(r.int(ids));

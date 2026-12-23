@@ -37,6 +37,7 @@ import {
   createWasmSegmentCodec,
 } from "../src/index.ts";
 import { ALL_GROUPS, at, bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 
@@ -98,10 +99,10 @@ function deltaShape(batch: ServerBatch) {
 
 describe("RFC 0002 Phase 3: manifest v2", () => {
   test("capSyncGroups caps the list and never lets a public segment be skipped", () => {
-    expect(capSyncGroups(["a", "b", "a"])).toEqual(["a", "b"]);
-    expect(capSyncGroups(["a", "b", "c"], 2)).toEqual([]);
-    expect(capSyncGroups(["a", "b"], 2)).toEqual(["a", "b"]);
-    expect(capSyncGroups(["a"], 64, true)).toEqual([]);
+    expect(capSyncGroups([rid("a"), rid("b"), rid("a")])).toEqual([rid("a"), rid("b")]);
+    expect(capSyncGroups([rid("a"), rid("b"), rid("c")], 2)).toEqual([]);
+    expect(capSyncGroups([rid("a"), rid("b")], 2)).toEqual([rid("a"), rid("b")]);
+    expect(capSyncGroups([rid("a")], 64, true)).toEqual([]);
     const many = Array.from({ length: 65 }, (_, i) => `g${i}`);
     expect(capSyncGroups(many)).toEqual([]);
     expect(capSyncGroups(many.slice(0, 64))).toHaveLength(64);
@@ -192,7 +193,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
 
     // Two writers from the same etag: exactly one wins, the loser rebases.
     const [a, b] = await Promise.all([
-      manifests.swap(etag0, { ...m0, flushedSeq: 5, l0: [seg("a", 0)] }),
+      manifests.swap(etag0, { ...m0, flushedSeq: 5, l0: [seg(rid("a"), 0)] }),
       manifests.swap(etag0, { ...m0, tombstoneWatermark: 4 }),
     ]);
     expect([a, b].filter((r) => r === "conflict")).toHaveLength(1);
@@ -200,7 +201,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(latest.etag).not.toBe(etag0);
     const changed = await manifests.loadIfChanged(etag0);
     expect(changed).not.toBe("not-modified");
-    const rebased = await manifests.swap(latest.etag, { ...latest.manifest, tombstoneWatermark: 4, flushedSeq: 5, l0: [seg("a", 0)] });
+    const rebased = await manifests.swap(latest.etag, { ...latest.manifest, tombstoneWatermark: 4, flushedSeq: 5, l0: [seg(rid("a"), 0)] });
     expect(rebased).not.toBe("conflict");
     expect((await manifests.load())!.manifest).toMatchObject({ flushedSeq: 5, tombstoneWatermark: 4 });
     expect(await manifests.swap(etag0, m0)).toBe("conflict");
@@ -212,14 +213,14 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     const v2 = v2Sequencer(store, sql);
     for (let round = 0; round < 3; round++) {
       await v2.commitBatch(
-        entry(uniqueTag("v2"), Array.from({ length: 10 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))),
+        entry(uniqueTag("v2"), Array.from({ length: 10 }, (_, i) => put(rid(`i-${round}-${pad(i)}`), { title: `r${round} ${i}`, votes: i }, ["team:a"]))),
       );
       await v2.flushL0ToR2();
     }
     await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: v2, codec });
-    await v2.commitBatch(entry(uniqueTag("v2"), [put("i-late", { title: "late", votes: 1 }, ["team:a"])]));
+    await v2.commitBatch(entry(uniqueTag("v2"), [put(rid("i-late"), { title: "late", votes: 1 }, ["team:a"])]));
     await v2.flushL0ToR2();
-    await v2.commitBatch(entry(uniqueTag("v2"), [patch("i-0-0000", { title: "hot" }), put("i-v2", { title: "written by v2", votes: 2 }, ["team:a"])]));
+    await v2.commitBatch(entry(uniqueTag("v2"), [patch(rid("i-0-0000"), { title: "hot" }), put(rid("i-v2"), { title: "written by v2", votes: 2 }, ["team:a"])]));
     await v2.flushL0ToR2();
 
     const root = JSON.parse(await (await store.get("workspaces/ws/manifest.json"))!.text()) as ManifestV2;
@@ -235,16 +236,16 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     const after = await reader.readBootstrap("ws", ["team:a"]);
     expect(after.rows).toHaveLength(32);
     expect(after.headSeq).toBe(root.flushedSeq);
-    expect(after.rows.find((r) => r.key.id === "i-0-0000")!.row.fields.title).toMatchObject({ value: "hot" });
+    expect(after.rows.find((r) => r.key.id === rid("i-0-0000"))!.row.fields.title).toMatchObject({ value: "hot" });
 
     // A cold restart reads the v2 root from the object store.
     const restarted = v2Sequencer(store, sql);
     await restarted.ensureInitialized();
     expect(restarted.manifest.segments.map((s) => s.id).sort()).toEqual(v2.manifest.segments.map((s) => s.id).sort());
     expect(restarted.manifest.flushedSeq).toBe(root.flushedSeq);
-    expect((await restarted.getAuthoritativeRow("Issue", "i-1-0003"))!.fields.title).toMatchObject({ value: "r1 3" });
-    expect((await restarted.getAuthoritativeRow("Issue", "i-v2"))!.fields.title).toMatchObject({ value: "written by v2" });
-    const dup = await restarted.commitBatch(entry(uniqueTag("v2"), [patch("i-v2", { votes: 3 })]));
+    expect((await restarted.getAuthoritativeRow("Issue", rid("i-1-0003")))!.fields.title).toMatchObject({ value: "r1 3" });
+    expect((await restarted.getAuthoritativeRow("Issue", rid("i-v2")))!.fields.title).toMatchObject({ value: "written by v2" });
+    const dup = await restarted.commitBatch(entry(uniqueTag("v2"), [patch(rid("i-v2"), { votes: 3 })]));
     expect(dup.events).toHaveLength(1);
   });
 
@@ -252,7 +253,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
     const seq = v2Sequencer(store, sql);
-    await seq.commitBatch(entry(uniqueTag("a"), [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("a"), [put(rid("i-1"), { title: "one", votes: 1 }, ["team:a"])]));
     await seq.flushL0ToR2();
     const etagBefore = (await store.head("workspaces/ws/manifest.json"))!.etag;
 
@@ -262,7 +263,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(await manifests.swap(current.etag, { ...current.manifest, tombstoneWatermark: 1 })).not.toBe("conflict");
 
     // seq still holds the old etag: its swap conflicts, reloads, and lands on top.
-    await seq.commitBatch(entry(uniqueTag("a"), [put("i-2", { title: "two", votes: 2 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("a"), [put(rid("i-2"), { title: "two", votes: 2 }, ["team:a"])]));
     await seq.flushL0ToR2();
     const final = (await manifests.load())!;
     expect(final.etag).not.toBe(etagBefore);
@@ -272,12 +273,12 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
     expect(seq.manifest.tombstoneWatermark).toBe(1);
 
     const rows = await new EdgeSegmentReader(store, codec).readBootstrap("ws", ["team:a"]);
-    expect(rows.rows.map((r) => r.key.id).sort()).toEqual(["i-1", "i-2"]);
+    expect(rows.rows.map((r) => r.key.id).sort()).toEqual([rid("i-1"), rid("i-2")]);
 
     // A newer epoch fences the old owner instead of being overwritten.
     const fenced = (await manifests.load())!;
     await manifests.swap(fenced.etag, { ...fenced.manifest, epoch: 1 });
-    await seq.commitBatch(entry(uniqueTag("a"), [put("i-3", { title: "three", votes: 3 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("a"), [put(rid("i-3"), { title: "three", votes: 3 }, ["team:a"])]));
     await expect(seq.flushL0ToR2()).rejects.toThrow(/fenced/);
     expect((await manifests.load())!.manifest.l0).toHaveLength(2);
   });
@@ -285,7 +286,7 @@ describe("RFC 0002 Phase 3: manifest v2", () => {
   test("keyPrefixMode hashed puts every object behind a 2-hex prefix and readers follow", async () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite(), { keyPrefixMode: "hashed" });
-    await seq.commitBatch(entry(uniqueTag("h"), [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("h"), [put(rid("i-1"), { title: "one", votes: 1 }, ["team:a"])]));
     await seq.flushL0ToR2();
     const prefix = workspaceStoragePrefix("ws", undefined, "hashed");
     expect(prefix).toMatch(/^[0-9a-f]{2}\/workspaces\/ws$/);
@@ -312,12 +313,12 @@ describe("RFC 0002 Phase 3: delta packs", () => {
 
   test("encode / decode keeps events, binary payloads and seq order", () => {
     const events: CommittedEvent[] = [
-      ev(3, "i-3", ["team:a"]),
-      ev(1, "i-1", []),
+      ev(3, rid("i-3"), ["team:a"]),
+      ev(1, rid("i-1"), []),
       {
         seq: 2,
         clientEventId: "c-2",
-        op: { op: "crdtUpdate", model: "Issue", id: "i-2", field: "notes", update: new Uint8Array([1, 2, 250, 0]) },
+        op: { op: "crdtUpdate", model: "Issue", id: rid("i-2"), field: "notes", update: new Uint8Array([1, 2, 250, 0]) },
         syncGroups: ["team:b"],
         removedSyncGroups: ["team:a"],
         coalescedClientEventIds: ["c-2", "c-2b"],
@@ -340,7 +341,7 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     expect(decodeDeltaPack(encodeDeltaPack([])).events).toEqual([]);
     // Too many groups in one block: the list is dropped rather than bloating the footer.
     const wide = encodeDeltaPack(
-      Array.from({ length: 10 }, (_, i) => ev(i + 1, `i-${i}`, [`team:${i}`])),
+      Array.from({ length: 10 }, (_, i) => ev(i + 1, rid(`i-${i}`), [`team:${i}`])),
       { blockTargetBytes: 1_000_000, maxBlockSyncGroups: 4 },
     );
     expect(decodeDeltaPack(wide).footer.blocks[0]!.syncGroups).toEqual([]);
@@ -350,7 +351,7 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     const store = new MemoryObjectStore();
     const events: CommittedEvent[] = [];
     for (let seq = 1; seq <= 600; seq++) {
-      events.push(ev(seq, `i-${pad(seq)}`, [seq <= 300 ? "team:a" : "team:b"]));
+      events.push(ev(seq, rid(`i-${pad(seq)}`), [seq <= 300 ? "team:a" : "team:b"]));
     }
     const bytes = encodeDeltaPack(events, { blockTargetBytes: 2048 });
     const key = packObjectKey("workspaces/ws", 1, 600);
@@ -436,15 +437,15 @@ describe("RFC 0002 Phase 3: delta packs", () => {
   test("listPacksAfter starts after the cursor, and overlapping packs deliver each seq once", async () => {
     const store = new MemoryObjectStore();
     const prefix = "workspaces/ws";
-    const all = Array.from({ length: 30 }, (_, i) => ev(i + 1, `i-${i}`, ["team:a"]));
+    const all = Array.from({ length: 30 }, (_, i) => ev(i + 1, rid(`i-${i}`), ["team:a"]));
     await store.put(packObjectKey(prefix, 1, 10), encodeDeltaPack(all.slice(0, 10)));
     await store.put(packObjectKey(prefix, 11, 20), encodeDeltaPack(all.slice(10, 20)));
     await store.put(packObjectKey(prefix, 21, 30), encodeDeltaPack(all.slice(20)));
     // A merged pack whose inputs were not deleted yet.
     await store.put(packObjectKey(prefix, 1, 20), encodeDeltaPack(all.slice(0, 20)));
     // Not packs: never listed.
-    await store.put(`${prefix}/packs/README.txt`, "x");
-    await store.put(`${prefix}/segments/00000000000000000099-00000000000000000001.sbpack`, "x");
+    await store.put(`${prefix}/packs/README.txt`, rid("x"));
+    await store.put(`${prefix}/segments/00000000000000000099-00000000000000000001.sbpack`, rid("x"));
 
     expect((await listPacksAfter(store, prefix, 0)).map((p) => [p.firstSeq, p.lastSeq])).toEqual([
       [1, 10],
@@ -509,7 +510,7 @@ describe("RFC 0002 Phase 3: delta packs", () => {
       schemaVersion: 1,
     });
     const manifestEtag = (await store.head(`${prefix}/manifest.json`))!.etag;
-    const all = Array.from({ length: 50 }, (_, i) => ev(i + 1, `i-${i}`, ["team:a"]));
+    const all = Array.from({ length: 50 }, (_, i) => ev(i + 1, rid(`i-${i}`), ["team:a"]));
     // One big pack, then four small adjacent ones.
     const big = Array.from({ length: 10 }, (_, i) => ({ ...all[i]!, op: { ...all[i]!.op, fields: { title: "y".repeat(2000) } } })) as CommittedEvent[];
     await store.put(packObjectKey(prefix, 1, 10), encodeDeltaPack(big));
@@ -596,12 +597,12 @@ describe("authorized page prefixes", () => {
     const client = new RustEngine(await loadSyncbaseWasm(), schema);
     const page = (partitionId: string, id: string): ServerBatch => ({ partitionId, headSeq: 1, rejected: [],
       events: [{ seq: 1, clientEventId: null, op: put(id, { title: id }, [partitionId]) }] });
-    client.applyCommitted(page("A", "x"));
-    const evictedKeys = [{ model: "Issue", id: "x", partitionId: "B", seq: 5 }];
-    expect(() => client.applyCommitted({ ...page("B", "y"), evictedKeys })).toThrow("eviction outside covered prefix");
+    client.applyCommitted(page("A", rid("x")));
+    const evictedKeys = [{ model: "Issue", id: rid("x"), partitionId: "B", seq: 5 }];
+    expect(() => client.applyCommitted({ ...page("B", rid("y")), evictedKeys })).toThrow("eviction outside covered prefix");
     expect(client.partitionSeqs()).toEqual({ A: 1 });
-    client.applyCommitted(page("B", "y"));
-    expect(client.get("Issue", "y")?.partition).toBe("B");
+    client.applyCommitted(page("B", rid("y")));
+    expect(client.get("Issue", rid("y"))?.partition).toBe("B");
     expect(client.partitionSeqs()).toEqual({ A: 1, B: 1 });
   });
 
@@ -619,29 +620,29 @@ describe("authorized page prefixes", () => {
         getPartition: pid => targets[ALL_GROUPS.indexOf(pid)]! });
     };
     const router = open();
-    const seeded = await router.commitBatch(entry("seed", [at("team:a", put("x", { title: "x" }, groups)),
-      at("team:b", put("both", {}, ["team:b", "team:a"]))]));
+    const seeded = await router.commitBatch(entry("seed", [at("team:a", put(rid("x"), { title: "x" }, groups)),
+      at("team:b", put(rid("both"), {}, ["team:b", "team:a"]))]));
     // The partition is on the event, not in the stored op.
     expect(seeded.events.map(ev => [ev.partitionId, ev.op.partition])).toEqual([["team:a", undefined], ["team:b", undefined]]);
     const command = (id: string, group: string): MutationOp => ({ op: "command", name: "add", model: "Issue", id, payload: group });
     const cases: Array<[MutationOp, string | undefined, string[]?]> = [
-      [put("new", {}, groups), "partition_required: a write to 'Issue' must name its partition"],
-      [patch("x", { title: "no" }), "partition_required: a write to 'Issue' must name its partition"],
-      [at("team:b", put("new", {}, ["team:b"])), "forbidden: no access to partition 'team:b'", groups],
-      [at("nowhere", put("new", {}, groups)), "forbidden: no access to partition 'nowhere'"],
-      [at("team:b", put("new", {}, groups)), "cross-partition write: the data of Issue 'new' belongs in 'team:a', not 'team:b'"],
-      [at("team:a", patch("x", {}, ["team:b"])), "immutable_partition_key"],
-      [at("team:a", put("x", {}, ["team:b"])), "immutable_partition_key"],
-      [at("team:b", patch("x", { title: "no" })), "row_not_in_partition: 'team:b' has no Issue 'x'"],
-      [at("team:b", del("x")), "row_not_in_partition: 'team:b' has no Issue 'x'"],
-      [at("team:a", command("away", "team:b")), "cross-partition write: the data of Issue 'away' belongs in 'team:b', not 'team:a'"],
-      [at("team:a", { op: "batch", model: "Issue", id: "x", ops: [patch("x", { title: "no" }), put("y", {}, ["team:b"])] }),
-        "cross-partition write: the data of Issue 'y' belongs in 'team:b', not 'team:a'"],
-      [at("team:a", patch("x", { title: "yes" })), undefined],
-      [at("team:a", command("made", "team:a")), undefined],
+      [put(rid("new"), {}, groups), "partition_required: a write to 'Issue' must name its partition"],
+      [patch(rid("x"), { title: "no" }), "partition_required: a write to 'Issue' must name its partition"],
+      [at("team:b", put(rid("new"), {}, ["team:b"])), "forbidden: no access to partition 'team:b'", groups],
+      [at("nowhere", put(rid("new"), {}, groups)), "forbidden: no access to partition 'nowhere'"],
+      [at("team:b", put(rid("new"), {}, groups)), `cross-partition write: the data of Issue '${rid("new")}' belongs in 'team:a', not 'team:b'`],
+      [at("team:a", patch(rid("x"), {}, ["team:b"])), "immutable_partition_key"],
+      [at("team:a", put(rid("x"), {}, ["team:b"])), "immutable_partition_key"],
+      [at("team:b", patch(rid("x"), { title: "no" })), `row_not_in_partition: 'team:b' has no Issue '${rid("x")}'`],
+      [at("team:b", del(rid("x"))), `row_not_in_partition: 'team:b' has no Issue '${rid("x")}'`],
+      [at("team:a", command(rid("away"), "team:b")), `cross-partition write: the data of Issue '${rid("away")}' belongs in 'team:b', not 'team:a'`],
+      [at("team:a", { op: "batch", model: "Issue", id: rid("x"), ops: [patch(rid("x"), { title: "no" }), put(rid("y"), {}, ["team:b"])] }),
+        `cross-partition write: the data of Issue '${rid("y")}' belongs in 'team:b', not 'team:a'`],
+      [at("team:a", patch(rid("x"), { title: "yes" })), undefined],
+      [at("team:a", command(rid("made"), "team:a")), undefined],
       // Rows keep their groups sorted: "both" now lists team:a first and still belongs to team:b.
-      [at("team:b", patch("both", { title: "yes" })), undefined],
-      [at("team:b", patch("both", {}, ["team:a", "team:b"])), undefined],
+      [at("team:b", patch(rid("both"), { title: "yes" })), undefined],
+      [at("team:b", patch(rid("both"), {}, ["team:a", "team:b"])), undefined],
     ];
     const check = async (r: PartitionedWorkspaceSequencer) => {
       const run = uniqueTag("case");
@@ -659,30 +660,30 @@ describe("authorized page prefixes", () => {
     await check(open());
     // A command to a partition the caller cannot reach never runs.
     ran.length = 0;
-    await router.commitBatch(entry("denied", [at("team:b", command("denied", "team:b"))], groups));
+    await router.commitBatch(entry("denied", [at("team:b", command(rid("denied"), "team:b"))], groups));
     expect(ran).toEqual([]);
     // No lookup and nothing stored beside the log.
     expect(store.keys().filter(k => !/\/(manifests?|segments|index|packs)(\/|\.json$)/.test(k))).toEqual([]);
     // A workspace without a split takes no partition.
     const single = v2Sequencer(new MemoryObjectStore(), bunSqlite());
-    expect((await single.commitBatch(entry("one", [at("team:a", put("x", {}, groups))]))).rejected[0]?.reason)
+    expect((await single.commitBatch(entry("one", [at("team:a", put(rid("x"), {}, groups))]))).rejected[0]?.reason)
       .toBe("partition_not_supported: this source takes no partition");
   });
 
   test("a partition that follows from the key still takes writes only from callers it is open to", async () => {
     // Public rows: the partition is the only thing that keeps other teams out.
-    const resolver = { fixedByKey: true, resolveOp: (op: MutationOp) => op.id.split("/")[0]!, partitionsForUser: (g: readonly string[]) => [...g] };
+    const resolver = { fixedByKey: true, resolveOp: () => "team:b", partitionsForUser: (g: readonly string[]) => [...g] };
     const owner = v2Sequencer(new MemoryObjectStore(), bunSqlite(), { partitionId: "team:b", partitions: resolver });
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver, getPartition: () => owner });
-    expect((await router.commitBatch(entry("own", [put("team:b/x", { title: "mine" }, [])], ["team:b"]))).rejected).toEqual([]);
-    const writes = [patch("team:b/x", { title: "theirs" }), del("team:b/x"), put("team:b/y", {}, [])];
+    expect((await router.commitBatch(entry("own", [put(rid("x"), { title: "mine" }, [])], ["team:b"]))).rejected).toEqual([]);
+    const writes = [patch(rid("x"), { title: "theirs" }), del(rid("x")), put(rid("y"), {}, [])];
     // Through the router, and at an owner reached over RPC.
     for (const target of [router, owner]) {
       const batch = await target.commitBatch(entry(uniqueTag("other"), writes, groups));
       expect(batch.rejected.map(r => r.reason)).toEqual(writes.map(() => "forbidden: no access to partition 'team:b'"));
     }
-    expect((await owner.getAuthoritativeRow("Issue", "team:b/x"))?.fields.title?.value).toBe("mine");
-    expect((await owner.commitTrusted(entry("trusted", [patch("team:b/x", { title: "job" })], []))).rejected).toEqual([]);
+    expect((await owner.getAuthoritativeRow("Issue", rid("x")))?.fields.title?.value).toBe("mine");
+    expect((await owner.commitTrusted(entry("trusted", [patch(rid("x"), { title: "job" })], []))).rejected).toEqual([]);
   });
 
   test("a new ID and deletion survive both partition orders across one-event SQLite pages", async () => {
@@ -690,10 +691,10 @@ describe("authorized page prefixes", () => {
     const a = v2Sequencer(store, bunSqlite(), { partitionId: "team:a" });
     const b = v2Sequencer(store, bunSqlite(), { partitionId: "team:b" });
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a : b });
-    await router.commitBatch(entry("source", [at("team:b", put("old", { title: "old" }, ["team:b"]))]));
-    await router.commitBatch(entry("copy", [at("team:a", put("x", { title: "copy" }, groups))]));
-    await router.commitBatch(entry("delete", [at("team:b", del("old"))]));
-    await a.commitBatch(entry("edit", [patch("x", { title: "new" })]));
+    await router.commitBatch(entry("source", [at("team:b", put(rid("old"), { title: "old" }, ["team:b"]))]));
+    await router.commitBatch(entry("copy", [at("team:a", put(rid("x"), { title: "copy" }, groups))]));
+    await router.commitBatch(entry("delete", [at("team:b", del(rid("old")))]));
+    await a.commitBatch(entry("edit", [patch(rid("x"), { title: "new" })]));
     for (const order of [ALL_GROUPS, [...ALL_GROUPS].reverse()]) {
       const client = new RustEngine(await loadSyncbaseWasm(), schema);
       const seen: number[] = [];
@@ -703,8 +704,8 @@ describe("authorized page prefixes", () => {
         await client.applyServerBatch(page);
       }
       expect(seen).toEqual([1, 2, 1, 2]);
-      expect(client.getRawConfirmed("Issue", "old")?.deletedAt).toBe(2);
-      expect(client.get("Issue", "x")).toMatchObject({ partition: "team:a", fields: { title: { value: "new", seq: 2 } }, deletedAt: null });
+      expect(client.getRawConfirmed("Issue", rid("old"))?.deletedAt).toBe(2);
+      expect(client.get("Issue", rid("x"))).toMatchObject({ partition: "team:a", fields: { title: { value: "new", seq: 2 } }, deletedAt: null });
     }
   });
 
@@ -719,7 +720,7 @@ describe("authorized page prefixes", () => {
       serializeAttachment(a: unknown) { attachment = a; }, deserializeAttachment: () => attachment };
     mirror.acceptClient(socket, { clientId: "c", userId: "u", syncGroups: ALL_GROUPS, subscriptions: [] });
     await mirror.onWebSocketMessage(socket, JSON.stringify({ type: "hello", syncGroups: groups }));
-    const batch = await seq.commitBatch(entry("history", [put("x", {}, groups), patch("x", { title: "hidden" }, ["team:b"]), put("y", {}, groups)]));
+    const batch = await seq.commitBatch(entry("history", [put(rid("x"), {}, groups), patch(rid("x"), { title: "hidden" }, ["team:b"]), put(rid("y"), {}, groups)]));
     await mirror.broadcastDelta(batch, {});
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => seq });
     const options = { partitionSeqs: { [partitionId]: 0 } };
@@ -728,11 +729,11 @@ describe("authorized page prefixes", () => {
     pages.push(await new PartitionedEdgeSegmentReader(store, codec).readDeltaFromPacks("ws", partitionId, 0, groups, { factor: Infinity }));
     for (const page of pages) {
       expect(page.headSeq).toBe(3);
-      expect(page.evictedKeys).toEqual([{ model: "Issue", id: "x", partitionId, seq: 2 }]);
+      expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("x"), partitionId, seq: 2 }]);
       const replica = new RustEngine(await loadSyncbaseWasm(), schema);
       await replica.applyServerBatch(page);
-      expect(replica.get("Issue", "x")).toBeNull();
-      expect(replica.get("Issue", "y")).not.toBeNull();
+      expect(replica.get("Issue", rid("x"))).toBeNull();
+      expect(replica.get("Issue", rid("y"))).not.toBeNull();
     }
   });
 
@@ -742,8 +743,8 @@ describe("authorized page prefixes", () => {
     const seq = v2Sequencer(store, bunSqlite(), { schema: partial, catchUpFactor: Infinity });
     const edge = new EdgeSegmentReader(store, codec);
     const groups = ["team:a"];
-    await seq.commitBatch(entry("seed", [put("x", { title: "base", teamId: "other" }, groups),
-      put("y", { title: "old", teamId: "eng" }, groups), put("z", { title: "secret", teamId: "eng" }, groups)]));
+    await seq.commitBatch(entry("seed", [put(rid("x"), { title: "base", teamId: "other" }, groups),
+      put(rid("y"), { title: "old", teamId: "eng" }, groups), put(rid("z"), { title: "secret", teamId: "eng" }, groups)]));
     const { transport } = emittingTransport({ headSeq: 3 });
     let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
     transport.connect = async p => { repair = p.repair!; };
@@ -755,7 +756,7 @@ describe("authorized page prefixes", () => {
     let fail = "throw";
     transport.fetchPartial = async req => {
       const result = await edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
-      if (req.indexName === "id" && req.keyValue === "x") {
+      if (req.indexName === "id" && req.keyValue === rid("x")) {
         if (fail === "throw") throw Error("point read failed");
         if (fail === "behind") return { ...result, rows: [], firstSeq: 3 };
         if (fail === "stale") result.rows[0]!.row.updatedSeq = 1;
@@ -770,8 +771,8 @@ describe("authorized page prefixes", () => {
     const params = { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: groups };
     await sync.connect("tab", params);
     await sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
-    const page = await seq.commitBatch(entry("page", [patch("z", {}, ["team:b"]),
-      { op: "batch", model: "Issue", id: "x", ops: [patch("x", { teamId: "eng" }), patch("y", { title: "new" })] }]));
+    const page = await seq.commitBatch(entry("page", [patch(rid("z"), {}, ["team:b"]),
+      { op: "batch", model: "Issue", id: rid("x"), ops: [patch(rid("x"), { teamId: "eng" }), patch(rid("y"), { title: "new" })] }]));
     expect(page.headSeq).toBe(5);
     await expect(repair({ headSeq: 5 })).rejects.toThrow("point read failed");
     for (fail of ["behind", "stale"]) {
@@ -784,29 +785,29 @@ describe("authorized page prefixes", () => {
     await reopened.host.withEngine(async h => {
       await h.init(JSON.stringify(partial), "page");
       expect(h.workspaceCursor).toBe(3);
-      expect(h.engine!.getRawConfirmed!("Issue", "x")).toBeUndefined();
-      expect(decodeRow(h.engine!.get("Issue", "y")!).fields.title?.value).toBe("old");
-      expect(h.engine!.get("Issue", "z")).toBeDefined();
+      expect(h.engine!.getRawConfirmed!("Issue", rid("x"))).toBeUndefined();
+      expect(decodeRow(h.engine!.get("Issue", rid("y"))!).fields.title?.value).toBe("old");
+      expect(h.engine!.get("Issue", rid("z"))).toBeDefined();
     });
     fail = "";
     await reopened.host.sync.connect("tab", params);
     await repair({ headSeq: 5 });
     const replica = reopened.host.opfsHost!;
     expect(replica.workspaceCursor).toBe(5);
-    expect(decodeRow(replica.engine!.get("Issue", "x")!).fields.title?.value).toBe("base");
-    expect(decodeRow(replica.engine!.get("Issue", "y")!).fields.title?.value).toBe("new");
-    expect(replica.engine!.get("Issue", "z")).toBeUndefined();
+    expect(decodeRow(replica.engine!.get("Issue", rid("x"))!).fields.title?.value).toBe("base");
+    expect(decodeRow(replica.engine!.get("Issue", rid("y"))!).fields.title?.value).toBe("new");
+    expect(replica.engine!.get("Issue", rid("z"))).toBeUndefined();
     reopened.host.dispose();
   });
 
   test("a row that enters a loaded slice and is gone again cannot block repair, and appears once it returns", async () => {
     const partial = { models: { Issue: { ...schema.models.Issue!, loadStrategy: "partial" as const } } };
-    const gone: Record<string, MutationOp> = { evicted: patch("x", {}, ["team:b"]), deleted: { op: "delete", model: "Issue", id: "x" } };
+    const gone: Record<string, MutationOp> = { evicted: patch(rid("x"), {}, ["team:b"]), deleted: { op: "delete", model: "Issue", id: rid("x") } };
     for (const [how, leave] of Object.entries(gone)) for (const pageSize of [1, 100]) {
       const store = new MemoryObjectStore();
       const seq = v2Sequencer(store, bunSqlite(), { schema: partial, catchUpFactor: Infinity });
       const edge = new EdgeSegmentReader(store, codec);
-      await seq.commitBatch(entry("seed", [put("x", { title: "base", teamId: "other" }, ["team:a"])]));
+      await seq.commitBatch(entry("seed", [put(rid("x"), { title: "base", teamId: "other" }, ["team:a"])]));
       const { transport } = emittingTransport({ headSeq: 1 });
       let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
       transport.connect = async p => { repair = p.repair!; };
@@ -818,13 +819,13 @@ describe("authorized page prefixes", () => {
         opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
       await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ["team:a"] });
       await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
-      await seq.commitBatch(entry("move", [patch("x", { teamId: "eng" }), leave]));
+      await seq.commitBatch(entry("move", [patch(rid("x"), { teamId: "eng" }), leave]));
       await repair({ headSeq: 3 });
       expect(host.opfsHost!.workspaceCursor).toBe(3);
-      expect(host.opfsHost!.engine!.get("Issue", "x")).toBeUndefined();
-      await seq.commitBatch(entry("back", [put("x", { title: "back", teamId: "eng" }, ["team:a"])]));
+      expect(host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
+      await seq.commitBatch(entry("back", [put(rid("x"), { title: "back", teamId: "eng" }, ["team:a"])]));
       await repair({ headSeq: 4 });
-      expect(decodeRow(host.opfsHost!.engine!.get("Issue", "x")!).fields.title?.value).toBe("back");
+      expect(decodeRow(host.opfsHost!.engine!.get("Issue", rid("x"))!).fields.title?.value).toBe("back");
       host.dispose();
     }
   });
@@ -836,8 +837,8 @@ describe("authorized page prefixes", () => {
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: pid => pid === "team:a" ? a! : b! });
     const edge = new PartitionedEdgeSegmentReader(store, codec);
     // B is far ahead of A: its position says nothing about A's.
-    await router.commitBatch(entry("b", Array.from({ length: 9 }, (_, i) => at("team:b", put(`b${i}`, { teamId: "other" }, ["team:b"])))));
-    await router.commitBatch(entry("seed", [at("team:a", put("x", { title: "base", teamId: "other" }, ["team:a"]))]));
+    await router.commitBatch(entry("b", Array.from({ length: 9 }, (_, i) => at("team:b", put(rid(`b${i}`), { teamId: "other" }, ["team:b"])))));
+    await router.commitBatch(entry("seed", [at("team:a", put(rid("x"), { title: "base", teamId: "other" }, ["team:a"]))]));
     await a!.flushL0ToR2();
     const { transport } = emittingTransport({ headSeq: 9, partitionSeqs: { "team:a": 1, "team:b": 9 } });
     let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
@@ -855,13 +856,13 @@ describe("authorized page prefixes", () => {
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ALL_GROUPS });
     await host.sync.loadPartial("tab", [{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
-    await router.commitBatch(entry("enter", [at("team:a", patch("x", { teamId: "eng" }, ["team:a"]))]));
+    await router.commitBatch(entry("enter", [at("team:a", patch(rid("x"), { teamId: "eng" }, ["team:a"]))]));
     const target = await router.getHeadSeq(ALL_GROUPS);
-    await router.commitBatch(entry("leave", [at("team:a", del("x"))]));
+    await router.commitBatch(entry("leave", [at("team:a", del(rid("x")))]));
     await repair(target);
     expect(covered).toEqual([{ "team:a": 1, "team:b": 9 }, { "team:a": 3, "team:b": 9 }]);
     expect(host.opfsHost!.partitionSeqs).toEqual({ "team:a": 2, "team:b": 9 });
-    expect(host.opfsHost!.engine!.get("Issue", "x")).toBeUndefined();
+    expect(host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
     host.dispose();
   });
 
@@ -876,30 +877,30 @@ describe("authorized page prefixes", () => {
       serializeAttachment(a: unknown) { attachment = a; }, deserializeAttachment: () => attachment };
     const subscriptions = [subscriptionHash("Issue", "teamId", "eng")];
     mirror.acceptClient(socket, { clientId: "reader", userId: "u", syncGroups: groups, subscriptions });
-    const seed = await seq.commitBatch(entry("seed", [put("one", { title: "one", teamId: "eng" }, groups),
-      put("two", { title: "two", teamId: "eng" }, groups), put("three", { title: "three", teamId: "other" }, groups)]));
+    const seed = await seq.commitBatch(entry("seed", [put(rid("one"), { title: "one", teamId: "eng" }, groups),
+      put(rid("two"), { title: "two", teamId: "eng" }, groups), put(rid("three"), { title: "three", teamId: "other" }, groups)]));
     await mirror.broadcastDelta(seed, {});
-    const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: "one", ops: [
-      patch("one", { title: "updated" }), patch("two", { title: "secret" }, ["team:b"]), patch("three", { title: "outside" }),
+    const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: rid("one"), ops: [
+      patch(rid("one"), { title: "updated" }), patch(rid("two"), { title: "secret" }, ["team:b"]), patch(rid("three"), { title: "outside" }),
     ] }]));
     expect(moved.rejected).toEqual([]);
     await mirror.broadcastDelta(moved, {});
     mirror.onWebSocketClose(socket);
     expect(seen.map(f => f.type)).toEqual(["delta", "delta"]);
     const last = seen.at(-1).batch;
-    expect(last.evictedKeys).toEqual([{ model: "Issue", id: "two" }]);
-    expect(last.events[0].op.ops.map((o: RowKey) => o.id)).toEqual(["one"]);
+    expect(last.evictedKeys).toEqual([{ model: "Issue", id: rid("two") }]);
+    expect(last.events[0].op.ops.map((o: RowKey) => o.id)).toEqual([rid("one")]);
     const edge = new EdgeSegmentReader(store, codec);
     const fresh = await edge.readBootstrap("ws", groups, seq.readHotRows(groups));
-    expect(fresh.rows.filter(r => r.row.fields.teamId?.value === "eng").map(r => r.key.id)).toEqual(["one"]);
+    expect(fresh.rows.filter(r => r.row.fields.teamId?.value === "eng").map(r => r.key.id)).toEqual([rid("one")]);
     expect((await seq.readDelta(last.headSeq, groups, { subscriptions })).events).toEqual([]);
-    const changes = await seq.commitBatch(entry("slice", [patch("one", { teamId: "other" }), patch("three", { teamId: "eng" }), patch("one", { teamId: "eng" })]));
+    const changes = await seq.commitBatch(entry("slice", [patch(rid("one"), { teamId: "other" }), patch(rid("three"), { teamId: "eng" }), patch(rid("one"), { teamId: "eng" })]));
     await mirror.broadcastDelta(changes, {});
     const reopened = v2Sequencer(store, sql, { catchUpFactor: Infinity });
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => reopened });
     const check = async (read: (cursor: number, limit: number) => Promise<ServerBatch>) => {
       for (const [cursor, limit, head, seqs, lost] of [
-        [0, 2, 2, [1, 2], []], [2, 1, 4, [4], ["two"]], [4, 1, 6, [6], ["one"]], [4, 2, 7, [6, 7], []],
+        [0, 2, 2, [1, 2], []], [2, 1, 4, [4], [rid("two")]], [4, 1, 6, [6], [rid("one")]], [4, 2, 7, [6, 7], []],
       ] as const) {
         const page = await read(cursor, limit);
         expect([page.headSeq, page.hasMore, page.events.map(e => e.seq), (page.evictedKeys ?? []).map(k => k.id)])
@@ -919,35 +920,35 @@ describe("authorized page prefixes", () => {
     await check(async (n, limit) => await (await worker.fetch(new Request(`https://x/sync/delta?lastSeq=${n}&subscriptions=${subscriptions}&limit=${limit}`), {})).json() as ServerBatch);
     // The last visible event fills the page at the pack boundary. Even an
     // eviction-only hot tail belongs to the next page.
-    await reopened.commitBatch(entry("leave", [patch("one", { teamId: "other" })]));
+    await reopened.commitBatch(entry("leave", [patch(rid("one"), { teamId: "other" })]));
     const read = (n: number) => edge.readDeltaFromPacks("ws", n, groups, {
       subscriptions, limit: 1, factor: Infinity,
       hotTail: (cursor, limit) => reopened.readDelta(cursor, groups, { subscriptions, limit }),
     });
     const first = await read(6);
     expect([first.headSeq, first.hasMore, first.evictedKeys]).toEqual([7, true, undefined]);
-    expect(await read(7)).toMatchObject({ events: [], headSeq: 8, hasMore: false, evictedKeys: [{ model: "Issue", id: "one" }] });
+    expect(await read(7)).toMatchObject({ events: [], headSeq: 8, hasMore: false, evictedKeys: [{ model: "Issue", id: rid("one") }] });
   });
 
   test("a secondary row's previous group alone keeps a pack block readable", async () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
     const other = ["team:b"];
-    await seq.commitBatch(entry("seed", [put("primary", {}, other), put("secondary", {}, groups)]));
-    const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: "primary", ops: [
-      patch("primary", { title: "hidden" }), patch("secondary", {}, other),
+    await seq.commitBatch(entry("seed", [put(rid("primary"), {}, other), put(rid("secondary"), {}, groups)]));
+    const moved = await seq.commitBatch(entry("move", [{ op: "batch", model: "Issue", id: rid("primary"), ops: [
+      patch(rid("primary"), { title: "hidden" }), patch(rid("secondary"), {}, other),
     ] }]));
     const key = packObjectKey("workspaces/ws", 3, 3);
     await store.put(key, encodeDeltaPack(moved.events));
     const page = await readPackEventsRange(store, key, 2, groups);
     expect(page.events).toEqual([]);
-    expect(page.evictedKeys).toEqual([{ model: "Issue", id: "secondary" }]);
+    expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("secondary") }]);
   });
 
   test("legacy WAL and packs cannot certify a filtered cursor", async () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
-    await v2Sequencer(store, sql).commitBatch(entry("old", [put("legacy", { title: "unknown" }, groups)]));
+    await v2Sequencer(store, sql).commitBatch(entry("old", [put(rid("legacy"), { title: "unknown" }, groups)]));
     sql.exec("UPDATE sb_wal SET op_json = json_remove(op_json, '$.routes')");
     const reopened = v2Sequencer(store, sql, { catchUpFactor: Infinity });
     const options = { subscriptions: [subscriptionHash("Issue", "teamId", "eng")] };
@@ -960,7 +961,7 @@ describe("authorized page prefixes", () => {
   test("1,3,2 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
-    const all = await seq.commitBatch(entry("gap", ["a", "b", "c"].map(id => put(id, { title: id }, groups))));
+    const all = await seq.commitBatch(entry("gap", [rid("a"), rid("b"), rid("c")].map(id => put(id, { title: id }, groups))));
     const mirror = new WorkspaceFanout({}, seq);
     for (const i of [0, 2, 1]) {
       const e = all.events[i]!;
@@ -976,7 +977,7 @@ describe("authorized page prefixes", () => {
 
   test("unknown B starts at zero even with A at 1000, and an untouched partition retains its cursor", async () => {
     const b = v2Sequencer(new MemoryObjectStore(), bunSqlite());
-    await b.commitBatch(entry("B", Array.from({ length: 12 }, (_, i) => put(String(i), { title: "B" }, ["team:b"]))));
+    await b.commitBatch(entry("B", Array.from({ length: 12 }, (_, i) => put(rid(String(i)), { title: "B" }, ["team:b"]))));
     const router = new PartitionedWorkspaceSequencer({ workspaceId: "ws", resolver: syncGroupPartitionResolver(), getPartition: () => b });
     const page = await router.readDelta(1000, ["team:b", "team:a"], { partitionSeqs: { "team:a": 1000 }, limit: 5 });
     expect(page.partitionSeqs).toEqual({ "team:a": 1000, "team:b": 5 });
@@ -991,13 +992,13 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     const sql = bunSqlite();
     const seq = v2Sequencer(fault, sql, { flushThresholdBytes: 2048 });
     // Below the byte target: nothing is consolidated, the WAL stays durable in SQLite.
-    await seq.commitBatch(entry(uniqueTag("s"), [put("i-0", { title: "small", votes: 0 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("s"), [put(rid("i-0"), { title: "small", votes: 0 }, ["team:a"])]));
     expect(seq.manifest.flushedSeq).toBe(0);
     expect(store.keys()).toEqual([]);
 
     // The swap fails once: the pack is already there, and nothing was trimmed.
     fault.inject({ op: "put", kind: "timeout", key: /manifest\.json$/ });
-    const big = Array.from({ length: 12 }, (_, i) => put(`i-${i + 1}`, { title: "t".repeat(200), votes: i }, ["team:a"]));
+    const big = Array.from({ length: 12 }, (_, i) => put(rid(`i-${i + 1}`), { title: "t".repeat(200), votes: i }, ["team:a"]));
     await expect(seq.commitBatch(entry(uniqueTag("s"), big))).rejects.toThrow(/timeout/);
     expect(store.keys().filter((k) => k.includes("/packs/"))).toEqual([packObjectKey("workspaces/ws", 1, 13)]);
     expect(store.keys().some((k) => k.endsWith("manifest.json"))).toBe(false);
@@ -1006,7 +1007,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     expect((await seq.readDelta(0, ["team:a"])).events).toHaveLength(13);
 
     // The next commit crosses the threshold again and the consolidation goes through.
-    await seq.commitBatch(entry(uniqueTag("s"), [put("i-99", { title: "after", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("s"), [put(rid("i-99"), { title: "after", votes: 1 }, ["team:a"])]));
     expect(seq.manifest.flushedSeq).toBe(14);
     expect(sql.count("sb_wal")).toBe(0);
     expect(seq.walSize).toBe(0);
@@ -1030,9 +1031,9 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
     const seq = v2Sequencer(store, sql);
-    await seq.commitBatch(entry(uniqueTag("c"), [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-1"), { title: "one", votes: 1 }, ["team:a"])]));
     await seq.flushL0ToR2();
-    await seq.commitBatch(entry("crash-dedup", [put("i-2", { title: "two", votes: 2 }, ["team:a"])]));
+    await seq.commitBatch(entry("crash-dedup", [put(rid("i-2"), { title: "two", votes: 2 }, ["team:a"])]));
     // Simulate: the swap landed (flushedSeq 2 in the store) but SQLite still has the WAL row.
     const walRows = sql.exec<{ seq: number; client_event_id: string; op_json: string }>("SELECT * FROM sb_wal").toArray();
     const manifestRow = sql.exec<{ json: string }>("SELECT json FROM sb_manifest WHERE id = 1").toArray()[0]!;
@@ -1052,7 +1053,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     expect(woke.manifest.segments).toHaveLength(2);
     // Nothing is flushed twice and new writes continue after seq 2.
     expect(await woke.flushL0ToR2()).toBeNull();
-    const next = await woke.commitBatch(entry(uniqueTag("c"), [patch("i-2", { votes: 9 })]));
+    const next = await woke.commitBatch(entry(uniqueTag("c"), [patch(rid("i-2"), { votes: 9 })]));
     expect(next.events.map((e) => e.seq)).toEqual([3]);
   });
 
@@ -1078,14 +1079,14 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     };
     for (let round = 0; round < 6; round++) {
       await commit([
-        put(`a-${round}`, { title: `a ${round}`, votes: round }, ["team:a"]),
-        put(`b-${round}`, { title: `b ${round}`, votes: round }, ["team:b"]),
-        put(`pub-${round}`, { title: `public ${round}`, votes: round }, []),
+        put(rid(`a-${round}`), { title: `a ${round}`, votes: round }, ["team:a"]),
+        put(rid(`b-${round}`), { title: `b ${round}`, votes: round }, ["team:b"]),
+        put(rid(`pub-${round}`), { title: `public ${round}`, votes: round }, []),
       ]);
       // Move a row out of team:a, and one back in.
-      await commit([patch(`a-${round}`, { title: "moved to b" }, ["team:b"])]);
-      if (round % 2 === 0) await commit([patch(`a-${round}`, { title: "back in a" }, ["team:a"])]);
-      if (round > 0) await commit([del(`b-${round - 1}`), patch(`pub-${round - 1}`, { votes: 100 + round })]);
+      await commit([patch(rid(`a-${round}`), { title: "moved to b" }, ["team:b"])]);
+      if (round % 2 === 0) await commit([patch(rid(`a-${round}`), { title: "back in a" }, ["team:a"])]);
+      if (round > 0) await commit([del(rid(`b-${round - 1}`)), patch(rid(`pub-${round - 1}`), { votes: 100 + round })]);
       if (round < 5) await packed.flushL0ToR2();
     }
     expect(packed.walSize).toBeGreaterThan(0);
@@ -1117,7 +1118,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
 
     // A workspace with real weight: ~40 KB of rows.
     await seq.commitBatch(
-      entry("seed", Array.from({ length: 120 }, (_, i) => put(`i-${pad(i)}`, { title: `Issue ${i} ${"lorem ".repeat(20)}`, votes: i, teamId: "eng" }, ["team:a"]))),
+      entry("seed", Array.from({ length: 120 }, (_, i) => put(rid(`i-${pad(i)}`), { title: `Issue ${i} ${"lorem ".repeat(20)}`, votes: i, teamId: "eng" }, ["team:a"]))),
     );
     await seq.flushL0ToR2();
 
@@ -1131,11 +1132,11 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     // Meanwhile: three consolidations of small edits, and a hot tail.
     for (let round = 0; round < 3; round++) {
       await seq.commitBatch(
-        entry(uniqueTag("edit"), Array.from({ length: 5 }, (_, i) => patch(`i-${pad(round * 5 + i)}`, { title: `edited in round ${round}` }))),
+        entry(uniqueTag("edit"), Array.from({ length: 5 }, (_, i) => patch(rid(`i-${pad(round * 5 + i)}`), { title: `edited in round ${round}` }))),
       );
       await seq.flushL0ToR2();
     }
-    await seq.commitBatch(entry(uniqueTag("edit"), [patch("i-0100", { title: "hot edit" })]));
+    await seq.commitBatch(entry(uniqueTag("edit"), [patch(rid("i-0100"), { title: "hot edit" })]));
     expect(seq.manifest.flushedSeq).toBe(135);
     expect(seq.walSize).toBe(1);
 
@@ -1186,7 +1187,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     const churn = (round: number, i: number) => `churn ${round}-${i} ${"z".repeat(1024)}`;
     for (let round = 0; round < 3; round++) {
       await seq.commitBatch(
-        entry(uniqueTag("churn"), Array.from({ length: 20 }, (_, i) => patch(`i-${pad(i % 5)}`, { title: churn(round, i) }))),
+        entry(uniqueTag("churn"), Array.from({ length: 20 }, (_, i) => patch(rid(`i-${pad(i % 5)}`), { title: churn(round, i) }))),
       );
       await seq.flushL0ToR2();
     }
@@ -1202,7 +1203,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     // ...while a client that is only a little behind still catches up.
     // (WASM segments are LZ4-compressed, so this workspace is smaller than one
     // churn pack: the client is behind by one small consolidation.)
-    await seq.commitBatch(entry(uniqueTag("edit"), Array.from({ length: 5 }, (_, i) => patch(`i-${pad(10 + i)}`, { title: "late" }))));
+    await seq.commitBatch(entry(uniqueTag("edit"), Array.from({ length: 5 }, (_, i) => patch(rid(`i-${pad(10 + i)}`), { title: "late" }))));
     await seq.flushL0ToR2();
     const recent = await seq.readDelta(seq.manifest.flushedSeq - 5, ["team:a"]);
     expect(recent.rebootstrapRequired).toBe(false);
@@ -1210,7 +1211,7 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
     // The re-bootstrap gives the stale client the current state.
     const reboot = await reader.readBootstrap("ws", ["team:a"], seq.readHotRows(["team:a"]));
     expect(reboot.rows).toHaveLength(120);
-    expect(reboot.rows.find((r) => r.key.id === "i-0004")!.row.fields.title).toMatchObject({ value: churn(2, 19) });
+    expect(reboot.rows.find((r) => r.key.id === rid("i-0004"))!.row.fields.title).toMatchObject({ value: churn(2, 19) });
   });
 
   test("a workspace consolidated before packs existed re-bootstraps clients behind its first pack", async () => {
@@ -1225,15 +1226,15 @@ describe("RFC 0002 Phase 3: consolidation writes packs, and deltas are served fr
       deltaPacks: false,
       flushThresholdEvents: 1_000_000,
     });
-    await noPacks.commitBatch(entry(uniqueTag("m"), Array.from({ length: 10 }, (_, i) => put(`i-${i}`, { title: `t${i}`, votes: i }, ["team:a"]))));
+    await noPacks.commitBatch(entry(uniqueTag("m"), Array.from({ length: 10 }, (_, i) => put(rid(`i-${i}`), { title: `t${i}`, votes: i }, ["team:a"]))));
     await noPacks.flushL0ToR2();
     expect((await noPacks.readDelta(3, ["team:a"])).rebootstrapRequired).toBe(true);
     expect(store.keys().some((k) => k.includes("/packs/"))).toBe(false);
 
     const v2 = v2Sequencer(store, sql, { catchUpFactor: Number.POSITIVE_INFINITY });
-    await v2.commitBatch(entry(uniqueTag("m"), [patch("i-1", { title: "after upgrade" })]));
+    await v2.commitBatch(entry(uniqueTag("m"), [patch(rid("i-1"), { title: "after upgrade" })]));
     await v2.flushL0ToR2();
-    await v2.commitBatch(entry(uniqueTag("m"), [patch("i-2", { title: "hot" })]));
+    await v2.commitBatch(entry(uniqueTag("m"), [patch(rid("i-2"), { title: "hot" })]));
     // Seqs 4..10 were never packed.
     expect((await v2.readDelta(3, ["team:a"])).rebootstrapRequired).toBe(true);
     expect((await v2.readDelta(9, ["team:a"])).rebootstrapRequired).toBe(true);

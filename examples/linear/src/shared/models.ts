@@ -11,6 +11,7 @@ import {
   field,
   hasMany,
   model,
+  stableId,
 } from "@syncbase/client";
 
 export const yjsCodec = createYjsCodec(Y);
@@ -25,6 +26,10 @@ export type LinearStatus =
   | "canceled";
 
 export type LinearPriority = 0 | 1 | 2 | 3 | 4; // 0 None, 1 Urgent, 2 High, 3 Medium, 4 Low
+
+/** The seeded teams. */
+export const TEAM_IDS = { eng: stableId("eng"), des: stableId("des"), plt: stableId("plt") } as const;
+export const TEAM_GROUPS = Object.values(TEAM_IDS).map((id) => `team:${id}`);
 
 @model({ name: "User" })
 export class User extends Model {

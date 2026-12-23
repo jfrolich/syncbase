@@ -10,11 +10,12 @@ import {
   decodeRows,
   opToRustJson,
   resolveSchema,
+  stableId,
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import lockfile from "../syncbase.lock.json";
-import { CANVAS_BOARD_ID, CANVAS_SEED_GROUPS, canvasSeedMutations } from "../server/seed.ts";
-import { Board, CANVAS_COMMANDS, CANVAS_MODELS, CanvasNode, Connector, alignNodes, nudgeNodes } from "../src/shared/models.ts";
+import { CANVAS_SEED_GROUPS, canvasSeedMutations } from "../server/seed.ts";
+import { BOARD_ID, Board, CANVAS_COMMANDS, CANVAS_MODELS, CanvasNode, Connector, alignNodes, nudgeNodes } from "../src/shared/models.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -83,12 +84,12 @@ describe("examples/canvas", () => {
     const { client, until } = await world();
     const ada = await client("ada");
     await until(() => ada.all(CanvasNode).length === 16, "seed loads");
-    const board = (await ada.load(Board, CANVAS_BOARD_ID))!;
+    const board = (await ada.load(Board, BOARD_ID))!;
     expect(board.title).toBe("Syncbase architecture brainstorm");
     const order = board.layerOrder.doc.orderedIds();
-    expect(order.slice(0, 2).sort()).toEqual(["f-client", "f-edge"]);
+    expect(order.slice(0, 2).sort()).toEqual([stableId("f-client"), stableId("f-edge")].sort());
     expect(order).toHaveLength(16);
-    expect(node(ada, "s-optimistic").votes.doc.value).toBe(5);
+    expect(node(ada, stableId("s-optimistic")).votes.doc.value).toBe(5);
     await until(() => ada.all(Connector).length === 6, "connectors load");
   });
 
@@ -100,36 +101,36 @@ describe("examples/canvas", () => {
 
     ben.disconnect();
     // Ben, offline: nudges a sticky twice, aligns another's right edge to x = 1000, votes, sends a sticky to the back.
-    await ben.runCommand(nudgeNodes, "s-worker", { dx: 5, dy: 0 });
-    await ben.runCommand(nudgeNodes, "s-worker", { dx: 0, dy: 20 });
-    await ben.runCommand(alignNodes, "s-r2", { edge: "right", to: 1000 });
-    node(ben, "s-optimistic").votes.doc.increment("ben", 1);
-    const benOrder = (await ben.load(Board, CANVAS_BOARD_ID))!.layerOrder.doc;
-    benOrder.moveBetween("s-dark", null, benOrder.orderedIds()[0]!);
+    await ben.runCommand(nudgeNodes, stableId("s-worker"), { dx: 5, dy: 0 });
+    await ben.runCommand(nudgeNodes, stableId("s-worker"), { dx: 0, dy: 20 });
+    await ben.runCommand(alignNodes, stableId("s-r2"), { edge: "right", to: 1000 });
+    node(ben, stableId("s-optimistic")).votes.doc.increment("ben", 1);
+    const benOrder = (await ben.load(Board, BOARD_ID))!.layerOrder.doc;
+    benOrder.moveBetween(stableId("s-dark"), null, benOrder.orderedIds()[0]!);
     // His own view shows it at once.
-    expect(node(ben, "s-worker").x).toBe(45);
+    expect(node(ben, stableId("s-worker")).x).toBe(45);
 
     // Ada, online meanwhile: nudges the same sticky, widens the aligned one, votes, brings a sticky to front.
-    await ada.runCommand(nudgeNodes, "s-worker", { dx: 10, dy: 0 });
-    const r2 = node(ada, "s-r2");
+    await ada.runCommand(nudgeNodes, stableId("s-worker"), { dx: 10, dy: 0 });
+    const r2 = node(ada, stableId("s-r2"));
     r2.width = 300;
     await r2.save();
-    node(ada, "s-optimistic").votes.doc.increment("ada", 1);
-    const adaOrder = (await ada.load(Board, CANVAS_BOARD_ID))!.layerOrder.doc;
-    adaOrder.moveBetween("s-worker", adaOrder.orderedIds().at(-1)!, null);
+    node(ada, stableId("s-optimistic")).votes.doc.increment("ada", 1);
+    const adaOrder = (await ada.load(Board, BOARD_ID))!.layerOrder.doc;
+    adaOrder.moveBetween(stableId("s-worker"), adaOrder.orderedIds().at(-1)!, null);
 
     await ben.connect();
     const converged = (s: SyncedStore) =>
-      node(s, "s-worker").x === 55 && node(s, "s-worker").y === 100 && node(s, "s-r2").x === 700 && node(s, "s-optimistic").votes.doc.value === 7;
+      node(s, stableId("s-worker")).x === 55 && node(s, stableId("s-worker")).y === 100 && node(s, stableId("s-r2")).x === 700 && node(s, stableId("s-optimistic")).votes.doc.value === 7;
     await until(() => converged(ada) && converged(ben), "both converge");
 
     // Every nudge counts (40 + 5 + 10, 80 + 20); the align replays on Ada's wider node (1000 - 300).
-    expect(serverNode("s-worker")).toMatchObject({ x: { value: 55 }, y: { value: 100 } });
-    expect(serverNode("s-r2")).toMatchObject({ x: { value: 700 }, width: { value: 300 } });
+    expect(serverNode(stableId("s-worker"))).toMatchObject({ x: { value: 55 }, y: { value: 100 } });
+    expect(serverNode(stableId("s-r2"))).toMatchObject({ x: { value: 700 }, width: { value: 300 } });
     for (const s of [ada, ben]) {
-      const ids = (await s.load(Board, CANVAS_BOARD_ID))!.layerOrder.doc.orderedIds();
-      expect(ids[0]).toBe("s-dark");
-      expect(ids.at(-1)).toBe("s-worker");
+      const ids = (await s.load(Board, BOARD_ID))!.layerOrder.doc.orderedIds();
+      expect(ids[0]).toBe(stableId("s-dark"));
+      expect(ids.at(-1)).toBe(stableId("s-worker"));
     }
   });
 
@@ -139,24 +140,24 @@ describe("examples/canvas", () => {
     const ben = await client("ben");
     await until(() => ben.all(CanvasNode).length === 16 && ada.all(CanvasNode).length === 16, "both load");
     // Each proposal is its own overlay, as the app names them.
-    const overlayX = (name: string, id: string) => ada.query(CanvasNode).inOverlay(name).where("boardId", CANVAS_BOARD_ID).all().find((n) => n.id === id)?.x;
+    const overlayX = (name: string, id: string) => ada.query(CanvasNode).inOverlay(name).where("boardId", BOARD_ID).all().find((n) => n.id === id)?.x;
 
     ada.createOverlay("ai-layout-1", { fromOptimistic: true });
-    await ada.applyLocalToOverlay("ai-layout-1", { op: "patch", model: "CanvasNode", id: "s-dark", fields: { x: 2000, y: 40 }, syncGroups: CANVAS_SEED_GROUPS });
-    await until(() => overlayX("ai-layout-1", "s-dark") === 2000, "the overlay shows the proposal");
-    expect(node(ada, "s-dark").x).toBe(1260);
+    await ada.applyLocalToOverlay("ai-layout-1", { op: "patch", model: "CanvasNode", id: stableId("s-dark"), fields: { x: 2000, y: 40 }, syncGroups: CANVAS_SEED_GROUPS });
+    await until(() => overlayX("ai-layout-1", stableId("s-dark")) === 2000, "the overlay shows the proposal");
+    expect(node(ada, stableId("s-dark")).x).toBe(1260);
 
     // Discarded: nothing was sent.
     ada.discardOverlay("ai-layout-1");
     expect(ada.listOverlays()).toEqual([]);
-    expect(serverNode("s-dark")).toMatchObject({ x: { value: 1260 } });
+    expect(serverNode(stableId("s-dark"))).toMatchObject({ x: { value: 1260 } });
 
     ada.createOverlay("ai-layout-2", { fromOptimistic: true });
-    await ada.applyLocalToOverlay("ai-layout-2", { op: "patch", model: "CanvasNode", id: "s-dark", fields: { x: 1500 }, syncGroups: CANVAS_SEED_GROUPS });
-    await until(() => overlayX("ai-layout-2", "s-dark") === 1500, "the second proposal shows");
-    expect(node(ben, "s-dark").x).toBe(1260);
+    await ada.applyLocalToOverlay("ai-layout-2", { op: "patch", model: "CanvasNode", id: stableId("s-dark"), fields: { x: 1500 }, syncGroups: CANVAS_SEED_GROUPS });
+    await until(() => overlayX("ai-layout-2", stableId("s-dark")) === 1500, "the second proposal shows");
+    expect(node(ben, stableId("s-dark")).x).toBe(1260);
     await ada.promoteOverlay("ai-layout-2");
-    await until(() => node(ada, "s-dark").x === 1500 && node(ben, "s-dark").x === 1500, "the promoted layout reaches everyone");
-    expect(serverNode("s-dark")).toMatchObject({ x: { value: 1500 } });
+    await until(() => node(ada, stableId("s-dark")).x === 1500 && node(ben, stableId("s-dark")).x === 1500, "the promoted layout reaches everyone");
+    expect(serverNode(stableId("s-dark"))).toMatchObject({ x: { value: 1500 } });
   });
 });

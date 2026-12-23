@@ -44,6 +44,7 @@ import {
 } from "../src/index.ts";
 import { at, bunSqlite, entry, put, schema as issueSchema, uniqueTag } from "./phase3-helpers.ts";
 import { deferred, listing, tick } from "./wal-test-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
 class Note extends Model {
@@ -262,14 +263,14 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     const seq = server.current.sequencer;
 
     bucket.blockWal();
-    const note = author.store.create(Note, { text: "fast" }, { id: "n1", syncGroups: GROUPS });
+    const note = author.store.create(Note, { text: "fast" }, { id: rid("n1"), syncGroups: GROUPS });
     await note.save();
-    await until(() => reader.get("n1") !== undefined, "the collaborator to see the note");
+    await until(() => reader.get(rid("n1")) !== undefined, "the collaborator to see the note");
 
     // The PUT has not landed: nothing is in the WAL directory, yet both clients show the note.
     expect(bucket.blockedPuts).toBe(1);
     expect(await listing(bucket.inner, epochWalDir(PREFIX, 1))).toEqual({});
-    expect(reader.get("n1")?.text).toBe("fast");
+    expect(reader.get(rid("n1"))?.text).toBe("fast");
     expect(seq.manifest.headSeq).toBe(1);
     expect(seq.durableSeq).toBe(0);
     expect(reader.store.headSeq).toBe(1);
@@ -304,7 +305,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
 
     bucket.blockWal();
     for (let i = 1; i <= 3; i++) {
-      await author.store.create(Note, { text: `p${i}` }, { id: `p${i}`, syncGroups: GROUPS }).save();
+      await author.store.create(Note, { text: `p${i}` }, { id: rid(`p${i}`), syncGroups: GROUPS }).save();
     }
     await until(() => reader.texts().length === 3, "three provisional notes");
     expect(bucket.blockedPuts).toBe(3); // pipelined, not serialized
@@ -330,13 +331,13 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     await reader.store.connect();
 
     // Durable before the fault.
-    await author.store.create(Note, { text: "durable" }, { id: "n1", syncGroups: GROUPS }).save();
+    await author.store.create(Note, { text: "durable" }, { id: rid("n1"), syncGroups: GROUPS }).save();
     await until(() => reader.store.durableSeq === 1 && author.store.provisionalMutationCount === 0, "n1 durable");
 
     // Relayed, never made durable.
     bucket.blockWal();
-    await author.store.create(Note, { text: "in flight" }, { id: "n2", syncGroups: GROUPS }).save();
-    await until(() => reader.get("n2") !== undefined, "the provisional note on the collaborator");
+    await author.store.create(Note, { text: "in flight" }, { id: rid("n2"), syncGroups: GROUPS }).save();
+    await until(() => reader.get(rid("n2")) !== undefined, "the provisional note on the collaborator");
     expect(reader.texts()).toEqual(["durable", "in flight"]);
     expect(reader.store.headSeq).toBe(2);
     expect(reader.store.durableSeq).toBe(1);
@@ -365,12 +366,12 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     server.current = next;
     const other = makeClient(server, "carol");
     await other.store.connect();
-    await other.store.create(Note, { text: "after takeover" }, { id: "n3", syncGroups: GROUPS }).save();
+    await other.store.create(Note, { text: "after takeover" }, { id: rid("n3"), syncGroups: GROUPS }).save();
     await until(() => next.sequencer.durableSeq === 2, "n3 durable on the new owner");
 
     // The collaborator comes back first: its provisional event is gone, the new seq 2 is there.
     reader.reconnect();
-    await until(() => reader.get("n3") !== undefined && reader.get("n2") === undefined, "the collaborator to roll back");
+    await until(() => reader.get(rid("n3")) !== undefined && reader.get(rid("n2")) === undefined, "the collaborator to roll back");
     expect(reader.texts()).toEqual(["after takeover", "durable"]);
     expect(reader.store.headSeq).toBe(2);
 
@@ -386,7 +387,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     for (const c of [author, reader, other]) expect(c.store.headSeq).toBe(3);
     // The same write, the same client event id, committed exactly once.
     const delta = await next.sequencer.readDelta(1, GROUPS);
-    expect(delta.events.map((e) => e.op.id)).toEqual(["n3", "n2"]);
+    expect(delta.events.map((e) => e.op.id)).toEqual([rid("n3"), rid("n2")]);
 
     // The old owner's PUT finally reaches the store: the seal turns it away.
     expect(old.fencedCalls).toBe(0);
@@ -417,7 +418,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     const { bucket, server } = setup();
     const author = makeClient(server, "alice");
     await author.store.connect();
-    await author.store.create(Note, { text: "one" }, { id: "n1", syncGroups: GROUPS }).save();
+    await author.store.create(Note, { text: "one" }, { id: rid("n1"), syncGroups: GROUPS }).save();
     await until(() => author.store.provisionalMutationCount === 0, "n1 durable");
 
     // The author's connection drops between the relay and the watermark, but the PUT made it.
@@ -427,7 +428,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
       if (batch.events.length === 0) return; // the watermark is lost with the connection
       await origBroadcast(batch, hashes, evictions);
     };
-    await author.store.create(Note, { text: "two" }, { id: "n2", syncGroups: GROUPS }).save();
+    await author.store.create(Note, { text: "two" }, { id: rid("n2"), syncGroups: GROUPS }).save();
     await until(() => seq.durableSeq === 2, "n2 durable on the old owner");
     expect(author.store.provisionalMutationCount).toBe(1);
     author.drop();
@@ -456,14 +457,14 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
       .commitBatch({
         userId: "alice",
         syncGroups: GROUPS,
-        mutations: [{ localSeq: 1, clientEventId: "g-1", op: { op: "put", model: "Note", id: "g1", fields: { text: "gated" }, syncGroups: GROUPS } }],
+        mutations: [{ localSeq: 1, clientEventId: "g-1", op: { op: "put", model: "Note", id: rid("g1"), fields: { text: "gated" }, syncGroups: GROUPS } }],
       })
       .then((b) => (acked = b));
     await until(() => bucket.blockedPuts === 1, "the WAL PUT to start");
     await tick(20);
     expect(acked).toBeNull();
     expect(reader.received).toHaveLength(0);
-    expect(reader.get("g1")).toBeUndefined();
+    expect(reader.get(rid("g1"))).toBeUndefined();
     // Not visible to delta readers either, and a durable snapshot waits for it.
     expect(await seq.readDelta(0, GROUPS)).toMatchObject({ events: [], headSeq: 0 });
     let snapshotHead = -1;
@@ -477,7 +478,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     expect(snapshotHead).toBe(1);
     expect(acked!.headSeq).toBe(1);
     expect(acked!.durableSeq).toBeUndefined();
-    await until(() => reader.get("g1") !== undefined, "the broadcast after durability");
+    await until(() => reader.get(rid("g1")) !== undefined, "the broadcast after durability");
     expect(reader.received[0]!.durableSeq).toBeUndefined();
     expect(reader.store.durableSeq).toBe(reader.store.headSeq);
 
@@ -498,6 +499,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     };
     const seq = makeOwner(bucket, 1, { speculativeRelay: false, walStore: wal }).sequencer;
     const note = (cid: string, op: Record<string, unknown>) => ({ localSeq: 1, clientEventId: cid, op: { model: "Note", syncGroups: GROUPS, ...op } as never });
+    const [a, b, c] = [rid("a"), rid("b"), rid("c")] as const;
     const commit = (...mutations: ReturnType<typeof note>[]) => seq.commitBatch({ userId: "alice", syncGroups: GROUPS, mutations });
     const rows = async () => {
       const tail = (await seq.readDurableTail("Note"))[""]!;
@@ -506,20 +508,20 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
         rows: Object.fromEntries(tail.rows.map((r) => [r.key.id, r.row.deletedAt === null ? r.row.fields.text?.value : "deleted"])),
       };
     };
-    await commit(note("a1", { op: "put", id: "a", fields: { text: "one" } }), note("c1", { op: "put", id: "c", fields: { text: "keep" } }));
+    await commit(note("a1", { op: "put", id: rid("a"), fields: { text: "one" } }), note("c1", { op: "put", id: rid("c"), fields: { text: "keep" } }));
     const durable = await rows();
-    expect(durable).toEqual({ headSeq: 2, rows: { a: "one", c: "keep" } });
+    expect(durable).toEqual({ headSeq: 2, rows: { [a]: "one", [c]: "keep" } });
 
     held.set(2, deferred<void>());
     held.set(3, deferred<void>());
     let acked = 0;
     // Batch 2 changes a row of the tail, adds one and deletes one; batch 3 changes a row again.
     const first = commit(
-      note("a2", { op: "patch", id: "a", fields: { text: "two" } }),
-      note("b1", { op: "put", id: "b", fields: { text: "new" } }),
-      note("c2", { op: "delete", id: "c" }),
+      note("a2", { op: "patch", id: rid("a"), fields: { text: "two" } }),
+      note("b1", { op: "put", id: rid("b"), fields: { text: "new" } }),
+      note("c2", { op: "delete", id: rid("c") }),
     ).then(() => acked++);
-    const second = commit(note("a3", { op: "patch", id: "a", fields: { text: "three" } })).then(() => acked++);
+    const second = commit(note("a3", { op: "patch", id: rid("a"), fields: { text: "three" } })).then(() => acked++);
     await started.promise;
 
     // Not held up by the appends, and none of their rows show.
@@ -529,7 +531,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     // Ordinary tail reads must also stop at the last published commit.
     const live = (await seq.readTail("Note"))[""]!;
     expect(live.headSeq).toBe(2);
-    expect(live.rows.find((r) => r.key.id === "a")!.row.fields.text?.value).toBe("one");
+    expect(live.rows.find((r) => r.key.id === rid("a"))!.row.fields.text?.value).toBe("one");
     expect(acked).toBe(0);
 
     // Batch 2 lands: its rows show; batch 3's change of `a` still does not. A reader holding
@@ -538,29 +540,29 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     held.get(2)!.resolve();
     await first;
     expect(seq.durableSeq).toBe(5);
-    expect(await rows()).toEqual({ headSeq: 5, rows: { a: "two", b: "new", c: "deleted" } });
+    expect(await rows()).toEqual({ headSeq: 5, rows: { [a]: "two", [b]: "new", [c]: "deleted" } });
     const text = (r: { row: { deletedAt: number | null; fields: Record<string, { value?: unknown }> } }) =>
       r.row.deletedAt === null ? r.row.fields.text?.value : "deleted";
     const afterTwo = (await seq.readDurableTail("Note"))[""]!;
     expect(afterTwo.delta?.base).toBe(beforeRows);
-    expect(Object.fromEntries(afterTwo.delta!.upserts.map((r) => [r.key.id, text(r)]))).toEqual({ a: "two", b: "new", c: "deleted" });
+    expect(Object.fromEntries(afterTwo.delta!.upserts.map((r) => [r.key.id, text(r)]))).toEqual({ [a]: "two", [b]: "new", [c]: "deleted" });
 
     held.get(3)!.resolve();
     await second;
-    expect(await rows()).toEqual({ headSeq: 6, rows: { a: "three", b: "new", c: "deleted" } });
+    expect(await rows()).toEqual({ headSeq: 6, rows: { [a]: "three", [b]: "new", [c]: "deleted" } });
     const afterThree = (await seq.readDurableTail("Note"))[""]!;
     expect(afterThree.delta?.base).toBe(afterTwo.rows);
-    expect(afterThree.delta!.upserts.map((r) => [r.key.id, text(r)])).toEqual([["a", "three"]]);
+    expect(afterThree.delta!.upserts.map((r) => [r.key.id, text(r)])).toEqual([[rid("a"), "three"]]);
   });
 
   test("consolidation only ever covers durable events, and trims the epoch WAL behind a floor marker", async () => {
     const { bucket, server } = setup();
     const seq = server.current.sequencer;
-    const commitNote = (id: string) =>
+    const commitNote = (name: string) =>
       seq.commitBatch({
         userId: "alice",
         syncGroups: GROUPS,
-        mutations: [{ localSeq: 1, clientEventId: `c-${id}`, op: { op: "put", model: "Note", id, fields: { text: id }, syncGroups: GROUPS } }],
+        mutations: [{ localSeq: 1, clientEventId: `c-${name}`, op: { op: "put", model: "Note", id: rid(name), fields: { text: name }, syncGroups: GROUPS } }],
       });
     await commitNote("a");
     await until(() => seq.durableSeq === 1, "a durable");
@@ -588,7 +590,7 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     const again = await next.sequencer.commitBatch({
       userId: "alice",
       syncGroups: GROUPS,
-      mutations: [{ localSeq: 1, clientEventId: "c-a", op: { op: "put", model: "Note", id: "a", fields: { text: "again" }, syncGroups: GROUPS } }],
+      mutations: [{ localSeq: 1, clientEventId: "c-a", op: { op: "put", model: "Note", id: rid("a"), fields: { text: "again" }, syncGroups: GROUPS } }],
     });
     expect(again.events).toEqual([]);
     expect(again.ackedClientEventIds).toEqual(["c-a"]);
@@ -613,9 +615,9 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     await owner.sequencer.commitBatch({
       userId: "alice",
       syncGroups: GROUPS,
-      mutations: [{ localSeq: 1, clientEventId: "bus-1", op: { op: "put", model: "Note", id: "b1", fields: { text: "over the bus" }, syncGroups: GROUPS } }],
+      mutations: [{ localSeq: 1, clientEventId: "bus-1", op: { op: "put", model: "Note", id: rid("b1"), fields: { text: "over the bus" }, syncGroups: GROUPS } }],
     });
-    await until(() => remote.get("b1") !== undefined, "the delta over the bus");
+    await until(() => remote.get(rid("b1")) !== undefined, "the delta over the bus");
     expect(remote.store.durableSeq).toBe(0);
     bucket.unblockWal();
     await until(() => remote.store.durableSeq === 1, "the watermark over the bus");
@@ -624,11 +626,11 @@ describe("RFC 0002: speculative relay and the durableSeq watermark", () => {
     await owner.sequencer.commitBatch({
       userId: "alice",
       syncGroups: GROUPS,
-      mutations: [{ localSeq: 1, clientEventId: "bus-2", op: { op: "put", model: "Note", id: "b2", fields: { text: "unheard" }, syncGroups: GROUPS } }],
+      mutations: [{ localSeq: 1, clientEventId: "bus-2", op: { op: "put", model: "Note", id: rid("b2"), fields: { text: "unheard" }, syncGroups: GROUPS } }],
     });
     await owner.sequencer.waitForBackgroundWork();
     await tick(5);
-    expect(remote.get("b2")).toBeUndefined();
+    expect(remote.get(rid("b2"))).toBeUndefined();
     remote.store.dispose();
   });
 });
@@ -671,7 +673,7 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     for (let round = 0; round < 3; round++) {
       for (const team of ["team:a", "team:b"]) {
         await router.commitBatch(
-          entry(uniqueTag("pe"), Array.from({ length: 4 }, (_, i) => at(team, put(`${team}-${round}-${i}`, { title: `r${round}`, votes: i, teamId: "eng" }, [team])))),
+          entry(uniqueTag("pe"), Array.from({ length: 4 }, (_, i) => at(team, put(rid(`${team}-${round}-${i}`), { title: `r${round}`, votes: i, teamId: "eng" }, [team])))),
         );
       }
       await router.flushAllL0ToR2();
@@ -733,11 +735,11 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     const groups = ["team:a", "team:b"];
     const commit = (team: string, id: string, title: string) =>
       router.commitBatch(entry(uniqueTag("pw"), [at(team, put(id, { title, votes: 1, teamId: "eng" }, [team]))], groups));
-    for (let i = 0; i < 6; i++) await commit("team:a", `a${i}`, `a ${i}`);
-    await commit("team:b", "b0", "b 0");
+    for (let i = 0; i < 6; i++) await commit("team:a", rid(`a${i}`), `a ${i}`);
+    await commit("team:b", rid("b0"), "b 0");
     await router.flushAllL0ToR2();
-    await commit("team:a", "a-hot", "hot tail of a"); // seq 7 of partition a, unflushed
-    await commit("team:b", "b1", "b 1"); // seq 2 of partition b, unflushed
+    await commit("team:a", rid("a-hot"), "hot tail of a"); // seq 7 of partition a, unflushed
+    await commit("team:b", rid("b1"), "b 1"); // seq 2 of partition b, unflushed
 
     const worker = (overrides: Record<string, unknown> = {}) =>
       createSyncbaseWorker<undefined>({
@@ -768,7 +770,7 @@ describe("RFC 0002 Phase 3 gaps: partitioned reader and worker", () => {
     const byPartition = (pid: string) => res.events.filter((e) => e.partitionId === pid).map((e) => e.seq);
     expect(byPartition("team:a")).toEqual([3, 4, 5, 6, 7]); // packs 3..6, then the hot tail
     expect(byPartition("team:b")).toEqual([2]); // answered by its sequencer, untouched
-    expect(res.events.find((e) => e.partitionId === "team:a" && e.seq === 7)?.op.id).toBe("a-hot");
+    expect(res.events.find((e) => e.partitionId === "team:a" && e.seq === 7)?.op.id).toBe(rid("a-hot"));
 
     // Switched off, or past the cutoff: the client is told to bootstrap, as before.
     const off = (await (await worker({ packCatchUp: false }).fetch(req(), undefined)).json()) as ServerBatch;

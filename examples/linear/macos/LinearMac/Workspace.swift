@@ -3,6 +3,9 @@ import Observation
 import Syncbase
 import SwiftUI
 
+/// `TEAM_IDS.eng` in `src/shared/models.ts`: `stableId("eng")`.
+let engTeamId = "f7b56b88-7384-5a48-b1f6-5f9ed781979d"
+
 enum Layout: String, CaseIterable, Identifiable {
     case list, board
     var id: String { rawValue }
@@ -137,7 +140,7 @@ final class Workspace {
             phase = .ready
             if scope == nil {
                 let saved = UserDefaults.standard.string(forKey: "lastScope").flatMap(Scope.init(storageKey:))
-                scope = saved ?? teams.items.first(where: { $0.id == "eng" }).map { .team($0.id, .all) } ?? teams.items.first.map { .team($0.id, .all) }
+                scope = saved ?? teams.items.first(where: { $0.id == engTeamId }).map { .team($0.id, .all) } ?? teams.items.first.map { .team($0.id, .all) }
             }
         } catch {
             phase = .failed(String(describing: error))

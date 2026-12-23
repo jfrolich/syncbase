@@ -310,7 +310,7 @@ private struct AssigneePicker: View {
     private var matches: [User] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         let all = workspace.users.items
-        let found = q.isEmpty ? all.filter { $0.id.hasPrefix("u-") } : all.lazy.filter {
+        let found = q.isEmpty ? all.filter { !$0.handle.contains(".") } : all.lazy.filter {
             $0.name.lowercased().contains(q) || $0.handle.lowercased().hasPrefix(q)
         }.prefix(40).map { $0 }
         return found

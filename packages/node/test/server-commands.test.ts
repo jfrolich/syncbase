@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DoSqliteWalStore, MemoryObjectStore, WorkspaceSequencer, defineServerCommand } from "@syncbase/runtime";
+import { rid } from "../../client/test/rid.ts";
 import { entry, put, schema } from "../../runtime/test/phase3-helpers.ts";
 import { openDiskSqlite } from "../src/index.ts";
 
@@ -13,7 +14,7 @@ test("a statement failure after the domain and receipt inserts rolls back the re
   try {
     expect(() => new DoSqliteWalStore({ exec: db.sql.exec })).toThrow("transactionSync");
     expect(db.sql.exec("PRAGMA synchronous").toArray()).toEqual([{ synchronous: 2 }]);
-    const request = entry("publish", [{ op: "command", model: "Issue", id: "a", name: "publish", payload: {} }]);
+    const request = entry("publish", [{ op: "command", model: "Issue", id: rid("a"), name: "publish", payload: {} }]);
     const serverCommands = [defineServerCommand({ name: "publish", model: "Issue",
       execute: ({ id }) => ({ mutations: [put(id, { title: "new" }, ["team:a"])], outbox: [{ id, topic: "publish", payload: {} }] }) })];
     const options = { workspaceId: "w", schema, objectStore: new MemoryObjectStore(), serverCommands };

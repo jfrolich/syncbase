@@ -26,9 +26,9 @@ import {
 import { FileSystemObjectStore } from "@syncbase/node";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import lockfile from "../syncbase.lock.json";
-import { LINEAR_COMMANDS, LINEAR_MODELS } from "../src/shared/models.ts";
+import { LINEAR_COMMANDS, LINEAR_MODELS, TEAM_IDS } from "../src/shared/models.ts";
 import type { JiraWorkspaceInfo } from "./jira/load.ts";
-import { LINEAR_SEED_GROUPS, linearBulkIssueMutations, linearSeedMutations } from "./seed.ts";
+import { LINEAR_SEED_GROUPS, bulkIssueId, linearBulkIssueMutations, linearSeedMutations } from "./seed.ts";
 
 function createSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -241,10 +241,10 @@ const server = Bun.serve<WsData>({
       // Another user changes `n` bulk issues of one team in one server batch (title and priority).
       // Or (`POST` body `{ ids }`) the given issues: priority and estimate, so they stay in their views.
       const n = Number(url.searchParams.get("n") ?? 1000);
-      const team = url.searchParams.get("team") ?? "eng";
+      const team = url.searchParams.get("team") ?? TEAM_IDS.eng;
       const round = ++testBatchRound;
       const body = (await req.json().catch(() => null)) as { ids?: string[] } | null;
-      const ids = body?.ids ?? Array.from({ length: n }, (_, k) => `bulk-${team}-${(k * 3 + round) * 3 + ["eng", "des", "plt"].indexOf(team)}`);
+      const ids = body?.ids ?? Array.from({ length: n }, (_, k) => bulkIssueId((k * 3 + round) * 3 + Object.values<string>(TEAM_IDS).indexOf(team)));
       const mutations = ids.map((id, k): PendingMutation => ({
         localSeq: k + 1,
         clientEventId: `test-${round}-${k}`,

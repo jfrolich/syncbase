@@ -4,10 +4,10 @@
     {
       "name": "publishPage",
       "model": "DocPage",
-      "id": "first-week",
+      "id": "6b9bb896-cfdc-505c-86fd-f784d9d6b211",
       "current": {
-        "spaceId": "handbook",
-        "parentId": "welcome",
+        "spaceId": "8d7bed45-0bce-547a-b27d-61c1de9cab9a",
+        "parentId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "title": "Your first week",
         "status": "draft",
@@ -25,7 +25,7 @@
         {
           "op": "patch",
           "model": "DocPage",
-          "id": "first-week",
+          "id": "6b9bb896-cfdc-505c-86fd-f784d9d6b211",
           "fields": {
             "status": "published",
             "revision": 1,
@@ -40,10 +40,10 @@
     {
       "name": "publishPage",
       "model": "DocPage",
-      "id": "welcome",
+      "id": "da40af5a-7446-5737-8a64-dcbbf95814cf",
       "current": {
-        "spaceId": "handbook",
-        "parentId": "welcome",
+        "spaceId": "8d7bed45-0bce-547a-b27d-61c1de9cab9a",
+        "parentId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "title": "Your first week",
         "status": "published",
@@ -61,7 +61,7 @@
         {
           "op": "patch",
           "model": "DocPage",
-          "id": "welcome",
+          "id": "da40af5a-7446-5737-8a64-dcbbf95814cf",
           "fields": {
             "status": "published",
             "revision": 2,
@@ -76,10 +76,10 @@
     {
       "name": "publishPage",
       "model": "DocPage",
-      "id": "old-doc",
+      "id": "202ef643-8317-5c19-b21d-06296c243da8",
       "current": {
-        "spaceId": "handbook",
-        "parentId": "welcome",
+        "spaceId": "8d7bed45-0bce-547a-b27d-61c1de9cab9a",
+        "parentId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "title": "Your first week",
         "status": "archived",
@@ -97,7 +97,7 @@
         {
           "op": "patch",
           "model": "DocPage",
-          "id": "old-doc",
+          "id": "202ef643-8317-5c19-b21d-06296c243da8",
           "fields": {
             "status": "published",
             "revision": 5,
@@ -112,9 +112,9 @@
     {
       "name": "publishPage",
       "model": "DocPage",
-      "id": "no-rev",
+      "id": "930a2c56-2bb5-530d-8828-eda2982c7d37",
       "current": {
-        "spaceId": "handbook",
+        "spaceId": "8d7bed45-0bce-547a-b27d-61c1de9cab9a",
         "title": "Fresh"
       },
       "payload": {
@@ -125,7 +125,7 @@
         {
           "op": "patch",
           "model": "DocPage",
-          "id": "no-rev",
+          "id": "930a2c56-2bb5-530d-8828-eda2982c7d37",
           "fields": {
             "status": "published",
             "revision": 1,
@@ -140,10 +140,10 @@
     {
       "name": "publishPage",
       "model": "DocPage",
-      "id": "null-rev",
+      "id": "99045c11-fb6d-5249-a263-26e3b12966ec",
       "current": {
-        "spaceId": "handbook",
-        "parentId": "welcome",
+        "spaceId": "8d7bed45-0bce-547a-b27d-61c1de9cab9a",
+        "parentId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "title": "Your first week",
         "status": "draft",
@@ -161,7 +161,7 @@
         {
           "op": "patch",
           "model": "DocPage",
-          "id": "null-rev",
+          "id": "99045c11-fb6d-5249-a263-26e3b12966ec",
           "fields": {
             "status": "published",
             "revision": 1,
@@ -176,7 +176,7 @@
     {
       "name": "publishPage",
       "model": "DocPage",
-      "id": "missing",
+      "id": "a51de421-1273-5ef1-aee0-26720d2b94c8",
       "current": null,
       "payload": {
         "by": "alice",
@@ -186,7 +186,7 @@
         {
           "op": "patch",
           "model": "DocPage",
-          "id": "missing",
+          "id": "a51de421-1273-5ef1-aee0-26720d2b94c8",
           "fields": {
             "status": "published",
             "revision": 1,
@@ -201,9 +201,9 @@
     {
       "name": "toggleCommentResolved",
       "model": "DocComment",
-      "id": "welcome-c1",
+      "id": "8e78d232-f844-5421-bf3d-812676deecbc",
       "current": {
-        "pageId": "welcome",
+        "pageId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "authorId": "bob",
         "body": "Could we link the buddy program?",
@@ -218,7 +218,7 @@
         {
           "op": "patch",
           "model": "DocComment",
-          "id": "welcome-c1",
+          "id": "8e78d232-f844-5421-bf3d-812676deecbc",
           "fields": {
             "resolved": true,
             "resolvedBy": "alice"
@@ -229,9 +229,9 @@
     {
       "name": "toggleCommentResolved",
       "model": "DocComment",
-      "id": "welcome-c1",
+      "id": "8e78d232-f844-5421-bf3d-812676deecbc",
       "current": {
-        "pageId": "welcome",
+        "pageId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "authorId": "bob",
         "body": "Could we link the buddy program?",
@@ -246,7 +246,7 @@
         {
           "op": "patch",
           "model": "DocComment",
-          "id": "welcome-c1",
+          "id": "8e78d232-f844-5421-bf3d-812676deecbc",
           "fields": {
             "resolved": false,
             "resolvedBy": ""
@@ -257,9 +257,9 @@
     {
       "name": "toggleCommentResolved",
       "model": "DocComment",
-      "id": "welcome-c2",
+      "id": "4305f00b-e098-505c-9c88-41e83f97c853",
       "current": {
-        "pageId": "welcome",
+        "pageId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "body": "No resolved field"
       },
       "payload": {
@@ -269,7 +269,7 @@
         {
           "op": "patch",
           "model": "DocComment",
-          "id": "welcome-c2",
+          "id": "4305f00b-e098-505c-9c88-41e83f97c853",
           "fields": {
             "resolved": true,
             "resolvedBy": "alice"
@@ -280,9 +280,9 @@
     {
       "name": "toggleCommentResolved",
       "model": "DocComment",
-      "id": "welcome-c3",
+      "id": "f742d747-e208-5545-8c48-cae88a84e7ab",
       "current": {
-        "pageId": "welcome",
+        "pageId": "da40af5a-7446-5737-8a64-dcbbf95814cf",
         "syncGroup": "space:handbook",
         "authorId": "bob",
         "body": "Could we link the buddy program?",
@@ -297,7 +297,7 @@
         {
           "op": "patch",
           "model": "DocComment",
-          "id": "welcome-c3",
+          "id": "f742d747-e208-5545-8c48-cae88a84e7ab",
           "fields": {
             "resolved": true,
             "resolvedBy": "bob"
@@ -308,7 +308,7 @@
     {
       "name": "toggleCommentResolved",
       "model": "DocComment",
-      "id": "missing-c",
+      "id": "f23fbc8a-1de8-5685-83f5-3c372a05d9f9",
       "current": null,
       "payload": {
         "by": "alice"
@@ -317,7 +317,7 @@
         {
           "op": "patch",
           "model": "DocComment",
-          "id": "missing-c",
+          "id": "f23fbc8a-1de8-5685-83f5-3c372a05d9f9",
           "fields": {
             "resolved": true,
             "resolvedBy": "alice"

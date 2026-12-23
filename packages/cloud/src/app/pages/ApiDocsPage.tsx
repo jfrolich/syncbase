@@ -21,7 +21,7 @@ import { api } from "../api.ts";
 import type { ConsolePageProps } from "../context.ts";
 import { CopyButton } from "../lib/common.tsx";
 import { json, modelName, NoModels, options, Page, PageTabs, s, useLoad } from "./part4/common.tsx";
-import { exampleFields, exampleGroup } from "./part4/examples.ts";
+import { EXAMPLE_ID, exampleFields, exampleGroup } from "./part4/examples.ts";
 
 export function ApiDocsPage(props: ConsolePageProps) {
   return <Guide key={props.project.id} {...props} />;
@@ -164,7 +164,7 @@ const result = await response.json();${route === "mutate" ? "\nif (result.reject
         op: {
           op: "put",
           model: model.name,
-          id: "example-1",
+          id: EXAMPLE_ID,
           fields: exampleFields(model),
           syncGroups: groups,
         },
@@ -177,7 +177,7 @@ const result = await response.json();${route === "mutate" ? "\nif (result.reject
   mutations: [{
     localSeq: 1,
     clientEventId: crypto.randomUUID(),
-    op: ${json({ op: "put", model: model.name, id: "example-1", fields: exampleFields(model), syncGroups: groups }).replaceAll("\n", "\n    ")}
+    op: ${json({ op: "put", model: model.name, id: EXAMPLE_ID, fields: exampleFields(model), syncGroups: groups }).replaceAll("\n", "\n    ")}
   }]
 }`;
 

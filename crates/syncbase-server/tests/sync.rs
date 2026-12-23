@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{request, TempDir};
+use common::{name_of, request, rid, with_rids, TempDir};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use syncbase_core::{
@@ -45,7 +45,9 @@ async fn serve(dir: &Path, opts: Options) -> (Arc<Server>, SocketAddr) {
     (server, addr)
 }
 
-fn js(v: serde_json::Value) -> WireValue {
+/// `v` names its rows; the server gets their `rid`s.
+fn js(mut v: serde_json::Value) -> WireValue {
+    with_rids(&mut v);
     parse_json(v.to_string().as_bytes()).unwrap()
 }
 
@@ -56,8 +58,9 @@ async fn call(
     path: &str,
     user: &str,
     groups: &str,
-    body: serde_json::Value,
+    mut body: serde_json::Value,
 ) -> (u16, WireValue) {
+    with_rids(&mut body);
     let text = if body.is_null() {
         Vec::new()
     } else {
@@ -108,18 +111,18 @@ fn s(v: Option<&WireValue>) -> String {
     v.and_then(WireValue::as_str).expect("a string").to_string()
 }
 
-/// Ids of the events of a `ServerBatch`.
+/// Row names of the events of a `ServerBatch`.
 fn event_ids(batch: &WireValue) -> Vec<String> {
     arr(batch.get("events"))
         .iter()
-        .map(|e| s(e.get("op").and_then(|o| o.get("id"))))
+        .map(|e| name_of(&s(e.get("op").and_then(|o| o.get("id")))))
         .collect()
 }
 
 fn keys(v: Option<&WireValue>) -> Vec<String> {
     match v {
         None => Vec::new(),
-        Some(_) => arr(v).iter().map(|k| s(k.get("id"))).collect(),
+        Some(_) => arr(v).iter().map(|k| name_of(&s(k.get("id")))).collect(),
     }
 }
 
@@ -231,7 +234,7 @@ async fn jwt_auth_guards_http_and_websocket_and_picks_the_workspace() {
         );
         let bearer = format!("Bearer {token}");
         let mut conn = TcpStream::connect(addr).await.unwrap();
-        let body = json!({"mutations": [put("c1", "Team", "t1", json!({"name": "A"}), &["a"])]})
+        let body = json!({"mutations": [put("c1", "Team", &rid("t1"), json!({"name": "A"}), &["a"])]})
             .to_string();
 
         // The dev headers mean nothing here.
@@ -501,7 +504,7 @@ async fn reads_and_sockets_serve_only_the_groups_the_client_asked_for() {
         call(&mut conn, "POST", "/sync/mutate", "u", "a,b", seed).await;
         let rows = |v: &WireValue| {
             let mut ids: Vec<String> = arr(v.get("rows")).iter()
-                .map(|r| s(r.get("key").and_then(|k| k.get("id"))).to_string()).collect();
+                .map(|r| name_of(&s(r.get("key").and_then(|k| k.get("id"))))).collect();
             ids.sort();
             ids
         };
@@ -562,7 +565,7 @@ fn seqs(d: &syncbase_server::workspace::Delta) -> Vec<u64> {
 }
 
 fn evicted(d: &syncbase_server::workspace::Delta) -> Vec<String> {
-    d.evicted.iter().map(|k| k.id.clone()).collect()
+    d.evicted.iter().map(|k| name_of(&k.id)).collect()
 }
 
 // Same seven-event history and page boundaries as manifest-and-packs.test.ts.
@@ -615,7 +618,7 @@ async fn subscription_prefixes_match_the_mirror_and_packs_after_restart() {
                 panic!()
             };
             assert_eq!(ops.len(), 1);
-            assert_eq!(ops[0].row_key().id, "one");
+            assert_eq!(ops[0].row_key().id, rid("one"));
         }
     }
     ws.close();
@@ -723,7 +726,7 @@ async fn bootstrap_partial_loads_and_explain() {
         put("c3", "Issue", "i3", json!({"title": "three", "teamId": "b", "status": "open", "priority": 3}), &["b"]),
     ]})).await;
     let row_ids = |v: &WireValue| -> Vec<String> {
-        arr(v.get("rows")).iter().map(|r| s(r.get("key").and_then(|k| k.get("id")))).collect()
+        arr(v.get("rows")).iter().map(|r| name_of(&s(r.get("key").and_then(|k| k.get("id"))))).collect()
     };
 
     // Instant models only, the caller's groups only.
@@ -754,7 +757,7 @@ async fn bootstrap_partial_loads_and_explain() {
     let encoded: String = cursor.bytes().map(|b| format!("%{b:02X}")).collect();
     let (_, p) = call(&mut conn, "GET", &format!("/sync/partial?model=Issue&index=teamId&value=a&limit=1&cursor={encoded}"), "admin", "a,b", json!(null)).await;
     assert_eq!(row_ids(&p), vec!["i2"]);
-    let (_, p) = call(&mut conn, "POST", "/sync/partial", "admin", "a,b", json!({"model": "Issue", "indexName": "id", "keyValue": "i3"})).await;
+    let (_, p) = call(&mut conn, "POST", "/sync/partial", "admin", "a,b", json!({"model": "Issue", "indexName": "id", "keyValue": rid("i3")})).await;
     assert_eq!(row_ids(&p), vec!["i3"]);
 
     let (_, pb) = call(&mut conn, "POST", "/sync/partial-batch", "admin", "a,b", json!({"requests": [
@@ -787,7 +790,8 @@ async fn bootstrap_partial_loads_and_explain() {
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-async fn send_json(ws: &mut Ws, v: serde_json::Value) {
+async fn send_json(ws: &mut Ws, mut v: serde_json::Value) {
+    with_rids(&mut v);
     ws.send(Message::Text(v.to_string().into())).await.unwrap();
 }
 
@@ -930,7 +934,7 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     send_json(&mut b, json!({"type": "query", "id": 1, "spec": {"model": "Issue", "sort": [{"field": "_id"}]}})).await;
     let res = next(&mut b).await;
     assert_eq!((s(res.get("type")), num(res.get("id"))), ("result".into(), 1.0));
-    let hits: Vec<String> = arr(res.get("result").and_then(|r| r.get("hits"))).iter().map(|h| s(h.get("id"))).collect();
+    let hits: Vec<String> = arr(res.get("result").and_then(|r| r.get("hits"))).iter().map(|h| name_of(&s(h.get("id")))).collect();
     assert_eq!(hits, vec!["y1", "y2"]);
     send_json(&mut b, json!({"type": "delta", "lastSeq": 0})).await;
     let d = next(&mut b).await;

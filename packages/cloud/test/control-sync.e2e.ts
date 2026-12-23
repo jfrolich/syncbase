@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { encodeWire, modelSubscriptionHash, type RowState, type ServerBatch } from "@syncbase/client";
 import { Response as GatewayResponse } from "miniflare";
-import { CONTROL_SCHEMA, controlRow, controlRowsToState } from "../src/shared/control-schema.ts";
+import { CONTROL_SCHEMA, controlRow, controlRowId, controlRowsToState } from "../src/shared/control-schema.ts";
 import type { CreatedProject } from "../src/shared/types.ts";
 import { gateway } from "./gateway.ts";
 
@@ -99,6 +99,7 @@ test("external writes stream minimal changes and a complete credential-free boot
   const ws = await subscribe();
   const agent = bearer(created.secretKey);
   const received: ServerBatch[] = [];
+  const privateRecord = crypto.randomUUID();
   const next = (model: string, op = "put") => new Promise<ServerBatch>(resolve => {
     ws.onmessage = e => {
       const frame = JSON.parse(e.data);
@@ -127,7 +128,7 @@ test("external writes stream minimal changes and a complete credential-free boot
     const writer = await open(owner, `${project}/workspaces/acme/sync`);
     try {
       const delivered = next("ControlWebhookDelivery");
-      const op = { op: "put", model: "Note", id: "private-record", fields: {}, syncGroups: [] };
+      const op = { op: "put", model: "Note", id: privateRecord, fields: {}, syncGroups: [] };
       writer.send(JSON.stringify({ type: "mutate", mutations: [{ op, localSeq: 1, clientEventId: crypto.randomUUID() }] }));
       expect((await delivered).events.some(e => e.op.model === "ControlWebhookDelivery" && e.op.op === "put" && e.op.fields.event === "put")).toBe(true);
     } finally { writer.close(); }
@@ -140,7 +141,7 @@ test("external writes stream minimal changes and a complete credential-free boot
     const login = await call("/v1/auth/signup", { email: "user@example.org", password }, { "x-syncbase-key": created.publishableKey });
     const rotated = await call(`${project}/auth/signing-secret/rotate`, {});
     const bootstrap: { rows: { key: { model: string; id: string }; row: RowState }[] } = await call(`${sync}/bootstrap`);
-    const rows = bootstrap.rows.map(({ key, row }) => controlRow(key.model, key.id, row));
+    const rows = bootstrap.rows.map(({ key, row }) => controlRow(key.model, row));
     expect([...new Set<string>(rows.map(r => r.model))].sort()).toEqual(Object.keys(CONTROL_SCHEMA.models).sort());
     const state = controlRowsToState(rows)!;
     expect(state.users[0]?.email).toBe("user@example.org");
@@ -149,7 +150,7 @@ test("external writes stream minimal changes and a complete credential-free boot
     expect(state.deliveries[0]?.ok).toBe(true);
     const wire = JSON.stringify([bootstrap, received, await call(`${sync}/delta?lastSeq=0`)]);
     for (const secret of [created.secretKey, created.signingSecret, created.publishableKey, rotated.signingSecret, hook.secret,
-      "private-header", "private-query", "private-record", "private delivery response", login.token, login.refreshToken, password,
+      "private-header", "private-query", privateRecord, "private delivery response", login.token, login.refreshToken, password,
       owner.cookie!.split("=")[1]!, "passwordHash", "signingSecret", "digest"]) expect(wire.includes(secret)).toBe(false);
     const removed = next("ControlBucket", "delete");
     await call(`${project}/storage/buckets/images`, undefined, agent, "DELETE");
@@ -158,13 +159,13 @@ test("external writes stream minimal changes and a complete credential-free boot
     const path = `${project}/workspaces/acme/snapshots/${snapshot.id}`;
     const restored = next("ControlWorkspace");
     await call(`${path}/restore`, { targetWorkspaceId: "restored" }, agent);
-    expect((await restored).events.some(e => e.op.id === "restored")).toBe(true);
+    expect((await restored).events.some(e => e.op.id === controlRowId({ model: "ControlWorkspace", id: "restored" }))).toBe(true);
     const deleted = next("ControlSnapshot", "delete");
     await call(path, undefined, agent, "DELETE");
     await deleted;
     const cloned = next("ControlWorkspace");
     await call(`${project}/workspaces/acme/clone`, { targetId: "clone" }, agent);
-    expect((await cloned).events.some(e => e.op.id === "clone")).toBe(true);
+    expect((await cloned).events.some(e => e.op.id === controlRowId({ model: "ControlWorkspace", id: "clone" }))).toBe(true);
   } finally { ws.close(); }
 });
 
@@ -175,9 +176,9 @@ test("concurrent edits converge, paused projects still sync and deletion shuts d
   await call(project, { paused: true }, owner, "PATCH");
   const { workspaces } = await call(`${project}/workspaces`);
   const result = await call(`${sync}/query`, { model: "ControlWorkspace" });
-  const ids = (rows: { id: string }[]) => rows.map(row => row.id).sort();
-  expect(ids(result.hits)).toEqual(ids(workspaces));
-  expect(ids(result.hits)).toEqual(expect.arrayContaining(["east", "west", "north"]));
+  const replicated = result.hits.map((h: { fields: { key: string } }) => h.fields.key).sort();
+  expect(replicated).toEqual(workspaces.map((w: { id: string }) => w.id).sort());
+  expect(replicated).toEqual(expect.arrayContaining(["east", "west", "north"]));
   expect((await call(`${sync}/query`, { model: "ControlProject" })).hits[0].fields.paused).toBe(true);
   await call(project, undefined, owner, "DELETE");
   expect(await closed).toBe(4401);

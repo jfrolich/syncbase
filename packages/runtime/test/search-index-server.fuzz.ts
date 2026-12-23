@@ -23,6 +23,7 @@ import {
 } from "../src/index.ts";
 import { at, bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { checkRoot, issueSchema, loadIndexWasm, randomOp, rng, upperTitles } from "./search-index-helpers.ts";
+import { stableId } from "@syncbase/client";
 
 /** Every object under `index/` that the manifest does not name (orphans). */
 async function unreferencedIndexObjects(store: MemoryObjectStore, prefix: string): Promise<string[]> {
@@ -269,7 +270,7 @@ describe("RFC 0003 Phase 4a: server index write path (randomized)", () => {
         const ops = Array.from({ length: 1 + r.int(6) }, () => {
           const op = randomOp(r, 30, [group]);
           // Rows stay in their partition: ids are per group.
-          return at(group, { ...op, id: `${group}-${op.id}` } as MutationOp);
+          return at(group, { ...op, id: stableId(group, op.id) } as MutationOp);
         });
         await sharded.commitMultiUserBatch([entry(uniqueTag("p"), ops, groups)]);
       } else if (roll < 0.85) {

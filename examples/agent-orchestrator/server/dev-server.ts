@@ -7,6 +7,8 @@ import {
   encodeWire,
   type MutationOp,
   resolveSchema,
+  generateId,
+  stableId,
 } from "@syncbase/client";
 import {
   type DurableObjectStateLike,
@@ -27,6 +29,8 @@ import {
   type InlineToolCall,
   ORCHESTRATOR_COMMANDS,
   ORCHESTRATOR_MODELS,
+  PROJECT_GROUP,
+  PROJECT_ID,
   type RunStatus,
   type StepKind,
 } from "../src/shared/models.ts";
@@ -81,7 +85,7 @@ async function commitServerOp(op: MutationOp) {
   const id = `srv-${opCounter++}-${crypto.randomUUID().slice(0, 8)}`;
   await sequencer.commitBatch({
     userId: "orchestrator",
-    syncGroups: ["proj:syncbase"],
+    syncGroups: [PROJECT_GROUP],
     mutations: [{ localSeq: opCounter, clientEventId: id, op }],
   });
 }
@@ -134,7 +138,7 @@ async function createChatMessage(params: {
   toolCalls?: InlineToolCall[];
   createdAt?: number;
 }): Promise<string> {
-  const msgId = params.id ?? `msg-${crypto.randomUUID().slice(0, 10)}`;
+  const msgId = params.id ?? generateId();
   await commitServerOp({
     op: "put",
     model: "ChatMessage",
@@ -205,7 +209,7 @@ async function addStep(params: {
   await commitServerOp({
     op: "put",
     model: "AgentStep",
-    id: `step-${crypto.randomUUID().slice(0, 10)}`,
+    id: generateId(),
     fields: {
       runId: params.runId,
       projectId: params.projectId,
@@ -340,7 +344,7 @@ async function handleAgentChatTurn(params: {
           await recordRunUsage(runId, projectId, tokens, costCents);
         },
         async requestApproval(req: { title: string; command: string }) {
-          const gateId = `gate-${crypto.randomUUID().slice(0, 8)}`;
+          const gateId = generateId();
           await commitServerOp({
             op: "put",
             model: "ApprovalGate",
@@ -435,8 +439,8 @@ async function handleAgentChatTurn(params: {
 
   if (lower.includes("spawn") || lower.includes("worker") || lower.includes("subagent")) {
     const tId = `tc-${crypto.randomUUID().slice(0, 6)}`;
-    const childId = `run-${crypto.randomUUID().slice(0, 8)}`;
-    await upsertTool({ id: tId, tool: "spawn_worker", summary: `Spawn child worker ${childId}`, status: "running" });
+    const childId = generateId();
+    await upsertTool({ id: tId, tool: "spawn_worker", summary: "Spawn a builder worker", status: "running" });
     await commitServerOp({
       op: "put",
       model: "AgentRun",
@@ -465,15 +469,15 @@ async function handleAgentChatTurn(params: {
       projectId,
       sender: "assistant",
       authorName: "Builder Worker",
-      initialText: `Spawned from \`${runId}\`.\n\n\`\`\`\n${st.output}\n\`\`\`\nReady for follow-up chat.`,
+      initialText: `Spawned from the parent session.\n\n\`\`\`\n${st.output}\n\`\`\`\nReady for follow-up chat.`,
     });
     await updateRunStatus(childId, projectId, "done");
-    await upsertTool({ id: tId, tool: "spawn_worker", summary: `Spawned child worker ${childId}`, status: "done" });
-    outputs.push(`Spawned child worker ${childId}`);
+    await upsertTool({ id: tId, tool: "spawn_worker", summary: "Spawned a builder worker", status: "done" });
+    outputs.push("Spawned a builder worker");
   }
 
   if (lower.includes("test") || lower.includes("verify")) {
-    const gateId = `gate-${crypto.randomUUID().slice(0, 8)}`;
+    const gateId = generateId();
     await upsertTool({
       id: `tc-${crypto.randomUUID().slice(0, 6)}`,
       tool: "approval_gate",
@@ -512,7 +516,7 @@ async function handleAgentChatTurn(params: {
   const reply =
     outputs.length > 0
       ? `Here's what I pulled directly from the local \`syncbase\` repo:\n\n\`\`\`\n${outputs[0]!.slice(0, 760)}\n\`\`\`\n\nSwitch the run driver to **Claude Code (ACP / CLI)**, **Codex (ACP / CLI)**, or **OpenCode (ACP)** above to chat with a real coding agent over ACP/stdio.`
-      : `Synced live on \`${runId}\` over Syncbase (Rust WASM + R2 segments + Yjs streaming).\n\nTry:\n- **Check git status** or recent commits\n- **Read DESIGN.md** (or any repo file)\n- **Run tests** (opens a human approval gate)\n- **Spawn a worker** — or switch the driver dropdown to **Claude Code (ACP/CLI)**, **Codex (ACP/CLI)**, or **OpenCode (ACP)** for a live coding agent.`;
+      : `Synced live over Syncbase (Rust WASM + R2 segments + Yjs streaming).\n\nTry:\n- **Check git status** or recent commits\n- **Read DESIGN.md** (or any repo file)\n- **Run tests** (opens a human approval gate)\n- **Spawn a worker** — or switch the driver dropdown to **Claude Code (ACP/CLI)**, **Codex (ACP/CLI)**, or **OpenCode (ACP)** for a live coding agent.`;
 
   await streamTextToMessage(msgId, projectId, reply);
   await updateChatMessage(msgId, projectId, { status: "done" });
@@ -596,8 +600,8 @@ async function handleApprovalExecution(
 // --- Restore persisted runs/docs/gates on restart, or seed demo mission on fresh disk ---
 const persistedBoot = await reader.readBootstrap(
   "agent-orchestrator",
-  ["proj:syncbase"],
-  sequencer.readHotRows(["proj:syncbase"]),
+  [PROJECT_GROUP],
+  sequencer.readHotRows([PROJECT_GROUP]),
 );
 if (sequencer.manifest.headSeq > 0) {
   opCounter = sequencer.manifest.headSeq + 1;
@@ -613,8 +617,8 @@ if (sequencer.manifest.headSeq > 0) {
           : "";
       const projectId =
         row.fields.projectId?.kind === "scalar"
-          ? String(row.fields.projectId.value ?? "syncbase")
-          : "syncbase";
+          ? String(row.fields.projectId.value ?? PROJECT_ID)
+          : PROJECT_ID;
       runMeta.set(key.id, { driver, externalSessionId, projectId });
 
       const sp = row.fields.scratchpad;
@@ -640,7 +644,7 @@ if (sequencer.manifest.headSeq > 0) {
       const runId =
         row.fields.runId?.kind === "scalar" ? String(row.fields.runId.value) : "";
       const projectId =
-        row.fields.projectId?.kind === "scalar" ? String(row.fields.projectId.value) : "syncbase";
+        row.fields.projectId?.kind === "scalar" ? String(row.fields.projectId.value) : PROJECT_ID;
       const cmdStr =
         row.fields.command?.kind === "scalar" ? String(row.fields.command.value) : "";
       if (runId && cmdStr === "bun test packages/reactive") {
@@ -654,19 +658,19 @@ if (sequencer.manifest.headSeq > 0) {
   await commitServerOp({
     op: "put",
     model: "Project",
-    id: "syncbase",
+    id: PROJECT_ID,
     fields: { name: "syncbase", repoPath: REPO_ROOT, branch: "main" },
     syncGroups: [],
   });
 
-  const seedParentId = "run-mission-1";
-  const seedChildRevId = "run-worker-rev";
-  const seedChildBuildId = "run-worker-bld";
-  const seedGateId = "gate-seed-1";
+  const seedParentId = stableId("run-mission-1");
+  const seedChildRevId = stableId("run-worker-rev");
+  const seedChildBuildId = stableId("run-worker-bld");
+  const seedGateId = stableId("gate-seed-1");
 
-  runMeta.set(seedParentId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
-  runMeta.set(seedChildRevId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
-  runMeta.set(seedChildBuildId, { driver: "local", externalSessionId: "", projectId: "syncbase" });
+  runMeta.set(seedParentId, { driver: "local", externalSessionId: "", projectId: PROJECT_ID });
+  runMeta.set(seedChildRevId, { driver: "local", externalSessionId: "", projectId: PROJECT_ID });
+  runMeta.set(seedChildBuildId, { driver: "local", externalSessionId: "", projectId: PROJECT_ID });
 
   await commitServerOp({
     op: "put",
@@ -680,18 +684,18 @@ if (sequencer.manifest.headSeq > 0) {
       modelName: "claude-opus-5.5",
       externalSessionId: "",
       status: "waiting_approval",
-      projectId: "syncbase",
+      projectId: PROJECT_ID,
       parentRunId: "",
       tokensUsed: 1840,
       costCents: 2.6,
       startedAt: Date.now() - 45_000,
       finishedAt: 0,
     },
-    syncGroups: ["proj:syncbase"],
+    syncGroups: [PROJECT_GROUP],
   });
   await createChatMessage({
     runId: seedParentId,
-    projectId: "syncbase",
+    projectId: PROJECT_ID,
     sender: "user",
     authorName: "jaap",
     initialText: "Audit the R2 range-read segment engine, verify reactive tests, and summarize readiness.",
@@ -699,18 +703,18 @@ if (sequencer.manifest.headSeq > 0) {
   });
   await createChatMessage({
     runId: seedParentId,
-    projectId: "syncbase",
+    projectId: PROJECT_ID,
     sender: "assistant",
     authorName: "Orchestrator",
     initialText:
-      "Decomposed this into two parallel workers:\n- **Reviewer (`run-worker-rev`)** — finished auditing `packages/cf/src/wasm-codec.ts`.\n- **Builder (`run-worker-bld`)** — waiting on approval to run `bun test packages/reactive`.\n\nChat with me here (or switch the run driver to **Claude Code ACP/CLI**, **Codex ACP/CLI**, or **OpenCode ACP**).",
+      "Decomposed this into two parallel workers:\n- **Reviewer** — finished auditing `packages/cf/src/wasm-codec.ts`.\n- **Builder** — waiting on approval to run `bun test packages/reactive`.\n\nChat with me here (or switch the run driver to **Claude Code ACP/CLI**, **Codex ACP/CLI**, or **OpenCode ACP**).",
     toolCalls: [
       { id: "seed-tc-1", tool: "spawn_worker", summary: "Spawned Reviewer + Builder child runs", status: "done" },
     ],
     createdAt: Date.now() - 38_000,
   });
-  await appendScratchpad(seedParentId, "syncbase", "# Mission Scratchpad\n\n- Reviewer: done\n- Builder: waiting for approval\n");
-  await addStep({ runId: seedParentId, projectId: "syncbase", kind: "thought", summary: "Decomposed mission into parallel Reviewer + Builder workers" });
+  await appendScratchpad(seedParentId, PROJECT_ID, "# Mission Scratchpad\n\n- Reviewer: done\n- Builder: waiting for approval\n");
+  await addStep({ runId: seedParentId, projectId: PROJECT_ID, kind: "thought", summary: "Decomposed mission into parallel Reviewer + Builder workers" });
 
   await commitServerOp({
     op: "put",
@@ -724,26 +728,26 @@ if (sequencer.manifest.headSeq > 0) {
       modelName: "claude-opus-5.5",
       externalSessionId: "",
       status: "done",
-      projectId: "syncbase",
+      projectId: PROJECT_ID,
       parentRunId: seedParentId,
       tokensUsed: 1120,
       costCents: 1.5,
       startedAt: Date.now() - 40_000,
       finishedAt: Date.now() - 28_000,
     },
-    syncGroups: ["proj:syncbase"],
+    syncGroups: [PROJECT_GROUP],
   });
   await createChatMessage({
     runId: seedChildRevId,
-    projectId: "syncbase",
+    projectId: PROJECT_ID,
     sender: "assistant",
     authorName: "Reviewer",
     initialText: "Audited `packages/cf/src/wasm-codec.ts`: trailer suffix reads (32 B), cached CRC32 footers, and single posting/data block range reads are clean.",
     toolCalls: [{ id: "seed-tc-rev", tool: "read", summary: "Read packages/cf/src/wasm-codec.ts", status: "done" }],
     createdAt: Date.now() - 29_000,
   });
-  await appendScratchpad(seedChildRevId, "syncbase", "## Review Summary\nRange-read codec verified cleanly.\n");
-  await addStep({ runId: seedChildRevId, projectId: "syncbase", kind: "output", toolName: "read", summary: "Verified wasm-codec.ts range-read implementation" });
+  await appendScratchpad(seedChildRevId, PROJECT_ID, "## Review Summary\nRange-read codec verified cleanly.\n");
+  await addStep({ runId: seedChildRevId, projectId: PROJECT_ID, kind: "output", toolName: "read", summary: "Verified wasm-codec.ts range-read implementation" });
 
   await commitServerOp({
     op: "put",
@@ -757,26 +761,26 @@ if (sequencer.manifest.headSeq > 0) {
       modelName: "claude-opus-5.5",
       externalSessionId: "",
       status: "waiting_approval",
-      projectId: "syncbase",
+      projectId: PROJECT_ID,
       parentRunId: seedParentId,
       tokensUsed: 640,
       costCents: 0.9,
       startedAt: Date.now() - 35_000,
       finishedAt: 0,
     },
-    syncGroups: ["proj:syncbase"],
+    syncGroups: [PROJECT_GROUP],
   });
   await createChatMessage({
     runId: seedChildBuildId,
-    projectId: "syncbase",
+    projectId: PROJECT_ID,
     sender: "assistant",
     authorName: "Builder",
     initialText: "Ready to execute `bun test packages/reactive` in this local checkout. Approve the gate below to run and stream results back into this chat.",
     toolCalls: [{ id: "seed-tc-bld", tool: "approval_gate", summary: "Waiting for approval: bun test packages/reactive", status: "running" }],
     createdAt: Date.now() - 31_000,
   });
-  await appendScratchpad(seedChildBuildId, "syncbase", "Ready to execute `bun test packages/reactive`...\n");
-  await addStep({ runId: seedChildBuildId, projectId: "syncbase", kind: "approval", toolName: "bash", summary: "Approval requested: `bun test packages/reactive`" });
+  await appendScratchpad(seedChildBuildId, PROJECT_ID, "Ready to execute `bun test packages/reactive`...\n");
+  await addStep({ runId: seedChildBuildId, projectId: PROJECT_ID, kind: "approval", toolName: "bash", summary: "Approval requested: `bun test packages/reactive`" });
 
   await commitServerOp({
     op: "put",
@@ -784,7 +788,7 @@ if (sequencer.manifest.headSeq > 0) {
     id: seedGateId,
     fields: {
       runId: seedChildBuildId,
-      projectId: "syncbase",
+      projectId: PROJECT_ID,
       title: "Run local reactive unit tests",
       command: "bun test packages/reactive",
       status: "pending",
@@ -797,7 +801,7 @@ if (sequencer.manifest.headSeq > 0) {
   pendingApprovalResolvers.set(seedGateId, (approved) => {
     void handleApprovalExecution(
       seedChildBuildId,
-      "syncbase",
+      PROJECT_ID,
       approved,
       ["bun", "test", "packages/reactive"],
       seedParentId,
@@ -848,7 +852,7 @@ const server = Bun.serve<WsData>({
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors() });
     const url = new URL(req.url);
     const userId = url.searchParams.get("user") ?? req.headers.get("x-user") ?? "jaap";
-    const syncGroups = ["proj:syncbase"];
+    const syncGroups = [PROJECT_GROUP];
 
     if (url.pathname === "/sync/ws") {
       const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
@@ -930,7 +934,7 @@ const server = Bun.serve<WsData>({
         userId?: string;
         driver?: AgentDriverId;
       };
-      const projectId = body.projectId ?? "syncbase";
+      const projectId = body.projectId ?? PROJECT_ID;
       const authorName = body.userId ?? userId;
       if (body.driver) {
         await commitServerOp({
@@ -966,10 +970,10 @@ const server = Bun.serve<WsData>({
         role?: AgentRole;
         driver?: AgentDriverId;
       };
-      const projectId = body.projectId ?? "syncbase";
+      const projectId = body.projectId ?? PROJECT_ID;
       const role: AgentRole = body.role ?? "orchestrator";
       const driver: AgentDriverId = body.driver ?? "local";
-      const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
+      const runId = generateId();
       runMeta.set(runId, { driver, externalSessionId: "", projectId });
       await commitServerOp({
         op: "put",
@@ -1032,10 +1036,10 @@ const server = Bun.serve<WsData>({
     if (url.pathname.startsWith("/api/runs/") && url.pathname.endsWith("/cancel") && req.method === "POST") {
       const runId = url.pathname.split("/")[3]!;
       cancelDriverRun(runId);
-      await updateRunStatus(runId, "syncbase", "cancelled");
+      await updateRunStatus(runId, PROJECT_ID, "cancelled");
       await createChatMessage({
         runId,
-        projectId: "syncbase",
+        projectId: PROJECT_ID,
         sender: "system",
         authorName: "Orchestrator",
         initialText: `Run cancelled by ${userId}.`,

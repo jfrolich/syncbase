@@ -17,6 +17,7 @@ import {
   field,
   model,
 } from "../src/index.ts";
+import { rid } from "./rid.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
 class Note extends Model {
@@ -475,7 +476,7 @@ describe("SyncedStore sync lifecycle", () => {
     const opfsOptions = { getOpfsRoot: async () => opfs, idleFlushMs: 0 };
     const seedHost = createInProcessHost({ models: [Note], wasm, opfsOptions });
     const seed = new SyncedStore({ models: [Note], host: seedHost });
-    const draft = seed.create(Note, { title: "offline draft" }, { id: "n1" });
+    const draft = seed.create(Note, { title: "offline draft" }, { id: rid("n1") });
     await draft.save();
     await seed.flushPersistence();
     seed.dispose();
@@ -507,7 +508,7 @@ describe("SyncedStore sync lifecycle", () => {
     await Promise.all([store.connect(), store.connect()]);
     expect(bootstraps).toBe(1);
     expect(store.pendingCount).toBe(1);
-    expect((await store.load(Note, "n1"))?.title).toBe("offline draft");
+    expect((await store.load(Note, rid("n1")))?.title).toBe("offline draft");
     store.dispose();
     host.host.dispose();
   });

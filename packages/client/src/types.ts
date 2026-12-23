@@ -351,7 +351,7 @@ export function subscriptionHash(
   return hash & 0x3fffffff;
 }
 
-/** Why no row of `model` may take `op`, a write that is neither a batch nor a command, if it may not. */
+/** Why no row of `model` may take `op`, if it may not. The writes inside a batch or a command are checked on their own. */
 export function writeError(model: ModelSchema | undefined, op: MutationOp): string | undefined {
   // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
   if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && model?.fields.find((f) => f.name === op.field)?.fieldType !== "crdt") {
@@ -362,9 +362,68 @@ export function writeError(model: ModelSchema | undefined, op: MutationOp): stri
   if (document) return `invalid write: '${op.model}.${document.name}' is a CRDT field, which takes only CRDT updates`;
 }
 
+/** A random UUID: the ID of a new row. */
 export function generateId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `sb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  // `randomUUID` needs a secure context, and React Native may have no `crypto` at all.
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") crypto.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i++) bytes[i] = Math.random() * 256;
+  return formatUuid(bytes, 4);
+}
+
+/** The root of every `stableId`. */
+const STABLE_ID_NAMESPACE = "25286c22-77b8-567f-adba-dbbb90bf29d6";
+
+/**
+ * The same UUID for the same parts, for a row whose ID the app must know in advance, such as
+ * `stableId("team:a", "settings")`. Each part is one RFC 9562 version 5 (name-based) step from
+ * the UUID of the parts before it, so `("a", "bc")` and `("ab", "c")` differ and any language's
+ * `uuid5` gives the same value.
+ */
+export function stableId(first: string, ...rest: string[]): string {
+  let id = STABLE_ID_NAMESPACE;
+  for (const part of [first, ...rest]) {
+    const name = new TextEncoder().encode(part);
+    const data = new Uint8Array(16 + name.length);
+    data.set(id.replaceAll("-", "").match(/../g)!.map((byte) => parseInt(byte, 16)));
+    data.set(name, 16);
+    id = formatUuid(sha1(data), 5);
+  }
+  return id;
+}
+
+function formatUuid(bytes: Uint8Array, version: number): string {
+  bytes[6] = (bytes[6]! & 0x0f) | (version << 4);
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+/** SHA-1 (FIPS 180-4), which version 5 UUIDs are made of: `crypto.subtle` has only an async one. */
+function sha1(data: Uint8Array): Uint8Array {
+  const view = new DataView(new ArrayBuffer(((data.length + 8 >> 6) + 1) * 64));
+  new Uint8Array(view.buffer).set(data);
+  view.setUint8(data.length, 0x80);
+  view.setUint32(view.byteLength - 4, data.length * 8);
+  const rotl = (x: number, n: number) => (x << n) | (x >>> (32 - n));
+  const h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+  const w = new Int32Array(80);
+  for (let block = 0; block < view.byteLength; block += 64) {
+    for (let t = 0; t < 80; t++) w[t] = t < 16 ? view.getInt32(block + t * 4) : rotl(w[t - 3]! ^ w[t - 8]! ^ w[t - 14]! ^ w[t - 16]!, 1);
+    let [a, b, c, d, e] = h as [number, number, number, number, number];
+    for (let t = 0; t < 80; t++) {
+      const f = t < 20 ? ((b & c) | (~b & d)) + 0x5a827999
+        : t < 40 ? (b ^ c ^ d) + 0x6ed9eba1
+        : t < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdc
+        : (b ^ c ^ d) + 0xca62c1d6;
+      [a, b, c, d, e] = [(rotl(a, 5) + f + e + w[t]!) | 0, a, rotl(b, 30), c, d];
+    }
+    [a, b, c, d, e].forEach((x, i) => { h[i] = (h[i]! + x) | 0; });
+  }
+  const out = new DataView(new ArrayBuffer(20));
+  h.forEach((x, i) => out.setInt32(i * 4, x));
+  return new Uint8Array(out.buffer);
 }

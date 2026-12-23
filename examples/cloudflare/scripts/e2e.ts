@@ -6,7 +6,7 @@
 // It drives real `SyncedStore` clients as the browsers run them (each on an engine host, the host
 // holding the WebSocket; `host-store.ts`), so it exercises the same path as the browsers:
 // Worker -> Fan-out DO -> Sequencer DO -> R2, and back.
-import { type Model, type ModelClass, type SyncedStore, WebSocketSyncTransport } from "@syncbase/client";
+import { type Model, type ModelClass, type SyncedStore, WebSocketSyncTransport, stableId } from "@syncbase/client";
 import { allOf, hostStore } from "./host-store.ts";
 import {
   AgentRun,
@@ -14,11 +14,15 @@ import {
   ChatMessage,
   ORCHESTRATOR_COMMANDS,
   ORCHESTRATOR_MODELS,
+  PROJECT_GROUP,
+  PROJECT_ID,
 } from "../../agent-orchestrator/src/shared/models.ts";
 import {
   LINEAR_COMMANDS,
   LINEAR_MODELS,
   Issue,
+  TEAM_GROUPS,
+  TEAM_IDS,
   Team,
   User as LinearUser,
   bumpEstimate,
@@ -85,7 +89,7 @@ const debug = async (room: string) =>
     fanout: { sockets: number; sequencerRpcCount: number; counters: Record<string, number> };
   };
 
-const ALL = ["team:eng", "team:des", "team:plt"];
+const ALL = TEAM_GROUPS;
 const LINEAR_SEED_EVENTS = 23;
 
 async function linearCoreSuite() {
@@ -104,17 +108,17 @@ async function linearCoreSuite() {
   const booted = boot.rows.filter((r) => r.key.model === "Issue").length;
   check("bootstrap does not carry the partial model", boot.rows.length > 0 && booted === 0, booted);
 
-  const aEng = alice.where(Issue, "teamId", "eng");
-  const bEng = bob.where(Issue, "teamId", "eng");
+  const aEng = alice.where(Issue, "teamId", TEAM_IDS.eng);
+  const bEng = bob.where(Issue, "teamId", TEAM_IDS.eng);
   await Promise.all([aEng.load(), bEng.load()]);
   check("partial load returns the seeded eng issues", aEng.current.length === 6, aEng.current.length);
 
   // A new row reaches the other client through its slice subscription.
-  const created = alice.create(Issue, { identifier: "SYN-900", title: "Created by alice", teamId: "eng", estimate: 0 }, { id: "e2e-1" });
+  const created = alice.create(Issue, { identifier: "SYN-900", title: "Created by alice", teamId: TEAM_IDS.eng, estimate: 0 }, { id: stableId("e2e-1") });
   await created.save();
-  check("bob receives alice's new issue", await until("new issue", () => bob.get(Issue, "e2e-1") !== undefined));
-  const aIss = alice.get(Issue, "e2e-1")!;
-  const bIss = bob.get(Issue, "e2e-1")!;
+  check("bob receives alice's new issue", await until("new issue", () => bob.get(Issue, stableId("e2e-1")) !== undefined));
+  const aIss = alice.get(Issue, stableId("e2e-1"))!;
+  const bIss = bob.get(Issue, stableId("e2e-1"))!;
 
   // Concurrent edits to different fields of one row both survive (per-field last-writer-wins).
   aIss.title = "Title from alice";
@@ -142,9 +146,9 @@ async function linearCoreSuite() {
   check("concurrent text edits merge identically on both clients", converged, [text(aIss), text(bIss)]);
 
   // Sync groups: carol is only in team:des.
-  const carol = await connect(room, "carol", ["team:des"], LINEAR_MODELS, LINEAR_COMMANDS);
-  const cEng = carol.where(Issue, "teamId", "eng");
-  const cDes = carol.where(Issue, "teamId", "des");
+  const carol = await connect(room, "carol", [`team:${TEAM_IDS.des}`], LINEAR_MODELS, LINEAR_COMMANDS);
+  const cEng = carol.where(Issue, "teamId", TEAM_IDS.eng);
+  const cDes = carol.where(Issue, "teamId", TEAM_IDS.des);
   await Promise.all([cEng.load(), cDes.load()]);
   check("carol cannot load eng issues", cEng.current.length === 0, cEng.current.length);
   check("carol can load des issues", cDes.current.length === 2, cDes.current.length);
@@ -152,12 +156,12 @@ async function linearCoreSuite() {
   await aIss.save();
   await until("bob sees it", () => bIss.title === "Secret eng title");
   await sleep(400);
-  check("carol is never sent eng changes", carol.get(Issue, "e2e-1") === undefined);
+  check("carol is never sent eng changes", carol.get(Issue, stableId("e2e-1")) === undefined);
   // A forged write from carol into an eng row is rejected by the sequencer.
-  const forged = carol.create(Issue, { identifier: "SYN-666", title: "forged", teamId: "eng" }, { id: "e2e-forged", syncGroups: ["team:eng"] });
+  const forged = carol.create(Issue, { identifier: "SYN-666", title: "forged", teamId: TEAM_IDS.eng }, { id: stableId("e2e-forged"), syncGroups: [`team:${TEAM_IDS.eng}`] });
   await forged.save().catch(() => null);
   await sleep(600);
-  check("carol's write into team:eng is rejected", alice.get(Issue, "e2e-forged") === undefined && bob.get(Issue, "e2e-forged") === undefined);
+  check("carol's write into team:eng is rejected", alice.get(Issue, stableId("e2e-forged")) === undefined && bob.get(Issue, stableId("e2e-forged")) === undefined);
 
   // Offline edits replay on reconnect (`bumpEstimate` clamps to [0, 21], so step down from 20 to 13
   // to prove both bob's offline -5 and alice's online -2 applied and commuted).
@@ -177,15 +181,15 @@ async function linearCoreSuite() {
   // Rooms are isolated from each other.
   const other = await newRoom("linear");
   const eve = await connect(other, "eve", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
-  const eEng = eve.where(Issue, "teamId", "eng");
+  const eEng = eve.where(Issue, "teamId", TEAM_IDS.eng);
   await eEng.load();
-  check("another room does not see this room's data", eEng.current.length === 6 && eve.get(Issue, "e2e-1") === undefined, eEng.current.length);
+  check("another room does not see this room's data", eEng.current.length === 6 && eve.get(Issue, stableId("e2e-1")) === undefined, eEng.current.length);
 
   // A cold client reads the same converged state from R2 segments + hot rows.
   const dave = await connect(room, "dave", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
-  const dEng = dave.where(Issue, "teamId", "eng");
+  const dEng = dave.where(Issue, "teamId", TEAM_IDS.eng);
   await dEng.load();
-  const dIss = dave.get(Issue, "e2e-1");
+  const dIss = dave.get(Issue, stableId("e2e-1"));
   check("a cold client loads the converged row", dIss?.estimate === 13 && dIss?.title === "Edited offline by bob" && text(dIss!) === text(aIss), dIss && [dIss.estimate, dIss.title]);
 
   // Presence: ephemeral state on a channel, relayed by the fan-out object and never stored.
@@ -218,9 +222,9 @@ async function linearCoreSuite() {
 async function verifyRoom(room: string) {
   console.log(`\npersistence: ${room} survived a Durable Object restart`);
   const s = await connect(room, "zoe", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
-  const eng = s.where(Issue, "teamId", "eng");
+  const eng = s.where(Issue, "teamId", TEAM_IDS.eng);
   await eng.load();
-  const iss = s.get(Issue, "e2e-1");
+  const iss = s.get(Issue, stableId("e2e-1"));
   check("row written before the restart is still there", iss !== undefined && iss.estimate === 13, iss && [iss.title, iss.estimate]);
   check("its shared text survived", !!iss && text(iss).includes("[alice]") && text(iss).includes("[bob]"));
   iss!.title = "written after restart";
@@ -303,9 +307,9 @@ async function loopAudit(ctx: Awaited<ReturnType<typeof linearCoreSuite>>) {
   check("no further alarms fire", later.sequencer.counters.alarms === end.sequencer.counters.alarms);
 
   const frank = await connect(room, "frank", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
-  const fEng = frank.where(Issue, "teamId", "eng");
+  const fEng = frank.where(Issue, "teamId", TEAM_IDS.eng);
   await fEng.load();
-  const fIss = frank.get(Issue, "e2e-1");
+  const fIss = frank.get(Issue, stableId("e2e-1"));
   check("a cold client reads correct data after compaction", fIss?.title === "flush 119" && fIss?.estimate === 13 && fEng.current.length === 7, fIss && [fIss.title, fIss.estimate, fEng.current.length]);
   aIss.title = "after compaction";
   await aIss.save();
@@ -318,8 +322,8 @@ async function orchestratorSuite() {
   console.log("\norchestrator: scripted agent writes through the engine");
   const room = await newRoom("orchestrator");
   const api = `${BASE}${room}/api`;
-  const store = await connect(room, "jaap", ["proj:syncbase"], ORCHESTRATOR_MODELS, ORCHESTRATOR_COMMANDS);
-  const runs = store.where(AgentRun, "projectId", "syncbase");
+  const store = await connect(room, "jaap", [PROJECT_GROUP], ORCHESTRATOR_MODELS, ORCHESTRATOR_COMMANDS);
+  const runs = store.where(AgentRun, "projectId", PROJECT_ID);
   await runs.load();
   check("seeded runs load", runs.current.length === 3, runs.current.length);
   check("seeded approval gate is pending", (await allOf(store, ApprovalGate)).some((g) => g.status === "pending"));
@@ -347,7 +351,7 @@ async function orchestratorSuite() {
   await Promise.all([resolve(), resolve(), resolve()]);
   const builderDone = await until("builder done", () => store.get(AgentRun, gate.runId)?.status === "done", 20_000);
   check("approved run continues to done", builderDone, store.get(AgentRun, gate.runId)?.status);
-  check("parent run is completed too", await until("parent", () => store.get(AgentRun, "run-mission-1")?.status === "done"));
+  check("parent run is completed too", await until("parent", () => store.get(AgentRun, stableId("run-mission-1"))?.status === "done"));
   await sleep(1500);
   const ran = builderMessages.current.filter((m) => m.authorName === "Builder agent").length;
   check("three simultaneous approvals start exactly one continuation", ran === 1, ran);
@@ -396,7 +400,7 @@ async function expirySuite() {
   console.log("\nroom expiry: data, alarm and sockets are all cleaned up");
   const room = await newRoom("linear");
   const a = await connect(room, "alice", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
-  const eng = a.where(Issue, "teamId", "eng");
+  const eng = a.where(Issue, "teamId", TEAM_IDS.eng);
   await eng.load();
   for (let i = 0; i < 60; i++) {
     eng.current[0]!.title = `expiring ${i}`;
@@ -426,7 +430,7 @@ async function olderFormatSuite() {
   console.log("\nroom written by an older build: it starts over from the seed");
   const room = await newRoom("linear");
   const a = await connect(room, "alice", ALL, LINEAR_MODELS, LINEAR_COMMANDS);
-  const eng = a.where(Issue, "teamId", "eng");
+  const eng = a.where(Issue, "teamId", TEAM_IDS.eng);
   await eng.load();
   const edited = eng.current[0]!;
   for (let i = 0; i < 60; i++) {

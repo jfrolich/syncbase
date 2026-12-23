@@ -5,6 +5,7 @@ import { defineOutboxHandler, defineServerCommand, LeaseLostError, MemoryObjectS
 import { bunSqlite, entry } from "./phase3-helpers.ts";
 import { acl, common, scoped } from "./scope-helpers.ts";
 import { deferred } from "./wal-test-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 // The application owns both the approval state and the detached provider's correlation protocol.
 interface ExecutionEnv {
@@ -15,12 +16,12 @@ const schema: SchemaDescriptor = { models: {
   Session: { ...scoped.models.Team!, name: "Session" },
   AgentStep: { ...scoped.models.Issue!, name: "AgentStep", scope: { kind: "session", parent: "Session", foreignKey: "teamId" } },
 } };
-const patch = (title: string): MutationOp => ({ op: "patch", model: "AgentStep", id: "step", fields: { title } });
-const command = (name: string, payload: unknown = null) => entry(name, [{ op: "command", model: "AgentStep", id: "step", name, payload }]);
+const patch = (title: string): MutationOp => ({ op: "patch", model: "AgentStep", id: rid("step"), fields: { title } });
+const command = (name: string, payload: unknown = null) => entry(name, [{ op: "command", model: "AgentStep", id: rid("step"), name, payload }]);
 
 test("relays advance the lease epoch across an uncounted nack and reopen; a terminal command advances both rows", async () => {
   const model = "AgentStep";
-  const ids = ["step", "other"];
+  const ids = [rid("step"), rid("other")];
   const tasks: Promise<unknown>[] = [];
   const frames: StreamRelayFrame[] = [];
   let stale!: OutboxContext;
@@ -32,17 +33,17 @@ test("relays advance the lease epoch across an uncounted nack and reopen; a term
         outbox: [{ topic: "model", id: "drafts", payload: {} }],
       }) }),
       defineServerCommand({ name: "finish", model, internalOnly: true, execute: () => [
-        { op: "put", model, id: "other", fields: { teamId: "eng", title: "final:other" }, syncGroups: [] }, patch("final:step"),
+        { op: "put", model, id: rid("other"), fields: { teamId: "eng", title: `final:${rid("other")}` }, syncGroups: [] }, patch(`final:${rid("step")}`),
       ] }),
     ], outbox: { authorizeAdmin: () => true, handlers: [defineOutboxHandler({ topic: "model", async run(job, ctx) {
       if (job.leaseEpoch === 2) {
-        await ctx.stream(model, "step", "title", "retry");
-        await ctx.stream(model, "other", "title", "more");
-        await ctx.commitAndAck({ command: { name: "finish", id: "step", payload: null } });
+        await ctx.stream(model, rid("step"), "title", "retry");
+        await ctx.stream(model, rid("other"), "title", "more");
+        await ctx.commitAndAck({ command: { name: "finish", id: rid("step"), payload: null } });
         return;
       }
       stale = ctx;
-      for (let i = 1; i <= 7; i++) await ctx.stream(model, "step", "title", `token:${i}`);
+      for (let i = 1; i <= 7; i++) await ctx.stream(model, rid("step"), "title", `token:${i}`);
       await ctx.nack({ deliverAt: 0, countAttempt: false });
     } })] } };
   const room = new ScopedSyncRoom(options);
@@ -61,11 +62,11 @@ test("relays advance the lease epoch across an uncounted nack and reopen; a term
   await room.commitBatch(command("start"));
   await room.outboxRunner.wake();
   while (tasks.length) await Promise.all(tasks.splice(0));
-  await expect(stale.stream(model, "step", "title", "stale")).rejects.toBeInstanceOf(LeaseLostError);
+  await expect(stale.stream(model, rid("step"), "title", "stale")).rejects.toBeInstanceOf(LeaseLostError);
   expect(peer).toEqual(frames);
   expect(legacy).toBeEmpty();
   expect(frames).toHaveLength(7);
-  expect(frames[6]).toEqual({ scopeKey: "session:eng", model, id: "step", field: "title", value: "token:7", baseSeq: 1, attempt: 1, streamSeq: 7 });
+  expect(frames[6]).toEqual({ scopeKey: "session:eng", model, id: rid("step"), field: "title", value: "token:7", baseSeq: 1, attempt: 1, streamSeq: 7 });
   expect(room.sequencer.durableSeq).toBe(1);
   room.dispose();
   const retry = new ScopedSyncRoom(options);
@@ -96,7 +97,7 @@ test("a leased producer can pin previews to the row version before cancellation"
     objectStore: new MemoryObjectStore(), waitUntil: task => tasks.push(task), onStreamRelay: f => frames.push(f),
     outboxHost: { changed() {} }, serverCommands: [
       defineServerCommand({ name: "start", model, execute: () => ({
-        mutations: [{ op: "put", model, id: "step", fields: { teamId: "eng", title: "" }, syncGroups: [] }],
+        mutations: [{ op: "put", model, id: rid("step"), fields: { teamId: "eng", title: "" }, syncGroups: [] }],
         outbox: [{ topic: "model", id: "draft", payload: {} }],
       }) }),
     ], outbox: { handlers: [{ topic: "model", async run(_, ctx) {
@@ -107,11 +108,11 @@ test("a leased producer can pin previews to the row version before cancellation"
   await room.commitBatch(command("start"));
   await room.outboxRunner.wake();
   const ctx = await active.promise;
-  const base = (await ctx.getRow(model, "step"))!.updatedSeq;
-  await ctx.stream(model, "step", "title", "draft", base);
+  const base = (await ctx.getRow(model, rid("step")))!.updatedSeq;
+  await ctx.stream(model, rid("step"), "title", "draft", base);
   await room.commitBatch(entry("cancel", [patch("cancelled")]));
-  await expect(ctx.stream(model, "step", "title", "late", base)).rejects.toThrow("stream_closed");
-  await ctx.stream(model, "step", "title", "current");
+  await expect(ctx.stream(model, rid("step"), "title", "late", base)).rejects.toThrow("stream_closed");
+  await ctx.stream(model, rid("step"), "title", "current");
   expect(frames).toMatchObject([{ value: "draft", baseSeq: 1, streamSeq: 1 }, { value: "current", baseSeq: 2, streamSeq: 2 }]);
   finish.resolve();
   await Promise.all(tasks);
@@ -148,7 +149,7 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
       } }),
     ], outbox: { ...auth, handlers: [{ topic: "cleanup", async run({ payload }) {
       await env.terminate(payload.handle);
-      const room = rooms.get(payload.id)!;
+      const room = [...rooms].find(([scope]) => rid(scope) === payload.id)![1];
       await room.destroyScope(0);
       await room.finishDeletion();
       return { kind: "ack" };
@@ -157,7 +158,7 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
   const handlers: OutboxOptions["handlers"] = [
     { topic: "model", async run(_, ctx) {
       await ctx.commit({ operationId: "draft", mutations: [patch("")] });
-      await ctx.stream("AgentStep", "step", "title", "Build?");
+      await ctx.stream("AgentStep", rid("step"), "title", "Build?");
       await ctx.commitAndAck({ mutations: [patch("needs approval")] });
     } },
     { topic: "tool", async run(job, ctx) {
@@ -166,10 +167,10 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
         const response = await room.sequencer.commitTrusted(command("webhook", correlation));
         if (response.rejected.length) throw Error(response.rejected[0]?.reason);
       });
-      await ctx.commitAndAck({ command: { name: "dispatched", id: "step", payload: handle } });
+      await ctx.commitAndAck({ command: { name: "dispatched", id: rid("step"), payload: handle } });
     } },
     defineOutboxHandler<{ title: string; handle: string }>({ topic: "summary", async run(job, ctx) {
-      await ctx.workspace!.commitCommand({ name: "summary", idempotencyKey: job.id, id: ctx.scopeId!,
+      await ctx.workspace!.commitCommand({ name: "summary", idempotencyKey: job.id, id: rid(ctx.scopeId!),
         payload: { ...job.payload, position: job.commitPosition } });
       return { kind: "ack" };
     } }),
@@ -197,31 +198,31 @@ test("a detached tool completes before dispatch returns; equal job IDs project i
   ];
   const sql = bunSqlite();
   for (const id of ["eng:1", "eng:2"]) {
-    await core.commitBatch(entry(id, [{ op: "put", model: "Session", id, fields: { title: "open", votes: 0 }, syncGroups: [] }]));
+    await core.commitBatch(entry(id, [{ op: "put", model: "Session", id: rid(id), fields: { title: "open", votes: 0 }, syncGroups: [] }]));
     const room = new ScopedSyncRoom({ ...options, scopeKey: `session:${id}`, acl, sql: id === "eng:1" ? sql : bunSqlite(),
       serverCommands, waitUntil, outbox: { ...auth, handlers }, onStreamRelay: f => frames.push(f),
       outboxHost: { ...manual, workspaceCommand: (key, cmd) => core.commitProjection(key, cmd) } });
     rooms.set(id, room);
     await room.commitBatch(command("ask"));
     await run(room);
-    const step = await room.sequencer.getAuthoritativeRow("AgentStep", "step");
+    const step = await room.sequencer.getAuthoritativeRow("AgentStep", rid("step"));
     expect(step?.fields.title?.value).toBe("needs approval");
     expect(step!.updatedSeq).toBeGreaterThan(frames.at(-1)!.baseSeq);
     expect(room.outboxRunner.nextWakeAt()).toBeUndefined();
     await room.commitBatch(command("approve"));
     await run(room);
     await run(room);
-    expect((await core.getAuthoritativeRow("Session", id))?.fields.title?.value).toBe("passed");
+    expect((await core.getAuthoritativeRow("Session", rid(id)))?.fields.title?.value).toBe("passed");
   }
   const room = rooms.get("eng:1")!;
   await room.commitBatch(command("late"));
-  await core.commitBatch(entry("close", [{ op: "command", name: "close", model: "Session", id: "eng:1", payload: {} }]));
+  await core.commitBatch(entry("close", [{ op: "command", name: "close", model: "Session", id: rid("eng:1"), payload: {} }]));
   await room.outboxRunner.wake();
   const ctx = await active.promise;
   // The second handler intentionally remains in flight during deletion.
   await tasks.splice(0)[0];
   expect((await room.outboxRunner.listOutbox({ topic: "summary" })).jobs.map(j => j.status)).toEqual(["done", "done"]);
-  expect((await core.getAuthoritativeRow("Session", "eng:1"))?.fields.title?.value).toBe("closed");
+  expect((await core.getAuthoritativeRow("Session", rid("eng:1")))?.fields.title?.value).toBe("closed");
   await run(core);
   expect(cancelled).toEqual(["sandbox:eng:1:build"]);
   expect(ctx.signal.aborted).toBe(true);

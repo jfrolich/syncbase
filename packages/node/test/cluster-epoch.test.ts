@@ -34,6 +34,7 @@ import {
   until,
   write,
 } from "./cluster-suite.ts";
+import { rid } from "../../client/test/rid.ts";
 
 registerClusterCleanup();
 
@@ -55,7 +56,7 @@ describe("3-replica cluster with speculativeRelay", () => {
     if (author !== seed) await author.connect();
     await until(() => owner.fanoutBus.shards(workspaceStoragePrefix(ws)).includes(other.url), "the fan-out replica to register");
 
-    for (let i = 0; i < 5; i++) await write(author, `s${i}`, `speculative ${i}`);
+    for (let i = 0; i < 5; i++) await write(author, rid(`s${i}`), `speculative ${i}`);
     await until(() => texts(reader).length === 5 && texts(author).length === 5, "the relayed writes");
     // Every write ends up durable: the author releases what it held, both watermarks reach the head.
     await until(() => settled(author) && author.durableSeq === 5 && reader.durableSeq === 5, "the durableSeq watermark on both replicas");
@@ -75,7 +76,7 @@ describe("3-replica cluster follow-up edges", () => {
     const ws = "ttl-failover";
     const a = c.client(ws, "alice");
     await a.connect();
-    for (let i = 0; i < 3; i++) await write(a, `ttl-${i}`, `ttl ${i}`);
+    for (let i = 0; i < 3; i++) await write(a, rid(`ttl-${i}`), `ttl ${i}`);
     await until(() => settled(a) && texts(a).length === 3, "writes before crash");
 
     const owner = c.ownerOf(ws)!;
@@ -90,7 +91,7 @@ describe("3-replica cluster follow-up edges", () => {
     expect(next).not.toBe(owner);
     expect((await c.manifest(ws)).flushedSeq).toBe(3);
 
-    await write(a, "ttl-3", "after ttl failover");
+    await write(a, rid("ttl-3"), "after ttl failover");
     await until(() => settled(a) && texts(a).length === 4, "write after TTL failover");
     const fresh = c.client(ws, "bob");
     await fresh.connect();
@@ -142,7 +143,7 @@ describe("3-replica cluster follow-up edges", () => {
         });
         clients.push(client);
         await client.connect();
-        await write(client, "before-loss", "still alive");
+        await write(client, rid("before-loss"), "still alive");
         await until(() => settled(client) && texts(client).length === 1, "initial write");
 
         const owner = replicas.find((r) => r.ownedWorkspaceIds().includes(ws))!;
@@ -166,7 +167,7 @@ describe("3-replica cluster follow-up edges", () => {
           "a healthy replica to take over after lease loss",
           10_000,
         );
-        await write(client, "after-loss", "on survivor");
+        await write(client, rid("after-loss"), "on survivor");
         await until(() => settled(client) && texts(client).length === 2, "write on survivor");
       } finally {
         lb.stop();
@@ -215,7 +216,7 @@ describe("3-replica cluster follow-up edges", () => {
       });
       clients.push(client);
       await client.connect();
-      await write(client, "only", "in the WAL");
+      await write(client, rid("only"), "in the WAL");
       await until(() => settled(client), "the write to be acknowledged");
       // No socket left to reconnect and trigger a takeover: only the reads below reach the survivors.
       client.disconnect();

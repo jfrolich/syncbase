@@ -49,6 +49,7 @@ import {
   syncGroupPartitionResolver,
   toDeclarativeQueryError,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function createMemorySql(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -92,7 +93,7 @@ const WORDS = [
   "keyset cursor pagination",
 ];
 
-const id = (i: number) => `iss-${String(i).padStart(3, "0")}`;
+const id = (i: number) => rid(`iss-${String(i).padStart(3, "0")}`);
 const team = (i: number) => (i % 2 === 0 ? "eng" : "design");
 
 function issueFields(i: number): Record<string, ScalarValue> {
@@ -814,9 +815,9 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
       userId: "admin",
       syncGroups: USERS.admin!,
       mutations: [
-        { localSeq: 1, clientEventId: "t1", op: { op: "put", model: "Task", id: "t1", fields: { label: "migrate rust segments", teamId: "eng" }, syncGroups: ["team:eng"] } },
-        { localSeq: 2, clientEventId: "t2", op: { op: "put", model: "Task", id: "t2", fields: { label: "design rust secret", teamId: "design" }, syncGroups: ["team:design"] } },
-        { localSeq: 3, clientEventId: "t3", op: { op: "put", model: "Task", id: "t3", fields: { label: "plain web task", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 1, clientEventId: "t1", op: { op: "put", model: "Task", id: rid("t1"), fields: { label: "migrate rust segments", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 2, clientEventId: "t2", op: { op: "put", model: "Task", id: rid("t2"), fields: { label: "design rust secret", teamId: "design" }, syncGroups: ["team:design"] } },
+        { localSeq: 3, clientEventId: "t3", op: { op: "put", model: "Task", id: rid("t3"), fields: { label: "plain web task", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
     await seqV1.flushL0ToR2();
@@ -861,7 +862,7 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
       { user: "eng", schemaVersion: 2 },
     );
     expect(res.status).toBe(200);
-    expect(ids(res.body)).toEqual(["t1"]);
+    expect(ids(res.body)).toEqual([rid("t1")]);
     expect(res.body.hits[0]!.fields).toMatchObject({ title: "migrate rust segments", priority: 3 });
     expect(res.body.hits[0]!.fields.label).toBeUndefined();
     const agg = await post<AggregateResult>(
@@ -879,7 +880,7 @@ describe("schema upgrades, HTTP 426, and HTTP 400", () => {
       spec: { model: "Task", filter: { type: "text", field: "title", query: "rust" } },
       syncGroups: USERS.eng!,
     });
-    expect(ids(direct)).toEqual(["t1"]);
+    expect(ids(direct)).toEqual([rid("t1")]);
 
     // Outdated clients get HTTP 426 on every declarative endpoint.
     for (const path of ["/sync/query", "/sync/aggregate", "/sync/explain"]) {
@@ -1467,7 +1468,7 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     await sharded.commitBatch({
       userId: "admin",
       syncGroups: USERS.admin!,
-      mutations: [t("t1", "migrate rust segments", "eng"), t("t2", "design rust secret", "design"), t("t3", "plain web task", "eng")].map((op, i) => ({ localSeq: i + 1, clientEventId: `m${i}`, op })),
+      mutations: [t(rid("t1"), "migrate rust segments", "eng"), t(rid("t2"), "design rust secret", "design"), t(rid("t3"), "plain web task", "eng")].map((op, i) => ({ localSeq: i + 1, clientEventId: `m${i}`, op })),
     });
     await sharded.flushAllL0ToR2();
     const reader = new PartitionedEdgeSegmentReader(r2, codec, { schemaVersion: 2 });
@@ -1485,11 +1486,11 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
       await owner.compactLeveled({ force: true });
     }
     const res = await reader.readDeclarativeQuery(base);
-    expect(ids(res)).toEqual(["t1", "t2"]);
+    expect(ids(res)).toEqual([rid("t1"), rid("t2")]);
     expect(res.hits[0]!.fields.title).toBe("migrate rust segments");
     expect(res.partitionSeqs).toEqual({ "team:eng": 2, "team:design": 1, [EMPTY_PARTITION]: 0 });
     expect(res.headSeq).toBe(2);
-    expect(ids(await reader.readDeclarativeQuery({ ...base, syncGroups: USERS.eng! }))).toEqual(["t1"]);
+    expect(ids(await reader.readDeclarativeQuery({ ...base, syncGroups: USERS.eng! }))).toEqual([rid("t1")]);
     const count = await reader.readDeclarativeAggregate({ ...base, spec: { model: "Task", aggregate: { measures: [{ name: "n", kind: "countAll" }] } } });
     expect(count.groups[0]!.columns.n).toBe(3);
     const raw = reader;
@@ -1534,7 +1535,7 @@ describe("JSON and SBW1 /sync/query and /sync/aggregate bodies come straight fro
     const blob = (i: number): MutationOp => ({
       op: "put",
       model: "Blob",
-      id: `b${String(i).padStart(2, "0")}`,
+      id: rid(`b${String(i).padStart(2, "0")}`),
       fields: {
         name: `blob ${i % 2 ? "alpha" : "beta"} ${i}`,
         kind: ["a", "b", "c"][i % 3]!,
@@ -1548,13 +1549,13 @@ describe("JSON and SBW1 /sync/query and /sync/aggregate bodies come straight fro
     const counter = PnCounterCrdtCodec.createDoc();
     await commit([
       ...Array.from({ length: 12 }, (_, i) => blob(i)),
-      { op: "crdtUpdate", model: "Blob", id: "b03", field: "votes", update: counter.increment("alice", 4), syncGroups: ["g"] },
+      { op: "crdtUpdate", model: "Blob", id: rid("b03"), field: "votes", update: counter.increment("alice", 4), syncGroups: ["g"] },
     ]);
     await seq.flushL0ToR2();
     await commit([
       ...Array.from({ length: 6 }, (_, i) => blob(i + 20)),
-      { op: "patch", model: "Blob", id: "b01", fields: { n: 42.5, meta: { "3": "tail", z: [1, 2] } } },
-      { op: "delete", model: "Blob", id: "b02" },
+      { op: "patch", model: "Blob", id: rid("b01"), fields: { n: 42.5, meta: { "3": "tail", z: [1, 2] } } },
+      { op: "delete", model: "Blob", id: rid("b02") },
     ]);
 
     const reader = new EdgeSegmentReader(r2, codec);

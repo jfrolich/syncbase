@@ -27,6 +27,7 @@ import {
   toWireQuerySpec,
   wireValueToJsValue,
 } from "../src/index.ts";
+import { rid } from "./rid.ts";
 
 @model({
   name: "Issue",
@@ -74,7 +75,7 @@ function issueFields(i: number): Record<string, ScalarValue> {
   return fields;
 }
 
-const id = (i: number) => `iss-${String(i).padStart(3, "0")}`;
+const id = (i: number) => rid(`iss-${String(i).padStart(3, "0")}`);
 
 function put(i: number, fields = issueFields(i)): MutationOp {
   return { op: "put", model: "Issue", id: id(i), fields, syncGroups: [`team:${fields.teamId}`] };

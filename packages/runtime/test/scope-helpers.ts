@@ -2,6 +2,7 @@ import type { SchemaDescriptor } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { createWasmSegmentCodec, type SearchProjectionEvent } from "../src/index.ts";
 import { schema } from "./phase3-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const base = schema.models.Issue!;
 export const scoped: SchemaDescriptor = { models: {
@@ -15,5 +16,5 @@ export const targets = new Map([["session", [{ model: "Doc", scopeIdField: "team
 export const source = { workspaceId: "org", scopeKey: "session:eng", emittedAtMs: 1 };
 export function docs(seq: number, n = 1, teamId = "eng", aclSeq = 1): Extract<SearchProjectionEvent, { kind: "upsert" }> {
   return { ...source, scopeKey: `session:${teamId}`, kind: "upsert", sourceSeq: seq, aclSeq, scopeSyncGroups: [`team:${aclSeq}`],
-    upserts: Array.from({ length: n }, (_, i) => ({ model: "Doc", id: `${teamId}-${i}`, fields: { teamId, title: String(seq) } })), deletes: [] };
+    upserts: Array.from({ length: n }, (_, i) => ({ model: "Doc", id: rid(`${teamId}-${i}`), fields: { teamId, title: String(seq) } })), deletes: [] };
 }

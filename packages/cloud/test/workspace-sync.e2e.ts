@@ -2,14 +2,15 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { QueryResult, ServerBatch } from "@syncbase/client";
 import { Response as GatewayResponse } from "miniflare";
 import type { WebhookPayload } from "../src/server/webhooks.ts";
+import { rid } from "../../client/test/rid.ts";
 import { gateway } from "./gateway.ts";
 
 let server: Awaited<ReturnType<typeof gateway>>;
 let origin: string, project: string, workspace: string, admin: string, member: string, userId: string;
 let owner: Record<string, string>;
 const spec = { model: "Note", includeTotal: true };
-const put = (id: string, ...syncGroups: string[]) => ({ op: "put", model: "Note", id, fields: { title: id }, syncGroups });
-const patch = { op: "patch", model: "Note", id: "blue", fields: { title: "changed" } };
+const put = (id: string, ...syncGroups: string[]) => ({ op: "put", model: "Note", id: rid(id), fields: { title: id }, syncGroups });
+const patch = { op: "patch", model: "Note", id: rid("blue"), fields: { title: "changed" } };
 const mutations = (...ops: object[]) => ({ mutations: ops.map((op, i) => ({ op, localSeq: i + 1, clientEventId: crypto.randomUUID() })) });
 
 function request(path: string, body?: unknown, headers = owner, method = body ? "POST" : "GET") {
@@ -32,8 +33,8 @@ const socketDelivery = Promise.withResolvers<WebhookPayload>();
 beforeAll(async () => {
   server = await gateway(async req => {
     const payload = await req.json() as WebhookPayload;
-    if (payload.record.id === "red") socketDelivery.resolve(payload);
-    if (payload.record.id === "webhook") delivery.resolve(payload);
+    if (payload.record.id === rid("red")) socketDelivery.resolve(payload);
+    if (payload.record.id === rid("webhook")) delivery.resolve(payload);
     return new GatewayResponse(null, { status: 204 });
   });
   origin = (await server.ready).origin;
@@ -69,16 +70,16 @@ test("dashboard sync requires the project owner or a matching key and both scope
 });
 
 test("preview uses saved groups and roles, including for writes, while admin sees all groups", async () => {
-  expect(ids(await call(`${admin}/query`, spec))).toEqual(["blue", "public", "red"]);
-  expect(ids(await call(`${member}/query`, { spec, asUserId: "", trusted: true }))).toEqual(["blue", "public"]);
-  expect((await call(`${member}/bootstrap?syncGroups=red`)).rows.map((r: { key: { id: string } }) => r.key.id)).toEqual(["public"]);
+  expect(ids(await call(`${admin}/query`, spec))).toEqual(["blue", "public", "red"].map(rid));
+  expect(ids(await call(`${member}/query`, { spec, asUserId: "", trusted: true }))).toEqual(["blue", "public"].map(rid));
+  expect((await call(`${member}/bootstrap?syncGroups=red`)).rows.map((r: { key: { id: string } }) => r.key.id)).toEqual([rid("public")]);
   expect((await call(`${member}/delta?lastSeq=0`)).events).toHaveLength(3);
   // The mirror answers without `through`, the sequencer with it. Both must filter by slice and stop at the cut.
   for (const through of ["", `&through=${JSON.stringify({ headSeq: 2 })}`]) {
     expect(await call(`${member}/delta?lastSeq=0&subscriptions=1${through}`)).toMatchObject({ events: [], headSeq: through ? 2 : 4 });
   }
   const result: ServerBatch = await call(`${member}/mutate`, mutations(patch, put("wrong", "red"), put("mine", "blue")));
-  expect(result.events.map(e => e.op.id)).toEqual(["mine"]);
+  expect(result.events.map(e => e.op.id)).toEqual([rid("mine")]);
   expect(result.rejected.map(r => r.reason)).toEqual(["Forbidden: patch policy", "forbidden: user lacks sync group access to target sync groups"]);
 });
 
@@ -102,18 +103,18 @@ test("same-origin sockets see new groups only as admin and reject preview writes
     await call(`${project}/webhooks`, { name: "Notes", url: "https://example.org/notes", events: ["put"] });
     const committed = next(a), denied = next(b);
     a.send(JSON.stringify({ type: "mutate", ...mutations(put("red", "new-group")) }));
-    expect((await committed).events[0]?.op.id).toBe("red");
+    expect((await committed).events[0]?.op.id).toBe(rid("red"));
     expect(await socketDelivery.promise).toMatchObject({ type: "put", model: "Note", workspaceId: "default" });
     b.send(JSON.stringify({ type: "mutate", ...mutations(patch) }));
     expect((await denied).rejected[0]?.reason).toBe("Forbidden: patch policy");
     const evicted = new Promise<unknown>(resolve => { b.onmessage = e => resolve(JSON.parse(e.data)); });
-    const move = { ...patch, id: "public", syncGroups: ["red"] };
+    const move = { ...patch, id: rid("public"), syncGroups: ["red"] };
     a.send(JSON.stringify({ type: "mutate", ...mutations(move) }));
-    expect(await evicted).toMatchObject({ type: "delta", batch: { events: [], evictedKeys: [{ model: "Note", id: "public" }] } });
-    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: "public" }]);
+    expect(await evicted).toMatchObject({ type: "delta", batch: { events: [], evictedKeys: [{ model: "Note", id: rid("public") }] } });
+    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: rid("public") }]);
     const restored = next(b);
     a.send(JSON.stringify({ type: "mutate", ...mutations({ ...move, syncGroups: [] }) }));
-    expect((await restored).events[0]?.op.id).toBe("public");
+    expect((await restored).events[0]?.op.id).toBe(rid("public"));
     await call(`${member}/mutate`, mutations(put("webhook", "blue")));
     expect(await delivery.promise).toMatchObject({ type: "put", model: "Note", record: { syncGroups: ["blue"] } });
   } finally { for (const socket of sockets) socket.close(); }
@@ -143,7 +144,7 @@ test("a row in several groups stays in the partition it was created in, whatever
     const { events, rejected }: ServerBatch = await call(`${sync}/mutate`, mutations(...ops));
     return [...events.map(e => e.partitionId), ...rejected.map(r => r.reason)];
   };
-  const edit = (title: string, more: object = {}) => ({ op: "patch", model: "Note", id: "x", fields: { title }, ...more });
+  const edit = (title: string, more: object = {}) => ({ op: "patch", model: "Note", id: rid("x"), fields: { title }, ...more });
   expect(await commit(put("x", "blue", "azure"), put("x", "azure", "blue"), edit("created"))).toEqual(["blue", "blue", "blue"]);
   const [{ row }] = (await call(`${sync}/bootstrap`)).rows;
   expect(row.syncGroups).toEqual(["azure", "blue"]);
@@ -154,17 +155,17 @@ test("a row in several groups stays in the partition it was created in, whatever
   // A client may name the partition, as other split workspaces require.
   expect(await commit(edit("named", { partition: "blue" }))).toEqual(["blue"]);
   expect(await commit(edit("no", { partition: "azure" }))).toEqual(["cross-partition write"]);
-  expect(await commit(edit("no", { id: "missing", partition: "blue" }))).toEqual(["Row not found"]);
+  expect(await commit(edit("no", { id: rid("missing"), partition: "blue" }))).toEqual(["Row not found"]);
   // A refused put earlier in the request does not say where the row is.
   const kept = put("x", ...row.syncGroups);
   expect(await commit(put("x", "azure"), kept, edit("kept"))).toEqual(["blue", "blue", "immutable_partition_key"]);
   expect(await commit({ ...put("x", "azure"), partition: "blue" }, kept, edit("kept"))).toEqual(["blue", "blue", "cross-partition write"]);
-  expect(await commit({ ...put("y", "azure"), partition: "blue" }, edit("no", { id: "y" }), put("y", "blue"), edit("ok", { id: "y" })))
+  expect(await commit({ ...put("y", "azure"), partition: "blue" }, edit("no", { id: rid("y") }), put("y", "blue"), edit("ok", { id: rid("y") })))
     .toEqual(["blue", "blue", "cross-partition write", "Row not found"]);
-  expect(await commit({ op: "delete", model: "Note", id: "y" })).toEqual(["blue"]);
-  expect(await commit({ op: "delete", model: "Note", id: "x" }, put("x", ...row.syncGroups), edit("named"))).toEqual(["blue", "blue", "blue"]);
+  expect(await commit({ op: "delete", model: "Note", id: rid("y") })).toEqual(["blue"]);
+  expect(await commit({ op: "delete", model: "Note", id: rid("x") }, put("x", ...row.syncGroups), edit("named"))).toEqual(["blue", "blue", "blue"]);
   // Every refusal reaches the caller, also beside a write the workspace accepts, and only a retry is acknowledged.
-  const mixed = mutations(edit("no", { partition: "azure" }), edit("no", { id: "missing" }), edit("no", { fields: { unknown: 1 } }), edit("named"));
+  const mixed = mutations(edit("no", { partition: "azure" }), edit("no", { id: rid("missing") }), edit("no", { fields: { unknown: 1 } }), edit("named"));
   const [hint, missing, invalid, valid] = mixed.mutations.map(m => m.clientEventId);
   const refused = [{ clientEventId: hint, reason: "cross-partition write" }, { clientEventId: missing, reason: "Row not found" },
     { clientEventId: invalid, reason: "Invalid mutation or partition field" }];

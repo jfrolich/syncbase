@@ -28,6 +28,7 @@ import {
   wrapR2Bucket,
 } from "../src/index.ts";
 import { runObjectStoreConformance } from "./store-conformance.ts";
+import { rid } from "../../client/test/rid.ts";
 
 describe("ObjectStoreLike conformance: MemoryObjectStore", () => {
   runObjectStoreConformance(() => new MemoryObjectStore());
@@ -302,7 +303,7 @@ describe("stores stay usable as R2BucketLike", () => {
           userId: "u",
           syncGroups: [],
           mutations: [
-            { localSeq: 1, clientEventId: "c1", op: { op: "put", model: "Doc", id: "d1", fields: { t: "x" }, syncGroups: [] } },
+            { localSeq: 1, clientEventId: "c1", op: { op: "put", model: "Doc", id: rid("d1"), fields: { t: "x" }, syncGroups: [] } },
           ],
         });
         const meta = await seq.flushL0ToR2();

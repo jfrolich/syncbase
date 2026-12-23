@@ -5,16 +5,17 @@ import { defineServerCommand, FollowerWalStore, InMemoryFollowerTransport, Lease
   type OutboxEmit, type OutboxHandler, type OutboxOptions } from "../src/index.ts";
 import { bunSqlite, entry, patch, schema } from "./phase3-helpers.ts";
 import { deferred, PausableStore } from "./wal-test-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const wasm = await loadSyncbaseWasm();
 const base = { workspaceId: "ws", schema, wasm, outboxHost: { changed() {} }, serverCommands: [
   defineServerCommand<{ emits: OutboxEmit[]; write?: boolean; abortLanes?: string[] }>({ name: "send", model: "Issue",
-    execute: ({ payload }) => ({ mutations: payload.write ? [patch("i", { votes: 7 })] : [], outbox: payload.emits, abortLanes: payload.abortLanes }) }),
+    execute: ({ payload }) => ({ mutations: payload.write ? [patch(rid("i"), { votes: 7 })] : [], outbox: payload.emits, abortLanes: payload.abortLanes }) }),
   defineServerCommand({ name: "noop", model: "Issue", internalOnly: true, execute: () => [] }),
 ] };
 const emit = (id: string, extra?: Partial<OutboxEmit>): OutboxEmit => ({ id, topic: "mail", payload: { b: 2, a: 1 }, ...extra });
 const send = (tag: string, emits: OutboxEmit[], write = false, abortLanes?: string[]) => entry(tag, [
-  { op: "command", name: "send", model: "Issue", id: "i", payload: { emits, write, abortLanes } },
+  { op: "command", name: "send", model: "Issue", id: rid("i"), payload: { emits, write, abortLanes } },
 ]);
 const admin = (principal: unknown) => principal === "admin";
 const list = async (s: WorkspaceSequencer) => (await s.outboxRunner.listOutbox({}, "admin")).jobs;
@@ -49,7 +50,7 @@ test("emit-only commands acknowledge with no cursor, and conflicts and byte limi
   const upgraded = local([handler], {}, sql);
   await upgraded.ensureInitialized();
   await upgraded.outboxRunner.wake();
-  await contexts[0]!.commitAndAck({ command: { name: "noop", id: "i", payload: {} } });
+  await contexts[0]!.commitAndAck({ command: { name: "noop", id: rid("i"), payload: {} } });
   expect((await list(upgraded))[0]?.status).toBe("done");
   expect(upgraded.durableSeq).toBe(0);
 });
@@ -105,10 +106,10 @@ test("lost terminal response replays before lease checks; trimming removes exact
   await seq.commitBatch(send("start", [emit("1"), emit("2")]));
   await seq.outboxRunner.wake();
   const first = contexts[0]!;
-  const write = { mutations: [patch("a", { votes: 5 })] };
+  const write = { mutations: [patch(rid("a"), { votes: 5 })] };
   await first.commit({ ...write, operationId: "intermediate" });
   expect((await first.commitAndAck(write)).headSeq).toBe(2);
-  await seq.commitBatch(entry("b", [patch("b", { votes: 1 })]));
+  await seq.commitBatch(entry("b", [patch(rid("b"), { votes: 1 })]));
   try {
     setSystemTime(new Date(Date.now() + 120000));
     expect((await first.commitAndAck(write)).headSeq).toBe(2);
@@ -131,11 +132,11 @@ test("a lease expiring during preparation fences the entire terminal transaction
     outbox: { handlers: [handler], authorizeAdmin: admin }, serverCommands: [...base.serverCommands,
       defineServerCommand({ name: "finish", model: "Issue", internalOnly: true, async execute() {
         started.resolve(); await resume.promise;
-        return { mutations: [patch("i", { votes: 9 })], outbox: [emit("next")] };
+        return { mutations: [patch(rid("i"), { votes: 9 })], outbox: [emit("next")] };
       } })] });
   await seq.commitBatch(send("a", [emit("first")]));
   await seq.outboxRunner.wake();
-  const write = { command: { name: "finish", id: "i", payload: {} } };
+  const write = { command: { name: "finish", id: rid("i"), payload: {} } };
   const result = contexts[0]!.commitAndAck(write);
   await started.promise;
   try {
@@ -300,7 +301,7 @@ for (const mode of ["epoch", "follower"]) test(`${mode}: each private transition
       const pos = seq.commitPosition;
       if (step === "heartbeat") await ctx.heartbeat();
       if (step === "nack") await ctx.nack({ deliverAt: 0 });
-      if (step === "commit") await ctx.commit({ operationId: "write", mutations: [patch("a", { votes: 8 })] });
+      if (step === "commit") await ctx.commit({ operationId: "write", mutations: [patch(rid("a"), { votes: 8 })] });
       if (step === "ack") await ctx.ack();
       const cut = pos + Number(step !== "claim");
       expect(seq.commitPosition).toBe(cut);

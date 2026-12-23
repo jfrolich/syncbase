@@ -25,6 +25,7 @@ import {
 import { transportStore } from "../../client/test/transport-store.ts";
 import { hostStore, memoryOpfs } from "../../runtime/test/host-helpers.ts";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Team", loadStrategy: "instant" })
 class Team extends Model {
@@ -99,8 +100,8 @@ function writer(url: string) {
     async team(id: string): Promise<void> {
       await store.create(Team, { name: id }, { id, syncGroups: GROUPS }).save();
     },
-    async issue(id: string, teamId: string): Promise<void> {
-      await store.create(Issue, { title: id, teamId }, { id, syncGroups: GROUPS }).save();
+    async issue(id: string, teamId: string, title = id): Promise<void> {
+      await store.create(Issue, { title, teamId }, { id, syncGroups: GROUPS }).save();
     },
   };
 }
@@ -110,8 +111,8 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
     await withServer(async (url) => {
       const bob = writer(url);
       await bob.store.connect();
-      await bob.team("team-0");
-      await bob.issue("i-t1-0", "t1");
+      await bob.team(rid("team-0"));
+      await bob.issue(rid("i-t1-0"), "t1");
 
       // First session: the slice t1 is loaded and saved with the replica.
       const opfs = memoryOpfs();
@@ -120,7 +121,7 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
       await first.settled();
       await first.store.where(Issue, "teamId", "t1").load();
       await first.settled();
-      expect(first.confirmed("Issue", "i-t1-0")).not.toBeNull();
+      expect(first.confirmed("Issue", rid("i-t1-0"))).not.toBeNull();
       await first.flush();
       first.dispose();
 
@@ -128,36 +129,36 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
       const a = subject(url, opfs);
       await a.store.connect();
       await a.settled();
-      expect(a.confirmed("Team", "team-0")).not.toBeNull();
+      expect(a.confirmed("Team", rid("team-0"))).not.toBeNull();
 
       // (a) An instant model's update written by another client arrives live.
-      await bob.team("team-1");
-      await until(() => a.confirmed("Team", "team-1") !== null, "the instant model's live update");
-      expect(a.live).toContain("team-1");
+      await bob.team(rid("team-1"));
+      await until(() => a.confirmed("Team", rid("team-1")) !== null, "the instant model's live update");
+      expect(a.live).toContain(rid("team-1"));
 
       // The restored slice still gets its updates.
-      await bob.issue("i-t1-1", "t1");
-      await until(() => a.confirmed("Issue", "i-t1-1") !== null, "the restored slice's live update");
+      await bob.issue(rid("i-t1-1"), "t1");
+      await until(() => a.confirmed("Issue", rid("i-t1-1")) !== null, "the restored slice's live update");
 
       // A row leaving the slice reaches it too (the event carries the hashes of the row before).
-      const moved = await bob.store.load(Issue, "i-t1-1");
+      const moved = await bob.store.load(Issue, rid("i-t1-1"));
       moved!.teamId = "t9";
       await moved!.save();
-      await until(() => a.confirmed("Issue", "i-t1-1") === null, "the row to leave the slice");
+      await until(() => a.confirmed("Issue", rid("i-t1-1")) === null, "the row to leave the slice");
 
       // (b) A slice loaded after the connect gets its live updates.
       await a.store.where(Issue, "teamId", "t2").load();
       await a.settled();
-      await bob.issue("i-t2-0", "t2");
-      await until(() => a.confirmed("Issue", "i-t2-0") !== null, "the later slice's live update");
-      expect(a.live).toContain("i-t2-0");
+      await bob.issue(rid("i-t2-0"), "t2");
+      await until(() => a.confirmed("Issue", rid("i-t2-0")) !== null, "the later slice's live update");
+      expect(a.live).toContain(rid("i-t2-0"));
 
       // (c) A slice it never loaded: its event is not sent (the later event is, in commit order).
-      await bob.issue("i-t3-0", "t3");
-      await bob.team("team-after-t3");
-      await until(() => a.live.includes("team-after-t3"), "the event committed after the unloaded slice's");
-      expect(a.live).not.toContain("i-t3-0");
-      expect(a.confirmed("Issue", "i-t3-0")).toBeNull();
+      await bob.issue(rid("i-t3-0"), "t3");
+      await bob.team(rid("team-after-t3"));
+      await until(() => a.live.includes(rid("team-after-t3")), "the event committed after the unloaded slice's");
+      expect(a.live).not.toContain(rid("i-t3-0"));
+      expect(a.confirmed("Issue", rid("i-t3-0"))).toBeNull();
 
       a.dispose();
       bob.store.dispose();
@@ -168,33 +169,33 @@ describe("subscription sets on the real fan-out (RFC 0004 section 8.9)", () => {
     await withServer(async (url) => {
       const bob = writer(url);
       await bob.store.connect();
-      await bob.team("team-0");
+      await bob.team(rid("team-0"));
 
       const a = subject(url, memoryOpfs());
       await a.store.connect();
       await a.settled();
-      expect(a.confirmed("Team", "team-0")).not.toBeNull();
+      expect(a.confirmed("Team", rid("team-0"))).not.toBeNull();
 
       // (c) Without restored slices too: its set names the instant models, so it is never empty.
-      await bob.issue("i-t3-0", "t3");
-      await bob.team("team-1");
-      await until(() => a.live.includes("team-1"), "the instant model's live update");
-      expect(a.live).not.toContain("i-t3-0");
+      await bob.issue(rid("i-t3-0"), "t3");
+      await bob.team(rid("team-1"));
+      await until(() => a.live.includes(rid("team-1")), "the instant model's live update");
+      expect(a.live).not.toContain(rid("i-t3-0"));
 
       // (d) A slice loaded, then unloaded: its events stop.
       const col = a.store.where(Issue, "teamId", "t4");
       await col.load();
       await a.settled();
-      await bob.issue("i-t4-0", "t4");
-      await until(() => a.live.includes("i-t4-0"), "the loaded slice's live update");
+      await bob.issue(rid("i-t4-0"), "t4");
+      await until(() => a.live.includes(rid("i-t4-0")), "the loaded slice's live update");
       a.store.dehydrateSlice(col);
       await a.settled();
       await Bun.sleep(50);
-      await bob.issue("i-t4-1", "t4");
-      await bob.team("team-2");
-      await until(() => a.live.includes("team-2"), "the event committed after the unloaded slice's");
-      expect(a.live).not.toContain("i-t4-1");
-      expect(a.confirmed("Issue", "i-t4-1")).toBeNull();
+      await bob.issue(rid("i-t4-1"), "t4");
+      await bob.team(rid("team-2"));
+      await until(() => a.live.includes(rid("team-2")), "the event committed after the unloaded slice's");
+      expect(a.live).not.toContain(rid("i-t4-1"));
+      expect(a.confirmed("Issue", rid("i-t4-1"))).toBeNull();
 
       a.dispose();
       bob.store.dispose();
@@ -206,13 +207,13 @@ test.each(["live", "after a reconnect"])("a slice of a declared index follows ro
   await withServer(async (url) => {
     const bob = writer(url);
     await bob.store.connect();
-    for (const id of ["enters", "changes", "leaves", "outside"]) await bob.issue(id, id === "enters" ? "t2" : "t1");
+    for (const id of ["enters", "changes", "leaves", "outside"]) await bob.issue(rid(id), id === "enters" ? "t2" : "t1", id);
     const edit = async (id: string, fields: Partial<Pick<Issue, "title" | "teamId" | "done">>) => {
       const row = (await bob.store.load(Issue, id))!;
       Object.assign(row, fields);
       await row.save();
     };
-    await edit("outside", { done: true });
+    await edit(rid("outside"), { done: true });
     const a = subject(url, memoryOpfs());
     await a.store.connect();
     await a.host.host.sync.loadPartial("tab", [
@@ -222,22 +223,22 @@ test.each(["live", "after a reconnect"])("a slice of a declared index follows ro
     ]);
     await a.settled();
     const held = () => Object.fromEntries(["enters", "changes", "leaves", "outside", "elsewhere", "new"].map(id => {
-      const fields = a.confirmed("Issue", id)?.fields;
+      const fields = a.confirmed("Issue", rid(id))?.fields;
       return [id, fields && [fields.title?.value, fields.teamId?.value, fields.done?.value]];
     }));
     expect(held()).toMatchObject({ enters: undefined, changes: ["changes", "t1", false], leaves: ["leaves", "t1", false], outside: undefined });
     if (how !== "live") a.store.disconnect();
 
-    await edit("outside", { title: "never sent" });
-    await edit("enters", { teamId: "t1" });
-    await edit("changes", { title: "still in" });
-    await edit("leaves", { done: true });
-    await bob.issue("elsewhere", "t2");
-    await edit("elsewhere", { title: "renamed" });
-    await bob.issue("new", "t1");
-    await bob.team("last");
+    await edit(rid("outside"), { title: "never sent" });
+    await edit(rid("enters"), { teamId: "t1" });
+    await edit(rid("changes"), { title: "still in" });
+    await edit(rid("leaves"), { done: true });
+    await bob.issue(rid("elsewhere"), "t2");
+    await edit(rid("elsewhere"), { title: "renamed" });
+    await bob.issue(rid("new"), "t1", "new");
+    await bob.team(rid("last"));
     if (how !== "live") await a.store.connect();
-    await until(() => a.confirmed("Team", "last") !== null, "the last event");
+    await until(() => a.confirmed("Team", rid("last")) !== null, "the last event");
     await a.settled();
     // A row that left is gone, or has its new values: no slice shows it either way.
     const { leaves, ...rest } = held();
@@ -255,7 +256,7 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
     model: "Team",
     apply: ({ id, payload }) => [
       { op: "patch", model: "Team", id, fields: { name: `${payload} (own)` } },
-      { op: "patch", model: "Team", id: "t-g2", fields: { name: `${payload} (other)` } },
+      { op: "patch", model: "Team", id: rid("t-g2"), fields: { name: `${payload} (other)` } },
     ],
   });
   // A command that folds the CRDT field of a row in another group into a checkpoint.
@@ -267,7 +268,7 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
       doc.append("bob", `${payload} folded`, 1, "bob-1");
       return [
         { op: "patch", model: "Team", id, fields: { name: `${payload} (own)` } },
-        { op: "crdtCheckpoint", model: "Note", id: "n-g2", field: "body", checkpoint: SimpleTextCrdtCodec.encodeState(doc), coveredSeq: 0 },
+        { op: "crdtCheckpoint", model: "Note", id: rid("n-g2"), field: "body", checkpoint: SimpleTextCrdtCodec.encodeState(doc), coveredSeq: 0 },
       ];
     },
   });
@@ -277,7 +278,7 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
     model: "Team",
     apply: ({ id, payload }) => [
       { op: "put", model: "Team", id, fields: { name: `${payload} (moved)` }, syncGroups: ["g2"] },
-      { op: "patch", model: "Team", id: "t-g2", fields: { name: `${payload} (other)` } },
+      { op: "patch", model: "Team", id: rid("t-g2"), fields: { name: `${payload} (other)` } },
     ],
   });
   const commands = [touchBoth, foldOther, moveAndTouch];
@@ -315,9 +316,9 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
         syncGroups: groupsOf.bob,
       });
       await bob.connect();
-      await bob.create(Team, { name: "one" }, { id: "t-g1", syncGroups: ["g1"] }).save();
-      await bob.create(Team, { name: "two" }, { id: "t-g2", syncGroups: ["g2"] }).save();
-      await bob.create(Note, { title: "note" }, { id: "n-g2", syncGroups: ["g2"] }).save();
+      await bob.create(Team, { name: "one" }, { id: rid("t-g1"), syncGroups: ["g1"] }).save();
+      await bob.create(Team, { name: "two" }, { id: rid("t-g2"), syncGroups: ["g2"] }).save();
+      await bob.create(Note, { title: "note" }, { id: rid("n-g2"), syncGroups: ["g2"] }).save();
       // What each connection is sent: the rows each event's ops touch.
       const listen = (user: string) => {
         const transport = new WebSocketSyncTransport({ baseUrl: srv.url, token: user, userId: user });
@@ -352,17 +353,17 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
 
   test("each connection gets the ops on rows of its own groups only, also when the command's own row is not one of them", async () => {
     await world(async ({ bob, alice, carol }) => {
-      await bob.runCommand(touchBoth, "t-g1", "x");
+      await bob.runCommand(touchBoth, rid("t-g1"), "x");
       await until(() => alice.seen.length > 0 && carol.seen.length > 0, "the command's event at both connections");
       // alice (g1) gets the command's own row, not the g2 row's patch; carol (g2) gets that patch.
-      expect(alice.seen).toEqual([["patch:t-g1"]]);
-      expect(carol.seen).toEqual([["patch:t-g2"]]);
+      expect(alice.seen).toEqual([[`patch:${rid("t-g1")}`]]);
+      expect(carol.seen).toEqual([[`patch:${rid("t-g2")}`]]);
       // carol does not see the command's own row: nothing of it reaches her (its fields, its
       // groups, removed groups) but its model and id, which name the batch.
       const ev = carol.events[0]!;
       expect(ev.syncGroups).toBeUndefined();
       expect(ev.removedSyncGroups).toBeUndefined();
-      expect(ev.op).toMatchObject({ op: "batch", model: "Team", id: "t-g1" });
+      expect(ev.op).toMatchObject({ op: "batch", model: "Team", id: rid("t-g1") });
       expect((ev.op as { syncGroups?: string[] }).syncGroups).toBeUndefined();
       expect(carol.wire.join("")).not.toContain('"g1"');
       expect(carol.wire.join("")).not.toContain("x (own)");
@@ -371,12 +372,12 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
 
   test("a CRDT checkpoint a command writes on a row of another group goes only to that row's groups", async () => {
     await world(async ({ bob, alice, carol }) => {
-      await bob.runCommand(foldOther, "t-g1", "y");
+      await bob.runCommand(foldOther, rid("t-g1"), "y");
       await until(() => alice.seen.length > 0 && carol.seen.length > 0, "the command's event at both connections");
       // The checkpoint carries its row's groups (a checkpoint had none, so every connection got it).
-      expect(alice.seen).toEqual([["patch:t-g1"]]);
+      expect(alice.seen).toEqual([[`patch:${rid("t-g1")}`]]);
       expect(alice.wire.join("")).not.toContain("y folded");
-      expect(carol.seen).toEqual([["crdtCheckpoint:n-g2"]]);
+      expect(carol.seen).toEqual([[`crdtCheckpoint:${rid("n-g2")}`]]);
       expect(carol.wire.join("")).toContain("y folded");
       expect(carol.wire.join("")).not.toContain("y (own)");
     });
@@ -384,19 +385,19 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
 
   test("a command that moves its own row to other groups keeps its ops on other rows", async () => {
     await world(async ({ bob, alice, carol }) => {
-      await bob.runCommand(moveAndTouch, "t-g1", "z");
+      await bob.runCommand(moveAndTouch, rid("t-g1"), "z");
       await until(() => alice.evicted.length > 0 && carol.events.length > 0, "the command's event at both connections");
       // alice (g1) loses the row and sees nothing of g2.
-      expect(alice.evicted).toEqual(["Team/t-g1"]);
+      expect(alice.evicted).toEqual([`Team/${rid("t-g1")}`]);
       expect(alice.wire.join("")).not.toContain("z (");
       // carol (g2) gets the moved row whole and the patch of t-g2 (which the event dropped).
-      expect(carol.seen).toEqual([["put:t-g1", "patch:t-g2"]]);
+      expect(carol.seen).toEqual([[`put:${rid("t-g1")}`, `patch:${rid("t-g2")}`]]);
       expect(carol.wire.join("")).toContain("z (moved)");
       expect(carol.wire.join("")).toContain("z (other)");
       // The log keeps the patch too: a connection catching up from before the command gets it.
       const delta = await carol.transport.fetchDelta!(3, groupsOf.carol!, { limit: 100 });
       const op = delta.events.find((e) => e.seq === carol.events[0]!.seq)!.op;
-      expect(op.op === "batch" ? op.ops.map((o) => `${o.op}:${o.id}`) : [op.op]).toEqual(["put:t-g1", "patch:t-g2"]);
+      expect(op.op === "batch" ? op.ops.map((o) => `${o.op}:${o.id}`) : [op.op]).toEqual([`put:${rid("t-g1")}`, `patch:${rid("t-g2")}`]);
     });
   }, 30_000);
 
@@ -413,12 +414,12 @@ describe("a command's ops on rows of other sync groups (RFC 0004 section 10.9)",
       });
       await carol.store.connect();
       await carol.settled();
-      expect(carol.confirmed("Team", "t-g1")).toBeNull();
-      await bob.runCommand(moveAndTouch, "t-g1", "z");
-      await until(() => carol.confirmed("Team", "t-g1") !== null, "the moved row at carol's host");
+      expect(carol.confirmed("Team", rid("t-g1"))).toBeNull();
+      await bob.runCommand(moveAndTouch, rid("t-g1"), "z");
+      await until(() => carol.confirmed("Team", rid("t-g1")) !== null, "the moved row at carol's host");
       await carol.settled();
-      expect((await carol.store.load(Team, "t-g1"))?.name).toBe("z (moved)");
-      expect((await carol.store.load(Team, "t-g2"))?.name).toBe("z (other)");
+      expect((await carol.store.load(Team, rid("t-g1")))?.name).toBe("z (moved)");
+      expect((await carol.store.load(Team, rid("t-g2")))?.name).toBe("z (other)");
       carol.store.dispose();
       carol.host.host.dispose();
     });

@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{request, schema, TempDir};
+use common::{name_of, request, rid, schema, with_rids, TempDir};
 use syncbase_core::{decode_wire, encode_wire, SyncFilter, WireValue};
 use syncbase_server::value::{self, parse_json, to_json};
 use syncbase_server::{CommitOutcome, CommitRequest, Mutation, Options, Server, Workspace};
@@ -29,11 +29,14 @@ fn put(cid: &str, id: &str, team: &str, status: &str, priority: i64, title: &str
     )
 }
 
+/// `op` names its rows; the server gets their `rid`s.
 fn mutation(cid: &str, op: &str) -> Mutation {
+    let mut op: serde_json::Value = serde_json::from_str(op).unwrap();
+    with_rids(&mut op);
     Mutation {
         client_event_id: cid.into(),
         coalesced_client_event_ids: Vec::new(),
-        op: value::mutation_op(&js(op)),
+        op: value::mutation_op(&js(&op.to_string())),
     }
 }
 
@@ -56,16 +59,17 @@ fn filter(groups: &[&str]) -> SyncFilter {
     }
 }
 
-/// Ids of the hits of a client-shaped spec, and the result's `total`.
+/// Names of the hits of a client-shaped spec, and the result's `total`.
 fn ids(ws: &Workspace, spec: &str, groups: &[&str]) -> (Vec<String>, Option<usize>) {
     let spec = value::query_spec(&js(spec)).unwrap();
     let (r, _) = ws.query(&spec, &filter(groups)).unwrap();
-    (r.hits.iter().map(|h| h.id.clone()).collect(), r.total)
+    (r.hits.iter().map(|h| name_of(&h.id)).collect(), r.total)
 }
 
 fn field(ws: &Workspace, id: &str, name: &str) -> Option<syncbase_core::Value> {
     let spec = value::query_spec(&js(&format!(
-        r#"{{"model":"Issue","filter":{{"type":"eq","field":"_id","value":"{id}"}},"limit":1}}"#
+        r#"{{"model":"Issue","filter":{{"type":"eq","field":"_id","value":"{}"}},"limit":1}}"#,
+        rid(id)
     )))
     .unwrap();
     let (r, _) = ws.query(&spec, &filter(&["a", "b"])).unwrap();
@@ -292,7 +296,7 @@ async fn queries_sort_page_count_search_and_aggregate() {
         let parsed = value::query_spec(&spec_v).unwrap();
         let (r, _) = ws.query(&parsed, &filter(&["a", "b"])).unwrap();
         assert_eq!(r.total, Some(5));
-        seen.extend(r.hits.iter().map(|h| h.id.clone()));
+        seen.extend(r.hits.iter().map(|h| name_of(&h.id)));
         let Some(cursor) = r.next_cursor else { break };
         // The cursor goes back as the client sends it (plain values).
         let mut e = syncbase_server::emit::Json::default();
@@ -612,11 +616,14 @@ async fn http_contract_in_json_and_sbw1() {
         401
     );
 
-    let body = br#"{"mutations":[
+    let body = r#"{"mutations":[
       {"localSeq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"title":"hello world","teamId":"a","status":"open","priority":2.5},"syncGroups":["a"]}},
       {"localSeq":2,"clientEventId":"c2","op":{"op":"put","model":"Issue","id":"i2","fields":{"title":"hello","teamId":"b","status":"done","priority":7},"syncGroups":["b"]}},
-      {"localSeq":3,"clientEventId":"c3","op":{"op":"put","model":"Issue","id":"i3","fields":{"title":"x","teamId":"c","status":"done","priority":1},"syncGroups":["c"]}}]}"#;
-    let (status, res) = request(&mut conn, "POST", "/sync/mutate", &json, body).await;
+      {"localSeq":3,"clientEventId":"c3","op":{"op":"put","model":"Issue","id":"i3","fields":{"title":"x","teamId":"c","status":"done","priority":1},"syncGroups":["c"]}}]}"#
+        .replace("\"i1\"", &format!("{:?}", rid("i1")))
+        .replace("\"i2\"", &format!("{:?}", rid("i2")))
+        .replace("\"i3\"", &format!("{:?}", rid("i3")));
+    let (status, res) = request(&mut conn, "POST", "/sync/mutate", &json, body.as_bytes()).await;
     assert_eq!(status, 200);
     let res = parse_json(&res).unwrap();
     assert_eq!(res.get("headSeq"), Some(&WireValue::Int(2)));
@@ -626,7 +633,7 @@ async fn http_contract_in_json_and_sbw1() {
     assert_eq!(events.len(), 2);
     assert_eq!(
         to_json(&events[0]),
-        br#"{"seq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"priority":2.5,"status":"open","teamId":"a","title":"hello world"},"syncGroups":["a"]},"syncGroups":["a"]}"#.to_vec()
+        r#"{"seq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"priority":2.5,"status":"open","teamId":"a","title":"hello world"},"syncGroups":["a"]},"syncGroups":["a"]}"#.replace("\"i1\"", &format!("{:?}", rid("i1"))).into_bytes()
     );
     assert_eq!(
         to_json(res.get("rejected").unwrap()),
@@ -664,7 +671,7 @@ async fn http_contract_in_json_and_sbw1() {
         Some(WireValue::Array(h)) => h[0].clone(),
         _ => panic!(),
     };
-    assert_eq!(hit.get("id"), Some(&WireValue::String("i2".into())));
+    assert_eq!(hit.get("id"), Some(&WireValue::String(rid("i2"))));
     assert!(hit
         .get("score")
         .and_then(WireValue::as_f64)

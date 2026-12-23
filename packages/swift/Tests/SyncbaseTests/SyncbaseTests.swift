@@ -3,6 +3,13 @@ import XCTest
 @testable import Syncbase
 import SyncbaseFFI
 
+/// A row ID for a test, from a short name: the name in hex, as `packages/client/test/rid.ts` makes it.
+private func rid(_ name: String) -> String {
+    let hex = name.utf8.map { String(format: "%02x", $0) }.joined().padding(toLength: 32, withPad: "0", startingAt: 0)
+    let parts = [0 ..< 8, 8 ..< 12, 12 ..< 16, 16 ..< 20, 20 ..< 32]
+    return parts.map { String(Array(hex)[$0]) }.joined(separator: "-")
+}
+
 final class SyncbaseTests: XCTestCase {
     private static let schemaJSON = """
     {
@@ -39,7 +46,7 @@ final class SyncbaseTests: XCTestCase {
         let obj: [String: Any] = [
             "op": "put",
             "model": "Issue",
-            "id": id,
+            "id": rid(id),
             "fields": [
                 "title": ["t": "String", "v": title],
                 "priority": ["t": "I64", "v": priority],
@@ -56,7 +63,7 @@ final class SyncbaseTests: XCTestCase {
         let obj: [String: Any] = [
             "op": "patch",
             "model": "Issue",
-            "id": id,
+            "id": rid(id),
             "fields": fields,
         ]
         let data = try JSONSerialization.data(withJSONObject: obj)
@@ -235,7 +242,7 @@ final class SyncbaseTests: XCTestCase {
         // 3. Keyset pagination across two pages of the range query (55..59 -> [55,56,57], [58,59]).
         let page1 = try jsonObject(try engine.queryJson(specJson: rangeSpec, filterJson: nil))
         let hits1 = try XCTUnwrap(page1["hits"] as? [[String: Any]])
-        XCTAssertEqual(hits1.map { $0["id"] as? String }, ["iss-055", "iss-056", "iss-057"])
+        XCTAssertEqual(hits1.map { $0["id"] as? String }, ["iss-055", "iss-056", "iss-057"].map(rid))
         XCTAssertEqual(page1["hasNext"] as? Bool, true)
         let cursor = try XCTUnwrap(page1["nextCursor"])
 
@@ -249,7 +256,7 @@ final class SyncbaseTests: XCTestCase {
         let page2Spec = String(decoding: try JSONSerialization.data(withJSONObject: page2SpecObj), as: UTF8.self)
         let page2 = try jsonObject(try engine.queryJson(specJson: page2Spec, filterJson: nil))
         let hits2 = try XCTUnwrap(page2["hits"] as? [[String: Any]])
-        XCTAssertEqual(hits2.map { $0["id"] as? String }, ["iss-058", "iss-059"])
+        XCTAssertEqual(hits2.map { $0["id"] as? String }, ["iss-058", "iss-059"].map(rid))
         XCTAssertEqual(page2["hasNext"] as? Bool, false)
 
         // 4. SyncFilter authorization: eng user sees only even rows (30 of 60).
@@ -333,7 +340,7 @@ final class SyncbaseTests: XCTestCase {
         let draftSpec = #"{"model":"Issue","select":["_id","title"]}"#
         let draftRes = try jsonObject(try client.queryInOverlayJson(overlay: "draft", specJSON: draftSpec))
         let draftHits = try XCTUnwrap(draftRes["hits"] as? [[String: Any]])
-        XCTAssertEqual(draftHits.map { $0["id"] as? String }, ["i-draft"])
+        XCTAssertEqual(draftHits.map { $0["id"] as? String }, ["i-draft"].map(rid))
         XCTAssertEqual(try client.countQueryJson(specJSON: #"{"model":"Issue"}"#), 1)
 
         // Aggregate + explain in overlay work.
@@ -351,7 +358,7 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertNotNil(draftExplain["text"] as? String)
 
         // A typed patch in the fork reads back through a typed query there, and not outside it.
-        try client.write(["op": "patch", "model": "Issue", "id": "i-opt", "fields": ["title": "Forked title"]], inOverlay: "fork")
+        try client.write(["op": "patch", "model": "Issue", "id": rid("i-opt"), "fields": ["title": "Forked title"]], inOverlay: "fork")
         let titles = { (rows: [SyncbaseRow]) in rows.map { $0["title"]?.stringValue } }
         XCTAssertEqual(titles(try client.rows(SyncbaseQuery("Issue"), inOverlay: "fork")), ["Forked title"])
         XCTAssertEqual(titles(try client.rows(SyncbaseQuery("Issue"))), ["Optimistic issue"])
@@ -403,7 +410,7 @@ final class SyncbaseTests: XCTestCase {
     private func serverNode(_ id: String, y: Int, seq: Int) -> [String: Any] {
         let f = { (v: Any) -> [String: Any] in ["seq": seq, "kind": "scalar", "value": v] }
         return [
-            "key": ["model": "CanvasNode", "id": id],
+            "key": ["model": "CanvasNode", "id": rid(id)],
             "row": [
                 "fields": ["boardId": f("main"), "y": f(y), "x": f(0), "text": f("orig"), "kind": f("sticky")],
                 "deletedAt": NSNull(), "recreatedSeq": seq, "syncGroupsSeq": seq,
@@ -430,14 +437,14 @@ final class SyncbaseTests: XCTestCase {
             let client = try SyncbaseClient(config: config)
             XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 5])
             try client.applyBatch(["events": [["seq": 6, "partitionId": "B", "op":
-                ["op": "patch", "model": "CanvasNode", "id": "b", "fields": ["y": 123]]]],
+                ["op": "patch", "model": "CanvasNode", "id": rid("b"), "fields": ["y": 123]]]],
                 "headSeq": 1000, "partitionSeqs": ["A": 1000, "B": 6],
-                "evictedKeys": [["model": "CanvasNode", "id": "lost"]]])
+                "evictedKeys": [["model": "CanvasNode", "id": rid("lost")]]])
         }
         let client = try SyncbaseClient(config: config)
         XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 6])
-        XCTAssertEqual(client.get(Node.self, id: "b")?.y, 123)
-        XCTAssertNil(client.row("CanvasNode", "lost"))
+        XCTAssertEqual(client.get(Node.self, id: rid("b"))?.y, 123)
+        XCTAssertNil(client.row("CanvasNode", rid("lost")))
     }
 
     @MainActor
@@ -458,7 +465,7 @@ final class SyncbaseTests: XCTestCase {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
             lockfile: Data(contentsOf: file), userId: "me"))
         func page(_ pid: String, _ seq: Int, _ op: String) -> [String: Any] {
-            let mutation: [String: Any] = ["model": "CanvasNode", "id": "a", "op": op,
+            let mutation: [String: Any] = ["model": "CanvasNode", "id": rid("a"), "op": op,
                 "fields": ["y": seq, "x": 0, "kind": "sticky", "text": "orig", "boardId": "main"] as [String: Any]]
             return ["headSeq": seq, "partitionId": pid, "events": [["seq": seq, "op": mutation]]]
         }
@@ -466,24 +473,24 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(client.idClashes, [])
         for (seq, op) in [(900, "patch"), (901, "put")] {
             try client.applyBatch(page("B", seq, op))
-            XCTAssertEqual(client.get(Node.self, id: "a")?.y, 4)
+            XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 4)
         }
         XCTAssertEqual(client.partitionSeqs, ["A": 4, "B": 901])
-        XCTAssertEqual(client.idClashes, [SyncbaseIdClash(model: "CanvasNode", id: "a", shown: "A", hidden: "B")])
+        XCTAssertEqual(client.idClashes, [SyncbaseIdClash(model: "CanvasNode", id: rid("a"), shown: "A", hidden: "B")])
         var node = serverNode("a", y: 42, seq: 70)
         var row = try XCTUnwrap(node["row"] as? [String: Any])
         row["partition"] = "A"
         node["row"] = row
         _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
         func eviction(_ pid: String, _ seq: Int) -> [String: Any] {
-            ["model": "CanvasNode", "id": "a", "partitionId": pid, "seq": seq]
+            ["model": "CanvasNode", "id": rid("a"), "partitionId": pid, "seq": seq]
         }
         try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 69, "B": 1001],
             "evictedKeys": [eviction("A", 6), eviction("B", 1001)]])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 42)
         try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 71, "B": 1001],
             "evictedKeys": [eviction("A", 71)]])
-        XCTAssertNil(client.row("CanvasNode", "a"))
+        XCTAssertNil(client.row("CanvasNode", rid("a")))
     }
 
     @MainActor
@@ -497,11 +504,11 @@ final class SyncbaseTests: XCTestCase {
         row["partition"] = "B"
         node["row"] = row
         _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
-        try client.create("CanvasNode", id: "new", fields: ["boardId": .string("A"), "y": .int(1)], syncGroups: [])
-        try client.update("CanvasNode", id: "new", fields: ["y": .int(2)])
-        try client.update("CanvasNode", id: "held", fields: ["y": .int(3)])
-        try client.delete("CanvasNode", id: "far", partition: "C")
-        XCTAssertThrowsError(try client.delete("CanvasNode", id: "far2")) { error in
+        try client.create("CanvasNode", id: rid("new"), fields: ["boardId": .string("A"), "y": .int(1)], syncGroups: [])
+        try client.update("CanvasNode", id: rid("new"), fields: ["y": .int(2)])
+        try client.update("CanvasNode", id: rid("held"), fields: ["y": .int(3)])
+        try client.delete("CanvasNode", id: rid("far"), partition: "C")
+        XCTAssertThrowsError(try client.delete("CanvasNode", id: rid("far2"))) { error in
             XCTAssertTrue(String(describing: error).contains("partition_required"))
         }
         let sent = try client.pendingMutations().map { ($0["op"] as? [String: Any])?["partition"] as? String }
@@ -525,14 +532,14 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(client.headSeq, 1000)
         XCTAssertEqual(client.partitionSeqs, ["A": 5, "B": 1000])
         try client.applyBatch(["events": [["seq": 6, "partitionId": "A", "op": ["op": "patch",
-            "model": "CanvasNode", "id": "a", "fields": ["y": 99]]]], "headSeq": 1000, "partitionSeqs": ["A": 6]])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
+            "model": "CanvasNode", "id": rid("a"), "fields": ["y": 99]]]], "headSeq": 1000, "partitionSeqs": ["A": 6]])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 42)
         _ = try await client.hydrate(body: page, setHead: false)
-        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 42)
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 42)
         XCTAssertEqual(client.partitionSeqs, ["A": 6, "B": 1000])
         try client.applyBatch(["events": [["seq": 71, "partitionId": "A", "op": ["op": "patch",
-            "model": "CanvasNode", "id": "a", "fields": ["y": 123]]]], "headSeq": 1000, "partitionSeqs": ["A": 71]])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 123)
+            "model": "CanvasNode", "id": rid("a"), "fields": ["y": 123]]]], "headSeq": 1000, "partitionSeqs": ["A": 71]])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 123)
         XCTAssertEqual(client.partitionSeqs, ["A": 71, "B": 1000])
     }
 
@@ -548,8 +555,8 @@ final class SyncbaseTests: XCTestCase {
         }
         XCTAssertEqual(client.headSeq, 5)
         try client.applyBatch(["events": [["seq": 6, "op": ["op": "patch", "model": "CanvasNode",
-            "id": "a", "fields": ["y": 200]]]], "headSeq": 6])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.y, 200)
+            "id": rid("a"), "fields": ["y": 200]]]], "headSeq": 6])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 200)
     }
 
     @MainActor
@@ -568,15 +575,15 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(client.headSeq, 2)
 
         let live = client.liveQuery(Node.self, SyncbaseQuery(Node.self).where("boardId", "main").orderBy("y"))
-        XCTAssertEqual(live.items.map(\.id), ["b", "a"])
+        XCTAssertEqual(live.items.map(\.id), ["b", "a"].map(rid))
         XCTAssertEqual(live.items.first?.y, 100)
 
         // An own write shows at once and stays pending until the server's event carries it back.
-        let moved = try client.update("CanvasNode", id: "b", fields: ["y": 500])
-        XCTAssertEqual(live.items.map(\.id), ["a", "b"])
+        let moved = try client.update("CanvasNode", id: rid("b"), fields: ["y": 500])
+        XCTAssertEqual(live.items.map(\.id), ["a", "b"].map(rid))
         XCTAssertEqual(client.pendingCount, 1)
         try client.applyBatch([
-            "events": [["seq": 3, "clientEventId": moved, "op": ["op": "patch", "model": "CanvasNode", "id": "b", "fields": ["y": 500]]]],
+            "events": [["seq": 3, "clientEventId": moved, "op": ["op": "patch", "model": "CanvasNode", "id": rid("b"), "fields": ["y": 500]]]],
             "rejected": [], "headSeq": 3, "prevSeq": 2,
         ])
         XCTAssertEqual(client.pendingCount, 0)
@@ -586,17 +593,17 @@ final class SyncbaseTests: XCTestCase {
         try client.applyBatch([
             "events": [[
                 "seq": 4, "clientEventId": "peer:1", "syncGroups": ["board:main"],
-                "op": ["op": "put", "model": "CanvasNode", "id": "c", "fields": ["boardId": "main", "y": 0, "text": "new"]],
+                "op": ["op": "put", "model": "CanvasNode", "id": rid("c"), "fields": ["boardId": "main", "y": 0, "text": "new"]],
             ]],
             "rejected": [], "headSeq": 4,
         ])
-        XCTAssertEqual(live.items.map(\.id), ["c", "a", "b"])
+        XCTAssertEqual(live.items.map(\.id), ["c", "a", "b"].map(rid))
 
         // A rejected write rolls back and is reported.
-        let refused = try client.update("CanvasNode", id: "a", fields: ["text": "nope"])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.text, "nope")
+        let refused = try client.update("CanvasNode", id: rid("a"), fields: ["text": "nope"])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.text, "nope")
         try client.applyBatch(["events": [], "rejected": [["clientEventId": refused, "reason": "forbidden"]], "headSeq": 0])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.text, "orig")
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.text, "orig")
         XCTAssertEqual(client.rejections, [SyncbaseRejection(clientEventId: refused, reason: "forbidden")])
         XCTAssertEqual(client.pendingCount, 0)
 
@@ -605,16 +612,16 @@ final class SyncbaseTests: XCTestCase {
         try client.applyBatch([
             "events": [[
                 "seq": 5, "clientEventId": "peer:2",
-                "op": ["op": "crdtUpdate", "model": "CanvasNode", "id": "a", "field": "votes", "update": ["__u8": [UInt8](web)]],
+                "op": ["op": "crdtUpdate", "model": "CanvasNode", "id": rid("a"), "field": "votes", "update": ["__u8": [UInt8](web)]],
             ]],
             "rejected": [], "headSeq": 5,
         ])
-        try client.addToCounter("CanvasNode", id: "a", field: "votes")
-        var votes = try XCTUnwrap(client.row("CanvasNode", "a")).pnCounter("votes")
+        try client.addToCounter("CanvasNode", id: rid("a"), field: "votes")
+        var votes = try XCTUnwrap(client.row("CanvasNode", rid("a"))).pnCounter("votes")
         XCTAssertEqual(votes.value, 2)
         XCTAssertEqual(votes.contribution(of: "me"), 1)
-        try client.addToCounter("CanvasNode", id: "a", field: "votes", by: -1)
-        votes = try XCTUnwrap(client.row("CanvasNode", "a")).pnCounter("votes")
+        try client.addToCounter("CanvasNode", id: rid("a"), field: "votes", by: -1)
+        votes = try XCTUnwrap(client.row("CanvasNode", rid("a"))).pnCounter("votes")
         XCTAssertEqual(votes.value, 1)
         XCTAssertEqual(votes.contribution(of: "me"), 0)
         XCTAssertEqual(client.pendingCount, 2)
@@ -651,7 +658,7 @@ final class SyncbaseTests: XCTestCase {
         let todo = client.liveQuery(SyncbaseQuery("Issue").where("teamId", "eng").where("status", "todo")
             .orderBy("sortOrder").limit(2).withTotal())
         await waitLoaded(todo)
-        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2"])
+        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2"].map(rid))
         XCTAssertEqual(todo.total, 40)
         XCTAssertTrue(todo.hasMore)
 
@@ -668,17 +675,17 @@ final class SyncbaseTests: XCTestCase {
         await waitLoaded(todo)
         let next = try XCTUnwrap(StubServer.requests.last)
         XCTAssertEqual(next["limit"] as? Int, 2)
-        XCTAssertEqual((next["after"] as? [String: Any])?["lastId"] as? String, "i2")
-        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2", "i3", "i4"])
+        XCTAssertEqual((next["after"] as? [String: Any])?["lastId"] as? String, rid("i2"))
+        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2", "i3", "i4"].map(rid))
         XCTAssertEqual(todo.total, 40)
 
         // Writes that move rows out of the query move its total; loads do not.
-        try client.update("Issue", id: "i1", fields: ["status": "done"])
-        XCTAssertEqual(todo.rows.map(\.id), ["i2", "i3", "i4"])
+        try client.update("Issue", id: rid("i1"), fields: ["status": "done"])
+        XCTAssertEqual(todo.rows.map(\.id), ["i2", "i3", "i4"].map(rid))
         XCTAssertEqual(todo.total, 39)
         try client.applyBatch([
             "events": [["seq": 9, "clientEventId": "peer:1",
-                        "op": ["op": "patch", "model": "Issue", "id": "i2", "fields": ["status": "in_progress"]]]],
+                        "op": ["op": "patch", "model": "Issue", "id": rid("i2"), "fields": ["status": "in_progress"]]]],
             "rejected": [], "headSeq": 9,
         ])
         XCTAssertEqual(todo.total, 38)
@@ -705,7 +712,7 @@ final class SyncbaseTests: XCTestCase {
             )
             let f = { (v: Any) in ["seq": 1, "kind": "scalar", "value": v] as [String: Any] }
             let row: [String: Any] = [
-                "key": ["model": "BudgetRow", "id": "r1"],
+                "key": ["model": "BudgetRow", "id": rid("r1")],
                 "row": ["fields": ["workbookId": f("fy2026"), "q1": f(1000), "status": f("flagged")], "deletedAt": NSNull(),
                         "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["sheet:fy2026"], "updatedSeq": 1],
             ]
@@ -713,23 +720,23 @@ final class SyncbaseTests: XCTestCase {
             return c
         }
         let a = try await client("ada"), b = try await client("bo")
-        let q1 = { (c: SyncbaseClient) in c.row("BudgetRow", "r1")?["q1"]?.doubleValue }
+        let q1 = { (c: SyncbaseClient) in c.row("BudgetRow", rid("r1"))?["q1"]?.doubleValue }
 
         // Both nudge Q1 at once; each sees its own nudge at once.
-        let up = try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": 5000])
-        let down = try b.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": -2000])
+        let up = try a.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1", "delta": 5000])
+        let down = try b.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1", "delta": -2000])
         XCTAssertEqual(q1(a), 6000)
         XCTAssertEqual(q1(b), -1000)
 
         // The server commits Ada's first: Bo's pending nudge re-expands on top of it.
-        let first: [String: Any] = ["events": [["seq": 2, "clientEventId": up, "op": ["op": "patch", "model": "BudgetRow", "id": "r1", "fields": ["q1": 6000]]]], "rejected": [], "headSeq": 2]
+        let first: [String: Any] = ["events": [["seq": 2, "clientEventId": up, "op": ["op": "patch", "model": "BudgetRow", "id": rid("r1"), "fields": ["q1": 6000]]]], "rejected": [], "headSeq": 2]
         try a.applyBatch(first)
         try b.applyBatch(first)
         XCTAssertEqual(q1(b), 4000)
         XCTAssertEqual(b.pendingCount, 1)
 
         // Then Bo's, expanded against Ada's: both clients end with both nudges.
-        let second: [String: Any] = ["events": [["seq": 3, "clientEventId": down, "op": ["op": "patch", "model": "BudgetRow", "id": "r1", "fields": ["q1": 4000]]]], "rejected": [], "headSeq": 3]
+        let second: [String: Any] = ["events": [["seq": 3, "clientEventId": down, "op": ["op": "patch", "model": "BudgetRow", "id": rid("r1"), "fields": ["q1": 4000]]]], "rejected": [], "headSeq": 3]
         try a.applyBatch(second)
         try b.applyBatch(second)
         XCTAssertEqual(q1(a), 4000)
@@ -737,14 +744,14 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(a.pendingCount + b.pendingCount, 0)
 
         // A refused payload throws; an unported serverOnly command queues with no local effect.
-        XCTAssertThrowsError(try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1"]))
-        try a.runCommand("setRowStatus", model: "BudgetRow", id: "r1", payload: ["status": "approved"])
-        XCTAssertEqual(a.row("BudgetRow", "r1")?["status"]?.stringValue, "flagged")
+        XCTAssertThrowsError(try a.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1"]))
+        try a.runCommand("setRowStatus", model: "BudgetRow", id: rid("r1"), payload: ["status": "approved"])
+        XCTAssertEqual(a.row("BudgetRow", rid("r1"))?["status"]?.stringValue, "flagged")
         XCTAssertEqual(a.pendingCount, 1)
 
         // In an overlay, the command stays there until promoted.
         try a.createOverlay(name: "whatif", fromOptimistic: true)
-        try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": 100], inOverlay: "whatif")
+        try a.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1", "delta": 100], inOverlay: "whatif")
         XCTAssertEqual(try a.rows(SyncbaseQuery("BudgetRow"), inOverlay: "whatif").first?["q1"]?.doubleValue, 4100)
         XCTAssertEqual(q1(a), 4000)
     }
@@ -805,7 +812,7 @@ final class SyncbaseTests: XCTestCase {
         ])
         XCTAssertTrue(tied.contains("tie"))
         // Via SyncbaseRow helper.
-        let row = SyncbaseRow(model: "DocPage", id: "p1", fields: [:], crdtUpdates: ["tags": [try alice.encoded(), try bob.encoded()]])
+        let row = SyncbaseRow(model: "DocPage", id: rid("p1"), fields: [:], crdtUpdates: ["tags": [try alice.encoded(), try bob.encoded()]])
         XCTAssertEqual(try row.lwwSet("tags").values, ["rfc", "urgent"])
     }
 
@@ -896,20 +903,21 @@ private final class StubServer: URLProtocol {
         }
         let spec = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["spec"] as? [String: Any] ?? [:]
         StubServer.requests.append(spec)
-        let start = ((spec["after"] as? [String: Any])?["lastId"] as? String).flatMap { Int($0.dropFirst()) } ?? 0
+        let last = (spec["after"] as? [String: Any])?["lastId"] as? String
+        let start = (1 ... 40).first { rid("i\($0)") == last } ?? 0
         let limit = spec["limit"] as? Int ?? 40
         let ids = (start ..< min(40, start + limit)).map { "i\($0 + 1)" }
         let hits: [[String: Any]] = ids.map { id in
             let f = { (v: Any) -> [String: Any] in ["seq": 1, "kind": "scalar", "value": v] }
             let order = Double(id.dropFirst())!
-            return ["id": id, "row": [
+            return ["id": rid(id), "row": [
                 "fields": ["teamId": f("eng"), "status": f("todo"), "sortOrder": f(order), "title": f(id)],
                 "deletedAt": NSNull(), "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["team:eng"], "updatedSeq": 1,
             ] as [String: Any]]
         }
         var page: [String: Any] = ["hits": hits, "hasNext": ids.last != "i40", "headSeq": 1]
         if spec["includeTotal"] as? Bool == true { page["total"] = 40 }
-        if let last = ids.last { page["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": last] }
+        if let last = ids.last { page["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": rid(last)] }
         answer(page)
     }
 

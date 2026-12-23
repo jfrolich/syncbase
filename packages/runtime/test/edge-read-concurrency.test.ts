@@ -49,6 +49,7 @@ import {
   rng,
   sortsByScore,
 } from "./edge-read-concurrency-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 interface Hooks {
   /** Before the owner's tail is read. */
@@ -576,11 +577,11 @@ describe("edge reader: immutable partitions", () => {
   for (const flushed of [false, true]) {
     test(`regression: a superseded version in one partition never answers for its row (${flushed ? "flushed" : "hot"})`, async () => {
       const p = await partitioned();
-      await p.commit("team:a", [put("m-1", "team:a", "rust", 3), put("m-2", "team:a", "rust", 1), put("k-1", "team:a", "rust", 2)]);
-      await p.commit("team:b", [put("k-2", "team:b", "rust", 2)]);
+      await p.commit("team:a", [put(rid("m-1"), "team:a", "rust", 3), put(rid("m-2"), "team:a", "rust", 1), put(rid("k-1"), "team:a", "rust", 2)]);
+      await p.commit("team:b", [put(rid("k-2"), "team:b", "rust", 2)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
       const conflict = await p.sharded.commitBatch(entry(uniqueTag("lp"), [
-        at("team:a", put("m-1", "team:b", "merge", 0)), at("team:a", put("m-2", "team:b", "rust", 4))]));
+        at("team:a", put(rid("m-1"), "team:b", "merge", 0)), at("team:a", put(rid("m-2"), "team:b", "rust", 4))]));
       expect(conflict.rejected.map(r => r.reason)).toEqual(["immutable_partition_key", "immutable_partition_key"]);
       if (flushed) await p.sharded.flushAllL0ToR2();
       const o = await p.oracle();
@@ -627,15 +628,15 @@ describe("edge reader: immutable partitions", () => {
     test(`regression: superseded rows that empty a page before its offset continue past them (was an error) (${flushed ? "flushed" : "hot"})`, async () => {
       const p = await partitioned();
       // Three formerly matching rows drop out before the page offset.
-      await p.commit("team:a", [put("m-1", "team:a", "rust", 10), put("m-2", "team:a", "rust", 9), put("m-3", "team:a", "rust", 8), put("a-1", "team:a", "rust", 3), put("a-2", "team:a", "rust", 2), put("a-3", "team:a", "rust", 1)]);
+      await p.commit("team:a", [put(rid("m-1"), "team:a", "rust", 10), put(rid("m-2"), "team:a", "rust", 9), put(rid("m-3"), "team:a", "rust", 8), put(rid("a-1"), "team:a", "rust", 3), put(rid("a-2"), "team:a", "rust", 2), put(rid("a-3"), "team:a", "rust", 1)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
-      await p.commit("team:b", [put("b-1", "team:b", "rust", 1)]);
-      await p.commit("team:a", [put("m-1", "team:a", "rust", 0), put("m-2", "team:a", "rust", 0), put("m-3", "team:a", "rust", 0)]);
+      await p.commit("team:b", [put(rid("b-1"), "team:b", "rust", 1)]);
+      await p.commit("team:a", [put(rid("m-1"), "team:a", "rust", 0), put(rid("m-2"), "team:a", "rust", 0), put(rid("m-3"), "team:a", "rust", 0)]);
       if (flushed) await p.sharded.flushAllL0ToR2();
       const o = await p.oracle();
       const base: QuerySpec = { model: "Issue", filter: { type: "range", field: "votes", gte: 1 }, sort: [{ field: "votes", direction: "desc" }], includeTotal: true };
       const all = expectedPage(o, "admin", base, true).hits.map((h) => h.id);
-      expect(all).toEqual(["a-1", "a-2", "a-3", "b-1"]);
+      expect(all).toEqual([rid("a-1"), rid("a-2"), rid("a-3"), rid("b-1")]);
       for (const limit of [1, 2]) {
         for (let offset = 1; offset <= all.length + 1; offset++) {
           const spec = { ...base, limit, offset };
@@ -673,27 +674,27 @@ describe("edge reader: an ID two partitions use", () => {
         for (const f of flushes) await p.parts.get(`team:${f}`)!.flushL0ToR2();
       };
       // `b`'s clock is ahead and only its row matches the filter.
-      await commit("team:b", [put("b-1", "team:b", "rust", 7), put("b-2", "team:b", "rust", 0), put("x", "team:b", "merge", 9)]);
-      await commit("team:a", [put("x", "team:a", "rust", 3), put("a-1", "team:a", "rust", 8)]);
+      await commit("team:b", [put(rid("b-1"), "team:b", "rust", 7), put(rid("b-2"), "team:b", "rust", 0), put(rid("x"), "team:b", "merge", 9)]);
+      await commit("team:a", [put(rid("x"), "team:a", "rust", 3), put(rid("a-1"), "team:a", "rust", 8)]);
       const check = async (user: string, want: Record<string, number>, ...inBoot: string[]) => {
         const context = `${user} ${flushes}`;
         const seen = (rows: Array<{ id: string; votes: unknown; teamId: unknown }>) => {
           expect(Object.fromEntries(rows.map(r => [r.id, r.votes])), context).toEqual(want);
           expect(rows, context).toHaveLength(Object.keys(want).length);
-          for (const r of rows) if (r.id === "x") expect(r.teamId, context).toBe(r.votes === 3 ? "a" : "b");
+          for (const r of rows) if (r.id === rid("x")) expect(r.teamId, context).toBe(r.votes === 3 ? "a" : "b");
         };
         type Loaded = { rows: Array<{ key: { id: string }; row: { partition?: string; fields: Record<string, { value: unknown }> } }> };
         const loaded = (r: Loaded) => r.rows.map(({ key, row }) => ({ id: key.id, votes: row.fields.votes!.value, teamId: row.fields.teamId!.value }));
         // A snapshot has both rows, each whole: the replica picks one and reports the clash.
         const boot = (await call<Loaded>(p.worker, "GET", "/sync/bootstrap", null, user)).body;
-        const shared = boot.rows.filter(r => r.key.id === "x").sort((r, s) => (r.row.partition! < s.row.partition! ? -1 : 1));
+        const shared = boot.rows.filter(r => r.key.id === rid("x")).sort((r, s) => (r.row.partition! < s.row.partition! ? -1 : 1));
         expect(shared.map(r => r.row.partition), context).toEqual(inBoot);
         for (const r of shared) expect(r.row.fields, context).toMatchObject(r.row.partition === "team:a" ? { votes: { value: 3 }, teamId: { value: "a" } } : { votes: { value: 9 }, teamId: { value: "b" } });
         seen(loaded({ rows: boot.rows.filter(r => !shared.slice(1).includes(r)) }));
         const mirrored = fanout.readHotRows(USERS[user]!);
         expect(mirrored.warm).toBeTrue();
         const part = async (id: string) => loaded((await call<Loaded>(p.worker, "GET", `/sync/partial?model=Issue&index=id&value=${id}`, null, user)).body);
-        seen((await Promise.all(["x", "a-1", "b-1", "b-2"].map(part))).flat());
+        seen((await Promise.all([rid("x"), rid("a-1"), rid("b-1"), rid("b-2")].map(part))).flat());
         for (const limit of [1, 10]) {
           const base: QuerySpec = { model: "Issue", filter: { type: "range", field: "votes", gte: 5 }, sort: [{ field: "votes", direction: "desc" }], limit, includeTotal: true };
           const high = Object.keys(want).filter(id => want[id]! >= 5).sort((a, b) => want[b]! - want[a]!);
@@ -710,21 +711,21 @@ describe("edge reader: an ID two partitions use", () => {
         const sum = await call<AggregateResult>(p.worker, "POST", "/sync/aggregate",
           { model: "Issue", aggregate: { groups: [], measures: [{ name: "n", kind: "countAll" }, { name: "votes", kind: "sum", field: "votes" }] } }, user);
         expect(sum.body.groups[0]!.columns, context).toMatchObject({ n: Object.keys(want).length, votes: Object.values(want).reduce((a, b) => a + b, 0) });
-        return mirrored.rows.filter(r => r.key.id === "x").map(r => r.row.partition).sort();
+        return mirrored.rows.filter(r => r.key.id === rid("x")).map(r => r.row.partition).sort();
       };
-      const b = { "b-1": 7, "b-2": 0 };
+      const b = { [rid("b-1")]: 7, [rid("b-2")]: 0 };
       for (const flushed of [false, true]) {
         if (flushed) await flush();
-        expect(await check("admin", { ...b, "a-1": 8, x: 3 }, "team:a", "team:b")).toEqual(["team:a", "team:b"]);
-        await check("a", { "a-1": 8, x: 3 }, "team:a");
-        await check("bc", { ...b, x: 9 }, "team:b");
+        expect(await check("admin", { ...b, [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a", "team:b")).toEqual(["team:a", "team:b"]);
+        await check("a", { [rid("a-1")]: 8, [rid("x")]: 3 }, "team:a");
+        await check("bc", { ...b, [rid("x")]: 9 }, "team:b");
       }
       // The row of `a` goes: its tombstone hides `a`'s own versions only.
-      await commit("team:a", [{ op: "delete", model: "Issue", id: "x" }]);
+      await commit("team:a", [{ op: "delete", model: "Issue", id: rid("x") }]);
       for (const flushed of [false, true]) {
         if (flushed) await flush();
-        expect(await check("admin", { ...b, "a-1": 8, x: 9 }, "team:b")).toEqual(["team:a", "team:b"]);
-        await check("a", { "a-1": 8 });
+        expect(await check("admin", { ...b, [rid("a-1")]: 8, [rid("x")]: 9 }, "team:b")).toEqual(["team:a", "team:b"]);
+        await check("a", { [rid("a-1")]: 8 });
       }
       fanout.dispose();
     });

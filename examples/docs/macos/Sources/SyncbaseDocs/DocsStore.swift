@@ -448,7 +448,7 @@ final class DocsStore {
         guard canEdit, let space = space(for: spaceId) else { return }
         let siblings = livePages.filter { $0.spaceId == spaceId && $0.parentId == parentId }
         guard let sortKey = try? FractionalOrder.keyBetween(siblings.last.flatMap { $0.sortKey.isEmpty ? nil : $0.sortKey }, nil) else { return }
-        let id = "page-\(UUID().uuidString.prefix(8).lowercased())"
+        let id = UUID().uuidString.lowercased()
         let now = (Date().timeIntervalSince1970 * 1000).rounded()
         do {
             _ = try client.create(
@@ -492,7 +492,7 @@ final class DocsStore {
         guard let page = liveSelectedPage else { return }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let id = "\(page.id)-c-\(UUID().uuidString.prefix(6).lowercased())"
+        let id = UUID().uuidString.lowercased()
         let now = (Date().timeIntervalSince1970 * 1000).rounded()
         do {
             _ = try client.create(

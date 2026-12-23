@@ -19,6 +19,7 @@ import {
   compactWorkspaceR2,
   createWasmSegmentCodec,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({
   name: "Issue",
@@ -61,7 +62,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Server title", teamId: "eng", priority: 2 },
             syncGroups: ["team:eng"],
           },
@@ -80,7 +81,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     const up2 = emittingTransport();
     const tab2 = hostStore({ models: [Issue], transport: up2.transport, opfs, syncGroups: ["team:eng"] });
     const freshStore = tab2.store;
-    const restored = await freshStore.load(Issue, "i1");
+    const restored = await freshStore.load(Issue, rid("i1"));
     expect(restored?.title).toBe("Server title");
     expect(restored?.priority).toBe(2);
     await freshStore.connect();
@@ -126,7 +127,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
         op: {
           op: "put" as const,
           model: "Issue",
-          id: `iss-${String(i).padStart(3, "0")}`,
+          id: rid(`iss-${String(i).padStart(3, "0")}`),
           fields: {
             title: `Issue #${i} with enough description padding to span multiple data blocks cleanly`,
             teamId: team,
@@ -173,7 +174,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
           op: {
             op: "patch",
             model: "Issue",
-            id: "iss-002",
+            id: rid("iss-002"),
             fields: { title: "Updated via WASM compaction" },
           },
         },
@@ -200,7 +201,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
       syncGroups: ["team:t2"],
       schema,
     });
-    const iss2 = after.rows.find((r) => r.key.id === "iss-002");
+    const iss2 = after.rows.find((r) => r.key.id === rid("iss-002"));
     expect(iss2?.row.fields.title).toEqual({
       seq: 41,
       kind: "scalar",
@@ -251,7 +252,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Flushed segment issue", teamId: "eng", priority: 1 },
             syncGroups: ["team:eng"],
           },
@@ -282,7 +283,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     await engine.applyLocal("ov-1", {
       op: "patch",
       model: "Issue",
-      id: "i1",
+      id: rid("i1"),
       fields: { teamId: "design" },
       syncGroups: ["team:design"],
     });
@@ -301,14 +302,14 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
 
     // Posting-list index scans, sync-group scans, and range scans all see the overlay automatically!
     expect(engine.scanIndex("Issue", "teamId", "eng").map((r) => r.key.id)).toEqual(["i3"]);
-    expect(engine.scanIndex("Issue", "teamId", "design").map((r) => r.key.id)).toEqual(["i1"]);
+    expect(engine.scanIndex("Issue", "teamId", "design").map((r) => r.key.id)).toEqual([rid("i1")]);
     expect(engine.scanSyncGroup("team:eng", "Issue").map((r) => r.key.id)).toEqual(["i3"]);
-    expect(engine.scanSyncGroup("team:design", "Issue").map((r) => r.key.id)).toEqual(["i1"]);
+    expect(engine.scanSyncGroup("team:design", "Issue").map((r) => r.key.id)).toEqual([rid("i1")]);
     expect(
-      engine.scanRange("Issue", { startId: "i1", endId: "i4", limit: 10 }).map((r) => r.key.id),
-    ).toEqual(["i1", "i3"]);
+      engine.scanRange("Issue", { startId: rid("i1"), endId: "i4", limit: 10 }).map((r) => r.key.id),
+    ).toEqual([rid("i1"), "i3"]);
     // Confirmed base is untouched by the overlay.
-    expect(engine.getConfirmed("Issue", "i1")?.fields.teamId).toEqual({
+    expect(engine.getConfirmed("Issue", rid("i1"))?.fields.teamId).toEqual({
       seq: 1,
       kind: "scalar",
       value: "eng",
@@ -331,7 +332,7 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     ).toEqual(["i2"]);
     expect(
       engine.scanIndexInOverlay("agent-draft", "Issue", "teamId", "eng").map((r) => r.key.id),
-    ).toEqual(["i1"]);
+    ).toEqual([rid("i1")]);
     expect(engine.scanIndex("Issue", "teamId", "ops")).toEqual([]);
 
     // Reject the default overlay's delete of i2 so i2 comes back, then promote agent-draft!

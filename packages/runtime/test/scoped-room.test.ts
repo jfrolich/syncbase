@@ -4,8 +4,9 @@ import { MemoryObjectStore, ScopedSyncRoom, createSyncbaseWorker, deleteScope, o
 import { DoSqliteScopeStateStore, type ScopeMeta } from "../src/scope-state.ts";
 import { bunSqlite, del, entry, patch, put } from "./phase3-helpers.ts";
 import { acl, common, source } from "./scope-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
-const id = "01H00000000000000000000000";
+const id = rid("01H00000000000000000000000");
 const create = put(id, { teamId: "eng", title: "initial" }, ["team:forged"]);
 const setup = () => {
   const objectStore = new MemoryObjectStore();

@@ -12,6 +12,7 @@ import { transportStore } from "../../client/test/transport-store.ts";
 import { createJwtAuthenticator, signSyncbaseToken } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 import { startCluster, until } from "./cluster-suite.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Memo", loadStrategy: "instant" })
 class Memo extends Model {
@@ -29,7 +30,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
     const client = new WebSocketSyncTransport({ baseUrl, autoReconnect: false });
     const write = async (prefix: string) => {
       const mutations = ["B", "A"].map((group, i) => ({ localSeq: i + 1, clientEventId: prefix + group,
-        op: { op: "put", model: "Memo", id: prefix + group, fields: { text: group }, syncGroups: [group] } }));
+        op: { op: "put", model: "Memo", id: rid(prefix + group), fields: { text: group }, syncGroups: [group] } }));
       const response = await fetch(`${baseUrl}/sync/mutate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mutations }) });
       expect(await response.json()).toMatchObject({ rejected: [] });
     };
@@ -40,31 +41,31 @@ describe("@syncbase/node standalone self-hosted server", () => {
       expect((await fetch(`${baseUrl}/sync/bootstrap?syncGroups=A,`)).status).toBe(400);
       const malformed = await fetch(`${baseUrl}/sync/mutate`, { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ mutations: [{ localSeq: 3, clientEventId: "invalid", op: {
-          op: "put", model: "Memo", id: "hidden", fields: { text: "private" }, syncGroups: [""] } }] }) });
+          op: "put", model: "Memo", id: rid("hidden"), fields: { text: "private" }, syncGroups: [""] } }] }) });
       expect(await malformed.json()).toMatchObject({ rejected: [{ reason: "invalid sync groups" }] });
       const ambiguous = ["A,B"];
       await expect(client.fetchBootstrap(ambiguous)).rejects.toThrow("commas");
       await expect(client.fetchDelta(0, ambiguous)).rejects.toThrow("commas");
       await expect(client.connect({ clientId: "bad", userId: "user", syncGroups: ambiguous, subscriptions: [], lastSeq: 0 })).rejects.toThrow("commas");
-      const invalid = { model: "Memo", indexName: "id", keyValue: "seedB", syncGroups: ambiguous };
+      const invalid = { model: "Memo", indexName: "id", keyValue: rid("seedB"), syncGroups: ambiguous };
       await expect(client.fetchPartialBatch([invalid, invalid])).rejects.toThrow("commas");
       const bad = await fetch(`${baseUrl}/sync/partial-batch`, { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ requests: [invalid] }) });
       expect(bad.status).toBe(400);
       const boot = await client.fetchBootstrap(syncGroups);
-      expect(boot.rows.map(r => r.key.id)).toEqual(["seedA"]);
+      expect(boot.rows.map(r => r.key.id)).toEqual([rid("seedA")]);
       expect((await client.fetchBootstrap([])).rows).toBeEmpty();
-      expect((await client.fetchDelta(0, syncGroups)).events.map(e => e.op.id)).toEqual(["seedA"]);
-      const request = { model: "Memo", indexName: "id", keyValue: "seedB", syncGroups };
+      expect((await client.fetchDelta(0, syncGroups)).events.map(e => e.op.id)).toEqual([rid("seedA")]);
+      const request = { model: "Memo", indexName: "id", keyValue: rid("seedB"), syncGroups };
       expect((await client.fetchPartial(request)).rows).toBeEmpty();
-      const batch = await client.fetchPartialBatch([request, { ...request, keyValue: "seedA" }, { ...request, syncGroups: ["B"] }]);
-      expect(batch.map(page => page.rows.map(r => r.key.id))).toEqual([[], ["seedA"], ["seedB"]]);
+      const batch = await client.fetchPartialBatch([request, { ...request, keyValue: rid("seedA") }, { ...request, syncGroups: ["B"] }]);
+      expect(batch.map(page => page.rows.map(r => r.key.id))).toEqual([[], [rid("seedA")], [rid("seedB")]]);
       const seen: string[] = [];
       client.onServerBatch(b => seen.push(...b.events.map(e => e.op.id)));
       await client.connect({ clientId: "reader", userId: "user", syncGroups, subscriptions: [], lastSeq: boot.headSeq });
       await write("new");
-      await until(() => seen.includes("newA"), "visible write", 1000);
-      expect(seen).toEqual(["newA"]);
+      await until(() => seen.includes(rid("newA")), "visible write", 1000);
+      expect(seen).toEqual([rid("newA")]);
     } finally {
       client.disconnect();
       await server.close();
@@ -115,14 +116,14 @@ describe("@syncbase/node standalone self-hosted server", () => {
       await storeA.connect();
       await storeB.connect();
 
-      const memo = storeA.create(Memo, { text: "Self-hosted works!" }, { id: "m1", syncGroups: ["team:all"] });
+      const memo = storeA.create(Memo, { text: "Self-hosted works!" }, { id: rid("m1"), syncGroups: ["team:all"] });
       await memo.save();
 
       // Wait briefly for SBW1 WS fanout to reach Bob
-      for (let i = 0; i < 40 && !storeB.get(Memo, "m1"); i++) {
+      for (let i = 0; i < 40 && !storeB.get(Memo, rid("m1")); i++) {
         await Bun.sleep(25);
       }
-      expect(storeB.get(Memo, "m1")?.text).toBe("Self-hosted works!");
+      expect(storeB.get(Memo, rid("m1"))?.text).toBe("Self-hosted works!");
 
       storeA.dispose();
       storeB.dispose();
