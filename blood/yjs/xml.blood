@@ -78,8 +78,11 @@ priv fn attrs_json(mut attrs: Vec<Attr>) -> str {
 
 priv fn element_attrs(d: YrsDocument, parent: Id) -> str fails { Error } {
     let attrs: Vec<Attr> = []
-    for s in d.branches {
-        if !s.keyed || s.parent != parent { continue }
+    let child = d.items[d.lookup(parent)].child
+    while child != 0 {
+        let s = d.branches[child - 1]
+        child = s.sibling
+        if !s.keyed { continue }
         let i = s.first
         while i != 0 && d.items[i].next != 0 { i = d.items[i].next }
         if i != 0 && d.items[i].block.kind == 8 {

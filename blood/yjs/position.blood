@@ -34,10 +34,7 @@ priv fn children(d: YrsDocument, field: str, node: u64) -> u64 {
 }
 
 priv fn length(d: YrsDocument, first: u64) -> u64 {
-    let n: u64 = 0
-    let i = first
-    while i != 0 { n += visible(d.items[i].block); i = d.items[i].next }
-    n
+    if first == 0 { 0 } else { d.branches[d.items[first].seq].units }
 }
 
 pub fn YrsDocument.xml_relative_position_json(d: YrsDocument, field: str, path: [u32], index: u32, assoc: i8) -> Option<str> fails { Error } {

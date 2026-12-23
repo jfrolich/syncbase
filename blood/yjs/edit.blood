@@ -174,7 +174,8 @@ pub fn YrsDocument.xml_text_format(mut d: YrsDocument, field: str, path: [u32], 
     if xml_kind(d.items[node].block) != 6 { fail .Invalid }
     let c = seek(d, field, node, index)?
     let u = Update {}
-    let n = std.num.min(len.to_u64(), length(d, c.item) - c.offset)
+    let total = length(d, children(d, field, node))
+    let n = std.num.min(len.to_u64(), total - std.num.min(index.to_u64(), total))
     if n > 0 { styled(d, mut u, mut c, mut marks, "", n)? }
     finish(mut d, mut u)?
 }
@@ -223,12 +224,18 @@ priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fai
         if b.kind != 7 { continue }
         // The binding deletes children depth-first, then map entries. The
         // order is observable in the pre-commit transaction delete set.
-        for s in d.branches {
-            if s.parent != b.id || !s.keyed { continue }
+        let child = d.items[node].child
+        let entries: Vec<u64> = []
+        while child != 0 {
+            let s = d.branches[child - 1]
+            child = s.sibling
+            if !s.keyed { continue }
             let last = s.first
             while d.items[last].next != 0 { last = d.items[last].next }
-            if d.items[last].block.kind > 1 { todo.push(last) }
+            if d.items[last].block.kind > 1 { entries.push(last) }
         }
+        entries.reverse()
+        todo.append_copy(entries)
         let i = d.first("", b.id)
         while d.items[i].next != 0 { i = d.items[i].next }
         while i != 0 {

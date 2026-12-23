@@ -311,10 +311,41 @@ function hostile() {
   ]) rejectUnchanged(h, Uint8Array.from(data));
   blood.call(h, Op.Apply, Uint8Array.from([1,1,93,0,...prefix.slice(4),0]));
   same("edit after rollback", dec.decode(blood.call(h, Op.Text)), "a!bcd");
+  // Wake a preexisting dependency then reject its transaction. Neither the
+  // newly integrated blocks nor removals from the wait index can survive.
+  const future = Uint8Array.of(1,1,94,1,132,94,0,1,121,0);
+  blood.call(h, Op.Apply, future);
+  const first = [1,1,94,0,132,91,3,1,120];
+  rejectUnchanged(h, Uint8Array.from([...first,1,91,1,0,1,0]));
+  blood.call(h, Op.Apply, Uint8Array.from([...first,0]));
+  same("pending after rollback", dec.decode(blood.call(h, Op.Text)), "a!bcdxy");
+  const emoji = blood.open(95);
+  blood.call(emoji, Op.Set, enc.encode("abc😀z"));
+  rejectUnchanged(emoji, Uint8Array.of(0,1,95,2,0,1,3,1)); // second delete splits a surrogate
+  blood.close(emoji);
   blood.close(h);
+}
+
+function reversedChain() {
+  // One independently authored insertion per client in reverse causal order.
+  const count = 4096;
+  const log: number[] = [128,32];
+  const id = (x: number) => { if (x >= 128) log.push(128 | (x & 127)); log.push(x >= 128 ? x >> 7 : x, 0); };
+  for (let client = count; client > 0; client--) {
+    log.push(1); id(client);
+    if (client > 1) { log.push(132); id(client - 1); }
+    else log.push(4,1,4,...enc.encode("body"));
+    log.push(1,97);
+  }
+  log.push(0);
+  const peer = new Replica(count + 1);
+  peer.apply(Uint8Array.from(log)); peer.check();
+  same("reversed chain", peer.js.getText("body").length, count);
+  peer.close();
 }
 surrogateEdits();
 hostile();
+reversedChain();
 const seeds = Number(arg("seeds", "100"));
 for (seed = 1; seed <= seeds; seed++) {
   let state = seed;
