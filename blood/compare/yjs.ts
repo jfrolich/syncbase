@@ -302,6 +302,9 @@ function hostile() {
     [...prefix,4,0,91,0,1,33,0], // parent is text content, not a type
     [...prefix,4,1,1,97,1,33,1,91,2,0,1,1,0], // fails after creating a second root
     [1,1,93,0,196,91,0,91,0,1,33,0], // identical left and right
+    [1,1,93,0,196,91,2,91,0,1,33,0], // reversed neighbors of a single string
+    [1,1,93,0,132,91,...max,1,33,0], // no block can occupy clock u32::MAX
+    [2,1,93,0,132,94,0,1,33,1,94,0,132,93,0,1,33,0], // cyclic origins
     [1,1,93,0,132,93,0,1,33,0], // self origin
     [1,1,93,0,68,93,1,1,33,0], // future right origin
     [1,1,93,0,4,0,93,0,1,33,0], // self parent
@@ -322,6 +325,8 @@ function hostile() {
   const emoji = blood.open(95);
   blood.call(emoji, Op.Set, enc.encode("abc😀z"));
   rejectUnchanged(emoji, Uint8Array.of(0,1,95,2,0,1,3,1)); // second delete splits a surrogate
+  blood.call(emoji, Op.Apply, Uint8Array.of(1,1,96,0,132,97,0,1,33,0));
+  rejectUnchanged(emoji, Uint8Array.of(1,1,97,0,132,96,0,1,33,0));
   blood.close(emoji);
   blood.close(h);
 }
