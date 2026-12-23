@@ -1,0 +1,25 @@
+namespace syncbase.core
+
+test "lists in a pooled cache take their room from the data blocks, which get back what is left" {
+    let c = ReadCaches.pooled(40_000)
+    let n = c.blocks.number("seg", 1)
+    // Far more than half of the pool.
+    c.blocks.data.unpin(c.blocks.data.insert_pinned(n, 0, Block { weight: 37_000 }))
+    assert c.blocks.data.bytes == 37_000
+    let l = FileList {}
+    for d in 0u64..950 { let _ = l.ids.insert(d) }
+    let w = l.weight()
+    // Beside one list the block fits, beside two it does not.
+    assert 40_000 - w >= 37_000 && 40_000 - 2 * w < 37_000
+    let most = c.lists.budget
+    for name in ["a", "b"] {
+        let slot = keep(mut c.lists, .Some(name.clone()), l.clone(), w, most)
+        c.lists.unpin(slot)
+        c.rebalance()
+        assert c.lists.contains(name)
+    }
+    assert c.blocks.data.bytes == 0
+    let _ = c.blocks.data.insert(.Main, n, 0, Block { weight: 40_000 - 2 * w })
+    assert c.blocks.data.bytes == 40_000 - 2 * w
+    assert c.pinned() == 0
+}
