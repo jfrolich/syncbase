@@ -45,19 +45,25 @@ struct HandlerTable {
 pub struct Lib {
     lib: libloading::Library,
     symbols: Mutex<HashMap<&'static str, usize>>,
+    /// 0 or 1: a process loads at most two.
+    number: usize,
 }
 
 impl Lib {
     pub fn load(path: &str) -> &'static Lib {
         let lib = unsafe { libloading::Library::new(path) }.unwrap_or_else(|e| panic!("{path}: {e}"));
-        let lib: &'static Lib = Box::leak(Box::new(Lib { lib, symbols: Mutex::default() }));
+        let mut instances = INSTANCES.lock().unwrap();
+        let number = instances.len();
+        assert!(number < 2, "a third library");
+        let lib: &'static Lib = Box::leak(Box::new(Lib { lib, symbols: Mutex::default(), number }));
         type Init = unsafe extern "C" fn(*const HandlerTable);
         let init: Init = unsafe { std::mem::transmute(lib.symbol("uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler")) };
         let table = Box::leak(Box::new(HandlerTable {
-            apply: if INSTANCES.lock().unwrap().is_empty() { apply::<0> } else { apply::<1> },
+            apply: if number == 0 { apply::<0> } else { apply::<1> },
             free: free_handler,
         }));
-        INSTANCES.lock().unwrap().push(lib);
+        instances.push(lib);
+        drop(instances);
         unsafe { init(table) };
         lib
     }
@@ -126,13 +132,13 @@ impl Lib {
     }
 }
 
-/// The address of a symbol of `$lib`, looked up once per place for a process with one library.
+/// The address of a symbol of `$lib`, looked up once per place and library, so that a benchmark
+/// of two libraries does not charge the second for looking up.
 macro_rules! cached {
     ($lib:expr, $name:literal) => {{
-        static AT: OnceLock<(usize, usize)> = OnceLock::new();
+        static AT: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
         let lib: &Lib = $lib;
-        let (owner, at) = *AT.get_or_init(|| (lib as *const Lib as usize, lib.symbol($name)));
-        if owner == lib as *const Lib as usize { at } else { lib.symbol($name) }
+        *AT[lib.number].get_or_init(|| lib.symbol($name))
     }};
 }
 use cached;
@@ -353,7 +359,13 @@ pub fn subscription_hash(model: String, index_name: String, key_value: String) -
 macro_rules! object {
     ($name:ident, $clone:literal, $free:literal) => {
         impl $name {
-            fn this(&self) -> u64 { known(call!(self.lib, $clone, this self.at; ; u64)).unwrap() }
+            fn this(&self) -> u64 {
+                let p = known(call!(self.lib, $clone, this self.at; ; u64)).unwrap();
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                p
+            }
+            /// How many calls have had a reference of their own so far.
+            pub fn calls(&self) -> u64 { self.calls.load(Ordering::SeqCst) }
             /// Free the host's reference now, though calls may be under way; none may follow.
             pub fn let_go(&self) { if !self.gone.swap(true, Ordering::SeqCst) { known(call!(self.lib, $free, this self.at; ; ())).unwrap() } }
         }
@@ -381,6 +393,7 @@ pub struct SyncbaseNativeEngine {
     lib: &'static Lib,
     at: u64,
     gone: AtomicBool,
+    calls: AtomicU64,
     #[cfg_attr(not(test), allow(dead_code))]
     opened: (String, Option<String>),
 }
@@ -390,14 +403,14 @@ impl SyncbaseNativeEngine {
     pub fn open(schema_json: String, storage_dir: Option<String>) -> FfiResult<Arc<Self>> {
         let opened = (schema_json.clone(), storage_dir.clone());
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open"; schema_json => String, storage_dir => Option<String>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), opened }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0), opened }))
     }
     pub fn open_with_commands(schema_json: String, storage_dir: Option<String>, commands_json: Option<String>, handled: Vec<String>, handler: Option<Arc<dyn NativeCommandHandler>>) -> FfiResult<Arc<Self>> {
         let opened = (schema_json.clone(), storage_dir.clone());
         let handle = handler.map(keep_handler);
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_syncbasenativeengine_open_with_commands";
             schema_json => String, storage_dir => Option<String>, commands_json => Option<String>, handled => Vec<String>, handle => Option<u64>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), opened }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0), opened }))
     }
     sure_methods! {
         head_seq() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq";
@@ -471,6 +484,7 @@ pub struct YrsDocument {
     lib: &'static Lib,
     at: u64,
     gone: AtomicBool,
+    calls: AtomicU64,
 }
 object!(YrsDocument, "uniffi_syncbase_ffi_fn_clone_yrsdocument", "uniffi_syncbase_ffi_fn_free_yrsdocument");
 
@@ -478,11 +492,11 @@ impl YrsDocument {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Arc<Self> {
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_yrsdocument_new"; ; u64)).unwrap();
-        Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false) })
+        Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0) })
     }
     pub fn from_update(update: Vec<u8>) -> FfiResult<Arc<Self>> {
         let at = known(call!(lib(), "uniffi_syncbase_ffi_fn_constructor_yrsdocument_from_update"; update => Vec<u8>; u64))?;
-        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false) }))
+        Ok(Arc::new(Self { lib: lib(), at, gone: AtomicBool::new(false), calls: AtomicU64::new(0) }))
     }
     sure_methods! {
         client_id() -> u64 = "uniffi_syncbase_ffi_fn_method_yrsdocument_client_id";

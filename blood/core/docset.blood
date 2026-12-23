@@ -276,6 +276,23 @@ priv fn DocContainer.filter(a: DocContainer, b: DocContainer, keep: bool) -> Doc
     DocContainer { values: out }
 }
 
+/// How many values of the array `a` are in `b`.
+priv fn DocContainer.count_in(a: DocContainer, b: DocContainer) -> u64 {
+    let n: u64 = 0
+    if b.kind is .Array {
+        let j: u64 = 0
+        for v in a.values {
+            while j < b.values.len() && b.values[j] < v { j += 1 }
+            if j < b.values.len() && b.values[j] == v { n += 1 }
+        }
+    } else if b.kind is .Bitmap {
+        for v in a.values { n += (b.words[(v >> 6).to_u64()] >> (v & 63).to_u64()) & 1 }
+    } else {
+        for v in a.values { if b.contains(v) { n += 1 } }
+    }
+    n
+}
+
 priv fn DocContainer.intersect(a: DocContainer, b: DocContainer) -> DocContainer {
     if a.kind is .Array { return a.filter(b, true) }
     if b.kind is .Array { return b.filter(a, true) }
@@ -292,8 +309,8 @@ priv fn DocContainer.intersect(a: DocContainer, b: DocContainer) -> DocContainer
 }
 
 priv fn DocContainer.intersect_len(a: DocContainer, b: DocContainer) -> u64 {
-    if a.kind is .Array { return a.filter(b, true).values.len() }
-    if b.kind is .Array { return b.filter(a, true).values.len() }
+    if a.kind is .Array { return a.count_in(b) }
+    if b.kind is .Array { return b.count_in(a) }
     if a.kind is .Run && b.kind is .Run { return run_values(common_runs(a.runs, b.runs)) }
     if a.kind is .Run { return b.intersect_len(a) }
     let n: u64 = 0
@@ -313,21 +330,29 @@ priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
             for v in b.values { let _ = a.insert(v) }
             return
         }
-        let out = Vec.with_capacity<u16>(a.values.len() + b.values.len())
-        let j: u64 = 0
-        for v in a.values {
-            while j < b.values.len() && b.values[j] < v {
-                out.push(b.values[j])
-                j += 1
-            }
-            if j < b.values.len() && b.values[j] == v { j += 1 }
-            out.push(v)
+        let out: Vec<u16> = Vec.filled(a.values.len() + b.values.len(), 0)
+        let (i, j, n) = (0u64, 0u64, 0u64)
+        // Without a branch on the values, which nothing could predict.
+        while i < a.values.len() && j < b.values.len() {
+            let (x, y) = (a.values[i], b.values[j])
+            out[n] = std.num.min(x, y)
+            n += 1
+            i += if x <= y { 1 } else { 0 }
+            j += if y <= x { 1 } else { 0 }
         }
-        while j < b.values.len() {
-            out.push(b.values[j])
-            j += 1
-        }
+        out.truncate(n)
+        for k in i..a.values.len() { out.push(a.values[k]) }
+        for k in j..b.values.len() { out.push(b.values[k]) }
         a = DocContainer.from_values(out)
+        return
+    }
+    if a.kind is .Bitmap && b.kind is .Array {
+        for v in b.values {
+            let (w, bit) = ((v >> 6).to_u64(), (v & 63).to_u64())
+            let word = a.words[w]
+            a.bits += (~word >> bit) & 1
+            a.words[w] = word | (1 << bit)
+        }
         return
     }
     let words = if a.kind is .Bitmap { std.mem.take(mut a.words) } else { a.to_words() }
@@ -335,6 +360,17 @@ priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
     for v in b.values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }
     for r in b.runs { fill_bits(mut words, r) }
     a = DocContainer.from_words(words)
+}
+
+/// The union of three or more. One bitmap for all: joined one by one, each union walks all before it.
+priv fn DocContainer.union_all(sets: Vec<view DocContainer>) -> DocContainer {
+    let words: Vec<u64> = Vec.filled(BITMAP_WORDS, 0)
+    for c in sets {
+        if c.kind is .Bitmap { for i in 0..BITMAP_WORDS { words[i] |= c.words[i] } }
+        for v in c.values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }
+        for r in c.runs { fill_bits(mut words, r) }
+    }
+    DocContainer.from_words(words)
 }
 
 priv fn DocContainer.difference(a: DocContainer, b: DocContainer) -> DocContainer {
@@ -473,12 +509,32 @@ pub fn DocSet.optimize_runs(mut s: DocSet) {
     }
 }
 
-pub fn DocSet.union_with(mut a: DocSet, b: DocSet) {
-    for c in b.chunks {
-        let i = a.lower(c.key)
-        if i < a.chunks.len() && a.chunks[i].key == c.key { a.chunks[i].set.union_with(c.set) } else {
-            assert (try a.chunks.insert(i, c.clone())).is_ok()
+pub fn DocSet.union_with(mut a: DocSet, b: DocSet) { for c in b.chunks { a.add_chunk(c.key, c.set) } }
+
+priv fn DocSet.add_chunk(mut a: DocSet, key: u16, set: DocContainer) {
+    let i = a.lower(key)
+    if i < a.chunks.len() && a.chunks[i].key == key { a.chunks[i].set.union_with(set) } else {
+        assert (try a.chunks.insert(i, DocChunk { key, set: set.clone() })).is_ok()
+    }
+}
+
+/// Add every set of `sets`.
+pub fn DocSet.union_all(mut a: DocSet, sets: Vec<view DocSet>) {
+    let keys = std.BTreeSet.new<u16>()
+    for s in sets { for c in s.chunks { let _ = keys.insert(c.key) } }
+    for key in keys.to_vec_cloned() {
+        let found: Vec<view DocContainer> = []
+        let n: u64 = 0
+        for s in sets {
+            let .Some(i) = s.find(key) else { continue }
+            let c: view DocContainer = s.chunks[i].set
+            n += c.len()
+            found.push(move c)
         }
+        // A bitmap is for many values: it takes a walk over all its words.
+        if found.len() > 2 && n >= BITMAP_WORDS / 2 {
+            a.add_chunk(key, DocContainer.union_all(found))
+        } else { for c in found { a.add_chunk(key, c) } }
     }
 }
 

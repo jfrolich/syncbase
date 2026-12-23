@@ -9,7 +9,7 @@ priv fn client_id() -> u32 needs { std.sys.Random } fails { Failure } {
     std.num.max(std.bytes.load_u32_le(b, 0), 1)
 }
 
-fn on_document(op: u32, this: u64, x: Given) -> Answer needs { State, std.sys.Random } fails { Failure } {
+fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Unsafe, std.sys.Random } fails { Failure } {
     if op == OP_DOC_NEW { return give(syncbase.yjs.YrsDocument.new(client_id()?), DOC_KEY)? }
     if op == OP_DOC_FROM_UPDATE {
         let id = client_id()?
@@ -37,7 +37,7 @@ priv fn second_text(op: u32, x: Given) -> str fails { Failure } {
 /// What the interface has no error for.
 priv fn impossible(e: syncbase.yjs.Error) -> Failure { .Panic(yjs_refusal(e).message()) }
 
-priv fn document_call(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given) -> Answer fails { Failure } {
+priv fn document_call(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given) -> Answer needs { C, std.Unsafe } fails { Failure } {
     let (i, n) = (x.n[0].to_u32(), x.n[1].to_u32())
     let (field, y) = (field_of(op, x)?, second_text(op, x)?)
     match op {
@@ -46,7 +46,7 @@ priv fn document_call(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given) -> Ans
         OP_DOC_ENCODE_STATE_AS_UPDATE => .Blob(d.encode_state_as_update() catch { e => fail impossible(e) })
         OP_DOC_ENCODE_STATE_VECTOR => .Blob(d.encode_state_vector())
         OP_DOC_ENCODE_DIFF => .Blob(d.encode_diff(blob_in(x.a)) catch { e => fail yjs_refusal(e) })
-        OP_DOC_GET_TEXT => .Text(d.get_text(field))
+        OP_DOC_GET_TEXT => plain_text(d, field)
         OP_DOC_SET_TEXT => .Blob(d.set_text(field, y) catch { e => fail impossible(e) })
         OP_DOC_INSERT_TEXT => .Blob(d.insert_text(field, i, y) catch { e => fail impossible(e) })
         OP_DOC_DELETE_TEXT => .Blob(d.delete_text(field, i, n) catch { e => fail impossible(e) })
@@ -56,6 +56,22 @@ priv fn document_call(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given) -> Ans
         OP_DOC_XML_RESOLVE_RELATIVE_POSITION_JSON => .MaybeText(d.xml_resolve_relative_position_json(field, y) catch { _ => fail json_failure(x.b) })
         _ => at_path(mut d, op, x, field, path_in(x.b))?
     }
+}
+
+/// `get_text`, copied once.
+priv fn plain_text(d: syncbase.yjs.YrsDocument, field: str) -> Answer needs { C, std.Unsafe } {
+    let (n, good): (u64, bool) = (0, true)
+    d.each_text(field, { run =>
+        n += run.len()
+        good = good && std.bytes.is_valid_utf8(run)
+    })
+    if !good { return .Text(d.get_text(field)) }
+    let b = room(n)
+    d.each_text(field, { run =>
+        let _ = C.copy_in(std.ffi.MutPtr.from_raw<u8>(b.data.raw() + b.len), run)
+        b.len += run.len()
+    })
+    .Ready(b)
 }
 
 /// The calls about one node: the field is in `a`, the path in `b`.

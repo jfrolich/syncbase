@@ -90,7 +90,7 @@ function documentSets(r: Rng) {
   const id = () => (r.pick(HIGHS) << 32n) | (r.pick([0n, 0n, 1n, 65535n]) << 16n) | BigInt(r.pick([0, 63, 64, 4095, 65535, r.int(65536)]));
   const n = 4 + r.int(24), w = new W().u32(n);
   for (let i = 0; i < n; i++) {
-    const code = i < 3 ? 0 : r.pick([0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9]);
+    const code = i < 3 ? 0 : r.pick([0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10]);
     w.u8(code).u8(r.int(4)).u8(r.int(4)).u8(r.int(4));
     count("set instructions");
     if (code < 2) {

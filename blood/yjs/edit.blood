@@ -154,7 +154,8 @@ priv fn styled(d: YrsDocument, mut u: Update, mut c: Cursor, mut marks: Vec<Attr
 pub fn YrsDocument.xml_text_insert(mut d: YrsDocument, field: str, path: [u32], index: u32, chunk: str, marks_json: Option<str>) -> Vec<u8> fails { Error } {
     let node = target(d, field, path)?
     if xml_kind(d.items[node].block) != 6 { fail .Invalid }
-    let c = seek(d, field, node, index)?
+    // Past the end is the end, where text goes before the marks that close the last run.
+    let c = seek(d, field, node, std.num.min(index.to_u64(), length(d, children(d, field, node))).to_u32())?
     let u = Update {}
     if marks_json is .Some(json) {
         let parsed = parse_json(json)?

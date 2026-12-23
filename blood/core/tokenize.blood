@@ -28,6 +28,10 @@ priv fn followed_by_case(s: str, start: u64) -> bool {
 
 pub fn rust_lowercase(s: str) -> str {
     let out: str = ""
+    if std.text.is_ascii(s) {
+        out.push(std.text.ascii_lower_str(s))
+        return out
+    }
     let cased = false
     let i: u64 = 0
     while i < s.len() {
@@ -63,15 +67,7 @@ priv fn words(s: str, mut tokens: Vec<str>, count_only: bool) -> (u32, bool) {
         if i > start {
             if count != std.u32.MAX { count += 1 }
             if !count_only {
-                if unicode { tokens.push(rust_lowercase(s[start..i])) }
-                else if upper {
-                    let t: str = ""
-                    for k in start..i {
-                        let x = s.byte(k)
-                        t.push_scalar(if x >= 'A' && x <= 'Z' { x.to_u32() + 32 } else { x.to_u32() })
-                    }
-                    tokens.push(move t)
-                }
+                if unicode || upper { tokens.push(rust_lowercase(s[start..i])) }
                 else { tokens.push(s[start..i].clone()) }
             }
         }

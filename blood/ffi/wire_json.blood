@@ -2,25 +2,46 @@
 /// range are integers, and `{"$bytes": [..]}` is a byte string.
 namespace syncbase.ffi
 
-fn wire_of(j: syncbase.core.Json) -> syncbase.core.WireValue fails { Failure } {
+/// Write `j` as the inside of a frame. Without a tree of `WireValue`, which costs as much as the parse.
+fn write_json_wire(mut w: std.bytes.Bytes, j: syncbase.core.Json) fails { Failure } {
     match j {
-        .Missing | .Null => .Null
-        .Bool(b) => .Bool(b)
-        .String(s) => .String(s.clone())
-        .Number(n) => match n {
+        .Missing | .Null => syncbase.core.write_wire(mut w, .Null)
+        .Bool(b) => syncbase.core.write_wire(mut w, .Bool(b))
+        .String(s) => { w.push_byte(6); write_blob(mut w, s) }
+        .Number(n) => syncbase.core.write_wire(mut w, match n {
             .I64(i) => if i >= -2147483648 && i <= 2147483647 { .Int(i.to_i32()) } else { .Float(i.to_f64()) }
             .F64(f) => syncbase.core.WireValue.number(f)
             _ => .Float((j.unsigned() ?? 0).to_f64())
+        })
+        .Array(items) => {
+            w.push_byte(8)
+            syncbase.core.write_varint(mut w, items.len())
+            for x in items { write_json_wire(mut w, x)? }
         }
-        .Array(items) => .Array([wire_of(x)? for x in items])
         .Object(entries) => {
             if entries.len() == 1 && entries[0].0 == "$$bytes" && entries[0].1 is .Array(_) {
                 let .Some(b) = bytes_in(.Some(j)) else { fail invalid("`$$bytes` must be an array of 0..=255") }
-                return .Bytes(b)
+                w.push_byte(7)
+                write_blob(mut w, b)
+                return
             }
-            .Object([(e.0.clone(), wire_of(e.1)?) for e in entries])
+            w.push_byte(9)
+            syncbase.core.write_varint(mut w, entries.len())
+            for e in entries { write_blob(mut w, e.0); write_json_wire(mut w, e.1)? }
         }
     }
+}
+
+priv fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
+    syncbase.core.write_varint(mut w, b.len())
+    w.push_bytes(b)
+}
+
+fn encode_json_wire(j: syncbase.core.Json) -> Vec<u8> fails { Failure } {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"SBW\x01")
+    write_json_wire(mut w, j)?
+    w.into_vec()
 }
 
 fn put_wire(mut w: std.json.Writer, v: syncbase.core.WireValue) {

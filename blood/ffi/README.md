@@ -38,6 +38,9 @@ need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB
 3. `call` frees the arguments, lets go of the reference that the host made for the call, and
    writes the status.
 
+`headSeq` and `schemaVersion` skip step 2: each call to an engine leaves both numbers in the
+object's header, and they are read there under the same lock.
+
 A trap ends only `sbffi_run`. `call` then reports status 2 with the trap's text, as Rust reports a
 panic, and the object is lost: an engine answers `Poisoned` from then on, and a document an
 internal error. Its memory is not given back. A stack overflow, or a signal, ends the process.

@@ -54,9 +54,7 @@ namespace syncbase.ffi
 @export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_get") pub fn engine_get(object: u64, move model: RustBuffer, move id: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
     provide { std.Unsafe, C, State, Inner } { call(OP_GET, object, Args { a: model, b: id }, status).buffer }
 }
-@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq") pub fn engine_head_seq(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 {
-    provide { std.Unsafe, C, State, Inner } { call(OP_HEAD_SEQ, object, Args {}, status).n }
-}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq") pub fn engine_head_seq(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 { provide { State, Inner } { engine_number(object, true) } }
 @export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows") pub fn engine_hydrate_rows(object: u64, move rows_json: RustBuffer, move head_seq: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
     provide { std.Unsafe, C, State, Inner } { call(OP_HYDRATE_ROWS, object, Args { a: rows_json, b: head_seq }, status).buffer }
 }
@@ -87,9 +85,7 @@ namespace syncbase.ffi
 @export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_model") pub fn engine_scan_model(object: u64, move model: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
     provide { std.Unsafe, C, State, Inner } { call(OP_SCAN_MODEL, object, Args { a: model }, status).buffer }
 }
-@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_schema_version") pub fn engine_schema_version(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u32 {
-    provide { std.Unsafe, C, State, Inner } { call(OP_SCHEMA_VERSION, object, Args {}, status).n.to_u32() }
-}
+@export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_schema_version") pub fn engine_schema_version(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u32 { provide { State, Inner } { engine_number(object, false).to_u32() } }
 @export("uniffi_syncbase_ffi_fn_method_syncbasenativeengine_search_full_text") pub fn engine_search_full_text(object: u64, move model: RustBuffer, move field_name: RustBuffer, move query: RustBuffer, move limit: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
     provide { std.Unsafe, C, State, Inner } { call(OP_SEARCH_FULL_TEXT, object, Args { a: model, b: field_name, c: query, d: limit }, status).buffer }
 }

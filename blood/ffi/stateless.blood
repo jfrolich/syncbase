@@ -9,7 +9,7 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
             .Blob(syncbase.core.merge_builtin_crdt(codec, updates) catch { _ => fail crdt_refusal(codec, updates) })
         }
         OP_MERGE_YRS_UPDATES => .Blob(syncbase.yjs.merge_updates_v1(blobs_in(x.a)) catch { e => fail yjs_refusal(e) })
-        OP_ENCODE_WIRE_JSON => .Blob(syncbase.core.encode_wire(wire_of(parse(x.a)?)?))
+        OP_ENCODE_WIRE_JSON => .Blob(encode_json_wire(parse(x.a)?)?)
         OP_DECODE_WIRE_JSON => {
             let data = blob_in(x.a)
             let v = syncbase.core.decode_wire(data) catch { _ => fail wire_refusal(data) }
@@ -18,9 +18,13 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
             .Json(w.finish_bytes())
         }
         OP_EVAL_SYNC_GROUPS => {
+            let done: Option<std.bytes.Bytes> = try sync_groups(x.a, x.b)
+            if move done is .Some(b) { return .Json(b) }
+            // Again, for the reason why it cannot be done.
             let list = parse(x.a)?
-            let templates = list.strings() catch { _ => fail misshapen() }
-            .Json(syncbase.core.to_json(syncbase.core.eval_sync_groups(templates, parse(x.b)?)))
+            let _ = list.strings() catch { _ => fail misshapen() }
+            let _ = parse(x.b)?
+            fail misshapen()
         }
         OP_EVAL_DECLARATIVE_COMMAND => {
             let raw = parse(x.a)?
@@ -40,6 +44,19 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
         OP_CLIENT_QUERY_RESULT_FROM_ENGINE => .Text(query_result_from_engine(parse(x.a)?, text(x.b)?)?)
         _ => fail .Panic("no such function: $op")
     }
+}
+
+/// The groups of the templates in `list` for `row`, each written as soon as its template is read.
+priv fn sync_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { syncbase.core.Error, std.json.Bad } {
+    let values = syncbase.core.Json.parse(row)?
+    let p = std.json.Pull.with_surrogates(list, .Reject)
+    let w = std.json.Writer.new()
+    p.enter_array()?
+    w.begin_array()
+    while p.next_elem_kind()?.is_some() { w.str(syncbase.core.eval_sync_group(p.read_str()?, values)) }
+    w.end_array()
+    if !p.at_end() { fail syncbase.core.Error.Corrupt }
+    w.finish_bytes()
 }
 
 /// The patch of a declarative command as JSON, or `null` if it has none.

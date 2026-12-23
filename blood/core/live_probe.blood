@@ -104,12 +104,53 @@ priv fn same_live_row(old: Option<RowState>, now: Option<RowState>) -> bool {
     if old is .Some(a) && now is .Some(b) { return a.updated == b.updated && encode_row(a) == encode_row(b) }
     old.is_none() && now.is_none()
 }
-priv fn live_bucket(row: Option<RowState>, key: RowKey, pair: (str,str)) -> bool {
-    let .Some(r) = row else { return false }
-    if pair.0 == "_id" { return pair.1 == "s${key.id}" }
-    let .Ok(value) = try r.scalar_field(pair.0) else { return false }
-    if live_canon(value ?? .Null) is .Some(c) { return c == pair.1 }
-    false
+/// The equality bucket of a row in `field`, as `equality_key` names those of the queries.
+priv fn live_bucket(row: Option<RowState>, key: RowKey, field: str) -> Option<str> {
+    let .Some(r) = row else { return .None }
+    if field == "_id" { return .Some("s${key.id}") }
+    let .Ok(value) = try r.scalar_field(field) else { return .None }
+    live_canon(value ?? .Null)
+}
+/// A subscription by the places of its tab and of itself.
+@derive(Copy) priv struct SubAt { tab: u64, sub: u64 }
+/// The subscriptions on one model of one view: by the value they ask `field` to equal, or `loose`.
+priv struct SubGroup {
+    which: LiveView, model: str, loose: Vec<SubAt> = []
+    fields: Vec<(str,std.BTreeMap<str,Vec<SubAt>>)> = []
+}
+/// The index of the subscriptions not marked yet. Without `by_value` all are `loose`: for a few rows,
+/// comparing each key costs less than a map of them.
+priv fn index_subs(tabs: Vec<(u32,Tab)>, by_value: bool) -> Vec<SubGroup> {
+    let groups: Vec<SubGroup> = []
+    for i in 0..tabs.len() {
+        for k in 0..tabs[i].1.subs.len() {
+            let s = tabs[i].1.subs[k]
+            if s.dirty && !counts_window(s) { continue }
+            let at = SubAt { tab: i, sub: k }
+            let g = groups.find_index({ x => x.model == s.req.spec.model && x.which == s.which }) ?? groups.len()
+            if g == groups.len() { groups.push(SubGroup { which: s.which.clone(), model: s.req.spec.model.clone() }) }
+            if by_value && s.key is .Some(pair) && !s.scored {
+                let f = groups[g].fields.find_index({ x => x.0 == pair.0 }) ?? groups[g].fields.len()
+                if f == groups[g].fields.len() { groups[g].fields.push((pair.0.clone(),std.BTreeMap.new<str,Vec<SubAt>>())) }
+                let list = groups[g].fields[f].1.remove(pair.1) ?? []
+                list.push(at)
+                groups[g].fields[f].1.insert(pair.1.clone(),move list)
+            } else { groups[g].loose.push(at) }
+        }
+    }
+    groups
+}
+/// Those with a key that a change of this row may concern: all where the old row is not known.
+priv fn SubGroup.keyed(g: SubGroup, key: RowKey, known: bool, old: Option<RowState>, now: Option<RowState>) -> Vec<SubAt> {
+    let out: Vec<SubAt> = []
+    for f in g.fields {
+        if !known { f.1.for_each { _,list => list.for_each { at => out.push(at) } }; continue }
+        let was = live_bucket(old,key,f.0)
+        let is_now = live_bucket(now,key,f.0)
+        if was is .Some(v) && f.1.get_view(v) is .Some(list) { list.for_each { at => out.push(at) } }
+        if is_now is .Some(v) && was != is_now && f.1.get_view(v) is .Some(list) { list.for_each { at => out.push(at) } }
+    }
+    out
 }
 priv fn mark_models(mut l: LiveTable, move models: std.BTreeSet<str>, affected: Vec<AffectedRow>) -> u64 {
     for a in affected { let _ = models.insert(a.key.model.clone()) }
@@ -123,23 +164,24 @@ priv fn mark_models(mut l: LiveTable, move models: std.BTreeSet<str>, affected: 
     }
     marked
 }
-priv fn mark_key(mut t: Tab, hk: (LiveView,RowKey), known: bool, old: Option<RowState>, now: Option<RowState>,
-    kind: Change, schema: SchemaDescriptor, affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) -> u64 {
-    if t.held.contains(hk) { let _ = t.touched.insert(hk.clone()) }
-    let marked: u64 = 0
-    for s in mut t.subs {
-        if s.which != hk.0 || s.req.spec.model != hk.1.model || (s.dirty && !counts_window(s)) { continue }
-        if known && !s.scored && s.key is .Some(pair) && !live_bucket(old,hk.1,pair) && !live_bucket(now,hk.1,pair) { continue }
-        let dirty = true
-        if known {
-            let delta = affected(s,hk.1.id,old,now,schema)
-            dirty = delta.0
-            let unheld = if old is .Some(r) { r.incomplete } else { true }
-            if kind != .Held && counts_window(s) && !(kind == .Server && unheld) { s.window_adj += delta.1 }
-        }
-        if dirty && !s.dirty { s.dirty = true; marked += 1 }
+priv fn misses_key(s: Sub, key: RowKey, old: Option<RowState>, now: Option<RowState>) -> bool {
+    let .Some(pair) = s.key else { return false }
+    if s.scored { return false }
+    !(live_bucket(old,key,pair.0) is .Some(v) && v == pair.1) && !(live_bucket(now,key,pair.0) is .Some(v) && v == pair.1)
+}
+priv fn mark_sub(mut s: Sub, id: str, known: bool, old: Option<RowState>, now: Option<RowState>,
+    kind: Change, schema: SchemaDescriptor, affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) -> bool {
+    if s.dirty && !counts_window(s) { return false }
+    let dirty = true
+    if known {
+        let delta = affected(s,id,old,now,schema)
+        dirty = delta.0
+        let unheld = if old is .Some(r) { r.incomplete } else { true }
+        if kind != .Held && counts_window(s) && !(kind == .Server && unheld) { s.window_adj += delta.1 }
     }
-    marked
+    if !dirty || s.dirty { return false }
+    s.dirty = true
+    true
 }
 priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes: Vec<AffectedRow>, kind: Change, mut c: ReadCaches,
     affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) needs { ObjectStore, BlockHost } {
@@ -153,15 +195,14 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
             for a in changes { let _ = keys.insert(a.key.clone()) }
             for v in move live_views(l) { if !p.views.contains(v) { p.views.push(move v) } }
             let selected = keys.to_vec_cloned()
-            let tabs = l.tabs.keys_cloned()
+            let tabs: Vec<(u32,Tab)> = []
+            while l.tabs.pop_first() is .Some(pair) { tabs.push(move pair) }
+            let groups = index_subs(tabs,selected.len() > 8)
+            let remote = tabs.any({ t => !t.1.remote_rows.is_empty() })
             let any = false
             for which in p.views {
                 let .Ok(v) = try e.tail_view(which) else {
-                    for tab in tabs {
-                        let .Some(t) = l.tabs.remove(tab) else { continue }
-                        for s in mut t.subs { if s.which == which && !s.dirty { s.dirty = true; marked += 1 } }
-                        l.tabs.insert(tab,move t)
-                    }
+                    for t in mut tabs { for s in mut t.1.subs { if s.which == which && !s.dirty { s.dirty = true; marked += 1 } } }
                     continue
                 }
                 for key in selected {
@@ -170,15 +211,21 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
                     let found = p.old.remove(hk)
                     let known = found.is_some()
                     let old: Option<RowState> = found ?? .None
-                    if known && !held_anywhere(l,hk,true) && same_live_row(old,now) { continue }
+                    if known && !(remote && tabs.any({ t => t.1.remote_rows.contains(hk) })) && same_live_row(old,now) { continue }
                     any = true
-                    for tab in tabs {
-                        let .Some(t) = l.tabs.remove(tab) else { continue }
-                        marked += mark_key(mut t,hk,known,old,now,kind,e.schema,affected)
-                        l.tabs.insert(tab,move t)
+                    for t in mut tabs { if t.1.held.contains(hk) { let _ = t.1.touched.insert(hk.clone()) } }
+                    let .Some(g) = groups.find_index({ x => x.model == key.model && x.which == which }) else { continue }
+                    let keyed = groups[g].keyed(key,known,old,now)
+                    for at in groups[g].loose {
+                        if known && misses_key(tabs[at.tab].1.subs[at.sub],key,old,now) { continue }
+                        if mark_sub(mut tabs[at.tab].1.subs[at.sub],key.id,known,old,now,kind,e.schema,affected) { marked += 1 }
+                    }
+                    for at in keyed {
+                        if mark_sub(mut tabs[at.tab].1.subs[at.sub],key.id,known,old,now,kind,e.schema,affected) { marked += 1 }
                     }
                 }
             }
+            for t in move tabs { l.tabs.insert(t.0,move t.1) }
             if !any && marked == 0 { return }
             l.epoch += 1
         }

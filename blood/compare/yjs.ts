@@ -255,6 +255,9 @@ function rich(random: (n: number) => number) {
   change(Op.Format, json(["[0,0]", '{"italic":{}}']), from, to - from);
   change(Op.Format, json(["[0,0]", '{"bold":null}']), 5, 3);
   change(Op.XmlDelete, json([0,0]), 2, 7);
+  // Past the end of a run with marks is its end, before the marks that close it.
+  change(Op.Replace, json({kind:"element", tag:"paragraph", children:[{kind:"text", deltas:[{insert:"bold",attrs:{bold:{}}}]}]}));
+  change(Op.XmlInsert, json(["[0,0]", "end"]), 3 + random(9));
   editor.close(); doc.destroy();
 }
 

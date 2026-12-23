@@ -120,7 +120,7 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         t.add_all(mut universe)
         let q = ListReq.whole(e.spec.model, SYNC_GROUP_INDEX)
         if e.reqs.find_index({ x => x == q }) is .Some(i) {
-            for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { for k in 0..l.entries.len() { l.add_to(k, mut universe) } } }
+            for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { l.add_all_to(mut universe) } }
         }
     }
     let leaves: Vec<DocAnswer> = [e.leaf_answer(l, t, c)? for l in e.lowered.leaves]

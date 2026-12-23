@@ -233,6 +233,12 @@ fn docset_program(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
                 let other = regs[a].clone();
                 regs[d].union_with(&other);
             }
+            10 => {
+                let sets = [a, b, d, (a + 1) % 4, (b + 1) % 4].map(|i| regs[i].clone());
+                for s in &sets {
+                    regs[d].union_with(s);
+                }
+            }
             5 => regs[d] = regs[a].intersect(&regs[b]),
             6 => regs[d] = regs[a].difference(&regs[b]),
             7 => {

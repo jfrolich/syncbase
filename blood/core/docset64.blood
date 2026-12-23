@@ -79,6 +79,19 @@ pub fn DocSet64.first(s: DocSet64) -> Option<u64> {
 
 pub fn DocSet64.union_with(mut a: DocSet64, b: DocSet64) { for p in b.parts { a.add_part(p.high, p.set) } }
 
+/// Add every set of `sets`.
+pub fn DocSet64.union_all(mut a: DocSet64, sets: Vec<view DocSet64>) {
+    let highs = std.BTreeSet.new<u32>()
+    for s in sets { for p in s.parts { let _ = highs.insert(p.high) } }
+    for high in highs.to_vec_cloned() {
+        let found: Vec<view DocSet> = []
+        for s in sets { if s.part(high) is .Some(d) { found.push(move d) } }
+        let i = a.lower(high)
+        if i == a.parts.len() || a.parts[i].high != high { assert (try a.parts.insert(i, DocPart { high, set: DocSet {} })).is_ok() }
+        a.parts[i].set.union_all(found)
+    }
+}
+
 /// Add `high << 32 | low` for every `low` in `set`.
 pub fn DocSet64.add_part(mut a: DocSet64, high: u32, set: DocSet) {
     let i = a.lower(high)
