@@ -6,6 +6,7 @@ namespace syncbase.core
 pub struct FooterLoc { offset: u64, len: u32, crc32: u32 }
 
 /// What a manifest records of one segment file.
+@derive(Eq)
 pub struct SegmentMeta {
     id: str
     level: u8
@@ -26,6 +27,7 @@ pub struct SegmentMeta {
 pub struct FieldStats { docs: u64 = 0, tokens: u64 = 0 }
 
 /// The search index over the flushed rows. Deleted documents are named by the files.
+@derive(Eq)
 pub struct IndexManifest {
     /// Oldest first.
     runs: Vec<IndexRun> = []
@@ -47,6 +49,7 @@ pub enum ReplayKind {
 
 /// A change of the memtable that is not in the log. A reopened engine applies it after
 /// the events up to `seq`. `object` holds `count` encoded rows, or keys.
+@derive(Eq)
 pub struct ReplayRecord { seq: u64, kind: ReplayKind, object: str, count: u64 }
 
 /// What an engine's storage holds.
