@@ -432,65 +432,93 @@ pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> {
     w.into_vec()
 }
 
-priv fn YrsDocument.encode(d: YrsDocument, remote: [Id], full: bool) -> Vec<u8> fails { Error } {
-    let u = if full { d.pending.clone() } else { Update {} }
-    if full { std.BTreeMap.for_each<WaitKey, Block>(d.waiting, { _, b => u.blocks.push(b.clone()) }) }
-    let garbage: Vec<Deletion> = []
-    for s in d.branches {
-        let i = s.first
-        while i != 0 {
-            let b = d.items[i].block.clone()
-            i = d.items[i].next
-            while i != 0 && b.kind == 1 {
-                let next = d.items[i].block
-                if next.kind != b.kind || next.id.client != b.id.client || next.id.clock != b.end() ||
-                    next.origin.client != b.id.client || next.origin.clock + 1 != b.end() || next.right != b.right { break }
-                b.size += next.size
-                i = d.items[i].next
-            }
-            if b.kind <= 1 { u.deletes.push(Deletion { id: b.id, end: b.end() }) }
-            let clock: u64 = 0
-            for r in remote { if r.client == b.id.client { clock = r.clock; break } }
-            if b.kind == 0 && clock < b.end() {
-                let id = Id { client: b.id.client, clock: std.num.max(clock, b.id.clock) }
-                garbage.push(Deletion { id, end: b.end() })
-            } else if clock <= b.id.clock { u.blocks.push(move b) }
-            else if clock < b.end() { u.blocks.push(b.suffix(clock - b.id.clock)?) }
-        }
+// In clock order all GC runs coalesce. Tombstones must also be adjacent in
+// document order with compatible origins so their YATA anchors are retained.
+priv fn YrsDocument.run_end(d: YrsDocument, slots: [u64], start: u64) -> u64 {
+    let i = start + 1
+    let first = d.items[slots[start] & 0xffff_ffff].block
+    if first.kind > 1 { return i }
+    while i < slots.len() {
+        let slot = slots[i] & 0xffff_ffff
+        let next = d.items[slot].block
+        if next.kind != first.kind { break }
+        if first.kind == 1 && (d.items[slot].prev != (slots[i - 1] & 0xffff_ffff) ||
+            next.origin.client != first.id.client || next.origin.clock + 1 != next.id.clock || next.right != first.right) { break }
+        i += 1
     }
-    normalize(mut garbage)
-    for g in garbage { u.blocks.push(Block { id: g.id, size: g.end - g.id.clock, kind: 0 }) }
-    u.encode()?
+    i
 }
 
-pub fn YrsDocument.encode_state_as_update(d: YrsDocument) -> Vec<u8> fails { Error } {
-    if !d.deleted && d.waiting.len() == 0 && d.pending.deletes.len() == 0 {
-        let ids = d.by_id.keys_cloned()
-        ids.reverse()
-        let w = std.bytes.Bytes.with_capacity(d.items.len() * 12)
-        put(mut w, ids.len())
-        for id in ids {
-            let v = d.client_slot(id)
-            let slots = d.clients[v].slots
+priv fn YrsDocument.encode(d: YrsDocument, remote: std.BTreeMap<u64, u64>) -> Vec<u8> fails { Error } {
+    let ids = d.by_id.keys_cloned()
+    ids.reverse()
+    let w = std.bytes.Bytes.with_capacity(if remote.len() == 0 { d.items.len() * 12 } else { 0 })
+    let u = Update {}
+    let count = ids.len()
+    for id in ids { if (remote.get_cloned(id) ?? 0) >= d.clock(id) { count -= 1 } }
+    put(mut w, count)
+    for id in ids {
+        let v = d.client_slot(id)
+        let slots = d.clients[v].slots
+        let clock = remote.get_cloned(id) ?? 0
+        if !d.deleted && clock == 0 {
             put(mut w, slots.len())
             put(mut w, id)
             put(mut w, 0)
             for entry in slots { d.items[entry & 0xffff_ffff].block.write(mut w) }
+            continue
         }
-        put(mut w, 0)
-        return w.into_vec()
+        let start = if clock >= d.clock(id) { slots.len() } else { d.upper(v, clock) - 1 }
+        let runs = slots.len() - start
+        if d.deleted {
+            let i: u64 = 0
+            while i < slots.len() {
+                let b = d.items[slots[i] & 0xffff_ffff].block
+                if b.kind > 1 { i += 1; continue }
+                let end = d.run_end(slots, i)
+                if end > start { runs -= end - std.num.max(start, i) - 1 }
+                let last = d.items[slots[end - 1] & 0xffff_ffff].block.end()
+                u.deletes.push(Deletion { id: b.id, end: last })
+                i = end
+            }
+        }
+        if runs == 0 { continue }
+        put(mut w, runs)
+        put(mut w, id)
+        put(mut w, clock)
+        let i = start
+        while i < slots.len() {
+            let b = d.items[slots[i] & 0xffff_ffff].block
+            if b.kind > 1 && b.id.clock >= clock { b.write(mut w); i += 1; continue }
+            let end = d.run_end(slots, i)
+            let block = b.clone()
+            block.size = d.items[slots[end - 1] & 0xffff_ffff].block.end() - b.id.clock
+            if b.id.clock < clock { block.suffix(clock - b.id.clock)?.write(mut w) }
+            else { block.write(mut w) }
+            i = end
+        }
     }
-    let empty: Vec<Id> = []
-    d.encode(empty, true)?
+    normalize(mut u.deletes)
+    u.write_deletes(mut w)
+    w.into_vec()
+}
+
+pub fn YrsDocument.encode_state_as_update(d: YrsDocument) -> Vec<u8> fails { Error } {
+    let data = d.encode(std.BTreeMap.new<u64, u64>())?
+    if d.waiting.len() == 0 && d.pending.deletes.len() == 0 { return data }
+    let u = d.pending.clone()
+    std.BTreeMap.for_each<WaitKey, Block>(d.waiting, { _, b => u.blocks.push(b.clone()) })
+    u.read(data)?
+    u.encode()?
 }
 
 pub fn YrsDocument.encode_diff(d: YrsDocument, data: [u8]) -> Vec<u8> fails { Error } {
     let r = Reader { data }
     let n = r.num()?
-    let remote: Vec<Id> = []
-    for _ in 0..n { remote.push(r.id()?) }
+    let remote = std.BTreeMap.new<u64, u64>()
+    for _ in 0..n { let id = r.id()?; remote.insert(id.client, id.clock) }
     if r.pos != data.len() { fail .Invalid }
-    d.encode(remote, false)?
+    d.encode(remote)?
 }
 
 pub fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {

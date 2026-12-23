@@ -121,12 +121,17 @@ priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
         }
         start = end
     }
-    clients = 0
+    u.write_deletes(mut w)
+    w.into_vec()
+}
+
+pub fn Update.write_deletes(u: Update, mut w: std.bytes.Bytes) {
+    let clients: u64 = 0
     for i in 0..u.deletes.len() {
         if i == 0 || u.deletes[i].id.client != u.deletes[i - 1].id.client { clients += 1 }
     }
     put(mut w, clients)
-    start = 0
+    let start: u64 = 0
     while start < u.deletes.len() {
         let client = u.deletes[start].id.client
         let end = start + 1
@@ -140,7 +145,6 @@ priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
         }
         start = end
     }
-    w.into_vec()
 }
 
 pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
