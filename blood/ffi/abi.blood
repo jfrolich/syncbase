@@ -23,6 +23,7 @@ pub struct HandlerTable { apply: u64, free: u64 }
 
 pub extern service C {
     fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "calloc";
     fn realloc(p: std.ffi.MutPtr<u8>, n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "realloc";
     fn free(p: std.ffi.MutPtr<u8>) = "free";
     fn copy_in(to: std.ffi.MutPtr<u8>, from: [u8]) -> std.ffi.MutPtr<u8> = "memcpy";
@@ -120,7 +121,14 @@ fn release(this: u64, drop_op: u32) needs { State, Inner } {
 pub fn contract_version() -> u32 { 26 }
 
 @export("ffi_syncbase_ffi_rustbuffer_alloc")
-pub fn rustbuffer_alloc(size: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer { provide { C } { room(size) } }
+pub fn rustbuffer_alloc(size: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
+    provide { C } {
+        // All of it counts as used, so it is zeroed. Kotlin writes within `len`.
+        let data = C.calloc(std.ffi.CSize.from_u64(std.num.max(size, 1)), std.ffi.CSize.from_u64(1))
+        assert !data.is_null()
+        RustBuffer { capacity: std.num.max(size, 1), len: size, data }
+    }
+}
 
 @export("ffi_syncbase_ffi_rustbuffer_from_bytes")
 pub fn rustbuffer_from_bytes(move bytes: ForeignBytes, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {

@@ -7,7 +7,7 @@ Package {
         Dep { name: "syncbase.yjs", caps: [] }
     ]
     ffi: Ffi {
-        symbols: ["ffi_syncbase_ffi_*", "uniffi_syncbase_ffi_*", "sbffi_*", "syncbase_rt_*", "malloc", "realloc", "free", "memcpy", "@indirect"]
+        symbols: ["ffi_syncbase_ffi_*", "uniffi_syncbase_ffi_*", "sbffi_*", "syncbase_rt_*", "malloc", "calloc", "realloc", "free", "memcpy", "@indirect"]
         common: Link { c_sources: ["state.c"] }
     }
 }

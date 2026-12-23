@@ -69,13 +69,30 @@ impl Lib {
         })
     }
 
+    /// A buffer with `bytes`: made from them as Swift does, or first made and then filled, with
+    /// room to spare, as Kotlin does.
     pub fn buffer(&self, bytes: &[u8]) -> Buffer {
-        type F = unsafe extern "C" fn(ForeignBytes, *mut Status) -> Buffer;
-        let f: F = unsafe { std::mem::transmute(cached!(self, "ffi_syncbase_ffi_rustbuffer_from_bytes")) };
+        static KOTLIN: AtomicBool = AtomicBool::new(false);
         let mut st = Status { code: 0, error: EMPTY };
-        let b = unsafe { f(ForeignBytes { len: bytes.len() as i32, data: bytes.as_ptr() }, &mut st) };
+        let mut b = if KOTLIN.fetch_xor(true, Ordering::Relaxed) {
+            type F = unsafe extern "C" fn(u64, *mut Status) -> Buffer;
+            let f: F = unsafe { std::mem::transmute(cached!(self, "ffi_syncbase_ffi_rustbuffer_alloc")) };
+            let size = bytes.len() as u64 + bytes.len() as u64 % 3;
+            let b = unsafe { f(size, &mut st) };
+            assert!(!b.data.is_null() && b.len == size);
+            let room = unsafe { std::slice::from_raw_parts_mut(b.data, b.len as usize) };
+            room[..bytes.len()].copy_from_slice(bytes);
+            b
+        } else {
+            type F = unsafe extern "C" fn(ForeignBytes, *mut Status) -> Buffer;
+            let f: F = unsafe { std::mem::transmute(cached!(self, "ffi_syncbase_ffi_rustbuffer_from_bytes")) };
+            let b = unsafe { f(ForeignBytes { len: bytes.len() as i32, data: bytes.as_ptr() }, &mut st) };
+            assert_eq!(b.len, bytes.len() as u64);
+            b
+        };
         assert_eq!(st.code, 0);
-        assert!(b.capacity >= b.len && b.len == bytes.len() as u64);
+        assert!(b.capacity >= b.len);
+        b.len = bytes.len() as u64;
         b
     }
 
