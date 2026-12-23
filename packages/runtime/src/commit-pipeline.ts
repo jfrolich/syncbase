@@ -156,6 +156,9 @@ function sourceError(ctx: CommitPipelineContext, op: MutationOp, inner = false):
   if (op.op === "crdtUpdate" && !(op.update instanceof Uint8Array)) return "invalid CRDT update";
   if (op.op === "crdtCheckpoint" && (!(op.checkpoint instanceof Uint8Array) || !Number.isSafeInteger(op.coveredSeq) || op.coveredSeq < 0)) return "invalid CRDT checkpoint";
   const model = ctx.schema.models[op.model];
+  // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
+  if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") &&
+      model?.fields.find(f => f.name === op.field)?.fieldType !== "crdt") return `invalid CRDT field: '${op.model}.${op.field}' is not one`;
   if (isSystemModel(op.model)) return "forbidden: reserved system model";
   if (model?.syncMode === "query-only" && !ctx.allowQueryOnlyWrites) return "forbidden: query-only model";
   if (ctx.authMode === "scope") {

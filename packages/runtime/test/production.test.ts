@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type CrdtFieldController,
   Model,
   SimpleTextCrdtCodec,
+  type SimpleTextDoc,
   buildSchemaDescriptor,
+  crdtField,
   decodeWire,
   field,
   model,
@@ -26,6 +29,7 @@ import {
 class Doc extends Model {
   @field() accessor title = "";
   @field() accessor ownerId = "";
+  @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
 }
 
 const schema = buildSchemaDescriptor([Doc]);

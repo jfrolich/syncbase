@@ -36,7 +36,7 @@ test("ACL stamping covers CRDT writes and each primitive of an atomic batch", as
   const counter = PnCounterCrdtCodec.createDoc();
   const batch = await room.commitBatch(entry("batch", [create, {
     op: "batch", model: "Issue", id, ops: [patch(id, { title: "changed" }, ["forged"]), {
-      op: "crdtUpdate", model: "Issue", field: "votes", id, update: counter.increment("alice", 4), syncGroups: ["forged"],
+      op: "crdtUpdate", model: "Issue", field: "counter", id, update: counter.increment("alice", 4), syncGroups: ["forged"],
     }],
   }]));
   expect(batch.rejected).toBeEmpty();

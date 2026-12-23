@@ -165,6 +165,15 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
                 r#"{"op":"put","model":"__sb_dedup","id":"x","fields":{}}"#,
             ),
             mutation("d4", r#"{"op":"put","model":"Nope","id":"x","fields":{}}"#),
+            // CRDT bytes for a plain field, alone and in a batch.
+            mutation(
+                "d5",
+                r#"{"op":"crdtUpdate","model":"Issue","id":"i1","field":"teamId","update":[1]}"#,
+            ),
+            mutation(
+                "d6",
+                r#"{"op":"batch","model":"Issue","id":"i1","ops":[{"op":"crdtUpdate","model":"Issue","id":"i1","field":"title","update":[1]}]}"#,
+            ),
         ],
     )
     .await;
@@ -176,6 +185,8 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
             "forbidden: user lacks sync group access to target sync groups",
             "forbidden: reserved system model",
             "unknown model: Nope",
+            "invalid CRDT field: 'Issue.teamId' is not one",
+            "invalid CRDT field: 'Issue.title' is not one",
         ]
     );
     assert!(denied.events.is_empty());

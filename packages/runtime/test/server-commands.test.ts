@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { defineCommand, subscriptionHash, type MutationOp, type ServerBatch } from "@syncbase/client";
+import { PnCounterCrdtCodec, defineCommand, subscriptionHash, type MutationOp, type ServerBatch } from "@syncbase/client";
 import {
   EdgeSegmentReader, FollowerWalStore, InMemoryFollowerTransport, MemoryObjectStore, NodeWalBundler,
   PartitionedWorkspaceSequencer, syncGroupPartitionResolver,
@@ -151,6 +151,27 @@ test("beforeWrite cannot assign a group the caller lacks; a server command can",
     beforeWrite: ({ op }) => op.op === "put" ? { ok: true, op: { ...op, syncGroups: groups } } : { ok: true } });
   expect((await seq.commitBatch(entry("hook", [put("a", {}, ["team:a"])], ["team:a"]))).rejected[0]?.reason).toContain("cannot assign sync group 'team:audit'");
   expect((await seq.commitBatch(entry("cmd", [{ op: "command", name: "audit", model: "Issue", id: "a", payload: null }], ["team:a"]))).events[0]?.syncGroups).toEqual(groups);
+});
+
+test("a CRDT write never replaces a plain field, whoever produced it", async () => {
+  const bytes = PnCounterCrdtCodec.createDoc().increment("alice", 4);
+  const write = (field: string): MutationOp => ({ op: "crdtUpdate", model: "Issue", id: "a", field, update: bytes });
+  const checkpoint: MutationOp = { op: "crdtCheckpoint", model: "Issue", id: "a", field: "teamId", checkpoint: bytes, coveredSeq: 0 };
+  const seq = new WorkspaceSequencer({ workspaceId, schema, wasm, sql: bunSqlite(), objectStore: new MemoryObjectStore(),
+    commands: [defineCommand({ name: "shared", model: "Issue", apply: () => [write("teamId")] })],
+    serverCommands: [defineServerCommand({ name: "server", model: "Issue", execute: () => [patch("a", { title: "x" }), write("teamId")] })],
+    beforeWrite: ({ op }) => ({ ok: true, op: op.op === "crdtUpdate" && op.field === "counter" ? { ...op, field: "votes" } : op }) });
+  await seq.commitBatch(entry("create", [put("a", { teamId: "a", votes: 1 }, ["team:a"])]));
+  const run = (name: string): MutationOp => ({ op: "command", name, model: "Issue", id: "a", payload: null });
+  const ops: MutationOp[] = [write("teamId"), checkpoint, write("unknown"), { op: "batch", model: "Issue", id: "a", ops: [patch("a", { title: "x" }), checkpoint] },
+    run("shared"), run("server"), write("counter")];
+  const { events, rejected } = await seq.commitBatch(entry("crdt", ops));
+  expect(events).toEqual([]);
+  expect(rejected.map(r => r.reason)).toEqual(["teamId", "teamId", "unknown", "teamId", "teamId", "teamId", "votes"]
+    .map(f => `invalid CRDT field: 'Issue.${f}' is not one`));
+  expect((await seq.commitTrusted(entry("trusted", [write("teamId"), write("counter")]))).rejected).toHaveLength(1);
+  const fields = (await seq.getAuthoritativeRow("Issue", "a"))!.fields;
+  expect([fields.teamId, fields.votes, fields.counter]).toMatchObject([{ value: "a" }, { value: 1 }, { kind: "crdt" }]);
 });
 
 test("a receipt committed during snapshot upload stays dirty and never enters the domain bus", async () => {

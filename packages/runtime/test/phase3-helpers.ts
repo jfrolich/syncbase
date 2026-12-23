@@ -52,6 +52,7 @@ export const schema: SchemaDescriptor = {
         { name: "title", fieldType: "string", indexed: false, lazy: false },
         { name: "votes", fieldType: "number", indexed: false, lazy: false },
         { name: "teamId", fieldType: "string", indexed: true, lazy: false },
+        { name: "counter", fieldType: "crdt", indexed: false, lazy: false, crdtCodec: "pn_counter" },
       ],
       indexes: [],
       allowedSyncGroupPrefixes: ["team:"],

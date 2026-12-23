@@ -825,7 +825,7 @@ const text = message.body.doc.getText("body");
 for await (const token of llm.stream(prompt)) text.insert(text.length, token);
 ```
 
-Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, relayed peer-to-peer through the fan-out DO with no sequencer round trip, and later sequenced and compacted into checkpoints.
+Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, relayed peer-to-peer through the fan-out DO with no sequencer round trip, and later sequenced and compacted into checkpoints. The server rejects a CRDT update or checkpoint for a field the schema does not declare with `@crdtField` (`invalid CRDT field`), also when a batch, a command or `beforeWrite` produced it.
 
 **Built-in codecs** (also understood by the Rust compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible via `yrs`), `FractionalOrderCrdtCodec` (ordering a small set, see [Ordering lists](#ordering-lists)), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.
 
