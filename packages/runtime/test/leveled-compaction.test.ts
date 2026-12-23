@@ -1315,6 +1315,10 @@ describe("RFC 0002 hardening: per-segment streaming migration", () => {
     );
     expect(store.keys().sort()).toEqual(before);
     expect(await (await store.get(`${PREFIX}/manifest.json`))!.text()).toBe(root);
+    // The key it gets is a copy: changing that renames nothing.
+    const inPlace = defineMigration({ fromVersion: 1, toVersion: 2, up: (row, key) => { key.id = "bad"; return row; } });
+    await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [inPlace] });
+    expect((await bootstrapTitles(store)).map(([id]) => id)).toEqual([rid("i1")]);
   });
 
   test("a failed migration deletes everything it uploaded", async () => {

@@ -237,7 +237,8 @@ export class MigrationRegistry {
             out.push(item);
             continue;
           }
-          const res = up(item.row, item.key);
+          // A copy: only a key it returns, which is checked below, gives the row another one.
+          const res = up(item.row, { ...item.key });
           if (res === null) continue;
           const rekeyed = "key" in res && "row" in res;
           const next = rekeyed ? { key: res.key, row: res.row } : { key: item.key, row: res };
