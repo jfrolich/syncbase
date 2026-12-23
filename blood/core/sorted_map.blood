@@ -1,0 +1,191 @@
+/// A map in key order for keys that users choose. It hashes nothing, so no keys can be
+/// crafted that make it slow, and it needs no random seed, which a Wasm module could only get
+/// from its host. Unlike `std.BTreeMap` it lends its values to be changed, and its places can
+/// be kept in a struct and move both ways.
+namespace syncbase.core
+
+/// Entries of a full chunk.
+const CHUNK_ENTRIES: u64 = 64
+
+priv struct SortedChunk<K, V> { keys: Vec<K>, values: Vec<V> }
+@inline(always)
+priv fn SortedChunk.key<K, V>(c: SortedChunk<K, V>, at: u64) -> view K { c.keys[at] }
+@inline(always)
+priv fn SortedChunk.value<K, V>(c: SortedChunk<K, V>, at: u64) -> view V { c.values[at] }
+
+/// Chunks of entries in key order, none of them empty.
+pub struct SortedMap<K, V> {
+    /// For each chunk a key that is at most its first one, and above all of the chunk before.
+    priv lows: Vec<K>
+    priv chunks: Vec<SortedChunk<K, V>>
+    priv count: u64
+}
+
+/// An entry, or the end. Good until the map gains or loses an entry.
+@derive(Copy, Eq, Ord)
+pub struct Place { priv chunk: u64, priv at: u64 }
+
+pub fn SortedMap.new<K, V>() -> SortedMap<K, V> { SortedMap { lows: [], chunks: [], count: 0 } }
+
+@inline(always)
+pub fn SortedMap.len<K, V>(m: SortedMap<K, V>) -> u64 { m.count }
+@inline(always)
+pub fn SortedMap.is_empty<K, V>(m: SortedMap<K, V>) -> bool { m.count == 0 }
+
+@inline(always)
+priv fn SortedMap.place<K, V>(m: SortedMap<K, V>, chunk: u64, at: u64) -> Place {
+    if chunk < m.chunks.len() && at == m.chunks[chunk].keys.len() { Place { chunk: chunk + 1, at: 0 } } else { Place { chunk, at } }
+}
+
+/// The first entry at or above `k`.
+@inline
+pub fn SortedMap.seek<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Place {
+    let n = m.lows.view_of().partition_point { x => x.cmp(k) != .Greater }
+    if n == 0 { return Place { chunk: 0, at: 0 } }
+    m.place(n - 1, m.chunks[n - 1].keys.view_of().partition_point { x => x.cmp(k) == .Less })
+}
+
+@inline(always)
+pub fn SortedMap.first<K, V>(m: SortedMap<K, V>) -> Place { Place { chunk: 0, at: 0 } }
+@inline(always)
+pub fn SortedMap.end<K, V>(m: SortedMap<K, V>) -> Place { Place { chunk: m.chunks.len(), at: 0 } }
+@inline(always)
+pub fn SortedMap.at_end<K, V>(m: SortedMap<K, V>, p: Place) -> bool { p.chunk >= m.chunks.len() }
+
+@inline(always)
+pub fn SortedMap.next<K, V>(m: SortedMap<K, V>, p: Place) -> Place { m.place(p.chunk, p.at + 1) }
+
+/// The entry before `p`, or `p` itself at the first.
+@inline(always)
+pub fn SortedMap.prev<K, V>(m: SortedMap<K, V>, p: Place) -> Place {
+    if p.at > 0 { return Place { chunk: p.chunk, at: p.at - 1 } }
+    if p.chunk == 0 { p } else { Place { chunk: p.chunk - 1, at: m.chunks[p.chunk - 1].keys.len() - 1 } }
+}
+
+@inline(always)
+pub fn SortedMap.key<K, V>(m: SortedMap<K, V>, p: Place) -> view K { m.chunks[p.chunk].key(p.at) }
+@inline(always)
+pub fn SortedMap.value<K, V>(m: SortedMap<K, V>, p: Place) -> view V { m.chunks[p.chunk].value(p.at) }
+
+/// The first entry above `k`.
+pub fn SortedMap.after<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Place {
+    let p = m.seek(k)
+    if m.is_at(p, k) { m.next(p) } else { p }
+}
+
+/// Whether the entry at `p` is that of `k`.
+@inline(always)
+pub fn SortedMap.is_at<K: std.Ord, V>(m: SortedMap<K, V>, p: Place, k: K) -> bool { p.chunk < m.chunks.len() && m.chunks[p.chunk].keys[p.at].cmp(k) == .Equal }
+
+/// The entry of `k`.
+@inline
+pub fn SortedMap.find<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Option<Place> {
+    let p = m.seek(k)
+    if m.is_at(p, k) { .Some(p) } else { .None }
+}
+
+pub fn SortedMap.contains<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> bool { m.find(k).is_some() }
+
+pub fn SortedMap.get_view<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Option<view V> {
+    let p = m.find(k)?
+    m.chunks[p.chunk].values.get_view(p.at)
+}
+
+/// Put `v` in the place of the value at `p`, and answer that.
+pub fn SortedMap.replace_at<K, V: std.Storable>(mut m: SortedMap<K, V>, p: Place, move v: V) -> V { std.mem.replace(mut m.chunks[p.chunk].values[p.at], move v) }
+
+/// Add an entry whose key is not there yet, at the place `seek` answers for it.
+pub fn SortedMap.insert_at<K: std.Ord + std.Clone, V>(mut m: SortedMap<K, V>, p: Place, move k: K, move v: V) {
+    m.count += 1
+    let (c, at) = (p.chunk, p.at)
+    // Between two chunks the entry goes to the first, unless it is in the range of the second.
+    if at == 0 && c > 0 && (c == m.chunks.len() || m.lows[c].cmp(k) == .Greater) {
+        c -= 1
+        at = m.chunks[c].keys.len()
+    }
+    if c == m.chunks.len() || (at == CHUNK_ENTRIES && c + 1 == m.chunks.len()) {
+        // Keys that come in order fill their chunks.
+        m.lows.push(k.clone())
+        m.chunks.push(SortedChunk { keys: [move k], values: [move v] })
+        return
+    }
+    if at == 0 && c == 0 && m.lows[0].cmp(k) == .Greater { m.lows[0] = k.clone() }
+    if m.chunks[c].keys.len() == CHUNK_ENTRIES {
+        let half = CHUNK_ENTRIES / 2
+        let next = SortedChunk { keys: split_off(mut m.chunks[c].keys, half), values: split_off(mut m.chunks[c].values, half) }
+        put_at(mut m.lows, c + 1, next.keys[0].clone())
+        put_at(mut m.chunks, c + 1, move next)
+        if at > half {
+            c += 1
+            at -= half
+        }
+    }
+    put_at(mut m.chunks[c].keys, at, move k)
+    put_at(mut m.chunks[c].values, at, move v)
+}
+
+/// Set the value of `k`, and answer the one it had.
+pub fn SortedMap.insert<K: std.Ord + std.Clone, V: std.Storable>(mut m: SortedMap<K, V>, move k: K, move v: V) -> Option<V> {
+    let p = m.seek(k)
+    if m.is_at(p, k) { return .Some(m.replace_at(p, move v)) }
+    m.insert_at(p, move k, move v)
+    .None
+}
+
+/// Take the entry at `p` out.
+pub fn SortedMap.remove_at<K, V>(mut m: SortedMap<K, V>, p: Place) -> Option<(K, V)> {
+    if m.at_end(p) { return .None }
+    let c = p.chunk
+    let k = m.chunks[c].keys.try_remove(p.at)?
+    let v = m.chunks[c].values.try_remove(p.at)?
+    m.count -= 1
+    let left = m.chunks[c].keys.len()
+    // Join small neighbors, so that the chunks stay few.
+    if left == 0 { m.drop_chunk(c) } else if c > 0 && left + m.chunks[c - 1].keys.len() <= CHUNK_ENTRIES / 2 { m.join(c) } else if c + 1 < m.chunks.len() && left + m.chunks[c + 1].keys.len() <= CHUNK_ENTRIES / 2 { m.join(c + 1) }
+    .Some((move k, move v))
+}
+
+pub fn SortedMap.remove<K: std.Ord, V>(mut m: SortedMap<K, V>, k: K) -> Option<V> {
+    let p = m.find(k)?
+    let (_, v) = m.remove_at(p)?
+    .Some(move v)
+}
+
+/// Take the last entry out: the cheapest one to take.
+pub fn SortedMap.pop_last<K, V>(mut m: SortedMap<K, V>) -> Option<(K, V)> {
+    if m.count == 0 { return .None }
+    let c = m.chunks.len() - 1
+    let k = m.chunks[c].keys.try_pop()?
+    let v = m.chunks[c].values.try_pop()?
+    m.count -= 1
+    if m.chunks[c].keys.is_empty() { m.drop_chunk(c) }
+    .Some((move k, move v))
+}
+
+pub fn SortedMap.clear<K, V>(mut m: SortedMap<K, V>) {
+    m.lows.clear()
+    m.chunks.clear()
+    m.count = 0
+}
+
+priv fn SortedMap.drop_chunk<K, V>(mut m: SortedMap<K, V>, c: u64) {
+    let _ = m.lows.try_remove(c)
+    let _ = m.chunks.try_remove(c)
+}
+
+/// Move chunk `c` to the end of the one before.
+priv fn SortedMap.join<K, V>(mut m: SortedMap<K, V>, c: u64) {
+    let _ = m.lows.try_remove(c)
+    let .Some(SortedChunk { keys, values }) = m.chunks.try_remove(c) else { return }
+    m.chunks[c - 1].keys.append_move(move keys)
+    m.chunks[c - 1].values.append_move(move values)
+}
+
+priv fn put_at<T>(mut xs: Vec<T>, i: u64, move x: T) { assert (try xs.insert(i, move x)).is_ok() }
+
+priv fn split_off<T>(mut xs: Vec<T>, at: u64) -> Vec<T> {
+    let out = Vec.with_capacity<T>(CHUNK_ENTRIES)
+    while xs.len() > at { if xs.try_pop() is .Some(x) { out.push(move x) } }
+    out.reverse()
+    out
+}

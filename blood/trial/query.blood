@@ -1,0 +1,189 @@
+/// Layers of rows in memory, views over a store and queries of them, for
+/// `compare/query.ts`. Mirrored by `compare/rust/src/query.rs`.
+namespace syncbase.trial
+
+@export("sb_query")
+pub fn sb_query(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    let r = syncbase.core.Input.new(data)
+    let w = std.bytes.Bytes.new()
+    try { query_op(op, mut r, mut w)? } catch {
+        syncbase.core.StoreError.Invalid => return -3
+        syncbase.core.StoreError.Transform => return -4
+        syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => return -1
+    }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
+    w.len().to_i64()
+}
+
+priv fn query_op(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error, syncbase.core.StoreError } {
+    match op {
+        0 => layers(mut r, mut w)?
+        _ => fail syncbase.core.StoreError.Invalid
+    }
+}
+
+priv fn read_key_bound(mut r: syncbase.core.Input) -> std.Bound<str> fails { syncbase.core.Error } {
+    match r.byte()? { 0 => .Unbounded, 1 => .Included(r.text()?), _ => .Excluded(r.text()?) }
+}
+
+priv fn put_ids(mut w: std.bytes.Bytes, m: syncbase.core.ModelPostings, set: syncbase.core.DocSet) {
+    let ids: Vec<str> = []
+    let at = set.seek(0)
+    while set.next(mut at) is .Some(slot) { ids.push(m.id(slot).to_owned()) }
+    ids.sort()
+    w.push_u32_le(ids.len().to_u32())
+    for id in ids { put_str(mut w, id) }
+}
+
+/// Random writes to a few layers, and what each read of them answers.
+priv fn layers(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let schemas: Vec<syncbase.core.SchemaDescriptor> = [read_schema(mut r)?]
+    schemas.push(read_schema(mut r)?)
+    let (names, fields) = (read_texts(mut r)?, read_texts(mut r)?)
+    let ls: Vec<syncbase.core.MemLayer> = [syncbase.core.MemLayer.new() for _ in 0..3]
+    let now: Vec<u64> = [0, 0, 0] // the schema of each layer
+    let masks = syncbase.core.TailMasks.new()
+    let n = r.word()?
+    for _ in 0..n {
+        let (code, i) = (r.byte()?, r.byte()?.to_u64())
+        let version = ls[i].version()
+        match code {
+            0 => {
+                let key = r.key()?
+                ls[i].upsert(key, r.row()?, schemas[now[i]])?
+            }
+            1 => {
+                let key = r.key()?
+                let more = r.row()?
+                let old = ls[i].row(key)?
+                let row = old.clone() ?? syncbase.core.RowState.absent()
+                row.merge_from(more)?
+                ls[i].put(key, old, row, schemas[now[i]])?
+            }
+            2 => { if ls[i].remove(r.key()?, schemas[now[i]])? is .Some(row) { row.encode(mut w) } }
+            3 => { if ls[i].remove_deferred(r.key()?) is .Some(row) { w.push_bytes(row.bytes) } }
+            4 => w.push_byte(if ls[i].reclaim_removed(schemas[now[i]], r.long()?)? { 1 } else { 0 })
+            5 => ls[i].set_rows_only(r.flag()?, schemas[now[i]])?
+            6 => {
+                now[i] = 1 - now[i]
+                ls[i].reindex(schemas[now[i]])?
+            }
+            7 => ls[i].clear()
+            8 => {
+                let garbage = std.mem.replace(mut ls[i], syncbase.core.MemLayer.new()).into_garbage()
+                let step = r.long()?
+                while !garbage.release(step) {}
+                w.push_byte(if garbage.is_empty() { 1 } else { 0 })
+            }
+            9 => {
+                let model = r.text()?
+                let (start, end) = (read_opt_text(mut r)?, read_opt_text(mut r)?)
+                if ls[i].model(model) is .Some(m) {
+                    let range = m.rows(start, end)
+                    while !range.is_empty() {
+                        put_str(mut w, m.id_at(range.p))
+                        w.push_bytes(m.row(m.slot_at(range.p)).bytes)
+                        range.p = m.next(range.p)
+                    }
+                }
+            }
+            10 => {
+                let (model, index) = (r.text()?, r.text()?)
+                let (lo, hi) = (read_key_bound(mut r)?, read_key_bound(mut r)?)
+                if !ls[i].rows_only() && ls[i].model(model) is .Some(m) && m.index(index) is .Some(x) {
+                    let (p, end) = m.key_range(x, lo, hi)
+                    while p < end {
+                        put_str(mut w, m.keys(x).key(p))
+                        put_ids(mut w, m, m.keys(x).value(p))
+                        p = m.keys(x).next(p)
+                    }
+                }
+            }
+            11 => {
+                let (model, id, add) = (r.text()?, r.long()?, r.flag()?)
+                let row = r.row()?
+                masks.apply(model, id, syncbase.core.full_text_lens(schemas[0], model, row)?, add)
+            }
+            12 => {
+                let key = r.key()?
+                let stack = syncbase.core.MemStack.new(.Some(ls[1]), ls[0])
+                if stack.row(key)? is .Some(row) { row.encode(mut w) }
+                w.push_byte(if stack.contains_key(key) { 1 } else { 0 })
+                w.push_u64_le(stack.len())
+            }
+            _ => dump_layer(ls[i], names, fields, mut w)
+        }
+        w.push_byte(if ls[i].version() != version { 1 } else { 0 })
+        w.push_u64_le(ls[i].len())
+        w.push_u64_le(ls[i].removed_pending())
+    }
+    for l in ls { dump_layer(l, names, fields, mut w) }
+    let p = masks.ids.first()
+    while !masks.ids.at_end(p) {
+        put_str(mut w, masks.ids.key(p))
+        masks.ids.value(p).encode(mut w)
+        p = masks.ids.next(p)
+    }
+    let p = masks.stats.first()
+    while !masks.stats.at_end(p) {
+        put_str(mut w, masks.stats.key(p))
+        let fields = masks.stats.value(p)
+        let q = fields.first()
+        while !fields.at_end(q) {
+            put_str(mut w, fields.key(q))
+            put_field_stats(mut w, fields.value(q))
+            q = fields.next(q)
+        }
+        p = masks.stats.next(p)
+    }
+}
+
+priv fn put_field_stats(mut w: std.bytes.Bytes, s: syncbase.core.FieldStats) {
+    w.push_u64_le(s.docs)
+    w.push_u64_le(s.tokens)
+}
+
+/// All a layer holds, in an order that does not depend on slots.
+priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>, mut w: std.bytes.Bytes) {
+    let p = l.first()
+    while !l.at_end(p) {
+        l.key_at(p).encode(mut w)
+        w.push_bytes(l.row_at(p).bytes)
+        p = l.next(p)
+    }
+    if l.rows_only() { return }
+    for i in 0..l.models() {
+        let m = l.model_at(i)
+        put_str(mut w, m.name)
+        put_ids(mut w, m, m.live)
+        put_ids(mut w, m, m.dead)
+        for name in names {
+            let .Some(x) = m.index(name) else { continue }
+            put_str(mut w, name)
+            let keys = m.keys(x)
+            let p = keys.first()
+            while !keys.at_end(p) {
+                put_str(mut w, keys.key(p))
+                put_ids(mut w, m, keys.value(p))
+                p = keys.next(p)
+            }
+        }
+        for field in fields {
+            put_field_stats(mut w, m.field_stats(field) ?? syncbase.core.FieldStats {})
+            let r = m.rows()
+            while !r.is_empty() {
+                if m.text(field, m.slot_at(r.p)) is .Some(doc) {
+                    put_str(mut w, m.id_at(r.p))
+                    w.push_u32_le(doc.len)
+                    for t in doc.tokens {
+                        put_str(mut w, t.0)
+                        w.push_u32_le(doc.tf(t.0))
+                    }
+                }
+                r.p = m.next(r.p)
+            }
+        }
+    }
+}
+
+priv fn read_opt_text(mut r: syncbase.core.Input) -> Option<str> fails { syncbase.core.Error } { if r.flag()? { .Some(r.text()?) } else { .None } }

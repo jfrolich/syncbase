@@ -1,0 +1,47 @@
+/// Queries over a view: what the engine's writes keep for them, and running them.
+namespace syncbase.core
+
+/// The flushed versions that rows in memory supersede: their documents and what those count
+/// in the statistics of the index, by model.
+pub struct TailMasks {
+    ids: SortedMap<str, DocSet64> = SortedMap.new<str, DocSet64>()
+    stats: SortedMap<str, SortedMap<str, FieldStats>> = SortedMap.new<str, SortedMap<str, FieldStats>>()
+}
+
+pub fn TailMasks.new() -> TailMasks { TailMasks {} }
+
+pub fn TailMasks.clear(mut t: TailMasks) {
+    t.ids.clear()
+    t.stats.clear()
+}
+
+/// Add or take away the flushed document `id`, whose full-text fields have `lens` tokens.
+pub fn TailMasks.apply(mut t: TailMasks, model: str, id: u64, lens: Vec<(str, u32)>, add: bool) {
+    let set = t.ids.remove(model) ?? DocSet64 {}
+    let changed = if add { set.insert(id) } else { set.remove(id) }
+    if !set.is_empty() { let _ = t.ids.insert(model.clone(), set) }
+    if !changed || lens.is_empty() { return }
+    let fields = t.stats.remove(model) ?? SortedMap.new<str, FieldStats>()
+    for f in lens {
+        let s = fields.remove(f.0) ?? FieldStats {}
+        let len = f.1.to_u64()
+        s = if add { FieldStats { docs: s.docs + 1, tokens: s.tokens + len } } else { FieldStats { docs: s.docs.saturating_sub(1), tokens: s.tokens.saturating_sub(len) } }
+        if (s != FieldStats {}) { let _ = fields.insert(f.0.clone(), s) }
+    }
+    if !fields.is_empty() { let _ = t.stats.insert(model.clone(), fields) }
+}
+
+/// The number of tokens in each full-text field of a row that has one, ascending by field.
+pub fn full_text_lens(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, u32)> fails { Error } {
+    let out: Vec<(str, u32)> = []
+    if row.is_deleted() { return out }
+    let .Some(m) = schema.get_model(model) else { return out }
+    for f in m.fields {
+        if !f.full_text || out.any({ x => x.0 == f.name }) { continue }
+        let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
+        let len = full_text_len(text)
+        if len > 0 { out.push((f.name.clone(), len)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}

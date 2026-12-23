@@ -20,11 +20,11 @@ use syncbase_core::{
 use crate::index::{put_doc, put_key, put_postings, transformer};
 use crate::store::{json, JsObjects as S};
 
-fn texts(r: &mut BinReader<'_>) -> Result<Vec<String>> {
+pub fn texts(r: &mut BinReader<'_>) -> Result<Vec<String>> {
     (0..r.read_u32()?).map(|_| r.read_str()).collect()
 }
 
-fn opt<T>(r: &mut BinReader<'_>, f: impl FnOnce(&mut BinReader<'_>) -> Result<T>) -> Result<Option<T>> {
+pub fn opt<T>(r: &mut BinReader<'_>, f: impl FnOnce(&mut BinReader<'_>) -> Result<T>) -> Result<Option<T>> {
     if r.read_bool()? { f(r).map(Some) } else { Ok(None) }
 }
 
@@ -32,7 +32,7 @@ fn put_json<T: Serialize>(w: &mut BinWriter, x: &T) {
     w.write_bytes(&serde_json::to_vec(x).unwrap());
 }
 
-pub(crate) fn read_schema(r: &mut BinReader<'_>) -> Result<SchemaDescriptor> {
+pub fn read_schema(r: &mut BinReader<'_>) -> Result<SchemaDescriptor> {
     let mut s = SchemaDescriptor::new();
     for _ in 0..r.read_u32()? {
         let name = r.read_str()?;
@@ -513,8 +513,11 @@ fn write_in_steps(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     for _ in 0..times {
         for (k, row, _) in s.rows()? { put_doc(w, changes.apply(&k, None, &row)) }
     }
-    w.write_u64(changes.posting_lists() as u64);
+    let lists = changes.posting_lists();
+    w.write_u64(lists as u64);
     let Some(mut out) = changes.file_writer("steps") else { return Ok(()) };
+    // Rust first sorts its lists, 512 in a step. Blood keeps them sorted.
+    for _ in 0..lists.div_ceil(512) { out.add_lists_while(|_| false)?; }
     loop {
         let mut spent = 0;
         let done = out.add_lists_while(|pace| match pace {
