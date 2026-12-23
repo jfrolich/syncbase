@@ -45,6 +45,7 @@ priv fn run(op: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
         7 => merge_files(mut r, mut w)?
         8 => dump_lists(mut r, mut w)?
         9 => merge_in_steps(mut r, mut w)?
+        10 => cache_program(mut r, mut w)?
         _ => fail syncbase.core.StoreError.Invalid
     }
 }
@@ -626,6 +627,51 @@ priv fn pick_files(mut r: syncbase.core.Input, files: Vec<syncbase.core.MergeFil
     let out: Vec<syncbase.core.MergeFile> = []
     for _ in 0..n { out.push(files[r.word()?.to_u64()].clone()) }
     out
+}
+
+priv fn put_role(mut w: std.bytes.Bytes, s: syncbase.core.CacheRoleStats) { for n in [s.hits, s.misses, s.inserts] { w.push_u64_le(n) } }
+
+/// Runs instructions over a block cache of empty blocks that claim a size. A read that is
+/// served also checks that it got the block stored last.
+priv fn cache_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let c = syncbase.core.BlockCache.new(r.long()?)
+    for _ in 0..4 { let _ = c.add_segment(32) }
+    let sizes: Vec<u64> = Vec.filled(4 * 32, 0)
+    let n = r.word()?
+    for _ in 0..n {
+        let code = r.byte()?
+        let (segment, index) = (r.byte()?.to_u64(), r.byte()?.to_u64())
+        let role: syncbase.core.CacheRole = match r.byte()? { 0 => .Main, 1 => .Reader, 2 => .Compactor, _ => .Gc }
+        let size = r.long()?
+        match code {
+            0 | 1 => {
+                let slot = c.get(role, segment, index)
+                w.push_byte(if slot.is_some() { 1 } else { 0 })
+                if slot is .Some(at) { if c.slots[at].block.weight != sizes[segment * 32 + index] { fail .Corrupt } } else if code == 1 {
+                    let at = c.insert(role, segment, index, syncbase.core.Block { weight: size })
+                    // The caller can read what it brought, even if it was not admitted.
+                    if c.slots[at].block.weight != size || c.find(segment, index) != .Some(at) { fail .Corrupt }
+                    if role.is_foreground() && size <= c.budget { sizes[segment * 32 + index] = size }
+                }
+            }
+            2 => {
+                let _ = c.insert(role, segment, index, syncbase.core.Block { weight: size })
+                if role.is_foreground() && size <= c.budget { sizes[segment * 32 + index] = size }
+            }
+            3 => {
+                let calls: u32 = 1
+                while !c.forget_segment(segment, size + 1) { calls += 1 }
+                w.push_u32_le(calls)
+            }
+            4 => c.set_budget(size)
+            5 => c.clear()
+            _ => c.drop_spare()
+        }
+        w.push_u64_le(c.bytes)
+        w.push_u64_le(c.len)
+    }
+    for s in [c.stats.main, c.stats.reader, c.stats.compactor, c.stats.gc] { put_role(mut w, s) }
+    w.push_u64_le(c.stats.evictions)
 }
 
 /// Decoded inputs, so that a timed run does only the work it names.

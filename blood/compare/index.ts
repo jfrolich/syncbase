@@ -446,7 +446,19 @@ function runPolicy(r: Rng) {
   count("compaction picks", steps);
 }
 
-const parts = { segments, documentSets, indexFiles, merges, runPolicy };
+function blockCache(r: Rng) {
+  const n = 20 + r.int(300), w = new W().u64(r.pick([0, 100, 400, 1000, 5000])).u32(n), spread = r.pick([4, 12, 32]);
+  for (let i = 0; i < n; i++) {
+    const code = r.next() < 0.03 ? 3 + r.int(4) : r.pick([0, 0, 1, 1, 1, 2]);
+    w.u8(code).u8(r.int(4)).u8(r.int(spread)).u8(r.pick([0, 0, 0, 1, 2, 3])).u64(code === 3 ? r.pick([0, 2, 100]) : code === 4 ? r.pick([0, 90, 300, 2000]) : r.pick([1, 40, 40, 41, 100, 401]));
+  }
+  const x = ask("block cache", 10, w.done());
+  if (typeof x === "number") throw new Error(`seed ${seed}: bad cache program`);
+  const d = new DataView(x.buffer, x.byteOffset), at = (i: number) => Number(d.getBigUint64(x.length - 104 + i * 8, true));
+  count("cache hits", at(0) + at(3) + at(6) + at(9)); count("cache misses", at(1) + at(4) + at(7) + at(10)); count("cache evictions", at(12));
+}
+
+const parts = { segments, documentSets, indexFiles, merges, runPolicy, blockCache };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
 for (seed = first; seed < first + seeds; seed++) {

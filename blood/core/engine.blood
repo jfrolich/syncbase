@@ -1,20 +1,19 @@
 namespace syncbase.core
 
-priv struct Cached { segment: u64, index: u64, block: Block }
-
 pub struct Engine {
     priv mem: Vec<Packed> = []
     priv index: std.BTreeMap<RowKey, u64> = std.BTreeMap.new<RowKey, u64>()
     priv segments: Vec<Segment> = []
-    priv cache: Vec<Cached> = []
-    priv used: u64 = 0
-    priv hand: u64 = 0
+    /// Numbers segments as `segments` does.
+    cache: BlockCache
 }
 
-pub fn Engine.new() -> Engine { Engine {} }
+pub fn Engine.new() -> Engine { Engine { cache: BlockCache.new() } }
 
 pub fn Engine.add_segment(mut e: Engine, bytes: [u8], id: str = "", transformer: Transformer = Transformer {}) needs { BlockHost } fails { Error, StoreError } {
-    e.segments.push(Segment.read(bytes, id, transformer)?)
+    let s = Segment.read(bytes, id, transformer)?
+    let _ = e.cache.add_segment(s.footer.blocks.len())
+    e.segments.push(s)
 }
 
 pub fn Engine.put_row(mut e: Engine, bytes: [u8]) fails { Error } {
@@ -32,38 +31,17 @@ pub fn Engine.put_row(mut e: Engine, bytes: [u8]) fails { Error } {
     }
 }
 
-priv const CACHE_BYTES: u64 = 33_554_432
-
-// Entry.slot is a table index, never a pointer. A cursor saves the immutable
-// (segment, index) pair and resolves it again after any possible eviction.
-priv fn Engine.resolve(mut e: Engine, segment: u64, index: u64) -> u64 needs { BlockHost } fails { Error, StoreError } {
-    let slot = e.segments[segment].footer.blocks[index].slot
-    if slot != std.u64.MAX { return slot }
-    let block = e.segments[segment].load(index)?
-    while e.used + block.weight > CACHE_BYTES && !e.cache.is_empty() {
-        let at = e.hand % e.cache.len()
-        let old = e.cache.swap_remove(at) catch { NotFound { .. } => fail .Corrupt }
-        e.used -= old.block.weight
-        e.segments[old.segment].footer.blocks[old.index].slot = std.u64.MAX
-        if at < e.cache.len() {
-            e.segments[e.cache[at].segment].footer.blocks[e.cache[at].index].slot = at
-        }
-        e.hand = at + 1
-    }
-    let next = e.cache.len()
-    e.used += block.weight
-    e.cache.push(Cached { segment, index, block })
-    e.segments[segment].footer.blocks[index].slot = next
-    next
+/// The cache slot of a block that a read comes to.
+priv fn Engine.read(mut e: Engine, segment: u64, index: u64) -> u64 needs { BlockHost } fails { Error, StoreError } {
+    if e.cache.get(.Main, segment, index) is .Some(slot) { return slot }
+    e.cache.insert(.Main, segment, index, e.segments[segment].load(index)?)
 }
 
-// A single oversize block may serve as scratch during one operation only.
-priv fn Engine.release_scratch(mut e: Engine) {
-    if e.used > CACHE_BYTES {
-        e.segments[e.cache[0].segment].footer.blocks[e.cache[0].index].slot = std.u64.MAX
-        e.cache.clear()
-        e.used = 0
-    }
+/// The slot of a block that this read came to before, and that may be evicted since.
+@inline(always)
+priv fn Engine.resolve(mut e: Engine, segment: u64, index: u64) -> u64 needs { BlockHost } fails { Error, StoreError } {
+    if e.cache.find(segment, index) is .Some(slot) { return slot }
+    e.read(segment, index)?
 }
 
 @derive(Copy)
@@ -84,16 +62,16 @@ priv fn Engine.emit(mut e: Engine, hits: Vec<Location>, key: RowKey, framed: boo
     if first.segment == e.segments.len() { return emit_row(e.mem[first.pos], key, framed, mut w) }
     let slot = e.resolve(first.segment, first.index)?
     if hits.len() == 1 {
-        return emit_row(e.cache[slot].block.rows[first.pos].row, key, framed, mut w)
+        return emit_row(e.cache.slots[slot].block.rows[first.pos].row, key, framed, mut w)
     }
-    let row = e.cache[slot].block.rows[first.pos].row.decode()?
+    let row = e.cache.slots[slot].block.rows[first.pos].row.decode()?
     for i in 1..hits.len() {
         let loc = hits[i]
         if loc.segment == e.segments.len() {
             row.merge_from(e.mem[loc.pos].decode()?)?
         } else {
             let other = e.resolve(loc.segment, loc.index)?
-            row.merge_from(e.cache[other].block.rows[loc.pos].row.decode()?)?
+            row.merge_from(e.cache.slots[other].block.rows[loc.pos].row.decode()?)?
         }
     }
     if !row.visible() { return false }
@@ -108,13 +86,13 @@ priv fn deliver(bytes: [u8], mut out: [u8]) -> i64 {
 }
 
 pub fn Engine.get(mut e: Engine, model: [u8], id: [u8], mut out: [u8]) -> i64 needs { BlockHost } fails { Error, StoreError } {
-    defer Engine.release_scratch(mut e)
+    defer e.cache.drop_spare()
     let key = RowKey { model: utf8(model)?, id: utf8(id)? }
     let hits: Vec<Location> = []
     for segment in 0..e.segments.len() {
         let .Some(index) = e.segments[segment].footer.block_for(key) else { continue }
-        let slot = e.resolve(segment, index)?
-        let block = e.cache[slot].block
+        let slot = e.read(segment, index)?
+        let block = e.cache.slots[slot].block
         let pos = block.lower(key)?
         if pos < block.rows.len() && block.compare(pos, key)? == .Equal { hits.push(Location { segment, index, pos }) }
     }
@@ -168,8 +146,8 @@ priv fn Engine.fill(mut e: Engine, mut c: Cursor, start: RowKey) needs { BlockHo
     }
     while c.loc.index < e.segments[s].footer.blocks.len() {
         if e.segments[s].footer.blocks[c.loc.index].first.model > start.model { break }
-        let slot = e.resolve(s, c.loc.index)?
-        c.peek(e.cache[slot].block, start)?
+        let slot = if c.loc.pos == 0 { e.read(s, c.loc.index)? } else { e.resolve(s, c.loc.index)? }
+        c.peek(e.cache.slots[slot].block, start)?
         if c.ready || c.done { return }
         c.loc.index += 1
         c.loc.pos = 0
@@ -178,7 +156,7 @@ priv fn Engine.fill(mut e: Engine, mut c: Cursor, start: RowKey) needs { BlockHo
 }
 
 pub fn Engine.scan(mut e: Engine, model: [u8], after: [u8], limit: u32, mut out: [u8]) -> i64 needs { BlockHost } fails { Error, StoreError } {
-    defer Engine.release_scratch(mut e)
+    defer e.cache.drop_spare()
     let start = RowKey { model: utf8(model)?, id: utf8(after)? }
     let cursors: Vec<Cursor> = []
     for segment in 0..e.segments.len() {

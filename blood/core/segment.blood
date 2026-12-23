@@ -12,7 +12,6 @@ pub struct Entry {
     crc: u32
     rows: u32
     compressed: bool
-    slot: u64 = std.u64.MAX
 }
 
 pub const TRAILER_BYTES: u64 = 32

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::{
-    BlockContext, BlockTransformer, BlockTransformerRef, Error, FooterCache, FooterLoc, MemoryObjectStore, ObjectStore,
+    BlockCache, BlockContext, BlockTransformer, BlockTransformerRef, CacheRole, Error, FooterCache, FooterLoc, MemoryObjectStore, ObjectStore,
     Result, RowKey, RowState, SegmentBuilder, SegmentFooter, SegmentReader,
 };
 use syncbase_core::index::{
@@ -90,6 +90,7 @@ fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         7 => merge_files(r, w),
         8 => dump_lists(r, w),
         9 => merge_in_steps(r, w),
+        10 => cache_program(r, w),
         _ => Err(Error::Validation("op".into())),
     }
 }
@@ -692,6 +693,49 @@ fn merge_in_steps(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     }
     put_outputs(w, &out)?;
     w.write_raw(log.as_slice());
+    Ok(())
+}
+
+fn cache_program(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
+    let c = BlockCache::new(r.read_u64()? as usize);
+    // Names of the four segments; one that was forgotten gets no blocks again.
+    let names: Vec<Arc<str>> = (0..4).map(|i| Arc::from(format!("seg-{i}"))).collect();
+    let mut forgotten = [false; 4];
+    for _ in 0..r.read_u32()? {
+        let code = r.read_u8()?;
+        let (s, index) = (r.read_u8()? as usize, r.read_u8()?.into());
+        let role = CacheRole::ALL[r.read_u8()? as usize];
+        let size = r.read_u64()? as usize;
+        let segment = &names[s];
+        match code {
+            0 | 1 => {
+                let hit = c.get(role, segment, index).is_some();
+                w.write_bool(hit);
+                if !hit && code == 1 && !forgotten[s] {
+                    c.insert(role, segment, index, Arc::default(), size);
+                }
+            }
+            2 if !forgotten[s] => c.insert(role, segment, index, Arc::default(), size),
+            3 => {
+                let mut calls = 1;
+                while !c.forget_segment_some(segment, size + 1) {
+                    calls += 1;
+                }
+                w.write_u32(calls);
+                forgotten[s] = true;
+            }
+            4 => c.set_budget(size),
+            5 => c.clear(),
+            _ => {}
+        }
+        w.write_u64(c.bytes() as u64);
+        w.write_u64(c.len() as u64);
+    }
+    let stats = c.stats();
+    for s in CacheRole::ALL.map(|role| stats.role(role)) {
+        [s.hits, s.misses, s.inserts].iter().for_each(|n| w.write_u64(*n));
+    }
+    w.write_u64(stats.evictions);
     Ok(())
 }
 
