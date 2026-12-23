@@ -56,7 +56,6 @@ priv fn attr_json(b: Block) -> str fails { Error } {
             }
             _ => fail .Invalid
         }
-        if out.len() > 16_777_216 { fail .Limit }
     }
     out
 }
@@ -113,7 +112,6 @@ priv fn deltas(d: YrsDocument, parent: Id, mut out: str, mut plain: str) fails {
                 out.push(std.json.encode(run))
                 if attrs.len() > 0 { out.push(",\"attrs\":"); out.push(attrs_json(mut attrs)) }
                 out.push("}")
-                if out.len() > 16_777_216 { fail .Limit }
                 plain.push(run)
                 run = ""
             }
@@ -130,7 +128,6 @@ priv fn deltas(d: YrsDocument, parent: Id, mut out: str, mut plain: str) fails {
                     if attrs.len() > 0 { out.push(",\"attrs\":"); out.push(attrs_json(mut attrs)) }
                     out.push("}")
                     plain.push(s)
-                    if out.len() > 16_777_216 { fail .Limit }
                 }
             }
         } else if b.kind == 4 { run.push(text(b.data)?) }
@@ -177,7 +174,6 @@ priv fn render(d: YrsDocument, field: str, plain: bool) -> str fails { Error } {
             deltas(d, b.id, mut out, mut stack[depth].line)?
             out.push("]}")
         }
-        if out.len() > 16_777_216 { fail .Limit }
     }
     if plain { lines } else { out }
 }

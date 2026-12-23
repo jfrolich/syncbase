@@ -10,7 +10,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
     for _ in 0..r.num()? {
         let count = r.num()?
         let id = r.id()?
-        if count + u.blocks.len() > 100_000 { fail .Limit }
+        if count > (data.len() - r.pos) / 2 { fail .Invalid }
         for _ in 0..count {
             let b = r.block(id)?
             id.clock = b.end()
@@ -20,7 +20,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
     for _ in 0..r.num()? {
         let client = r.num()?
         let count = r.num()?
-        if count + u.deletes.len() > 100_000 { fail .Limit }
+        if count > (data.len() - r.pos) / 2 { fail .Invalid }
         for _ in 0..count {
             let clock = r.num()?
             let end = clock + r.num()?
@@ -141,17 +141,13 @@ priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
 
 pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
     let u = Update {}
-    let remaining: u64 = 16_777_216
     for data in inputs {
-        if data.len() > remaining { fail .Limit }
-        remaining -= data.len()
         u.read(data)?
     }
     u.encode()?
 }
 
 pub fn validate_yrs_v1_update(data: [u8]) fails { Error } {
-    if data.len() > 16_777_216 { fail .Limit }
     let u = Update {}
     u.read(data)?
 }

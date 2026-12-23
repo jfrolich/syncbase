@@ -105,7 +105,6 @@ priv fn siblings(move cursor: Cursor, value: std.json.DocNode) -> Siblings fails
 }
 
 priv fn insert_nodes(mut d: YrsDocument, field: str, path: [u32], index: u32, json: str, replace: bool) -> Vec<u8> fails { Error } {
-    if json.len() > 16_777_216 { fail .Limit }
     let node = target(d, field, path)?
     if node != 0 && xml_kind(d.items[node].block) != 3 { fail .Invalid }
     let c = seek(d, field, node, index)?

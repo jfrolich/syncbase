@@ -79,7 +79,6 @@ priv fn Reader.any_value(mut r: Reader) fails { Error } {
             119 => { let _ = r.string()? }
             116 => { let n = r.num()?; let _ = r.take(n)? }
             kind if kind == 117 || kind == 118 => {
-                if stack.len() >= 1024 { fail .Limit }
                 stack.push(Frame { count: r.num()?, keys: kind == 118 })
             }
             _ => fail .Invalid
@@ -186,7 +185,6 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
             5 | 6 => {
                 if b.kind == 6 { let _ = r.string()? }
                 let json = r.string()?
-                if json.len() > 1_048_576 { fail .Limit }
                 let _ = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
             }
             7 => {

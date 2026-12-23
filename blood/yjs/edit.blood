@@ -40,7 +40,7 @@ priv fn advance(d: YrsDocument, mut c: Cursor) fails { Error } {
 }
 
 priv fn next_id(d: YrsDocument, u: Update) -> Id {
-    let clock = if u.blocks.len() == 0 { clock_for(d.vector, d.client) } else { u.blocks[u.blocks.len() - 1].end() }
+    let clock = if u.blocks.len() == 0 { d.clock(d.client) } else { u.blocks[u.blocks.len() - 1].end() }
     Id { client: d.client, clock }
 }
 
@@ -48,7 +48,7 @@ priv fn emit(d: YrsDocument, field: str, mut u: Update, mut c: Cursor, kind: u8,
     let id = next_id(d, u)
     let size = if kind == 4 { units(data) } else { 1 }
     if size == 0 { return }
-    if id.clock + size > 4_294_967_295 || u.blocks.len() >= 100_000 { fail .Limit }
+    if id.clock + size > 4_294_967_295 { fail .Limit }
     let b = Block { id, kind, size, origin: c.left, right: c.right, data: move data }
     if !c.left.present() && !c.right.present() {
         b.parent = c.parent
