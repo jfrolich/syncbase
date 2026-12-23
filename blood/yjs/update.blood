@@ -17,10 +17,14 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
             if b.kind != 10 { u.blocks.push(move b) }
         }
     }
+    u.read_deletes(mut r)?
+}
+
+pub fn Update.read_deletes(mut u: Update, mut r: Reader) fails { Error } {
     for _ in 0..r.num()? {
         let client = r.num()?
         let count = r.num()?
-        if count > (data.len() - r.pos) / 2 { fail .Invalid }
+        if count > (r.data.len() - r.pos) / 2 { fail .Invalid }
         for _ in 0..count {
             let clock = r.num()?
             let end = clock + r.num()?
@@ -28,7 +32,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
             u.deletes.push(Deletion { id: Id { client, clock }, end })
         }
     }
-    if r.pos != data.len() { fail .Invalid }
+    if r.pos != r.data.len() { fail .Invalid }
 }
 
 priv fn normalize(mut ds: Vec<Deletion>) {

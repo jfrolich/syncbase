@@ -10,7 +10,7 @@ const arg = (key: string, fallback: string) => {
 };
 const enc = new TextEncoder(), dec = new TextDecoder();
 const empty = new Uint8Array(0);
-const cap = 4 << 20;
+const cap = process.argv.includes("--bench") ? 20 << 20 : 4 << 20;
 enum Op { Merge, Apply, Full, Vector, Diff, Text, Insert, Delete, Set, Xml, Plain, Relative, Resolve, Replace, XmlDelete, Children, Nodes, Attr, XmlInsert, Format }
 
 class Wasm {
@@ -64,6 +64,39 @@ const vector = (bytes: Uint8Array) => JSON.stringify([...Y.decodeStateVector(byt
 // yrs iterates its client hash table when writing a delete set. Re-encode
 // multi-client sets in lib0 order before comparing the update bytes.
 const ordered = (b: Uint8Array) => Y.mergeUpdates([b, Uint8Array.of(0, 0)]);
+const splits = { blood: 0, yrs: 0, both: 0 };
+// Only ContentDeleted can be split here. Expand it to unit items, preserving
+// its first origin/parent and every right origin. A suffix is implicitly
+// anchored on the preceding clock. Keep all other struct bytes unchanged.
+function checkpoint(bytes: Uint8Array) {
+  const {structs, ds} = Y.decodeUpdate(bytes);
+  const boundaries = new Set<string>();
+  const items: unknown[] = [];
+  for (const s of structs) {
+    const {client, clock} = s.id;
+    if (s instanceof Y.Item && s.content instanceof Y.ContentDeleted) {
+      boundaries.add(`${client}:${clock}`);
+      for (let k = 0; k < s.length; k++) {
+        same("tombstone in delete set", Y.isDeleted(ds, Y.createID(client, clock + k)), true);
+        items.push([client, clock + k, k ? Y.createID(client, clock + k - 1) : s.origin,
+          s.rightOrigin, k ? null : s.parent, k ? null : s.parentSub]);
+      }
+    } else {
+      const writer = new Y.UpdateEncoderV1();
+      s.write(writer, 0);
+      items.push([client, clock, String(writer.toUint8Array())]);
+    }
+  }
+  return { boundaries, data: JSON.stringify([items, [...ds.clients].sort()]) };
+}
+function compareSplits(b: Uint8Array, r: Uint8Array) {
+  const left = checkpoint(b), right = checkpoint(r);
+  same("expanded checkpoint", left.data, right.data);
+  const extra = [...left.boundaries].some(k => !right.boundaries.has(k));
+  const missing = [...right.boundaries].some(k => !left.boundaries.has(k));
+  same("unexplained checkpoint bytes", extra || missing, true);
+  splits[extra ? missing ? "both" : "blood" : "yrs"]++;
+}
 class Replica {
   js = new Y.Doc();
   b: bigint;
@@ -299,7 +332,7 @@ for (seed = 1; seed <= seeds; seed++) {
   // differently. Replay each checkpoint alone, not over an already synced doc.
   if (String(rf) === String(bf)) exactFull++;
   else if (!Y.decodeUpdate(rf).ds.clients.size) same("full", bf, rf);
-  else if (String(ordered(bf)) !== String(ordered(rf))) splitDifferences++;
+  else if (String(ordered(bf)) !== String(ordered(rf))) { compareSplits(bf, rf); splitDifferences++; }
   for (const full of [rf, bf]) {
     const restored = new Replica(78);
     restored.apply(full);
@@ -319,7 +352,7 @@ for (seed = 1; seed <= seeds; seed++) {
   for (const peer of peers) peer.close();
   if (seed % 10 === 1) rich(random);
 }
-console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} exactFull=${exactFull} splitDifferences=${splitDifferences} damaged=${damaged} xml=${xml} positions=${positions} yrsPendingDifferences=${pendingDifferences} yrsZeroLengthSplits=${brokenSplits}`);
+console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} exactFull=${exactFull} splitDifferences=${splitDifferences} splits=${JSON.stringify(splits)} damaged=${damaged} xml=${xml} positions=${positions} yrsPendingDifferences=${pendingDifferences} yrsZeroLengthSplits=${brokenSplits}`);
 
 if (process.argv.includes("--bench")) {
   const source = rust.open(31);
@@ -342,4 +375,81 @@ if (process.argv.includes("--bench")) {
     });
     console.log(`${Op[op]} yrs=${times[0]!.toFixed(3)}ms Blood=${times[1]!.toFixed(3)}ms ratio=${(times[1]! / times[0]!).toFixed(2)}`);
   }
+  for (const n of [1000, 30000, 200000]) benchRandom(n);
+}
+
+function benchRandom(n: number) {
+  let state = 42;
+  const random = (limit: number) => {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    return (state >>> 0) % limit;
+  };
+  // Feed Yjs the same two-character insertions as text.insert(random, "ab")
+  // in one transaction. Keep a packed list of neighbors so fixture generation
+  // doesn't require 200,000 random walks across the JS linked list.
+  const order = new Uint32Array(2 * n);
+  const log: number[] = [];
+  const put = (v: number) => { while (v >= 128) { log.push(128 | (v & 127)); v >>>= 7; } log.push(v); };
+  put(1); put(n); put(7); put(0);
+  for (let clock = 0; clock < 2 * n; clock += 2) {
+    const i = random(clock + 1);
+    log.push(4 | (i ? 128 : 0) | (i < clock ? 64 : 0));
+    if (i) { put(7); put(order[i - 1]!); }
+    if (i < clock) { put(7); put(order[i]!); }
+    if (!clock) log.push(1, 4, ...enc.encode("body"));
+    log.push(2, 97, 98);
+    order.copyWithin(i + 2, i, clock);
+    order[i] = clock; order[i + 1] = clock + 1;
+  }
+  put(0);
+  const src = new Y.Doc();
+  const t = src.getText("body");
+  Y.applyUpdate(src, Uint8Array.from(log));
+  src.clientID = 7;
+  const full = Y.encodeStateAsUpdate(src);
+  const blocks = src.store.clients.get(7)!.length;
+  const base = t.toString();
+  same("fixture length", base.length, n * 2);
+  const updates: Uint8Array[] = [], positions: number[] = [];
+  src.on("update", (u: Uint8Array) => updates.push(u));
+  for (let i = 0; i < 1000; i++) {
+    const p = random(t.length);
+    positions.push(p); t.insert(p, "x");
+  }
+  const batch = frame(updates), x = enc.encode("x");
+  console.log(`inserts=${n} blocks=${blocks} bytes=${full.length}`);
+  const results = [rust, blood].map(impl => {
+    const samples: number[][] = [];
+    for (let k = 0; k < 4; k++) {
+      const h = impl.open(1);
+      const start = performance.now();
+      impl.call(h, Op.Apply, full);
+      const loaded = performance.now();
+      const checkpoint = impl.call(h, Op.Full);
+      const encoded = performance.now();
+      same("load", dec.decode(impl.call(h, Op.Text)), base);
+      if (!k) {
+        const restored = new Y.Doc(); Y.applyUpdate(restored, checkpoint);
+        same("encoded text", restored.getText("body").toString(), base); restored.destroy();
+      }
+      const remote = performance.now();
+      for (let i = 0; i < 200; i++) impl.call(h, Op.Apply, updates[i]!);
+      const applied = performance.now();
+      for (let i = 200; i < 400; i++) impl.call(h, Op.Insert, x, positions[i]!);
+      const inserted = performance.now();
+      impl.call(h, Op.Merge, batch);
+      const merged = performance.now();
+      const value = dec.decode(impl.call(h, Op.Text));
+      impl.close(h);
+      if (k) samples.push([loaded-start, encoded-loaded, (applied-remote)*5, (inserted-applied)*5, merged-inserted]);
+      if (k === 3) return {value, times: samples[0]!.map((_, j) => samples.map(s => s[j]!).sort((a,b) => a-b)[1]!)};
+    }
+    throw Error("no samples");
+  });
+  same("random edits", results[0]!.value, results[1]!.value);
+  for (const [i, name] of ["load ms", "encode ms", "remote us", "local us", "merge ms"].entries()) {
+    const [r, b] = results.map(x => x.times[i]!) as [number,number];
+    console.log(`${n} ${name} yrs=${r.toFixed(3)} Blood=${b.toFixed(3)} ratio=${(b/r).toFixed(2)}`);
+  }
+  src.destroy();
 }
