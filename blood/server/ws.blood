@@ -61,7 +61,25 @@ priv fn on_message(mut s: Socket, opts: Options, msg: syncbase.core.WireValue) n
     if (kind == "hello" || kind == "subscribe" || kind == "unsubscribe") && msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
         send(mut s,.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
     }
-    if Workspace.message(s.user,msg) is .Some(answer) { send(mut s,answer) }
+    if kind != "mutate" && kind != "query" && kind != "aggregate" && kind != "explain" && kind != "delta" { return }
+    let answer = dispatch(opts,s.user,kind.clone(),[],msg)
+    let id: syncbase.core.WireValue = if msg.get("id") is .Some(v) { v.to_owned() } else { .Null }
+    if kind == "mutate" && msg.get("id") is .None {
+        if answer.status == 200 {
+            for key in ["rejected","ackedClientEventIds"] {
+                if answer.value.get(key) is .Some(list) && list is .Array(items) && !items.is_empty() {
+                    let batch: Vec<(str,syncbase.core.WireValue)> = [("events",.Array([])),("rejected",.Array([])),("headSeq",.Int(0))]
+                    if key == "rejected" { batch[1] = ("rejected",list.to_owned()) } else { batch.push((key.clone(),list.to_owned())) }
+                    send(mut s,.Object([("type",.String("delta")),("batch",.Object(batch))]))
+                }
+            }
+        }
+    } else if answer.status != 200 {
+        let error: syncbase.core.WireValue = if answer.value.get("error") is .Some(e) { e.to_owned() } else { .Null }
+        send(mut s,.Object([("type",.String("error")),("id",id),("error",error),("status",.Int(answer.status.to_i32()))]))
+    } else if kind == "delta" && msg.get("id") is .None {
+        send(mut s,.Object([("type",.String("delta")),("batch",answer.value)]))
+    } else { send(mut s,.Object([("type",.String("result")),("id",id),("result",answer.value)])) }
 }
 priv fn frame(mut s: Socket, opts: Options, f: http.WsFrame) -> bool needs { Workspace } {
     if !f.masked { return false }

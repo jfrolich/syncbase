@@ -130,6 +130,16 @@ def exchange(port, data):
             s.sendall(b"\x89\x82abcd\x00\x00")
             state = f.read(4)
             assert state == b"\x8a\x02ab", state
+            for msg in [dict(type="hello", ackId=1), dict(type="subscribe", subscriptions=[1], ackId=2),
+                        dict(type="ping", id="p"), dict(type="delta", id=4), dict(type="query", id=5),
+                        dict(type="mutate", id=6), dict(type="delta", lastSeq=-1)]:
+                payload = json.dumps(msg).encode()
+                s.sendall(bytes([129, 128 + len(payload)]) + b"abcd" + bytes(v ^ b"abcd"[i%4] for i,v in enumerate(payload)))
+                opcode, length = f.read(2)
+                assert opcode == 129 and length < 127
+                if length == 126:
+                    length = int.from_bytes(f.read(2), "big")
+                state += f.read(length)
         else:
             s.sendall(health)
             state = f.readline().strip()
@@ -156,6 +166,14 @@ async def bench_http(port):
 
 def network(root, bench):
     results = []
+    posts = []
+    for route, body in [("delta", {}), ("delta", {"afterSeq": -1}), ("bootstrap", {}), ("bootstrap", {"models": ["bad"]}),
+                        ("partial", {}), ("partial-batch", {}), ("mutate", {}), ("mutate", {"mutations": [{}]}),
+                        ("query", {}), ("query", []), ("aggregate", {"spec": {"model": "bad"}}), ("explain", {"model": "bad"})]:
+        text = json.dumps(body)
+        for mime, data in [("application/json", text.encode()), ("application/x-syncbase-bin", compare("bin", root, text))]:
+            posts.append((f"POST /sync/{route}?user=u HTTP/1.1\r\nHost: x\r\nContent-Type: {mime}\r\n"
+                          f"Accept: {mime}\r\nContent-Length: {len(data)}\r\n\r\n").encode() + data)
     for exe, port in [(rust,19452), (blood,19451)]:
         p = subprocess.Popen([exe, "serve", root], stderr=subprocess.PIPE)
         try:
@@ -172,6 +190,7 @@ def network(root, bench):
                     (b"GET /sync/delta", b""), (b"GET /sync/delta?user=a&schemaVersion=0", b""),
                     (b"GET /sync/ws?user=u", b""),
                     (b"GET /sync/ws?user=u", b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")]]
+                replies.extend(exchange(port, request) for request in posts)
                 slow.sendall(b" x\r\n\r\n")
                 assert b"200 OK" in slow.recv(1024)
             with connect(port) as bad:
@@ -187,6 +206,8 @@ def network(root, bench):
     for a, b in zip(*results):
         assert a == b, (a,b)
         counts["http"] += 1
+        if a[0] == 101:
+            counts["ws"] += 8
 
 
 def benchmark(root):

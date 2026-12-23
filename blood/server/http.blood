@@ -1,18 +1,25 @@
 namespace syncbase.server
 
 pub const BINARY_MIME: str = "application/x-syncbase-bin"
-pub struct Options { auth: Auth, schema_version: u32 = 1, min_client_version: u32 = 1 }
+pub struct Options { auth: Auth, schema_version: u32 = 1, min_client_version: u32 = 1, schema: syncbase.core.SchemaDescriptor = syncbase.core.SchemaDescriptor.new() }
 pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
 pub service Workspace {
     fn command(name: str, workspace: Option<str>) -> str from {};
-    fn request(user: User, path: str, query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Answer from {};
-    fn message(user: User, body: syncbase.core.WireValue) -> Option<syncbase.core.WireValue> from {};
+    fn request(user: User, call: Call) -> Answer from {};
 }
 
 pub layer Stub: Workspace {
     fn command(name: str, workspace: Option<str>) -> str { "ok" }
-    fn request(user: User, path: str, query: Vec<(str,str)>, body: syncbase.core.WireValue) -> Answer { Answer { value: body.clone() } }
-    fn message(user: User, body: syncbase.core.WireValue) -> Option<syncbase.core.WireValue> { .None }
+    fn request(user: User, call: Call) -> Answer {
+        let value: syncbase.core.WireValue = match call {
+            .Delta(_,_) => server_batch(Batch { head_seq: 0, delta: .Some((false,false)) })
+            .Commit(_) => server_batch(Batch { head_seq: 0 })
+            .Bootstrap(_) => .Object([("rows",.Array([])),("headSeq",.Int(0)),("schemaVersion",.Int(1))])
+            .Partial(_) => .Object([("rows",.Array([])),("firstSeq",.Int(0)),("schemaVersion",.Int(1))])
+            .Read(_,_) => .Object([])
+        }
+        Answer { value }
+    }
 }
 
 priv fn decode(data: [u8]) -> str {
@@ -98,7 +105,8 @@ priv fn route(opts: Options, req: http.Request, id: u64, pending: std.sync.Mutex
     let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
     let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
     if !(post && (read || write)) && !(get && read) { return plain(404,"Not Found") }
-    let result = Workspace.request(user,path,query,body)
+    let result = dispatch(opts,user,path[6..].clone(),query,body)
+    if result.status == 400 && result.value is .String(text) { return plain(400,text) }
     reply(result.status,result.value,binary)
 }
 
