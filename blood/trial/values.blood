@@ -1,0 +1,51 @@
+namespace syncbase.trial
+
+priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(data)
+    match op {
+        0 => {
+            let a = r.value()?
+            let b = r.value()?
+            w.push_byte(match syncbase.core.compare_values(a, b) { .Less => 0, .Equal => 1, .Greater => 2 })
+            a.encode(mut w)
+            if a.to_index_key() is .Some(s) {
+                w.push_byte(1)
+                syncbase.core.write_blob(mut w, s)
+            } else { w.push_byte(0) }
+            syncbase.core.write_blob(mut w, a.to_json())
+        }
+        1 => syncbase.core.Value.from_json(data)?.encode(mut w)
+        2 => {
+            let a = r.row()?
+            a.merge_from(r.row()?)?
+            a.encode(mut w)
+            w.push_byte(if a.is_tombstone() { 1 } else { 0 })
+            w.push_byte(if a.is_deleted() { 1 } else { 0 })
+            w.push_u64_le(a.max_field_seq())
+            let packed = syncbase.core.Packed.encode(a)
+            w.push_byte(if packed.allows_sync_groups(["g:1"])? { 1 } else { 0 })
+            w.push_byte(if packed.is_deleted() { 1 } else { 0 })
+            if packed.scalar_field("title")? is .Some(v) { v.encode(mut w) }
+            if a.scalar_field("title")? is .Some(v) { v.encode(mut w) }
+        }
+        3 => {
+            let c = syncbase.core.RowsFrameCursor.new(data)?
+            while c.remaining() > 0 { w.push_bytes(syncbase.core.encode_rows(c.next_chunk(2)?)) }
+        }
+        4 => {
+            let c = r.crdt_state()?
+            let updates = r.crdt_state()?
+            for item in updates.updates { c.push_update(item)? }
+            c.encode(mut w)
+        }
+        _ => fail .InvalidTag
+    }
+}
+
+@export("sb_values")
+pub fn sb_values(op: u32, data: [u8], mut out: [u8]) -> i64 {
+    let w = std.bytes.Bytes.new()
+    if (try values(op, data, mut w)).is_err() { return -1 }
+    if w.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, w) }
+    w.len().to_i64()
+}
