@@ -1,5 +1,10 @@
 namespace syncbase.trial
 
+priv struct EngineHandle {
+    engine: syncbase.core.SyncbaseEngine
+    live: syncbase.core.LiveTable = syncbase.core.LiveTable.new()
+    caches: syncbase.core.ReadCaches
+}
 priv fn engine_schema() -> syncbase.core.SchemaDescriptor {
     let schema = syncbase.core.SchemaDescriptor.new()
     schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema {
@@ -19,11 +24,11 @@ pub fn sb_engine_open(data: [u8]) -> u64 {
         let opened: Option<syncbase.core.SyncbaseEngine> = try syncbase.core.SyncbaseEngine.open(move schema)
         let .Some(e) = move opened else { return 0 }
         e.register_command("append",7)
-        std.hot.box_new(move e)
+        std.hot.box_new(EngineHandle { engine: move e, caches: syncbase.core.ReadCaches.new() })
     }
 }
 @export("sb_engine_drop")
-pub fn sb_engine_drop(h: u64) { std.hot.box_drop<syncbase.core.SyncbaseEngine>(h) }
+pub fn sb_engine_drop(h: u64) { std.hot.box_drop<EngineHandle>(h) }
 
 priv fn write_affected(rows: Vec<syncbase.core.AffectedRow>, mut w: std.bytes.Bytes) {
     w.push_u32_le(rows.len().to_u32())
@@ -72,8 +77,11 @@ priv fn engine_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: 
         }
         2 => write_affected(e.apply_server_batch(server_batch(r.blob()?)?)?,mut w)
         3 => {
-            let frame = r.blob()?.to_vec()
-            write_affected(e.hydrate_rows_frame(frame,.Some(r.long()?))?,mut w)
+            let input = syncbase.core.Input.new(r.data)
+            let n = input.word()?.to_u64()
+            let payload = input.take(n+8)?
+            let head = std.bytes.load_u64_le(payload,n)
+            write_affected(e.hydrate_rows_frame(payload[..n],.Some(head))?,mut w)
         }
         4 => {
             let id = r.text()?
@@ -139,12 +147,14 @@ priv fn engine_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: 
 }
 @export("sb_engine_step")
 pub fn sb_engine_step(h: u64, code: u32, data: [u8], mut out: [u8]) -> i64 {
-    let e = std.hot.box_take<syncbase.core.SyncbaseEngine>(h)
+    let e = std.hot.box_take<EngineHandle>(h)
     let w = std.bytes.Bytes.new()
     let r = syncbase.core.Input.new(data)
     provide { ObjectCalls, Host, JsBlockHost, JsObjectHost, syncbase.core.ObjectStore.Content, HostLog, Commands,
         syncbase.core.CrdtHost.None, syncbase.core.StepClock.Unlimited } {
-        let result: Option<()> = try engine_operation(mut e,code,mut r,mut w)
+        let result: Option<()> = .None
+        if code < 30 { result = try engine_operation(mut e.engine,code,mut r,mut w) }
+        else { result = try live_operation(mut e.engine,mut e.live,mut e.caches,code,mut r,mut w) }
         std.hot.box_put(h,move e)
         if result.is_none() { return -1 }
     }

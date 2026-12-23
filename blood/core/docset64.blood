@@ -77,12 +77,13 @@ pub fn DocSet64.first(s: DocSet64) -> Option<u64> {
     s.next(mut c)
 }
 
-pub fn DocSet64.union_with(mut a: DocSet64, b: DocSet64) {
-    for p in b.parts {
-        let i = a.lower(p.high)
-        if i < a.parts.len() && a.parts[i].high == p.high { a.parts[i].set.union_with(p.set) } else {
-            assert (try a.parts.insert(i, p.clone())).is_ok()
-        }
+pub fn DocSet64.union_with(mut a: DocSet64, b: DocSet64) { for p in b.parts { a.add_part(p.high, p.set) } }
+
+/// Add `high << 32 | low` for every `low` in `set`.
+pub fn DocSet64.add_part(mut a: DocSet64, high: u32, set: DocSet) {
+    let i = a.lower(high)
+    if i < a.parts.len() && a.parts[i].high == high { a.parts[i].set.union_with(set) } else if !set.is_empty() {
+        assert (try a.parts.insert(i, DocPart { high, set: set.clone() })).is_ok()
     }
 }
 

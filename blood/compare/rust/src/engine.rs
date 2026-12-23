@@ -371,6 +371,32 @@ fn live_operation(
             pending(w, &p);
             affected(w, a);
         }
+        52 => match l.step_job(e, &mut StepBudget::units(r.read_u64()?))? {
+            JobStep::Idle => w.write_u8(0),
+            JobStep::Running(k) => {
+                w.write_u8(1);
+                w.write_str(k.name());
+            }
+            JobStep::Done(d) => {
+                w.write_u8(2);
+                w.write_str(d.kind.name());
+                affected(w, d.affected);
+            }
+        },
+        53 => {
+            let s = l.stats();
+            for n in [
+                l.epoch(),
+                s.changes,
+                s.subs_at_changes,
+                s.marked,
+                s.reruns,
+                s.changed_results,
+                s.fallbacks,
+            ] {
+                w.write_u64(n);
+            }
+        }
         _ => return Err(Error::Validation("live operation".into())),
     }
     Ok(())

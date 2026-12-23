@@ -1,0 +1,74 @@
+namespace syncbase.core
+
+priv fn pending_delta(e: SyncbaseEngine, s: Sub, mut c: ReadCaches) -> i64 needs { ObjectStore, BlockHost, CommandHost } {
+    if s.which != .Optimistic || !counts_window(s) { return 0 }
+    let keys = std.BTreeSet.new<RowKey>()
+    if !predict_pending(e,e.pending_mutations(),.Optimistic,mut keys,mut c) { return 0 }
+    let delta: i64 = 0
+    while keys.pop_first() is .Some(k) {
+        if k.model != s.req.spec.model { continue }
+        if live_matches(s,k.id,probe_row(e.confirmed_view(),mut c,k),e.schema) { delta -= 1 }
+        if live_matches(s,k.id,probe_row(e.view(),mut c,k),e.schema) { delta += 1 }
+    }
+    delta
+}
+priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move result: SubResult,
+    move rows: Option<Vec<(RowKey,RowState)>>, mut c: ReadCaches) -> bool needs { ObjectStore, BlockHost, CommandHost } {
+    let .Some(t) = l.tabs.remove(tab) else { return false }
+    let ok = false
+    if t.subs.find_index({ s => s.req.sub_id == sub }) is .Some(i) && (try t.subs.remove(i)) is .Ok(s) {
+        let waiting = s.remote is .Waiting
+        result.sub_id = sub
+        if move rows is .Some(items) {
+            if !(s.remote is .Local | .LocalFirst) && !(s.which == .Optimistic && e.has_pending_on_model(s.req.spec.model)) {
+                for pair in move items {
+                    if pair.0.model == s.req.spec.model && result.ids.contains(pair.0.id) {
+                        t.remote_rows.insert((s.which.clone(),move pair.0),move pair.1)
+                    }
+                }
+                s.remote = .Answered(move result)
+                ok = true
+            }
+        } else if s.req.mode != .Get && !(s.which is .Overlay(_)) {
+            s.remote = .Window(move result)
+            s.window_adj = pending_delta(e,s,mut c)
+            ok = true
+        }
+        if ok {
+            l.epoch += 1
+            s.dirty = true
+            if waiting { recheck_members(mut t,s) }
+        }
+        assert (try t.subs.insert(i,move s)).is_ok()
+        if ok { prune_remote(mut t) }
+    }
+    l.tabs.insert(tab,move t)
+    ok
+}
+pub fn LiveTable.window_answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move facts: SubResult, mut c: ReadCaches)
+    -> bool needs { ObjectStore, BlockHost, CommandHost } { answer(mut l,e,tab,sub,move facts,.None,mut c) }
+pub fn LiveTable.remote_answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move result: SubResult,
+    move rows: Vec<(RowKey,RowState)>, mut c: ReadCaches) -> bool needs { ObjectStore, BlockHost, CommandHost } {
+    answer(mut l,e,tab,sub,move result,.Some(move rows),mut c)
+}
+pub fn LiveTable.go_local(mut l: LiveTable, tab: u32, sub: u32) {
+    let .Some(t) = l.tabs.remove(tab) else { return }
+    if t.subs.find_index({ s => s.req.sub_id == sub && !(s.remote is .Local) }) is .Some(i) && (try t.subs.remove(i)) is .Ok(s) {
+        if s.remote is .Waiting { recheck_members(mut t,s) }
+        s.remote = .Local; s.dirty = true
+        assert (try t.subs.insert(i,move s)).is_ok()
+        prune_remote(mut t)
+    }
+    l.tabs.insert(tab,move t)
+}
+priv fn remote_rows(t: Tab, e: SyncbaseEngine, s: Sub, r: SubResult, mut c: ReadCaches) -> Vec<(RowKey,RowState)>
+    needs { ObjectStore, BlockHost, CommandHost } {
+    let out: Vec<(RowKey,RowState)> = []
+    if s.req.mode == .Rows {
+        for id in r.ids {
+            let hk = (s.which.clone(),RowKey { model: s.req.spec.model.clone(), id: id.clone() })
+            if t.remote_rows.get_view(hk) is .Some(base) && remote_live(e,hk,base,mut c) is .Some(row) { out.push((move hk.1,move row)) }
+        }
+    }
+    out
+}

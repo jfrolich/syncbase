@@ -4,6 +4,7 @@
  *
  *   bun blood/compare/query.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only layers] [--bench]
  */
+import { readFileSync } from "node:fs";
 import { aggregate, bytewise, compare, type Field, type Model, ordered, type Row, type Scalar, tagged, visible } from "./oracle";
 import { arg, Engine, files, In, jsonText, rng, type Rng, same, utf8, W } from "./shared";
 
@@ -181,9 +182,9 @@ class Files {
     for (const [k, x] of some) if (this.rows.has(k) && !this.rows.get(k)!.incomplete) x.incomplete = false;
     this.flushRows(some);
   }
-  flushRows(some: Rows) {
+  flushRows(some: Rows, model?: string) {
     const w = this.store().str(`s${this.n}`).str(`i${this.n++}`).u32(this.r.pick([512, 4096, 16384])).u32(some.size);
-    for (const [k, x] of some) { const [m, id] = split(k); w.str(m).str(id); putRow(w, x); this.rows.set(k, x); }
+    for (const [k, x] of some) { const [m, id] = split(k); w.str(model ?? m).str(id); putRow(w, x); this.rows.set(k, x); }
     const x = this.write(8, w);
     this.segments.push(x.text()); x.text(); this.index = x.text();
     tally("flushes");
@@ -307,6 +308,8 @@ function specs(r: Rng, m: Model, rows: Rows) {
   return { query, totals, wrong, value, field };
 }
 
+/** A specification in JSON, with exact integers. */
+const jsonBytes = (q: Json) => utf8(jsonText(JSON.parse(JSON.stringify(q, (_, v) => (typeof v === "bigint" ? `\u0001${v}` : v)), (_, v) => (typeof v === "string" && v[0] === "\u0001" ? BigInt(v.slice(1)) : v))));
 const putFilter = (w: W, groups: string[] | null) => { w.u8(Number(!!groups)); if (groups) { w.u32(groups.length); for (const g of groups) w.str(g); } return w; };
 const someGroups = (r: Rng) => r.pick([null, null, null, [], ["g1"], ["g1", "g2"], ["g2", "nope"], ["g\x1f"]]);
 /** Limits so small that some queries exceed them. */
@@ -464,8 +467,7 @@ function views(r: Rng) {
       const m = r.next() < 0.93 ? models[0]! : models[1]!, make = specs(r, m, now), groups = someGroups(r), kind = r.int(14), tr = truth(m);
       let what: () => string = () => `call ${kind}`;
       const add = (check: (x: In) => void) => { const now = what; checks.push({ what: () => `state ${s}, call ${i}, ${now()}`, check }); };
-      const json = (q: Json) => utf8(jsonText(JSON.parse(JSON.stringify(q, (_, v) => (typeof v === "bigint" ? `\u0001${v}` : v)), (_, v) => (typeof v === "string" && v[0] === "\u0001" ? BigInt(v.slice(1)) : v))));
-      const lead = (code: number, q: Json) => { w.u8(code).bytes(json(q)); what = () => `${["query", "count", "aggregate", "explain"][code]} ${jsonText(q)} for ${groups}`; return putFilter(w, groups); };
+      const lead = (code: number, q: Json) => { w.u8(code).bytes(jsonBytes(q)); what = () => `${["query", "count", "aggregate", "explain"][code]} ${jsonText(q)} for ${groups}`; return putFilter(w, groups); };
       if (kind <= 4) {
         const q = r.next() < 0.08 ? make.wrong() : make.query(), pages = r.pick([1, 3, 12, 40]);
         lead(0, q).u32(pages);
@@ -511,14 +513,14 @@ function views(r: Rng) {
         const limit = r.next() < 0.4; w.u8(Number(limit)); if (limit) w.u32(r.int(6)); putFilter(w, groups);
         add((x) => { if (!failed(x)) tally("scans of ids"); });
       } else if (kind === 12 && s && r.next() < 0.5) {
-        const q = [make.query(), make.query()]; w.u8(9).u32(q.length); for (const x of q) { w.bytes(json(x)); putFilter(w, groups); }
+        const q = [make.query(), make.query()]; w.u8(9).u32(q.length); for (const x of q) { w.bytes(jsonBytes(x)); putFilter(w, groups); }
         add(() => tally("lists read ahead"));
       } else {
         const job = r.pick([0, 0, 0, 1, 2, 3, 4]), shared = r.next() < 0.25;
         w.u8(8).u8(job).u8(Number(shared)).u64(late(r));
         const q = job === 2 ? make.totals() : make.query();
         what = () => `steps ${job} ${jsonText(q)} for ${groups}, shared ${shared}`;
-        if (job >= 3) { const x = r.pick(NAMES), lo = r.next() < 0.5; w.str(m.name).str(r.pick([`__ord:${x}`, `__ft:title`, "__sg"])).u8(Number(lo)); if (lo) w.str(r.pick(["s:b", "n:", "fix", "g1"])).u8(1); w.u8(0).u8(0).u8(Number(r.next() < 0.5)); } else w.bytes(json(q));
+        if (job >= 3) { const x = r.pick(NAMES), lo = r.next() < 0.5; w.str(m.name).str(r.pick([`__ord:${x}`, `__ft:title`, "__sg"])).u8(Number(lo)); if (lo) w.str(r.pick(["s:b", "n:", "fix", "g1"])).u8(1); w.u8(0).u8(0).u8(Number(r.next() < 0.5)); } else w.bytes(jsonBytes(q));
         putFilter(w, groups); w.u8(0);
         add((x) => {
           if (x.left === 1) { failed(x); return; }
@@ -539,10 +541,230 @@ function views(r: Rng) {
   tally(big ? "sessions over a large store" : "sessions");
 }
 
-const parts = { layers, views };
+/** The rows that a host holds over a store, as JSON. */
+function tailJson(f: Files, rows: [string, Row][]): Uint8Array {
+  const w = new W().u32(f.t).bytes(schemaJson(f.models)).bytes(f.manifest()).u32(rows.length);
+  for (const [k, x] of rows) {
+    // JSON has no NaN and no infinity: the rows of a host do not hold them.
+    for (const [f, v] of Object.entries(x.fields)) if (typeof v === "number" && !Number.isFinite(v)) x.fields[f] = 0.25;
+    const [m, id] = split(k); w.str(m).str(id); putRow(w, x);
+  }
+  const load = () => { for (const e of engines) { e.objects.clear(); for (const [k, v] of f.objects) e.objects.set(k, v); } };
+  load();
+  const x = ask("tail rows", 8, w.done());
+  if (typeof x === "number") throw new Error(`seed ${seed}: tail rows failed (${x})`);
+  const json = new In(x).blob().slice();
+  if (rows.length < 20) same(`seed ${seed}: tail rows again`, json, new In(ask("tail rows again", 6, new W().bytes(json).done()) as Uint8Array).blob().slice());
+  return json;
+}
+
+/** The newest live version of each row over all partitions; of two as new, that of the first. */
+function newest(parts: Rows[], m: Model): Truth {
+  const out = new Map<string, Row>();
+  for (const p of parts) for (const [k, x] of p) if (k[0] === m.name && !x.deleted && !x.incomplete && !(out.has(k) && out.get(k)!.seq >= x.seq)) out.set(k, x);
+  return { model: m, rows: [...out].map(([k, x]) => [k.slice(2), x]) };
+}
+
+/** Pages of a query over the partitions of a workspace, each with the rows a host holds. */
+function partitions(r: Rng) {
+  const models = richSchema(r), m = models[0]!, t = r.pick([0, 0, 0, 1]), n = r.pick([1, 2, 2, 3]), many = r.pick([10, 30]);
+  let seq = 1;
+  const next = () => ++seq, stores: Files[] = [], held: Rows[] = [], tails: { json: Uint8Array; removed: string[] | null }[][] = [];
+  for (let i = 0; i < n; i++) {
+    const f = new Files(r, models, t, `${i}/`, many), flushes = r.int(4), tail: Rows = new Map();
+    for (let k = 0; k < flushes; k++) {
+      f.flush(1 + r.int(25), next);
+      // Rows on their way from one partition to another, at times the very same version.
+      if (i && r.next() < 0.7) { const some = [...stores[i - 1]!.rows].filter(([k]) => r.next() < 0.3 && !f.rows.has(k)); if (some.length) { f.flushRows(new Map(some)); tally("rows in two partitions", some.length); } }
+    }
+    const steps: { json: Uint8Array; removed: string[] | null }[] = [], change = (count: number) => {
+      const some = new Map<string, Row>();
+      for (let j = 0; j < count; j++) { const k = f.key(), old = some.get(k) ?? tail.get(k) ?? f.rows.get(k), x = f.change(old, next()); if (old && !old.incomplete) x.incomplete = false; some.set(k, x); }
+      return some;
+    };
+    const step = () => {
+      const some = change(r.int(8)), gone = [...tail.keys()].filter(() => r.next() < 0.2);
+      if (r.next() < 0.4) {
+        // All rows anew: those that stay as they are, and others.
+        for (const k of gone) tail.delete(k);
+        for (const [k, x] of some) tail.set(k, x);
+        for (const k of [...tail.keys()]) if (k[0] !== "M") tail.delete(k);
+        steps.push({ json: tailJson(f, [...tail].sort(() => r.next() - 0.5)), removed: null });
+        tally("tails replaced");
+      } else {
+        for (const k of gone) tail.delete(k);
+        for (const [k, x] of some) if (k[0] === "M") tail.set(k, x);
+        steps.push({ json: tailJson(f, [...some]), removed: [...gone, "M/none", "N/a"] });
+        tally("tails changed");
+      }
+    };
+    for (let k = r.int(4); k > 0; k--) step();
+    stores.push(f); held.push(tail); tails.push(steps);
+  }
+  const now = () => stores.map((f, i) => new Map([...f.rows, ...held[i]!])), before = now();
+  const make = specs(r, m, new Map(before.flatMap((x) => [...x]))), kind = r.pick([0, 0, 0, 1, 2]), groups = someGroups(r);
+  const q = kind === 2 ? make.totals() : make.query(), pages = kind ? 1 : r.pick([1, 5, 30]);
+  const w = new W().u32(t).bytes(schemaJson(models)), shared = r.next() < 0.4;
+  if (shared) putCaches(w, r); else w.u8(0);
+  w.u8(kind).bytes(jsonBytes(q)); putFilter(w, groups); w.u8(0).u32(pages).u64(late(r)).u32(n);
+  const put = (x: { json: Uint8Array; removed: string[] | null }, to: W) => {
+    to.u8(Number(!x.removed));
+    if (x.removed) { to.u32(x.removed.length); for (const k of x.removed) { const [a, id] = split(k); to.str(a).str(id); } }
+    to.bytes(x.json);
+  };
+  const manifests = stores.map((f) => f.manifest());
+  for (let i = 0; i < n; i++) { w.str(`p${i}`).bytes(manifests[i]!).u32(tails[i]!.length); for (const x of tails[i]!) put(x, w); }
+  // What changes a tail after the first page was begun does not change that page.
+  const later = new W();
+  let changed = false;
+  for (let i = 0; i < n; i++) {
+    const some = r.next() < 0.15;
+    w.u8(Number(some));
+    if (!some) continue;
+    changed = true;
+    put({ json: tailJson(stores[i]!, [["M/a", stores[i]!.change(before[i]!.get("M/a"), next())]]), removed: [...held[i]!.keys()].slice(0, 3) }, later);
+  }
+  w.raw(later.done());
+  for (const e of engines) e.objects.clear();
+  for (const f of stores) f.load();
+  const what = `${["query", "count", "aggregate"][kind]} over ${n} partitions ${jsonText(JSON.parse(Buffer.from(jsonBytes(q)).toString()))} for ${groups}, ${shared ? "shared caches" : "no caches"}`;
+  const a = ask(what, 2, w.done());
+  if (typeof a === "number") throw new Error(`seed ${seed}: ${what} failed (${a})`);
+  const x = new In(a), got: Json[] = [], truth = newest(before, m);
+  tally(`${["queries", "counts", "aggregates"][kind]} over ${n > 1 ? "several partitions" : "one partition"}`);
+  if (changed) tally("tails changed during a query");
+  while (x.left) {
+    if (x.left === 1) { failed(x); return; }
+    x.blob();
+    const rounds = readSteps(x, false);
+    if (rounds === null) return;
+    tally("steps of partitions", rounds);
+    if (kind === 0) got.push(exactly(x.text()));
+    else if (kind === 2) checkGroups(truth, q, groups, exactly(x.text()));
+    else { const c = Number(x.u64()), rows = visible(truth.rows, m, q.filter, groups); if (!q.distinctBy && c !== rows.length) fault("count over partitions", q, rows.length, c); }
+    countPlan(JSON.parse(x.text()));
+    if (changed) break;
+  }
+  if (kind) return;
+  tally("pages over partitions", got.length);
+  // A score is that of its partition, and a short page goes on with the next.
+  checkPages(truth, q, groups, got, n > 1);
+}
+
+/**
+ * A query of a host without caches, over whole or damaged files. No key comes twice, as in the maps
+ * of the hosts: Rust would then take the flushed version out of the statistics twice.
+ */
+function cold(r: Rng) {
+  const models = richSchema(r), m = models[0]!, f = new Files(r, models, r.pick([0, 0, 1]) && 0, "", 20);
+  let seq = 1;
+  for (let k = 1 + r.int(3); k > 0; k--) f.flush(1 + r.int(25), () => ++seq);
+  const rows = [...new Set(Array.from({ length: r.int(5) }, () => f.key()))].map((k): [string, Row] => [k, f.change(f.rows.get(k), ++seq)]), all = new Map([...f.rows, ...rows]);
+  const make = specs(r, m, all), hurt = r.next() < 0.6, manifest = f.manifest(), tail = tailJson(f, rows);
+  if (hurt) {
+    const key = r.pick([...f.objects.keys()]), x = f.objects.get(key)!.slice(), at = r.int(x.length);
+    x[at]! ^= 1 << r.int(8);
+    f.objects.set(key, x);
+  }
+  for (const e of engines) e.objects.clear();
+  f.load();
+  for (let i = 0; i < 4; i++) {
+    const q = r.next() < 0.3 ? make.totals() : make.query(), groups = someGroups(r), w = new W().bytes(schemaJson(models)).bytes(manifest).bytes(jsonBytes(q));
+    putFilter(w, groups);
+    const x = new In(ask(`a query of a host ${jsonText(JSON.parse(Buffer.from(jsonBytes(q)).toString()))}`, 5, w.bytes(tail).u8(0).done()) as Uint8Array);
+    if (failed(x)) continue;
+    tally(hurt ? "queries that did not meet the damage" : "queries of a host");
+    const truth: Truth = { model: m, rows: [...all].filter(([k]) => k[0] === "M").map(([k, v]) => [k.slice(2), v]) };
+    if (q.aggregate) checkGroups(truth, q, groups, exactly(x.text())); else checkPages(truth, q, groups, [exactly(x.text())]);
+  }
+}
+
+/** What scores are made of, to the last bit. */
+function scores(r: Rng) {
+  const bits = () => (BigInt(r.int(2 ** 32)) << 32n) | BigInt(r.int(2 ** 32)), n = 40, w = new W().u32(n);
+  for (let i = 0; i < n; i++) w.u64(r.pick([bits, () => new BigUint64Array(Float64Array.of(1 + r.next() * 10 ** r.int(9)).buffer)[0]!, () => new BigUint64Array(Float64Array.of(1 + r.next() * 2 ** -r.int(50)).buffer)[0]!])());
+  w.u32(n); for (let i = 0; i < n; i++) w.u32(r.pick([r.int(50), r.int(70_000), r.int(2 ** 32), 2 ** 32 - 1]));
+  w.u32(n); for (let i = 0; i < n; i++) { const c = r.int(2 ** r.int(33)), k = r.int(2 ** r.int(20)); w.u64(r.next() < 0.1 ? bits() : c).u64(r.pick([k, c, Math.floor(c / 2)])).u64(r.next() < 0.1 ? bits() : Math.max(0, Math.floor((c * c) / Math.max(k, 1)) + r.int(3) - 1)); }
+  w.u32(n); for (let i = 0; i < n; i++) { const docs = r.int(2 ** r.int(32)); w.u32(1 + r.int(2 ** r.int(20))).u32(r.int(2 ** r.int(24))).u64(r.int(docs + 10)).u64(docs).u64(docs * (1 + r.int(300))); }
+  ask("scores", 4, w.done());
+  tally("scores", n);
+}
+
+/** The vectors that pin the scores of Rust and of the TypeScript packages. */
+function vectors() {
+  const f = JSON.parse(readFileSync(new URL("../../crates/syncbase-core/tests/fixtures/bm25-vectors.json", import.meta.url), "utf8")), w = new W().u32(f.ln.length);
+  for (const c of f.ln) w.u64(BigInt(`0x${c.xBits}`));
+  w.u32(f.quantized.length); for (const [n] of f.quantized) w.u32(n);
+  const terms = f.cases.flatMap((c: Json) => c.terms);
+  w.u32(0).u32(terms.length); for (const t of terms) w.u32(t.tf).u32(t.len).u64(t.df).u64(t.docs).u64(t.tokens);
+  const x = new In(ask("vectors", 4, w.done()) as Uint8Array);
+  for (const c of f.ln) same("ln of a vector", BigInt(`0x${c.lnBits}`), x.u64());
+  for (const [, q] of f.quantized) same("length of a vector", q, x.u32());
+  for (const c of f.cases) { let sum = 0; for (const _ of c.terms) sum += new Float64Array(BigUint64Array.of(x.u64()).buffer)[0]!; same("score of a vector", c.scoreBits, new BigUint64Array(Float64Array.of(sum).buffer)[0]!.toString(16).padStart(16, "0")); }
+  tally("vectors", f.cases.length);
+}
+
+const parts = { layers, views, partitions, cold, scores };
 const only = arg("only", "").split(",").filter(Boolean);
 const seeds = Number(arg("seeds", "200")), first = Number(arg("from", "1"));
+vectors();
 for (seed = first; seed < first + seeds; seed++) {
   for (const [name, run] of Object.entries(parts)) if (!only.length || only.includes(name)) run(rng(seed));
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(seen));
+
+/** The reads of `bench:engine` (benchmarks/engine/src/scenario.ts) at its row counts, timed inside Wasm. */
+async function bench() {
+  const { generateValues, idOf, MODEL, schema, STATUSES, WORDS: words } = await import("../../benchmarks/engine/src/data");
+  const count = Number(arg("rows", "50000")), values = generateValues(count), model = schema.models[MODEL] as Json;
+  const described = utf8(JSON.stringify({ models: { Issue: { ...model, fields: model.fields.map((f: Json) => ({ fullText: false, ...f })) } } }));
+  const issue: Model = { name: MODEL, fields: model.fields.map((f: Json) => ({ name: f.name, type: f.fieldType, indexed: f.indexed, text: !!f.fullText })), indexes: model.indexes };
+  const f = new Files(rng(1), [issue], 0, "", count), rows: Rows = new Map(values.map((v, i) => [`${MODEL[0]}/${idOf(i)}`, { seq: 1, groups: [`team:${v.teamId}`], fields: v as Json }]));
+  const layer = (some: Rows) => { const w = new W().u8(0).u32(some.size); for (const [k, x] of some) { w.u8(0).str(MODEL).str(k.slice(2)); putRow(w, x); } return w.done(); };
+  const empty = f.manifest();
+  f.flushRows(new Map(rows), MODEL);
+  const flushed = f.manifest();
+  for (const e of engines) e.objects.clear();
+  f.load();
+  const team = (i: number) => ({ type: "eq", field: "teamId", value: `t${(i % 4) * 5}` }), json = (x: Json) => JSON.stringify(tagSpec(x));
+  const tagSpec = (x: Json): Json => (Array.isArray(x) ? x.map(tagSpec) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, k === "value" ? tagged(v as Scalar) : tagSpec(v)])) : x);
+  const group = (i: number) => ({ model: MODEL, filter: { type: "and", clauses: [team(i), { type: "eq", field: "status", value: STATUSES[i % STATUSES.length] }] } });
+  const ids = Array.from({ length: 5000 }, (_, i) => idOf((i * 7919 + 13) % count)), many = <T>(n: number, g: (i: number) => T) => Array.from({ length: n }, (_, i) => g(i));
+  const sets: [string, number, [string, string][], number][] = [
+    ["get, repeated", 3, ids.map((x) => [x, ""]), 5000],
+    ["count 2,500", 1, many(20, (i) => [json({ model: MODEL, filter: team(i) }), ""]), 20],
+    ["list 50 of 2,500, unsorted", 0, many(20, (i) => [json({ model: MODEL, filter: team(i), limit: 50 }), ""]), 20],
+    ["list 50 of 2,500 by priority", 0, many(20, (i) => [json({ model: MODEL, filter: team(i), sort: [{ field: "priority", direction: "desc" }], limit: 50 }), ""]), 20],
+    ["full text, top 20", 0, many(100, (i) => [json({ model: MODEL, filter: { type: "text", field: "title", query: words[(i * 13) % 300] }, sort: [{ field: "_score", direction: "desc" }], limit: 20 }), ""]), 100],
+    ["page 100 of a group of 500", 0, many(40, (i) => [json({ ...group(i), sort: [{ field: "sortKey", direction: "asc" }], limit: 100 }), ""]), 40],
+    ["count a group of 500", 1, many(40, (i) => [json(group(i)), ""]), 40],
+    ["prefix search, 100 by key", 0, many(100, (i) => [json({ model: MODEL, filter: { type: "and", clauses: [team(i), { type: "text", field: "title", query: words[(i * 13) % 300]!.slice(0, 3), prefix: true }] }, sort: [{ field: "sortKey", direction: "asc" }], limit: 100 }), ""]), 100],
+    ["scan an index, 2,500", 2, many(8, (i) => ["teamId", `t${(i % 4) * 5}`]), 8],
+  ];
+  const calls = new W().u32(sets.reduce((n, s) => n + s[2].length, 0));
+  for (const [, code, list] of sets) for (const [a, b] of list) calls.u8(code).str(a).str(b);
+  const least = (xs: number[]) => xs.reduce((a, b) => Math.min(a, b)), line = (name: string, us: number[][], n: number) => { const [a, b] = us.map((x) => (least(x) * 1000) / n) as [number, number]; console.log(`${name.padEnd(46)} rust ${a.toFixed(2).padStart(9)} us  blood ${b.toFixed(2).padStart(9)} us  blood/rust ${(b / a).toFixed(2)}`); };
+  for (const [state, manifest, held] of [["loaded", empty, layer(rows)], ["flushed", flushed, layer(new Map())]] as const) {
+    const input = new W().bytes(described).bytes(manifest).raw(held).raw(calls.done()).done();
+    // Cold reads need a view of their own each time.
+    const cold: number[][] = [[], []];
+    for (let i = 0; i < 3 && !process.argv.includes("--timed"); i++) engines.forEach((e, k) => { const v = new Engine(e.name, arg(e.name)); for (const [key, x] of e.objects) v.objects.set(key, x); const view = v.view(input), t0 = performance.now(); view.run(0, 5000); cold[k]!.push(performance.now() - t0); });
+    if (cold[0]!.length) line(`${state}: get, first`, cold, 5000);
+    const views = engines.map((e) => e.view(input));
+    let at = 0;
+    for (const [name, , list] of sets) {
+      const times: number[][] = [[], []], to = at + list.length;
+      if (!`${state}: ${name}`.includes(arg("timed", ""))) { at = to; continue; }
+      const [a, b] = views.map((v) => v.run(at, to)) as [number, number];
+      if (a !== b || a <= 0) throw new Error(`bench ${name}: ${a} and ${b}`);
+      const rounds = Number(arg("rounds", "15"));
+      for (let i = 0; i < rounds; i++) for (const k of i % 2 ? [1, 0] : [0, 1]) {
+        // The least of many runs: what else the machine does only adds to one.
+        for (const end = performance.now() + 25; performance.now() < end;) { const t0 = performance.now(); views[k]!.run(at, to); times[k]!.push(performance.now() - t0); }
+      }
+      line(`${state}: ${name}`, times, list.length);
+      at = to;
+    }
+  }
+}
+if (process.argv.includes("--bench")) await bench();

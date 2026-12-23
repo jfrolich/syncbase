@@ -9,8 +9,13 @@ pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transform
     sweep_orphans(m)
     let caches = ReadCaches.new()
     for s in m.segments { caches.load_segment(s.id,m,transformer)? }
-    let e = SyncbaseEngine { schema, manifest: m.clone(), transformer, next_segment_num: num+1, deleted, caches: ReadCaches.new() }
-    replay_log(mut e,{ key => flushed_lookup(m,transformer,mut caches,key) })?
+    // Replay changes the head and memtable. Its immutable base lookup only
+    // needs the segment directory; move it aside instead of cloning the root.
+    let base = Manifest.new()
+    base.segments = std.mem.take(mut m.segments)
+    let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: ReadCaches.new() }
+    replay_log(mut e,{ key => flushed_lookup(base,transformer,mut caches,key) })?
+    e.manifest.segments = move base.segments
     e.caches = move caches
     e
 }

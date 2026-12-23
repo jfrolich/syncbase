@@ -15,6 +15,7 @@ priv struct FlushJob {
     warm: Vec<RowKey> = [], warm_at: u64 = 0
     warm_specs: Vec<(QuerySpec,Option<SyncFilter>)> = []
     planned: bool = false
+    lists: Vec<ListWarm> = []
 }
 
 priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
