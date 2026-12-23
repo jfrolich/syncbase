@@ -135,7 +135,8 @@ function twist(s: string, r: Rng): string {
     case 4: return swap(/(?<!"(?:dedupMinKey|partitionId|Id|x|kind)":)(?<=:)"[^"\\]*"/g, r.pick(["null", "7", '"\\ud800"', '"\\ud83d\\ude00"', '"\\/\\b\\u00e9"', '"\\q"', '{"rows":1}']));
     case 5: return swap(/\[[^[\]{}]*\]/g, r.pick(["null", "{}", "[1]", "[1,2,3]", "[1,2,]", '["a"]']));
     case 6: return swap(/null/g, r.pick(["{}", "0", '""', "nul"]));
-    case 7: return swap(/\{[^{}]*\}/g, r.pick(["null", "[]", "{}", "$,"]));
+    // Not "[]": serde takes it for a record without required fields, Blood takes no list for a record.
+    case 7: return swap(/\{[^{}]*\}/g, r.pick(["null", "[true]", "{}", "$,"]));
     default: return s + r.pick([" ", "\n\t\r ", "x", "{}", "\u00a0"]);
   }
 }
@@ -202,6 +203,8 @@ function queries(r: Rng) {
   });
   let s = jsonText(spec);
   if (r.next() < 0.3) s = s.replace(r.pick([/"t":"\w+"/g, /"type":"\w+"/g, /"v":[^,}]*/g, /"(asc|last|value|sum)"/g, /"field":/g, /null/g]), (m) => (r.next() < 0.5 ? m : r.pick(['"t":"I64"', '"t":"F64"', '"type":"all"', '"v":1', '"v":null', '"x"', '"Field":', "[]"])));
+  // serde takes "[]" for a record without required fields; Blood takes no list for a record.
+  s = s.replaceAll('"scoreStats":[]', '"scoreStats":[1]');
   const x = ask(`query ${s}`, 6, new W().bytes(utf8(s)).done());
   if (typeof x === "number") { tally("queries refused"); return; }
   tally(["", "valid queries", "senseless queries", "queries over a limit"][x[x.length - 1]!]!);
@@ -396,18 +399,30 @@ function history(r: Rng) {
     const alike = stores[0]!.chains.flat().join() === stores[1]!.chains.flat().join();
     const asJson = flag(), split = flag(0.3), odd = r.next();
     /** The spec as a host writes it. */
-    const mergeJson = (chains: string[][], others: { model: string; id: string }[][]) => {
+    const mergeJson = (chains: string[][], others: { model: string; id: string }[][], id = prefix, resume = {}) => {
       const file = (f: string) => {
         const m = JSON.parse(f), k = known ? range(f) : null;
         const keys = k ? (split ? { minKey: k[0], maxKey: k[0], dedupMinKey: k[1], dedupMaxKey: k[1] } : { minKey: k[0], maxKey: k[1] }) : odd < 0.5 ? { maxKey: null } : {};
         return { key: m.id, byteSize: m.byteSize, ...(located ? { footer: m.footer } : {}), ...keys };
       };
       return JSON.stringify({
-        inputs: chains.map((c) => c.map(file)), targetLevel: 2, schemaVersion: version, blockSize: block, maxSegmentBytes: target, readAheadBytes: ahead, maxSyncGroups: groups, idPrefix: prefix,
+        inputs: chains.map((c) => c.map(file)), targetLevel: 2, schemaVersion: version, blockSize: block, maxSegmentBytes: target, readAheadBytes: ahead, maxSyncGroups: groups, idPrefix: id, ...resume,
         ...(prune !== null ? { pruneTombstones: true, tombstoneWatermark: prune } : odd < 0.5 ? { tombstoneWatermark: seq } : {}), deeperRanges: others.map(([minKey, maxKey]) => ({ minKey, maxKey })),
         dedupBeforeSeq: before, dedupBeforeCreatedAtMs: since, compactBuiltinCrdts: fold, schema: schemaJson(), extra: 1,
       });
     };
+    const some = stores[0]!.chains.slice(lo, hi).flat().map(range).filter((k) => !!k);
+    if (asJson && some.length) {
+      // A host goes on from a key and a number that it kept. Only the answers count, not the files.
+      const resume = { resumeAfterKey: r.pick(r.pick(some)!), startOutputNum: r.int(3) };
+      const x = must("row merges resumed from JSON", 10, (s) => new W().u32(t).u8(1).bytes(utf8(mergeJson(s.chains.slice(lo, hi), [], "resumed", resume))).u8(0));
+      if (exact) for (;;) {
+        const metas = x.map((a) => a.text());
+        both("output of a resumed row merge", metas);
+        if (!metas[0]) break;
+      }
+      for (const e of engines) for (const k of [...e.objects.keys()]) if (k.startsWith("resumed")) e.objects.delete(k);
+    }
     if (asJson) tally("row merges from JSON");
     const x = must(interrupt ? "row merges, interrupted" : "row merges", 10, (s) => {
       const others = [...s.chains.slice(0, lo), ...s.chains.slice(hi)].flat().map(range).filter((k) => !!k);
@@ -470,7 +485,9 @@ function history(r: Rng) {
     same(`seed ${seed}: a step is due`, x[0]!.u8(), x[1]!.u8());
     if (!x[0]!.left && !x[1]!.left) return;
     const jobs = x.map((a) => a.text()), specs = x.map((a) => a.text());
-    both("job", jobs); both("merge spec", specs); jsonOf(4, specs); jsonOf(3, [JSON.stringify(schemaJson())], false);
+    both("job", jobs); both("merge spec", specs); jsonOf(4, specs);
+    const at = `"resumeAfterKey":{"model":"Issue","index_name":"${r.pick(["", "status"])}","key_value":"a\\u0000"},"startOutputNum":${1 + r.int(9)}`;
+    jsonOf(4, specs.map((s) => s.replace('"startOutputNum":0', at))); jsonOf(3, [JSON.stringify(schemaJson())], false);
     jsonOf(5, jobs, base[0]!.levels === null, base.map((s) => s.index));
     tally(`index steps ${["to merge", "to reclaim", "forced"][x[0]!.u8()]}${interrupt ? ", interrupted" : ""}`); x[1]!.u8();
     const inputs = x.map((a) => Array.from({ length: a.u32() }, () => a.text()));
