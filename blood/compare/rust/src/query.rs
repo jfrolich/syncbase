@@ -29,7 +29,7 @@ pub unsafe extern "C" fn sb_query(op: u32, p: *const u8, n: usize, out: *mut u8,
 fn run(op: u32, r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     match op {
         0 => layers(r, w),
-        _ => Err(Error::Validation("op".into())),
+        _ => crate::session::run(op, r, w),
     }
 }
 

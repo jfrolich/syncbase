@@ -1,0 +1,341 @@
+/// What a running query has read: footers, blocks and rows, each a pinned slot of the
+/// `ReadCaches`, and what it asks its caller for.
+namespace syncbase.core
+
+/// Bytes that an execution asked for.
+@derive(Eq)
+pub struct IoStats {
+    /// Steps that asked for something.
+    rounds: u64 = 0
+    requests: u64 = 0
+    bytes: u64 = 0
+    /// Distinct objects.
+    objects: u64 = 0
+    index_footers: u64 = 0
+    index_footer_bytes: u64 = 0
+    index_blocks: u64 = 0
+    index_block_bytes: u64 = 0
+    segment_footers: u64 = 0
+    segment_footer_bytes: u64 = 0
+    data_blocks: u64 = 0
+    data_block_bytes: u64 = 0
+    /// Footers, and lists and blocks, that were in the caches.
+    footer_cache_hits: u64 = 0
+    block_cache_hits: u64 = 0
+}
+
+/// How an execution uses the `ReadCaches` it is given.
+pub struct CacheUse {
+    /// Names the store in caches that serve several; an engine has caches of its own.
+    store: str = ""
+    /// Whether to find footers in the caches and to leave them there.
+    footers: bool = true
+    /// The same for blocks, lists and row ids.
+    blocks: bool = true
+}
+
+/// What `key` of this store is called in the caches.
+fn CacheUse.name(u: CacheUse, key: str) -> str {
+    if u.store.is_empty() { return key.clone() }
+    let out: str = ""
+    push_name(mut out, u.store)
+    out.push(key)
+    out
+}
+
+@derive(Copy, Eq, Ord)
+enum WantKind { IndexFooter, IndexBlock, SegmentFooter, DataBlock }
+
+/// A byte range of a file or a segment, by its place in `ExecIo`.
+@derive(Copy, Eq, Ord)
+struct Want { kind: WantKind, at: u64, offset: u64, len: u64 }
+
+struct Asked { request: BlockRequest, want: Want, taken: bool = false }
+
+/// What the caller supplied to one step: `wants` ascend, each with its place in `bytes`.
+struct Supply { wants: Vec<(Want, u64)>, bytes: view Vec<[u8]> }
+
+fn Supply.get(s: Supply, w: Want) -> Option<[u8]> {
+    let i = s.wants.view_of().partition_point { x => x.0 < w }
+    if i < s.wants.len() && s.wants[i].0 == w { .Some(s.bytes[s.wants[i].1]) } else { .None }
+}
+
+const NO_PIN: u64 = std.u64.MAX
+
+struct ExecFile { meta: IndexFileMeta, object: str, name: str, footer: u64 = NO_PIN, seen: bool = false, counted: bool = false }
+/// `number` is what the cache of data blocks calls the segment.
+struct ExecSegment { meta: SegmentMeta, name: str, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
+
+/// Where a row is.
+@derive(Copy)
+enum Found {
+    Unknown,
+    /// No segment has it.
+    Missing,
+    /// In memory, by its document.
+    Tail(u64),
+    /// In a pinned data block.
+    Block { slot: u64, pos: u64 },
+    /// Joined from several segments, in `ExecIo.merged`.
+    Merged(u64),
+}
+
+struct ExecIo {
+    cache: CacheUse
+    transformer: Transformer
+    /// That can hold keys of the model, oldest first.
+    files: Vec<ExecFile>
+    /// That can hold rows of the model, in read order.
+    segments: Vec<ExecSegment>
+    /// Pinned slots of decoded blocks, by `file << 32 | block`.
+    index_blocks: SortedMap<u64, u64> = SortedMap.new<u64, u64>()
+    data_blocks: SortedMap<u64, u64> = SortedMap.new<u64, u64>()
+    merged: Vec<StoredRow> = []
+    missing: Vec<Want> = []
+    /// Ascending by request.
+    asked: Vec<Asked> = []
+    stats: IoStats = IoStats {}
+    rows_fetched: u64 = 0
+}
+
+/// Take what the caller supplies: ranges asked for and not supplied yet.
+fn ExecIo.accept(mut io: ExecIo, requests: Vec<BlockRequest>, bytes: Vec<[u8]>) -> Vec<(Want, u64)> fails { Error, StoreError } {
+    if requests.len() != bytes.len() { fail StoreError.Invalid }
+    let out: Vec<(Want, u64)> = []
+    for i in 0..requests.len() {
+        let .Some(p) = io.find_asked(requests[i]) else { fail StoreError.Invalid }
+        if io.asked[p].taken { fail StoreError.Invalid }
+        if bytes[i].len() != requests[i].len { fail Error.Corrupt }
+        io.asked[p].taken = true
+        out.push((io.asked[p].want, i))
+    }
+    io.asked.retain { a => !a.taken }
+    io.missing.clear()
+    out.sort()
+    out
+}
+
+fn ExecIo.find_asked(io: ExecIo, r: BlockRequest) -> Option<u64> {
+    let p = io.asked.view_of().partition_point { a => a.request < r }
+    if p < io.asked.len() && io.asked[p].request == r { .Some(p) } else { .None }
+}
+
+fn ExecIo.want(mut io: ExecIo, w: Want) {
+    // Rows of one block ask for it one after the other.
+    if io.missing.len() == 0 || io.missing[io.missing.len() - 1] != w { io.missing.push(w) }
+}
+
+/// The requests of this step, ascending, and their counts.
+fn ExecIo.ask(mut io: ExecIo) -> Vec<BlockRequest> {
+    let wants = std.mem.take(mut io.missing)
+    wants.sort()
+    wants.dedup()
+    let fresh: Vec<Asked> = []
+    io.stats.rounds += 1
+    for w in wants {
+        io.stats.requests += 1
+        io.stats.bytes += w.len
+        match w.kind {
+            .IndexFooter => { io.stats.index_footers += 1; io.stats.index_footer_bytes += w.len }
+            .IndexBlock => { io.stats.index_blocks += 1; io.stats.index_block_bytes += w.len }
+            .SegmentFooter => { io.stats.segment_footers += 1; io.stats.segment_footer_bytes += w.len }
+            .DataBlock => { io.stats.data_blocks += 1; io.stats.data_block_bytes += w.len }
+        }
+        let of_index = w.kind is .IndexFooter | .IndexBlock
+        let object = if of_index { io.files[w.at].object.clone() } else { io.segments[w.at].meta.id.clone() }
+        let seen = if of_index { io.files[w.at].seen } else { io.segments[w.at].seen }
+        if !seen { io.stats.objects += 1 }
+        if of_index { io.files[w.at].seen = true } else { io.segments[w.at].seen = true }
+        fresh.push(Asked { request: BlockRequest { object, offset: w.offset, len: w.len }, want: w })
+    }
+    fresh.sort_by { a, b => a.request.cmp(b.request) }
+    fresh.dedup_by { a, b => a.request == b.request }
+    let out: Vec<BlockRequest> = [a.request.clone() for a in fresh]
+    // What was not supplied since the last step is still awaited.
+    io.asked.append_move(fresh)
+    io.asked.sort_by { a, b => a.request.cmp(b.request) }
+    io.asked.dedup_by { a, b => a.request == b.request }
+    out
+}
+
+/// Pin the footers of all index files; false if some have to be read first.
+fn ExecIo.index_footers(mut io: ExecIo, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
+    let complete = true
+    for i in 0..io.files.len() {
+        if io.files[i].footer != NO_PIN {
+            // As Rust does, count a footer that an earlier step read as a hit too.
+            if !io.files[i].counted { io.stats.footer_cache_hits += 1 }
+            io.files[i].counted = true
+            continue
+        }
+        let loc = io.files[i].meta.footer
+        let w = Want { kind: .IndexFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
+        let given = s.get(w)
+        let pin: Option<u64> = if io.cache.footers { c.footers.index.take_pin(io.files[i].name) } else { .None }
+        if pin is .Some(slot) {
+            // Another execution of the same step may have read what this one asked for.
+            if given.is_none() {
+                io.stats.footer_cache_hits += 1
+                io.files[i].counted = true
+            }
+            io.files[i].footer = slot
+        } else if given is .Some(bytes) {
+            let f = IndexFooter.read(bytes, loc, io.files[i].object, io.transformer)?
+            let name: Option<str> = if io.cache.footers { .Some(io.files[i].name.clone()) } else { .None }
+            io.files[i].footer = keep(mut c.footers.index, name, f, 0, std.u64.MAX)
+        } else {
+            loc.check_index(io.files[i].meta.byte_size)?
+            io.want(w)
+            complete = false
+        }
+    }
+    complete
+}
+
+/// Pin the footer of a segment; false if it has to be read first.
+fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
+    if io.segments[i].footer != NO_PIN { return true }
+    let loc = io.segments[i].meta.footer
+    let w = Want { kind: .SegmentFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
+    let given = s.get(w)
+    let pin: Option<u64> = if io.cache.footers { c.footers.segments.take_pin(io.segments[i].name) } else { .None }
+    if pin is .Some(slot) {
+        if given.is_none() { io.stats.footer_cache_hits += 1 }
+        io.segments[i].footer = slot
+    } else if given is .Some(bytes) {
+        let f = SegmentFooter.read(bytes, loc, io.segments[i].meta.id, io.transformer)?
+        let name: Option<str> = if io.cache.footers { .Some(io.segments[i].name.clone()) } else { .None }
+        let weight = f.weight()
+        io.segments[i].footer = keep(mut c.footers.segments, name, f, weight, std.u64.MAX)
+    } else {
+        let size = io.segments[i].meta.byte_size
+        if size < TRAILER_BYTES || loc.offset < 8 || loc.offset > size - TRAILER_BYTES || w.len > size - TRAILER_BYTES - loc.offset { fail Error.Corrupt }
+        io.want(w)
+        return false
+    }
+    if io.cache.blocks {
+        let blocks = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.blocks.len() } else { 0 }
+        io.segments[i].number = c.blocks.number(io.segments[i].name, blocks)
+    }
+    true
+}
+
+/// Pin block `b` of index file `f`, whose footer is there. `None` after asking for it.
+fn ExecIo.index_block(mut io: ExecIo, f: u64, b: u64, s: Supply, mut c: ReadCaches) -> Option<u64> needs { BlockHost } fails { Error, StoreError } {
+    let key = (f << 32) | b
+    if io.index_blocks.find(key) is .Some(p) { return .Some(io.index_blocks.value(p).to_owned()) }
+    let .Some(footer) = c.footers.index.at(io.files[f].footer) else { fail Error.Corrupt }
+    let w = Want { kind: .IndexBlock, at: f, offset: footer.blocks[b].offset, len: footer.blocks[b].size.to_u64() }
+    let name: Option<str> = if io.cache.blocks { .Some("$b:${io.files[f].name}") } else { .None }
+    if name is .Some(n) && c.index_blocks.take_pin(n) is .Some(slot) {
+        io.stats.block_cache_hits += 1
+        let _ = io.index_blocks.insert(key, slot)
+        return .Some(slot)
+    }
+    let .Some(bytes) = s.get(w) else {
+        io.want(w)
+        return .None
+    }
+    let block = footer.read_block(b, bytes, io.files[f].object, io.transformer)?
+    let most = c.index_blocks.budget
+    let slot = keep(mut c.index_blocks, name, block, w.len, most)
+    c.rebalance()
+    let _ = io.index_blocks.insert(key, slot)
+    .Some(slot)
+}
+
+/// Pin block `b` of segment `i`, whose footer is there. `None` after asking for it.
+fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCaches) -> Option<u64> needs { BlockHost } fails { Error, StoreError } {
+    let key = (i << 32) | b
+    if io.data_blocks.find(key) is .Some(p) { return .Some(io.data_blocks.value(p).to_owned()) }
+    if io.cache.blocks && c.blocks.data.get(.Main, io.segments[i].number, b) is .Some(slot) {
+        io.stats.block_cache_hits += 1
+        c.blocks.data.pin(slot)
+        let _ = io.data_blocks.insert(key, slot)
+        return .Some(slot)
+    }
+    let .Some(footer) = c.footers.segments.at(io.segments[i].footer) else { fail Error.Corrupt }
+    let w = Want { kind: .DataBlock, at: i, offset: footer.blocks[b].offset, len: footer.blocks[b].size.to_u64() }
+    let .Some(bytes) = s.get(w) else {
+        io.want(w)
+        return .None
+    }
+    let block = footer.read_block(b, bytes, io.segments[i].meta.id, io.transformer)?
+    let slot = if io.cache.blocks { c.blocks.data.insert_pinned(io.segments[i].number, b, block) } else { c.blocks.data.add_pinned(block) }
+    let _ = io.data_blocks.insert(key, slot)
+    .Some(slot)
+}
+
+/// Join the versions of a row in all segments. `Unknown` after asking for some.
+fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) -> Found needs { BlockHost } fails { Error, StoreError } {
+    let out: Found = .Missing
+    let joined: Option<StoredRow> = .None
+    let ready = true
+    for i in 0..io.segments.len() {
+        if !io.segments[i].meta.may_hold(key) { continue }
+        if !io.segment_footer(i, s, mut c)? {
+            ready = false
+            continue
+        }
+        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key) } else { .None }
+        let .Some(b) = at else { continue }
+        let .Some(slot) = io.data_block(i, b, s, mut c)? else {
+            ready = false
+            continue
+        }
+        let block = c.blocks.data.slots[slot].block
+        let pos = block.lower(key)?
+        if pos == block.rows.len() || block.compare(pos, key)? != .Equal { continue }
+        if out is .Missing {
+            out = .Block { slot, pos }
+            continue
+        }
+        if joined.is_none() && out is .Block { slot: first, pos: at } {
+            joined = .Some(StoredRow { row: c.blocks.data.slots[first].block.rows[at].row.clone(), doc: c.blocks.data.slots[first].block.rows[at].doc })
+        }
+        if std.mem.take(mut joined) is .Some(row) {
+            row.merge_from(block.rows[pos].row, block.rows[pos].doc)?
+            joined = .Some(move row)
+        }
+    }
+    if !ready { return .Unknown }
+    io.rows_fetched += 1
+    if move joined is .Some(row) {
+        io.merged.push(move row)
+        out = .Merged(io.merged.len() - 1)
+    }
+    out
+}
+
+/// The stored row at `f`, if it is one of a segment.
+@inline
+fn ExecIo.stored(io: ExecIo, f: Found, c: ReadCaches) -> Option<view Packed> from { io, c } {
+    match f {
+        .Block { slot, pos } => .Some(c.blocks.data.row(slot, pos))
+        .Merged(i) => .Some(io.merged[i].row)
+        _ => .None
+    }
+}
+
+/// The document stored with a row.
+fn ExecIo.stored_doc(io: ExecIo, f: Found, c: ReadCaches) -> Option<u64> {
+    match f {
+        .Block { slot, pos } => c.blocks.data.slots[slot].block.rows[pos].doc
+        .Merged(i) => io.merged[i].doc
+        _ => .None
+    }
+}
+
+/// Let go of all slots.
+fn ExecIo.close(mut io: ExecIo, mut c: ReadCaches) {
+    for f in mut io.files {
+        if f.footer != NO_PIN { c.footers.index.unpin(f.footer) }
+        f.footer = NO_PIN
+    }
+    for g in mut io.segments {
+        if g.footer != NO_PIN { c.footers.segments.unpin(g.footer) }
+        g.footer = NO_PIN
+    }
+    while io.index_blocks.pop_last() is .Some(e) { c.index_blocks.unpin(e.1) }
+    while io.data_blocks.pop_last() is .Some(e) { c.blocks.data.unpin(e.1) }
+}

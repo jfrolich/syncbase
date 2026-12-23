@@ -4,7 +4,7 @@
  *
  *   bun blood/compare/store.ts --rust <rust.wasm> --blood <blood.wasm> [--seeds 200] [--from 1] [--only objects,log] [--bench]
  */
-import { arg, Engine, files, issueRow, rng, type Rng, same, utf8, W } from "./shared";
+import { arg, Engine, files, In, issueRow, type Json, jsonText, rng, type Rng, same, utf8, W } from "./shared";
 
 const rust = new Engine("rust", arg("rust")), blood = new Engine("blood", arg("blood"));
 const engines = [rust, blood];
@@ -67,14 +67,6 @@ function log(r: Rng) {
   tally("log calls", n);
 }
 
-type Json = null | boolean | number | bigint | string | Json[] | { [k: string]: Json };
-/** JSON text with bigints as integers, as serde_json writes them. */
-const jsonText = (x: Json): string => {
-  if (typeof x === "bigint") return String(x);
-  if (Array.isArray(x)) return `[${x.map(jsonText).join()}]`;
-  if (x === null || typeof x !== "object") return JSON.stringify(x);
-  return `{${Object.entries(x).map(([k, v]) => `${JSON.stringify(k)}:${jsonText(v)}`).join()}}`;
-};
 const blob = (x: Json) => new W().bytes(utf8(jsonText(x))).done();
 
 /** Random manifests, in the shapes Rust and the TypeScript hosts write. */
@@ -239,18 +231,6 @@ type Field = { name: string; indexed: boolean; text: boolean; codec?: string };
 type Schema = { name: string; fields: Field[]; indexes: { name: string; fields: string[] }[] }[];
 /** A store as its manifest has it: segments in chains of disjoint keys, oldest first. */
 type Store = { chains: string[][]; index: string; levels: string | null };
-
-/** Reads the records of an answer. */
-class In {
-  private at = 0;
-  private readonly d: DataView;
-  constructor(readonly x: Uint8Array) { this.d = new DataView(x.buffer, x.byteOffset, x.length); }
-  get left() { return this.x.length - this.at; }
-  u8() { return this.x[this.at++]!; }
-  u32() { this.at += 4; return this.d.getUint32(this.at - 4, true); }
-  text() { const n = this.u32(); this.at += n; return Buffer.from(this.x.subarray(this.at - n, this.at)).toString(); }
-  rest() { return this.x.slice(this.at); }
-}
 
 const ids = (s: Store) => s.chains.flat().map((x) => JSON.parse(x).id as string);
 const runIds = (index: string) => ((JSON.parse(index).runs ?? []) as { id: string }[]).map((x) => x.id);

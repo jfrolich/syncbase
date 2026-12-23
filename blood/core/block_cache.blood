@@ -2,7 +2,7 @@
 /// bytes. The cache owns its blocks and names them by slot: read `slots[slot].block`. (A
 /// function that lends the block made scans a quarter slower.) A slot stays good until the
 /// next `insert`, `forget_segment`, `set_budget` or `clear`, after which `find` tells
-/// where the block is now.
+/// where the block is now. A pinned slot keeps its block until it is unpinned.
 namespace syncbase.core
 
 /// About 30,000 rows of 1 KB.
@@ -34,7 +34,15 @@ pub struct CacheStats {
     evictions: u64 = 0
 }
 
-pub struct CacheSlot { block: Block, priv segment: u64, priv index: u64, priv newer: u32 = NO_SLOT, priv older: u32 = NO_SLOT }
+pub struct CacheSlot {
+    block: Block
+    /// `std.u64.MAX` once the block is not in the cache.
+    priv segment: u64
+    priv index: u64
+    priv newer: u32 = NO_SLOT
+    priv older: u32 = NO_SLOT
+    priv pins: u32 = 0
+}
 
 pub struct BlockCache {
     budget: u64 = BLOCK_CACHE_BYTES
@@ -105,12 +113,50 @@ pub fn BlockCache.insert(mut c: BlockCache, role: CacheRole, segment: u64, index
     if old != NO_SLOT { c.remove(old) }
     c.bytes += block.weight
     c.len += 1
-    let slot = c.free.try_pop() ?? c.slots.len().to_u32()
-    if slot.to_u64() == c.slots.len() { c.slots.push(CacheSlot { block, segment, index }) } else { c.slots[slot.to_u64()] = CacheSlot { block, segment, index } }
+    let slot = c.put(CacheSlot { block, segment, index })
     c.table[segment][index] = slot
     c.link_newest(slot)
     c.evict()
     slot.to_u64()
+}
+
+priv fn BlockCache.put(mut c: BlockCache, move s: CacheSlot) -> u32 {
+    let slot = c.free.try_pop() ?? c.slots.len().to_u32()
+    if slot.to_u64() == c.slots.len() { c.slots.push(s) } else { c.slots[slot.to_u64()] = s }
+    slot
+}
+
+/// A row of a cached block. Slower than to go there directly.
+fn BlockCache.row(c: BlockCache, slot: u64, pos: u64) -> view Packed { c.slots[slot].block.packed(pos) }
+fn Block.packed(b: Block, pos: u64) -> view Packed { b.rows[pos].row }
+
+/// Keep the block in a slot in place until as many calls of `unpin`.
+pub fn BlockCache.pinned(c: BlockCache) -> u64 { c.slots.count { s => s.pins > 0 } }
+pub fn BlockCache.pin(mut c: BlockCache, slot: u64) { c.slots[slot].pins += 1 }
+
+pub fn BlockCache.unpin(mut c: BlockCache, slot: u64) {
+    c.slots[slot].pins -= 1
+    if c.slots[slot].pins == 0 && c.slots[slot].segment == std.u64.MAX { c.empty(slot.to_u32()) }
+}
+
+/// Take a block that belongs to no segment here, and pin its slot. Unpinning drops it.
+pub fn BlockCache.add_pinned(mut c: BlockCache, move block: Block) -> u64 {
+    let s = CacheSlot { block, segment: std.u64.MAX, index: 0, pins: 1 }
+    c.put(s).to_u64()
+}
+
+/// `insert`, and pin the slot. A block that is not admitted gets a slot too.
+pub fn BlockCache.insert_pinned(mut c: BlockCache, segment: u64, index: u64, move block: Block) -> u64 {
+    if block.weight > c.budget || index >= c.table[segment].len() { return c.add_pinned(block) }
+    let slot = c.insert(.Main, segment, index, block)
+    c.pin(slot)
+    slot
+}
+
+/// Free a slot that is out of the cache.
+priv fn BlockCache.empty(mut c: BlockCache, slot: u32) {
+    c.slots[slot.to_u64()] = CacheSlot { block: Block {}, segment: std.u64.MAX, index: 0 }
+    c.free.push(slot)
 }
 
 /// Free the block that was not admitted.
@@ -161,14 +207,15 @@ priv fn CacheRoleStats.add(mut s: CacheRoleStats, n: CacheRoleStats) {
     s.inserts += n.inserts
 }
 
-/// Free a slot and its block.
+/// Take a block out of the cache; if it is pinned, its slot stays.
 priv fn BlockCache.remove(mut c: BlockCache, slot: u32) {
     c.unlink(slot)
-    let old = std.mem.replace(mut c.slots[slot.to_u64()], CacheSlot { block: Block {}, segment: std.u64.MAX, index: 0 })
-    c.table[old.segment][old.index] = NO_SLOT
-    c.bytes -= old.block.weight
+    let s = slot.to_u64()
+    c.table[c.slots[s].segment][c.slots[s].index] = NO_SLOT
+    c.bytes -= c.slots[s].block.weight
     c.len -= 1
-    c.free.push(slot)
+    c.slots[s].segment = std.u64.MAX
+    if c.slots[s].pins == 0 { c.empty(slot) }
 }
 
 priv fn BlockCache.unlink(mut c: BlockCache, slot: u32) {

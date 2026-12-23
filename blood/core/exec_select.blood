@@ -1,0 +1,673 @@
+/// Which documents a query matches and which of them can be on its page, as far as the lists
+/// tell.
+namespace syncbase.core
+
+fn DocAnswer.possible(a: DocAnswer) -> DocSet64 { if a.maybe.is_empty() { a.sure.clone() } else { a.sure.union(a.maybe) } }
+
+/// What the leaves say, put together.
+priv fn eval_node(n: Node, leaves: Vec<DocAnswer>, universe: DocSet64) -> DocAnswer {
+    match n {
+        .All => DocAnswer { sure: universe.clone() }
+        .Empty => DocAnswer {}
+        .Residual(_) => DocAnswer { maybe: universe.clone() }
+        .Leaf(i) => leaves[i].clone()
+        .And(list) => {
+            if list.is_empty() { return DocAnswer { sure: universe.clone() } }
+            let out = eval_node(list[0], leaves, universe)
+            let possible = out.possible()
+            for i in 1..list.len() {
+                let a = eval_node(list[i], leaves, universe)
+                possible = possible.intersect(a.possible())
+                out.sure = out.sure.intersect(a.sure)
+            }
+            out.maybe = possible.difference(out.sure)
+            out
+        }
+        .Or(list) => {
+            let out = DocAnswer {}
+            for x in list {
+                let a = eval_node(x, leaves, universe)
+                out.maybe.union_with(a.maybe)
+                out.sure.union_with(a.sure)
+            }
+            out.maybe = out.maybe.difference(out.sure)
+            out
+        }
+        .Not(x) => {
+            let a = eval_node(x, leaves, universe)
+            DocAnswer { sure: universe.difference(a.possible()), maybe: a.maybe.intersect(universe) }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum InRange { Yes, Maybe, No }
+
+priv fn at_bound(key: str, b: OrdBound) -> InRange { if b.check_lossy && ordered_key_is_lossy(key) { .Maybe } else if b.inclusive { .Yes } else { .No } }
+
+/// A key that is no less than `lo` and no greater than `hi`.
+priv fn classify(key: str, lo: Option<OrdBound>, hi: Option<OrdBound>) -> InRange {
+    let a: InRange = if lo is .Some(b) && b.key == key { at_bound(key, b) } else { .Yes }
+    let b: InRange = if hi is .Some(x) && x.key == key { at_bound(key, x) } else { .Yes }
+    if a == .No || b == .No { .No } else if a == .Maybe || b == .Maybe { .Maybe } else { .Yes }
+}
+
+fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: ReadCaches) -> DocAnswer fails { Error } {
+    let out = DocAnswer {}
+    match leaf {
+        .Key { key, exact } => {
+            let ids = DocSet64 {}
+            e.add_key(ListReq.key(key.model, key.index, key.key), c, mut ids)
+            t.add_list(key.index, key.key, mut ids)
+            if exact { out.sure = ids } else { out.maybe = ids }
+        }
+        .OrdRange { index, lo, hi, all_maybe } => {
+            let q = ListReq { range: true, model: e.spec.model.clone(), index: index.clone(), lo: ord_key(lo), hi: ord_key(hi) }
+            if e.reqs.find_index({ x => x == q }) is .Some(i) {
+                for x in e.lists[i] {
+                    let .Some(l) = c.lists.at(x.slot) else { continue }
+                    let n = l.entries.len()
+                    for k in 0..n {
+                        // Only the ends of a range can equal its bounds.
+                        let place: InRange = if k == 0 || k + 1 == n { classify(l.key(k), lo, hi) } else { .Yes }
+                        if place == .No { continue }
+                        if place == .Maybe || all_maybe { l.add_to(k, mut out.maybe) } else { l.add_to(k, mut out.sure) }
+                    }
+                }
+            }
+            for i in 0..t.models.len() {
+                let m = t.models[i]
+                let .Some(x) = m.index(index) else { continue }
+                let keys = m.keys(x)
+                let (p, end) = m.key_range(x, included(q.lo), included(q.hi))
+                let (sure, maybe) = (DocSet {}, DocSet {})
+                while p < end {
+                    let place = classify(keys.key(p), lo, hi)
+                    if place == .Maybe || (place == .Yes && all_maybe) { maybe.union_with(keys.value(p)) } else if place == .Yes { sure.union_with(keys.value(p)) }
+                    p = keys.next(p)
+                }
+                out.sure.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), sure))
+                out.maybe.union_with(DocSet64.from_part(TAIL_HIGH | i.to_u32(), maybe))
+            }
+        }
+        .Ids(ids) => for id in ids {
+            if t.find(id) is .Some(doc) && t.is_live(doc) { let _ = out.sure.insert(doc) }
+            let .Ok(at) = try e.ids.binary_search(id) else { continue }
+            if e.io.stored(e.id_rows[at], c) is .Some(row) && row.visible {
+                let .Some(doc) = e.io.stored_doc(e.id_rows[at], c) else { fail .Corrupt }
+                let _ = out.sure.insert(doc)
+            }
+        }
+    }
+    out
+}
+
+/// Which documents match, and their scores.
+fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fails { Error } {
+    let .Some(auth) = c.auth.at(e.auth) else { fail .Corrupt }
+    let gone = auth.deleted.union(e.masked)
+    gone.union_with(e.hidden)
+    let may: Option<DocSet64> = .None
+    if e.filter is .Some(f) {
+        let set: DocSet64 = auth.authorized.clone() ?? DocSet64 {}
+        t.add_list(SYNC_GROUP_INDEX, "", mut set)
+        for g in f.sync_groups { t.add_list(SYNC_GROUP_INDEX, g, mut set) }
+        may = .Some(set)
+    }
+    let universe = DocSet64 {}
+    if may is .Some(set) { universe = set.clone() } else if e.lowered.root.needs_universe() {
+        t.add_all(mut universe)
+        let q = ListReq.whole(e.spec.model, SYNC_GROUP_INDEX)
+        if e.reqs.find_index({ x => x == q }) is .Some(i) {
+            for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { for k in 0..l.entries.len() { l.add_to(k, mut universe) } } }
+        }
+    }
+    let leaves: Vec<DocAnswer> = [e.leaf_answer(l, t, c)? for l in e.lowered.leaves]
+    let out = eval_node(e.lowered.root, leaves, universe)
+    if !gone.is_empty() {
+        out.sure = out.sure.difference(gone)
+        out.maybe = out.maybe.difference(gone)
+    }
+    if may is .Some(set) {
+        out.sure = out.sure.intersect(set)
+        out.maybe = out.maybe.intersect(set)
+    }
+    if !out.maybe.is_empty() { out.maybe = out.maybe.difference(out.sure) }
+    // Rows in memory are checked at once.
+    let held = out.maybe.split_off(TAIL_HIGH)
+    let at = held.seek(0)
+    while held.next(mut at) is .Some(doc) {
+        let ok = if e.spec.filter is .Some(f) { eval_filter_in(f, .Some(t.id(doc)), t.row(doc), .Some(e.model))? } else { true }
+        if ok { let _ = out.sure.insert(doc) }
+    }
+    e.score_stats = e.statistics(gone, t, c)
+    e.found = out
+    if e.lowered.has_text { e.score(t, c) }
+}
+
+fn IndexExecution.sorts_by_score(e: IndexExecution) -> bool { e.lowered.has_text && e.spec.sort.any { s => s.field == "_score" } }
+
+/// The statistics of the visible documents: those of the index without the versions that rows
+/// in memory supersede, and with those rows. A later page by score takes them from its cursor.
+fn IndexExecution.statistics(e: IndexExecution, gone: DocSet64, t: TailRows, c: ReadCaches) -> ScoreStats {
+    if e.sorts_by_score() && e.spec.after is .Some(cursor) && cursor.score_stats is .Some(s) { return s.clone() }
+    let out = ScoreStats {}
+    for term in e.lowered.score_terms {
+        let (field, token) = (term.0.clone(), term.1.clone())
+        let (base, less, more) = (e.stats.get_cloned(field) ?? FieldStats {}, e.masked_stats.stats_of(field), e.tail_stats.stats_of(field))
+        out.fields.insert(field.clone(), FieldStats { docs: base.docs.saturating_sub(less.docs) + more.docs, tokens: base.tokens.saturating_sub(less.tokens) + more.tokens })
+        let index = full_text_index_name(field)
+        let (ids, held) = (DocSet64 {}, DocSet64 {})
+        e.add_key(ListReq.key(e.spec.model, index, token), c, mut ids)
+        t.add_list(index, token, mut held)
+        let df = ids.len() - ids.intersect_len(gone) + held.len() - held.intersect_len(e.hidden)
+        let tokens = out.df.get_cloned(field) ?? std.BTreeMap.new<str, u64>()
+        tokens.insert(token, df)
+        out.df.insert(field, tokens)
+    }
+    out
+}
+
+/// Score every candidate, one term after the other, in the order of `score_terms`: the order
+/// of the sums is part of the result.
+fn IndexExecution.score(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
+    let all = e.found.possible()
+    let docs = Vec.with_capacity<u64>(all.len())
+    let at = all.seek(0)
+    while all.next(mut at) is .Some(doc) { docs.push(doc) }
+    let scores: Vec<f64> = Vec.filled(docs.len(), 0.0)
+    for term in e.lowered.score_terms {
+        let s = e.score_stats.field(term.0)
+        let idf = idf(e.score_stats.df_of(term.0, term.1), s.docs)
+        let avg = avg_len(s)
+        let index = full_text_index_name(term.0)
+        let q = ListReq.key(e.spec.model, index, term.1)
+        if e.reqs.find_index({ x => x == q }) is .Some(r) {
+            for x in e.lists[r] {
+                let .Some(l) = c.lists.at(x.slot) else { continue }
+                let i: u64 = 0
+                for k in 0..l.docs.len() {
+                    i = gallop(docs, i, l.docs[k])
+                    if i == docs.len() { break }
+                    if docs[i] == l.docs[k] { scores[i] += term_score(l.tfs[k], decode_field_len(l.len_codes[k]), idf, avg) }
+                }
+            }
+        }
+        let i: u64 = 0
+        for m in 0..t.models.len() {
+            let .Some(set) = t.models[m].list(index, term.1) else { continue }
+            let at = set.seek(0)
+            while set.next(mut at) is .Some(slot) {
+                let doc = tail_doc(m, slot)
+                i = gallop(docs, i, doc)
+                if i == docs.len() { break }
+                if docs[i] != doc { continue }
+                let .Some(text) = t.models[m].text(term.0, slot) else { continue }
+                let tf = text.tf(term.1)
+                if tf > 0 { scores[i] += term_score(tf, quantized_len(text.len), idf, avg) }
+            }
+        }
+    }
+    e.docs = docs
+    e.scores = scores
+}
+
+/// The score of a candidate, looked for from place `from` on.
+@inline(always)
+fn IndexExecution.score_of(e: IndexExecution, doc: u64, mut from: u64) -> Option<f64> {
+    if !e.lowered.has_text { return .None }
+    from = gallop(e.docs, from, doc)
+    .Some(if from < e.docs.len() && e.docs[from] == doc { e.scores[from] } else { 0.0 })
+}
+
+/// The one value that rows under an ordered key have. A number's key stands for an integer
+/// and a float, which groups keep apart, and a long string is cut.
+priv fn ordered_key_value(key: str) -> Option<Value> {
+    if key == "b:0" { return .Some(.Bool(false)) }
+    if key == "b:1" { return .Some(.Bool(true)) }
+    if !key.starts_with("s:") || ordered_key_is_lossy(key) { return .None }
+    .Some(.String(key[2..].clone()))
+}
+
+priv fn add_count(mut counts: SortedMap<str, u64>, key: str, n: u64) {
+    if n == 0 { return }
+    let old = if counts.get_view(key) is .Some(x) { x.to_owned() } else { 0u64 }
+    let _ = counts.insert(key.clone(), old + n)
+}
+
+/// The groups of an aggregate that only counts, from the lists of its key. `None` when they
+/// do not tell: a row has to be checked, or a key stands for several values.
+fn IndexExecution.count_lists(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Option<AggregateResult> fails { Error, QueryError } {
+    let .Some(a) = e.spec.aggregate else { return .None }
+    if !e.found.maybe.is_empty() { return .None }
+    let n = e.found.sure.len()
+    let fold = AggregateFold.new()
+    if e.count_group is .Some(index) {
+        let q = ListReq.whole(e.spec.model, index)
+        let (flushed, held) = (e.found.sure.clone(), DocSet64 {})
+        held = flushed.split_off(TAIL_HIGH)
+        let counts = SortedMap.new<str, u64>()
+        if e.reqs.find_index({ x => x == q }) is .Some(i) {
+            for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { for k in 0..l.entries.len() { add_count(mut counts, l.key(k).to_owned(), l.count_in(k, flushed)) } } }
+        }
+        if !push_groups(mut fold, a, e.limits, counts, flushed.len())? { return .None }
+        if !held.is_empty() {
+            let counts = SortedMap.new<str, u64>()
+            for i in 0..t.models.len() {
+                let .Some(slots) = held.part(TAIL_HIGH | i.to_u32()) else { continue }
+                let .Some(x) = t.models[i].index(index) else { continue }
+                let keys = t.models[i].keys(x)
+                let p = keys.first()
+                while !keys.at_end(p) {
+                    add_count(mut counts, keys.key(p).to_owned(), keys.value(p).intersect_len(slots))
+                    p = keys.next(p)
+                }
+            }
+            if !push_groups(mut fold, a, e.limits, counts, held.len())? {
+                let at = held.seek(0)
+                while held.next(mut at) is .Some(doc) { fold.push_row(a, e.limits, t.id(doc), t.row(doc))? }
+            }
+        }
+    } else { fold.push_count(a, e.limits, [], n)? }
+    let out = fold.finish(a, e.limits)?
+    e.counts.rows_matched = n
+    e.counts.rows_returned = out.groups.len()
+    .Some(out)
+}
+
+/// Fold `total` rows with these counts by key; those under no key have no value. Folds none
+/// if a key stands for several values, or a row has several keys.
+priv fn push_groups(mut fold: AggregateFold, a: AggregateSpec, limits: QueryLimits, counts: SortedMap<str, u64>, total: u64) -> bool fails { QueryError } {
+    let values: Vec<(Value, u64)> = []
+    let sum: u64 = 0
+    let p = counts.first()
+    while !counts.at_end(p) {
+        let n: u64 = counts.value(p).to_owned()
+        let .Some(v) = ordered_key_value(counts.key(p)) else { return false }
+        values.push((v, n))
+        sum += n
+        p = counts.next(p)
+    }
+    if sum > total { return false }
+    for v in values { fold.push_count(a, limits, [v.0.clone()], v.1)? }
+    fold.push_count(a, limits, [.Null], total - sum)?
+    true
+}
+
+/// A compound index that ends in the first sort field and whose other fields the filter
+/// binds; the longest.
+priv fn compound_walk(m: ModelSchema, q: QuerySpec) -> Option<CompoundWalk> {
+    if q.sort.is_empty() || q.sort[0].field == "_score" || q.sort[0].field == "_id" { return .None }
+    let .Some(f) = q.filter else { return .None }
+    let clauses: Vec<FilterExpr> = if f is .And { clauses: list } { list.clone() } else { [f.clone()] }
+    let best: Option<CompoundWalk> = .None
+    let longest: u64 = 0
+    for x in m.indexes {
+        let n = x.fields.len()
+        if n < 2 || x.fields[n - 1] != q.sort[0].field || n - 1 <= longest { continue }
+        let values: Vec<Value> = []
+        for i in 0..n - 1 { if bound_value(clauses, x.fields[i]) is .Some(v) { values.push(v) } }
+        if values.len() < n - 1 { continue }
+        let .Some((lo, hi)) = compound_ordered_prefix(values) else { continue }
+        longest = n - 1
+        best = .Some(CompoundWalk { index: compound_ordered_index_name(x.name), lo, hi })
+    }
+    best
+}
+
+/// How many leading sort fields are `_score`.
+fn IndexExecution.score_prefix(e: IndexExecution) -> u64 { e.spec.sort.view_of().find_index({ s => s.field != "_score" }) ?? e.spec.sort.len() }
+
+/// Whether the order after the score needs more of a row than its id.
+fn IndexExecution.rest_needs_rows(e: IndexExecution) -> bool { e.spec.sort.any { s => s.field != "_id" && s.field != "_score" } }
+
+/// The matches that decide the page and whether another one follows.
+fn IndexExecution.window_size(e: IndexExecution) -> u64 {
+    if e.spec.limit is .Some(l) { (e.spec.offset ?? 0).saturating_add(l).saturating_add(1) } else { std.u64.MAX }
+}
+
+/// Whether a walk ends early and rows without a value come last.
+fn IndexExecution.may_walk(e: IndexExecution) -> bool { e.spec.limit.is_some() && !e.spec.include_total && !e.spec.sort.is_empty() && e.spec.sort[0].nulls == .Last }
+
+fn IndexExecution.ordered_eligible(e: IndexExecution) -> bool {
+    e.may_walk() && e.spec.sort[0].field != "_score" && e.spec.sort[0].field != "_id" && is_ordered(e.model, e.spec.sort[0].field)
+}
+fn IndexExecution.compound_eligible(e: IndexExecution) -> bool { e.compound.is_some() && e.may_walk() }
+
+/// Whether to walk in sort order rather than to sort all candidates: `c` of them among `m`
+/// documents, for `k` matches. The walk expects to pass `k * m / c` documents.
+pub fn order_first_is_cheaper(c: u64, m: u64, k: u64) -> bool {
+    if m == 0 || c <= k.saturating_mul(2) { return false }
+    // `c * c >= k * m`, whose products may not fit.
+    let (h1, l1) = wide_mul(c, c)
+    let (h2, l2) = wide_mul(k, m)
+    h1 > h2 || (h1 == h2 && l1 >= l2)
+}
+
+/// The high and the low half of a product.
+priv fn wide_mul(a: u64, b: u64) -> (u64, u64) {
+    let low: u64 = 0xffff_ffff
+    let (a1, a0, b1, b0) = (a >> 32, a & low, b >> 32, b & low)
+    let mid = a1 * b0 + (a0 * b0 >> 32)
+    let mid2 = a0 * b1 + (mid & low)
+    (a1 * b1 + (mid >> 32) + (mid2 >> 32), ((mid2 & low) << 32) | (a0 * b0 & low))
+}
+
+fn IndexExecution.choose_strategy(e: IndexExecution) -> Selector {
+    if e.score_prefix() > 0 { return .ScoreWindow }
+    if e.compound_eligible() { return if e.forced == .Some(false) { .All } else { .Ordered } }
+    if !e.ordered_eligible() { return .All }
+    if e.forced is .Some(walk) { return if walk { .Ordered } else { .All } }
+    // A filter that is a range of the sort field: the walk passes matches only.
+    if e.lowered.root is .Leaf(_) && e.filter_range(ordered_index_name(e.spec.sort[0].field)).is_some() { return .Ordered }
+    if order_first_is_cheaper(e.found.sure.len() + e.found.maybe.len(), e.flushed_docs.saturating_add(e.counts.tail_rows), e.window_size()) { .Ordered } else { .All }
+}
+
+/// The leaf that is a range of `index` within which all matches lie.
+fn IndexExecution.filter_range(e: IndexExecution, index: str) -> Option<u64> {
+    match e.lowered.root {
+        .Leaf(i) => if e.is_range_of(i, index) { .Some(i) } else { .None }
+        .And(list) => {
+            for n in list { if n is .Leaf(i) && e.is_range_of(i, index) { return .Some(i) } }
+            .None
+        }
+        _ => .None
+    }
+}
+fn IndexExecution.is_range_of(e: IndexExecution, leaf: u64, index: str) -> bool { if e.lowered.leaves[leaf] is .OrdRange { index: x, .. } { x == index } else { false } }
+
+/// The list that a scan or a walk in sort order goes along. `strip` bytes of each key are
+/// those of the bound fields.
+struct WalkList { index: str, lo: std.Bound<str> = .Unbounded, hi: std.Bound<str> = .Unbounded, descending: bool, strip: u64 = 0 }
+
+priv fn scan_end(b: Option<(str, bool)>) -> std.Bound<str> { if b is .Some(x) { if x.1 { .Included(x.0.clone()) } else { .Excluded(x.0.clone()) } } else { .Unbounded } }
+
+fn IndexExecution.walk_list(e: IndexExecution) -> WalkList {
+    if e.mode == .Scan { return WalkList { index: e.scan.index.clone(), lo: scan_end(e.scan.lo), hi: scan_end(e.scan.hi), descending: e.scan.descending } }
+    let descending = e.spec.sort[0].direction == .Desc
+    if e.compound_eligible() && e.compound is .Some(w) { return WalkList { index: w.index.clone(), lo: .Included(w.lo.clone()), hi: .Excluded(w.hi.clone()), descending, strip: w.lo.len() } }
+    let out = WalkList { index: ordered_index_name(e.spec.sort[0].field), descending }
+    // The walk reads only the part of the list that the filter reads.
+    if e.filter_range(out.index) is .Some(i) && e.lowered.leaves[i] is .OrdRange { lo, hi, .. } {
+        out.lo = included(ord_key(lo))
+        out.hi = included(ord_key(hi))
+    }
+    out
+}
+
+/// One file or layer that a walk goes along: keys `at..end` of a list, or `p..to` of a layer.
+struct WalkSource { tail: bool, from: u64, index: u64 = 0, at: u64 = 0, end: u64 = 0, p: Place = Place { chunk: 0, at: 0 }, to: Place = Place { chunk: 0, at: 0 } }
+
+fn WalkSource.is_empty(s: WalkSource) -> bool { if s.tail { s.p >= s.to } else { s.at >= s.end } }
+
+@inline
+fn WalkSource.key(s: WalkSource, descending: bool, t: TailRows, c: ReadCaches) -> view str from { t, c } {
+    if s.tail {
+        let keys = t.models[s.from].keys(s.index)
+        return keys.key(if descending { keys.prev(s.to) } else { s.p })
+    }
+    if c.lists.at(s.from) is .Some(l) { l.key(if descending { s.end - 1 } else { s.at }) } else { "" }
+}
+
+/// Pass the first key and add its documents that are in `within`: few to `few`, many to `many`.
+@inline
+fn WalkSource.take(mut s: WalkSource, descending: bool, t: TailRows, c: ReadCaches, within: DocSet64, mut few: Vec<u64>, mut many: DocSet64) {
+    if s.tail {
+        let keys = t.models[s.from].keys(s.index)
+        let p = if descending { keys.prev(s.to) } else { s.p }
+        if descending { s.to = p } else { s.p = keys.next(p) }
+        let set = keys.value(p)
+        if set.len() > RANGE_INLINE_DOCS { many.union_with(DocSet64.from_part(TAIL_HIGH | s.from.to_u32(), set.to_owned()).intersect(within)); return }
+        let at = set.seek(0)
+        while set.next(mut at) is .Some(slot) { if within.contains(tail_doc(s.from, slot)) { few.push(tail_doc(s.from, slot)) } }
+        return
+    }
+    let i = if descending { s.end - 1 } else { s.at }
+    if descending { s.end = i } else { s.at = i + 1 }
+    let .Some(l) = c.lists.at(s.from) else { return }
+    if l.entries[i].set != NO_SET {
+        many.union_with(l.set(i).intersect(within))
+        return
+    }
+    for j in l.first_doc(i)..l.entries[i].doc_end { if within.contains(l.docs[j]) { few.push(l.docs[j]) } }
+}
+
+/// Visit the keys of the walked list in its order, each with its documents that are in
+/// `within`, if there are any: in `few`, or if there are many in the set. Stops when `visit`
+/// answers false; answers whether it did.
+fn IndexExecution.walk(e: IndexExecution, w: WalkList, within: DocSet64, t: TailRows, c: ReadCaches, visit: |str, Vec<u64>, DocSet64| -> bool) -> bool {
+    let sources: Vec<WalkSource> = []
+    if e.walked is .Some(r) {
+        for x in e.lists[r] {
+            let .Some(l) = c.lists.at(x.slot) else { continue }
+            let at = match w.lo { .Unbounded => 0, .Included(k) => l.lower(k, false), .Excluded(k) => l.lower(k, true) }
+            let end = match w.hi { .Unbounded => l.entries.len(), .Included(k) => l.lower(k, true), .Excluded(k) => l.lower(k, false) }
+            sources.push(WalkSource { tail: false, from: x.slot, at, end })
+        }
+    }
+    for i in 0..t.models.len() {
+        let .Some(x) = t.models[i].index(w.index) else { continue }
+        let (p, to) = t.models[i].key_range(x, w.lo, w.hi)
+        sources.push(WalkSource { tail: true, from: i, index: x, p, to })
+    }
+    let few: Vec<u64> = []
+    let key: str = ""
+    loop {
+        let best: Option<u64> = .None
+        for i in 0..sources.len() {
+            if sources[i].is_empty() { continue }
+            if best is .Some(b) {
+                let order = sources[i].key(w.descending, t, c).cmp(sources[b].key(w.descending, t, c))
+                if order != (if w.descending { Ordering.Greater } else { Ordering.Less }) { continue }
+            }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { return false }
+        key.clear()
+        key.push(sources[b].key(w.descending, t, c))
+        few.clear()
+        let many = DocSet64 {}
+        for i in b..sources.len() {
+            if i != b && (sources[i].is_empty() || sources[i].key(w.descending, t, c) != key) { continue }
+            sources[i].take(w.descending, t, c, within, mut few, mut many)
+        }
+        if !many.is_empty() {
+            for d in few { let _ = many.insert(d) }
+            few.clear()
+        }
+        if few.is_empty() && many.is_empty() { continue }
+        let rest: str = key[std.num.min(w.strip, key.len())..].clone()
+        if !visit(rest, few, many) { return true }
+    }
+}
+
+/// The candidates that can reach the page, and the documents whose row ids that takes.
+fn IndexExecution.select_window(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
+    if e.spec.distinct_by.is_some() || e.mode == .Aggregate { e.window = e.found.possible() } else {
+        match e.mode {
+            .Scan => { e.select_scan(t, c) }
+            .Query => { if e.strategy == .Some(.Ordered) { e.select_ordered(t, c) } else { e.select_scored() } }
+            _ => { e.window = e.found.maybe.clone() }
+        }
+    }
+    e.need_ids = flushed_part(e.window)
+    // A total counts the matches outside the window too.
+    if e.mode == .Query && e.spec.include_total { e.need_ids.union_with(e.found.maybe) }
+}
+
+/// The documents of a scan by key, each at its first one, until the limit is reached.
+fn IndexExecution.select_scan(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
+    let limit = e.scan.limit ?? std.u64.MAX
+    if limit == 0 { return }
+    if e.scan.point().is_some() {
+        e.window = e.found.sure.clone()
+        if !e.window.is_empty() { e.order.push(e.window.clone()) }
+        return
+    }
+    let (window, order): (DocSet64, Vec<DocSet64>) = (DocSet64 {}, [])
+    let n: u64 = 0
+    let _ = e.walk(e.walk_list(), e.found.sure, t, c, { _, few, many =>
+        let fresh = DocSet64 {}
+        for d in few { if window.insert(d) { let _ = fresh.insert(d) } }
+        if !many.is_empty() {
+            fresh = many.difference(window)
+            window.union_with(many)
+        }
+        n += fresh.len()
+        if !fresh.is_empty() { order.push(fresh) }
+        n < limit
+    })
+    e.window = window
+    e.order = order
+}
+
+/// The window of a walk in sort order: from the cursor's key on, until enough documents
+/// surely match; if the walk comes to its end, also those without a value.
+///
+/// The documents of a key have one value, unless the key is lossy. So when only `_id` is
+/// left to sort by, the place of the key and the row id order the window without its rows.
+fn IndexExecution.select_ordered(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
+    let all = e.found.possible()
+    let k = e.window_size()
+    let w = e.walk_list()
+    let after = e.spec.after.is_some()
+    // `None`: the cursor is at a row without a value.
+    let cursor: Option<str> = .None
+    if e.spec.after is .Some(x) && !x.sort_values.is_empty() { cursor = encode_ordered_index_key(x.sort_values[0]) }
+    let (window, keyed) = (DocSet64 {}, DocSet64 {})
+    let ranks: Vec<(u64, u32)> = []
+    let (rank, sure): (u32, u64) = (0, 0)
+    let cursor_rank: Option<u32> = .None
+    let lossy = if cursor is .Some(x) { ordered_key_is_lossy(x) } else { false }
+    let reached = e.walk(w, all, t, c, { key, few, many =>
+        if after {
+            for d in few { let _ = keyed.insert(d) }
+            keyed.union_with(many)
+        }
+        let order: Ordering = if !after { .Greater } else if cursor is .Some(x) { if w.descending { x.cmp(key) } else { key.cmp(x) } } else { .Less }
+        if order != .Less {
+            if order == .Equal { cursor_rank = .Some(rank) }
+            if ordered_key_is_lossy(key) { lossy = true }
+            for d in few {
+                if order == .Greater && e.found.sure.contains(d) { sure += 1 }
+                ranks.push((d, rank))
+                let _ = window.insert(d)
+            }
+            if !many.is_empty() {
+                if order == .Greater { sure += many.intersect_len(e.found.sure) }
+                let at = many.seek(0)
+                while many.next(mut at) is .Some(d) { ranks.push((d, rank)) }
+                window.union_with(many)
+            }
+            rank += 1
+        }
+        sure < k
+    })
+    if !reached { window.union_with(all.difference(if after { keyed } else { window.clone() })) }
+    e.window = window
+    if reached && !lossy && e.spec.sort.view_of()[1..].all({ s => s.field == "_id" }) {
+        ranks.sort()
+        e.ranked = true
+        e.ranks = ranks
+        e.cursor_rank = cursor_rank
+    }
+}
+
+/// Compare a score with a value in one sort field.
+priv fn compare_score(score: Option<f64>, v: Option<view Value>, f: SortField) -> Ordering {
+    let mine: Value = if score is .Some(x) { .F64(x) } else { .Null }
+    compare_in(.Some(mine), v, f)
+}
+
+@inline(always)
+priv fn compare_scores(a: f64, b: f64, descending: bool) -> Ordering {
+    let order: Ordering = if a < b { .Less } else if a > b { .Greater } else if a == b { .Equal } else { compare_values(.F64(a), .F64(b)) }
+    if descending { order.reverse() } else { order }
+}
+
+/// Without a cursor, or by the leading score fields: where a score is from the cursor.
+fn IndexExecution.score_to_cursor(e: IndexExecution, score: Option<f64>, prefix: u64) -> Ordering {
+    let .Some(x) = e.spec.after else { return .Greater }
+    for i in 0..prefix {
+        let order = compare_score(score, x.sort_values.get_view(i), e.spec.sort[i])
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// The window by score: no document before the cursor, and none after the last that is needed
+/// if all that surely match and follow the cursor count.
+fn IndexExecution.select_scored(mut e: IndexExecution) {
+    let p = e.score_prefix()
+    let all = e.found.possible()
+    if p == 0 {
+        e.window = all
+        return
+    }
+    let k = e.window_size()
+    if !e.lowered.has_text {
+        // All have the same score, none.
+        if e.score_to_cursor(.None, p) != .Less { e.window = all }
+        return
+    }
+    let descending = e.spec.sort[0].direction == .Desc
+    let best = Best.new<f64>(k)
+    if k != std.u64.MAX {
+        for i in 0..e.docs.len() {
+            if e.found.maybe.contains(e.docs[i]) || e.score_to_cursor(.Some(e.scores[i]), p) != .Greater { continue }
+            best.push(e.scores[i], { a, b => compare_scores(a, b, descending) })
+        }
+    }
+    let least: Option<f64> = if best.is_full() { .Some(best.items[0]) } else { .None }
+    let window = DocSet64 {}
+    for i in 0..e.docs.len() {
+        if least is .Some(x) && compare_scores(e.scores[i], x, descending) == .Greater { continue }
+        if e.score_to_cursor(.Some(e.scores[i]), p) == .Less { continue }
+        let _ = window.insert(e.docs[i])
+    }
+    e.window = window
+}
+
+/// The first `keep` of the items pushed, in the order that every call is given. Once it is
+/// full, `items[0]` is the last of them.
+struct Best<T> { items: Vec<T> = [], keep: u64 }
+
+fn Best.new<T>(keep: u64) -> Best<T> { Best { keep } }
+fn Best.is_full<T>(b: Best<T>) -> bool { b.items.len() == b.keep }
+
+fn Best.push<T>(mut b: Best<T>, move x: T, order: |T, T| -> Ordering) {
+    let n = b.items.len()
+    if n < b.keep {
+        b.items.push(move x)
+        if n + 1 < b.keep { return }
+        // A heap with the last item on top.
+        let i = b.keep / 2
+        while i > 0 {
+            i -= 1
+            b.sink(i, { p, q => order(p, q) })
+        }
+        return
+    }
+    if n == 0 || order(x, b.items[0]) != .Less { return }
+    b.items[0] = move x
+    b.sink(0, { p, q => order(p, q) })
+}
+
+fn Best.sink<T>(mut b: Best<T>, from: u64, order: |T, T| -> Ordering) {
+    let (i, n) = (from, b.items.len())
+    loop {
+        let child = 2 * i + 1
+        if child >= n { return }
+        if child + 1 < n && order(b.items[child], b.items[child + 1]) == .Less { child += 1 }
+        if order(b.items[i], b.items[child]) != .Less { return }
+        b.items.swap(i, child)
+        i = child
+    }
+}
+
+/// The items in order.
+fn Best.finish<T: std.Storable>(move b: Best<T>, order: |T, T| -> Ordering) -> Vec<T> {
+    let out = std.mem.take(mut b.items)
+    out.sort_by { x, y => order(x, y) }
+    out
+}

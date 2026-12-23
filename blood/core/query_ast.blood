@@ -7,6 +7,8 @@ pub enum QueryError {
     Invalid,
     /// It asks for more than a limit allows.
     Limit,
+    /// The schema has no such model.
+    UnknownModel,
 }
 
 pub struct QueryLimits {

@@ -25,7 +25,7 @@ pub fn ordered_segments(m: Manifest) -> Vec<u64> {
 }
 
 /// Whether the keys the manifest gives for a segment allow it to hold `key`.
-priv fn SegmentMeta.may_hold(s: SegmentMeta, key: RowKey) -> bool {
+fn SegmentMeta.may_hold(s: SegmentMeta, key: RowKey) -> bool {
     if s.min_key is .Some(lo) && key < lo { return false }
     if s.max_key is .Some(hi) && key > hi { return false }
     true
