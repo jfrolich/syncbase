@@ -86,7 +86,7 @@ fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
     }
     for t in move queue { t.refuse(post) }
 }
-priv fn write_group(s: Space, requests: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<str>,bool) needs { std.sys.Fs } {
+fn write_group(s: Space, requests: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<str>,bool) needs { std.sys.Fs } {
     if s.failed.load(.Acquire) { return (.None,.None,false) }
     s.urgent.store(true,.Release)
     let result = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(requests,opts) }
@@ -98,7 +98,7 @@ priv fn write_group(s: Space, requests: Vec<Commit>, opts: Options) -> (Option<A
 
 /// Make a file of the log durable. A closed file was synced when the next began, and a file that
 /// is gone held only events that a flush had made durable.
-priv fn barrier(path: str) -> bool needs { std.sys.Fs } {
+fn barrier(path: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.open(path,.Read)) {
         .Err(e) => e.kind is .NotFound
         .Ok(fd) => {
@@ -109,7 +109,7 @@ priv fn barrier(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 /// Answer a group once it is durable, after clients that catch up can see it.
-priv fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { std.sys.Fs } {
+fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { std.sys.Fs } {
     match g { Group { space, replies, applied, .. } => {
         let ok = space.with { s =>
             // After a failed sync the kernel may have dropped the pages: a later sync that

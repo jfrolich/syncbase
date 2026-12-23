@@ -106,3 +106,31 @@ test "a failed write fails its commit, and stops the workspace if the log has it
     } } }
     assert failed > 0 && stopped > 0
 }
+test "after a sync that failed a workspace answers nothing" {
+    provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        let opts = Options { auth: .Dev }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let space = std.sync.Shared.new(Space.open("/d","w",opts)?)
+        let post = Post {}
+        let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }
+        let (applied,path,_) = space.with { s => write_group(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
+        let file = path ?? ""
+        // The number of the write to fail counts from the first of the disk: run after it.
+        let good = true
+        let at: u64 = 0
+        while good && at < 1000 { at += 2; std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }); good = barrier(file) }
+        let again = barrier(file)
+        let replies = Vec.new_linear<Reply>()
+        replies.push(.Peer(1,Ask { id: .Some(.Int(1)), binary: false }))
+        let group = Group { space: space.share(), replies, applied, path }
+        group.finish(post,opts,good)
+        let frames: Vec<str> = []
+        for _ in 0..post.notes.len() { match post.notes.try_recv() { .Ok(.Committed(_,data)) => frames.push(std.text.from_utf8_lossy(data)), _ => assert false } }
+        let status = space.with { s => read_call(s,user,.Delta(0,0),opts).status }
+        let_go(move space)
+        provide { std.sys.Net.Live } { post.close() }
+        // The second sync succeeds, and proves nothing.
+        assert !good && again && frames.len() == 1 && frames[0].contains("storage error") && status == 500
+    } }
+}
