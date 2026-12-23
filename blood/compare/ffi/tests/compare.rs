@@ -332,7 +332,6 @@ fn text_at_the_end_of_bold_text_is_bold() {
 }
 
 #[test]
-#[ignore = "blood/yjs/edit.blood: xml_text_insert does not clamp its index, so past the end it also passes the closing marks"]
 fn text_past_the_end_of_bold_text_is_bold() {
     both("insert at 99", || after_bold(99));
     finish();
