@@ -11,7 +11,7 @@ const arg = (key: string, fallback: string) => {
 const enc = new TextEncoder(), dec = new TextDecoder();
 const empty = new Uint8Array(0);
 const cap = 4 << 20;
-enum Op { Merge, Apply, Full, Vector, Diff, Text, Insert, Delete, Set, Xml, Plain, Relative, Resolve, Replace, XmlDelete, Children }
+enum Op { Merge, Apply, Full, Vector, Diff, Text, Insert, Delete, Set, Xml, Plain, Relative, Resolve, Replace, XmlDelete, Children, Nodes, Attr, XmlInsert, Format }
 
 class Wasm {
   e: any;
@@ -155,6 +155,33 @@ function rich(random: (n: number) => number) {
     positions++;
   }
   peer.close(); author.destroy();
+
+  const editor = new Replica(83);
+  const doc = new Y.Doc();
+  const fragment = doc.getXmlFragment("xml");
+  const paragraph = {kind:"element", tag:"paragraph", attrs:{level:1+random(4)}, children:[
+    {kind:"text", deltas:[{insert:"abc😀"},{insert:"def",attrs:{bold:{}}},{insert:"ghi"}]}
+  ]};
+  function change(op: Op, data: Uint8Array, index = 0, len = 0) {
+    const b = blood.call(editor.b, op, data, index, len);
+    const r = rust.call(editor.r, op, data, index, len);
+    same(Op[op], b, r);
+    Y.applyUpdate(doc, b);
+    const tree = dec.decode(blood.call(editor.b, Op.Xml));
+    same("XML edit", tree, dec.decode(rust.call(editor.r, Op.Xml)));
+    const texts = fragment.toArray().map(el => (el as Yjs.XmlElement).toArray().map(t => (t as Yjs.XmlText).toDelta().map((d:any) => d.insert).join("")).join("")).filter(Boolean);
+    same("XML apply", dec.decode(blood.call(editor.b, Op.Plain)), texts.join("\n"));
+    same("XML state", vector(blood.call(editor.b, Op.Vector)), vector(Y.encodeStateVector(doc)));
+    xml++;
+  }
+  change(Op.Replace, json(paragraph));
+  change(Op.Attr, json(["[0]", "level", "7"]));
+  change(Op.XmlInsert, json(["[0,0]", "🚀", "{}"]), 0);
+  change(Op.Format, json(["[0,0]", '{"italic":{}}']), 3, 5);
+  change(Op.XmlDelete, json([0,0]), 2, 1);
+  change(Op.Nodes, json(["[]", JSON.stringify(paragraph)]), 1);
+  change(Op.Children, json([]), 1, 1);
+  editor.close(); doc.destroy();
 }
 
 const seeds = Number(arg("seeds", "100"));

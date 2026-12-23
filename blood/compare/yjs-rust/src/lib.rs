@@ -94,6 +94,18 @@ fn run(doc: &YrsDocument, op: u32, index: u32, len: u32, mut data: &[u8]) -> Opt
         15 => doc
             .xml_delete_children(xml, serde_json::from_slice(data).ok()?, index, len)
             .ok(),
+        16..=19 => {
+            let args: Vec<String> = serde_json::from_slice(data).ok()?;
+            let path = serde_json::from_str(args.first()?).ok()?;
+            let arg = args.get(1)?.clone();
+            match op {
+                16 => doc.xml_insert_nodes_json(xml, path, index, arg),
+                17 => doc.xml_set_element_attr(xml, path, arg, args.get(2)?.clone()),
+                18 => doc.xml_text_insert(xml, path, index, arg, args.get(2).cloned()),
+                _ => doc.xml_text_format(xml, path, index, len, arg),
+            }
+            .ok()
+        }
         _ => None,
     }
 }

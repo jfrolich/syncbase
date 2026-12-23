@@ -48,11 +48,33 @@ priv fn normalize(mut ds: Vec<Deletion>) {
 }
 
 pub fn Update.encode(mut u: Update) -> Vec<u8> fails { Error } {
+    normalize(mut u.deletes)
+    u.write()?
+}
+
+// TransactionMut::encode_update_v1 runs before DeleteSet::squash. Only
+// join with the last range for the client, retaining traversal order.
+pub fn Update.encode_transaction(mut u: Update) -> Vec<u8> fails { Error } {
+    u.deletes.sort_by { a, b => a.id.client.cmp(b.id.client) }
+    let n: u64 = 0
+    for i in 0..u.deletes.len() {
+        let r = u.deletes[i]
+        if n != 0 && u.deletes[n - 1].id.client == r.id.client &&
+            u.deletes[n - 1].id.clock <= r.end && r.id.clock <= u.deletes[n - 1].end {
+            let prev = u.deletes[n - 1]
+            u.deletes[n - 1].id.clock = std.num.min(prev.id.clock, r.id.clock)
+            u.deletes[n - 1].end = std.num.max(prev.end, r.end)
+        } else { u.deletes[n] = r; n += 1 }
+    }
+    u.deletes.truncate(n)
+    u.write()?
+}
+
+priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
     u.blocks.sort_by { a, b =>
         if a.id.client == b.id.client { a.id.clock.cmp(b.id.clock) }
         else { b.id.client.cmp(a.id.client) }
     }
-    normalize(mut u.deletes)
     let w = std.bytes.Bytes.new()
     let clients: u64 = 0
     for i in 0..u.blocks.len() {
