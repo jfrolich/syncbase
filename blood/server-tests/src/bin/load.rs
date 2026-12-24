@@ -186,11 +186,11 @@ fn stop((mut child, _): (Child, u16)) {
     let _ = child.wait();
 }
 
-/// CPU time of a process in ms.
+/// CPU time of a process in ms, by the scheduler's clock: ticks are too coarse for short rounds.
 fn cpu(pid: u32) -> f64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    let f: Vec<&str> = stat.rsplit(") ").next().unwrap().split(' ').collect();
-    f.get(11..13).map_or(0.0, |t| t.iter().map(|x| x.parse::<f64>().unwrap() * 10.0).sum())
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return 0.0 };
+    let ns = |t: std::fs::DirEntry| std::fs::read_to_string(t.path().join("schedstat")).ok()?.split(' ').next()?.parse::<f64>().ok();
+    tasks.flatten().filter_map(ns).sum::<f64>() / 1e6
 }
 
 /// The middle of `v`, and its range without the outer eighths.
