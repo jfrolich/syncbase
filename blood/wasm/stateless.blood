@@ -147,7 +147,7 @@ priv fn write_block(b: syncbase.core.Block, mut w: std.json.Writer) fails { sync
     for i in 0..b.rows.len() {
         w.begin_array()
         syncbase.core.ToJson.write_json(b.key(i)?, mut w)
-        syncbase.core.ToJson.write_json(b.rows[i].row, mut w)
+        syncbase.core.ToJson.write_json(b.row(i).to_packed(), mut w)
         if b.rows[i].doc is .Some(id) { w.u64(id) } else { w.null() }
         w.end_array()
     }
@@ -160,7 +160,7 @@ priv fn data_block(mut r: syncbase.core.Input) needs { Js } fails { Refused, syn
     let data = arg(mut r)?
     check_crc(data, crc)?
     if version is .Some(v) { check_version(v.to_u32())? }
-    let block = if packed { syncbase.core.decode_block(syncbase.core.unpack(data)?)? } else { syncbase.core.decode_block(data)? }
+    let block = syncbase.core.decode_block(if packed { syncbase.core.unpack(data)? } else { std.bytes.Bytes.from_vec(syncbase.core.copy_bytes(data)) })?
     let w = std.json.Writer.new()
     w.begin_array()
     write_block(block, mut w)?

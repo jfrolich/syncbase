@@ -119,9 +119,9 @@ test "packed rows join like decoded ones" {
             let both = a.clone()
             both.merge_from(b)?
             let want = Packed.encode(both)
-            let got = left.joined(Packed.encode(b))?
+            let got = left.view().joined(Packed.encode(b).view())?
             assert got.bytes == want.bytes && got.visible == want.visible && got.crdts == want.crdts
-            let changed = left.changed_scalars(Packed.encode(b))?
+            let changed = left.view().changed_scalars(Packed.encode(b).view())?
             assert changed.is_some() == (a.groups == b.groups)
             if changed is .Some(names) { for name in ["a", "ab", "b", "c", "d"] { assert names.contains(name) != a.same_scalar(b, name) } }
         }
@@ -134,7 +134,7 @@ test "the parts of a packed row are those of the decoded one" {
         FieldEntry { name: "x", seq: 5, scalar: [1, 1] }
     ] }
     let p = Packed.encode(row)
-    let x = p.parts()?
+    let x = p.view().parts()?
     assert x.updated == 9 && x.deleted && x.deleted_at == 7 && x.recreated == 3 && x.groups_seq == 4
     assert [utf8(p.bytes[g.0..g.1])? for g in x.groups] == row.groups
     assert [utf8(p.bytes[f.name.0..f.name.1])? for f in x.fields] == ["c", "x"]

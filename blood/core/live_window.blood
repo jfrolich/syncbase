@@ -10,7 +10,7 @@ priv fn window_values(q: QuerySpec, result: SubResult, rows: Vec<(RowKey,Packed)
     if result.scores is .Some(scores) && i < scores.len() { score = scores[i] }
     let id = result.ids[i]
     for item in rows {
-        if item.0.id == id && (try extract_sort_values(q.sort,id,item.1,score)) is .Ok(values) { return .Some(move values) }
+        if item.0.id == id && (try extract_sort_values(q.sort,id,item.1.view(),score)) is .Ok(values) { return .Some(move values) }
     }
     .None
 }

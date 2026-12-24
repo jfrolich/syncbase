@@ -307,7 +307,7 @@ priv fn equality_keys(sources: Vec<Vec<str>>, row: Packed) -> Vec<str> fails { E
     let out: Vec<str> = []
     for fields in sources {
         let parts: Vec<str> = []
-        for f in fields { if row.read_field(f)? is .Some(x) && x.to_index_key() is .Some(k) { parts.push(k) } }
+        for f in fields { if row.view().read_field(f)? is .Some(x) && x.to_index_key() is .Some(k) { parts.push(k) } }
         if parts.len() == fields.len() { out.push(std.text.join(parts, "\x1f")) }
     }
     out.sort()
@@ -354,7 +354,7 @@ priv fn ReadView.derived_point(v: ReadView, s: ScanSpec, sources: Vec<Vec<str>>,
         defer e.close(mut caches)
         let .Rows { rows } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }
         // The key of a number stands for others that print otherwise.
-        for r in move rows { if r.1.read_field(field)? is .Some(x) && x.to_index_key() == .Some(key.clone()) { out.push(r) } }
+        for r in move rows { if r.1.view().read_field(field)? is .Some(x) && x.to_index_key() == .Some(key.clone()) { out.push(r) } }
     }
     if keys.len() > 1 { out.sort_by { a, b => a.0.id.cmp(b.0.id) } }
     if s.descending { out.reverse() }

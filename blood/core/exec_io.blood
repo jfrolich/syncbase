@@ -298,10 +298,10 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
             continue
         }
         if joined.is_none() && out is .Block { slot: first, pos: at } {
-            joined = .Some(StoredRow { row: c.blocks.data.slots[first].block.rows[at].row.clone(), doc: c.blocks.data.slots[first].block.rows[at].doc })
+            joined = .Some(StoredRow { row: c.blocks.data.slots[first].block.row(at).to_packed(), doc: c.blocks.data.slots[first].block.rows[at].doc })
         }
         if std.mem.take(mut joined) is .Some(row) {
-            row.merge_from(block.rows[pos].row, block.rows[pos].doc)?
+            row.merge_from(block.row(pos), block.rows[pos].doc)?
             joined = .Some(move row)
         }
     }
@@ -316,10 +316,10 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
 
 /// The stored row at `f`, if it is one of a segment.
 @inline
-fn ExecIo.stored(io: ExecIo, f: Found, c: ReadCaches) -> Option<view Packed> from { io, c } {
+fn ExecIo.stored(io: ExecIo, f: Found, c: ReadCaches) -> Option<RowView> from { io, c } {
     match f {
         .Block { slot, pos } => .Some(c.blocks.data.row(slot, pos))
-        .Merged(i) => .Some(io.merged[i].row)
+        .Merged(i) => .Some(io.merged[i].row.view())
         _ => .None
     }
 }

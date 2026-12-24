@@ -11,9 +11,9 @@ pub trait Fields {
     fn haystack(x: Self, field: Option<str>) -> str fails { Error };
 }
 
-impl Fields for Packed {
-    fn scalar(x: Packed, name: str) -> Option<Value> fails { Error } { x.read_field(name)? }
-    fn haystack(x: Packed, field: Option<str>) -> str fails { Error } {
+impl Fields for RowView {
+    fn scalar(x: RowView, name: str) -> Option<Value> fails { Error } { x.read_field(name)? }
+    fn haystack(x: RowView, field: Option<str>) -> str fails { Error } {
         if field is .Some(f) { return lower_text(x.read_field(f)? ?? .Null, true) ?? "" }
         let out = Haystack {}
         x.each_scalar({ _, v => out.add(lower_text(v, true)) })?
@@ -119,7 +119,7 @@ priv fn holds(values: Vec<Value>, v: Value) -> bool { values.any { x => values_e
 
 /// Whether the caller that `filter` describes may see the row; there is no filter for a
 /// trusted one.
-pub fn allows_sync_filter(row: Packed, filter: Option<SyncFilter>) -> bool fails { Error } {
+pub fn allows_sync_filter(row: RowView, filter: Option<SyncFilter>) -> bool fails { Error } {
     if filter is .Some(f) { row.allows_sync_groups(f.sync_groups)? } else { true }
 }
 
@@ -192,7 +192,7 @@ pub fn distinct_winners(mut rows: Vec<ScoredRow>, q: QuerySpec, limits: QueryLim
     let n: u64 = 0
     let all = std.mem.take(mut rows)
     for r in move all {
-        let key = encode_canonical_value(read_or_null(r.row, .Some(r.id), field)?)
+        let key = encode_canonical_value(read_or_null(r.row.view(), .Some(r.id), field)?)
         let again = if key is .Some(k) { seen.insert(k.clone(), true).is_some() } else { null }
         if key.is_none() { null = true }
         if again { continue }
@@ -209,7 +209,7 @@ pub fn materialize_hit(move r: ScoredRow, select: Option<Vec<str>>) -> QueryHit 
     let hit = QueryHit { id: move r.id, score: r.score }
     if select is .Some(names) {
         for name in names {
-            if name == "_id" { hit.fields.insert(name.clone(), .String(hit.id.clone())) } else if r.row.read_field(name)? is .Some(v) { hit.fields.insert(name.clone(), v.clone()) }
+            if name == "_id" { hit.fields.insert(name.clone(), .String(hit.id.clone())) } else if r.row.view().read_field(name)? is .Some(v) { hit.fields.insert(name.clone(), v.clone()) }
         }
         return hit
     }

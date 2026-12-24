@@ -5,13 +5,24 @@ namespace syncbase.core
 // `crdts` tells whether a field holds a CRDT, which compaction has to fold.
 pub struct Packed { bytes: Vec<u8>, visible: bool, crdts: bool }
 
+/// A packed row that lies in the buffer of a block, or that a `Packed` lends.
+@derive(Copy)
+pub struct RowView { bytes: [u8], visible: bool, crdts: bool }
+
+@inline
+pub fn Packed.view(p: Packed) -> RowView from { p } { RowView { bytes: p.bytes, visible: p.visible, crdts: p.crdts } }
+
+pub fn RowView.to_packed(p: RowView) -> Packed { Packed { bytes: copy_bytes(p.bytes), visible: p.visible, crdts: p.crdts } }
+
 pub fn Packed.encode(row: RowState) -> Packed {
     let w = std.bytes.Bytes.new()
     row.encode(mut w)
     Packed { bytes: w.into_vec(), visible: row.visible(), crdts: row.fields.any { f => f.scalar.is_empty() } }
 }
 
-pub fn Packed.decode(p: Packed) -> RowState fails { Error } {
+pub fn Packed.decode(p: Packed) -> RowState fails { Error } { p.view().decode()? }
+
+pub fn RowView.decode(p: RowView) -> RowState fails { Error } {
     let r = Input { data: p.bytes }
     r.row()?
 }
@@ -49,8 +60,8 @@ priv fn Input.ordered_names(mut r: Input, fields: bool, mut crdts: bool) -> bool
     canonical
 }
 
-pub fn Input.packed(mut r: Input) -> Packed fails { Error } {
-    let start = r.pos
+/// Check a row and go past it: whether it is visible, has CRDTs, and is canonical.
+fn Input.pass_row(mut r: Input) -> (bool, bool, bool) fails { Error } {
     let _ = r.take(8)?
     let flags = r.byte()?
     if flags > 7 { fail .InvalidTag }
@@ -62,12 +73,19 @@ pub fn Input.packed(mut r: Input) -> Packed fails { Error } {
     let crdts = false
     let groups = r.ordered_names(false, mut crdts)?
     let fields = r.ordered_names(true, mut crdts)?
+    ((flags & 2) == 0 && (!deleted || at < recreated), crdts, groups && fields)
+}
+
+/// Read a row, made canonical if it is not.
+pub fn Input.packed(mut r: Input) -> Packed fails { Error } {
+    let start = r.pos
+    let (visible, crdts, canonical) = r.pass_row()?
     let data = r.data[start..r.pos]
-    if !groups || !fields {
+    if !canonical {
         let full = Input { data }
         return Packed.encode(full.row()?)
     }
-    Packed { bytes: copy_bytes(data), visible: (flags & 2) == 0 && (!deleted || at < recreated), crdts }
+    Packed { bytes: copy_bytes(data), visible, crdts }
 }
 
 /// When the row was deleted, if it is not visible and says so.
@@ -100,7 +118,7 @@ fn Input.pass_crdt(mut r: Input) fails { Error } {
 }
 
 /// A reader at the first field, and the number of fields.
-fn Packed.fields_reader(p: Packed) -> (Input, u64) fails { Error } {
+fn RowView.fields_reader(p: RowView) -> (Input, u64) fails { Error } {
     let r = Input { data: p.bytes }
     let _ = r.take(8)?
     let flags = r.byte()?
@@ -118,7 +136,7 @@ priv struct PackedHead {
     r: Input, updated: u64, flags: u8, deleted_at: u64, partition: (u64, u64), recreated: u64
     groups_seq: u64, groups: (u64, u64), fields: u64
 }
-priv fn Packed.head(p: Packed) -> PackedHead fails { Error } {
+priv fn RowView.head(p: RowView) -> PackedHead fails { Error } {
     let r = Input { data: p.bytes }
     let updated = r.long()?
     let flags = r.byte()?
@@ -163,7 +181,7 @@ pub struct PackedParts {
     groups: Vec<(u64, u64)>, fields: Vec<PackedField>
 }
 
-pub fn Packed.parts(p: Packed) -> PackedParts fails { Error } {
+pub fn RowView.parts(p: RowView) -> PackedParts fails { Error } {
     let h = p.head()?
     let g = Input { data: p.bytes, pos: h.groups.0 }
     let count = g.count(4)?
@@ -183,7 +201,7 @@ pub fn Packed.parts(p: Packed) -> PackedParts fails { Error } {
 }
 
 /// `RowState.merge_from` for packed rows. Rows of scalars are joined without decoding them.
-pub fn Packed.joined(a: Packed, b: Packed) -> Packed fails { Error } {
+pub fn RowView.joined(a: RowView, b: RowView) -> Packed fails { Error } {
     let x = a.head()?
     let y = b.head()?
     let same_groups = a.bytes[x.groups.0..x.groups.1] == b.bytes[y.groups.0..y.groups.1]
@@ -255,7 +273,7 @@ priv fn Input.any_span(mut r: Input) -> (FieldSpan, bool) fails { Error } {
 }
 
 /// The names of the fields whose scalars differ, also if only one row has it; none if the sync groups do.
-pub fn Packed.changed_scalars(a: Packed, b: Packed) -> Option<Vec<str>> fails { Error } {
+pub fn RowView.changed_scalars(a: RowView, b: RowView) -> Option<Vec<str>> fails { Error } {
     let x = a.head()?
     let y = b.head()?
     if a.bytes[x.groups.0..x.groups.1] != b.bytes[y.groups.0..y.groups.1] { return .None }
@@ -285,7 +303,7 @@ pub fn Packed.changed_scalars(a: Packed, b: Packed) -> Option<Vec<str>> fails { 
 }
 
 /// The value of a scalar field. Fields ascend by name.
-pub fn Packed.read_field(p: Packed, name: str) -> Option<Value> fails { Error } {
+pub fn RowView.read_field(p: RowView, name: str) -> Option<Value> fails { Error } {
     let (r, n) = p.fields_reader()?
     for _ in 0..n {
         let order = std.bytes.cmp(r.blob()?, name)
@@ -299,7 +317,9 @@ pub fn Packed.read_field(p: Packed, name: str) -> Option<Value> fails { Error } 
 }
 
 /// Pass every scalar field to `f`, ascending by name.
-pub fn Packed.each_scalar(p: Packed, f: |str, Value| -> ()) fails { Error } {
+pub fn Packed.each_scalar(p: Packed, f: |str, Value| -> ()) fails { Error } { p.view().each_scalar(f)? }
+
+pub fn RowView.each_scalar(p: RowView, f: |str, Value| -> ()) fails { Error } {
     let (r, n) = p.fields_reader()?
     for _ in 0..n {
         let name = r.text()?

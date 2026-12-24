@@ -2,7 +2,8 @@ namespace syncbase.core
 
 // Short ids fit inline in str. For long shared prefixes, retain only a
 // UTF-8-aligned suffix and a link to the row supplying its prefix.
-pub struct Record { model: u64, suffix: str, shared: u64, parent: u64, row: Packed, doc: Option<u64> }
+// The row lies at `at` in the text of the block.
+pub struct Record { model: u64, suffix: str, shared: u64, parent: u64, at: u32, len: u32, visible: bool, crdts: bool, doc: Option<u64> }
 
 pub const TRAILER_BYTES: u64 = 32
 const SEGMENT_MAGIC: str = "SBSEG001"
@@ -96,7 +97,7 @@ pub fn SegmentFooter.read_block(f: SegmentFooter, index: u64, stored: [u8], id: 
     let e = f.blocks.at(index)
     let space = std.bytes.Bytes.new()
     let data = open_block(stored, e.crc, t, .SegmentData, id, e.offset, mut space)?
-    let block = if e.compressed { decode_block(unpack(data)?)? } else { decode_block(data)? }
+    let block = decode_block(if e.compressed { unpack(data)? } else { exact_copy(data) })?
     let n = block.rows.len()
     // Keys ascend within a block, so its ends bound every row. A row outside
     // the footer's range would be lost or returned out of order.
@@ -146,7 +147,14 @@ pub fn SegmentCursor.fill(mut c: SegmentCursor, s: Segment) -> bool needs { Bloc
 
 pub fn SegmentCursor.block(c: SegmentCursor) -> view Block { c.current }
 
-pub struct Block { models: Vec<str> = [], rows: Vec<Record> = [], weight: u64 = 0 }
+/// Its rows lie in one buffer: an allocation for each would take a quarter more memory.
+pub struct Block { models: Vec<str> = [], rows: Vec<Record> = [], weight: u64 = 0, text: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+@inline
+pub fn Block.row(b: Block, pos: u64) -> RowView from { b } {
+    let rec = b.rows[pos]
+    RowView { bytes: b.text.view_range(rec.at.to_u64(), rec.at.to_u64() + rec.len.to_u64()), visible: rec.visible, crdts: rec.crdts }
+}
 
 pub fn Block.id(b: Block, pos: u64) -> str fails { Error } {
     if b.rows[pos].shared == 0 { return b.rows[pos].suffix.clone() }
@@ -186,7 +194,24 @@ pub fn Block.lower(b: Block, key: RowKey) -> u64 fails { Error } {
     lo
 }
 
-pub fn decode_block(data: [u8]) -> Block fails { Error } {
+/// A copy in a buffer of its size, where one that grows takes a power of two.
+fn exact_copy(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(data.len())
+    out.copy_from_slice(0, data, 0, data.len())
+    out
+}
+
+/// Take an uncompressed block apart.
+pub fn decode_block(move text: std.bytes.Bytes) -> Block fails { Error } {
+    let extra = std.bytes.Bytes.new()
+    let (models, rows) = block_rows(text, mut extra)?
+    let weight = text.len()
+    text.push_bytes(extra)
+    Block { models, rows, weight, text }
+}
+
+/// Rows that are not canonical go to `extra`, which follows `data`.
+priv fn block_rows(data: [u8], mut extra: std.bytes.Bytes) -> (Vec<str>, Vec<Record>) fails { Error } {
     let r = Input { data }
     let count = r.count(20)?
     let rows = Vec.with_capacity<Record>(count)
@@ -221,9 +246,18 @@ pub fn decode_block(data: [u8]) -> Block fails { Error } {
             parent = i - 1
             while rows[parent].shared >= shared { parent = rows[parent].parent }
         }
-        let row = r.packed()?
+        let from = r.pos
+        let (visible, crdts, canonical) = r.pass_row()?
+        let (at, len) = (from, r.pos - from)
+        if !canonical {
+            let whole = Input { data: data[from..r.pos] }
+            let row = Packed.encode(whole.row()?)
+            at = data.len() + extra.len()
+            len = row.bytes.len()
+            extra.push_bytes(row.bytes)
+        }
         let doc: Option<u64> = if r.flag()? { .Some(r.varint()?) } else { .None }
-        rows.push(Record { model: models.len() - 1, suffix: tail, shared, parent, row, doc })
+        rows.push(Record { model: models.len() - 1, suffix: tail, shared, parent, at: at.to_u32(), len: len.to_u32(), visible, crdts, doc })
     }
-    Block { models, rows, weight: data.len() }
+    (models, rows)
 }

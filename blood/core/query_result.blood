@@ -169,7 +169,7 @@ impl ToJson for QueryResult {
 }
 
 /// The scalars of a row as `Value.write_json` writes them, from their bytes.
-priv fn Packed.put_scalars(p: Packed, mut w: std.bytes.Bytes) fails { Error } {
+priv fn RowView.put_scalars(p: RowView, mut w: std.bytes.Bytes) fails { Error } {
     let (r, n) = p.fields_reader()?
     let first = true
     for _ in 0..n {
@@ -207,7 +207,7 @@ pub fn QueryResult.to_frame(x: QueryResult) -> std.bytes.Bytes {
         w.push_str(",\"fields\":")
         if h.row is .Some(row) {
             w.push_byte('{')
-            let _ = (try row.put_scalars(mut w)).is_ok()
+            let _ = (try row.view().put_scalars(mut w)).is_ok()
             w.push_byte('}')
         } else { w.push_bytes(to_json(h.fields)) }
         w.push_byte('}')

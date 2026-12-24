@@ -309,7 +309,7 @@ priv fn PartitionedExecution.merge(mut p: PartitionedExecution, h: HostLayers, m
     p.matched = .Some(rows.len())
     let .Some(a) = p.spec.aggregate else { fail QueryError.Invalid }
     let fold = AggregateFold.new()
-    for r in rows { fold.push_row(a, p.limits, r.0.id, r.1)? }
+    for r in rows { fold.push_row(a, p.limits, r.0.id, r.1.view())? }
     let result = fold.finish(a, p.limits)?
     p.returned = .Some(result.groups.len())
     .Some(.Aggregate { result })

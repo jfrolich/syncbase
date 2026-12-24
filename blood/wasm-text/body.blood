@@ -473,7 +473,7 @@ priv fn Body.hit(mut b: Body, h: syncbase.core.QueryHit) {
     let order: Vec<u64> = []
     if h.row is .Some(p) {
         // Stored rows were checked when they were read, so this finds every part.
-        row = try p.parts()
+        row = try p.view().parts()
         if row is .Some(x) {
             let indexes: Vec<(u32, u64)> = []
             for i in 0..x.fields.len() { if array_index(p.bytes[x.fields[i].name.0..x.fields[i].name.1]) is .Some(n) { indexes.push((n, i)) } }

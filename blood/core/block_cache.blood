@@ -134,9 +134,8 @@ priv fn BlockCache.put(mut c: BlockCache, move s: CacheSlot) -> u32 {
     slot
 }
 
-/// A row of a cached block. Slower than to go there directly.
-fn BlockCache.row(c: BlockCache, slot: u64, pos: u64) -> view Packed { c.slots[slot].block.packed(pos) }
-fn Block.packed(b: Block, pos: u64) -> view Packed { b.rows[pos].row }
+/// A row of a cached block.
+fn BlockCache.row(c: BlockCache, slot: u64, pos: u64) -> RowView from { c } { c.slots[slot].block.row(pos) }
 
 /// Keep the block in a slot in place until as many calls of `unpin`.
 pub fn BlockCache.pinned(c: BlockCache) -> u64 { c.slots.count { s => s.pins > 0 } }

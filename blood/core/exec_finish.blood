@@ -314,7 +314,7 @@ enum Checked {
     Row(Found),
 }
 
-fn IndexExecution.row(e: IndexExecution, f: Found, t: TailRows, c: ReadCaches) -> view Packed from { e, t, c } fails { Error } {
+fn IndexExecution.row(e: IndexExecution, f: Found, t: TailRows, c: ReadCaches) -> RowView from { e, t, c } fails { Error } {
     if f is .Tail(doc) { return t.row(doc) }
     let .Some(row) = e.io.stored(f, c) else { fail .Corrupt }
     row
@@ -373,7 +373,7 @@ fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Q
             e.counts.rows_returned = n
             if e.lend { return .Count { n } }
             let rows: Vec<(RowKey, Packed)> = []
-            e.each_row(t, c, { id, row => rows.push((RowKey { model: e.spec.model.clone(), id: id.clone() }, row.clone())) })?
+            e.each_row(t, c, { id, row => rows.push((RowKey { model: e.spec.model.clone(), id: id.clone() }, row.to_packed())) })?
             .Rows { rows }
         }
         .Aggregate => {
@@ -396,7 +396,7 @@ fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Q
 }
 
 /// Pass the rows of a finished scan, in order.
-fn IndexExecution.each_row(e: IndexExecution, t: TailRows, c: ReadCaches, visit: |str, Packed| -> ()) fails { Error } {
+fn IndexExecution.each_row(e: IndexExecution, t: TailRows, c: ReadCaches, visit: |str, RowView| -> ()) fails { Error } {
     let h = e.hints()
     for d in e.page {
         for x in mut h.ids { x = 0 }
@@ -414,7 +414,7 @@ fn IndexExecution.fold(mut e: IndexExecution, rows: Vec<(IdPlace, Found)>, t: Ta
     e.counts.rows_matched = rows.len()
     if e.raw {
         let out: Vec<(RowKey, Packed)> = []
-        for r in rows { out.push((RowKey { model: e.spec.model.clone(), id: id_at(r.0, t, c).to_owned() }, e.row(r.1, t, c)?.to_owned())) }
+        for r in rows { out.push((RowKey { model: e.spec.model.clone(), id: id_at(r.0, t, c).to_owned() }, e.row(r.1, t, c)?.to_packed())) }
         return .Rows { rows: out }
     }
     let .Some(a) = e.spec.aggregate else { fail QueryError.Invalid }
@@ -425,9 +425,9 @@ fn IndexExecution.fold(mut e: IndexExecution, rows: Vec<(IdPlace, Found)>, t: Ta
     .Aggregate { result }
 }
 
-fn IndexExecution.scored(e: IndexExecution, move id: str, row: Packed, score: Option<f64>) -> ScoredRow fails { Error } {
+fn IndexExecution.scored(e: IndexExecution, move id: str, row: RowView, score: Option<f64>) -> ScoredRow fails { Error } {
     let sort_values = extract_sort_values(e.spec.sort, id, row, score)?
-    ScoredRow { id, row: row.clone(), score, sort_values }
+    ScoredRow { id, row: row.to_packed(), score, sort_values }
 }
 
 /// The first of each group of rows, sorted and cut to the page.
@@ -504,7 +504,7 @@ fn IndexExecution.finish_page(mut e: IndexExecution, t: TailRows, c: ReadCaches)
     if by_rows {
         let list = rows.finish({ a, b => compare_sort_tuples(a.values, id_at(a.id, t, c), b.values, id_at(b.id, t, c), e.spec.sort) })
         more = cut_page(mut list, offset, e.spec.limit)
-        for r in move list { page.push(ScoredRow { id: id_at(r.id, t, c).to_owned(), row: e.row(r.row, t, c)?.to_owned(), score: r.score, sort_values: r.values }) }
+        for r in move list { page.push(ScoredRow { id: id_at(r.id, t, c).to_owned(), row: e.row(r.row, t, c)?.to_packed(), score: r.score, sort_values: r.values }) }
     } else {
         let list = known.finish({ a, b => e.compare_known(a.0, b.0, t, c) })
         more = cut_page(mut list, offset, e.spec.limit)
@@ -556,7 +556,7 @@ fn IndexExecution.finish_direct(mut e: IndexExecution, t: TailRows, c: ReadCache
             e.counts.rows_matched = n
             if e.raw {
                 let rows: Vec<(RowKey, Packed)> = []
-                for r in found { rows.push((RowKey { model: e.spec.model.clone(), id: r.0.clone() }, e.row(r.1, t, c)?.to_owned())) }
+                for r in found { rows.push((RowKey { model: e.spec.model.clone(), id: r.0.clone() }, e.row(r.1, t, c)?.to_packed())) }
                 return .Rows { rows }
             }
             let .Some(a) = e.spec.aggregate else { fail QueryError.Invalid }
@@ -601,7 +601,7 @@ fn IndexExecution.finish_versions(e: IndexExecution, t: TailRows, c: ReadCaches)
         // A row in memory hides one found in a segment.
         let at: Found = if t.find(e.ids[i]) is .Some(doc) { .Tail(doc) } else { e.id_rows[i] }
         if at is .Missing { continue }
-        rows.push((RowKey { model: e.spec.model.clone(), id: e.ids[i].clone() }, e.row(at, t, c)?.to_owned()))
+        rows.push((RowKey { model: e.spec.model.clone(), id: e.ids[i].clone() }, e.row(at, t, c)?.to_packed()))
     }
     .Rows { rows }
 }

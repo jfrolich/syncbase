@@ -18,7 +18,7 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
         2 => {
             let a = r.row()?
             let b = r.row()?
-            let joined = syncbase.core.Packed.encode(a).joined(syncbase.core.Packed.encode(b))?
+            let joined = syncbase.core.Packed.encode(a).view().joined(syncbase.core.Packed.encode(b).view())?
             a.merge_from(b)?
             w.push_bytes(joined.bytes)
             assert joined.bytes == syncbase.core.encode_row(a) && joined.visible == a.visible()

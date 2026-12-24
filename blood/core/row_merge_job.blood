@@ -419,7 +419,7 @@ priv fn RowChain.decode_next(mut c: RowChain, spec: RowMergeSpec) needs { BlockH
 
 /// Take the row at the head out.
 priv fn RowChain.take(mut c: RowChain) -> StoredRow fails { Error } {
-    let r = c.current.take_row(c.pos)
+    let r = c.current.stored_row(c.pos)
     c.head = .None
     c.pos += 1
     if c.pos < c.current.rows.len() { c.head = .Some(c.current.key(c.pos)?) }

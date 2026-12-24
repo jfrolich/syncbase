@@ -56,7 +56,7 @@ pub fn StoredSegment.get(s: StoredSegment, key: RowKey, mut cache: BlockCache, r
     let b = cache.slots[slot].block
     let pos = b.lower(key)?
     if pos == b.rows.len() || b.compare(pos, key)? != .Equal { return .None }
-    .Some(StoredRow { row: b.rows[pos].row.clone(), doc: b.rows[pos].doc })
+    .Some(StoredRow { row: b.row(pos).to_packed(), doc: b.rows[pos].doc })
 }
 
 /// The rows of `model` with ids from `start` up to but without `end`.
@@ -72,7 +72,7 @@ pub fn StoredSegment.scan(s: StoredSegment, model: str, start: Option<str>, end:
         for pos in b.lower(from)?..b.rows.len() {
             let key = b.key(pos)?
             if key.model != model || (if end is .Some(e) { key.id >= e } else { false }) { return out }
-            out.push((key, b.rows[pos].row.clone()))
+            out.push((key, b.row(pos).to_packed()))
         }
     }
     out
@@ -100,10 +100,9 @@ pub fn StoredCursor.key(c: StoredCursor) -> RowKey fails { Error } { c.current.k
 /// Take that row out and move on.
 pub fn StoredCursor.take(mut c: StoredCursor) -> StoredRow {
     c.pos += 1
-    c.current.take_row(c.pos - 1)
+    c.current.stored_row(c.pos - 1)
 }
 
-/// Move a row out of a block that is read once.
-pub fn Block.take_row(mut b: Block, pos: u64) -> StoredRow {
-    StoredRow { row: std.mem.replace(mut b.rows[pos].row, Packed { bytes: [], visible: false, crdts: false }), doc: b.rows[pos].doc }
+pub fn Block.stored_row(b: Block, pos: u64) -> StoredRow {
+    StoredRow { row: b.row(pos).to_packed(), doc: b.rows[pos].doc }
 }
