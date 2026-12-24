@@ -12,6 +12,8 @@ pub fn SyncbaseEngine.confirmed_view(e: view SyncbaseEngine) -> ReadView {
         memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.bases.masks), masked_frozen: frozen_masks(e.frozen) }
 }
 pub fn SyncbaseEngine.view(e: view SyncbaseEngine) -> ReadView {
+    // An empty layer changes no answer.
+    if e.overlay.materialized.is_empty() { return e.confirmed_view() }
     e.confirmed_view().with_overlay(e.overlay.materialized)
 }
 pub fn SyncbaseEngine.overlay_view(e: view SyncbaseEngine, name: str) -> ReadView fails { Error } {
