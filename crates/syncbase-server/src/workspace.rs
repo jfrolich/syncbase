@@ -34,9 +34,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use syncbase_core::{
-    subscription_hash, AggregateResult, CommittedEvent, FieldValue, FsObjectStore, IndexExplain,
-    JobRequest, JobStep, ModelSchema, MutationOp, QueryResult, QuerySpec, RejectedEvent, Result,
-    RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter, SyncbaseEngine, Value,
+    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue, FsObjectStore,
+    IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult, QuerySpec,
+    RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter,
+    SyncbaseEngine, Value,
 };
 use tokio::sync::{broadcast, oneshot};
 
@@ -224,6 +225,9 @@ pub struct Workspace {
     schema: SchemaDescriptor,
     opts: Options,
     commits: Mutex<Option<mpsc::Sender<(CommitRequest, Reply)>>>,
+    /// The log may lack an event that the engine has, or have one that nobody
+    /// was told of: the workspace answers nothing until it is opened again.
+    failed: AtomicBool,
     /// The writer is about to take, or holds, an engine lock.
     writer_wants_engine: AtomicBool,
     /// Groups handed to the syncer and not yet answered.
@@ -275,6 +279,7 @@ impl Workspace {
             schema,
             opts,
             commits: Mutex::new(Some(tx)),
+            failed: AtomicBool::new(false),
             writer_wants_engine: AtomicBool::new(false),
             syncing: AtomicUsize::new(0),
             history: RwLock::new(history),
@@ -320,12 +325,23 @@ impl Workspace {
         &self.opts
     }
 
+    /// An error once the workspace has failed.
+    fn check(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(Error::Storage(
+                "the workspace stopped after a failed write; restart the server".into(),
+            ));
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Reads
     // -----------------------------------------------------------------------
 
     /// A declarative query over segments and the memtable, as `groups` may see it.
     pub fn query(&self, spec: &QuerySpec, groups: &SyncFilter) -> Result<(QueryResult, u64)> {
+        self.check()?;
         let engine = self.engine.read();
         let result = engine.confirmed_view().query(spec, Some(groups))?;
         Ok((result, engine.head_seq()))
@@ -337,6 +353,7 @@ impl Workspace {
         spec: &QuerySpec,
         groups: &SyncFilter,
     ) -> Result<(AggregateResult, u64)> {
+        self.check()?;
         let engine = self.engine.read();
         let result = engine.confirmed_view().aggregate(spec, Some(groups))?;
         Ok((result, engine.head_seq()))
@@ -349,6 +366,7 @@ impl Workspace {
         groups: &SyncFilter,
         analyze: bool,
     ) -> Result<(IndexExplain, u64)> {
+        self.check()?;
         let engine = self.engine.read();
         let result = engine
             .confirmed_view()
@@ -362,6 +380,7 @@ impl Workspace {
         models: &[String],
         groups: &SyncFilter,
     ) -> Result<(Vec<(RowKey, RowState)>, u64)> {
+        self.check()?;
         let engine = self.engine.read();
         let view = engine.confirmed_view();
         let mut rows = Vec::new();
@@ -378,6 +397,7 @@ impl Workspace {
     /// Committed events after `after_seq` the caller (`groups`) may see, at
     /// most `limit` (0: all), from memory or else read back from the WAL.
     pub fn delta(&self, after_seq: u64, groups: &[String], limit: usize) -> Result<Delta> {
+        self.check()?;
         let (records, head) = {
             let h = self.history.read();
             if after_seq >= h.head {
@@ -514,7 +534,13 @@ impl Workspace {
             }
             let (requests, replies): (Vec<_>, Vec<_>) = group.into_iter().unzip();
             self.writer_wants_engine.store(true, Ordering::Release);
+            let before = self.wal.last_seq();
             let result = self.commit_group(requests, &mut dedup);
+            if result.is_err() && (self.wal.last_seq() != before || self.wal.is_broken()) {
+                // The log has events of a commit that its client takes for failed,
+                // and whose numbers no other may get.
+                self.failed.store(true, Ordering::Release);
+            }
             self.writer_wants_engine.store(false, Ordering::Release);
             let group = Applied {
                 replies,
@@ -565,7 +591,13 @@ impl Workspace {
     /// Answer a group made durable (or not: `synced`), after keeping its
     /// events in the history and publishing them to live connections.
     fn finish(&self, g: Applied, synced: &std::result::Result<(), String>) {
-        let committed = match (g.result, synced.clone()) {
+        if synced.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        let synced = synced
+            .clone()
+            .and_then(|()| self.check().map_err(|e| e.to_string()));
+        let committed = match (g.result, synced) {
             (Ok(committed), Ok(())) => committed,
             (Err(e), _) | (Ok(_), Err(e)) => {
                 for reply in g.replies {
@@ -596,6 +628,7 @@ impl Workspace {
     /// Plan and apply one commit group. The WAL holds the group but is not
     /// yet durable.
     fn commit_group(&self, requests: Vec<CommitRequest>, dedup: &mut Dedup) -> Result<Committed> {
+        self.check()?;
         let mut outcomes: Vec<CommitOutcome> = vec![CommitOutcome::default(); requests.len()];
         let (mut planned, mut events) = self.plan(requests, dedup, &mut outcomes)?;
         if planned.is_empty() {
@@ -622,12 +655,10 @@ impl Workspace {
             events: std::mem::take(&mut events),
             rejected: Vec::new(),
         };
-        if engine.apply_server_batch(&batch).is_ok() {
-            events = batch.events;
-        } else {
+        if engine.apply_server_batch(&batch).is_err() {
+            self.wal.clear_staged();
             // Nothing of the batch applied: apply its events one at a time, renumbered,
             // and reject the ones the engine refuses.
-            self.wal.clear_staged();
             let mut kept = Vec::with_capacity(planned.len());
             for (p, mut ev) in planned.drain(..).zip(batch.events.drain(..)) {
                 ev.seq = engine.head_seq() + 1;
@@ -654,6 +685,8 @@ impl Workspace {
                 }
             }
             planned = kept;
+        } else {
+            events = batch.events;
         }
         let head = engine.head_seq();
         let memtable = engine.memtable_len();
@@ -949,6 +982,12 @@ impl Workspace {
             };
             let mut force = force_flush;
             loop {
+                // A flush would make commits durable that their clients take for
+                // failed, and empty the log that knows them.
+                if let Err(e) = self.check() {
+                    self.jobs.lock().error = Some(e.to_string());
+                    break;
+                }
                 let waited_out = self.yield_to_writer();
                 let mut engine = self.engine.write();
                 if engine.job_kind().is_none() {
@@ -1278,6 +1317,49 @@ mod tests {
             synced.contains(&dir) && synced.contains(&root),
             "{synced:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn put(id: &str) -> CommitRequest {
+        let op = MutationOp::Put {
+            model: "M".into(),
+            id: id.into(),
+            fields: [("x".to_string(), Value::F64(1.0))].into(),
+            sync_groups: Vec::new(),
+        };
+        CommitRequest {
+            user_id: "u".into(),
+            sync_groups: Vec::new(),
+            mutations: vec![Mutation {
+                client_event_id: format!("c{id}"),
+                coalesced_client_event_ids: Vec::new(),
+                op: Ok(op),
+            }],
+        }
+    }
+
+    fn rows(ws: &Workspace) -> Result<usize> {
+        ws.bootstrap(&["M".into()], &SyncFilter::default())
+            .map(|r| r.0.len())
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_sync_a_workspace_answers_nothing_until_it_is_opened_again() {
+        let root = temp("sync");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        ws.wal.faults().sync.store(true, Ordering::SeqCst);
+        ws.commit(put("2")).await.unwrap_err();
+        // The next sync would succeed, and prove nothing about the second commit.
+        ws.commit(put("3")).await.unwrap_err();
+        rows(&ws).unwrap_err();
+        ws.delta(0, &[], 0).unwrap_err();
+        ws.flush().unwrap_err();
+        ws.close();
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        assert!(rows(&ws).unwrap() >= 1);
+        ws.commit(put("3")).await.unwrap();
+        ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

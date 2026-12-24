@@ -72,12 +72,20 @@ struct Inner {
     faults: Faults,
 }
 
+fn broken() -> Error {
+    Error::Storage("the log could not be synced; restart the server".into())
+}
+
 /// What a test makes go wrong on the disk.
 #[cfg(test)]
 #[derive(Default)]
-struct Faults {
+pub(crate) struct Faults {
     /// Bytes the log can still write; the write past them stops short and fails.
-    room: Mutex<Option<usize>>,
+    pub room: Mutex<Option<usize>>,
+    /// The next sync fails.
+    pub sync: std::sync::atomic::AtomicBool,
+    /// A sync waits while a test holds this.
+    pub hold: Mutex<()>,
 }
 
 impl Inner {
@@ -92,6 +100,22 @@ impl Inner {
             *room -= bytes.len();
         }
         f.write_all_at(bytes, at)
+    }
+
+    /// `fdatasync` a file of the log.
+    fn sync_data(&self, f: &File) -> Result<()> {
+        #[cfg(test)]
+        {
+            let _held = self.faults.hold.lock();
+            if self
+                .faults
+                .sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(io(&self.dir, ErrorKind::Other.into()));
+            }
+        }
+        f.sync_data().map_err(|e| io(&self.dir, e))
     }
 
     /// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
@@ -121,6 +145,10 @@ struct Files {
     torn: bool,
     /// Highest seq appended.
     last_seq: u64,
+    /// A sync failed. The kernel may have dropped what it could not write, so a
+    /// later sync that succeeds proves nothing: the log takes no more until it
+    /// is opened again and read back from the disk.
+    broken: bool,
 }
 
 fn io(ctx: &Path, e: std::io::Error) -> Error {
@@ -179,10 +207,31 @@ impl ServerWal {
             return Ok(());
         }
         let file = self.inner.files.lock().current.clone();
-        match file {
-            Some(f) => f.sync_data().map_err(|e| io(&self.inner.dir, e)),
-            None => Ok(()),
+        let synced = file.map_or(Ok(()), |f| self.inner.sync_data(&f));
+        let mut files = self.inner.files.lock();
+        files.broken |= synced.is_err();
+        synced?;
+        // An append that closed the file may have failed to sync it, and heard
+        // of the error in place of this call.
+        if files.broken {
+            return Err(broken());
         }
+        Ok(())
+    }
+
+    /// The newest event the log holds.
+    pub fn last_seq(&self) -> u64 {
+        self.inner.files.lock().last_seq
+    }
+
+    /// Whether a sync failed since the log was opened.
+    pub fn is_broken(&self) -> bool {
+        self.inner.files.lock().broken
+    }
+
+    #[cfg(test)]
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.inner.faults
     }
 
     /// Record the groups of events the next appends write, by seq.
@@ -608,6 +657,9 @@ impl WalStore for ServerWal {
         record[4..HEADER].copy_from_slice(&crc.to_le_bytes());
 
         let mut files = self.inner.files.lock();
+        if files.broken {
+            return Err(broken());
+        }
         if files.torn {
             // Cut off what a failed write left: once the log goes on in another
             // file, it would be a corrupt record of an older one.
@@ -621,7 +673,9 @@ impl WalStore for ServerWal {
         if files.current.is_some() && files.current_len >= self.inner.rotate {
             // The closed file must be durable before the next sync covers only the new one.
             if let Some(f) = files.current.take() {
-                f.sync_data().map_err(|e| io(&self.inner.dir, e))?;
+                let synced = self.inner.sync_data(&f);
+                files.broken = synced.is_err();
+                synced?;
             }
         }
         if files.current.is_none() {
@@ -796,6 +850,33 @@ pub(crate) mod tests {
             let wal = ServerWal::open(&dir, fsync).unwrap();
             let seqs: Vec<u64> = wal.read_from(0).unwrap().iter().map(|e| e.seq).collect();
             assert_eq!(seqs, [1, 2, 3, 4, 5], "{fsync} {room}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_a_failed_sync_the_log_takes_nothing_until_it_is_opened_again() {
+        let dir = temp("broken");
+        // The sync of a group, or that of a file that is full.
+        for rotate in [ROTATE_BYTES, 1] {
+            let _ = fs::remove_dir_all(&dir);
+            let mut wal = ServerWal::open(&dir, true).unwrap();
+            Arc::get_mut(&mut wal.inner).unwrap().rotate = rotate;
+            wal.append(&[event(1, "a")]).unwrap();
+            wal.faults()
+                .sync
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if rotate == 1 {
+                assert!(wal.append(&[event(2, "b")]).is_err());
+            } else {
+                assert!(wal.sync().is_err());
+            }
+            assert!(wal.is_broken() && wal.sync().is_err());
+            assert!(wal.append(&[event(2, "b")]).is_err());
+            let wal = ServerWal::open(&dir, true).unwrap();
+            assert_eq!(wal.read_from(0).unwrap().len(), 1);
+            wal.append(&[event(2, "b")]).unwrap();
+            wal.sync().unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
     }
