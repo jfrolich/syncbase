@@ -347,6 +347,11 @@ export class WasmEngine {
      * JSON of the rows the last finished job changed (an eviction's), once.
      */
     takeJobAffected(): string;
+    /**
+     * Rows of `models` (a JSON array) that no slice of `slices` (`[model, index, key]`) holds, as
+     * JSON row keys, the ones that changed last first.
+     */
+    uncoveredRows(models_json: string, slices_json: string): string;
 }
 
 /**
@@ -877,6 +882,7 @@ export interface InitOutput {
     readonly wasmengine_takeDroppedWrites: (a: number) => [number, number, number, number];
     readonly wasmengine_takeIdClashes: (a: number) => [number, number, number, number];
     readonly wasmengine_takeJobAffected: (a: number) => [number, number, number, number];
+    readonly wasmengine_uncoveredRows: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmexecutormanifest_new: (a: number, b: number) => [number, number, number];
     readonly wasmfootercache_clear: (a: number) => void;
     readonly wasmfootercache_new: (a: number) => number;

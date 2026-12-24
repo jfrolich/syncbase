@@ -88,7 +88,7 @@ fn request(mode: SubMode) -> SubscribeRequest {
         confirmed: false,
         ids: vec![],
         sync_filter: None,
-        shown: vec![],
+        shown: None,
     }
 }
 
@@ -899,7 +899,7 @@ fn rebound(w: &mut World, rows: &[usize]) {
     w.live = LiveTable::new();
     w.live.connect(0);
     let shown = w.result.as_ref().unwrap().ids.clone();
-    w.live.subscribe(0, SubscribeRequest { shown, ..request(w.mode) }, &schema()).unwrap();
+    w.live.subscribe(0, SubscribeRequest { shown: Some(shown), ..request(w.mode) }, &schema()).unwrap();
     let rows: Vec<_> = rows
         .iter()
         .map(|i| RowKey::new("Issue", id(*i)))
@@ -928,4 +928,108 @@ fn a_tabs_own_write_shows_in_a_view_kept_from_the_host_before() {
     w.live.apply_local(&mut w.host, "mine", delete(0)).unwrap();
     w.take();
     assert_eq!(ids(&w), page(&[1, 2, 3, 4]));
+}
+
+#[test]
+fn a_view_kept_from_the_host_before_never_shows_half_of_a_change_another_view_brings() {
+    let mut w = asked_window();
+    rebound(&mut w, &[0, 1, 2, 3, 4]);
+    // A query of the same rows that shows one of the two the commit changes.
+    let mut other = SubscribeRequest { sub_id: 2, ..request(SubMode::Rows) };
+    other.spec.limit = Some(1);
+    w.live.subscribe(0, other, &schema()).unwrap();
+    w.take();
+    let title = |w: &World, i: usize| visible(&w.rows[&RowKey::new("Issue", id(i))])["title"].clone();
+    for text in ["both", "again"] {
+        w.commit(MutationOp::Batch { model: "Issue".into(), id: id(0), ops: vec![put(0, "eng", 1, text), put(1, "eng", 1, text)], sync_groups: None }, true);
+        w.take();
+        assert!(title(&w, 0).contains(text));
+        assert_eq!(title(&w, 0), title(&w, 1));
+    }
+}
+
+/// The replica was replaced and lacks the window's rows now: the view waits for the server.
+fn replaced(w: &mut World) {
+    w.live.apply_unpredicted(&mut w.host, |e| e.reset_confirmed_state()).unwrap();
+    assert!(w.live.hold_remote(0, 1));
+    w.live.asked(0, 1);
+    w.take();
+}
+
+#[test]
+fn a_view_whose_rows_left_the_replica_keeps_them_until_the_server_does_not_answer() {
+    for mode in [SubMode::Rows, SubMode::Count] {
+        let mut w = World::new(&[(true, 1); IDS], mode);
+        // One the tab shows nothing for goes on waiting.
+        w.live.unanswered(0, 1);
+        assert!(!w.take() && w.result.is_none(), "{mode:?}");
+        // One the engine answered itself: with the slice whole.
+        w.go_local();
+        w.take();
+        let before = w.result.clone();
+        replaced(&mut w);
+        assert_eq!(w.result, before, "{mode:?}");
+        w.live.unanswered(0, 1);
+        w.take();
+        let now = w.result.as_ref().unwrap();
+        assert!(now.ids.is_empty() && now.count.unwrap_or(0) == 0, "{mode:?}: {now:?}");
+        // The answer that comes after all shows.
+        w.window_sync();
+        w.take();
+        w.assert_shows_the_servers().unwrap();
+    }
+}
+
+#[test]
+fn a_view_kept_from_the_host_before_is_released_when_its_rows_are_gone() {
+    for mode in [SubMode::Rows, SubMode::Count] {
+        let mut w = World::new(&[(true, 1); IDS], mode);
+        w.window_sync();
+        w.take();
+        rebound(&mut w, &[0]);
+        replaced(&mut w);
+        w.live.unanswered(0, 1);
+        w.take();
+        let now = w.result.as_ref().unwrap();
+        assert!(now.ids.is_empty() && now.count.unwrap_or(0) == 0, "{mode:?}: {now:?}");
+    }
+}
+
+#[test]
+fn a_tabs_own_write_shows_in_a_view_that_waits() {
+    let mut w = World::new(&[(true, 1); IDS], SubMode::Rows);
+    w.go_local();
+    w.take();
+    replaced(&mut w);
+    w.live.apply_local(&mut w.host, "mine", put(IDS, "eng", 0, "mine")).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[IDS]));
+}
+
+#[test]
+fn rows_the_user_lost_leave_a_view_that_waits_at_once() {
+    let mut w = World::new(&[(true, 1); IDS], SubMode::Rows);
+    let grouped = |i: usize, group: &str| MutationOp::Patch {
+        model: "Issue".into(),
+        id: id(i),
+        fields: BTreeMap::new(),
+        sync_groups: Some(vec![group.into()]),
+    };
+    w.commit(grouped(0, "g:1"), false);
+    w.commit(grouped(1, "g:2"), false);
+    // A window that waits for a page without them, and a view whose slice is on its way.
+    for slice in [false, true] {
+        if slice {
+            w.go_local();
+        } else {
+            w.window_sync();
+        }
+        w.take();
+        assert_eq!(ids(&w), page(&[0, 1, 2, 3, 4]), "slice {slice}");
+        assert!(w.live.hold_remote(0, 1));
+        w.live.asked(0, 1);
+        w.live.purge_unauthorized_rows(&mut w.host, &["g:1".to_string()].into()).unwrap();
+        w.take();
+        assert_eq!(ids(&w), if slice { page(&[0, 2, 3, 4, 5]) } else { page(&[0, 2, 3, 4]) }, "slice {slice}");
+    }
 }

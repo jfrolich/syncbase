@@ -626,6 +626,49 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     for (const [i, v] of views.entries()) for (const now of v.values.slice(before[i]! - 1)) expect(now).toEqual(v.values[before[i]! - 1]);
     for (const v of views) v.stop();
     first.close();
+  test.each(["two seconds", "an own edit"])("a view the server does not answer after a rebootstrap shows what the replica has after %s", async (after) => {
+    // The two seconds, at once.
+    const timeout = globalThis.setTimeout;
+    let waits: Array<() => void> = [];
+    globalThis.setTimeout = ((run: () => void, ms?: number, ...rest: unknown[]) =>
+      ms === 2_000 ? (waits.push(run), 0) : (timeout as (...args: unknown[]) => unknown)(run, ms, ...rest)) as typeof setTimeout;
+    try {
+      const { srv, transport, store, quiet, held, close } = setup(60);
+      await store.connect();
+      const view = watch(engView(store));
+      // Queries that never end: neither does `settled`.
+      const turn = async () => { for (let i = 0; i < 20; i++) await Bun.sleep(0); };
+      await quiet();
+      const before = view.values.at(-1) as string[];
+      expect(before).toEqual(serverEng(srv));
+      const gone = before[0]!.split(":")[0]!;
+      transport.drop();
+      srv.commit([{ op: { op: "delete", model: "Issue", id: gone } as MutationOp }]);
+      srv.trimmedBelow = srv.seq;
+      transport.holdQueries = true;
+      waits = [];
+      transport.restore();
+      await turn();
+      expect(view.values.at(-1)).toEqual(before);
+      if (after === "an own edit") await store.create(Issue, { teamId: "eng", title: "mine", prio: -1 }, { id: rid("mine"), syncGroups: ["g:1"] }).save();
+      else for (const run of waits.splice(0)) run();
+      await turn();
+      const now = view.values.at(-1) as string[];
+      if (after === "an own edit") expect(now[0]).toBe(`${rid("mine")}:-1:mine`);
+      expect(now.filter((row) => row.startsWith(gone))).toEqual([]);
+      expect(now).toHaveLength(Math.min(10, held("eng").length + (after === "an own edit" ? 1 : 0)));
+      transport.releaseQueries();
+      await quiet();
+      srv.process();
+      await quiet();
+      expect(view.values.at(-1)).toEqual(serverEng(srv));
+      view.stop();
+      close();
+    } finally {
+      globalThis.setTimeout = timeout;
+    }
+  });
+
     next.close();
   });
 

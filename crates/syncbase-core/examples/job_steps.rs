@@ -205,7 +205,7 @@ fn main() {
             confirmed: false,
             ids: Vec::new(),
             sync_filter: None,
-            shown: vec![],
+            shown: None,
         };
         live.subscribe(1, req, &schema).unwrap();
     }

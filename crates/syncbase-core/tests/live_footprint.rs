@@ -310,7 +310,7 @@ fn request(sub_id: u32, g: &SubGen) -> SubscribeRequest {
             sync_groups: BTreeSet::from(["g:1".to_string()]),
             subscriptions: BTreeSet::new(),
         }),
-        shown: vec![],
+        shown: None,
     }
 }
 

@@ -1014,24 +1014,16 @@ export class SharedSyncbaseHost {
     const req = w.req;
     if (!transport || !host || w.catchUp) return;
     if (this._sync.sliceLoaded(host, w.slice)) return;
-    // The view shows what the replica gives instead of waiting for an answer.
-    const unanswered = () => {
-      if (tab.remoteSubs.get(req.subId) === w && tab.liveTab !== undefined) host.engine?.liveUnanswered?.(tab.liveTab, req.subId);
-      this.scheduleLiveFlush();
-    };
+    const unanswered = () => this.unanswered(tab, w);
     if (this._schema?.models[req.spec.model]?.scope) return unanswered();
     if (!this.wantsOnline()) {
       w.due = true;
       return unanswered();
     }
-    if (w.loads) return this.loadSlice(w.slice, tab);
-    if (!transport.remoteQuery) return unanswered();
+    if (!w.loads && !transport.remoteQuery) return unanswered();
     host.engine?.liveAsked?.(tab.liveTab!, req.subId);
-    // Counted from the first change an answer has not shown: changes may keep coming.
-    w.late ??= setTimeout(() => {
-      w.late = undefined;
-      unanswered();
-    }, ANSWER_WAIT_MS);
+    this.answerWithin(tab, w);
+    if (w.loads) return this.loadSlice(w.slice, tab);
     if (w.asking) {
       w.again = true;
       return;
@@ -1122,6 +1114,20 @@ export class SharedSyncbaseHost {
   /** Window queries being asked of the server (`settled` waits for the ones the server answers). */
   private readonly _asks = new Set<Promise<void>>();
   private readonly _askWaiting: Array<() => void> = [];
+  /** The view shows what the replica gives instead of waiting for an answer. */
+  private unanswered(tab: TabSession, w: WaitingSub): void {
+    if (tab.remoteSubs.get(w.req.subId) === w && tab.liveTab !== undefined) this._opfsHost?.engine?.liveUnanswered?.(tab.liveTab, w.req.subId);
+    this.scheduleLiveFlush();
+  }
+
+  /** At most `ANSWER_WAIT_MS` from the first change an answer has not shown: changes may keep coming. */
+  private answerWithin(tab: TabSession, w: WaitingSub): void {
+    w.late ??= setTimeout(() => {
+      w.late = undefined;
+      this.unanswered(tab, w);
+    }, ANSWER_WAIT_MS);
+  }
+
   private _askSlots = MAX_WINDOW_ASKS;
 
   /**
@@ -1193,7 +1199,8 @@ export class SharedSyncbaseHost {
    * Slices (or the rows of windows) left the replica: each live query that binds one is held
    * with the result it shows (the engine keeps the rows that result names in the tab) until its
    * slice is back, then runs on the replica and sends only what changed (RFC 0004 section 6.8).
-   * It is asked of the server again.
+   * It is asked of the server again, and shows what the replica has when no answer comes within
+   * `ANSWER_WAIT_MS`.
    */
   private slicesDropped(slices: SliceKey[]): void {
     const engine = this._opfsHost?.engine;
@@ -1213,7 +1220,12 @@ export class SharedSyncbaseHost {
         // Its rows left the replica: no page continues from it until the server answered it again.
         w.page = undefined;
         tab.remoteSubs.set(subId, w);
-        this.askWindow(tab, w);
+        if (this.wantsOnline()) this.askWindow(tab, w);
+        else {
+          // Asked once a tab is online again.
+          w.due = true;
+          this.answerWithin(tab, w);
+        }
       }
     }
   }

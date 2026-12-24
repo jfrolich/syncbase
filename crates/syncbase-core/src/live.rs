@@ -145,9 +145,9 @@ pub struct SubscribeRequest {
     pub ids: Vec<String>,
     #[serde(default)]
     pub sync_filter: Option<SyncFilter>,
-    /// The rows the tab shows for it already, from the host before this one.
+    /// The tab shows a result for it already, from the host before this one: the rows it names.
     #[serde(default)]
-    pub shown: Vec<String>,
+    pub shown: Option<Vec<String>>,
 }
 
 impl SubscribeRequest {
@@ -517,6 +517,8 @@ struct Sub {
     /// The tab keeps the result it shows (`members` names its rows) until something at least as
     /// new comes: an answer, [`LiveTable::go_local`], or a local write that changes the result.
     keep: bool,
+    /// Rows left with a sync group the user lost: it runs with the next update, however short.
+    lost: bool,
 }
 
 impl Sub {
@@ -525,13 +527,18 @@ impl Sub {
         self.keep || self.remote == Remote::Waiting
     }
 
+    /// Whether the tab shows an earlier result, from this host or the one before it.
+    fn shows(&self) -> bool {
+        self.keep || self.last.is_some() || self.req.shown.is_some()
+    }
+
     /// Whether the server is asked for something `result` misses: rows that follow a page some
     /// rows left, or the total with a row that entered.
     fn is_short(&self, result: &SubResult) -> bool {
         let Remote::Window(facts) = &self.remote else {
             return false;
         };
-        self.asked && self.last.as_ref().is_some_and(|last| self.uncounted || facts.has_next && result.ids.len() < last.ids.len())
+        !self.lost && self.asked && self.last.as_ref().is_some_and(|last| self.uncounted || facts.has_next && result.ids.len() < last.ids.len())
     }
 
     /// A window whose count or total the engine keeps current between the
@@ -685,13 +692,18 @@ struct Tab {
 
 impl Tab {
     /// `sub` runs with the next update. The rows it kept in the tab, if it kept any, are checked
-    /// again with it.
+    /// again with it. One that waits for rows that left the replica runs on what is there; one the
+    /// tab shows no result of goes on waiting.
     fn run_again(&mut self, sub: SubId) {
         let Some(mut s) = self.subs.remove(&sub) else {
             return;
         };
         s.dirty = true;
-        if std::mem::take(&mut s.keep) {
+        let waits = s.remote == Remote::Waiting && s.shows();
+        if waits {
+            s.remote = Remote::LocalFirst;
+        }
+        if std::mem::take(&mut s.keep) || waits {
             self.recheck_members(&s);
         }
         self.subs.insert(sub, s);
@@ -699,7 +711,7 @@ impl Tab {
 
     /// [`Self::run_again`] of the subscriptions `of` that keep a result.
     fn run_kept(&mut self, of: impl Fn(&Sub) -> bool) {
-        let kept: Vec<SubId> = self.subs.iter().filter(|(_, s)| s.keep && of(s)).map(|(id, _)| *id).collect();
+        let kept: Vec<SubId> = self.subs.iter().filter(|(_, s)| s.holds() && of(s)).map(|(id, _)| *id).collect();
         kept.into_iter().for_each(|id| self.run_again(id));
     }
 
@@ -888,7 +900,7 @@ impl LiveTable {
         let scored = matches!(req.mode, SubMode::Rows | SubMode::Ids)
             && scores_full_text(req.spec.filter.as_ref(), schema, &req.spec.model);
         let t = self.tabs.entry(tab).or_default();
-        let members = req.shown.iter().cloned().collect();
+        let members = req.shown.iter().flatten().cloned().collect();
         t.subs.insert(
             req.sub_id,
             Sub {
@@ -904,6 +916,7 @@ impl LiveTable {
                 asked: false,
                 uncounted: false,
                 keep: false,
+                lost: false,
             },
         );
         Ok(())
@@ -959,8 +972,9 @@ impl LiveTable {
     /// The rows a subscription reads are not local yet (a slice still
     /// loading, or gone): it gets no answer until [`Self::remote_answer`]
     /// gives it the server's or [`Self::go_local`] lets the engine run it.
-    /// Meanwhile the tab keeps the result it shows, if any, and the rows it
-    /// names stay in the tab (an update never removes them). Only queries
+    /// A result the tab shows stays, with its rows, until then or until
+    /// [`Self::unanswered`], a local write that changes it, or a lost sync
+    /// group: then it runs on what the replica has, however short. Only queries
     /// of the default or the confirmed view (no point reads) wait this way;
     /// returns whether this one does.
     pub fn hold_remote(&mut self, tab: TabId, sub: SubId) -> bool {
@@ -970,8 +984,12 @@ impl LiveTable {
         if s.req.mode == SubMode::Get || matches!(s.view, LiveView::Overlay(_)) {
             return false;
         }
-        if matches!(s.remote, Remote::Local | Remote::LocalFirst | Remote::Window(_)) {
-            s.remote = Remote::Waiting;
+        match s.remote {
+            // It runs with the next update, without the rows the user lost.
+            _ if s.lost => {}
+            // Its count, its total and where more rows follow stay the server's last.
+            Remote::Window(_) => s.keep = true,
+            _ => s.remote = Remote::Waiting,
         }
         true
     }
@@ -1008,7 +1026,7 @@ impl LiveTable {
             return;
         };
         s.asked = false;
-        if s.keep {
+        if s.holds() {
             t.run_again(sub);
         }
     }
@@ -1151,12 +1169,12 @@ impl LiveTable {
             .sum()
     }
 
-    /// Whether the subscription waits for its rows (no answer yet, tests).
+    /// Whether the subscription waits for its rows, with or without an earlier result (tests).
     pub fn is_waiting(&self, tab: TabId, sub: SubId) -> bool {
         self.tabs
             .get(&tab)
             .and_then(|t| t.subs.get(&sub))
-            .is_some_and(|s| s.remote == Remote::Waiting)
+            .is_some_and(Sub::holds)
     }
 
     /// The tab dropped these rows from its cache (`release`). A row a live
@@ -1361,7 +1379,7 @@ impl LiveTable {
         for (tid, t) in &self.tabs {
             for (sid, s) in &t.subs {
                 // A window's count follows every change, also while it waits to re-run.
-                if s.dirty && !s.keep && !s.counts_window() {
+                if s.dirty && !s.holds() && !s.counts_window() {
                     continue;
                 }
                 match (&s.key, s.scored) {
@@ -1841,6 +1859,27 @@ impl LiveTable {
         Ok(())
     }
 
+    /// The user has only the sync groups `allowed` now: the rows of the others leave the engine,
+    /// and every result with the next update.
+    pub fn purge_unauthorized_rows<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        allowed: &BTreeSet<String>,
+    ) -> Result<Vec<AffectedRow>> {
+        for t in self.tabs.values_mut() {
+            let lost = t.remote_rows.values().any(|r| !r.sync_groups.is_empty() && r.sync_groups.is_disjoint(allowed));
+            for s in t.subs.values_mut() {
+                s.lost = true;
+                // The rows of a server's answer are not the engine's to take out.
+                if lost && matches!(s.remote, Remote::Answered(_)) {
+                    s.remote = Remote::Waiting;
+                }
+            }
+            t.prune_remote();
+        }
+        self.apply_unpredicted(e, |e| e.purge_unauthorized_rows(allowed))
+    }
+
     /// A write whose rows are not predicted (purge, reset, import,
     /// migration): every subscription re-runs after it.
     pub fn apply_unpredicted<O: ObjectStore, W: WalStore, T>(
@@ -1987,26 +2026,19 @@ impl LiveTable {
                 _ => run_subscription(e, &sub.req),
             };
             // Nothing to show before the server's first answer: the tab keeps waiting.
-            if sub.remote == Remote::LocalFirst && sub.last.is_none() && result.ids.is_empty() && result.error.is_none() {
+            if sub.remote == Remote::LocalFirst && !sub.shows() && result.ids.is_empty() && result.error.is_none() {
                 continue;
             }
             if sub.is_short(&result) {
                 sub.keep = true;
                 continue;
             }
+            sub.lost = false;
             sub.members = result.ids.iter().cloned().collect();
             if matches!(sub.req.mode, SubMode::Rows | SubMode::Get) {
                 for (k, r) in result_rows {
                     let v = row_version(&r, &mut scratch);
-                    let hk = (sub.view.clone(), k.clone());
-                    if t.held.get(&hk) != Some(&v) {
-                        if !t.held.contains_key(&hk) {
-                            t.held_order.push_back(hk.clone());
-                            fresh.insert(hk.clone());
-                        }
-                        t.held.insert(hk, v);
-                        rows.entry(sub.view.clone()).or_default().insert(k, r);
-                    }
+                    send_row(&mut t.held, &mut t.held_order, &mut fresh, &mut rows, (sub.view.clone(), k), r, v);
                 }
             }
             if sub.last.as_ref() != Some(&result) {
@@ -2101,19 +2133,30 @@ impl LiveTable {
                         continue;
                     };
                     let v = row_version(&r, &mut scratch);
-                    let hk = (view.clone(), k.clone());
-                    if t.held.get(&hk) != Some(&v) {
-                        if !t.held.contains_key(&hk) {
-                            t.held_order.push_back(hk.clone());
-                            fresh.insert(hk.clone());
-                        }
-                        t.held.insert(hk, v);
-                        rows.entry(view.clone()).or_default().insert(k.clone(), r);
-                    }
+                    send_row(&mut t.held, &mut t.held_order, &mut fresh, &mut rows, (view.clone(), k.clone()), r, v);
                     found.push(k);
                 }
             }
             header.reads.push(ReadAnswer { req_id, found });
+        }
+        // A result the tab keeps from the host before this one: this host sent none of its rows
+        // yet, so one that goes out now takes the others along. The view shows them as of one
+        // state, never a commit's row next to one from before it.
+        for sub in t.subs.values() {
+            if !sub.holds() || sub.last.is_some() || !matches!(sub.req.mode, SubMode::Rows) || sub.req.shown.is_none() {
+                continue;
+            }
+            let goes = |id: &String| rows.get(&sub.view).is_some_and(|m| m.contains_key(&RowKey::new(sub.model(), id.as_str())));
+            if !sub.members.iter().any(goes) {
+                continue;
+            }
+            let Ok(rv) = e.tail_view(sub.view.tail()) else { continue };
+            for id in &sub.members {
+                let key = RowKey::new(sub.model(), id.as_str());
+                let Some(r) = rv.get_raw(&key).ok().flatten().filter(|r| !r.is_deleted()) else { continue };
+                let v = row_version(&r, &mut scratch);
+                send_row(&mut t.held, &mut t.held_order, &mut fresh, &mut rows, (sub.view.clone(), key), r, v);
+            }
         }
         // The bound on held rows.
         if t.held.len() > max_held {
@@ -2206,6 +2249,27 @@ impl LiveTable {
             rows.values().flat_map(|m| m.iter()),
         )?))
     }
+}
+
+/// Put a row in the update unless the tab holds this version of it.
+fn send_row(
+    held: &mut HashMap<(LiveView, RowKey), u64>,
+    order: &mut VecDeque<(LiveView, RowKey)>,
+    fresh: &mut HashSet<(LiveView, RowKey)>,
+    rows: &mut BTreeMap<LiveView, BTreeMap<RowKey, RowState>>,
+    hk: (LiveView, RowKey),
+    row: RowState,
+    version: u64,
+) {
+    match held.insert(hk.clone(), version) {
+        Some(have) if have == version => return,
+        Some(_) => {}
+        None => {
+            order.push_back(hk.clone());
+            fresh.insert(hk.clone());
+        }
+    }
+    rows.entry(hk.0).or_default().insert(hk.1, row);
 }
 
 /// Whether a write the server has not confirmed deletes the row. An edit of a row the replica

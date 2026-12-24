@@ -53,6 +53,7 @@ export interface RustWasmEngineInstance {
   get(model: string, id: string): Uint8Array | undefined;
   getConfirmed?(model: string, id: string): Uint8Array | undefined;
   getRawConfirmed?(model: string, id: string): Uint8Array | undefined;
+  uncoveredRows(modelsJson: string, slicesJson: string): string;
   exportConfirmedRows?(includeTombstones?: boolean | null): Uint8Array;
   purgeUnauthorizedRows?(allowedGroupsJson: string): string;
   evictRows?(keysJson: string): string;

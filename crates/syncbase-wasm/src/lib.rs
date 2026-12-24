@@ -900,7 +900,7 @@ impl WasmEngine {
             serde_json::from_str(allowed_groups_json).map_err(to_js_err)?;
         let affected = self
             .live
-            .apply_unpredicted(&mut self.inner, |e| e.purge_unauthorized_rows(&allowed))
+            .purge_unauthorized_rows(&mut self.inner, &allowed)
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }

@@ -74,7 +74,7 @@ impl World {
                 confirmed: false,
                 ids: vec![rid("d")],
                 sync_filter: None,
-                shown: vec![],
+                shown: None,
             },
             &schema(),
         )
