@@ -153,7 +153,10 @@ struct DocAnswer { sure: DocSet64 = DocSet64 {}, maybe: DocSet64 = DocSet64 {} }
 
 pub struct IndexExecution {
     priv mode: ExecMode
+    /// Its full-text fields: filters need no others, and a copy of all is slow for a short query.
     priv model: ModelSchema
+    /// Whether the first sort field has an ordered index.
+    priv sorts_by_index: bool = false
     priv spec: QuerySpec
     priv scan: ScanSpec
     priv filter: Option<SyncFilter>
@@ -291,11 +294,11 @@ priv fn begin(
     for i in ordered_segments(manifest) {
         let s = manifest.segments[i]
         if s.min_key is .Some(lo) && s.max_key is .Some(hi) && (lo.model > name || name > hi.model) { continue }
-        io.segments.push(ExecSegment { id: s.id.clone(), min_key: s.min_key.clone(), max_key: s.max_key.clone(), byte_size: s.byte_size, loc: s.footer, name: io.cache.name(s.id), footer_name: io.cache.footer_name(s.id) })
+        io.segments.push(ExecSegment { id: s.id.clone(), min_key: s.min_key.clone(), max_key: s.max_key.clone(), byte_size: s.byte_size, loc: s.footer })
     }
     let lowered = if scan is .Some(s) { lower_scan(s) } else { lower(m, spec.filter) }
     let e = IndexExecution {
-        mode, model: m.to_owned(), scan: scan.clone() ?? ScanSpec { model: "", index: "" }, filter: filter.clone(), limits: limits.clone(), io,
+        mode, model: ModelSchema { name: name.clone(), fields: [f.clone() for f in m.fields if f.full_text] }, sorts_by_index: !spec.sort.is_empty() && is_ordered(m, spec.sort[0].field), scan: scan.clone() ?? ScanSpec { model: "", index: "" }, filter: filter.clone(), limits: limits.clone(), io,
         flushed_docs: flushed, layers: [l.version() for l in tail.layers], masked: tail.masked.clone(), lowered, spec
     }
     if e.lowered.has_text {
@@ -308,8 +311,8 @@ priv fn begin(
         let live = t.models[i].live
         e.counts.tail_rows += live.len() - (if e.hidden.part(TAIL_HIGH | i.to_u32()) is .Some(h) { h.intersect_len(live) } else { 0 })
     }
-    if mode == .Aggregate { e.plan_counts() }
-    if mode == .Query && e.spec.limit.is_some() { e.compound = compound_walk(e.model, e.spec) }
+    if mode == .Aggregate { e.plan_counts(m) }
+    if mode == .Query && e.spec.limit.is_some() { e.compound = compound_walk(m, e.spec) }
     for leaf in e.lowered.leaves { if leaf is .Ids(ids) { e.ids.append_cloned(ids) } }
     if e.direct_ids() is .Some(ids) {
         e.direct = true
@@ -364,11 +367,11 @@ fn SortedMap.stats_of(m: SortedMap<str, FieldStats>, field: str) -> FieldStats {
 
 /// Whether an aggregate that only counts rows can be answered from the lists: with no group
 /// key, or one on an indexed field.
-fn IndexExecution.plan_counts(mut e: IndexExecution) {
+fn IndexExecution.plan_counts(mut e: IndexExecution, m: ModelSchema) {
     let .Some(a) = e.spec.aggregate else { return }
     if a.measures.any({ m => m.kind != .CountAll }) || a.groups.len() > 1 { return }
     if a.groups.len() == 1 {
-        if a.groups[0].form != .Value || !is_ordered(e.model, a.groups[0].field) { return }
+        if a.groups[0].form != .Value || !is_ordered(m, a.groups[0].field) { return }
         e.count_group = .Some(ordered_index_name(a.groups[0].field))
     }
     e.counts_only = true

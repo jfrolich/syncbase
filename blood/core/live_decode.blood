@@ -6,7 +6,7 @@ pub fn SubscribeRequest.from_json(data: [u8]) -> SubscribeRequest fails { Error 
         "get" => .Get, "rows" => .Rows, "ids" => .Ids, "count" => .Count, "aggregate" => .Aggregate, _ => fail .Corrupt
     }
     let req = SubscribeRequest { sub_id: j.member("subId")?.word()?, mode,
-        spec: QuerySpec.of(j.member("spec")?)?, overlay: optional_string(j.member("overlay")?)? }
+        spec: QuerySpec.of(j.member("spec")?)?, overlay: optional_string(j,"overlay")? }
     if !(j.member("confirmed")? is .Missing) { req.confirmed = j.boolean("confirmed")? }
     if !(j.member("ids")? is .Missing) { req.ids = j.member("ids")?.strings()? }
     let f = j.member("syncFilter")?
@@ -52,7 +52,7 @@ priv fn live_result(j: Json) -> SubResult fails { Error } {
         }
         s.aggregate = .Some(AggregateResult { groups, total_groups: live_count(agg.member("totalGroups")?)?, has_next: agg.boolean("hasNext")? })
     }
-    s.error = optional_string(j.member("error")?)?
+    s.error = optional_string(j,"error")?
     s
 }
 pub fn UpdateHeader.from_json(data: [u8]) -> UpdateHeader fails { Error } {
@@ -64,7 +64,7 @@ pub fn UpdateHeader.from_json(data: [u8]) -> UpdateHeader fails { Error } {
     for x in j.member("confirmed")?.array(true)? { h.confirmed.push(x.unsigned()?) }
     for x in j.member("results")?.array(true)? { h.results.push(live_result(x)?) }
     for x in j.member("removed")?.array(true)? {
-        h.removed.push(RemovedRow { view: optional_string(x.member("view")?)?, model: x.string_field("model")?, id: x.string_field("id")? })
+        h.removed.push(RemovedRow { view: optional_string(x,"view")?, model: x.string_field("model")?, id: x.string_field("id")? })
     }
     for x in j.member("reads")?.array(true)? {
         let found: Vec<RowKey> = []
@@ -72,7 +72,7 @@ pub fn UpdateHeader.from_json(data: [u8]) -> UpdateHeader fails { Error } {
         h.reads.push(ReadAnswer { req_id: x.member("reqId")?.word()?, found })
     }
     for x in j.member("rowViews")?.array(true)? {
-        h.row_views.push(RowViewRange { view: optional_string(x.member("view")?)?, count: x.member("count")?.word()? })
+        h.row_views.push(RowViewRange { view: optional_string(x,"view")?, count: x.member("count")?.word()? })
     }
     for x in j.member("crdtDeltas")?.array(true)? {
         let fields: Vec<CrdtFieldDelta> = []
@@ -80,17 +80,17 @@ pub fn UpdateHeader.from_json(data: [u8]) -> UpdateHeader fails { Error } {
             let drop: Vec<u32> = [i.word()? for i in f.member("drop")?.array(true)?]
             fields.push(CrdtFieldDelta { field: f.string_field("field")?, drop })
         }
-        h.crdt_deltas.push(CrdtDelta { view: optional_string(x.member("view")?)?, model: x.string_field("model")?, id: x.string_field("id")?, fields })
+        h.crdt_deltas.push(CrdtDelta { view: optional_string(x,"view")?, model: x.string_field("model")?, id: x.string_field("id")?, fields })
     }
     h
 }
-pub fn decode_update(data: [u8]) -> (UpdateHeader, Vec<(RowKey,RowState)>) fails { Error } {
+pub fn decode_update(data: [u8]) -> (UpdateHeader, Vec<(RowKey,Packed)>) fails { Error } {
     let r = Input.new(data)
     let header = UpdateHeader.from_json(r.blob()?)?
     let n = r.count(4)?
     // The Rust decoder reads rows in order and ignores the random-access offsets.
     let _ = r.take(n*4)?
-    let rows: Vec<(RowKey,RowState)> = []
-    for _ in 0..n { rows.push((r.key()?,r.row()?)) }
+    let rows: Vec<(RowKey,Packed)> = []
+    for _ in 0..n { rows.push((r.key()?,r.packed()?)) }
     (move header,move rows)
 }

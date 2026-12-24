@@ -44,7 +44,7 @@ priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move res
         assert (try t.subs.insert(i,move s)).is_ok()
         if ok { prune_remote(mut t) }
     }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
     ok
 }
 pub fn LiveTable.window_answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move facts: SubResult, mut c: ReadCaches)
@@ -61,11 +61,11 @@ pub fn LiveTable.go_local(mut l: LiveTable, tab: u32, sub: u32) {
         assert (try t.subs.insert(i,move s)).is_ok()
         prune_remote(mut t)
     }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
 }
-priv fn remote_rows(t: Tab, e: SyncbaseEngine, s: Sub, r: SubResult, mut c: ReadCaches) -> Vec<(RowKey,RowState)>
+priv fn remote_rows(t: Tab, e: SyncbaseEngine, s: Sub, r: SubResult, mut c: ReadCaches) -> Vec<(RowKey,Packed)>
     needs { ObjectStore, BlockHost, CommandHost } {
-    let out: Vec<(RowKey,RowState)> = []
+    let out: Vec<(RowKey,Packed)> = []
     if s.req.mode == .Rows {
         for id in r.ids {
             let hk = (s.which.clone(),RowKey { model: s.req.spec.model.clone(), id: id.clone() })

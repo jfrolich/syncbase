@@ -16,8 +16,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BLOOD_VERSION="0.0.19"
 BINARYEN_VERSION="123"
 # The features of build-wasm.sh, and SIMD, which Blood's library uses. `-Oz` is 2% smaller than
-# `-O3`, and `bench:engine` shows no difference in speed.
-WASM_OPT_FLAGS=(-Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
+# `-O3`, and `bench:engine` shows no difference in speed. `-ocimfs` keeps large functions that have
+# one caller apart: JavaScript engines compile a function as a whole, and with all of them in one of
+# 440 KB the first queries waited for it.
+WASM_OPT_FLAGS=(-Oz -ocimfs 40 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
 PKG_DIR="$ROOT_DIR/packages/wasm-blood/pkg"
 NAME="syncbase_wasm_bg.wasm"
 

@@ -1,0 +1,123 @@
+namespace syncbase.core
+
+priv fn issues() -> SchemaDescriptor {
+    let s = SchemaDescriptor.new()
+    s.add_model(ModelSchema {
+        name: "m"
+        fields: [FieldSchema { name: "a", field_type: .String, indexed: true }, FieldSchema { name: "b", field_type: .String, indexed: true }, FieldSchema { name: "c", field_type: .String }]
+        indexes: [IndexSchema { name: "a_b", fields: ["a", "b"] }, IndexSchema { name: "by_c", fields: ["c"] }]
+    })
+    s
+}
+priv fn put(id: str, a: str, b: str, c: str) -> MutationOp {
+    MutationOp { key: RowKey { model: "m", id: id.clone() }, action: .Put([("a", .String(a.clone())), ("b", .String(b.clone())), ("c", .String(c.clone()))]), groups: .Some([]) }
+}
+priv fn eq(f: str, v: str) -> FilterExpr { .Eq { field: f.clone(), value: .String(v.clone()) } }
+priv fn row_of(op: MutationOp) -> RowState fails { Error } {
+    let row = RowState {}
+    let _ = apply_primitive_op(mut row, 5, op)?
+    row
+}
+
+test "a write leaves out only the entries that both versions of a row have" {
+    let s = issues()
+    let (x, y) = (row_of(put("1", "a", "b", "c"))?, row_of(put("1", "a", "B", "c"))?)
+    let (all, more) = (plain_entries(s, "m", x)?, plain_entries(s, "m", x, .Some(y))?)
+    assert [e.index.clone() for e in all] == ["__ord:a", "__ord:b", "__ordx:a_b", "__sg", "by_c"]
+    assert [e.index.clone() for e in more] == ["__ord:b", "__ordx:a_b"]
+    let mem = MemLayer.new()
+    let key = RowKey { model: "m", id: "1" }
+    mem.upsert(key, x, s)?
+    mem.upsert(key, y, s)?
+    let fresh = MemLayer.new()
+    fresh.upsert(key, y, s)?
+    for e in plain_entries(s, "m", y)? {
+        let (.Some(m), .Some(f)) = (mem.model("m"), fresh.model("m")) else { fail Error.Corrupt }
+        assert m.list(e.index, e.key).is_some() && f.list(e.index, e.key).is_some()
+    }
+    for e in more { assert mem.model("m") is .Some(m) && m.list(e.index, e.key).is_none() }
+}
+
+test "the log of a batch has the events that are new" {
+    let m = Manifest.new()
+    m.head_seq = 2
+    let events = [CommittedEvent.new(n, .Some("c$n"), put("$n", "a", "b", "c")) for n in 2u64..5]
+    let commands = CommandRegistry.new()
+    provide { NoCommands, CrdtHost.None } {
+        let some = stage_batch(ServerBatch { events: events.clone() }, m, false, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
+        assert some.head == 4 && some.settled.len() == 3 && some.changes.rows.len() == 2
+        assert some.log is .Some(log) && [e.seq for e in log] == [3, 4]
+        // Nothing to copy if all of them are.
+        let all = stage_batch(ServerBatch { events: events.slice(1, 3) }, m, false, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
+        assert all.log.is_none() && all.head == 4
+        let none = stage_batch(ServerBatch { events }, m, true, issues(), commands, { _ => .Ok(ResolvedRow { row: .None }) })?
+        assert none.log is .Some(log) && log.is_empty()
+    }
+}
+
+test "a count in memory is that of an execution" {
+    let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
+    let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
+    provide { ObjectStore.Memory(objects), WalStore.Memory(wal), BlockHost.None, CrdtHost.None, NoCommands } {
+        let e = SyncbaseEngine.open(issues())?
+        let c = ReadCaches.new()
+        let rows: Vec<(RowKey, RowState)> = []
+        for i in 0u64..20 {
+            let op = put("$i", "a${i % 3}", "b${i % 4}", "c${i % 5}")
+            rows.push((op.key.clone(), row_of(op)?))
+        }
+        let _ = e.hydrate_rows(rows, .Some(5))?
+        let filters: Vec<Option<FilterExpr>> = [
+            .None, .Some(eq("a", "a1")), .Some(eq("a", "none")), .Some(.Range { field: "b", gt: .Some(.String("b0")), gte: .None, lt: .None, lte: .Some(.String("b2")) })
+            .Some(.Exists { field: "a" }), .Some(eq("c", "c1")), .Some(.Not { clause: eq("a", "a1") }), .Some(eq("_id", "3"))
+        ]
+        for round in 0u64..3 {
+            // Then with a layer above that hides a row, and with a deleted one.
+            if round > 0 {
+                let op = if round == 1 { put("4", "a2", "b9", "c1") } else { MutationOp { key: RowKey { model: "m", id: "7" }, action: .Delete } }
+                let _ = e.apply_local("w$round", op)?
+            }
+            for f in filters {
+                let q = QuerySpec { model: "m", filter: f.clone() }
+                let all = e.view().query(q, .None, mut c)?.hits.len()
+                assert e.view().count_query(q, .None, mut c)? == all
+            }
+        }
+        let unknown: Option<u64> = try e.view().count_query(QuerySpec { model: "none" }, .None, mut c)
+        assert unknown.is_none()
+    }
+    let _ = std.hot.try_box_drop<MemoryObjects>(objects)
+    let _ = std.hot.try_box_drop<MemoryWal>(wal)
+}
+
+test "a merge passes many deleted documents between two of a list" {
+    let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
+    let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
+    provide { ObjectStore.Memory(objects), WalStore.Memory(wal), BlockHost.None, CrdtHost.None, NoCommands } {
+        let s = SchemaDescriptor.new()
+        s.add_model(ModelSchema { name: "m", fields: [FieldSchema { name: "a", field_type: .String, indexed: true }, FieldSchema { name: "b", field_type: .String }, FieldSchema { name: "c", field_type: .String, full_text: true }] })
+        let e = SyncbaseEngine.open(s)?
+        let rows: Vec<(RowKey, RowState)> = []
+        for i in 0u64..400 {
+            let op = put("${1000 + i}", "a${i % 40}", "b", if i % 2 == 0 { "one two" } else { "one" })
+            rows.push((op.key.clone(), row_of(op)?))
+        }
+        let _ = e.hydrate_rows(rows, .Some(5))?
+        assert e.flush_l0()?.is_some()
+        // A run of 200 documents, then single ones: some lists lose none, some all but the ends.
+        let _ = e.evict_rows([RowKey { model: "m", id: "${1100 + i}" } for i in 0u64..200])?
+        let _ = e.evict_rows([RowKey { model: "m", id: "${1000 + i * 7}" } for i in 0u64..14])?
+        let _ = e.compact_all(0)?
+        let c = ReadCaches.new()
+        for k in 0u64..40 {
+            let left: u64 = 0
+            for i in 0u64..400 { if i % 40 == k && !(i >= 100 && i < 300) && !(i % 7 == 0 && i < 98) { left += 1 } }
+            assert e.view().count_query(QuerySpec { model: "m", filter: .Some(eq("a", "a$k")) }, .None, mut c)? == left
+        }
+        // 93 of the 186 rows that are left have two words.
+        let .Some(stats) = e.manifest.index.stats.get_view("m") else { fail Error.Corrupt }
+        assert stats.get_view("c") is .Some(f) && f.docs == 186 && f.tokens == 279
+    }
+    let _ = std.hot.try_box_drop<MemoryObjects>(objects)
+    let _ = std.hot.try_box_drop<MemoryWal>(wal)
+}

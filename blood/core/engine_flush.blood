@@ -26,14 +26,14 @@ priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
         if e.memtable.is_empty() { return .None }
         let active = MemLayer.new()
         active.set_rows_only(e.memtable.rows_only(),e.schema)?
-        e.frozen = .Some(Frozen { mem: std.mem.replace(mut e.memtable,move active),
+        e.frozen = .Some(Box.new(Frozen { mem: std.mem.replace(mut e.memtable,move active),
             bases: std.mem.replace(mut e.bases,FlushedBases {}), head: e.manifest.head_seq,
-            replay_records: e.manifest.replay.len(), logged: e.replay_logged })
+            replay_records: e.manifest.replay.len(), logged: e.replay_logged }))
     }
     let .Some(frozen) = e.frozen else { fail .Corrupt }
     let generation = e.manifest.generation+1
     let prefix = engine_object_id("seg-l0",mut e.next_segment_num,generation)?
-    let id = "$prefix-s${frozen.head}"
+    let id = "$prefix-s${frozen.view().head}"
     let index_id = engine_object_id("idx",mut e.next_segment_num,generation)?
     let writer = SegmentWriter.new(id,SegmentOptions { schema_version: e.manifest.schema_version, transformer: e.transformer })
     .Some(FlushJob { id, index_id, writer: .Some(move writer),
@@ -113,10 +113,10 @@ priv fn flush_manifest(mut e: SyncbaseEngine, mut j: FlushJob, meta: SegmentMeta
     let .Some(f) = e.frozen else { fail Error.Corrupt }
     let next = e.manifest.clone()
     next.generation += 1
-    next.flushed_seq = std.num.max(next.flushed_seq,f.head)
-    next.head_seq = std.num.max(next.head_seq,f.head)
+    next.flushed_seq = std.num.max(next.flushed_seq,f.view().head)
+    next.head_seq = std.num.max(next.head_seq,f.view().head)
     next.segments.push(meta.clone())
-    let dropped = take_replay_prefix(mut next,f.replay_records)
+    let dropped = take_replay_prefix(mut next,f.view().replay_records)
     let gone = j.changes.deleted()
     add_dead_sets(mut next.index.runs,gone)
     if j.index_file.take() is .Some(file) && IndexRun.new(0,[move file]) is .Some(run) { next.index.runs.push(move run) }

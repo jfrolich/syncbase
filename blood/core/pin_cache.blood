@@ -9,23 +9,31 @@ priv struct PinSlot<V> { value: Option<V> = .None, weight: u64 = 0, stamp: u64 =
 /// to 7/8 of it, so that the next inserts do not each look for some. Those being read stay.
 pub struct PinCache<V> {
     budget: u64 = 0xffff_ffff_ffff_ffff
+    /// Made with the first entry: an engine has twelve caches like this, and a host may hold
+    /// thousands of engines that have read no file yet.
+    priv table: Vec<PinTable<V>> = []
+}
+
+priv struct PinTable<V> {
     /// Of the entries that have a name.
     weight: u64 = 0
-    priv clock: u64 = 0
-    priv names: SortedMap<str, u32> = SortedMap.new<str, u32>()
-    priv slots: Vec<PinSlot<V>> = []
-    priv free: Vec<u32> = []
+    clock: u64 = 0
+    slots: Vec<PinSlot<V>> = []
+    names: SortedMap<str, u32> = SortedMap.new<str, u32>()
+    free: Vec<u32> = []
 }
 
 pub fn PinCache.new<V>(budget: u64) -> PinCache<V> { PinCache { budget } }
 
-pub fn PinCache.len<V>(c: PinCache<V>) -> u64 { c.names.len() }
-pub fn PinCache.contains<V>(c: PinCache<V>, k: str) -> bool { c.names.contains(k) }
+pub fn PinCache.len<V>(c: PinCache<V>) -> u64 { if c.table.is_empty() { 0 } else { c.table[0].names.len() } }
+/// The weight of the entries that have a name.
+pub fn PinCache.weight<V>(c: PinCache<V>) -> u64 { if c.table.is_empty() { 0 } else { c.table[0].weight } }
+pub fn PinCache.contains<V>(c: PinCache<V>, k: str) -> bool { !c.table.is_empty() && c.table[0].names.contains(k) }
 
 /// The slot of an entry, without marking it as used.
 priv fn PinCache.find<V>(c: PinCache<V>, k: str) -> Option<u64> {
-    let p = c.names.find(k)?
-    let slot: u32 = c.names.value(p).to_owned()
+    if c.table.is_empty() { return .None }
+    let slot: u32 = c.table[0].names.get_view(k)?.to_owned()
     .Some(slot.to_u64())
 }
 
@@ -34,21 +42,34 @@ pub fn PinCache.get_view<V>(c: PinCache<V>, k: str) -> Option<view V> { c.at(c.f
 /// The value in a slot that the caller has pinned.
 @inline
 pub fn PinCache.at<V>(c: PinCache<V>, slot: u64) -> Option<view V> {
-    if c.slots[slot].value is .Some(v) { .Some(v) } else { .None }
+    if c.table[0].slots[slot].value is .Some(v) { .Some(v) } else { .None }
 }
 
 /// Find an entry to read it, and pin its slot.
 pub fn PinCache.take_pin<V>(mut c: PinCache<V>, k: str) -> Option<u64> {
     let slot = c.find(k)?
-    c.clock += 1
-    c.slots[slot].stamp = c.clock
-    c.slots[slot].pins += 1
+    c.table[0].slots[slot].stamp = c.tick()
+    c.table[0].slots[slot].pins += 1
     .Some(slot)
 }
 
+priv fn PinCache.make_table<V>(mut c: PinCache<V>) {
+    if !c.table.is_empty() { return }
+    c.table.reserve(1)
+    c.table.push(PinTable {})
+}
+
+/// The time of a use, later than all before.
+priv fn PinCache.tick<V>(mut c: PinCache<V>) -> u64 {
+    c.make_table()
+    c.table[0].clock += 1
+    c.table[0].clock
+}
+
 priv fn PinCache.put<V>(mut c: PinCache<V>, move s: PinSlot<V>) -> u64 {
-    let slot = c.free.try_pop() ?? c.slots.len().to_u32()
-    if slot.to_u64() == c.slots.len() { c.slots.push(move s) } else { c.slots[slot.to_u64()] = move s }
+    c.make_table()
+    let slot = c.table[0].free.try_pop() ?? c.table[0].slots.len().to_u32()
+    if slot.to_u64() == c.table[0].slots.len() { c.table[0].slots.push(move s) } else { c.table[0].slots[slot.to_u64()] = move s }
     slot.to_u64()
 }
 
@@ -57,11 +78,11 @@ pub fn PinCache.add<V>(mut c: PinCache<V>, move v: V) -> u64 { c.put(PinSlot { v
 
 /// Take in an entry in the place of any that has its name. Answers its pinned slot.
 pub fn PinCache.insert_pinned<V>(mut c: PinCache<V>, move k: str, move v: V, weight: u64 = 0) -> u64 {
-    c.clock += 1
-    let slot = c.put(PinSlot { value: .Some(move v), weight, stamp: c.clock, pins: 1, name: .Some(k.clone()) })
-    c.weight += weight
-    if c.names.insert(move k, slot.to_u32()) is .Some(old) { c.unname(old.to_u64()) }
-    if c.weight > c.budget { c.evict() }
+    let stamp = c.tick()
+    let slot = c.put(PinSlot { value: .Some(move v), weight, stamp, pins: 1, name: .Some(k.clone()) })
+    c.table[0].weight += weight
+    if c.table[0].names.insert(move k, slot.to_u32()) is .Some(old) { c.unname(old.to_u64()) }
+    if c.table[0].weight > c.budget { c.evict() }
     slot
 }
 
@@ -71,54 +92,57 @@ pub fn PinCache.insert<V>(mut c: PinCache<V>, move k: str, move v: V, weight: u6
 }
 
 pub fn PinCache.unpin<V>(mut c: PinCache<V>, slot: u64) {
-    c.slots[slot].pins -= 1
+    c.table[0].slots[slot].pins -= 1
     c.release(slot)
 }
 
 /// Free a slot that has no name and no reader.
 priv fn PinCache.release<V>(mut c: PinCache<V>, slot: u64) {
-    if c.slots[slot].pins > 0 || c.slots[slot].name.is_some() { return }
-    c.slots[slot].value = .None
-    c.free.push(slot.to_u32())
+    if c.table[0].slots[slot].pins > 0 || c.table[0].slots[slot].name.is_some() { return }
+    c.table[0].slots[slot].value = .None
+    c.table[0].free.push(slot.to_u32())
 }
 
 priv fn PinCache.unname<V>(mut c: PinCache<V>, slot: u64) {
-    c.weight -= c.slots[slot].weight
-    c.slots[slot].name = .None
+    c.table[0].weight -= c.table[0].slots[slot].weight
+    c.table[0].slots[slot].name = .None
     c.release(slot)
 }
 
+priv fn PinCache.drop_name<V>(mut c: PinCache<V>, k: str) -> Option<u32> { if c.table.is_empty() { .None } else { c.table[0].names.remove(k) } }
+
 /// Drop an entry; answers its value unless someone reads it.
 pub fn PinCache.remove<V: std.Storable>(mut c: PinCache<V>, k: str) -> Option<V> {
-    let .Some(s) = c.names.remove(k) else { return .None }
+    let .Some(s) = c.drop_name(k) else { return .None }
     let slot = s.to_u64()
-    let v: Option<V> = if c.slots[slot].pins == 0 { std.mem.take(mut c.slots[slot].value) } else { .None }
+    let v: Option<V> = if c.table[0].slots[slot].pins == 0 { std.mem.take(mut c.table[0].slots[slot].value) } else { .None }
     c.unname(slot)
     move v
 }
 
 priv fn PinCache.evict<V>(mut c: PinCache<V>) {
-    let used: Vec<(u64, u64)> = [(s.stamp, s.weight) for s in c.slots if s.name.is_some() && s.pins == 0]
+    let used: Vec<(u64, u64)> = [(s.stamp, s.weight) for s in c.table[0].slots if s.name.is_some() && s.pins == 0]
     used.sort()
-    let (left, last): (u64, u64) = (c.weight, 0)
+    let (left, last): (u64, u64) = (c.table[0].weight, 0)
     for u in used {
         if left <= c.budget - c.budget / 8 { break }
         left -= u.1
         last = u.0
     }
-    for i in 0..c.slots.len() { if c.slots[i].pins == 0 && c.slots[i].stamp <= last { c.drop(i) } }
+    for i in 0..c.table[0].slots.len() { if c.table[0].slots[i].pins == 0 && c.table[0].slots[i].stamp <= last { c.drop(i) } }
 }
 
 priv fn PinCache.drop<V>(mut c: PinCache<V>, slot: u64) {
-    let .Some(k) = std.mem.take(mut c.slots[slot].name) else { return }
-    let _ = c.names.remove(k)
+    let .Some(k) = std.mem.take(mut c.table[0].slots[slot].name) else { return }
+    let _ = c.drop_name(k)
     c.unname(slot)
 }
 
 /// Keep the entries whose names `keep` accepts.
 pub fn PinCache.retain<V>(mut c: PinCache<V>, keep: |str| -> bool) {
-    for i in 0..c.slots.len() {
-        let stays = if c.slots[i].name is .Some(k) { keep(k) } else { true }
+    if c.table.is_empty() { return }
+    for i in 0..c.table[0].slots.len() {
+        let stays = if c.table[0].slots[i].name is .Some(k) { keep(k) } else { true }
         if !stays { c.drop(i) }
     }
 }
@@ -127,12 +151,12 @@ pub fn PinCache.clear<V>(mut c: PinCache<V>) { c.retain { _ => false } }
 
 /// Take an entry out, the first by name.
 pub fn PinCache.pop_first<V: std.Storable>(mut c: PinCache<V>) -> Option<(str, V)> {
-    while !c.names.is_empty() {
-        let k = c.names.key(c.names.first()).to_owned()
+    while c.len() > 0 {
+        let k = c.table[0].names.key(c.table[0].names.first()).to_owned()
         if c.remove(k) is .Some(v) { return .Some((move k, move v)) }
     }
     .None
 }
 
 /// How many slots are pinned; for tests.
-pub fn PinCache.pinned<V>(c: PinCache<V>) -> u64 { c.slots.count { s => s.pins > 0 } }
+pub fn PinCache.pinned<V>(c: PinCache<V>) -> u64 { if c.table.is_empty() { 0 } else { c.table[0].slots.count { s => s.pins > 0 } } }

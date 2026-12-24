@@ -16,9 +16,35 @@ priv fn reaches_seq(r: RowState, seq: u64) -> bool {
     for f in r.fields { if f.seq >= seq { return true } }
     false
 }
-/// Returns the primitive ops the event came down to.
+priv fn apply_event_op(mut row: RowState, ev: CommittedEvent, prim: MutationOp) fails { Error } {
+    // A delete from the source of a cross-partition move cannot
+    // remove the live destination row.
+    if ev.partition_id is .Some(pid) && prim.action is .Delete && row.visible() && row.partitioned && row.partition != pid { return }
+    write_primitive_op(mut row,ev.seq,prim)?
+    if prim.action is .Put(_) && ev.partition_id is .Some(pid) { row.partitioned = true; row.partition = pid.clone() }
+}
+// One write of one row: what the steps below do for it, without maps and copies. A failure may
+// leave `staged` without the row, since whoever stages drops all of it then.
+priv fn stage_primitive(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, replica: bool,
+    lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CrdtHost } fails { Error } {
+    if !CrdtHost.accepts_op(schema,ev.op) { fail .Corrupt }
+    let prior = staged.rows.remove(ev.op.key)
+    if prior.is_none() {
+        let .Ok(found) = lookup(ev.op.key) else { fail .Corrupt }
+        if found.flushed { staged.bases.insert(ev.op.key.clone(),found.indexed_base()) }
+        prior = move found.row
+    }
+    let row = move prior ?? (if replica { RowState.absent() } else { RowState {} })
+    let tied: Option<RowState> = if reaches_seq(row,ev.seq) { .Some(row.clone()) } else { .None }
+    apply_event_op(mut row,ev,ev.op)?
+    if ev.sync_groups is .Some(groups) { assign_sync_groups(mut row,ev.seq,groups) }
+    if tied is .Some(base) { row.merge_from(base)? }
+    staged.rows.insert(ev.op.key.clone(),move row)
+}
+/// Returns the primitive ops the event came down to, or none if it is one itself.
 priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, commands: CommandRegistry, replica: bool,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> Vec<MutationOp> needs { CommandHost, CrdtHost } fails { Error } {
+    if ev.op.action is .Put(_) | .Patch(_) | .Delete { stage_primitive(mut staged,ev,schema,replica,lookup)?; return [] }
     let expanded = commands.expand_with(ev.op,ev.seq,{ key =>
         if staged.rows.get_cloned(key) is .Some(row) { .Ok(.Some(move row)) }
         else { match move lookup(key) { .Ok(x) => .Ok(move x.row), .Err(e) => .Err(e) } }
@@ -39,15 +65,7 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDe
             if prior is .Some(base) && reaches_seq(base,ev.seq) { tied.insert(prim.key.clone(),base.clone()) }
         }
         let .Some(row) = move prior else { fail .Corrupt }
-        // A delete from the source of a cross-partition move cannot
-        // remove the live destination row.
-        let skip = if ev.partition_id is .Some(pid) {
-            prim.action is .Delete && row.visible() && row.partitioned && row.partition != pid
-        } else { false }
-        if !skip {
-            let _ = apply_primitive_op(mut row,ev.seq,prim)?
-            if prim.action is .Put(_) && ev.partition_id is .Some(pid) { row.partitioned = true; row.partition = pid.clone() }
-        }
+        apply_event_op(mut row,ev,prim)?
         local.rows.insert(prim.key.clone(),move row)
     }
     // Intra-event writes replace at equal sequence. State at the same
@@ -65,7 +83,8 @@ pub struct StagedBatch {
     changes: StagedRows = StagedRows {}
     head: u64
     settled: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    log: Vec<CommittedEvent> = []
+    // What to log, if that is not all events of the batch as they are.
+    log: Option<Vec<CommittedEvent>> = .None
 }
 
 // Even a duplicate event acknowledges the client IDs it carries. Advance
@@ -73,14 +92,25 @@ pub struct StagedBatch {
 pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schema: SchemaDescriptor, commands: CommandRegistry,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost, CrdtHost } fails { Error } {
     let out = StagedBatch { head: manifest.head_seq }
+    let bare = CommandRegistry.new()
     for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
-    for event in batch.events {
+    for i in 0..batch.events.len() {
+        let event = batch.events[i]
         for id in move event.confirmed_client_ids() { let _ = out.settled.insert(move id) }
-        if event.seq <= out.head { continue }
+        if event.seq <= out.head {
+            if !unlogged && out.log.is_none() { out.log = .Some(batch.events.slice(0,i)) }
+            continue
+        }
         let expanded = stage_event(mut out.changes,event,schema,commands,manifest.replica,lookup)?
         out.head = event.seq
-        if !unlogged { out.log.push(expanded_event(event,move expanded)) }
+        if unlogged { continue }
+        if out.log.is_none() && unknown_command(bare,event.op).is_some() { out.log = .Some(batch.events.slice(0,i)) }
+        if out.log.take() is .Some(log) {
+            log.push(expanded_event(event,move expanded))
+            out.log = .Some(move log)
+        }
     }
+    if unlogged { out.log = .Some([]) }
     out.head = std.num.max(out.head,batch.head_seq)
     out
 }

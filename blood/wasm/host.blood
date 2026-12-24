@@ -51,6 +51,7 @@ priv fn object_read(store: u32, key: str, offset: u64, len: u64) -> Vec<u8> need
 
 priv fn object_keys(store: u32, prefix: str) -> Vec<str> needs { Js } fails { syncbase.core.ObjectError } {
     let n = object_call(4, store, prefix, [])?
+    if n == 0 { return [] }
     let out = std.bytes.Bytes.zeroed(n)
     let dst = out.slice_mut(0, n)
     Js.take(0, mut dst)
@@ -81,6 +82,8 @@ layer JsObjects(store: u32): syncbase.core.ObjectStore needs { Js } {
 /// the manifest to open, or 0.
 layer NoLog(saved: u64): syncbase.core.WalStore {
     fn append(records: Vec<syncbase.core.WalRecord>) fails { syncbase.core.ObjectError } {}
+    // Not to encode every event for nothing.
+    fn append_events(events: Vec<syncbase.core.CommittedEvent>) fails { syncbase.core.ObjectError } {}
     fn read_from(seq: u64) -> Vec<syncbase.core.WalRecord> fails { syncbase.core.ObjectError } { [] }
     fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } {}
     fn load_manifest() -> syncbase.core.Manifest fails { syncbase.core.ObjectError } {

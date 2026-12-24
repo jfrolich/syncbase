@@ -1,7 +1,7 @@
 /// A map in key order for keys that users choose. It hashes nothing, so no keys can be
 /// crafted that make it slow, and it needs no random seed, which a Wasm module could only get
-/// from its host. Unlike `std.BTreeMap` it lends its values to be changed, and its places can
-/// be kept in a struct and move both ways.
+/// from its host. Unlike `std.BTreeMap` it lends its values to be changed, its places can be
+/// kept in a struct and move both ways, and an empty one is a third as large.
 namespace syncbase.core
 
 /// Entries of a full chunk.
@@ -77,11 +77,28 @@ pub fn SortedMap.after<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Place {
 @inline(always)
 pub fn SortedMap.is_at<K: std.Ord, V>(m: SortedMap<K, V>, p: Place, k: K) -> bool { p.chunk < m.chunks.len() && m.chunks[p.chunk].keys[p.at].cmp(k) == .Equal }
 
+/// Where `k` is, and whether it is there: `seek` and `is_at` with fewer comparisons, for keys
+/// that are mostly there.
+pub fn SortedMap.search<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> (Place, bool) {
+    let n = m.lows.view_of().partition_point { x => x.cmp(k) != .Greater }
+    if n == 0 { return (Place { chunk: 0, at: 0 }, false) }
+    let keys = m.chunks[n - 1].keys
+    let (lo, hi) = (0u64, keys.len())
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        match keys[mid].cmp(k) {
+            .Equal => return (Place { chunk: n - 1, at: mid }, true)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    (m.place(n - 1, lo), false)
+}
+
 /// The entry of `k`.
-@inline
 pub fn SortedMap.find<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Option<Place> {
-    let p = m.seek(k)
-    if m.is_at(p, k) { .Some(p) } else { .None }
+    let (p, found) = m.search(k)
+    if found { .Some(p) } else { .None }
 }
 
 pub fn SortedMap.contains<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> bool { m.find(k).is_some() }
@@ -90,6 +107,19 @@ pub fn SortedMap.get_view<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> Option<vie
     let p = m.find(k)?
     m.chunks[p.chunk].values.get_view(p.at)
 }
+
+pub fn SortedMap.get_cloned<K: std.Ord, V: std.Clone>(m: SortedMap<K, V>, k: K) -> Option<V> {
+    let p = m.find(k)?
+    try m.chunks[p.chunk].values.get(p.at)
+}
+
+pub fn SortedMap.keys_cloned<K: std.Clone, V>(m: SortedMap<K, V>) -> Vec<K> {
+    let out = Vec.with_capacity<K>(m.count)
+    for c in m.chunks { for k in c.keys { out.push(k.clone()) } }
+    out
+}
+
+pub fn SortedMap.for_each<K, V>(m: SortedMap<K, V>, f: |K, V|) { for c in m.chunks { for i in 0..c.keys.len() { f(c.keys[i], c.values[i]) } } }
 
 /// Put `v` in the place of the value at `p`, and answer that.
 pub fn SortedMap.replace_at<K, V: std.Storable>(mut m: SortedMap<K, V>, p: Place, move v: V) -> V { std.mem.replace(mut m.chunks[p.chunk].values[p.at], move v) }
@@ -105,8 +135,13 @@ pub fn SortedMap.insert_at<K: std.Ord + std.Clone, V>(mut m: SortedMap<K, V>, p:
     }
     if c == m.chunks.len() || (at == CHUNK_ENTRIES && c + 1 == m.chunks.len()) {
         // Keys that come in order fill their chunks.
+        // Many maps never have a second entry, and a list by itself makes room for four.
+        let next = SortedChunk { keys: Vec.with_capacity<K>(1), values: Vec.with_capacity<V>(1) }
+        if c == 0 { m.lows.reserve(1); m.chunks.reserve(1) }
         m.lows.push(k.clone())
-        m.chunks.push(SortedChunk { keys: [move k], values: [move v] })
+        next.keys.push(move k)
+        next.values.push(move v)
+        m.chunks.push(move next)
         return
     }
     if at == 0 && c == 0 && m.lows[0].cmp(k) == .Greater { m.lows[0] = k.clone() }
@@ -126,8 +161,8 @@ pub fn SortedMap.insert_at<K: std.Ord + std.Clone, V>(mut m: SortedMap<K, V>, p:
 
 /// Set the value of `k`, and answer the one it had.
 pub fn SortedMap.insert<K: std.Ord + std.Clone, V: std.Storable>(mut m: SortedMap<K, V>, move k: K, move v: V) -> Option<V> {
-    let p = m.seek(k)
-    if m.is_at(p, k) { return .Some(m.replace_at(p, move v)) }
+    let (p, found) = m.search(k)
+    if found { return .Some(m.replace_at(p, move v)) }
     m.insert_at(p, move k, move v)
     .None
 }

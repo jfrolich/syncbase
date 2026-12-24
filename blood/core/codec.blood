@@ -70,7 +70,20 @@ pub fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
 pub struct RowKey { model: str, id: str }
 
 pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
-    RowKey { model: r.text()?, id: r.text()? }
+    let start = r.pos
+    let mid = r.text_end(start)?
+    let model = utf8(r.data[start + 4..mid])?
+    r.pos = r.text_end(mid)?
+    RowKey { model, id: utf8(r.data[mid + 4..r.pos])? }
+}
+
+/// Where the text at `at` ends, without checking that it is one.
+fn Input.text_end(r: Input, at: u64) -> u64 fails { Error } {
+    if at > r.data.len() || r.data.len() - at < 4 { fail .Eof }
+    let n = std.bytes.load_u32_le(r.data, at).to_u64()
+    if n > 67_108_864 { fail .Corrupt }
+    if n > r.data.len() - at - 4 { fail .Eof }
+    at + 4 + n
 }
 
 pub fn RowKey.encode(k: RowKey, mut w: std.bytes.Bytes) {
@@ -95,6 +108,13 @@ pub fn Input.value(mut r: Input) -> Value fails { Error } {
         6 => .Json(r.text()?)
         _ => fail .InvalidTag
     }
+}
+
+/// The scalar of a field, in a buffer of its size.
+pub fn Value.encoded(v: Value) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(match v { .Null => 1, .Bool(_) => 2, .I64(_) | .F64(_) => 9, .String(x) | .Json(x) => 5 + x.len(), .Bytes(x) => 5 + x.len() })
+    v.encode(mut w)
+    w.into_vec()
 }
 
 pub fn Value.encode(v: Value, mut w: std.bytes.Bytes) {

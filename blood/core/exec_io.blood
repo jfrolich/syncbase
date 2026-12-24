@@ -42,7 +42,7 @@ fn CacheUse.footer_name(u: CacheUse, key: str) -> str { if u.footer_store is .So
 
 priv fn name_in_store(store: str, key: str) -> str {
     if store.is_empty() { return key.clone() }
-    let out: str = ""
+    let out = std.text.with_capacity(store.len() + key.len() + 21)
     push_name(mut out, store)
     out.push(key)
     out
@@ -77,7 +77,7 @@ fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
 }
 
 /// `number` is what the cache of data blocks calls the segment.
-struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, name: str, footer_name: str, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
 
 /// Where a row is.
 @derive(Copy)
@@ -203,13 +203,14 @@ fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -
     let loc = io.segments[i].loc
     let w = Want { kind: .SegmentFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
     let given = s.get(w)
-    let pin: Option<u64> = if io.cache.footers { c.footers.segments.take_pin(io.segments[i].footer_name) } else { .None }
+    // Made here, since a query reads few of the segments.
+    let name: Option<str> = if io.cache.footers { .Some(io.cache.footer_name(io.segments[i].id)) } else { .None }
+    let pin: Option<u64> = if name is .Some(n) { c.footers.segments.take_pin(n) } else { .None }
     if pin is .Some(slot) {
         if !io.segments[i].seen { io.stats.footer_cache_hits += 1 }
         io.segments[i].footer = slot
     } else if given is .Some(bytes) {
         let f = SegmentFooter.read(bytes, loc, io.segments[i].id, io.transformer)?
-        let name: Option<str> = if io.cache.footers { .Some(io.segments[i].footer_name.clone()) } else { .None }
         let weight = f.weight()
         io.segments[i].footer = keep(mut c.footers.segments, name, f, weight, std.u64.MAX)
     } else {
@@ -220,7 +221,7 @@ fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -
     }
     if io.cache.blocks {
         let blocks = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.blocks.len() } else { 0 }
-        io.segments[i].number = c.blocks.number(io.segments[i].name, blocks)
+        io.segments[i].number = c.blocks.number(io.cache.name(io.segments[i].id), blocks)
     }
     true
 }

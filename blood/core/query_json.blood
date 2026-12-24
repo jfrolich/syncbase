@@ -6,10 +6,17 @@ pub fn Json.is_absent(j: Json) -> bool { j is .Missing || j is .Null }
 
 /// `{"t": type, "v": content}`.
 pub fn Json.tagged_value(j: Json) -> Value fails { Error } {
-    let t = j.string_field("t")?
-    let v = j.member("v")?
+    let .Some(kind) = j.lend("t")? else { fail .Corrupt }
+    let .Some(v) = j.lend("v")? else {
+        if !kind.is_text("Null") { fail .Corrupt }
+        return .Null
+    }
+    v.value_as(kind)?
+}
+priv fn Json.value_as(v: Json, kind: Json) -> Value fails { Error } {
+    let .String(t) = kind else { fail .Corrupt }
     if t == "Null" {
-        if !v.is_absent() { fail .Corrupt }
+        if !(v is .Null) { fail .Corrupt }
         return .Null
     }
     if t == "Bool" {
@@ -20,7 +27,8 @@ pub fn Json.tagged_value(j: Json) -> Value fails { Error } {
     if t == "Json" { return .Json(v.text()?) }
     if t == "Bytes" {
         let out: Vec<u8> = []
-        for x in v.array()? {
+        let .Array(items) = v else { fail .Corrupt }
+        for x in items {
             let n = x.unsigned()?
             if n > 255 { fail .Corrupt }
             out.push(n.to_u8())
@@ -57,41 +65,23 @@ priv fn Json.flag_or_false(j: Json, name: str) -> bool fails { Error } {
 }
 
 priv fn Json.opt_text(j: Json, name: str) -> Option<str> fails { Error } {
-    let v = j.member(name)?
-    if v.is_absent() { .None } else { .Some(v.text()?) }
+    if j.lend(name)? is .Some(v) && !v.is_absent() { .Some(v.text()?) } else { .None }
 }
 
 priv fn Json.opt_count(j: Json, name: str) -> Option<u64> fails { Error } {
-    let v = j.member(name)?
-    if v.is_absent() { .None } else { .Some(v.unsigned()?) }
+    if j.lend(name)? is .Some(v) && !v.is_absent() { .Some(v.unsigned()?) } else { .None }
 }
 
 priv fn Json.opt_value(j: Json, name: str) -> Option<Value> fails { Error } {
-    let v = j.member(name)?
-    if v.is_absent() { .None } else { .Some(v.tagged_value()?) }
-}
-
-/// `Json.member` where it is, for one that nests.
-priv fn Json.lend(j: Json, name: str) -> Option<view Json> fails { Error } {
-    let .Object(entries) = j else { fail .Corrupt }
-    let at: Option<u64> = .None
-    for i in 0..entries.len() {
-        if entries[i].0 != name { continue }
-        if at.is_some() { fail .Corrupt }
-        at = .Some(i)
-    }
-    let i = at?
-    .Some(entries[i].1)
+    if j.lend(name)? is .Some(v) && !v.is_absent() { .Some(v.tagged_value()?) } else { .None }
 }
 
 priv fn Json.value_list(j: Json, name: str) -> Vec<Value> fails { Error } {
-    if j.lend(name)? is .Some(x) && x is .Array(items) { return [v.tagged_value()? for v in items] }
-    fail .Corrupt
+    j.each(name, false, { v => v.tagged_value()? })?
 }
 
 priv fn Json.clause_list(j: Json) -> Vec<FilterExpr> fails { Error } {
-    if j.lend("clauses")? is .Some(x) && x is .Array(items) { return [FilterExpr.of(c)? for c in items] }
-    fail .Corrupt
+    j.each("clauses", false, { c => FilterExpr.of(c)? })?
 }
 
 priv fn Json.one_value(j: Json) -> Value fails { Error } {
@@ -101,7 +91,8 @@ priv fn Json.one_value(j: Json) -> Value fails { Error } {
 
 /// `j` must nest at most as deep as `Json.parse` allows.
 pub fn FilterExpr.of(j: Json) -> FilterExpr fails { Error } {
-    let t = j.string_field("type")?
+    let .Some(kind) = j.lend("type")? else { fail .Corrupt }
+    let .String(t) = kind else { fail .Corrupt }
     if t == "all" { return .All }
     if t == "and" { return .And { clauses: j.clause_list()? } }
     if t == "or" { return .Or { clauses: j.clause_list()? } }
@@ -178,7 +169,7 @@ priv fn SortField.of(j: Json) -> SortField fails { Error } {
     out
 }
 
-priv fn sort_fields(j: Json) -> Vec<SortField> fails { Error } { [SortField.of(f)? for f in j.array(true)?] }
+priv fn sort_fields(j: Json, key: str) -> Vec<SortField> fails { Error } { j.each(key, true, { f => SortField.of(f)? })? }
 
 impl ToJson for SortField {
     fn write_json(x: SortField, mut w: std.json.Writer) {
@@ -295,12 +286,10 @@ impl ToJson for MeasureSpec {
 
 priv fn AggregateSpec.of(j: Json) -> AggregateSpec fails { Error } {
     let out = AggregateSpec {
-        groups: [GroupKey.of(g)? for g in j.member("groups")?.array(true)?], measures: [],
-        order_by: sort_fields(j.member("orderBy")?)?, limit: j.opt_count("limit")?
+        groups: j.each("groups", true, { g => GroupKey.of(g)? })?, measures: [],
+        order_by: sort_fields(j, "orderBy")?, limit: j.opt_count("limit")?
     }
-    for m in j.member("measures")?.array()? {
-        out.measures.push(MeasureSpec { name: m.string_field("name")?, kind: measure_kind(m.string_field("kind")?)?, field: m.opt_text("field")?, elements: m.flag_or_false("elements")? })
-    }
+    out.measures = j.each("measures", false, { m => MeasureSpec { name: m.string_field("name")?, kind: measure_kind(m.string_field("kind")?)?, field: m.opt_text("field")?, elements: m.flag_or_false("elements")? } })?
     let having = j.member("having")?
     if !having.is_absent() { out.having = .Some(FilterExpr.of(having)?) }
     out
@@ -322,16 +311,13 @@ pub fn QuerySpec.from_json(data: [u8]) -> QuerySpec fails { Error } { QuerySpec.
 
 pub fn QuerySpec.of(j: Json) -> QuerySpec fails { Error } {
     let out = QuerySpec {
-        model: j.string_field("model")?, distinct_by: j.opt_text("distinctBy")?, sort: sort_fields(j.member("sort")?)?,
+        model: j.string_field("model")?, distinct_by: j.opt_text("distinctBy")?, sort: sort_fields(j, "sort")?,
         limit: j.opt_count("limit")?, offset: j.opt_count("offset")?, include_total: j.flag_or_false("includeTotal")?
     }
     if j.lend("filter")? is .Some(f) && !f.is_absent() { out.filter = .Some(FilterExpr.of(f)?) }
-    let after = j.member("after")?
-    if !after.is_absent() { out.after = .Some(QueryCursor.of(after)?) }
-    let select = j.member("select")?
-    if !select.is_absent() { out.select = .Some(select.strings()?) }
-    let aggregate = j.member("aggregate")?
-    if !aggregate.is_absent() { out.aggregate = .Some(AggregateSpec.of(aggregate)?) }
+    if j.lend("after")? is .Some(after) && !after.is_absent() { out.after = .Some(QueryCursor.of(after)?) }
+    if j.lend("select")? is .Some(select) && !select.is_absent() { out.select = .Some(select.strings()?) }
+    if j.lend("aggregate")? is .Some(aggregate) && !aggregate.is_absent() { out.aggregate = .Some(AggregateSpec.of(aggregate)?) }
     out
 }
 

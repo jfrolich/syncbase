@@ -23,6 +23,7 @@ priv fn delete_objects(keys: Vec<str>) needs { ObjectStore } {
 
 priv fn sweep_orphans(m: Manifest) needs { ObjectStore } {
     let .Ok(keys) = try ObjectStore.list("") else { return }
+    if keys.is_empty() { return }
     let named = std.BTreeSet.new<str>()
     for key in move engine_objects(m,true) { let _ = named.insert(move key) }
     for key in keys {

@@ -2,11 +2,11 @@ namespace syncbase.core
 
 priv fn before_mem_write(mut e: SyncbaseEngine, key: RowKey) {
     if e.frozen.take() is .Some(f) {
-        if !e.memtable.contains_key(key) && f.mem.contains_key(key) { let _ = f.rewritten.insert(key.clone()) }
+        if !e.memtable.contains_key(key) && f.view().mem.contains_key(key) { let _ = f.slot[0u64].rewritten.insert(key.clone()) }
         e.frozen = .Some(move f)
     }
     if e.checkpoint.take() is .Some(j) {
-        checkpoint_capture(mut j,key,e.memtable)
+        checkpoint_capture(mut j.slot[0u64],key,e.memtable)
         e.checkpoint = .Some(move j)
     }
 }

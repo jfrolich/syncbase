@@ -2,7 +2,7 @@ namespace syncbase.core
 
 // Checkpoint state is stored separately so writes can capture pre-images
 // without borrowing the other jobs. Only one job can be active.
-priv enum EngineJob { Flush(FlushJob), Compact(CompactJob), Merge(MergeJob), Evict(EvictJob) }
+priv enum EngineJob { Flush(Box<FlushJob>), Compact(Box<CompactJob>), Merge(Box<MergeJob>), Evict(Box<EvictJob>) }
 
 pub fn SyncbaseEngine.set_defer_jobs(mut e: SyncbaseEngine, enabled: bool) { e.defer_jobs = enabled }
 pub fn SyncbaseEngine.memtable_len(e: SyncbaseEngine) -> u64 { e.memtable.len() }
@@ -17,11 +17,11 @@ pub fn SyncbaseEngine.job_phase(e: SyncbaseEngine) -> Option<str> {
     if e.checkpoint.is_some() { return .Some("checkpoint") }
     let .Some(job) = e.job else { return .None }
     let phase: str = match job {
-        .Flush(j) => match j.phase {
+        .Flush(j) => match j.view().phase {
             .Rows => "flush.rows", .File => "flush.file", .Seal => "flush.seal", .Warm => "flush.warm",
             .Lists => "flush.lists", .Publish => "flush.publish"
         }
-        .Evict(j) => match j.phase {
+        .Evict(j) => match j.view().phase {
             .Scan => "evict.scan", .Removals => "evict.removals", .File => "evict.file", .Warm => "evict.warm", .Publish => "evict.publish"
         }
         .Compact(_) => "compact"
@@ -41,35 +41,35 @@ pub fn SyncbaseEngine.start_job(mut e: SyncbaseEngine, move req: JobRequest) -> 
     match move req {
         .Checkpoint => {
             let j = start_checkpoint(mut e)?
-            e.checkpoint = .Some(move j)
+            e.checkpoint = .Some(Box.new(move j))
         }
-        .Flush => if start_flush(mut e)? is .Some(j) { e.job = .Some(.Flush(move j)) }
-        .Compact(n) => if start_compact(mut e,n)? is .Some(j) { e.job = .Some(.Compact(move j)) }
-        .IndexMerge(force) => if start_merge(mut e,force)? is .Some(j) { e.job = .Some(.Merge(move j)) }
-        .Evict(keys,allowed) => if start_evict(e,move keys,move allowed)? is .Some(j) { e.job = .Some(.Evict(move j)) }
+        .Flush => if start_flush(mut e)? is .Some(j) { e.job = .Some(.Flush(Box.new(move j))) }
+        .Compact(n) => if start_compact(mut e,n)? is .Some(j) { e.job = .Some(.Compact(Box.new(move j))) }
+        .IndexMerge(force) => if start_merge(mut e,force)? is .Some(j) { e.job = .Some(.Merge(Box.new(move j))) }
+        .Evict(keys,allowed) => if start_evict(e,move keys,move allowed)? is .Some(j) { e.job = .Some(.Evict(Box.new(move j))) }
     }
     e.job_kind().is_some()
 }
 
 priv fn discard_job(job: EngineJob) needs { ObjectStore } {
     match job {
-        .Flush(j) => delete_objects(j.written), .Compact(j) => delete_objects(j.written),
-        .Merge(j) => delete_objects(j.written), .Evict(j) => delete_objects(j.written)
+        .Flush(j) => delete_objects(j.view().written), .Compact(j) => delete_objects(j.view().written),
+        .Merge(j) => delete_objects(j.view().written), .Evict(j) => delete_objects(j.view().written)
     }
 }
 pub fn SyncbaseEngine.abandon_job(mut e: SyncbaseEngine) needs { ObjectStore } {
     if e.job.take() is .Some(job) { discard_job(job) }
-    if e.checkpoint.take() is .Some(j) { delete_objects(j.written) }
+    if e.checkpoint.take() is .Some(j) { delete_objects(j.view().written) }
 }
 pub fn SyncbaseEngine.job_publish_keys(e: SyncbaseEngine) -> Option<std.BTreeSet<RowKey>> {
-    if e.job is .Some(job) && job is .Evict(j) && j.phase == .Publish { return .Some(j.keys.clone()) }
+    if e.job is .Some(job) && job is .Evict(j) && j.view().phase == .Publish { return .Some(j.view().keys.clone()) }
     .None
 }
 pub fn SyncbaseEngine.warm_job_specs(mut e: SyncbaseEngine, move specs: Vec<(QuerySpec,Option<SyncFilter>)>) {
     let .Some(job) = e.job.take() else { return }
     match move job {
         .Flush(j) => {
-            if !j.planned { j.warm_specs = move specs }
+            if !j.view().planned { j.slot[0u64].warm_specs = move specs }
             e.job = .Some(.Flush(move j))
         }
         other => e.job = .Some(move other)
@@ -79,19 +79,19 @@ pub fn SyncbaseEngine.warm_job_keys(mut e: SyncbaseEngine, move keys: Vec<RowKey
     let .Some(job) = e.job.take() else { return }
     match move job {
         .Flush(j) => {
-            if e.frozen is .Some(f) && (j.phase == .Rows || j.phase == .File || j.phase == .Seal) {
-                keys.retain { key => f.mem.contains_key(key) }
+            if e.frozen is .Some(f) && (j.view().phase == .Rows || j.view().phase == .File || j.view().phase == .Seal) {
+                keys.retain { key => f.view().mem.contains_key(key) }
                 keys.sort(); keys.dedup()
-                j.warm = move keys
-                j.warm_at = 0
+                j.slot[0u64].warm = move keys
+                j.slot[0u64].warm_at = 0
             }
             e.job = .Some(.Flush(move j))
         }
         .Evict(j) => {
-            if j.phase != .Warm && j.phase != .Publish {
-                keys.retain { key => !j.keys.contains(key) }
+            if j.view().phase != .Warm && j.view().phase != .Publish {
+                keys.retain { key => !j.view().keys.contains(key) }
                 keys.sort(); keys.dedup()
-                j.warm = move keys
+                j.slot[0u64].warm = move keys
             }
             e.job = .Some(.Evict(move j))
         }

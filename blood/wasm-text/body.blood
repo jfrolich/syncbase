@@ -35,15 +35,27 @@ priv fn Body.item(mut b: Body) {
     if b.more && !b.wire { b.w.push_byte(',') }
     b.more = true
 }
-priv fn Body.name(mut b: Body, k: [u8]) {
+/// Only text that JS parsed is `loose`: it can hold a surrogate, which UTF-8 does not have.
+priv fn Body.name(mut b: Body, k: [u8], loose: bool = false) {
     b.item()
-    if b.wire { b.wire_blob(k); return }
-    b.quote(k)
+    if b.wire { b.wire_blob(k, loose); return }
+    b.quote(k, loose)
     b.w.push_byte(':')
 }
+/// A name that JSON writes as it is.
+priv fn Body.key(mut b: Body, k: str) {
+    b.item()
+    if b.wire { syncbase.core.write_varint(mut b.w, k.len()); b.w.push_str(k); return }
+    b.w.push_byte('"')
+    b.w.push_str(k)
+    b.w.push_str("\":")
+}
+priv fn may_hold_surrogate(s: [u8]) -> bool { std.bytes.find_byte_opt(s, 0xed).is_some() }
+
 /// Bytes with their length; each surrogate becomes U+FFFD, which is as long.
-priv fn Body.wire_blob(mut b: Body, s: [u8]) {
+priv fn Body.wire_blob(mut b: Body, s: [u8], loose: bool = false) {
     syncbase.core.write_varint(mut b.w, s.len())
+    if !loose || !may_hold_surrogate(s) { b.w.push_bytes(s); return }
     let from: u64 = 0
     for i in 0..s.len() {
         if s[i] != 0xed || i + 1 >= s.len() || s[i + 1] < 0xa0 { continue }
@@ -57,8 +69,13 @@ priv fn Body.wire_blob(mut b: Body, s: [u8]) {
 priv const HEX: str = "0123456789abcdef"
 
 /// `QuoteJSONString`. `s` is UTF-8 that may hold surrogates that are not a pair.
-priv fn Body.quote(mut b: Body, s: [u8]) {
+priv fn Body.quote(mut b: Body, s: [u8], loose: bool = false) {
     b.w.push_byte('"')
+    if std.json.find_escape(s, 0) == s.len() && (!loose || !may_hold_surrogate(s)) {
+        b.w.push_bytes(s)
+        b.w.push_byte('"')
+        return
+    }
     let from: u64 = 0
     for i in 0..s.len() {
         let c = s[i]
@@ -89,10 +106,10 @@ priv fn Body.push_escape(mut b: Body, unit: u32) {
     for i in 0..4u32 { b.w.push_byte(HEX.byte(((unit >> (12 - 4 * i)) & 15).to_u64())) }
 }
 
-priv fn Body.text(mut b: Body, s: [u8]) {
-    if !b.wire { b.quote(s); return }
+priv fn Body.text(mut b: Body, s: [u8], loose: bool = false) {
+    if !b.wire { b.quote(s, loose); return }
     b.w.push_byte(6)
-    b.wire_blob(s)
+    b.wire_blob(s, loose)
 }
 priv fn Body.null(mut b: Body) { if b.wire { b.w.push_byte(0) } else { b.w.push_str("null") } }
 priv fn Body.flag(mut b: Body, x: bool) {
@@ -113,14 +130,17 @@ priv fn Body.bytes(mut b: Body, x: [u8]) {
     b.w.push_str("]}")
 }
 priv fn Body.number(mut b: Body, x: f64) {
-    if !b.wire { b.w.push_str(js_number_text(x)); return }
+    if !b.wire {
+        if x == x.trunc() && x.abs() < 1e15 { b.w.push_i64(x.to_i64()) } else { b.w.push_str(js_number_text(x)) }
+        return
+    }
     match syncbase.core.WireValue.number(x) {
         .Int(i) => { b.w.push_byte(4); b.w.push_u32_le(i.to_u32()) }
         _ => { b.w.push_byte(5); b.w.push_u64_le(x.to_bits()) }
     }
 }
 priv fn Body.count(mut b: Body, name: str, n: u64) {
-    b.name(name)
+    b.key(name)
     b.number(n.to_f64())
 }
 
@@ -165,6 +185,7 @@ priv fn array_index(k: [u8]) -> Option<u32> {
 
 /// The order in which JS lists `n` keys, of which `indexes` are array indexes, with their place.
 priv fn js_order(move indexes: Vec<(u32, u64)>, n: u64) -> Vec<u64> {
+    if indexes.is_empty() { return [i for i in 0..n] }
     let first: Vec<bool> = [false for _ in 0..n]
     for x in indexes { first[x.1] = true }
     indexes.sort()
@@ -337,7 +358,7 @@ priv fn Body.js(mut b: Body, v: JsJson) {
         .Null => b.null()
         .Bool(x) => b.flag(x)
         .Number(x) => b.number(x)
-        .Text(s) => b.text(s)
+        .Text(s) => b.text(s, true)
         .Array(items) => {
             b.array(items.len())
             for x in items { b.item(); b.js(x) }
@@ -347,7 +368,7 @@ priv fn Body.js(mut b: Body, v: JsJson) {
             let indexes: Vec<(u32, u64)> = []
             for i in 0..items.len() { if array_index(items[i].0) is .Some(n) { indexes.push((n, i)) } }
             b.object(items.len())
-            for i in js_order(indexes, items.len()) { b.name(items[i].0); b.js(items[i].1) }
+            for i in js_order(indexes, items.len()) { b.name(items[i].0, true); b.js(items[i].1) }
             b.end('}')
         }
     }
@@ -383,35 +404,40 @@ priv fn Body.columns(mut b: Body, m: std.BTreeMap<str, syncbase.core.Value>) {
 
 /// Stored rows were checked when they were read, so their values decode.
 priv fn Body.scalar(mut b: Body, data: [u8]) {
+    // A text comes from its bytes: the tag, the length and the UTF-8.
+    if data[0] == 4 { b.text(data[5..]); return }
     let r = syncbase.core.Input.new(data)
     let v: Option<syncbase.core.Value> = try r.value()
     b.value(v ?? .Null)
 }
 
 /// `rustJsonToRowState`; `order` is that of its fields.
-priv fn Body.row(mut b: Body, row: syncbase.core.RowState, order: Vec<u64>) {
+priv fn Body.row(mut b: Body, p: syncbase.core.Packed, row: syncbase.core.PackedParts, order: Vec<u64>) {
+    let data = p.bytes.view_of()
+    // Only a CRDT has more than its bytes to write.
+    let decoded: Option<syncbase.core.RowState> = if p.crdts { try p.decode() } else { .None }
     b.object(6)
-    b.name("fields")
+    b.key("fields")
     b.object(row.fields.len())
     for i in order {
         let f = row.fields[i]
-        b.name(f.name)
+        b.name(data[f.name.0..f.name.1])
         b.object(3)
         b.count("seq", f.seq)
-        b.name("kind")
-        b.text(if f.scalar.is_empty() { "crdt" } else { "scalar" })
-        b.name("value")
-        if f.scalar.is_empty() { b.crdt(f.crdt) } else { b.scalar(f.scalar) }
+        b.key("kind")
+        b.text(if f.crdt { "crdt" } else { "scalar" })
+        b.key("value")
+        if !f.crdt { b.scalar(data[f.value.0..f.value.1]) } else if decoded is .Some(x) { b.crdt(x.fields[i].crdt) }
         b.end('}')
     }
     b.end('}')
-    b.name("deletedAt")
+    b.key("deletedAt")
     if row.deleted { b.number(row.deleted_at.to_f64()) } else { b.null() }
     b.count("recreatedSeq", row.recreated)
     b.count("syncGroupsSeq", row.groups_seq)
-    b.name("syncGroups")
+    b.key("syncGroups")
     b.array(row.groups.len())
-    for g in row.groups { b.item(); b.text(g) }
+    for g in row.groups { b.item(); b.text(data[g.0..g.1]) }
     b.end(']')
     b.count("updatedSeq", row.updated)
     b.end('}')
@@ -419,16 +445,16 @@ priv fn Body.row(mut b: Body, row: syncbase.core.RowState, order: Vec<u64>) {
 
 priv fn Body.crdt(mut b: Body, c: syncbase.core.CrdtFieldState) {
     b.object(3)
-    b.name("checkpoint")
+    b.key("checkpoint")
     b.bytes(c.checkpoint)
     b.count("checkpointCoveredSeq", c.covered)
-    b.name("updates")
+    b.key("updates")
     b.array(c.updates.len())
     for u in c.updates {
         b.item()
         b.object(2)
         b.count("seq", u.seq)
-        b.name("bytes")
+        b.key("bytes")
         b.bytes(u.bytes)
         b.end('}')
     }
@@ -440,33 +466,35 @@ priv fn Body.hit(mut b: Body, h: syncbase.core.QueryHit) {
     let score = h.score
     if score is .Some(s) { if !s.is_finite() { score = .None } }
     b.object(2 + (if score.is_some() { 1u64 } else { 0 }) + (if h.row.is_some() { 1u64 } else { 0 }))
-    b.name("id")
+    b.key("id")
     b.text(h.id)
-    b.name("fields")
-    let row: Option<syncbase.core.RowState> = .None
+    b.key("fields")
+    let row: Option<syncbase.core.PackedParts> = .None
     let order: Vec<u64> = []
     if h.row is .Some(p) {
-        let decoded: Option<syncbase.core.RowState> = try p.decode()
-        let x = decoded ?? syncbase.core.RowState {}
-        let indexes: Vec<(u32, u64)> = []
-        for i in 0..x.fields.len() { if array_index(x.fields[i].name) is .Some(n) { indexes.push((n, i)) } }
-        order = js_order(indexes, x.fields.len())
-        b.object(x.fields.count { f => !f.scalar.is_empty() })
-        for i in order {
-            if x.fields[i].scalar.is_empty() { continue }
-            b.name(x.fields[i].name)
-            b.scalar(x.fields[i].scalar)
-        }
-        b.end('}')
-        row = .Some(x)
+        // Stored rows were checked when they were read, so this finds every part.
+        row = try p.parts()
+        if row is .Some(x) {
+            let indexes: Vec<(u32, u64)> = []
+            for i in 0..x.fields.len() { if array_index(p.bytes[x.fields[i].name.0..x.fields[i].name.1]) is .Some(n) { indexes.push((n, i)) } }
+            order = js_order(indexes, x.fields.len())
+            b.object(x.fields.count { f => !f.crdt })
+            for i in order {
+                let f = x.fields[i]
+                if f.crdt { continue }
+                b.name(p.bytes[f.name.0..f.name.1])
+                b.scalar(p.bytes[f.value.0..f.value.1])
+            }
+            b.end('}')
+        } else { b.null() }
     } else { b.columns(h.fields) }
     if score is .Some(s) {
-        b.name("score")
+        b.key("score")
         b.number(s)
     }
-    if row is .Some(x) {
-        b.name("row")
-        b.row(x, order)
+    if h.row is .Some(p) && row is .Some(x) {
+        b.key("row")
+        b.row(p, x, order)
     }
     b.end('}')
 }
@@ -480,22 +508,22 @@ priv fn Body.reread(mut b: Body, text: [u8]) {
 priv fn Body.cursor(mut b: Body, c: syncbase.core.QueryCursor) {
     b.object(5 + (if c.score_stats.is_some() { 1u64 } else { 0 }) + (if c.partition_score_stats.is_empty() { 0u64 } else { 1 }))
     b.count("version", c.version.to_u64())
-    b.name("model")
+    b.key("model")
     b.text(c.model)
-    b.name("bindingHash")
+    b.key("bindingHash")
     b.text(c.binding_hash)
-    b.name("sortValues")
+    b.key("sortValues")
     b.array(c.sort_values.len())
     for v in c.sort_values { b.item(); b.value(v) }
     b.end(']')
-    b.name("lastId")
+    b.key("lastId")
     b.text(c.last_id)
     if c.score_stats is .Some(s) {
-        b.name("scoreStats")
+        b.key("scoreStats")
         b.reread(syncbase.core.to_json(s))
     }
     if !c.partition_score_stats.is_empty() {
-        b.name("partitionScoreStats")
+        b.key("partitionScoreStats")
         b.reread(syncbase.core.to_json(c.partition_score_stats))
     }
     b.end('}')
@@ -509,19 +537,23 @@ priv fn new_body(wire: bool) -> Body {
 
 pub fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
     let b = new_body(wire)
+    // Each scalar of a row is written twice.
+    let size: u64 = 256
+    for h in q.hits { size += 256 + (if h.row is .Some(p) { p.bytes.len() * 3 } else { 0 }) }
+    b.w.reserve(size)
     b.object(3 + (if q.total.is_some() { 1u64 } else { 0 }) + (if q.next_cursor.is_some() { 1u64 } else { 0 }))
-    b.name("hits")
+    b.key("hits")
     b.array(q.hits.len())
     for h in q.hits { b.item(); b.hit(h) }
     b.end(']')
-    b.name("hasNext")
+    b.key("hasNext")
     b.flag(q.has_next)
     if q.total is .Some(n) { b.count("total", n) }
     if q.next_cursor is .Some(c) {
-        b.name("nextCursor")
+        b.key("nextCursor")
         b.cursor(c)
     }
-    b.name("headSeq")
+    b.key("headSeq")
     b.number(head_seq)
     b.end('}')
     move b.w
@@ -530,20 +562,20 @@ pub fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> st
 pub fn aggregate_body(a: syncbase.core.AggregateResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
     let b = new_body(wire)
     b.object(4)
-    b.name("groups")
+    b.key("groups")
     b.array(a.groups.len())
     for g in a.groups {
         b.item()
         b.object(1)
-        b.name("columns")
+        b.key("columns")
         b.columns(g.columns)
         b.end('}')
     }
     b.end(']')
     b.count("totalGroups", a.total_groups)
-    b.name("hasNext")
+    b.key("hasNext")
     b.flag(a.has_next)
-    b.name("headSeq")
+    b.key("headSeq")
     b.number(head_seq)
     b.end('}')
     move b.w

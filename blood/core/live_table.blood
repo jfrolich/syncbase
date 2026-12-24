@@ -2,7 +2,7 @@ namespace syncbase.core
 
 priv enum Remote { Local, LocalFirst, Waiting, Answered(SubResult), Window(SubResult) }
 priv struct Sub {
-    req: SubscribeRequest, which: LiveView, key: Option<(str,str)>, scored: bool
+    req: SubscribeRequest, which: LiveView, key: Option<(str,str)>, scored: bool, reads: Option<Vec<str>>
     last: Option<SubResult> = .None, members: std.BTreeSet<str> = std.BTreeSet.new<str>()
     dirty: bool = true, remote: Remote = .Local, window_adj: i64 = 0
 }
@@ -21,11 +21,11 @@ priv struct Tab {
     remote_rows: std.BTreeMap<(LiveView,RowKey),RowState> = std.BTreeMap.new<(LiveView,RowKey),RowState>()
 }
 pub struct LiveTable {
-    priv tabs: std.BTreeMap<u32,Tab> = std.BTreeMap.new<u32,Tab>()
+    priv tabs: SortedMap<u32,Tab> = SortedMap.new<u32,Tab>()
     epoch: u64 = 0, stats: LiveStats = LiveStats {}
     priv max_held: u64 = DEFAULT_MAX_HELD_ROWS, priv chunk: u64 = 64
-    priv origin: std.BTreeMap<str,(u32,u64)> = std.BTreeMap.new<str,(u32,u64)>()
-    priv applied_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    priv origin: SortedMap<str,(u32,u64)> = SortedMap.new<str,(u32,u64)>()
+    priv applied_ids: SortedMap<str,bool> = SortedMap.new<str,bool>()
     priv applied_order: std.VecDeque<str> = std.VecDeque.new<str>()
     priv recent: std.VecDeque<RowKey> = std.VecDeque.new<RowKey>()
     priv recent_specs: Vec<(QuerySpec,Option<SyncFilter>)> = []
@@ -44,7 +44,7 @@ pub fn LiveTable.subscription_count(l: LiveTable) -> u64 {
     l.tabs.for_each { _,t => n += t.subs.len() }
     n
 }
-pub fn LiveTable.connect(mut l: LiveTable, tab: u32) { l.tabs.insert(tab,Tab {}) }
+pub fn LiveTable.connect(mut l: LiveTable, tab: u32) { let _ = l.tabs.insert(tab,Tab {}) }
 pub fn LiveTable.disconnect(mut l: LiveTable, tab: u32) { let _ = l.tabs.remove(tab) }
 pub fn LiveTable.subscribe(mut l: LiveTable, tab: u32, move req: SubscribeRequest, schema: SchemaDescriptor) fails { Error } {
     if schema.get_model(req.spec.model).is_none() { fail .Corrupt }
@@ -55,9 +55,10 @@ pub fn LiveTable.subscribe(mut l: LiveTable, tab: u32, move req: SubscribeReques
     let scored = (req.mode == .Rows || req.mode == .Ids) && scores_full_text(req.spec.filter,schema,req.spec.model)
     let t = l.tabs.remove(tab) ?? Tab {}
     t.subs.retain { s => s.req.sub_id != req.sub_id }
-    t.subs.push(Sub { req, which, key, scored })
+    let reads = fields_read(req,scored)
+    t.subs.push(Sub { req, which, key, scored, reads })
     t.subs.sort_by { a,b => a.req.sub_id.cmp(b.req.sub_id) }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
 }
 priv fn recheck_members(mut t: Tab, s: Sub) {
     for id in move s.members.to_vec_cloned() {
@@ -96,7 +97,7 @@ pub fn LiveTable.unsubscribe(mut l: LiveTable, tab: u32, sub: u32) {
         if s.remote is .Waiting { recheck_members(mut t,s) }
         if !(s.remote is .Local) { prune_remote(mut t) }
     }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
 }
 priv fn remote_mode(mut l: LiveTable, tab: u32, sub: u32, wait: bool) -> bool {
     let .Some(t) = l.tabs.remove(tab) else { return false }
@@ -108,7 +109,7 @@ priv fn remote_mode(mut l: LiveTable, tab: u32, sub: u32, wait: bool) -> bool {
             if s.remote is .Local | .LocalFirst | .Window(_) { s.remote = .Waiting }
         } else if s.remote is .Local { s.remote = .LocalFirst }
     }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
     ok
 }
 pub fn LiveTable.local_first(mut l: LiveTable, tab: u32, sub: u32) -> bool { remote_mode(mut l,tab,sub,false) }
@@ -129,12 +130,12 @@ pub fn LiveTable.release(mut l: LiveTable, tab: u32, which: LiveView, keys: Vec<
             if s.which == which && s.req.spec.model == key.model && holds_rows(s) && s.members.contains(key.id) { s.dirty = true }
         }
     }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
 }
 pub fn LiveTable.read(mut l: LiveTable, tab: u32, req: u32, move which: LiveView, move keys: Vec<RowKey>) {
     let t = l.tabs.remove(tab) ?? Tab {}
     t.reads.push((req,move which,move keys))
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
 }
 pub fn LiveTable.last_result(l: LiveTable, tab: u32, sub: u32) -> Option<SubResult> {
     let t = l.tabs.get_view(tab)?
@@ -152,7 +153,7 @@ pub fn LiveTable.invalidate_all(mut l: LiveTable) {
         let .Some(t) = l.tabs.remove(tab) else { continue }
         for s in mut t.subs { s.dirty = true }
         for key in move t.held.keys_cloned() { let _ = t.touched.insert(move key) }
-        l.tabs.insert(tab,move t)
+        let _ = l.tabs.insert(tab,move t)
     }
 }
 pub fn LiveTable.has_update(l: LiveTable, tab: u32) -> bool {

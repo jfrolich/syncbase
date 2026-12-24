@@ -47,7 +47,7 @@ const packed = {
   largeBytes: 0,
   start() {
     this.at = 0;
-    this.large.length = this.largeBytes = 0;
+    if (this.largeBytes !== 0) this.large.length = this.largeBytes = 0;
     return this;
   },
   room(n) {
@@ -134,7 +134,7 @@ function unload(ptr) {
 
 /** What the running call has: its answers, blobs, the text to throw, and why the last command
  *  and the last object failed. */
-let now = { out: [], blobs: undefined, thrown: undefined, why: [undefined, undefined], taken: undefined };
+let now = { out: [], blobs: undefined, thrown: undefined, whyCommand: undefined, whyObject: undefined, taken: undefined };
 /** Room in the module for the arguments of a call that is not inside another. */
 let scratch = 0;
 const SCRATCH = 65536;
@@ -143,7 +143,7 @@ let depth = 0;
 /** Run `op` on object `id` with the packed arguments; answers all parts of its answer. */
 function call(op, id, blobs) {
   const outer = now;
-  const mine = (now = { out: [], blobs, thrown: undefined, why: [undefined, undefined], taken: undefined });
+  const mine = (now = { out: [], blobs, thrown: undefined, whyCommand: undefined, whyObject: undefined, taken: undefined });
   const size = packed.at + packed.largeBytes;
   const own = depth > 0 || size > SCRATCH;
   const ptr = own ? wasm.blood_alloc(size + 1, 16) >>> 0 : scratch;
@@ -184,7 +184,7 @@ class Handle {
   __hold(freeOp, id, more) {
     this.__wbg_ptr = id + 1;
     this.__busy = false;
-    this.__held = { freeOp, id, ...more };
+    this.__held = more === undefined ? { freeOp, id } : { freeOp, id, store: more, commands: undefined };
     finalizer.register(this, this.__held, this);
   }
   /** Its number, for a call that works with it. */
@@ -225,13 +225,18 @@ function assertClass(instance, klass) {
   if (!(instance instanceof klass)) throw new Error(`expected instance of ${klass.name}`);
 }
 
-/** The objects of each engine, by its number. */
+/** The objects of each engine that has any, by its number. */
 const stores = new Map();
+const noObjects = new Map();
+const objectsOf = (store) => stores.get(store) ?? noObjects;
+function putObject(store, key, data) {
+  const objects = stores.get(store);
+  if (objects === undefined) stores.set(store, new Map([[key, data]]));
+  else objects.set(key, data);
+}
 let nextStore = 0;
 function newStore() {
-  nextStore = (nextStore + 1) >>> 0;
-  stores.set(nextStore, new Map());
-  return nextStore;
+  return (nextStore = (nextStore + 1) >>> 0);
 }
 
 /** The commands of all engines. */
@@ -267,10 +272,10 @@ function debugString(val) {
 }
 
 const commandFailed = (model, id, what) => {
-  now.why[0] = encoder.encode(`validation error: command on ${model}/${id}: ${what}`);
+  now.whyCommand = encoder.encode(`validation error: command on ${model}/${id}: ${what}`);
 };
 const objectFailed = (what, answer) => {
-  now.why[1] = encoder.encode(what);
+  now.whyObject = encoder.encode(what);
   return answer;
 };
 
@@ -295,10 +300,14 @@ const env = {
     part(ptr, len).set(now.blobs[i >>> 0]);
   },
   js_object(op, store, keyPtr, keyLen, offset, len, dataPtr, dataLen, outPtr, outLen) {
-    const objects = stores.get(store >>> 0);
+    const objects = objectsOf(store >>> 0);
+    if (op === 4 && objects.size === 0) {
+      now.taken = new Uint8Array(0);
+      return 0n;
+    }
     const key = text(keyPtr, keyLen);
     if (op === 0) {
-      objects.set(key, part(dataPtr, dataLen).slice());
+      putObject(store >>> 0, key, part(dataPtr, dataLen).slice());
       return 0n;
     }
     if (op === 3) {
@@ -342,7 +351,7 @@ const env = {
     now.taken = undefined;
   },
   js_why(kind) {
-    const why = now.why[kind];
+    const why = kind === 0 ? now.whyCommand : now.whyObject;
     if (why === undefined) return -1n;
     now.taken = why;
     return BigInt(why.length);
@@ -443,7 +452,7 @@ export class WasmEngine extends Handle {
   exportObject(key) {
     packed.start().str(key);
     this.__id();
-    const data = stores.get(this.__held.store).get(key);
+    const data = objectsOf(this.__held.store).get(key);
     if (data === undefined) throw `object not found: ${key}`;
     return data.slice();
   }
@@ -596,7 +605,7 @@ export class WasmEngine extends Handle {
     }
     if (keys.length !== blobs.length) throw "openStored: one blob per key";
     const store = newStore();
-    keys.forEach((key, i) => stores.get(store).set(key, new Uint8Array(blobs[i])));
+    keys.forEach((key, i) => putObject(store, key, new Uint8Array(blobs[i])));
     const engine = Object.create(WasmEngine.prototype);
     packed.start().str(schema_json);
     openEngine(engine, store, manifest_json);
@@ -634,7 +643,7 @@ export class WasmEngine extends Handle {
     const h = (nextHandler = (nextHandler + 1) >>> 0);
     packed.start().str(name).u32(h);
     this.__run(111);
-    const { commands } = this.__held;
+    const commands = (this.__held.commands ??= new Map());
     handlers.delete(commands.get(name));
     commands.set(name, h);
     handlers.set(h, apply);
@@ -738,7 +747,7 @@ export class WasmEngine extends Handle {
 function openEngine(engine, store, manifest_json) {
   try {
     packed.u32(store).opt(manifest_json, "str");
-    engine.__hold(99, run(98), { store, commands: new Map() });
+    engine.__hold(99, run(98), store);
   } catch (e) {
     stores.delete(store);
     throw e;
@@ -951,7 +960,7 @@ export function compactSegmentBlobsWithMigrations(schema_json, blobs, tombstone_
 
 function compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, packMigrations) {
   return withStore((store) => {
-    for (let i = 0; i < blobs.length; i++) stores.get(store).set(`in-${i}`, blobs[i]);
+    for (let i = 0; i < blobs.length; i++) putObject(store, `in-${i}`, blobs[i]);
     packed.start().str(schema_json).u32(store).u32(blobs.length).u64(tombstone_watermark).str(out_segment_id).byte(target_level);
     packMigrations();
     return run(11);

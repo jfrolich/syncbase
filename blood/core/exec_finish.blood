@@ -94,7 +94,16 @@ fn IndexExecution.unknown_ids(e: IndexExecution, c: ReadCaches) -> DocSet64 {
     let rest = DocSet64 {}
     let hints: Vec<u64> = Vec.filled(e.tables.len(), 0)
     let at = e.need_ids.seek(0)
-    while e.need_ids.next(mut at) is .Some(d) { if e.locate(d, mut hints, c).is_none() { let _ = rest.insert(d) } }
+    while e.need_ids.next(mut at) is .Some(d) {
+        let .Some(p) = e.locate(d, mut hints, c) else { let _ = rest.insert(d); continue }
+        // A table without gaps has every id up to its last.
+        let x = e.tables[p.0]
+        if c.tables.at(x.slot) is .Some(t) && t.is_dense() {
+            let last = std.num.min(x.hi, t.docs[t.len() - 1])
+            if last == std.u64.MAX { break }
+            at = e.need_ids.seek(last + 1)
+        }
+    }
     rest
 }
 

@@ -28,9 +28,23 @@ pub fn Slab.drop<T>(mut s: Slab<T>, at: u32) {
 }
 
 priv struct Root {
-    /// Each in a list of its own: an engine is large, and every call takes one out.
-    engines: Slab<Vec<Engine>> = Slab {}
-    server: Server = Server {}
+    /// Each in a box of its own: an engine is large, and every call takes one out.
+    engines: Slab<Box<Engine>> = Slab {}
+    /// One, once there is an object that is not an engine: every call moves the root.
+    server: Vec<Server> = []
+    /// The JSON of the last schema and what it says, or nothing: hosts that open many engines
+    /// open most of them with the same one, and a copy takes less than reading it again.
+    schema: Vec<(Vec<u8>, syncbase.core.SchemaDescriptor)> = []
+}
+
+/// Made once: to work a tag out takes longer than a short call.
+priv const ROOT: std.hot.BoxKey<Root> = std.hot.box_key<Root>()
+
+/// Take the root out, for `std.hot.box_restore` to give back. Traps if a call trapped with it.
+priv fn lease(h: u64) -> (std.hot.BoxLease<Root>, Root) {
+    let claim = std.hot.try_box_lease<Root>(h, ROOT)
+    let .Claimed(pair) = move claim else { assert false; return lease(h) }
+    pair
 }
 
 @export("sb_open")
@@ -74,28 +88,29 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     if op < 90 { return stateless_op(op, mut r)? }
     if op == 98 { return open_engine(h, mut r)? }
-    let root = std.hot.box_take<Root>(h)
+    let (held, root) = lease(h)
     if op == 99 {
         root.engines.drop(id)
-        std.hot.box_put(h, move root)
+        std.hot.box_restore(move held, move root)
         return
     }
     if op >= 200 {
         // Nothing here calls back into the module, so all of it stays taken.
-        server_op(mut root.server, op, id, mut r) catch { e => {
-            std.hot.box_put(h, move root)
+        if root.server.is_empty() { root.server.push(Server {}) }
+        server_op(mut root.server[0], op, id, mut r) catch { e => {
+            std.hot.box_restore(move held, move root)
             fail e
         } }
-        std.hot.box_put(h, move root)
+        std.hot.box_restore(move held, move root)
         return
     }
     let taken = try root.engines.take(id)
     // A command may call other engines while this one works.
-    std.hot.box_put(h, move root)
+    std.hot.box_restore(move held, move root)
     let s = match move taken { .Ok(x) => x, .Err(e) => fail e }
-    let store = s[0].store
+    let store = s.view().store
     provide { JsObjects(store), JsCommands, JsClock, NoLog(0), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } {
-        engine_op(mut s[0], op, mut r) catch { e => {
+        engine_op(mut s.slot[0u64], op, mut r) catch { e => {
             put_engine(h, id, move s)
             fail e
         } }
@@ -103,21 +118,35 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
     put_engine(h, id, move s)
 }
 
-priv fn put_engine(h: u64, id: u32, move s: Vec<Engine>) {
-    let root = std.hot.box_take<Root>(h)
+priv fn put_engine(h: u64, id: u32, move s: Box<Engine>) {
+    let (held, root) = lease(h)
     root.engines.put(id, move s)
-    std.hot.box_put(h, move root)
+    std.hot.box_restore(move held, move root)
+}
+
+priv fn shared_schema(h: u64, data: [u8]) -> syncbase.core.SchemaDescriptor fails { Refused } {
+    let (held, root) = lease(h)
+    if root.schema.is_empty() || root.schema[0].0 != data {
+        let read = try schema_arg(data)
+        match move read {
+            .Ok(x) => { root.schema = [(data.to_vec(), move x)] }
+            .Err(e) => { std.hot.box_restore(move held, move root); fail e }
+        }
+    }
+    let out = root.schema[0].1.clone()
+    std.hot.box_restore(move held, move root)
+    out
 }
 
 /// Schema JSON and the number of its store, and the manifest to open, if there is one.
 priv fn open_engine(h: u64, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
-    let schema = schema_arg(arg(mut r)?)?
+    let schema = shared_schema(h, arg(mut r)?)?
     let store = r.word()?
     let saved: u64 = 0
     if arg_opt(mut r)? is .Some(data) { saved = std.hot.box_new<syncbase.core.Manifest>(manifest_arg(data)?) }
     let s = new_engine(schema, store, saved)?
-    let root = std.hot.box_take<Root>(h)
-    let id = root.engines.add([s])
-    std.hot.box_put(h, move root)
+    let (held, root) = lease(h)
+    let id = root.engines.add(Box.new(move s))
+    std.hot.box_restore(move held, move root)
     put_count(id.to_u64())
 }

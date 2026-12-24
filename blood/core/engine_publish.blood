@@ -29,7 +29,7 @@ priv fn step_flush(mut e: SyncbaseEngine, mut j: FlushJob, mut budget: StepBudge
         let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
         let .Some(f) = e.frozen else { fail Error.Corrupt }
         let broken: Option<ObjectError> = .None
-        let walked = flush_rows(mut j,f,e.schema,e.transformer,mut budget,{ key =>
+        let walked = flush_rows(mut j,f.view(),e.schema,e.transformer,mut budget,{ key =>
             let result = flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken)
             match move result {
                 .Err(err) => .Err(err)
@@ -45,7 +45,7 @@ priv fn step_flush(mut e: SyncbaseEngine, mut j: FlushJob, mut budget: StepBudge
         while j.warm_at < j.warm.len() {
             let i = pair.1.seek(j.warm[j.warm_at])
             if i >= pair.1.blocks.len() { break }
-            if e.frozen is .Some(f) { warm_frozen(f,j,i,pair.1,mut e.caches) }
+            if e.frozen is .Some(f) { warm_frozen(f.view(),j,i,pair.1,mut e.caches) }
             while j.warm_at < j.warm.len() && j.warm[j.warm_at] <= pair.1.blocks[i].last { j.warm_at += 1 }
             if j.warm_at < j.warm.len() && !budget.spend(1) { return .None }
         }

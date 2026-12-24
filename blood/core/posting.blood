@@ -5,7 +5,13 @@ namespace syncbase.core
 pub struct PostingKey { model: str, index: str, key: str }
 
 pub fn Input.posting_key(mut r: Input) -> PostingKey fails { Error } {
-    PostingKey { model: r.text()?, index: r.text()?, key: r.text()? }
+    let start = r.pos
+    let mid = r.text_end(start)?
+    let model = utf8(r.data[start + 4..mid])?
+    let next = r.text_end(mid)?
+    let index = utf8(r.data[mid + 4..next])?
+    r.pos = r.text_end(next)?
+    PostingKey { model, index, key: utf8(r.data[next + 4..r.pos])? }
 }
 
 pub fn PostingKey.encode(k: PostingKey, mut w: std.bytes.Bytes) {

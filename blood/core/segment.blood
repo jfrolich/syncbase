@@ -63,18 +63,18 @@ pub fn SegmentFooter.decode(data: [u8]) -> SegmentFooter fails { Error } {
     let max_seq = r.long()?
     let row_count = r.long()?
     let n = r.count(36)?
-    let blocks: Vec<Entry> = []
-    for _ in 0..n {
+    let blocks: Vec<Entry> = Vec.with_capacity(n)
+    for i in 0..n {
         let first = r.key()?
         let last = r.key()?
-        let offset = r.long()?
-        let size = r.word()?
-        let crc = r.word()?
-        let rows = r.word()?
-        let compressed = r.flag()?
+        let at = r.take(21)?
+        if at[20] > 1 { fail .InvalidTag }
         // Reads search these ranges and stream the blocks in order.
-        if last < first || (!blocks.is_empty() && first <= blocks[blocks.len() - 1].last) { fail .Corrupt }
-        blocks.push(Entry { first, last, offset, size, crc, rows, compressed })
+        if last < first || (i != 0 && first <= blocks[i - 1].last) { fail .Corrupt }
+        blocks.push(Entry {
+            first, last, offset: std.bytes.load_u64_le(at, 0), size: std.bytes.load_u32_le(at, 8),
+            crc: std.bytes.load_u32_le(at, 12), rows: std.bytes.load_u32_le(at, 16), compressed: at[20] == 1,
+        })
     }
     let groups = r.count(4)?
     let sync_groups: Vec<str> = []
@@ -218,7 +218,7 @@ pub fn Block.lower(b: Block, key: RowKey) -> u64 fails { Error } {
 pub fn decode_block(data: [u8]) -> Block fails { Error } {
     let r = Input { data }
     let count = r.count(20)?
-    let rows: Vec<Record> = []
+    let rows = Vec.with_capacity<Record>(count)
     let models: Vec<str> = []
     let id = std.bytes.Bytes.new()
     for i in 0..count {

@@ -100,14 +100,15 @@ pub fn IndexFooter.encode(f: IndexFooter, mut w: std.bytes.Bytes) {
 pub fn IndexFooter.decode(data: [u8], offset: u64) -> IndexFooter fails { Error } {
     let r = Input { data }
     let n = r.count(61)?
-    let blocks: Vec<IndexBlockEntry> = []
+    let blocks: Vec<IndexBlockEntry> = Vec.with_capacity(n)
     let end: u64 = 8
     for i in 0..n {
         let first = PostingPos { key: r.posting_key()?, doc: r.long()? }
         let last = PostingPos { key: r.posting_key()?, doc: r.long()? }
-        let at = r.long()?
-        let (size, crc) = (r.word()?, r.word()?)
-        let flags = r.byte()?
+        let fixed = r.take(17)?
+        let at = std.bytes.load_u64_le(fixed, 0)
+        let (size, crc) = (std.bytes.load_u32_le(fixed, 8), std.bytes.load_u32_le(fixed, 12))
+        let flags = fixed[16]
         if flags > 3 { fail .Corrupt }
         let postings = r.word()?
         let bound: Option<ScoreBound> = if flags & BLOCK_BOUND != 0 { .Some(ScoreBound { max_tf: r.word()?, min_len_code: r.byte()? }) } else { .None }

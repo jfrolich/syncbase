@@ -330,6 +330,18 @@ priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
             for v in b.values { let _ = a.insert(v) }
             return
         }
+        // The files of an index mostly have documents of their own, in ascending order.
+        if a.values.is_empty() || a.values[a.values.len() - 1] < b.values[0] {
+            a.values.append_cloned(b.values)
+            if a.values.len() > ARRAY_LIMIT { a = DocContainer.from_values(std.mem.take(mut a.values)) }
+            return
+        }
+        if b.values[b.values.len() - 1] < a.values[0] {
+            let rest = std.mem.replace(mut a.values, b.values.clone())
+            a.values.append_cloned(rest)
+            if a.values.len() > ARRAY_LIMIT { a = DocContainer.from_values(std.mem.take(mut a.values)) }
+            return
+        }
         let out: Vec<u16> = Vec.filled(a.values.len() + b.values.len(), 0)
         let (i, j, n) = (0u64, 0u64, 0u64)
         // Without a branch on the values, which nothing could predict.
@@ -455,6 +467,13 @@ pub struct DocSet { priv chunks: Vec<DocChunk> = [] }
 
 pub fn DocSet.new() -> DocSet { DocSet {} }
 
+/// The set of one id, which most words and ordered keys have.
+pub fn DocSet.of(id: u32) -> DocSet {
+    let s = DocSet { chunks: Vec.with_capacity<DocChunk>(1) }
+    s.chunks.push(DocChunk { key: (id >> 16).to_u16(), set: DocContainer { values: [(id & 0xffff).to_u16()] } })
+    s
+}
+
 pub fn DocSet.is_empty(s: DocSet) -> bool { s.chunks.is_empty() }
 
 pub fn DocSet.len(s: DocSet) -> u64 {
@@ -483,7 +502,7 @@ pub fn DocSet.insert(mut s: DocSet, id: u32) -> bool {
     if i < s.chunks.len() && s.chunks[i].key == key { return s.chunks[i].set.insert(low) }
     // A high-cardinality memtable index has one set per key. Nearly all
     // those sets stay in a single 16-bit chunk for their entire lifetime.
-    if s.chunks.is_empty() { s.chunks = Vec.with_capacity<DocChunk>(1) }
+    if s.chunks.is_empty() { s = DocSet.of(id); return true }
     assert (try s.chunks.insert(i, DocChunk { key, set: DocContainer { values: [low] } })).is_ok()
     true
 }
@@ -625,4 +644,24 @@ pub fn Input.docset(mut r: Input) -> DocSet fails { Error } {
         out.chunks.push(DocChunk { key, set: r.doc_container()? })
     }
     out
+}
+
+priv fn spaced(from: u64, n: u64, step: u64) -> DocContainer { DocContainer.from_values([(from + i * step).to_u16() for i in 0..n]) }
+
+test "containers that lie apart join as those that mix" {
+    let cases: Vec<(DocContainer, DocContainer)> = [
+        (spaced(0, 100, 1), spaced(100, 100, 1)), (spaced(100, 100, 1), spaced(0, 100, 1)), (spaced(0, 100, 2), spaced(1, 100, 2)),
+        (spaced(0, 100, 1), spaced(99, 100, 1)), (spaced(99, 100, 1), spaced(0, 100, 1)), (DocContainer {}, spaced(5, 100, 3)),
+        (spaced(0, 4000, 1), spaced(4000, 4000, 1)), (spaced(4000, 4000, 1), spaced(0, 4000, 1))
+    ]
+    for c in cases {
+        let want = c.0.to_values()
+        want.append_cloned(c.1.to_values())
+        want.sort()
+        want.dedup()
+        let got = c.0.clone()
+        got.union_with(c.1)
+        assert got.to_values() == want
+        assert got == DocContainer.from_values(want)
+    }
 }

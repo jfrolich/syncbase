@@ -107,7 +107,7 @@ pub fn UpdateHeader.encode(x: UpdateHeader) -> std.bytes.Bytes fails { Error } {
 }
 
 // Offsets are relative to the first row byte, not the start of the frame.
-pub fn encode_update(header: UpdateHeader, rows: Vec<(RowKey,RowState)>) -> Vec<u8> fails { Error } {
+pub fn encode_update(header: UpdateHeader, rows: Vec<(RowKey,Packed)>) -> Vec<u8> fails { Error } {
     let json = header.encode()?
     if json.len() > std.u32.MAX.to_u64() || rows.len() > std.u32.MAX.to_u64() { fail .Corrupt }
     let w = std.bytes.Bytes.new()
@@ -119,7 +119,7 @@ pub fn encode_update(header: UpdateHeader, rows: Vec<(RowKey,RowState)>) -> Vec<
         let offset = w.len()-base
         if offset > std.u32.MAX.to_u64() { fail .Corrupt }
         w.put_u32_le(table+4*i,offset.to_u32())
-        rows[i].0.encode(mut w); rows[i].1.encode(mut w)
+        rows[i].0.encode(mut w); w.push_bytes(rows[i].1.bytes)
     }
     w.into_vec()
 }

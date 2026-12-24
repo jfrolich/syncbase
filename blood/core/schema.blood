@@ -20,7 +20,7 @@ pub struct ModelSchema {
     indexes: Vec<IndexSchema> = []
     allowed_sync_group_prefixes: Vec<str> = []
 }
-pub struct SchemaDescriptor { models: std.BTreeMap<str, ModelSchema> }
+pub struct SchemaDescriptor { models: SortedMap<str, ModelSchema> }
 
 pub const FULL_TEXT_INDEX_PREFIX: str = "__ft:"
 pub const ORDERED_INDEX_PREFIX: str = "__ord:"
@@ -34,10 +34,13 @@ priv fn number_key(x: f64, residual: u16) -> str {
     let bits = if x == 0.0 { 0u64 } else { x.to_bits() }
     let sign: u64 = 0x8000000000000000
     let floor = if x.is_nan() { std.u64.MAX } else if (bits & sign) == 0 { bits ^ sign } else { bits ^ std.u64.MAX }
-    let w = std.bytes.Bytes.new()
-    w.push_u64_be(floor)
-    w.push_u16_be(residual)
-    std.text.concat("n:", std.enc.hex_str(w))
+    // `n:` and the two numbers in hex: short enough for a string that owns no memory.
+    let key: [u8; 22] = [0u8; 22]
+    key[0] = 'n'
+    key[1] = ':'
+    for i in 0u64..16 { key[2 + i] = std.enc.hex_digit_lower(floor >> (60 - 4 * i)) }
+    for i in 0u64..4 { key[18 + i] = std.enc.hex_digit_lower(residual.to_u64() >> (12 - 4 * i)) }
+    std.text.from_utf8_lossy(key)
 }
 
 priv fn truncate_key(s: str) -> view str {
@@ -69,13 +72,37 @@ pub fn encode_ordered_index_key(v: Value) -> Option<str> {
     }
 }
 
-priv fn compound_key(idx: IndexSchema, row: RowState) -> Option<str> fails { Error } {
+/// The ordered key of a scalar field. That of a short text comes from its bytes, without a `Value` between.
+priv fn RowState.ordered_key(a: RowState, name: str) -> Option<str> fails { Error } {
+    let .Some(i) = a.scalar_slot(name) else { return .None }
+    let data = a.fields[i].scalar
+    let r = Input { data }
+    if data[0] != 4 || data.len() > 1028 { return encode_ordered_index_key(r.value()?) }
+    let _ = r.byte()?
+    let text = r.blob()?
+    let key = std.text.with_capacity(2 + text.len)
+    key.push("s:")
+    std.text.push_utf8(mut key, text) catch { std.Malformed { .. } => fail .Corrupt }
+    .Some(move key)
+}
+
+/// `index == prefix + name`, without making that.
+priv fn is_named(index: str, prefix: str, name: str) -> bool { index.len() == prefix.len() + name.len() && index.starts_with(prefix) && index.ends_with(name) }
+
+priv fn push_key_part(mut out: str, key: str) {
+    if !out.is_empty() { out.push("\x00\x01") }
+    if key.contains("\x00") { out.push(key.replace("\x00", "\x00\x02")) } else { out.push(key) }
+}
+
+/// The first `made` of `keys` are the ordered keys of single fields, which it need not make again.
+priv fn compound_key(idx: IndexSchema, row: RowState, keys: Vec<(str, str)>, made: u64) -> Option<str> fails { Error } {
     let out: str = ""
     for name in idx.fields {
-        let .Some(v) = row.scalar_field(name)? else { return .None }
-        let .Some(key) = encode_ordered_index_key(v) else { return .None }
-        if !out.is_empty() { out.push("\x00\x01") }
-        if key.contains("\x00") { out.push(key.replace("\x00", "\x00\x02")) } else { out.push(key) }
+        let i: u64 = 0
+        while i < made && !is_named(keys[i].0, ORDERED_INDEX_PREFIX, name) { i += 1 }
+        if i < made { push_key_part(mut out, keys[i].1); continue }
+        let .Some(key) = row.ordered_key(name)? else { return .None }
+        push_key_part(mut out, key)
     }
     .Some(move out)
 }
@@ -103,27 +130,52 @@ pub fn ModelSchema.stores_equality_list(m: ModelSchema, name: str) -> bool {
     found
 }
 
-pub fn SchemaDescriptor.new() -> SchemaDescriptor { SchemaDescriptor { models: std.BTreeMap.new<str, ModelSchema>() } }
+pub fn SchemaDescriptor.new() -> SchemaDescriptor { SchemaDescriptor { models: SortedMap.new<str, ModelSchema>() } }
 pub fn SchemaDescriptor.add_model(mut s: SchemaDescriptor, move m: ModelSchema) {
     let key = m.name.clone()
-    s.models.insert(move key, move m)
+    let _ = s.models.insert(move key, move m)
 }
 pub fn SchemaDescriptor.get_model(s: SchemaDescriptor, name: str) -> Option<view ModelSchema> { s.models.get_view(name) }
 
-priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, full: bool, only: Option<str>) -> Vec<(str, str)> fails { Error } {
+/// Whether every list of a model gets its keys from one index or field: none has two indexes of
+/// one name, or one that is named like the lists we add.
+priv fn ModelSchema.has_distinct_lists(m: ModelSchema) -> bool {
+    for i in 0..m.indexes.len() {
+        if m.indexes[i].name.starts_with("__") { return false }
+        for j in 0..i { if m.indexes[j].name == m.indexes[i].name { return false } }
+    }
+    true
+}
+
+/// The place of a field with a scalar.
+priv fn RowState.scalar_slot(a: RowState, name: str) -> Option<u64> { a.fields.find_index { f => f.name == name && !f.scalar.is_empty() } }
+
+/// Whether two rows have the same scalar in a field.
+fn RowState.same_scalar(a: RowState, b: RowState, name: str) -> bool {
+    let .Some(i) = a.scalar_slot(name) else { return b.scalar_slot(name).is_none() }
+    let .Some(j) = b.scalar_slot(name) else { return false }
+    a.fields[i].scalar == b.fields[j].scalar
+}
+
+/// Without those that `other`, a row that is not deleted either, surely has too.
+priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, full: bool, only: Option<str>, other: Option<view RowState> = .None) -> Vec<(str, str)> fails { Error } {
     let keys: Vec<(str, str)> = []
     if row.is_deleted() { return keys }
     let .Some(m) = s.get_model(model) else { return keys }
+    let skips = other.is_some() && m.has_distinct_lists()
+    if !skips && !full && only.is_none() { keys.reserve(m.fields.len() + m.indexes.len()) }
     for f in m.fields {
         if !f.indexed { continue }
-        if only is .Some(o) { if o != ordered_index_name(f.name) { continue } }
-        let .Some(v) = row.scalar_field(f.name)? else { continue }
-        if encode_ordered_index_key(v) is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
+        if skips && other is .Some(o) && row.same_scalar(o, f.name) { continue }
+        if only is .Some(o) { if !is_named(o, ORDERED_INDEX_PREFIX, f.name) { continue } }
+        if row.ordered_key(f.name)? is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
     }
+    let made = keys.len()
     for idx in m.indexes {
+        if skips && other is .Some(o) && idx.fields.all({ f => row.same_scalar(o, f) }) { continue }
         if idx.fields.len() >= 2 {
-            if only is .Some(o) { if o != compound_ordered_index_name(idx.name) { continue } }
-            if compound_key(idx, row)? is .Some(k) { keys.push((compound_ordered_index_name(idx.name), k)) }
+            if only is .Some(o) { if !is_named(o, COMPOUND_ORDERED_INDEX_PREFIX, idx.name) { continue } }
+            if compound_key(idx, row, keys, made)? is .Some(k) { keys.push((compound_ordered_index_name(idx.name), k)) }
         } else if idx.fields.len() == 1 {
             if only is .Some(o) { if o != idx.name { continue } }
             if !m.stores_equality_list(idx.name) { continue }
@@ -134,7 +186,7 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
     if full {
         for f in m.fields {
             if !f.full_text { continue }
-            if only is .Some(o) { if o != full_text_index_name(f.name) { continue } }
+            if only is .Some(o) { if !is_named(o, FULL_TEXT_INDEX_PREFIX, f.name) { continue } }
             let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
             let name = full_text_index_name(f.name)
             for token in move tokenize_full_text(text) { keys.push((name.clone(), move token)) }
@@ -143,8 +195,8 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
     keys
 }
 
-pub fn SchemaDescriptor.extract_plain_index_keys(s: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, str)> fails { Error } {
-    s.keys(model, row, false, .None)?
+pub fn SchemaDescriptor.extract_plain_index_keys(s: SchemaDescriptor, model: str, row: RowState, other: Option<view RowState> = .None) -> Vec<(str, str)> fails { Error } {
+    s.keys(model, row, false, .None, other)?
 }
 pub fn SchemaDescriptor.extract_index_keys(s: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, str)> fails { Error } {
     s.keys(model, row, true, .None)?

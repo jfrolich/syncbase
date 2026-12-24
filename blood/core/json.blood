@@ -53,11 +53,43 @@ pub fn Json.member(j: Json, key: str) -> Json fails { Error } {
     }
     result
 }
+/// `Json.member` where it is: a copy of a whole batch of events is slow.
+pub fn Json.lend(j: Json, name: str) -> Option<view Json> fails { Error } {
+    let .Object(entries) = j else { fail .Corrupt }
+    let at: Option<u64> = .None
+    for i in 0..entries.len() {
+        if entries[i].0 != name { continue }
+        if at.is_some() { fail .Corrupt }
+        at = .Some(i)
+    }
+    let i = at?
+    .Some(entries[i].1)
+}
+
+/// What `f` makes of each item of the array `key`. Only an `optional` one may be missing.
+pub fn Json.each<T>(j: Json, key: str, optional: bool, f: |Json| -> T fails E) -> Vec<T> fails { Error, E } {
+    let .Some(x) = j.lend(key)? else {
+        if !optional { fail .Corrupt }
+        return []
+    }
+    x.each_item(f)?
+}
+/// Apart from `each`, which would copy the array: only an array that is an argument is lent.
+priv fn Json.each_item<T>(j: Json, f: |Json| -> T fails E) -> Vec<T> fails { Error, E } {
+    let .Array(items) = j else { fail .Corrupt }
+    let out = Vec.with_capacity<T>(items.len())
+    for item in items { out.push(f(item)?) }
+    out
+}
+pub fn Json.is_text(j: Json, s: str) -> bool { if j is .String(x) { x == s } else { false } }
 pub fn Json.text(j: Json) -> str fails { Error } {
     let .String(s) = j else { fail .Corrupt }
     s.clone()
 }
-pub fn Json.string_field(j: Json, key: str) -> str fails { Error } { j.member(key)?.text()? }
+pub fn Json.string_field(j: Json, key: str) -> str fails { Error } {
+    let .Some(x) = j.lend(key)? else { fail .Corrupt }
+    x.text()?
+}
 pub fn Json.boolean(j: Json, key: str) -> bool fails { Error } {
     let .Bool(b) = j.member(key)? else { fail .Corrupt }
     b

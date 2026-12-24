@@ -136,6 +136,14 @@ impl<T: ToJson> ToJson for std.BTreeMap<str, T> {
     }
 }
 
+impl<T: ToJson> ToJson for SortedMap<str, T> {
+    fn write_json(x: SortedMap<str, T>, mut w: std.json.Writer) {
+        w.begin_object()
+        x.for_each { k, v => put_field(mut w, k, v) }
+        w.end_object()
+    }
+}
+
 /// Write the field `name`.
 pub fn put_field<T: ToJson>(mut w: std.json.Writer, name: str, x: T) {
     w.key(name)

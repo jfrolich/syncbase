@@ -30,42 +30,32 @@ priv fn resolve_write(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCac
 }
 
 priv fn confirmed_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey, mut broken: Option<ObjectError>) -> Result<Option<RowState>,Error> needs { ObjectStore, BlockHost } {
-    // A write or live probe needs the decoded join, not a Packed which
-    // would immediately be decoded again. Keep ReadView's join order.
-    let .Ok(held) = try mem.row(key) else { return .Err(.Corrupt) }
-    if m.segments.is_empty() { return .Ok(move held) }
-    let found = get_flushed_row_with_doc_id(m,t,mut c,key) catch {
+    let found = get_confirmed_row(mem,m,t,mut c,key) catch {
         ObjectError.Storage => return .Err(note_failure(mut broken,.Storage))
         ObjectError.NotFound => return .Err(note_failure(mut broken,.NotFound))
         _ => return .Err(.Corrupt)
     }
-    let .Some(item) = move found else { return .Ok(move held) }
-    let .Ok(row) = try item.row.decode() else { return .Err(.Corrupt) }
-    if held is .Some(active) && (try row.merge_from(active)).is_err() { return .Err(.Corrupt) }
-    .Ok(.Some(move row))
+    let .Some(row) = move found else { return .Ok(.None) }
+    let .Ok(state) = try row.decode() else { return .Err(.Corrupt) }
+    .Ok(.Some(move state))
 }
 
 /// Whether each touched row is gone from the optimistic view, or from the overlay `name`.
 priv fn affected_rows(mut e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowKey>) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
-    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
-    let rows = affected_in(e,name,move touched,mut cache) catch { err => { e.caches = move cache; fail err } }
-    e.caches = move cache
-    rows
-}
-priv fn affected_in(e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowKey>, mut cache: ReadCaches) -> Vec<AffectedRow>
-    needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
     touched.sort(); touched.dedup()
     let out: Vec<AffectedRow> = []
     let mem = mem_stack(e.frozen,e.memtable)
-    let v = if name is .Some(n) { e.overlay_view(n)? } else { e.view() }
+    let named: Option<view OptimisticOverlay> = if name is .Some(n) { e.named.get_view(n) } else { .None }
+    if name.is_some() && named.is_none() { fail Error.Corrupt }
     let broken: Option<ObjectError> = .None
     for key in move touched {
         let deleted = true
-        if v.overlays[0].get(key) is .Some(row) { deleted = !row.visible }
+        let top = if named is .Some(ov) { ov.materialized.get(key) } else { e.overlay.materialized.get(key) }
+        if top is .Some(row) { deleted = !row.visible }
         else if mem.get(key) is .Some(row) { deleted = !row.visible }
         else {
-            let .Ok(found) = flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
+            let .Ok(found) = flushed_lookup(e.manifest,e.transformer,mut e.caches,key,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
             if found.row is .Some(r) { deleted = !r.visible() }
         }
         out.push(AffectedRow { key, deleted })
@@ -76,13 +66,32 @@ priv fn affected_in(e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowK
 priv fn rebase_one(mut e: SyncbaseEngine, mut ov: OptimisticOverlay, done: std.BTreeSet<str>) -> Vec<RowKey>
     needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
     if ov.pending.is_empty() && ov.materialized.is_empty() { return [] }
-    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
-    let mem = mem_stack(e.frozen,e.memtable)
     let broken: Option<ObjectError> = .None
-    let result = try ov.rebase(done,e.head_seq(),e.schema,e.commands,{ key => confirmed_base(mem,e.manifest,e.transformer,mut cache,key,mut broken) })
-    e.caches = move cache
+    let result = try rebase_over(mut ov,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,done,mut broken)
     let .Ok(keys) = move result else { store_failure(broken)?; fail Error.Corrupt }
     keys
+}
+// These take the fields of an engine one by one, so that a lookup may change the caches in
+// place: a closure that names one field of an engine borrows all of it.
+priv fn rebase_over(mut ov: OptimisticOverlay, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
+    done: std.BTreeSet<str>, mut broken: Option<ObjectError>) -> Vec<RowKey> needs { ObjectStore, BlockHost, CommandHost } fails { Error } {
+    ov.rebase(done,m.head_seq,schema,commands,{ key => confirmed_base(mem,m,t,mut c,key,mut broken) })?
+}
+priv fn push_over(mut ov: OptimisticOverlay, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
+    move id: str, move op: MutationOp, mut broken: Option<ObjectError>) -> (PendingMutation,Vec<RowKey>) needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
+    ov.push_local(move id,move op,m.head_seq,schema,commands,{ key => confirmed_base(mem,m,t,mut c,key,mut broken) })?
+}
+priv fn stage_batch_over(batch: ServerBatch, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
+    unlogged: bool, mut broken: Option<ObjectError>) -> StagedBatch needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
+    stage_batch(batch,m,unlogged,schema,commands,{ key => resolve_write(mem,m,t,mut c,key,mut broken) })?
+}
+priv fn stage_event_over(mut staged: StagedRows, ev: CommittedEvent, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor,
+    commands: CommandRegistry, mut broken: Option<ObjectError>) -> Vec<MutationOp> needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
+    stage_event(mut staged,ev,schema,commands,m.replica,{ key => resolve_write(mem,m,t,mut c,key,mut broken) })?
+}
+priv fn hydration_over(rows: Vec<(RowKey,RowState)>, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, mut broken: Option<ObjectError>) -> Vec<ResolvedRow>
+    needs { ObjectStore, BlockHost } fails { Error } {
+    hydration_bases(mem,rows,{ key => flushed_lookup(m,t,mut c,key,mut broken) })?
 }
 
 priv fn rebase_overlays(mut e: SyncbaseEngine, mut touched: Vec<RowKey>, done: std.BTreeSet<str>)
@@ -95,8 +104,8 @@ priv fn rebase_overlays(mut e: SyncbaseEngine, mut touched: Vec<RowKey>, done: s
     }
     for name in move e.named.keys_cloned() {
         let .Some(ov) = e.named.remove(name) else { fail Error.Corrupt }
-        let _ = rebase_one(mut e,mut ov,done) catch { err => { e.named.insert(move name,move ov); fail err } }
-        e.named.insert(move name,move ov)
+        let _ = rebase_one(mut e,mut ov,done) catch { err => { let _ = e.named.insert(move name,move ov); fail err } }
+        let _ = e.named.insert(move name,move ov)
     }
 }
 
@@ -108,11 +117,8 @@ priv fn after_rebase(mut e: SyncbaseEngine, move touched: Vec<RowKey>) -> Vec<Af
 
 priv fn push_engine(mut e: SyncbaseEngine, mut ov: OptimisticOverlay, move id: str, move op: MutationOp) -> (PendingMutation,Vec<RowKey>)
     needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
-    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
-    let mem = mem_stack(e.frozen,e.memtable)
     let broken: Option<ObjectError> = .None
-    let result = try ov.push_local(move id,move op,e.head_seq(),e.schema,e.commands,{ key => confirmed_base(mem,e.manifest,e.transformer,mut cache,key,mut broken) })
-    e.caches = move cache
+    let result = try push_over(mut ov,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,move id,move op,mut broken)
     let .Ok(pair) = move result else { store_failure(broken)?; fail Error.Corrupt }
     pair
 }
@@ -130,8 +136,8 @@ pub fn SyncbaseEngine.apply_local_to_overlay(mut e: SyncbaseEngine, name: str, m
     needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
     e.finish_replay()?
     let .Some(ov) = e.named.remove(name) else { fail Error.Corrupt }
-    let pair = push_engine(mut e,mut ov,move id,move op) catch { err => { e.named.insert(name.clone(),move ov); fail err } }
-    e.named.insert(name.clone(),move ov)
+    let pair = push_engine(mut e,mut ov,move id,move op) catch { err => { let _ = e.named.insert(name.clone(),move ov); fail err } }
+    let _ = e.named.insert(name.clone(),move ov)
     (move pair.0,affected_rows(mut e,.Some(name.clone()),move pair.1)?)
 }
 
@@ -157,13 +163,11 @@ pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBat
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
     e.finish_replay()?
     check_log(e)?
-    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
-    let mem = mem_stack(e.frozen,e.memtable)
     let broken: Option<ObjectError> = .None
-    let result = try stage_batch(batch,e.manifest,e.unlogged,e.schema,e.commands,{ key => resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken) })
-    e.caches = move cache
+    let result = try stage_batch_over(batch,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,e.unlogged,mut broken)
     let .Ok(staged) = move result else { store_failure(broken)?; fail Error.Corrupt }
-    save_head(mut e,staged.head,staged.log)?
+    if staged.log is .Some(log) { save_head(mut e,staged.head,log)? }
+    else { save_head(mut e,staged.head,batch.events)? }
     let touched = commit_staged(mut e,move staged.changes)?
     rebase_overlays(mut e,mut touched,staged.settled)?
     affected_rows(mut e,.None,move touched)?
@@ -176,11 +180,8 @@ pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Optio
     if e.head_seq() == std.u64.MAX { fail Error.Corrupt }
     let ev = CommittedEvent.new(e.head_seq()+1,move id,move op)
     let staged = StagedRows {}
-    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
-    let mem = mem_stack(e.frozen,e.memtable)
     let broken: Option<ObjectError> = .None
-    let result = try stage_event(mut staged,ev,e.schema,e.commands,e.manifest.replica,{ key => resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken) })
-    e.caches = move cache
+    let result = try stage_event_over(mut staged,ev,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,mut broken)
     let .Ok(expanded) = move result else { store_failure(broken)?; fail Error.Corrupt }
     let log: Vec<CommittedEvent> = []
     if !e.unlogged { log.push(expanded_event(ev,move expanded)) }
@@ -193,10 +194,8 @@ priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_replay()?
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
-    let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let broken: Option<ObjectError> = .None
-    let result = try hydration_bases(mem_stack(e.frozen,e.memtable),rows,{ key => flushed_lookup(e.manifest,e.transformer,mut cache,key,mut broken) })
-    e.caches = move cache
+    let result = try hydration_over(rows,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,mut broken)
     let .Ok(bases) = move result else { store_failure(broken)?; fail Error.Corrupt }
     let touched = log_hydration(mut e,rows,frame,head)?
     merge_hydrated(mut e,move rows,move bases)?

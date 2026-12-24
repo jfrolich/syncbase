@@ -9,15 +9,16 @@ pub struct SyncbaseEngine {
     transformer: Transformer = Transformer {}
     memtable: MemLayer = MemLayer.new()
     overlay: OptimisticOverlay = OptimisticOverlay.new()
-    named: std.BTreeMap<str,OptimisticOverlay> = std.BTreeMap.new<str,OptimisticOverlay>()
+    named: SortedMap<str,OptimisticOverlay> = SortedMap.new<str,OptimisticOverlay>()
     commands: CommandRegistry = CommandRegistry.new()
     crdts: CrdtRegistry = CrdtRegistry.new()
-    loaded_partials: std.BTreeSet<u32> = std.BTreeSet.new<u32>()
+    loaded_partials: SortedMap<u32,bool> = SortedMap.new<u32,bool>()
     next_segment_num: u64
-    deleted: std.BTreeMap<str,DocSet64>
+    deleted: SortedMap<str,DocSet64>
     priv bases: FlushedBases = FlushedBases {}
-    priv frozen: Option<Frozen> = .None
-    priv checkpoint: Option<CheckpointJob> = .None
+    // Boxed: together they are twice the rest of an engine, and most engines run no job.
+    priv frozen: Option<Box<Frozen>> = .None
+    priv checkpoint: Option<Box<CheckpointJob>> = .None
     priv job: Option<EngineJob> = .None
     priv garbage: Vec<Garbage> = []
     replay_logged: u64 = 0
@@ -33,7 +34,7 @@ pub struct SyncbaseEngine {
 pub fn SyncbaseEngine.set_rows_only(mut e: SyncbaseEngine, rows_only: bool) fails { Error } {
     e.memtable.set_rows_only(rows_only,e.schema)?
     if move std.mem.replace(mut e.frozen,.None) is .Some(f) {
-        let result = try f.mem.set_rows_only(rows_only,e.schema)
+        let result = try f.slot[0u64].mem.set_rows_only(rows_only,e.schema)
         e.frozen = .Some(move f)
         if result.is_err() { fail .Corrupt }
     }
@@ -54,13 +55,13 @@ pub fn SyncbaseEngine.set_schema_version(mut e: SyncbaseEngine, version: u32) ne
 }
 pub fn SyncbaseEngine.mark_partial_loaded(mut e: SyncbaseEngine, model: str, index: str, value: str) -> u32 {
     let hash = subscription_hash(model,index,value)
-    let _ = e.loaded_partials.insert(hash)
+    let _ = e.loaded_partials.insert(hash,true)
     hash
 }
 pub fn SyncbaseEngine.is_partial_loaded(e: SyncbaseEngine, model: str, index: str, value: str) -> bool {
     e.loaded_partials.contains(subscription_hash(model,index,value))
 }
-pub fn SyncbaseEngine.loaded_subscription_hashes(e: SyncbaseEngine) -> Vec<u32> { e.loaded_partials.to_vec_cloned() }
+pub fn SyncbaseEngine.loaded_subscription_hashes(e: SyncbaseEngine) -> Vec<u32> { e.loaded_partials.keys_cloned() }
 pub fn SyncbaseEngine.has_pending_on_model(e: SyncbaseEngine, model: str) -> bool {
     let at = e.overlay.materialized.seek(RowKey { model: model.clone(), id: "" })
     !e.overlay.materialized.at_end(at) && e.overlay.materialized.key_at(at).model == model
@@ -69,7 +70,7 @@ pub fn SyncbaseEngine.pending_mutations(e: SyncbaseEngine) -> view Vec<PendingMu
 pub fn SyncbaseEngine.create_overlay(mut e: SyncbaseEngine, name: str, from_optimistic: bool) fails { Error } {
     if name.len() == 0 || e.named.contains(name) { fail .Corrupt }
     let draft = if from_optimistic { e.overlay.clone() } else { OptimisticOverlay.new() }
-    e.named.insert(name.clone(),move draft)
+    let _ = e.named.insert(name.clone(),move draft)
 }
 pub fn SyncbaseEngine.list_overlays(e: SyncbaseEngine) -> Vec<str> { e.named.keys_cloned() }
 pub fn SyncbaseEngine.overlay_pending_mutations(e: SyncbaseEngine, name: str) -> view Vec<PendingMutation> fails { Error } {
