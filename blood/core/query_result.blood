@@ -59,10 +59,69 @@ impl ToJson for CrdtFieldState {
 
 /// Rows that are stored were checked when they were read, so they decode.
 impl ToJson for Packed {
-    fn write_json(x: Packed, mut w: std.json.Writer) {
-        let row: Option<RowState> = try x.decode()
-        RowState.write_json(row ?? RowState.absent(), mut w)
+    fn write_json(x: Packed, mut w: std.json.Writer) { assert (try put_packed(x, mut w)).is_ok() }
+}
+
+// As `RowState.write_json` writes the decoded row.
+priv fn put_packed(x: Packed, mut w: std.json.Writer) fails { Error } {
+    let r = Input { data: x.bytes }
+    let updated = r.long()?
+    let flags = r.byte()?
+    let deleted: Option<u64> = if (flags & 1) != 0 { .Some(r.long()?) } else { .None }
+    let partition: Option<str> = if (flags & 4) != 0 { .Some(r.text()?) } else { .None }
+    let recreated = r.long()?
+    let groups_seq = r.long()?
+    let groups = r
+    let ng = r.count(4)?
+    for _ in 0..ng { let _ = r.blob()? }
+    w.begin_object()
+    w.key("fields")
+    w.begin_object()
+    let nf = r.count(14)?
+    for _ in 0..nf {
+        w.key(r.text()?)
+        w.begin_object()
+        w.field_u64("seq", r.long()?)
+        w.key("value")
+        w.begin_object()
+        if r.flag()? {
+            w.field_str("kind", "Crdt")
+            put_field(mut w, "data", r.crdt_state()?)
+        } else {
+            w.field_str("kind", "Scalar")
+            w.key("data")
+            r.put_value(mut w)?
+        }
+        w.end_object()
+        w.end_object()
     }
+    w.end_object()
+    put_field(mut w, "deleted_at", deleted)
+    w.key("sync_groups")
+    w.begin_array()
+    let _ = groups.count(4)?
+    for _ in 0..ng { w.str(groups.text()?) }
+    w.end_array()
+    w.field_u64("updated_seq", updated)
+    w.field_u64("recreated_seq", recreated)
+    w.field_u64("sync_groups_seq", groups_seq)
+    if (flags & 2) != 0 { w.field_bool("incomplete", true) }
+    if partition is .Some(p) { w.field_str("partition", p) }
+    w.end_object()
+}
+
+/// Write the scalar at the reader as `Value.write_json` does.
+priv fn Input.put_value(mut r: Input, mut w: std.json.Writer) fails { Error } {
+    let tag = r.byte()?
+    if tag == 4 || tag == 6 {
+        w.begin_object()
+        w.field_str("t", if tag == 4 { "String" } else { "Json" })
+        w.field_str("v", r.text()?)
+        w.end_object()
+        return
+    }
+    r.pos -= 1
+    Value.write_json(r.value()?, mut w)
 }
 
 priv fn Json.byte_list(j: Json) -> Vec<u8> fails { Error } {

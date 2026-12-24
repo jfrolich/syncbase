@@ -1,0 +1,253 @@
+// Buffers, calls into Blood, and what Blood has no words for: a process-wide pointer, a
+// thread-local, and the shared header of an object that host threads hold by address. Nothing here
+// touches what Blood owns.
+#include "boundary.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct object {
+    _Atomic uint64_t refs;
+    pthread_mutex_t lock;
+    uint64_t value;       // the std.hot box with the Blood value
+    int poisoned;         // guarded by `lock`
+    struct object *below; // the same
+    // The engine's, as the last call left them: 0 and 1 once it is poisoned.
+    _Atomic uint64_t head_seq, schema_version;
+};
+
+static _Atomic(uint64_t) handlers; // the host's callback table
+static _Atomic(uint32_t) running;  // command handlers on any thread
+static _Thread_local struct {
+    struct object *held; // the locks this thread holds, last first
+    int32_t in_handler;
+} mine;
+
+// Few apps have command handlers, and a thread's own state takes longer to find than `running`.
+static int in_handler(void) { return atomic_load_explicit(&running, memory_order_relaxed) && mine.in_handler; }
+
+uint64_t sbffi_handlers(void) { return atomic_load_explicit(&handlers, memory_order_acquire); }
+void sbffi_handler_scope(int32_t inside) {
+    mine.in_handler = inside;
+    atomic_fetch_add_explicit(&running, inside ? 1 : -1, memory_order_relaxed);
+}
+
+void sbffi_copy_out(uint8_t *to, uint64_t n, const uint8_t *from) { memcpy(to, from, n); }
+
+uint64_t sbffi_object_new(uint64_t value) {
+    struct object *o = malloc(sizeof *o);
+    if (!o) return 0;
+    atomic_init(&o->refs, 1);
+    pthread_mutex_init(&o->lock, NULL);
+    o->value = value;
+    o->poisoned = 0;
+    atomic_init(&o->head_seq, 0);
+    atomic_init(&o->schema_version, 1);
+    return (uint64_t)(uintptr_t)o;
+}
+
+// 0 with the lock held, 1 if a call broke off while it held it, 2 in a command handler of this
+// thread if `outside` is set: the engine that called it is locked.
+int32_t sbffi_object_lock(uint64_t p, int32_t outside) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    if (outside && in_handler()) return 2;
+    pthread_mutex_lock(&o->lock);
+    if (o->poisoned) {
+        pthread_mutex_unlock(&o->lock);
+        return 1;
+    }
+    o->below = mine.held;
+    mine.held = o;
+    return 0;
+}
+
+// The value of a locked object.
+uint64_t sbffi_object_value(uint64_t p) { return ((struct object *)(uintptr_t)p)->value; }
+
+// What an engine's calls tell of it, for `sbffi_number`. The object is locked, or new.
+void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    atomic_store_explicit(&o->head_seq, head_seq, memory_order_release);
+    atomic_store_explicit(&o->schema_version, schema_version, memory_order_release);
+}
+
+// A call broke off while it had the lock.
+static void poison(struct object *o) {
+    o->poisoned = 1;
+    sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1);
+}
+
+void sbffi_object_unlock(uint64_t p, int32_t broken) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    mine.held = o->below;
+    if (broken) poison(o);
+    pthread_mutex_unlock(&o->lock);
+}
+
+// A trap is a `longjmp` out of `sbffi_run`, which leaves `out` as it was. The buffers go as
+// address and length, the numbers and `out` too.
+void sbffi_run(uint32_t op, uint64_t object, const uint64_t *n, size_t nn, const uint8_t *a, size_t an, const uint8_t *b, size_t bn,
+               const uint8_t *c, size_t cn, const uint8_t *d, size_t dn, const uint8_t *e, size_t en, uint64_t *out, size_t outn);
+// The same for the box of a locked engine.
+void sbffi_get(uint64_t value, const uint8_t *model, size_t mn, const uint8_t *id, size_t in, uint64_t *out, size_t outn);
+const char *blood_last_trap_msg(void);
+
+#define UNSET 255
+#define BYTES(b) (b).len ? (b).data : NULL, (b).len
+
+static const RustBuffer NONE;
+
+// Kotlin refuses a null pointer even for no bytes.
+static RustBuffer room(uint64_t n, int zeroed) {
+    if (!n) n = 1;
+    RustBuffer b = {n, 0, zeroed ? calloc(n, 1) : malloc(n)};
+    return b;
+}
+
+static RustBuffer copied(const void *from, uint64_t n) {
+    RustBuffer b = room(n, 0);
+    if (!b.data) return NONE;
+    if (n) memcpy(b.data, from, n);
+    b.len = n;
+    return b;
+}
+
+void *sbffi_clone(void *object) {
+    atomic_fetch_add_explicit(&((struct object *)object)->refs, 1, memory_order_relaxed);
+    return object;
+}
+
+// Let go of a reference; the last one drops the value.
+void sbffi_free(void *object, uint32_t drop_op) {
+    struct object *o = object;
+    if (atomic_fetch_sub_explicit(&o->refs, 1, memory_order_acq_rel) != 1) return;
+    uint64_t value = o->value, out[5];
+    pthread_mutex_destroy(&o->lock);
+    free(o);
+    sbffi_run(drop_op, value, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, out, 5);
+}
+
+// The engine's head sequence, or else its schema version, as the last call that ended left it.
+// Where the engine cannot be locked these are 0 and 1, so also for a command handler of this thread.
+uint64_t sbffi_number(void *object, int head) {
+    struct object *o = object;
+    if (in_handler()) return head ? 0 : 1;
+    return atomic_load_explicit(head ? &o->head_seq : &o->schema_version, memory_order_acquire);
+}
+
+// End a call that left `out`, or trapped and left it unset.
+static struct reply finish(uint32_t op, void *object, const struct args *x, uint64_t out[5], RustCallStatus *status) {
+    RustBuffer b = {out[2], out[3], (uint8_t *)(uintptr_t)out[4]};
+    if (out[0] == UNSET) {
+        const char *why = blood_last_trap_msg();
+        out[0] = 2;
+        b = copied(why, strlen(why));
+    }
+    free(x->a.data);
+    free(x->b.data);
+    free(x->c.data);
+    free(x->d.data);
+    free(x->e.data);
+    if (object) sbffi_free(object, op < FIRST_ENGINE_OP ? OP_DROP_DOC : OP_DROP_ENGINE);
+    status->code = (int8_t)out[0];
+    if (out[0]) {
+        status->error = b;
+        return (struct reply){0, NONE};
+    }
+    return (struct reply){out[1], b};
+}
+
+// Run `op`, consuming the arguments and a reference to `object`.
+struct reply sbffi_call(uint32_t op, void *object, const struct args *x, RustCallStatus *status) {
+    uint64_t out[5] = {UNSET};
+    sbffi_run(op, (uint64_t)(uintptr_t)object, x->n, 3, BYTES(x->a), BYTES(x->b), BYTES(x->c), BYTES(x->d), BYTES(x->e), out, 5);
+    // A call that broke off may have left the object locked.
+    if (out[0] == UNSET && object && mine.held == object) sbffi_object_unlock((uint64_t)(uintptr_t)object, 1);
+    return finish(op, object, x, out, status);
+}
+
+// `get`, the shortest call and the one that apps make most. It calls nothing of the host, so no
+// other call of this thread can meet its lock. An engine that cannot be locked gives its reason
+// the usual way.
+RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCallStatus *status) {
+    struct object *o = object;
+    struct args x = {.a = model, .b = id};
+    if (in_handler()) return sbffi_call(OP_GET, object, &x, status).buffer;
+    pthread_mutex_lock(&o->lock);
+    if (o->poisoned) {
+        pthread_mutex_unlock(&o->lock);
+        return sbffi_call(OP_GET, object, &x, status).buffer;
+    }
+    uint64_t out[5] = {UNSET, 0, 0, 0, 0};
+    sbffi_get(o->value, BYTES(model), BYTES(id), out, 5);
+    if (out[0] == UNSET) poison(o);
+    pthread_mutex_unlock(&o->lock);
+    if (out[0]) return finish(OP_GET, object, &x, out, status).buffer;
+    free(model.data);
+    free(id.data);
+    sbffi_free(object, OP_DROP_ENGINE);
+    status->code = 0;
+    return out[4] ? (RustBuffer){out[2], out[3], (uint8_t *)(uintptr_t)out[4]} : copied("", 1);
+}
+
+EXPORT uint32_t ffi_syncbase_ffi_uniffi_contract_version(void) { return 26; }
+
+// All of it counts as used, so it is zeroed. Kotlin writes within `len`.
+EXPORT RustBuffer ffi_syncbase_ffi_rustbuffer_alloc(uint64_t size, RustCallStatus *status) {
+    RustBuffer b = room(size, 1);
+    if (!b.data) {
+        status->code = 2;
+        return NONE;
+    }
+    b.len = size;
+    return b;
+}
+
+EXPORT RustBuffer ffi_syncbase_ffi_rustbuffer_from_bytes(ForeignBytes bytes, RustCallStatus *status) {
+    RustBuffer b = copied(bytes.data, bytes.len > 0 ? (uint64_t)bytes.len : 0);
+    if (!b.data) status->code = 2;
+    return b;
+}
+
+EXPORT void ffi_syncbase_ffi_rustbuffer_free(RustBuffer buf, RustCallStatus *status) {
+    (void)status;
+    free(buf.data);
+}
+
+EXPORT RustBuffer ffi_syncbase_ffi_rustbuffer_reserve(RustBuffer buf, uint64_t additional, RustCallStatus *status) {
+    if (buf.capacity - buf.len >= additional) return buf;
+    uint64_t want = buf.len + additional, twice = buf.capacity * 2;
+    RustBuffer b = {want > twice ? want : twice, buf.len, NULL};
+    if (want >= additional) b.data = realloc(buf.data, b.capacity);
+    if (!b.data) {
+        free(buf.data);
+        status->code = 2;
+        return NONE;
+    }
+    return b;
+}
+
+// The host's callback table, which stays where it is.
+EXPORT void uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler(void *table) {
+    atomic_store_explicit(&handlers, (uint64_t)(uintptr_t)table, memory_order_release);
+}
+
+// A handler of ours in the host's hands. No function answers one, so none of these is called.
+EXPORT void *uniffi_syncbase_ffi_fn_clone_nativecommandhandler(void *ptr, RustCallStatus *status) {
+    (void)status;
+    return ptr;
+}
+EXPORT void uniffi_syncbase_ffi_fn_free_nativecommandhandler(void *ptr, RustCallStatus *status) { (void)ptr, (void)status; }
+EXPORT RustBuffer uniffi_syncbase_ffi_fn_method_nativecommandhandler_apply(void *ptr, RustBuffer name, RustBuffer model, RustBuffer id,
+                                                                           RustBuffer current_json, RustBuffer payload_json, RustCallStatus *status) {
+    static const char why[] = "the library has no command handler of its own";
+    (void)ptr;
+    free(name.data);
+    free(model.data);
+    free(id.data);
+    free(current_json.data);
+    free(payload_json.data);
+    *status = (RustCallStatus){2, copied(why, sizeof why - 1)};
+    return NONE;
+}

@@ -21,6 +21,13 @@ pub fn SyncbaseEngine.overlay_view(e: view SyncbaseEngine, name: str) -> ReadVie
 pub fn SyncbaseEngine.tail_view(e: view SyncbaseEngine, which: LiveView) -> ReadView fails { Error } {
     match which { .Confirmed => e.confirmed_view(), .Optimistic => e.view(), .Overlay(name) => e.overlay_view(name)? }
 }
+/// The row of `key` without overlays, deleted or not, for which these make no view.
+pub fn SyncbaseEngine.get_confirmed(e: view SyncbaseEngine, key: RowKey, mut caches: ReadCaches) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
+    get_confirmed_row(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut caches,key)?
+}
+/// Whether nothing but overlays and the active layer can hold `key`, and that layer's row of it.
+pub fn SyncbaseEngine.only_active(e: SyncbaseEngine, key: RowKey) -> bool { e.frozen is .None && !e.manifest.segments.any({ s => s.may_hold(key) }) }
+pub fn SyncbaseEngine.get_active(e: SyncbaseEngine, key: RowKey) -> Option<view Packed> { e.memtable.get(key) }
 pub fn SyncbaseEngine.get_raw_confirmed(e: SyncbaseEngine, model: str, id: str, mut caches: ReadCaches) -> Option<RowState>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
     let key = RowKey { model: model.clone(), id: id.clone() }

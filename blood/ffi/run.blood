@@ -1,4 +1,4 @@
-/// The inner export, which does the work of every call. Its outcome is in `out`: the status
+/// What `boundary.c` calls. `run` does the work of every call but the shortest. Its outcome is in `out`: the status
 /// code, a number, and a buffer as capacity, length and address. A trap leaves `out` as it was.
 namespace syncbase.ffi
 
@@ -31,4 +31,17 @@ priv fn serve(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Hos
     if op == OP_DROP_ENGINE { drop_engine(this); return .Nothing }
     if op < FIRST_DOC_OP { return stateless(op, x)? }
     if op < FIRST_ENGINE_OP { on_document(op, this, x)? } else { on_engine(op, this, x)? }
+}
+
+/// `get`, the shortest call and the one that apps make most, without the steps that only others
+/// need. `boundary.c` holds the lock and `this` is the box. No row leaves the buffer's address 0.
+@export("sbffi_get")
+pub fn get(this: u64, model: [u8], id: [u8], mut out: [u64]) {
+    provide { std.Unsafe } { provide { C, State, Host, std.sys.SystemFs, App.Foreign, syncbase.core.BlockHost.None } {
+        out[0] = try { get_row(this, model, id, mut out)?; 0u64 } catch { why => {
+            let (code, bytes) = why.encode()
+            send_buffer(mut out, [], bytes)
+            code
+        } }
+    } }
 }

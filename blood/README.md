@@ -121,6 +121,8 @@ follow `yrs`.
 - A command handler that throws, or an internal failure, gives an error. A release build of the
   Rust library ends the app.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
+- `headSeq` and `schemaVersion` do not wait for a call on another thread: they answer what the last
+  call that ended left. Rust waits for the call under way.
 - A process can hold about 65,500 objects.
 - There are no libraries for Intel Macs, the iOS simulator on them, or 32-bit and x86-64 Android.
 

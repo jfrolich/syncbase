@@ -1,17 +1,10 @@
-/// The C interface that UniFFI 0.28 gives `crates/syncbase-ffi`, so that the Swift and Kotlin
-/// sources it generated work with either library. `exports.blood` has the functions.
-///
-/// A call goes through two exports. The outer one, which the host calls, owns the C memory: it
-/// frees the arguments and lets go of the object whatever happens. It calls `sbffi_run`, which
-/// does the work. A trap ends only `sbffi_run`, and the outer export reports it as UniFFI
-/// reports a panic.
+/// Blood's half of the C interface that UniFFI 0.28 gives `crates/syncbase-ffi`, so that the Swift
+/// and Kotlin sources it generated work with either library. `boundary.c` has the other half, and
+/// calls `sbffi_run` (`run.blood`) for all that needs Blood.
 namespace syncbase.ffi
 
 @repr(C) @derive(Copy)
 pub struct RustBuffer { capacity: u64, len: u64, data: std.ffi.MutPtr<u8> }
-
-@repr(C) @derive(Copy)
-pub struct ForeignBytes { len: i32, data: std.ffi.MutPtr<u8> }
 
 /// `code`: 0 is success, 1 an `FfiError` in `error`, 2 a panic with its message.
 @repr(C) @derive(Copy)
@@ -23,33 +16,19 @@ pub struct HandlerTable { apply: u64, free: u64 }
 
 pub extern service C {
     fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
-    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "calloc";
-    fn realloc(p: std.ffi.MutPtr<u8>, n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "realloc";
     fn free(p: std.ffi.MutPtr<u8>) = "free";
     fn copy_in(to: std.ffi.MutPtr<u8>, from: [u8]) -> std.ffi.MutPtr<u8> = "memcpy";
-    fn copy(to: std.ffi.MutPtr<u8>, from: std.ffi.MutPtr<u8>, n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
 }
 
 pub extern service State {
     fn handlers() -> u64 = "sbffi_handlers";
-    fn set_handlers(table: u64) = "sbffi_set_handlers";
     fn copy_out(mut to: [u8], from: std.ffi.MutPtr<u8>) = "sbffi_copy_out";
     fn handler_scope(inside: i32) = "sbffi_handler_scope";
     fn object_new(value: u64) -> u64 = "sbffi_object_new";
-    fn object_retain(p: u64) = "sbffi_object_retain";
-    fn object_release(p: u64) -> u64 = "sbffi_object_release";
     fn object_lock(p: u64, outside: i32) -> i32 = "sbffi_object_lock";
     fn object_value(p: u64) -> u64 = "sbffi_object_value";
     fn object_unlock(p: u64, poison: i32) = "sbffi_object_unlock";
     fn object_note(p: u64, head_seq: u64, schema_version: u64) = "sbffi_object_note";
-    fn object_number(p: u64, head: i32) -> u64 = "sbffi_object_number";
-    fn object_abandon(p: u64) = "sbffi_object_abandon";
-}
-
-pub extern service Inner {
-    // The buffers go as addresses: Blood traps on a null `MutPtr` argument.
-    fn run(op: u32, this: u64, n: [u64], a: u64, an: std.ffi.CSize, b: u64, bn: std.ffi.CSize, c: u64, cn: std.ffi.CSize, d: u64, dn: std.ffi.CSize, e: u64, en: std.ffi.CSize, mut out: [u64]) = "sbffi_run";
-    fn trap_message() -> std.ffi.CStr = "syncbase_rt_last_trap_msg";
 }
 
 pub extern service Host {
@@ -74,112 +53,3 @@ pub fn buffer(bytes: [u8]) -> RustBuffer needs { C } {
 }
 
 fn free_buffer(b: RustBuffer) needs { C } { if !b.data.is_null() { C.free(b.data) } }
-
-/// What a call takes besides its object: up to five buffers and up to three numbers.
-pub struct Args { a: RustBuffer = no_buffer(), b: RustBuffer = no_buffer(), c: RustBuffer = no_buffer(), d: RustBuffer = no_buffer(), e: RustBuffer = no_buffer(), n: [u64; 3] = [0, 0, 0] }
-
-/// What a call answers: a number (or an object), or a buffer.
-@derive(Copy)
-pub struct Reply { n: u64, buffer: RustBuffer }
-
-/// Where the bytes are; anywhere if there are none, but not at 0, which no slice may have.
-fn RustBuffer.start(b: RustBuffer) -> u64 { if b.len == 0 { 8 } else { b.data.raw() } }
-
-const UNSET: u64 = 255
-
-/// Run `op`, consuming the arguments and a reference to `this`.
-pub fn call(op: u32, this: u64, x: Args, status: std.ffi.MutPtr<RustCallStatus>) -> Reply needs { std.Unsafe, C, State, Inner } {
-    // Stands if this function itself traps, which only a lack of memory makes it do.
-    status.write(RustCallStatus { code: 2, error: no_buffer() })
-    let out: [u64; 5] = [UNSET, 0, 0, 0, 0]
-    Inner.run(op, this, x.n, x.a.start(), std.ffi.CSize.from_u64(x.a.len), x.b.start(), std.ffi.CSize.from_u64(x.b.len), x.c.start(), std.ffi.CSize.from_u64(x.c.len), x.d.start(), std.ffi.CSize.from_u64(x.d.len), x.e.start(), std.ffi.CSize.from_u64(x.e.len), mut out)
-    let b = RustBuffer { capacity: out[2], len: out[3], data: std.ffi.MutPtr.from_raw<u8>(out[4]) }
-    if out[0] == UNSET {
-        State.object_abandon(this)
-        out[0] = 2
-        b = buffer(Inner.trap_message().to_str() ?? "")
-    }
-    free_buffer(x.a)
-    free_buffer(x.b)
-    free_buffer(x.c)
-    free_buffer(x.d)
-    free_buffer(x.e)
-    if this != 0 { release(this, if op < FIRST_ENGINE_OP { OP_DROP_DOC } else { OP_DROP_ENGINE }) }
-    let done = out[0] == 0
-    status.write(RustCallStatus { code: out[0].to_i8(), error: if done { no_buffer() } else { b } })
-    if done { return Reply { n: out[1], buffer: b } }
-    Reply { n: 0, buffer: no_buffer() }
-}
-
-/// `head_seq` or `schema_version`, which are read without waking the engine.
-fn engine_number(this: u64, head: bool) -> u64 needs { State, Inner } {
-    let n = State.object_number(this, if head { 1 } else { 0 })
-    release(this, OP_DROP_ENGINE)
-    n
-}
-
-fn release(this: u64, drop_op: u32) needs { State, Inner } {
-    let value = State.object_release(this)
-    if value == 0 { return }
-    let none = no_buffer().start()
-    let (zero, out): (std.ffi.CSize, [u64; 5]) = (std.ffi.CSize.from_u64(0), [0, 0, 0, 0, 0])
-    Inner.run(drop_op, value, [], none, zero, none, zero, none, zero, none, zero, none, zero, mut out)
-}
-
-@export("ffi_syncbase_ffi_uniffi_contract_version")
-pub fn contract_version() -> u32 { 26 }
-
-@export("ffi_syncbase_ffi_rustbuffer_alloc")
-pub fn rustbuffer_alloc(size: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
-    provide { C } {
-        // All of it counts as used, so it is zeroed. Kotlin writes within `len`.
-        let data = C.calloc(std.ffi.CSize.from_u64(std.num.max(size, 1)), std.ffi.CSize.from_u64(1))
-        assert !data.is_null()
-        RustBuffer { capacity: std.num.max(size, 1), len: size, data }
-    }
-}
-
-@export("ffi_syncbase_ffi_rustbuffer_from_bytes")
-pub fn rustbuffer_from_bytes(move bytes: ForeignBytes, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
-    provide { C } {
-        let n = if bytes.len > 0 { bytes.len.to_u64() } else { 0 }
-        let b = room(n)
-        if n > 0 { let _ = C.copy(b.data, bytes.data, std.ffi.CSize.from_u64(n)) }
-        b.len = n
-        b
-    }
-}
-
-@export("ffi_syncbase_ffi_rustbuffer_free")
-pub fn rustbuffer_free(move buf: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) { provide { C } { free_buffer(buf) } }
-
-@export("ffi_syncbase_ffi_rustbuffer_reserve")
-pub fn rustbuffer_reserve(move buf: RustBuffer, additional: u64, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
-    provide { C } {
-        if buf.capacity - buf.len >= additional { return buf }
-        let capacity = std.num.max(buf.len + additional, buf.capacity * 2)
-        let data = C.realloc(buf.data, std.ffi.CSize.from_u64(capacity))
-        assert !data.is_null()
-        RustBuffer { capacity, len: buf.len, data }
-    }
-}
-
-/// The host's callback table, which stays where it is.
-@export("uniffi_syncbase_ffi_fn_init_callback_vtable_nativecommandhandler")
-pub fn init_handlers(table: u64) { provide { State } { State.set_handlers(table) } }
-
-// A handler of ours in the host's hands. No function answers one, so none of these is called.
-@export("uniffi_syncbase_ffi_fn_clone_nativecommandhandler")
-pub fn handler_clone(object: u64, status: std.ffi.MutPtr<RustCallStatus>) -> u64 { object }
-
-@export("uniffi_syncbase_ffi_fn_free_nativecommandhandler")
-pub fn handler_free(object: u64, status: std.ffi.MutPtr<RustCallStatus>) {}
-
-@export("uniffi_syncbase_ffi_fn_method_nativecommandhandler_apply")
-pub fn handler_apply(object: u64, move name: RustBuffer, move model: RustBuffer, move id: RustBuffer, move current: RustBuffer, move payload: RustBuffer, status: std.ffi.MutPtr<RustCallStatus>) -> RustBuffer {
-    provide { std.Unsafe, C } {
-        for b in [name, model, id, current, payload] { free_buffer(b) }
-        status.write(RustCallStatus { code: 2, error: buffer("the library has no command handler of its own") })
-        no_buffer()
-    }
-}
