@@ -40,7 +40,7 @@ priv fn replay_log(mut e: SyncbaseEngine, lookup: |RowKey| -> Result<ResolvedRow
             at += 1
         }
         let staged = StagedRows {}
-        stage_event(mut staged,event,e.commands,e.manifest.replica,{ key =>
+        stage_event(mut staged,event,e.commands,e.manifest.replica,{ _ => true },{ key =>
             let found = try e.memtable.row(key)
             match move found {
                 .Ok(row) => if row.is_some() { .Ok(ResolvedRow { row }) } else { lookup(key) }

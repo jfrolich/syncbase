@@ -3,6 +3,7 @@ namespace syncbase.trial
 // A host merger, for a codec that is not built in: the inputs one after another, and their
 // number. It refuses an input that starts with 255.
 layer JoinedText: syncbase.core.CrdtHost {
+    fn accepts(update: [u8]) -> bool { true }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, syncbase.core.Error> {
         let out: Vec<u8> = []
         for x in inputs {

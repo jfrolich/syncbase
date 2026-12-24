@@ -1,0 +1,82 @@
+namespace syncbase.core
+
+// One insert of "a" by a client of 5 or 4,294,967,296.
+priv fn yjs_update(large: bool) -> Vec<u8> {
+    let client: Vec<u8> = if large { [128, 128, 128, 128, 16] } else { [5] }
+    let out: Vec<u8> = [1, 1]
+    out.append_copy(client)
+    out.append_copy([0, 4, 1, 1, 116, 1, 97, 0])
+    out
+}
+
+priv fn yjs_schema() -> SchemaDescriptor {
+    let schema = SchemaDescriptor.new()
+    schema.add_model(ModelSchema { name: "m", fields: [
+        FieldSchema { name: "doc", field_type: .Crdt, crdt_codec: .Some("yrs") }
+        FieldSchema { name: "own", field_type: .Crdt, crdt_codec: .Some("custom") }
+    ] })
+    schema
+}
+
+priv fn write(action: Action) -> MutationOp { MutationOp { key: RowKey { model: "m", id: "1" }, action: action.clone() } }
+
+layer NoCommands: CommandHost {
+    fn lookup(source: u64, key: RowKey) -> Result<Option<RowState>, Error> { .Err(.Corrupt) }
+    fn execute(handler: u32, key: RowKey, current: Option<RowState>, payload: Value) -> Result<Vec<MutationOp>, Error> {
+        .Ok([write(.CrdtUpdate("doc", yjs_update(true)))])
+    }
+}
+
+priv fn yjs_row(action: Action) -> Vec<(RowKey, RowState)> fails { Error } {
+    let row = RowState {}
+    let _ = apply_primitive_op(mut row, 7, write(action))?
+    [(write(action).key, move row)]
+}
+
+test "an engine refuses a Yjs client id over 32 bits on every way in, and stores nothing" {
+    let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
+    let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
+    provide { ObjectStore.Memory(objects), WalStore.Memory(wal), BlockHost.None, CrdtHost.Yjs, NoCommands } {
+        let e = SyncbaseEngine.open(yjs_schema())?
+        e.crdts.register("yrs", 1)
+        e.register_command("write", 0)
+        e.create_overlay("draft", false)?
+        let bad = yjs_update(true)
+        let actions: Vec<Action> = [
+            .CrdtUpdate("doc", bad.clone()), .CrdtCheckpoint("doc", bad.clone(), 1),
+            .Batch([write(.CrdtUpdate("doc", yjs_update(false))), write(.CrdtUpdate("doc", bad.clone()))])
+            .Command("write", .Null)
+        ]
+        for a in actions {
+            let r1: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local("x", write(a))
+            assert r1.is_none()
+            let r2: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local_to_overlay("draft", "x", write(a))
+            assert r2.is_none()
+            let r3: Option<CommittedEvent> = try e.commit_authoritative(.Some("x"), write(a))
+            assert r3.is_none()
+            let r4: Option<Vec<AffectedRow>> = try e.apply_server_batch(ServerBatch { head_seq: 1, events: [CommittedEvent.new(1, .Some("x"), write(a))] })
+            assert r4.is_none()
+        }
+        for a in actions[..2] {
+            let r5: Option<Vec<AffectedRow>> = try e.hydrate_rows(yjs_row(a)?, .Some(7))
+            assert r5.is_none()
+        }
+        assert e.head_seq() == 0 && e.memtable_len() == 0 && e.pending_mutations().is_empty()
+        assert WalStore.read_events(0)?.is_empty()
+        // Other codecs are the business of the app, and good updates go in.
+        let _ = e.apply_local("a", write(.CrdtUpdate("own", bad.clone())))?
+        let _ = e.apply_server_batch(ServerBatch { head_seq: 1, events: [CommittedEvent.new(1, .Some("a"), write(.CrdtUpdate("doc", yjs_update(false))))] })?
+        assert e.head_seq() == 1 && e.memtable_len() == 1
+    }
+    let _ = std.hot.try_box_drop<MemoryObjects>(objects)
+    let _ = std.hot.try_box_drop<MemoryWal>(wal)
+}
+
+test "compaction keeps the updates of a field that holds a large client id from the Rust version" {
+    let registry = CrdtRegistry.new()
+    registry.register("yrs", 1)
+    let state = CrdtFieldState { updates: [Update { seq: 1, bytes: yjs_update(false) }, Update { seq: 2, bytes: yjs_update(true) }] }
+    let row = RowState { fields: [FieldEntry { name: "doc", seq: 2, crdt: state.clone() }] }
+    provide { CrdtHost.Yjs } { compact_crdt_fields(RowKey { model: "m", id: "1" }, mut row, yjs_schema(), registry)? }
+    assert row.fields[0].crdt.updates == state.updates && row.fields[0].crdt.checkpoint.is_empty() && row.fields[0].crdt.covered == 0
+}

@@ -15,8 +15,8 @@ pub fn OptimisticOverlay.drop_pending_where(mut ov: OptimisticOverlay, reject: |
 }
 
 priv fn stage_pending(mem: MemLayer, p: PendingMutation, head: u64, commands: CommandRegistry,
-    base: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost } fails { OverlayError } {
-    stage_one(p.op,head.saturating_add(p.local_seq),commands,{ key =>
+    accepts: |MutationOp| -> bool, base: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost } fails { OverlayError } {
+    stage_one(p.op,head.saturating_add(p.local_seq),commands,accepts,{ key =>
         let found = try mem.row(key)
         match move found {
             .Ok(row) => if row.is_some() { .Ok(move row) } else { base(key) }
@@ -30,7 +30,7 @@ priv fn commit_pending(mut mem: MemLayer, move staged: std.BTreeMap<RowKey,RowSt
 }
 
 pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event_id: str, move op: MutationOp,
-    head: u64, schema: SchemaDescriptor, commands: CommandRegistry,
+    head: u64, schema: SchemaDescriptor, commands: CommandRegistry, accepts: |MutationOp| -> bool,
     base: |RowKey| -> Result<Option<RowState>, Error>) -> (PendingMutation,Vec<RowKey>) needs { CommandHost } fails { Error } {
     let p = PendingMutation { local_seq: ov.next_local_seq, client_event_id, op }
     let keys: Vec<RowKey> = []
@@ -48,7 +48,7 @@ pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event
         ov.materialized.put(p.op.key,old,row,schema)?
         keys.push(p.op.key.clone())
     } else {
-        let staged = stage_pending(ov.materialized,p,head,commands,base) catch { _ => fail .Corrupt }
+        let staged = stage_pending(ov.materialized,p,head,commands,accepts,base) catch { _ => fail .Corrupt }
         keys = staged.keys_cloned()
         commit_pending(mut ov.materialized,move staged,schema)?
     }
@@ -65,7 +65,7 @@ priv fn replay_pending(items: Vec<PendingMutation>, settled: std.BTreeSet<str>, 
     let mem = MemLayer.new()
     for p in items {
         if settled.contains(p.client_event_id) { continue }
-        let result = try stage_pending(mem,p,head,commands,base)
+        let result = try stage_pending(mem,p,head,commands,{ _ => true },base)
         match move result {
             .Ok(staged) => commit_pending(mut mem,move staged,schema)?
             .Err(e) => if e == .Read { fail .Corrupt }

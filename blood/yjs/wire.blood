@@ -1,7 +1,11 @@
 namespace syncbase.yjs
 
 @derive(Copy)
-pub enum Error { Invalid, Limit }
+pub enum Error {
+    Invalid, Limit,
+    /// A client id over 32 bits, which Yjs never makes. yrs cuts it off when it merges.
+    Client,
+}
 
 @derive(Copy)
 pub struct Reader { data: [u8], priv pos: u64 = 0 }
@@ -22,6 +26,16 @@ pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
         if i == 4 && b > 15 { fail .Invalid }
         x |= (b & 127).to_u64() << (7 * i)
         if b < 128 { return x }
+    }
+    fail .Invalid
+}
+
+pub fn Reader.client(mut r: Reader) -> u64 fails { Error } {
+    let x: u64 = 0
+    for i in 0..10 {
+        let b = r.byte()?
+        if i < 5 { x |= (b & 127).to_u64() << (7 * i) } else if (b & 127) != 0 { x = std.u64.MAX }
+        if b < 128 { if x > 4_294_967_295 { fail .Client }; return x }
     }
     fail .Invalid
 }
@@ -111,7 +125,7 @@ priv fn units(s: [u8]) -> u64 {
 pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
 
 pub fn Id.present(id: Id) -> bool { id.client < 4_294_967_296 }
-pub fn Reader.id(mut r: Reader) -> Id fails { Error } { Id { client: r.num()?, clock: r.num()? } }
+pub fn Reader.id(mut r: Reader) -> Id fails { Error } { Id { client: r.client()?, clock: r.num()? } }
 @inline(always)
 pub fn Id.write(id: Id, mut w: std.bytes.Bytes) { put(mut w, id.client); put(mut w, id.clock) }
 

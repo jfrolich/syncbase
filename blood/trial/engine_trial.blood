@@ -21,7 +21,7 @@ priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.c
     match code {
         0 => {
             let op = syncbase.core.MutationOp.parse(syncbase.core.Json.parse(r.blob()?)?)?
-            let pair = ov.push_local(move id,move op,head,schema,commands,resolve)?
+            let pair = ov.push_local(move id,move op,head,schema,commands,{ _ => true },resolve)?
             return move pair.1
         }
         1 => {

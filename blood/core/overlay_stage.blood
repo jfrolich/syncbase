@@ -4,7 +4,7 @@ namespace syncbase.core
 // abort it. Keep the two failures separate even during command expansion.
 @derive(Copy, Eq)
 pub enum OverlayError { Read, Invalid }
-priv fn stage_one(op: MutationOp, seq: u64, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost } fails { OverlayError } {
+priv fn stage_one(op: MutationOp, seq: u64, commands: CommandRegistry, accepts: |MutationOp| -> bool, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost } fails { OverlayError } {
     let read_failed = false
     let expanded = commands.expand_with(op,seq,{ key =>
         let result = resolve(key)
@@ -13,6 +13,7 @@ priv fn stage_one(op: MutationOp, seq: u64, commands: CommandRegistry, resolve: 
     }) catch { _ => { if read_failed { fail .Read }; fail .Invalid } }
     let staged = std.BTreeMap.new<RowKey,RowState>()
     for prim in expanded {
+        if !accepts(prim) { fail .Invalid }
         let row = staged.remove(prim.key)
         if row.is_none() {
             let .Ok(base) = resolve(prim.key) else { fail .Read }

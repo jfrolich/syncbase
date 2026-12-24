@@ -481,7 +481,7 @@ priv fn YrsDocument.squash(mut d: YrsDocument) {
                     if n == 0 || n >= d.clients[v].slots.len() { continue }
                     let i = d.clients[v].slots[n] & 0xffff_ffff
                     if !d.absorb(d.clients[v].slots[n - 1] & 0xffff_ffff, i) { continue }
-                    let _ = try d.clients[v].slots.remove_copy(n)
+                    let .Ok(_) = try d.clients[v].slots.remove_copy(n) else { break }
                     gone.push(i)
                 }
             }
@@ -545,7 +545,7 @@ pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } 
     d.woken.truncate(0)
     d.joins.truncate(0)
     d.undo.truncate(0)
-    if result.is_err() { fail .Invalid }
+    if result is .Err(e) { fail e }
 }
 
 pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> {

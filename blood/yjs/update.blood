@@ -23,7 +23,7 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
 /// Reads the delete set at the end of an update. Yjs and yrs ignore bytes after it.
 pub fn Update.read_deletes(mut u: Update, mut r: Reader) fails { Error } {
     for _ in 0..r.num()? {
-        let client = r.num()?
+        let client = r.client()?
         let count = r.num()?
         if count > (r.data.len() - r.pos) / 2 { fail .Invalid }
         for _ in 0..count {
