@@ -680,7 +680,7 @@ The server must register the same command definitions (see [Server](#server-clou
 
 ## CRDT fields
 
-LWW is right for most fields and wrong for text that several writers edit at once. A `@crdtField` stores an opaque CRDT document; updates are binary deltas that merge commutatively and are never overwritten.
+LWW is right for most fields and wrong for text that several writers edit at once. A `@crdtField` stores an opaque CRDT document; updates are binary deltas that merge commutatively and are never overwritten. If a schema change turns a plain field into a `@crdtField`, the first CRDT write replaces the plain value, and updates older than that value stay replaced.
 
 ```ts
 import * as Y from "yjs";

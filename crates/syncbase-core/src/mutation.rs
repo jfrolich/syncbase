@@ -629,8 +629,13 @@ fn apply_primitive_into(
                     state.push_update(seq, update.clone());
                     *fseq = (*fseq).max(seq);
                 }
-                _ => {
+                // A newer scalar replaced this update already.
+                Some(scalar) if scalar.seq > seq => return Ok(()),
+                scalar => {
                     let mut state = CrdtFieldState::default();
+                    if let Some(scalar) = scalar {
+                        state.cover_scalar(scalar.seq, seq);
+                    }
                     state.push_update(seq, update.clone());
                     row.fields.insert(
                         field.clone(),
@@ -649,7 +654,7 @@ fn apply_primitive_into(
             covered_seq,
             ..
         } => {
-            let incoming = CrdtFieldState {
+            let mut incoming = CrdtFieldState {
                 checkpoint: checkpoint.clone(),
                 checkpoint_covered_seq: *covered_seq,
                 updates: Vec::new(),
@@ -662,7 +667,14 @@ fn apply_primitive_into(
                     state.merge_from(&incoming);
                     *fseq = (*fseq).max(seq);
                 }
-                _ => {
+                Some(scalar) if scalar.seq > seq => return Ok(()),
+                scalar => {
+                    // Written after the scalar, so it replaces it, whatever it
+                    // says it covers (a client's first checkpoint says 0).
+                    if let Some(scalar) = scalar {
+                        let covered = scalar.seq.min(seq.saturating_sub(1));
+                        incoming.checkpoint_covered_seq = covered.max(*covered_seq);
+                    }
                     row.fields.insert(
                         field.clone(),
                         FieldEntry {
