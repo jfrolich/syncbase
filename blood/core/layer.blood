@@ -139,8 +139,8 @@ priv fn add_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
 }
 
 priv fn KeyLists.add(mut l: KeyLists, key: str, slot: u32) {
-    let p = l.keys.seek(key)
-    if l.keys.is_at(p, key) { let _ = l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, key.clone(), DocSet.of(slot)) }
+    let (p, found) = l.keys.search(key)
+    if found { let _ = l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, key.clone(), DocSet.of(slot)) }
 }
 
 priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
