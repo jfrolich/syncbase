@@ -72,11 +72,28 @@ test "an engine refuses a Yjs client id over 32 bits on every way in, and stores
     let _ = std.hot.try_box_drop<MemoryWal>(wal)
 }
 
-test "compaction keeps the updates of a field that holds a large client id from the Rust version" {
-    let registry = CrdtRegistry.new()
-    registry.register("yrs", 1)
-    let state = CrdtFieldState { updates: [Update { seq: 1, bytes: yjs_update(false) }, Update { seq: 2, bytes: yjs_update(true) }] }
-    let row = RowState { fields: [FieldEntry { name: "doc", seq: 2, crdt: state.clone() }] }
-    provide { CrdtHost.Yjs } { compact_crdt_fields(RowKey { model: "m", id: "1" }, mut row, yjs_schema(), registry)? }
-    assert row.fields[0].crdt.updates == state.updates && row.fields[0].crdt.checkpoint.is_empty() && row.fields[0].crdt.covered == 0
+test "a store in which the Rust version put a large client id opens, compacts and keeps it" {
+    let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
+    let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
+    provide { ObjectStore.Memory(objects), WalStore.Memory(wal), BlockHost.None, NoCommands } {
+        // Without the Yjs layer the engine takes any update, as the Rust version does.
+        provide { CrdtHost.None } {
+            let e = SyncbaseEngine.open(yjs_schema())?
+            for seq in 1..=2 { let _ = e.commit_authoritative(.None, write(.CrdtUpdate("doc", yjs_update(seq == 2))))? }
+        }
+        provide { CrdtHost.Yjs } {
+            let e = SyncbaseEngine.open(yjs_schema())?
+            e.crdts.register("yrs", 1)
+            assert e.head_seq() == 2 && e.memtable_len() == 1
+            let _ = e.flush_l0()?
+            let _ = e.commit_authoritative(.None, write(.CrdtUpdate("doc", yjs_update(false))))?
+            let _ = e.flush_l0()?
+            let _ = e.compact_all(1)?
+            let reads = ReadCaches.new(0)
+            let .Some(row) = e.get_raw_confirmed("m", "1", mut reads)? else { assert false; return }
+            assert row.fields[0].crdt.updates.len() == 3 && row.fields[0].crdt.updates[1].bytes == yjs_update(true)
+        }
+    }
+    let _ = std.hot.try_box_drop<MemoryObjects>(objects)
+    let _ = std.hot.try_box_drop<MemoryWal>(wal)
 }

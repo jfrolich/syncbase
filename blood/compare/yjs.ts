@@ -380,6 +380,18 @@ const load = (...updates: Uint8Array[]) => { const d = new Y.Doc(); for (const u
  *  writes a "!". It can also take the place of a value in a map, so those are left out. */
 const letters = (v: string) => [...v.replace(/"[ak]\d":("!"|\d+|\[\]),?/g, "").replace(/"attr\w*":\{("[bi]":\{\},?)+\},|"insert":|[!{}[\]",:]/g, "")].sort().join("");
 
+/** What each deleted unit was put between: later edits find their place by it, so joining deleted
+ *  blocks must not lose it. And which units are collected, so have no place. */
+function anchors(u: Uint8Array) {
+  const out: unknown[] = [];
+  for (const s of Y.decodeUpdate(u).structs) {
+    if (s instanceof Y.GC) for (let k = 0; k < s.length; k++) out.push([s.id.client, s.id.clock + k]);
+    if (!(s instanceof Y.Item) || !(s.content instanceof Y.ContentDeleted)) continue;
+    for (let k = 0; k < s.length; k++) out.push([s.id.client, s.id.clock + k, k ? [s.id.client, s.id.clock + k - 1] : s.origin && [s.origin.client, s.origin.clock], s.rightOrigin && [s.rightOrigin.client, s.rightOrigin.clock]]);
+  }
+  return JSON.stringify(out);
+}
+
 /** Blood beside a JS document that gets the same updates. */
 class Judge {
   js = made(50, () => {});
@@ -408,6 +420,7 @@ class Judge {
       same(`${label}clocks`, vector(blood.call(h, Op.Vector)), clocks);
     }
     reads("full in JS", view(load(full)), view);
+    if (!damaged) same("neighbors", anchors(full), anchors(Y.encodeStateAsUpdate(js)));
     blood.close(again);
   }
   close() { blood.close(this.b); this.js.destroy(); }
@@ -639,7 +652,12 @@ const states: Record<string, () => void> = {
     const n = 600, d = made(1, d => d.getText("body").insert(0, "a😀bcd".repeat(n / 6))), t = d.getText("body"), base = Y.encodeStateAsUpdate(d);
     const odd = after(d, () => d.transact(() => { for (let i = n - 3; i >= 0; i -= 3) t.delete(i, 1); }));
     const j = new Judge(); for (const u of [base, odd]) j.apply(u); j.check();
-    j.edit([Op.Insert, "mid", 100]); j.edit([Op.Set, "x"]); j.check(); j.close();
+    j.edit([Op.Insert, "mid", 100]); j.check(); j.edit([Op.Set, "x"]); j.check(); j.close();
+    // Many cuts in a row of emoji, each inside a pair, then the rest of the text in one update.
+    const e = made(2, d => d.getText("body").insert(0, "😀".repeat(60))), gone: number[] = [];
+    for (let i = 1; i < 119; i += 3) gone.push(i, i % 2 ? 1 : 2);
+    const k = new Judge(); k.apply(Y.encodeStateAsUpdate(e)); k.apply(Uint8Array.from([0, 1, 2, gone.length / 2, ...gone])); k.check();
+    k.edit([Op.Insert, "x", 40]); k.apply(Uint8Array.of(0,1,2,1,0,120)); k.check(); k.close();
   },
 };
 const failures: string[] = [];

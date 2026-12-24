@@ -139,7 +139,7 @@ pub fn YrsDocument.xml_resolve_relative_position_json(d: YrsDocument, field: str
     if pos.get("item") is .Some(item) && !item.is_null() {
         let id = parse_id(item)?
         let i = d.lookup(id)
-        if i == 0 { return .None }
+        if i == 0 || d.items[i].seq == 0 { return .None }
         let s = d.branches[d.items[i].seq]
         if s.parent.present() { node = d.lookup(s.parent); if node == 0 { return .None } }
         else if s.name != field { return .None }

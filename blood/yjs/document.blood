@@ -25,7 +25,10 @@ priv struct Queued { key: WaitKey, before: Option<Block> }
 pub struct YrsDocument {
     priv client: u64
     priv items: Vec<Item> = []
+    // The first one is no sequence: it stands for the place of collected blocks, which have none.
     priv branches: Vec<Sequence> = []
+    priv made: Vec<u64> = []
+    priv unused: Vec<u64> = []
     priv names: std.BTreeMap<BranchKey, u64> = std.BTreeMap.new<BranchKey, u64>()
     priv clients: Vec<Client> = []
     priv by_id: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
@@ -50,7 +53,6 @@ priv fn YrsDocument.save(mut d: YrsDocument, i: u64) {
 pub fn YrsDocument.new(client: u32) -> YrsDocument {
     let d = YrsDocument { client: client.to_u64() }
     d.items.push(Item { block: Block { id: Id {}, kind: 0 }, seq: 0, prev: 0, next: 0 })
-    // Collected blocks that never had a place in the document are in a sequence without a name.
     d.branches.push(Sequence { name: "", parent: Id {}, keyed: false, key: "" })
     d
 }
@@ -104,6 +106,7 @@ priv fn YrsDocument.place(mut d: YrsDocument, seq: u64, prev: u64, move b: Block
     let i = d.items.len()
     if i > 0xffff_ffff { fail .Limit }
     if b.kind <= 1 { d.deleted = true }
+    if seq == 0 { d.items.push(Item { block: move b, seq, prev: 0, next: 0 }); return i }
     let next = if prev == 0 { d.branches[seq].first } else { d.items[prev].next }
     d.items.push(Item { block: move b, seq, prev, next })
     if prev == 0 { d.branches[seq].first = i } else { d.items[prev].next = i }
@@ -191,6 +194,7 @@ priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 fails { Error 
     let key = BranchKey { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone() }
     if d.names.get_cloned(key) is .Some(i) { return i }
     let seq = d.branches.len()
+    if d.unused.len() != 0 { seq = d.unused[d.unused.len() - 1] }
     let sibling: u64 = 0
     if b.parent.present() {
         let owner = d.lookup(b.parent)
@@ -199,7 +203,10 @@ priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 fails { Error 
         d.items[owner].child = seq + 1
     }
     d.names.insert(move key, seq)
-    d.branches.push(Sequence { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone(), sibling })
+    let made = Sequence { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone(), sibling }
+    if seq == d.branches.len() { d.branches.push(move made) }
+    else { d.branches[seq] = move made; d.unused.truncate(d.unused.len() - 1) }
+    d.made.push(seq)
     seq
 }
 
@@ -368,6 +375,7 @@ priv const BULK: u64 = 16
 // No fallible operations after this point. Visit only new map entries, their
 // predecessors and descendants of removed types, never unrelated branches.
 priv fn YrsDocument.collect(mut d: YrsDocument) {
+    let gone: Vec<u64> = []
     let p: u64 = 0
     while p < d.dirty.len() {
         let i = d.dirty[p]
@@ -377,7 +385,6 @@ priv fn YrsDocument.collect(mut d: YrsDocument) {
         let n = visible(d.items[i].block)
         if owner != 0 && d.items[owner].block.kind <= 1 {
             d.deleted = true
-            d.branches[seq].units -= n
             let id = d.items[i].block.id
             let size = d.items[i].block.size
             d.items[i].block = Block { id, size, kind: 0 }
@@ -396,22 +403,40 @@ priv fn YrsDocument.collect(mut d: YrsDocument) {
         let child = d.items[i].child
         d.items[i].child = 0
         while child != 0 {
-            let j = d.branches[child - 1].first
+            let seq = child - 1
+            let j = d.branches[seq].first
             while j != 0 { d.dirty.push(j); j = d.items[j].next }
-            child = d.branches[child - 1].sibling
+            child = d.branches[seq].sibling
+            gone.push(seq)
         }
     }
     d.dirty.truncate(0)
+    // What was in a deleted type is collected by now, so its sequences can go.
+    for seq in gone {
+        let i = d.branches[seq].first
+        while i != 0 {
+            let next = d.items[i].next
+            d.items[i].seq = 0
+            d.items[i].prev = 0
+            d.items[i].next = 0
+            i = next
+        }
+        let s = std.mem.replace(mut d.branches[seq], Sequence { name: "", parent: Id {}, keyed: false, key: "" })
+        let _ = d.names.remove(BranchKey { parent: s.parent, name: s.name.clone(), keyed: s.keyed, key: s.key.clone() })
+        d.unused.push(seq)
+    }
 }
 
 // Reverse links in append order: later insertions are already gone, so both
 // neighbors are precisely the ones present at the original link operation.
-priv fn YrsDocument.rollback(mut d: YrsDocument, branches: u64, clients: u64) {
-    while d.branches.len() > branches {
-        let .Ok(s) = try d.branches.pop() else { break }
+priv fn YrsDocument.rollback(mut d: YrsDocument, clients: u64) {
+    d.made.reverse()
+    for seq in d.made {
+        let s = std.mem.replace(mut d.branches[seq], Sequence { name: "", parent: Id {}, keyed: false, key: "" })
         let owner = d.lookup(s.parent)
         if owner != 0 { d.items[owner].child = s.sibling }
         let _ = d.names.remove(BranchKey { parent: s.parent, name: s.name.clone(), keyed: s.keyed, key: s.key.clone() })
+        d.unused.push(seq)
     }
     while d.items.len() > d.base {
         let i = d.items.len() - 1
@@ -421,7 +446,7 @@ priv fn YrsDocument.rollback(mut d: YrsDocument, branches: u64, clients: u64) {
         let .Ok(_) = try d.clients[v].slots.remove_copy(at) else { break }
         let .Ok(item) = try d.items.pop() else { break }
         if item.prev != 0 { d.items[item.prev].next = item.next }
-        else if item.seq < branches { d.branches[item.seq].first = item.next }
+        else { d.branches[item.seq].first = item.next }
         if item.next != 0 { d.items[item.next].prev = item.prev }
     }
     while d.clients.len() > clients {
@@ -509,7 +534,6 @@ pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } 
     let deletes = d.pending.deletes.clone()
     let deleted = d.deleted
     d.base = d.items.len()
-    let branches = d.branches.len()
     let clients = d.clients.len()
     let result = try d.drain(data)
     if result.is_err() {
@@ -518,7 +542,7 @@ pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } 
             if q.before is .Some(b) { d.waiting.insert(q.key, b.clone()) } else { let _ = d.waiting.remove(q.key) }
         }
         for i in d.joins { d.items[i].join = false }
-        d.rollback(branches, clients)
+        d.rollback(clients)
         for saved in d.undo { d.items[saved.slot].saved = false }
         d.deleted = deleted
         d.pending = Update { deletes: move deletes }
@@ -545,6 +569,7 @@ pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } 
     d.woken.truncate(0)
     d.joins.truncate(0)
     d.undo.truncate(0)
+    d.made.truncate(0)
     if result is .Err(e) { fail e }
 }
 

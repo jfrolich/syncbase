@@ -99,9 +99,22 @@ differs is a bug.
 
 **Yjs documents**
 
-- `encode_diff` refuses a state vector with extra bytes at its end. Rust ignores them.
-- `xml_text_insert` past the end of the text also passes the closing marks, so formatting can
-  differ there.
+Where Yjs and `yrs` differ about what an update does, Blood follows Yjs. Calls that edit a document
+follow `yrs`.
+
+- A deletion that arrives before its text waits for it. `yrs` loses it, or part of it. `yrs` also
+  skips a deletion that starts in text it has already collected.
+- An edit inside an emoji that another peer made turns each half into U+FFFD, as in Yjs. `yrs`
+  loses text or stops. An edit made here goes to the next whole character.
+- An update that names a parent that is not a type does not fail: its text is dropped, as in Yjs.
+- `Y.XmlHook` can be read. `yrs` reads what comes after it wrong.
+- A new node at the start of a fragment goes to the start, as in Yjs. `yrs` can put it second.
+- A client id over 32 bits is refused; Yjs never makes one. `yrs` cuts it off when it merges. The
+  server rejects such a mutation, and the engine refuses it in a local mutation, a batch of the
+  server and hydrated rows, before it stores anything. The browser module does not look, because it
+  never merges Yjs updates. A store written by Rust that holds such an update opens, and compaction
+  leaves the updates of that field as they are.
+- JSON objects in marks and attributes have sorted keys. The order in `yrs` is random.
 
 **Swift and Kotlin**
 
