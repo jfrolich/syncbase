@@ -13,7 +13,8 @@ priv enum Ingest {
 priv struct Engine {
     e: syncbase.core.SyncbaseEngine
     live: syncbase.core.LiveTable = syncbase.core.LiveTable.new()
-    /// What reads keep. The engine has caches of its own for its writes.
+    /// The caches of `e`, which has them itself only while it changes: a read borrows both.
+    /// Every call that changes `e` needs them (`lend`), or blocks of deleted files stay here.
     caches: syncbase.core.ReadCaches
     /// The JS `Map` with its objects.
     store: u32
@@ -25,16 +26,11 @@ priv struct Engine {
     rejects: syncbase.core.SortedMap<str, str> = syncbase.core.SortedMap.new<str, str>()
 }
 
-/// Of the engine's own caches: writes look up few rows, and reads keep theirs apart.
-priv const WRITE_CACHE_BYTES: u64 = 4_194_304
-
 priv fn new_engine(move schema: syncbase.core.SchemaDescriptor, store: u32, saved: u64) -> Engine
     needs { Js } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     provide { JsObjects(store), JsCommands, NoLog(saved), syncbase.core.BlockHost.None } {
         let e = syncbase.core.SyncbaseEngine.open(move schema)?
-        let caches = syncbase.core.ReadCaches.new(WRITE_CACHE_BYTES)
-        // Reads get the footers that opening read.
-        std.mem.swap(mut caches, mut e.caches)
+        let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(0))
         Engine { e, caches, store }
     }
 }
@@ -209,14 +205,7 @@ priv fn step_job(mut s: Engine, budget_ms: f64) -> str
     fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     let phase = s.e.job_phase() ?? ""
     let budget = syncbase.core.StepBudget.timed(deadline(budget_ms))
-    // A job leaves what it wrote in the caches it works with: those of the reads.
-    let own = s.live.tabs.is_empty()
-    if own { std.mem.swap(mut s.caches, mut s.e.caches) }
-    let step = s.live.step_job(mut s.e, mut budget, mut s.caches) catch { err => {
-        if own { std.mem.swap(mut s.caches, mut s.e.caches) }
-        fail err
-    } }
-    if own { std.mem.swap(mut s.caches, mut s.e.caches) }
+    let step = s.live.step_job(mut s.e, mut budget, mut s.caches)?
     match move step {
         .Idle => "{\"state\":\"idle\"}"
         .Running(k) => "{\"kind\":\"${k.name()}\",\"phase\":\"$phase\",\"state\":\"running\"}"
@@ -274,6 +263,63 @@ priv fn ingest_step(mut s: Engine, budget_ms: f64, most: u64)
     put_none()
 }
 
+/// Give the engine its caches, or take them back.
+priv fn lend(mut s: Engine) { std.mem.swap(mut s.caches, mut s.e.caches) }
+
+priv fn hydrate_frame(mut s: Engine, frame: [u8], head: Option<u64>) -> Vec<syncbase.core.AffectedRow>
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    lend(mut s)
+    defer lend(mut s)
+    s.e.hydrate_rows_frame(frame, head)?
+}
+
+/// Calls that change the engine without its live queries.
+priv fn changing_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
+    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    lend(mut s)
+    defer lend(mut s)
+    match op {
+        117 => {
+            let fields: Vec<(str, str)> = []
+            for pair in json_arg(arg(mut r)?)?.array() catch { _ => fail bad_json("") } {
+                let x = pair.strings() catch { _ => fail bad_json("") }
+                if x.len() != 2 { fail bad_json("") }
+                fields.push((x[0].clone(), x[1].clone()))
+            }
+            let scope = arg_text(mut r)?
+            let rows = s.e.replace_scope_confirmed(fields, scope, arg(mut r)?)?
+            put_text_bytes(affected_json(rows))
+        }
+        118 => {
+            let id = arg_opt_text(mut r)?
+            let change = op_arg(arg(mut r)?)?
+            check_command(s.e, change)?
+            put_text(s.e.commit_authoritative(id, change)?.to_json())
+        }
+        119 => if s.e.flush_l0()? is .Some(m) { put_json(m) } else { put_none() }
+        120 => s.e.checkpoint_memtable()?
+        128 => put_flag(s.e.reclaim_step(r.word()?.to_u64())?)
+        130 => {
+            let id = arg_text(mut r)?
+            let level = r.byte()?
+            let data = arg(mut r)?
+            if data.len() < 32 || std.bytes.cmp(data[data.len() - 8..], "SBSEG001") != .Equal { fail Refused { text: "corrupt segment: invalid trailer magic" } }
+            let meta = s.e.import_segment(data, id, level)?
+            put_json(meta)
+        }
+        131 => if s.e.compact_all(r.long()?)? is .Some(m) { put_json(m) } else { put_none() }
+        _ => {
+            let groups = strings_arg(arg(mut r)?)?
+            groups.sort()
+            groups.dedup()
+            let rows = s.e.purge_unauthorized_rows(groups)?
+            put_text_bytes(affected_json(rows))
+        }
+    }
+}
+
 /// Calls that write, and those that read the engine's own state. The numbers are those of
 /// `binding.js`.
 priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
@@ -320,35 +366,18 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         116 => {
             let head = arg_opt_u64(mut r)?
             let frame = arg(mut r)?
-            let rows = if s.live.is_empty() { s.e.hydrate_rows_frame(frame, head)? } else { s.live.hydrate_rows(mut s.e, syncbase.core.decode_rows(frame)?, head, mut s.caches)? }
+            let rows = if s.live.is_empty() { hydrate_frame(mut s, frame, head)? } else { s.live.hydrate_rows(mut s.e, syncbase.core.decode_rows(frame)?, head, mut s.caches)? }
             put_text_bytes(affected_json(rows))
         }
-        117 => {
-            let fields: Vec<(str, str)> = []
-            for pair in json_arg(arg(mut r)?)?.array() catch { _ => fail bad_json("") } {
-                let x = pair.strings() catch { _ => fail bad_json("") }
-                if x.len() != 2 { fail bad_json("") }
-                fields.push((x[0].clone(), x[1].clone()))
-            }
-            let scope = arg_text(mut r)?
-            let rows = s.e.replace_scope_confirmed(fields, scope, arg(mut r)?)?
+        117 | 130 | 132 => {
+            changing_op(mut s, op, mut r)?
             s.live.observe_unpredicted(s.e, mut s.caches)
-            put_text_bytes(affected_json(rows))
         }
-        118 => {
-            let id = arg_opt_text(mut r)?
-            let change = op_arg(arg(mut r)?)?
-            check_command(s.e, change)?
-            put_text(s.e.commit_authoritative(id, change)?.to_json())
-        }
-        119 => {
+        119 | 120 | 131 => {
             s.live.finish_job(mut s.e, mut s.caches)?
-            if s.e.flush_l0()? is .Some(m) { put_json(m) } else { put_none() }
+            changing_op(mut s, op, mut r)?
         }
-        120 => {
-            s.live.finish_job(mut s.e, mut s.caches)?
-            s.e.checkpoint_memtable()?
-        }
+        118 | 128 => changing_op(mut s, op, mut r)?
         121 => put_flag(start_job(mut s, mut r)?)
         122 => put_text(step_job(mut s, arg_f64(mut r)?)?)
         123 => put_text_bytes(affected_json(std.mem.take(mut s.job_affected)))
@@ -356,29 +385,7 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         125 => if s.e.job_kind() is .Some(k) { put_text(k.name()) } else { put_none() }
         126 => if s.e.due_job() is .Some(k) { put_text(job_name(k)) } else { put_none() }
         127 => s.e.set_defer_jobs(r.flag()?)
-        128 => put_flag(s.e.reclaim_step(r.word()?.to_u64())?)
         129 => put_count(s.e.memtable_len())
-        130 => {
-            let id = arg_text(mut r)?
-            let level = r.byte()?
-            let data = arg(mut r)?
-            if data.len() < 32 || std.bytes.cmp(data[data.len() - 8..], "SBSEG001") != .Equal { fail Refused { text: "corrupt segment: invalid trailer magic" } }
-            let meta = s.e.import_segment(data, id, level)?
-            s.live.observe_unpredicted(s.e, mut s.caches)
-            put_json(meta)
-        }
-        131 => {
-            s.live.finish_job(mut s.e, mut s.caches)?
-            if s.e.compact_all(r.long()?)? is .Some(m) { put_json(m) } else { put_none() }
-        }
-        132 => {
-            let groups = strings_arg(arg(mut r)?)?
-            groups.sort()
-            groups.dedup()
-            let rows = s.e.purge_unauthorized_rows(groups)?
-            s.live.observe_unpredicted(s.e, mut s.caches)
-            put_text_bytes(affected_json(rows))
-        }
         133 => {
             let keys = keys_arg(arg(mut r)?)?
             put_text_bytes(affected_json(s.live.evict_rows(mut s.e, keys, mut s.caches)?))
