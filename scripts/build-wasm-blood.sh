@@ -15,8 +15,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BLOOD_VERSION="0.0.19"
 BINARYEN_VERSION="123"
-# Those of build-wasm.sh, and SIMD, which Blood's library uses.
-WASM_OPT_FLAGS=(-O3 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
+# The features of build-wasm.sh, and SIMD, which Blood's library uses. `-Oz` is 2% smaller than
+# `-O3`, and `bench:engine` shows no difference in speed.
+WASM_OPT_FLAGS=(-Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
 PKG_DIR="$ROOT_DIR/packages/wasm-blood/pkg"
 NAME="syncbase_wasm_bg.wasm"
 
