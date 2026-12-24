@@ -568,6 +568,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// job runs already, or (anything but a flush) while a frozen memtable
     /// waits for its flush.
     pub fn start_job(&mut self, req: JobRequest) -> Result<bool> {
+        self.finish_replay()?;
         if let Some(j) = &self.job {
             return Err(Error::Validation(format!(
                 "a {} job is running: one job at a time",
@@ -690,6 +691,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Run the running job, and the flush of a frozen memtable, to
     /// completion (before an operation that changes what jobs read).
     pub fn finish_jobs(&mut self) -> Result<()> {
+        self.finish_replay()?;
         while self.job.is_some() {
             self.step_job(&mut StepBudget::unlimited())?;
         }

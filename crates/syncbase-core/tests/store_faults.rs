@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use syncbase_core::{
-    CommittedEvent, Error, JobRequest, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
-    ObjectStore, Result, RowKey, SchemaDescriptor, ServerBatch, SyncbaseEngine, Value, WalStore,
+    CommandHandler, CommittedEvent, Error, JobRequest, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
+    ObjectStore, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncbaseEngine, Value, WalStore,
 };
 
 /// A WAL whose next append or manifest save fails, before or after the write.
@@ -231,4 +231,99 @@ fn a_reset_accepts_writes_again() {
     e.reset_confirmed_state().unwrap();
     assert_eq!(e.commit_authoritative(None, put("b", "two")).unwrap().seq, 1);
     assert_eq!(title(&disk.open(), "a"), None);
+}
+
+/// `Issue.shout`: the title in capitals, and a row `log` that names it.
+struct Shout;
+
+impl CommandHandler for Shout {
+    fn execute(&self, model: &str, id: &str, row: Option<&RowState>, _: &Value) -> Result<Vec<MutationOp>> {
+        let Some(Value::String(t)) = row.and_then(|r| r.scalar_field("title")) else {
+            return Err(Error::Validation("no title".into()));
+        };
+        let fields = |v: String| [("title".to_string(), Value::String(v))].into();
+        Ok(vec![
+            MutationOp::Patch { model: model.into(), id: id.into(), fields: fields(t.to_uppercase()), sync_groups: None },
+            MutationOp::Put { model: model.into(), id: "log".into(), fields: fields(id.into()), sync_groups: Vec::new() },
+        ])
+    }
+}
+
+fn shout(id: &str) -> MutationOp {
+    MutationOp::Command {
+        name: "Issue.shout".into(),
+        model: "Issue".into(),
+        id: id.into(),
+        payload: Value::Null,
+        sync_groups: None,
+    }
+}
+
+/// A store with a command in its log could not be opened again: the replay
+/// ran before anyone could register the command.
+#[test]
+fn a_store_opens_without_the_commands_that_wrote_it() {
+    let disk = Disk::default();
+    let mut e = disk.open();
+    e.register_command("Issue.shout", Shout);
+    e.commit_authoritative(None, put("a", "one")).unwrap();
+    let ev = e.commit_authoritative(Some("c1".into()), shout("a")).unwrap();
+    assert_eq!(ev.op, shout("a"), "the caller gets the command");
+    let mut ev = CommittedEvent::new(3, Some("c2".into()), MutationOp::Batch {
+        model: "Issue".into(),
+        id: "a".into(),
+        ops: vec![put("b", "two"), shout("b")],
+        sync_groups: Some(vec!["g:1".into()]),
+    });
+    ev.sync_groups = Some(vec!["g:2".into()]);
+    ev.coalesced_client_event_ids = Some(vec!["c3".into()]);
+    ev.partition_id = Some("p".into());
+    e.apply_server_batch(&ServerBatch { events: vec![ev], rejected: Vec::new(), head_seq: 3 }).unwrap();
+    let rows = e.export_confirmed_rows(true).unwrap();
+    drop(e);
+    let mut e = disk.open();
+    assert_eq!(e.export_confirmed_rows(true).unwrap(), rows);
+    let logged = disk.wal.read_from(2).unwrap();
+    assert_eq!(logged[0].confirmed_client_ids().collect::<Vec<_>>(), ["c2", "c3"]);
+    e.commit_authoritative(None, put("c", "three")).unwrap();
+}
+
+/// Logs written before that hold the command itself. Such a store opens, and
+/// has every row once the command is registered; a write without it fails.
+#[test]
+fn a_store_with_a_command_in_its_log_opens_and_waits_for_the_handler() {
+    let disk = Disk::default();
+    let mut e = disk.open();
+    e.commit_authoritative(None, put("a", "one")).unwrap();
+    drop(e);
+    let events = [
+        CommittedEvent::new(2, None, shout("a")),
+        CommittedEvent::new(3, None, put("b", "two")),
+    ];
+    disk.wal.append(&events).unwrap();
+    let mut manifest = disk.wal.load_manifest().unwrap();
+    manifest.head_seq = 3;
+    disk.wal.save_manifest(&manifest).unwrap();
+
+    let mut e = disk.open();
+    assert_eq!((e.head_seq(), title(&e, "a"), title(&e, "b")), (3, Some(Value::String("one".into())), None));
+    let missing = |r: Result<()>| assert!(matches!(&r, Err(Error::UnknownCommand(n)) if n == "Issue.shout"), "{r:?}");
+    missing(e.finish_replay());
+    missing(e.commit_authoritative(None, put("c", "x")).map(drop));
+    missing(e.apply_local("l", put("c", "x")).map(drop));
+    missing(e.hydrate_rows(&[], None).map(drop));
+    missing(e.flush_l0().map(drop));
+    missing(e.start_job(JobRequest::Checkpoint).map(drop));
+    missing(e.evict_rows(&[RowKey::new("Issue", "a")]).map(drop));
+    e.register_command("Issue.other", Shout);
+    assert_eq!(title(&e, "b"), None);
+    e.register_command("Issue.shout", Shout);
+    assert_eq!(title(&e, "a"), Some(Value::String("ONE".into())));
+    assert_eq!(title(&e, "b"), Some(Value::String("two".into())));
+    assert_eq!(e.commit_authoritative(None, put("c", "x")).unwrap().seq, 4);
+
+    // Without the handler a reset still gives a usable store.
+    let mut e = disk.open();
+    e.reset_confirmed_state().unwrap();
+    e.commit_authoritative(None, put("c", "x")).unwrap();
 }

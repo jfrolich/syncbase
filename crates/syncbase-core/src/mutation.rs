@@ -377,6 +377,10 @@ impl CommandRegistry {
         self.handlers.insert(name.into(), Box::new(handler));
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.handlers.contains_key(name)
+    }
+
     pub fn execute(
         &self,
         name: &str,
