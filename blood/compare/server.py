@@ -199,7 +199,7 @@ async def bench_http(port):
 def presence(port):
     def open_ws(s, user):
         s.sendall(f"GET /sync/ws?user={user}&clientId=c{user}&groups=g HTTP/1.1\r\nHost: x\r\n"
-                  "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
+                  "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
         f = s.makefile("rb")
         assert b"101" in f.readline()
         while f.readline().strip():
@@ -261,7 +261,7 @@ def network(root, bench):
                     (b"GET /health", b""), (b"GET /bad", b""), (b"OPTIONS /sync/query", b""),
                     (b"GET /sync/delta", b""), (b"GET /sync/delta?user=a&schemaVersion=0", b""),
                     (b"GET /sync/ws?user=u", b""),
-                    (b"GET /sync/ws?user=u", b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")]]
+                    (b"GET /sync/ws?user=u", b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")]]
                 replies.extend(exchange(port, request) for request in posts)
                 slow.sendall(b" x\r\n\r\n")
                 assert b"200 OK" in slow.recv(1024)

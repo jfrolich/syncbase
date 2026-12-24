@@ -114,6 +114,8 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - A WebSocket client that does not read is told of a gap once 1 MB waits for it. Rust tells it once
   it is 1,024 groups of commits behind.
 - `limit` and `offset` of 2^32 and more are taken. Rust answers 400.
-- The texts of errors have no details, such as `storage error` for a 500.
+- The texts of errors have no details. Rust also hides those of a 500 from clients, but writes them
+  to standard error.
+- A WebSocket handshake of any version is accepted. Rust answers 426 unless it is version 13.
 - `--host` takes an IPv4 address only.
 - `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
