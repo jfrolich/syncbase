@@ -1,0 +1,38 @@
+namespace syncbase.server
+
+/// Take work until there is none, and add up what was in it.
+priv fn take_all(c: Calls, me: u64) -> (u64,u64) {
+    let (n,sum): (u64,u64) = (0,0)
+    while c.take(me) is .Some(w) {
+        if w is .Join(i,_) { n += 1; sum += i }
+        w.drop()
+    }
+    (n,sum)
+}
+priv fn give(c: Calls, from: u64, pause: bool) needs { std.sys.Clock } {
+    for i in from..from+2000 { c.send(.Join(i,"")); if pause && i % 100 == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 100000 }) } }
+}
+test "each request goes to one thread, and the threads end when all is done" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for pause in [false,true] {
+            let c = Calls.new(3)
+            let (n,sum) = scope {
+                let t = [0u64,0u64]
+                let x = fork { take_all(c,0) }
+                let y = fork { take_all(c,1) }
+                let z = fork { take_all(c,2) }
+                let a = fork { give(c,0,pause) }
+                let b = fork { give(c,2000,pause) }
+                a.join_ok(); b.join_ok()
+                c.close()
+                for r in [x.join_ok(),y.join_ok(),z.join_ok()] { t[0] += r.0; t[1] += r.1 }
+                (t[0],t[1])
+            }
+            assert n == 4000 && sum == 3999*2000
+            // What comes later is let go of, and nobody waits.
+            c.send(.Join(1,""))
+            assert take_all(c,0).0 == 0
+            c.drop()
+        }
+    }
+}

@@ -118,20 +118,33 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
     }
 }
 
-/// The answer to a point read if nothing makes it wait, neither a lock nor the disk: `None` leaves
-/// the request, or what is wrong with it, to the request threads.
+/// The answer to a point read, or to a client that catches up and missed nothing, if nothing makes
+/// it wait, neither a lock nor the disk: `None` leaves the request, or what is wrong with it, to
+/// the request threads.
 fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
-    if req.body_bytes().len() > 2 || std.text.from_utf8_lossy(req.path()) != "/sync/partial" { return .None }
-    let query = query_pairs(req.query())
-    let (model,id) = (first(query,"model")?,first(query,"value")?)
-    let index = first(query,"index")?
-    if (index != "id" && index != "_id") || first(query,"limit").is_some() || first(query,"cursor").is_some() || rt.opts.schema.get_model(model) is .None { return .None }
-    if req.body_bytes().len() > 0 && std.text.from_utf8_lossy(req.body_bytes()) != "{}" { return .None }
+    if req.body_bytes().len() > 0 && std.bytes.cmp(req.body_bytes(),"{}") != .Equal { return .None }
+    let path = std.text.from_utf8_lossy(req.path())
+    if path == "/sync/partial" {
+        let query = query_pairs(req.query())
+        let (model,id) = (first(query,"model")?,first(query,"value")?)
+        let index = first(query,"index")?
+        if (index != "id" && index != "_id") || first(query,"limit").is_some() || first(query,"cursor").is_some() || rt.opts.schema.get_model(model) is .None { return .None }
+        return answer_here(rt,req,query,{ s,user,binary => s.point_here(model,id,user.sync_groups,rt.opts.schema_version,binary) })
+    }
+    if path == "/sync/delta" {
+        let query = query_pairs(req.query())
+        let after = (try std.num.parse_f64(first(query,"lastSeq")?)).ok()?
+        if !after.is_finite() || after < 0.0 { return .None }
+        return answer_here(rt,req,query,{ s,_,binary => s.nothing_after(count_of(after),binary) })
+    }
+    .None
+}
+priv fn answer_here(rt: Runtime, req: http.Request, query: Vec<(str,str)>, f: |Space,User,bool| -> Option<Out>) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
     let user = who(rt.opts,req)?
     if outdated(rt.opts,req,query).is_some() { return .None }
     let space = rt.spaces.find(user.workspace_id)?
     let binary = wants_binary(req)
-    let o = space.with { s => s.point_here(model,id,user.sync_groups,rt.opts.schema_version,binary) }
+    let o = space.with { s => f(s,user,binary) }
     let_go(move space)
     .Some(send_answer(Answer.of(o?),binary))
 }

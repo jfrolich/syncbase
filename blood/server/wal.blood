@@ -130,7 +130,7 @@ priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>
         let payload = data[at+8..at+8+len]
         if std.hash.crc32(payload) != std.bytes.load_u32_le(data,at+4) { break }
         let events = decode_payload(payload) catch { _ => fail .Storage }
-        for entry in events { if entry.event.seq > after { out.push(entry.clone()) } }
+        for entry in move events { if entry.event.seq > after { out.push(move entry) } }
         at += len+8
     }
     for b in data[at..] {

@@ -30,21 +30,54 @@ linear enum Work {
 }
 /// Requests on their way to the request threads and back to the reactor.
 struct Calls {
+    /// Work for which no thread was free. A channel wakes every thread that waits for it, so none
+    /// waits for this one: each has a desk of its own.
     work: std.sync.Channel<Work> = std.sync.Channel.new<Work>(0)
+    /// The threads with nothing to do, the last to finish at the end: it is the quickest to begin.
+    idle: std.sync.Mutex<Idle> = std.sync.Mutex.new(Idle {})
+    desks: Vec<std.sync.Channel<Work>>
     /// Requests that a reactor waits for, while one runs, and which reactor that is.
     done: std.sync.Mutex<(u64,Option<http.OffloadQueue<http.Outcome>>)>
 }
-fn Calls.new() -> Calls { Calls { done: std.sync.Mutex.new<(u64,Option<http.OffloadQueue<http.Outcome>>)>((0u64,.None)) } }
-fn Calls.close(move c: Calls) {
-    match c { Calls { work, done } => {
+struct Idle { free: Vec<u64> = [], closed: bool = false }
+fn Calls.new(threads: u64) -> Calls {
+    let desks: Vec<std.sync.Channel<Work>> = Vec.new_linear<std.sync.Channel<Work>>()
+    for _ in 0..threads { desks.push_linear(std.sync.Channel.new<Work>(0)) }
+    Calls { desks, done: std.sync.Mutex.new<(u64,Option<http.OffloadQueue<http.Outcome>>)>((0u64,.None)) }
+}
+fn Calls.drop(move c: Calls) {
+    match c { Calls { work, desks, idle, done } => {
         for w in move work.into_vec() { w.drop() }
+        for d in move desks { for w in move d.into_vec() { w.drop() } }
+        let _ = idle.into_inner()
         let pair = done.into_inner()
         if move pair.1 is .Some(q) { q.release() }
     } }
 }
-priv fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Commit(job,_,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
+/// No more work comes. The threads end when they have done what there is.
+fn Calls.close(c: Calls) {
+    let free = c.idle.with { mut i => i.closed = true; std.mem.take(mut i.free) }
+    c.work.close()
+    for i in free { c.desks[i].close() }
+}
+/// The next work for thread `me`, or `None` once there will be no more.
+fn Calls.take(c: Calls, me: u64) -> Option<Work> {
+    // With the lock, so that `send` either sees this thread or is seen by it.
+    let now: Result<Work,bool> = c.idle.with { mut i =>
+        match c.work.try_recv() {
+            .Ok(w) => .Ok(move w)
+            .Err(_) => { if !i.closed { i.free.push(me) }; .Err(!i.closed) }
+        }
+    }
+    match move now { .Ok(w) => .Some(move w), .Err(wait) => if wait { next(c.desks[me]) } else { .None } }
+}
+fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Commit(job,_,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
 fn Calls.send(c: Calls, move w: Work) {
-    match c.work.send(move w) {
+    // A thread leaves the list here and nowhere else, so its desk is empty.
+    c.idle.with { mut i => if i.free.try_pop() is .Some(n) { hand_over(c.desks[n],move w) } else { hand_over(c.work,move w) } }
+}
+priv fn hand_over(to: std.sync.Channel<Work>, move w: Work) {
+    match to.send(move w) {
         .Ok(_) => {}
         .Err(e) => match e { .Full { item } | .Closed { item } => item.drop() }
     }
@@ -158,9 +191,9 @@ priv fn on_words(rt: Runtime, peer: u64, user: User, move words: Words, binary: 
         }
     }
 }
-fn worker(rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
+fn worker(rt: Runtime, me: u64) needs { std.sys.Fs, std.sys.Clock } {
     loop {
-        match next(rt.calls.work) {
+        match rt.calls.take(me) {
             .None => { return }
             .Some(w) => match w {
                 .Http(job,req) => answer_http(rt,move job,req,false)

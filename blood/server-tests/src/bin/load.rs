@@ -41,7 +41,7 @@ fn request(mode: &str, conn: u64, i: u64) -> (String, String) {
         "delta" => (format!("delta?lastSeq={}&limit=100", n % (ROWS - 100)), "{}".into()),
         "bootstrap" => ("bootstrap?models=Issue".into(), "{}".into()),
         "point" => (format!("partial?model=Issue&index=id&value=r{n}"), "{}".into()),
-        "query" => ("query".into(), match i % 3 {
+        "query" | "query0" | "query1" | "query2" => ("query".into(), match mode[5..].parse().unwrap_or(i % 3) {
             0 => format!(r#"{{"model":"Issue","filter":{{"type":"eq","field":"teamId","value":"t{}"}},"sort":[{{"field":"priority","direction":"desc"}}],"limit":20}}"#, n % 50),
             1 => format!(r#"{{"model":"Issue","filter":{{"type":"and","clauses":[{{"type":"eq","field":"status","value":"open"}},{{"type":"range","field":"priority","gte":{},"lt":{}}}]}},"limit":20}}"#, n % 1000, n % 1000 + 20),
             _ => format!(r#"{{"model":"Issue","filter":{{"type":"text","field":"title","query":"word{}"}},"limit":10}}"#, n % 97),

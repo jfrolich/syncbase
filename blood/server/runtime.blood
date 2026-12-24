@@ -30,12 +30,12 @@ struct Runtime {
 fn Runtime.new(root: str, opts: Options) -> Runtime {
     let lanes: Vec<Lane> = []
     for _ in 0..std.num.max(opts.lanes,1) { lanes.push(Lane {}) }
-    Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new() }
+    Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new(std.num.max(opts.workers,1)) }
 }
 fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
     match rt { Runtime { spaces, lanes, post, calls, .. } => {
         for l in move lanes { l.close(post) }
-        calls.close()
+        calls.drop()
         post.close()
         match spaces { Registry { list, opening, .. } => {
             let _ = opening.into_inner()
@@ -108,6 +108,16 @@ fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u3
     let head: u64 = 0
     let value = point_value(s,(seen?)?,model,id,groups,version,binary,mut head)
     if s.head() < head { .None } else { value }
+}
+/// What `Space.delta` tells a client that has every event, or `None`.
+fn Space.nothing_after(s: Space, after: u64, binary: bool) -> Option<Out> {
+    let head = s.head()
+    if after < head || s.failed.load(.Acquire) { return .None }
+    let b = Batch.new(binary,head)
+    b.delta = .Some((false,false))
+    let o = Out.message(binary)
+    o.batch(b)
+    .Some(o)
 }
 fn read_call(s: Space, user: User, call: Call, binary: bool, opts: Options) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     if s.failed.load(.Acquire) { return error_answer() }

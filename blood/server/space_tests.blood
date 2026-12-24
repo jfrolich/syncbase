@@ -205,7 +205,7 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         let (applied,_,_) = write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(syncbase.core.MutationOp {
             key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }) }] }],opts)
         // Not before the log has it.
-        assert s.point_here("m","1",[],1,false).is_none()
+        assert s.point_here("m","1",[],1,false).is_none() && s.nothing_after(0,false).is_some() && s.head() == 0
         let .Some(done) = applied else { assert false; return }
         {
             let post = Post {}
@@ -214,6 +214,9 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         }
         let full = std.text.from_utf8_lossy(read_call(s,user,.Point("m","1"),false,opts).body)
         assert text_of(s.point_here("m","1",[],1,false)) == full
+        // Who missed something is for `Space.delta`; the others get what that would say.
+        assert s.nothing_after(0,false).is_none()
+        for after in 1..3u64 { assert text_of(s.nothing_after(after,false)) == std.text.from_utf8_lossy(read_call(s,user,.Delta(after,5),false,opts).body) }
         let force = true
         while s.step(opts,mut force) ?? false {}
         assert s.point_here("m","1",[],1,false).is_none()
@@ -223,5 +226,7 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         for _ in 0..opts.readers { s.caches.seats.acquire(1) }
         assert s.point_here("m","1",[],1,false).is_none()
         s.caches.seats.release(opts.readers)
+        s.failed.store(true,.Release)
+        assert s.nothing_after(1,false).is_none()
     } }
 }

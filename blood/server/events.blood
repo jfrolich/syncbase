@@ -26,14 +26,24 @@ fn shares(mine: Vec<str>, list: Vec<str>) -> bool {
 
 /// Find the events of a log, or its end, that may have moved a row to other groups.
 fn mark_moves(mut events: Vec<History>) {
-    let last = std.BTreeMap.new<syncbase.core.RowKey,Vec<str>>()
-    for h in mut events {
-        let g = h.groups.clone() ?? EventGroups {}
-        if h.event.op.action is .Delete { last.insert(h.event.op.key.clone(),g.after); continue }
-        h.moved = if last.get_cloned(h.event.op.key) is .Some(old) { !old.is_empty() && (g.after.is_empty() || g.after.any({ x => !old.contains(x) })) }
-            else { h.event.op.groups is .Some(_) }
-        last.insert(h.event.op.key.clone(),g.after)
+    // The last event of each row.
+    let last = std.Map.with_capacity<str,u64>(events.len())
+    for i in 0..events.len() {
+        let key = "${events[i].event.op.key.model.len()}:"
+        key.push(events[i].event.op.key.model)
+        key.push(events[i].event.op.key.id)
+        let before = last.get_cloned(key)
+        last.insert(move key,i)
+        if events[i].event.op.action is .Delete { continue }
+        events[i].moved = if before is .Some(k) { moves(events[k].groups,events[i].groups) } else { events[i].event.op.groups is .Some(_) }
     }
+}
+/// Whether a row in the groups `old` may be new to someone in the groups `new`.
+priv fn moves(old: Option<EventGroups>, new: Option<EventGroups>) -> bool {
+    let .Some(was) = old else { return false }
+    if was.after.is_empty() { return false }
+    let .Some(is_now) = new else { return true }
+    is_now.after.is_empty() || is_now.after.any { x => !was.after.contains(x) }
 }
 
 priv fn strings(mut w: std.bytes.Bytes, list: Vec<str>) {
@@ -111,17 +121,29 @@ priv fn maybe_text(mut r: syncbase.core.Input) -> Option<str> fails { syncbase.c
     if r.flag()? { return .Some(r.text()?) }
     .None
 }
+/// By name, the last of each: how a map would hold them.
+priv fn last_of_each(move pairs: Vec<(str,syncbase.core.Value)>) -> Vec<(str,syncbase.core.Value)> {
+    let fields = std.BTreeMap.new<str,syncbase.core.Value>()
+    for pair in move pairs { let (k,v) = move pair; fields.insert(move k,move v) }
+    let out: Vec<(str,syncbase.core.Value)> = []
+    while fields.pop_first() is .Some(pair) { out.push(move pair) }
+    out
+}
 priv fn read_op(mut r: syncbase.core.Input, depth: u64) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
     if depth > 128 { fail .Corrupt }
     let tag = r.byte()?
     let key = r.key()?
     let action: syncbase.core.Action = match tag {
         0 | 1 => {
-            let fields = std.BTreeMap.new<str,syncbase.core.Value>()
-            let n = r.varint()?
-            for _ in 0..n { let name = r.text()?; fields.insert(name, r.value()?) }
             let pairs: Vec<(str,syncbase.core.Value)> = []
-            fields.for_each { k,v => pairs.push((k.clone(),v.clone())) }
+            let ordered = true
+            let n = r.varint()?
+            for _ in 0..n {
+                let name = r.text()?
+                if !pairs.is_empty() && pairs[pairs.len()-1].0 >= name { ordered = false }
+                pairs.push((name,r.value()?))
+            }
+            if !ordered { pairs = last_of_each(move pairs) }
             if tag == 0 { .Put(pairs) } else { .Patch(pairs) }
         }
         2 => .Delete
