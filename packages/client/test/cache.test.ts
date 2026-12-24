@@ -372,6 +372,26 @@ describe("main-thread cache: bounds and updates in parts", () => {
     stop();
   });
 
+  test("no part of a commit shows before the rest of it", async () => {
+    // Bug (sync seed 2318564686): rows applied part by part, so a list showed one row of a commit
+    // next to the other row from before it.
+    const { store, server, settle, put } = setup({ liveUpdateBudgetMs: 0 });
+    const write = (note: string) => server(Array.from({ length: 300 }, (_, i) => put(rid(`r${i}`), { status: "todo", prio: i, note })));
+    await write("old");
+    const list = store.query(Issue).where("status", "todo");
+    const stop = autorun(() => void list.all());
+    await settle();
+    const client = store.cache.client;
+    const before = client.updates;
+    const shown: string[] = [];
+    const off = client.onUpdate(() => shown.push([...new Set(list.all().map((i) => i.note))].join(" and ")));
+    await write("new");
+    expect(client.updates - before).toBeGreaterThan(1);
+    expect([...new Set(shown)]).toEqual(["old", "new"]);
+    off();
+    stop();
+  });
+
   test("an update in parts of a few rows each decodes no row nothing reads", async () => {
     // Each part of a 2,500-row update had fewer than `EAGER_DECODE_ROWS` rows and was decoded in
     // full as it arrived (RFC 0004 section 10.8).

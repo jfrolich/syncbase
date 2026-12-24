@@ -192,6 +192,13 @@ interface HeldRow {
   depth?: number;
 }
 
+/** A row of an update whose last part has not arrived. */
+interface HeldPart {
+  held: HeldRow;
+  ref: LiveUpdateEvent["rows"][number];
+  gone: boolean;
+}
+
 /**
  * Undecoded CRDT deltas a held row may chain before the next one decodes it: each keeps its
  * frame, so a row updated often and never read holds at most this many frames. Chains of two
@@ -253,12 +260,10 @@ export const EAGER_DECODE_ROWS = 200;
  * updates in order, and numbers optimistic writes. The main-thread cache
  * (`cache.ts`) is built on it.
  *
- * An update in parts (`more`): rows apply as each part arrives (a row only
- * ever gets newer); the first result of a subscription applies at once;
- * changed results of subscriptions that already had one, removals,
- * acknowledgements and rejects apply together with the last part, so the
- * tab never shows some of the results of one change without the others
- * (RFC 0004 section 6.2).
+ * An update in parts (`more`) applies as a whole with its last part, so the
+ * tab never shows some of one change without the rest (RFC 0004 section
+ * 6.2). Only the first result of a subscription applies at once, with its
+ * rows, when none of them is a newer version of a row the tab has.
  */
 export class LiveHostClient {
   private _port: SharedPortLike;
@@ -268,7 +273,9 @@ export class LiveHostClient {
   private readonly _rows = new Map<string, HeldRow>();
   private readonly _listeners = new Set<(header: LiveUpdateHeader, ev: LiveUpdateEvent) => void>();
   private readonly _reads = new Map<number, (found: RowKey[]) => void>();
-  /** Changed results and removals of an update whose last part has not arrived. */
+  /** What came of an update whose last part has not arrived. */
+  private readonly _heldRows = new Map<string, HeldPart>();
+  private readonly _heldReads: NonNullable<LiveUpdateHeader["reads"]> = [];
   private readonly _heldResults = new Map<number, LiveResult>();
   private readonly _heldRemovals = new Map<string, { view?: string; model: string; id: string }>();
   /** Rows held before a rebind, not yet sent again by the new host (dropped after its first full update). */
@@ -359,7 +366,7 @@ export class LiveHostClient {
 
   /** The update in flight has parts left (results wait for them). */
   get midUpdate(): boolean {
-    return this._heldResults.size > 0 || this._heldRemovals.size > 0;
+    return this._heldRows.size > 0 || this._heldResults.size > 0 || this._heldRemovals.size > 0 || this._heldReads.length > 0;
   }
 
   /** Live messages of this turn, posted together (`flush`). */
@@ -453,6 +460,7 @@ export class LiveHostClient {
   forget(model: string, id: string, view?: string): void {
     const vk = viewKey(view, model, id);
     this._rows.delete(vk);
+    this._heldRows.delete(vk);
     this._staleRows?.delete(vk);
   }
 
@@ -468,6 +476,7 @@ export class LiveHostClient {
     for (const k of keys) {
       const vk = viewKey(view, k.model, k.id);
       this._rows.delete(vk);
+      this._heldRows.delete(vk);
       this._staleRows?.delete(vk);
       this._releasing.set(vk, reqId);
     }
@@ -511,6 +520,8 @@ export class LiveHostClient {
     // The new host holds nothing for this tab: no release is outstanding there.
     this._releasing.clear();
     this._releaseAcks.clear();
+    this._heldRows.clear();
+    this._heldReads.length = 0;
     this._heldResults.clear();
     this._heldRemovals.clear();
     // The new host says again whether it is durable, and counts epochs from its own start.
@@ -674,6 +685,16 @@ export class LiveHostClient {
       if (!this._releaseAcks.delete(read.reqId)) continue;
       for (const [vk, id] of this._releasing) if (id === read.reqId) this._releasing.delete(vk);
     }
+    const show = (vk: string, { held, ref, gone }: HeldPart): void => {
+      this._rows.set(vk, held);
+      if (this._staleRows?.size) this._staleRows.delete(vk);
+      rows.push(ref);
+      if (gone) deleted.push(ref);
+    };
+    if (!more) {
+      for (const [vk, part] of this._heldRows) show(vk, part);
+      this._heldRows.clear();
+    }
     let i = 0;
     const releasing = this._releasing.size > 0;
     for (const rv of h.rowViews ?? []) {
@@ -689,7 +710,7 @@ export class LiveHostClient {
           // A CRDT delta: applied to the held row when the row is read (most rows of a large
           // update are never read: RFC 0004 section 10.8). None held: the tab released it and the
           // host has not seen that yet (it forgets the row when it does), so the delta is dropped.
-          const base = this._rows.get(vk);
+          const base = this._heldRows.get(vk)?.held ?? this._rows.get(vk);
           if (!base) continue;
           held = { frame, index: i, delta: { base, fields: delta }, depth: (base.decoded ? 0 : (base.depth ?? 0)) + 1 };
           if (eager || held.depth! > MAX_DELTA_CHAIN) this.decodeHeld(held);
@@ -699,34 +720,43 @@ export class LiveHostClient {
           if (eager) this.rowsDecoded++;
           gone = held.decoded ? isRowDeleted(held.decoded) : frame.deletedAt(i);
         }
-        this._rows.set(vk, held);
-        if (this._staleRows?.size) this._staleRows.delete(vk);
         if (this._heldRemovals.size > 0) this._heldRemovals.delete(vk);
-        const r = rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk };
-        rows.push(r);
-        if (gone) deleted.push(r);
+        const ref = rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk };
+        if (more) this._heldRows.set(vk, { held, ref, gone });
+        else show(vk, { held, ref, gone });
       }
     }
     for (const r of h.removed ?? []) this._heldRemovals.set(viewKey(r.view, r.model, r.id), r);
     const results: LiveResult[] = [];
     for (const r of h.results ?? []) {
-      if (!this._requests.has(r.subId)) continue;
+      const req = this._requests.get(r.subId);
+      if (!req) continue;
       this._unanswered.delete(r.subId);
-      if (!this._results.has(r.subId)) {
-        this._results.set(r.subId, r);
-        this._heldResults.delete(r.subId);
-        results.push(r);
-      } else {
-        this._heldResults.set(r.subId, r);
+      this._heldResults.set(r.subId, r);
+      if (!more || this._results.has(r.subId)) continue;
+      const view = req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+      const parts = (r.ids ?? []).flatMap((id): Array<[string, HeldPart]> => {
+        const vk = viewKey(view, req.spec.model, id);
+        const part = this._heldRows.get(vk);
+        return part ? [[vk, part]] : [];
+      });
+      if (parts.some(([vk]) => this._rows.has(vk) || this._staleRows?.has(vk))) continue;
+      for (const [vk, part] of parts) {
+        this._heldRows.delete(vk);
+        show(vk, part);
       }
+      this._heldResults.delete(r.subId);
+      this._results.set(r.subId, r);
+      results.push(r);
     }
-    for (const read of reads) {
-      this._reads.get(read.reqId)?.(read.found);
-      this._reads.delete(read.reqId);
-    }
+    this._heldReads.push(...reads);
     const removed: LiveUpdateEvent["removed"] = [];
     const rejects: LiveReject[] = [];
     if (!more) {
+      for (const read of this._heldReads.splice(0)) {
+        this._reads.get(read.reqId)?.(read.found);
+        this._reads.delete(read.reqId);
+      }
       for (const [vk, r] of this._heldRemovals) {
         this._rows.delete(vk);
         this._staleRows?.delete(vk);
