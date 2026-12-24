@@ -484,7 +484,7 @@ type EvictedRows<'a> = Box<dyn Iterator<Item = (&'a RowKey, &'a (RowState, Optio
 
 /// Keys of every object `manifest` names: segments, replay records and index
 /// files.
-fn named_objects(manifest: &Manifest) -> BTreeSet<String> {
+pub(super) fn named_objects(manifest: &Manifest) -> BTreeSet<String> {
     let mut named: BTreeSet<String> = manifest.segments.iter().map(|s| s.id.clone()).collect();
     named.extend(manifest.replay.iter().map(|r| r.object.clone()));
     named.extend(manifest.index.files().map(|f| index_object_key(&f.id)));
@@ -759,6 +759,29 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             self.memtable.reclaim_removed(&self.schema, n);
         }
         self.garbage.is_empty() && self.memtable.removed_pending() == 0
+    }
+
+    /// Release a replaced segment that waits for it now, because a new one
+    /// takes its id: a later [`Self::reclaim_step`] would delete the new
+    /// object, and reads would find the old footer and blocks.
+    pub(super) fn release_segment_id(&mut self, id: &str) {
+        let mut waits = false;
+        for g in &mut self.garbage {
+            if let Garbage::Segments(ids) = g {
+                let before = ids.len();
+                ids.retain(|x| x != id);
+                waits |= ids.len() < before;
+            }
+        }
+        self.garbage.retain(|g| match g {
+            Garbage::Segments(ids) => !ids.is_empty(),
+            Garbage::CachedBlocks(x) => x != id,
+            _ => true,
+        });
+        if waits {
+            let _ = self.objects.delete(id);
+        }
+        self.forget_footer(id);
     }
 
     /// Objects of replaced segments still to delete

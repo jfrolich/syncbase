@@ -916,7 +916,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ///
     /// Document ids are local to one storage root, so ids inside `bytes` are
     /// ignored: the rows are decoded and the segment is rebuilt under
-    /// `segment_id` with local ids, applying the document id rule against the
+    /// `segment_id` (refused when the store has an object of that name) with local ids, applying the document id rule against the
     /// rows they merge into (a shadowed row's id goes to the delete set when
     /// its index entries change).
     ///
@@ -932,12 +932,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<SegmentMeta> {
         let seg_id = segment_id.into();
         self.finish_jobs()?;
+        if jobs::named_objects(&self.manifest).contains(&seg_id) {
+            return Err(Error::Validation(format!("the store already has an object '{seg_id}'")));
+        }
         let scratch = MemoryObjectStore::new();
         scratch.put("import", bytes)?;
         let footer = SegmentReader::read_footer(&scratch, "import")?;
         let schema_version = footer.schema_version;
         let rows: BTreeMap<RowKey, RowState> =
             SegmentReader::iter_rows(&scratch, "import".to_string(), footer).collect::<Result<_>>()?;
+
+        self.release_segment_id(&seg_id);
 
         let mut num = self.next_segment_num;
         let mut next_manifest = self.manifest.clone();

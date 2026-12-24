@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use syncbase_core::{
     CommittedEvent, Error, JobRequest, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
-    Result, RowKey, SchemaDescriptor, SyncbaseEngine, Value, WalStore,
+    ObjectStore, Result, RowKey, SchemaDescriptor, SyncbaseEngine, Value, WalStore,
 };
 
 /// A WAL whose next append or manifest save fails, before or after the write.
@@ -126,5 +126,51 @@ fn a_job_whose_save_landed_but_reported_a_failure_keeps_its_objects() {
         let e = disk.try_open().unwrap_or_else(|err| panic!("{job:?}: {err}"));
         assert_eq!(title(&e, "b"), Some(Value::String("two".into())), "{job:?}");
         assert_eq!(title(&e, "c"), Some(Value::String("three".into())), "{job:?}");
+    }
+}
+
+/// The bytes of a segment that holds one row, as a host downloads it.
+fn segment_with(id: &str, name: &str) -> Vec<u8> {
+    let objects = Arc::new(MemoryObjectStore::new());
+    let mut e = SyncbaseEngine::open(schema(), objects.clone(), MemoryWalStore::new()).unwrap();
+    e.commit_authoritative(None, put(id, name)).unwrap();
+    let seg = e.flush_l0().unwrap().expect("a segment");
+    objects.get(&seg.id).unwrap()
+}
+
+/// A second import under a live id replaced the object of the first, and the
+/// manifest then named it twice.
+#[test]
+fn an_import_under_the_id_of_a_live_segment_is_refused() {
+    let disk = Disk::default();
+    let mut e = disk.open();
+    e.import_segment(segment_with("a", "one"), "imp", 0).unwrap();
+    let err = e.import_segment(segment_with("b", "two"), "imp", 0).expect_err("the id is taken");
+    assert!(matches!(err, Error::Validation(_)), "{err}");
+    drop(e);
+    let e = disk.open();
+    assert_eq!((title(&e, "a"), title(&e, "b")), (Some(Value::String("one".into())), None));
+}
+
+/// A replaced segment waits for its deletion. An import under its id lost its
+/// object to that deletion, and before it reads found the old blocks.
+#[test]
+fn an_import_can_take_the_id_of_a_segment_that_waits_for_deletion() {
+    let disk = Disk::default();
+    let mut e = disk.open();
+    e.import_segment(segment_with("a", "one"), "imp", 0).unwrap();
+    e.import_segment(segment_with("b", "two"), "imp-2", 0).unwrap();
+    // Read every row, so the block of the old segment is cached.
+    assert_eq!(title(&e, "a"), Some(Value::String("one".into())));
+    e.set_defer_jobs(true);
+    e.run_job(JobRequest::Compact { tombstone_watermark: 0 }, None).unwrap().expect("compacted");
+    assert!(e.objects_pending_release().contains(&"imp".to_string()));
+    e.import_segment(segment_with("c", "three"), "imp", 0).unwrap();
+    assert_eq!(title(&e, "c"), Some(Value::String("three".into())));
+    while !e.reclaim_step(usize::MAX) {}
+    drop(e);
+    let e = disk.open();
+    for (id, t) in [("a", "one"), ("b", "two"), ("c", "three")] {
+        assert_eq!(title(&e, id), Some(Value::String(t.into())), "{id}");
     }
 }
