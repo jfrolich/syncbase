@@ -27,7 +27,7 @@ import {
   indexKeyFields,
   toWireQuerySpec,
 } from "./query-types.ts";
-import { checkedSyncGroups, type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
+import { type AnswerHead, checkedSyncGroups, type ConnectionState, SyncbaseFiles, UpgradeRequiredError, type UpgradeRequiredInfo } from "./transport.ts";
 import {
   type AwarenessFrame,
   type CrdtFieldState,
@@ -503,15 +503,15 @@ export class SyncedStore {
    * (R2 segments + hot rows), not just the locally hydrated ones. Cursors are
    * interchangeable with local `query()` cursors for the same spec.
    */
-  async remoteQuery(spec: QuerySpec): Promise<QueryResult & { headSeq: number }> {
+  async remoteQuery(spec: QuerySpec): Promise<QueryResult & AnswerHead> {
     this.requireRemote("remoteQuery");
-    return (await this._port.remote("remoteQuery", spec, { schemaVersion: this.schemaVersion })) as QueryResult & { headSeq: number };
+    return (await this._port.remote("remoteQuery", spec, { schemaVersion: this.schemaVersion })) as QueryResult & AnswerHead;
   }
 
   /** Grouped aggregate (`spec.aggregate`) computed on the server. */
-  async remoteAggregate(spec: QuerySpec): Promise<AggregateResult & { headSeq: number }> {
+  async remoteAggregate(spec: QuerySpec): Promise<AggregateResult & AnswerHead> {
     this.requireRemote("remoteAggregate");
-    return (await this._port.remote("remoteAggregate", spec, { schemaVersion: this.schemaVersion })) as AggregateResult & { headSeq: number };
+    return (await this._port.remote("remoteAggregate", spec, { schemaVersion: this.schemaVersion })) as AggregateResult & AnswerHead;
   }
 
   /** Server planner report for `spec` (`analyze: true` also executes it there). */

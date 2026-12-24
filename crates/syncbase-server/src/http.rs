@@ -475,7 +475,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             subscriptions
                 .ok_or_else(|| bad("invalid subscriptions"))
                 .and_then(|subs| delta_for(&ws, after, limit, &groups, &subs, through?))
-                .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
+                .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d, &groups)))
         }
         "/sync/bootstrap" if get || post => {
             let models: Option<Vec<String>> = match param(&query, "models") {
@@ -536,7 +536,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             };
             partial(&ws, &model, &index, &key, limit, cursor, &groups).map(|(r, head)| {
                 write(binary, StatusCode::OK, |e| {
-                    value::partial(e, &model, &r, head, server.options().schema_version)
+                    value::partial(e, &model, &r, head, server.options().schema_version, &groups)
                 })
             })
         }
@@ -562,7 +562,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     None,
                     &groups,
                 ) {
-                    Ok(out) => results.push((s("model").to_string(), out)),
+                    Ok(out) => results.push((s("model").to_string(), out, groups)),
                     Err(e) => {
                         failed = Some(e);
                         break;
@@ -575,8 +575,8 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     e.obj(1);
                     e.key("results");
                     e.arr(results.len());
-                    for (model, (r, head)) in &results {
-                        value::partial(e, model, r, *head, server.options().schema_version);
+                    for (model, (r, head), groups) in &results {
+                        value::partial(e, model, r, *head, server.options().schema_version, groups);
                     }
                     e.end();
                     e.end();
@@ -624,18 +624,18 @@ fn filter(groups: Vec<String>) -> SyncFilter {
     }
 }
 
-/// What a declarative read answers.
+/// What a declarative read answers, and the groups it covers.
 pub enum ReadOut {
-    Query(QueryResult, u64),
-    Aggregate(AggregateResult, u64),
+    Query(QueryResult, u64, Vec<String>),
+    Aggregate(AggregateResult, u64, Vec<String>),
     Explain(WireValue),
 }
 
 impl ReadOut {
     pub fn emit<E: Emit + ?Sized>(&self, e: &mut E) {
         match self {
-            ReadOut::Query(r, head) => value::query_result(e, r, *head),
-            ReadOut::Aggregate(r, head) => value::aggregate_result(e, r, *head),
+            ReadOut::Query(r, head, groups) => value::query_result(e, r, *head, groups),
+            ReadOut::Aggregate(r, head, groups) => value::aggregate_result(e, r, *head, groups),
             ReadOut::Explain(v) => emit::wire(e, v),
         }
     }
@@ -645,7 +645,7 @@ impl ReadOut {
     /// sized for it.
     pub fn encode(&self, binary: bool) -> (Vec<u8>, &'static str) {
         let len = match self {
-            ReadOut::Query(r, _) => value::query_result_len(r),
+            ReadOut::Query(r, ..) => value::query_result_len(r),
             _ => 4096,
         };
         if binary {
@@ -683,15 +683,16 @@ pub fn read(
             "invalid query: POST /sync/aggregate requires spec.aggregate",
         ));
     }
-    let f = filter(narrow(groups, read.sync_groups));
+    let groups = narrow(groups, read.sync_groups);
+    let f = filter(groups.clone());
     match kind {
         "aggregate" => ws
             .aggregate(&read.spec, &f)
-            .map(|(r, h)| ReadOut::Aggregate(r, h)),
+            .map(|(r, h)| ReadOut::Aggregate(r, h, groups)),
         "explain" => ws
             .explain(&read.spec, &f, analyze)
             .map(|(x, h)| ReadOut::Explain(value::explain(&x, h))),
-        _ => ws.query(&read.spec, &f).map(|(r, h)| ReadOut::Query(r, h)),
+        _ => ws.query(&read.spec, &f).map(|(r, h)| ReadOut::Query(r, h, groups)),
     }
     .map_err(failure)
 }

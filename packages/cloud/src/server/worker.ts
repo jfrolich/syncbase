@@ -181,16 +181,16 @@ async function emptyPreview(request: Request, action: string, schemaVersion: num
     : Response.json(body);
   switch (action) {
     case "bootstrap": return reply({ rows: [], headSeq: 0, schemaVersion, syncGroups: [] });
-    case "query": return reply({ hits: [], hasNext: false, total: 0, headSeq: 0 });
-    case "aggregate": return reply({ groups: [], totalGroups: 0, hasNext: false, headSeq: 0 });
-    case "partial": return reply({ rows: [], firstSeq: 0, schemaVersion });
-    case "delta": return reply({ events: [], rejected: [], headSeq: 0 });
+    case "query": return reply({ hits: [], hasNext: false, total: 0, headSeq: 0, syncGroups: [] });
+    case "aggregate": return reply({ groups: [], totalGroups: 0, hasNext: false, headSeq: 0, syncGroups: [] });
+    case "partial": return reply({ rows: [], firstSeq: 0, schemaVersion, syncGroups: [] });
+    case "delta": return reply({ events: [], rejected: [], headSeq: 0, syncGroups: [] });
     case "partial-batch": case "mutate": {
       const body = request.headers.get("content-type")?.includes(SYNCBASE_BINARY_MIME)
         ? decodeWire(new Uint8Array(await request.arrayBuffer())) : await json(request);
       if (action === "partial-batch") {
         check(Array.isArray(body?.requests));
-        return reply({ results: body.requests.map(() => ({ rows: [], firstSeq: 0, schemaVersion })) });
+        return reply({ results: body.requests.map(() => ({ rows: [], firstSeq: 0, schemaVersion, syncGroups: [] })) });
       }
       check(Array.isArray(body?.mutations));
       const rejected = body.mutations.map(({ clientEventId }: { clientEventId: string }) =>

@@ -689,7 +689,8 @@ describe("client remote transport <-> local Rust engine parity", () => {
       for (const shape of shapes) {
         const remote = await store.remoteQuery(shape);
         const localResult = local.query!(shape);
-        const { headSeq, ...remoteResult } = remote;
+        const { headSeq, syncGroups, ...remoteResult } = remote;
+        expect(syncGroups).toEqual(USERS.eng!);
         expect(headSeq).toBeGreaterThan(0);
         expect(ids(remoteResult)).toEqual(ids(localResult));
         // BM25 statistics are the view's: the server scores with every row
@@ -714,7 +715,7 @@ describe("client remote transport <-> local Rust engine parity", () => {
         const seen = await walk(async (spec) => {
           flip++;
           if (flip % 2 === 1) {
-            const { headSeq: _h, ...page } = await store.remoteQuery(spec);
+            const { headSeq: _h, syncGroups: _g, ...page } = await store.remoteQuery(spec);
             return page;
           }
           return local.query!(spec);
@@ -738,10 +739,11 @@ describe("client remote transport <-> local Rust engine parity", () => {
       ];
       for (const aggregate of aggSpecs) {
         const spec: QuerySpec = { model: "Issue", aggregate };
-        const { headSeq: _h, ...remote } = await store.remoteAggregate(spec);
+        const { headSeq: _h, syncGroups, ...remote } = await store.remoteAggregate(spec);
+        expect(syncGroups).toEqual(USERS.eng!);
         expect(remote).toEqual(local.aggregate!(spec));
         const builder = store.query(Issue).whereNe("status", "done");
-        const { headSeq: _h2, ...viaBuilder } = await builder.remoteAggregate(aggregate);
+        const { headSeq: _h2, syncGroups: _g, ...viaBuilder } = await builder.remoteAggregate(aggregate);
         // The same aggregate on the host (the tab's cached answer).
         expect(viaBuilder).toEqual(await cached(tab, () => builder.aggregate(aggregate)));
       }

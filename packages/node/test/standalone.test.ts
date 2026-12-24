@@ -54,8 +54,15 @@ describe("@syncbase/node standalone self-hosted server", () => {
       expect(bad.status).toBe(400);
       const boot = await client.fetchBootstrap(syncGroups);
       expect(boot.rows.map(r => r.key.id)).toEqual([rid("seedA")]);
-      // Of the groups asked for, the server names those the user has.
-      expect((await client.fetchBootstrap(["A", "C"])).syncGroups).toEqual(["A"]);
+      // Of the groups asked for, every answer names those the user has.
+      const asked = ["A", "C"], slice = { model: "Memo", indexName: "id", keyValue: rid("seedA"), syncGroups: asked };
+      const count = { model: "Memo", aggregate: { groups: [], measures: [{ name: "n", kind: "countAll" as const }] } };
+      const json = new WebSocketSyncTransport({ baseUrl, autoReconnect: false, binary: false });
+      for (const t of [client, json]) {
+        const answers = [await t.fetchBootstrap(asked), await t.fetchDelta(0, asked), await t.fetchPartial(slice), ...await t.fetchPartialBatch([slice, slice]),
+          await t.remoteQuery({ model: "Memo" }, 1, { syncGroups: asked }), await t.remoteAggregate(count, 1, { syncGroups: asked })];
+        expect(answers.map(a => a.syncGroups)).toEqual(answers.map(() => ["A"]));
+      }
       expect((await client.fetchBootstrap([])).rows).toBeEmpty();
       expect((await client.fetchDelta(0, syncGroups)).events.map(e => e.op.id)).toEqual([rid("seedA")]);
       const request = { model: "Memo", indexName: "id", keyValue: rid("seedB"), syncGroups };

@@ -66,6 +66,12 @@ export class RemoteQueryError extends Error {
   }
 }
 
+/** What every remote query answers besides its result: the server's head, and the sync groups it read. */
+export interface AnswerHead {
+  headSeq: number;
+  syncGroups?: string[];
+}
+
 export interface PartialLoadRequest {
   model: string;
   indexName: string;
@@ -77,6 +83,8 @@ export interface PartialLoadRequest {
 export interface PartialLoadResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   firstSeq: number;
+  /** The sync groups the rows are of. */
+  syncGroups?: string[];
   partitionSeqs?: PartitionCursorMap;
   schemaVersion?: number;
 }
@@ -267,13 +275,13 @@ export interface SyncTransport {
     spec: QuerySpec,
     schemaVersion?: number,
     opts?: { syncGroups?: string[]; signal?: AbortSignal },
-  ): Promise<QueryResult & { headSeq: number }>;
+  ): Promise<QueryResult & AnswerHead>;
   /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`); `opts` as for `remoteQuery`. */
   remoteAggregate?(
     spec: QuerySpec,
     schemaVersion?: number,
     opts?: { syncGroups?: string[]; signal?: AbortSignal },
-  ): Promise<AggregateResult & { headSeq: number }>;
+  ): Promise<AggregateResult & AnswerHead>;
   /** Server `EXPLAIN` / `EXPLAIN ANALYZE` (`POST /sync/explain`). */
   remoteExplain?(
     spec: QuerySpec,
@@ -876,7 +884,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     spec: QuerySpec,
     schemaVersion?: number,
     opts?: { syncGroups?: string[]; signal?: AbortSignal },
-  ): Promise<QueryResult & { headSeq: number }> {
+  ): Promise<QueryResult & AnswerHead> {
     const body = opts?.syncGroups ? { spec, syncGroups: checkedSyncGroups(opts.syncGroups) } : { spec };
     return this.postDeclarative("/query", body, "Remote query", schemaVersion, opts?.signal);
   }
@@ -885,7 +893,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     spec: QuerySpec,
     schemaVersion?: number,
     opts?: { syncGroups?: string[]; signal?: AbortSignal },
-  ): Promise<AggregateResult & { headSeq: number }> {
+  ): Promise<AggregateResult & AnswerHead> {
     const body = opts?.syncGroups ? { spec, syncGroups: checkedSyncGroups(opts.syncGroups) } : { spec };
     return this.postDeclarative("/aggregate", body, "Remote aggregate", schemaVersion, opts?.signal);
   }

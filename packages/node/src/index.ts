@@ -34,6 +34,7 @@ import {
   deltaOptions,
   requestedSyncGroups,
   resolveEffectiveGroups,
+  withGroups,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -633,7 +634,7 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         if (url.pathname === "/sync/delta") {
           const options = await deltaOptions(url, req);
           if (!options) return new Response("Invalid delta options", { status: 400 });
-          return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), syncGroups, options));
+          return respond(req, withGroups(await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), syncGroups, options), syncGroups));
         }
 
         if (url.pathname === "/api/compact" && req.method === "POST") {

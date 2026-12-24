@@ -722,6 +722,29 @@ async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_read_answer_names_the_groups_it_covers() {
+    let dir = TempDir::new("named-groups");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    // Those of the groups asked for that the caller has.
+    let batch = json!({"syncGroups": ["a", "c"], "requests": [{"model": "Issue", "indexName": "teamId", "keyValue": "a", "syncGroups": ["a", "c"]}]});
+    let count = json!({"syncGroups": ["a", "c"], "spec": {"model": "Issue", "aggregate": {"groups": [], "measures": [{"name": "n", "kind": "countAll"}]}}});
+    for (method, path, body) in [
+        ("GET", "/sync/bootstrap?syncGroups=a,c", json!(null)),
+        ("GET", "/sync/delta?lastSeq=0&syncGroups=a,c", json!(null)),
+        ("GET", "/sync/partial?model=Issue&index=teamId&value=a&syncGroups=a,c", json!(null)),
+        ("POST", "/sync/partial-batch", batch),
+        ("POST", "/sync/query", json!({"syncGroups": ["a", "c"], "spec": {"model": "Issue"}})),
+        ("POST", "/sync/aggregate", count),
+    ] {
+        let (_, answer) = call(&mut conn, method, path, "u", "a,b", body).await;
+        let answer = if path.ends_with("batch") { &arr(answer.get("results"))[0] } else { &answer };
+        assert_eq!(answer.get("syncGroups").map(to_json), Some(br#"["a"]"#.to_vec()), "{path}");
+    }
+    server.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_partial_loads_and_explain() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
     Box::pin(async move {

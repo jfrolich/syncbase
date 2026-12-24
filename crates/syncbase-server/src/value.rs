@@ -510,6 +510,8 @@ pub struct Batch<'a> {
     pub delta: Option<(bool, bool)>,
     pub evicted: &'a [RowKey],
     pub acked: &'a [String],
+    /// The groups a page of `/sync/delta` covers.
+    pub sync_groups: Option<&'a [String]>,
 }
 
 impl<'a> Batch<'a> {
@@ -522,6 +524,7 @@ impl<'a> Batch<'a> {
             delta: None,
             evicted: &[],
             acked: &[],
+            sync_groups: None,
         }
     }
 }
@@ -531,7 +534,8 @@ pub fn server_batch<E: Emit + ?Sized>(e: &mut E, b: &Batch) {
         3 + usize::from(b.prev_seq.is_some())
             + 2 * usize::from(b.delta.is_some())
             + usize::from(!b.evicted.is_empty())
-            + usize::from(!b.acked.is_empty()),
+            + usize::from(!b.acked.is_empty())
+            + usize::from(b.sync_groups.is_some()),
     );
     e.key("events");
     e.arr(b.events.len());
@@ -565,16 +569,21 @@ pub fn server_batch<E: Emit + ?Sized>(e: &mut E, b: &Batch) {
         e.key("ackedClientEventIds");
         str_array(e, b.acked);
     }
+    if let Some(groups) = b.sync_groups {
+        e.key("syncGroups");
+        str_array(e, groups);
+    }
     e.end();
 }
 
-/// `/sync/delta`'s `ServerBatch`.
-pub fn delta<E: Emit + ?Sized>(e: &mut E, d: &Delta) {
+/// `/sync/delta`'s `ServerBatch`, over `sync_groups`.
+pub fn delta<E: Emit + ?Sized>(e: &mut E, d: &Delta, sync_groups: &[String]) {
     server_batch(
         e,
         &Batch {
             delta: Some((d.rebootstrap_required, d.has_more)),
             evicted: &d.evicted,
+            sync_groups: Some(sync_groups),
             ..Batch::new(&d.events, d.head_seq)
         },
     );
@@ -609,16 +618,17 @@ pub fn bootstrap<E: Emit + ?Sized>(
     e.end();
 }
 
-/// `/sync/partial` (`partialResult`): `{ rows, firstSeq, schemaVersion, nextCursor? }`.
+/// `/sync/partial` (`partialResult`): `{ rows, firstSeq, schemaVersion, syncGroups, nextCursor? }`.
 pub fn partial<E: Emit + ?Sized>(
     e: &mut E,
     model: &str,
     r: &QueryResult,
     head_seq: u64,
     schema_version: u32,
+    sync_groups: &[String],
 ) {
     let rows: Vec<_> = r.hits.iter().filter(|h| h.row.is_some()).collect();
-    e.obj(3 + usize::from(r.next_cursor.is_some()));
+    e.obj(4 + usize::from(r.next_cursor.is_some()));
     e.key("rows");
     e.arr(rows.len());
     for h in rows {
@@ -639,6 +649,8 @@ pub fn partial<E: Emit + ?Sized>(
     e.num(head_seq as f64);
     e.key("schemaVersion");
     e.num(f64::from(schema_version));
+    e.key("syncGroups");
+    str_array(e, sync_groups);
     if let Some(c) = &r.next_cursor {
         e.key("nextCursor");
         cursor_js(e, c);
@@ -921,9 +933,9 @@ pub fn query_result_len(r: &QueryResult) -> usize {
         + 256
 }
 
-/// `{ ...fromWireQueryResult(r), headSeq }`.
-pub fn query_result<E: Emit + ?Sized>(e: &mut E, r: &QueryResult, head_seq: u64) {
-    e.obj(3 + usize::from(r.total.is_some()) + usize::from(r.next_cursor.is_some()));
+/// `{ ...fromWireQueryResult(r), headSeq, syncGroups }`.
+pub fn query_result<E: Emit + ?Sized>(e: &mut E, r: &QueryResult, head_seq: u64, sync_groups: &[String]) {
+    e.obj(4 + usize::from(r.total.is_some()) + usize::from(r.next_cursor.is_some()));
     e.key("hits");
     e.arr(r.hits.len());
     for h in &r.hits {
@@ -956,12 +968,14 @@ pub fn query_result<E: Emit + ?Sized>(e: &mut E, r: &QueryResult, head_seq: u64)
     }
     e.key("headSeq");
     e.num(head_seq as f64);
+    e.key("syncGroups");
+    str_array(e, sync_groups);
     e.end();
 }
 
-/// `{ ...fromWireAggregateResult(r), headSeq }`.
-pub fn aggregate_result<E: Emit + ?Sized>(e: &mut E, r: &AggregateResult, head_seq: u64) {
-    e.obj(4);
+/// `{ ...fromWireAggregateResult(r), headSeq, syncGroups }`.
+pub fn aggregate_result<E: Emit + ?Sized>(e: &mut E, r: &AggregateResult, head_seq: u64, sync_groups: &[String]) {
+    e.obj(5);
     e.key("groups");
     e.arr(r.groups.len());
     for g in &r.groups {
@@ -977,6 +991,8 @@ pub fn aggregate_result<E: Emit + ?Sized>(e: &mut E, r: &AggregateResult, head_s
     e.bool(r.has_next);
     e.key("headSeq");
     e.num(head_seq as f64);
+    e.key("syncGroups");
+    str_array(e, sync_groups);
     e.end();
 }
 

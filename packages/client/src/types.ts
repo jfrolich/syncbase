@@ -235,6 +235,8 @@ export interface ServerBatch {
   events: CommittedEvent[];
   rejected: RejectedEvent[];
   headSeq: number;
+  /** A page of `/sync/delta`: the sync groups it covers. */
+  syncGroups?: string[];
   /** Previous sequence number sent on this client stream (for dropped-frame gap detection). */
   prevSeq?: number;
   /** Previous per-partition cursors sent on this client stream (for partitioned gap detection). */

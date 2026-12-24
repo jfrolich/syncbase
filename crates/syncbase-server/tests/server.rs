@@ -348,6 +348,7 @@ async fn queries_sort_page_count_search_and_aggregate() {
                 next_cursor: Some(cursor),
             },
             0,
+            &[],
         );
         let client_cursor = parse_json(&e.finish())
             .unwrap()
@@ -727,7 +728,7 @@ async fn http_contract_in_json_and_sbw1() {
     assert_eq!(status, 200);
     assert_eq!(
         String::from_utf8(res).unwrap(),
-        r#"{"groups":[{"columns":{"n":1,"status":"open"}}],"totalGroups":1,"hasNext":false,"headSeq":2}"#
+        r#"{"groups":[{"columns":{"n":1,"status":"open"}}],"totalGroups":1,"hasNext":false,"headSeq":2,"syncGroups":["a"]}"#
     );
 
     // Client mistakes are 400s with a message.

@@ -558,13 +558,13 @@ fn on_message(
                 u64::MAX,
             );
             sent(match (result, id) {
-                (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
+                (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d, groups)),
                 (Ok(d), None) => frame(binary, |e| {
                     e.obj(2);
                     e.key("type");
                     e.str("delta");
                     e.key("batch");
-                    value::delta(e, &d);
+                    value::delta(e, &d, groups);
                     e.end();
                 }),
                 (Err((status, e)), Some(id)) => error_frame(binary, &id, status, &e),
