@@ -9,7 +9,7 @@
 //! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit?, subscriptions? }`) -> a
 //!   `ServerBatch` of the caller's events after the cursor, `rebootstrapRequired`
 //!   when the cursor is older than the history kept
-//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion }`
+//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion, syncGroups }`
 //!   of the instant models (or the models asked for)
 //! - `GET /sync/partial?model=&index=&value=&limit=&cursor=` (or `POST { model,
 //!   indexName, keyValue, limit?, cursor? }`) -> `{ rows, firstSeq, schemaVersion,
@@ -497,7 +497,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             };
             bootstrap(&ws, models, &groups).map(|(rows, head)| {
                 write(binary, StatusCode::OK, |e| {
-                    value::bootstrap(e, &rows, head, server.options().schema_version)
+                    value::bootstrap(e, &rows, head, server.options().schema_version, &groups)
                 })
             })
         }

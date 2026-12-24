@@ -375,7 +375,8 @@ export class WorkspaceFanout implements FanoutTarget {
             seqs[pid] = Math.max(seqs[pid] ?? 0, n);
           }
           this.writeAttachment(ws, current);
-          const payload = { type: "hello_ack", ...head, ackId: msg.ackId, capabilities: ["stream_relay"] };
+          // Which of the groups it asked for the user has: a client drops the rows of the others.
+          const payload = { type: "hello_ack", ...head, ackId: msg.ackId, syncGroups: groups, capabilities: ["stream_relay"] };
           ws.send(current.binary ? encodeWire(payload) : JSON.stringify(payload));
         } catch {
           ws.close(1012, "owner unavailable");
@@ -384,7 +385,8 @@ export class WorkspaceFanout implements FanoutTarget {
       // The set is in force for every event fanned out from now on: a client that fetches a
       // slice after this answer misses none of its events (RFC 0004 section 8.9).
       if (msg.type === "subscribe" && typeof msg.ackId === "number" && Number.isFinite(msg.ackId)) {
-        const payload = { type: "subscribed", ackId: msg.ackId, capabilities: this._sequencer.getHeadSeq || this.scope ? ["hello_ack"] : [] };
+        // Without a `hello_ack` this answers the hello.
+        const payload = { type: "subscribed", ackId: msg.ackId, ...(this._sequencer.getHeadSeq || this.scope ? { capabilities: ["hello_ack"] } : { capabilities: [], syncGroups: att.syncGroups }) };
         ws.send(att.binary ? encodeWire(payload) : JSON.stringify(payload));
       }
       return;

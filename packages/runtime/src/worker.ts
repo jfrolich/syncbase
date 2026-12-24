@@ -459,7 +459,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             auth.syncGroups,
             await loadHotRows(),
           );
-          return wireOrJsonResponse(instantOnly(result), wantsBinary);
+          return wireOrJsonResponse({ ...instantOnly(result), syncGroups: auth.syncGroups }, wantsBinary);
         }
         const result = await readInstantBootstrap({
           reader,
@@ -469,7 +469,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           tail,
           fallback: async () => instantOnly(await reader.readBootstrap(auth.workspaceId, auth.syncGroups, await loadHotRows())),
         });
-        return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion }, wantsBinary);
+        return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion, syncGroups: auth.syncGroups }, wantsBinary);
       }
 
       if (url.pathname === "/sync/partial" && request.method === "GET") {

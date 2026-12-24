@@ -180,7 +180,7 @@ async function emptyPreview(request: Request, action: string, schemaVersion: num
     ? new Response(encodeWire(body), { headers: { "content-type": SYNCBASE_BINARY_MIME } })
     : Response.json(body);
   switch (action) {
-    case "bootstrap": return reply({ rows: [], headSeq: 0, schemaVersion });
+    case "bootstrap": return reply({ rows: [], headSeq: 0, schemaVersion, syncGroups: [] });
     case "query": return reply({ hits: [], hasNext: false, total: 0, headSeq: 0 });
     case "aggregate": return reply({ groups: [], totalGroups: 0, hasNext: false, headSeq: 0 });
     case "partial": return reply({ rows: [], firstSeq: 0, schemaVersion });

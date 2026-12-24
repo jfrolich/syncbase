@@ -54,6 +54,8 @@ describe("@syncbase/node standalone self-hosted server", () => {
       expect(bad.status).toBe(400);
       const boot = await client.fetchBootstrap(syncGroups);
       expect(boot.rows.map(r => r.key.id)).toEqual([rid("seedA")]);
+      // Of the groups asked for, the server names those the user has.
+      expect((await client.fetchBootstrap(["A", "C"])).syncGroups).toEqual(["A"]);
       expect((await client.fetchBootstrap([])).rows).toBeEmpty();
       expect((await client.fetchDelta(0, syncGroups)).events.map(e => e.op.id)).toEqual([rid("seedA")]);
       const request = { model: "Memo", indexName: "id", keyValue: rid("seedB"), syncGroups };
@@ -62,7 +64,10 @@ describe("@syncbase/node standalone self-hosted server", () => {
       expect(batch.map(page => page.rows.map(r => r.key.id))).toEqual([[], [rid("seedA")], [rid("seedB")]]);
       const seen: string[] = [];
       client.onServerBatch(b => seen.push(...b.events.map(e => e.op.id)));
-      await client.connect({ clientId: "reader", userId: "user", syncGroups, subscriptions: [], lastSeq: boot.headSeq });
+      let given: string[] | undefined;
+      await client.connect({ clientId: "reader", userId: "user", syncGroups: ["A", "C"], subscriptions: [], lastSeq: boot.headSeq,
+        repair: async (_target, _signal, groups) => { given = groups; } });
+      expect(given).toEqual(["A"]);
       await write("new");
       await until(() => seen.includes(rid("newA")), "visible write", 1000);
       expect(seen).toEqual([rid("newA")]);

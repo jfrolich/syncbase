@@ -616,20 +616,18 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         }
 
         if (url.pathname === "/sync/bootstrap") {
-          return respond(
-            req,
-            await readInstantBootstrap({
-              reader,
-              workspaceId: options.workspaceId,
-              schema,
-              syncGroups,
-              tail: (m) => sequencer.readTail(m),
-              fallback: async () => {
-                const boot = await reader.readBootstrap(options.workspaceId, syncGroups, sequencer.readHotRows(syncGroups));
-                return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
-              },
-            }),
-          );
+          const boot = await readInstantBootstrap({
+            reader,
+            workspaceId: options.workspaceId,
+            schema,
+            syncGroups,
+            tail: (m) => sequencer.readTail(m),
+            fallback: async () => {
+              const boot = await reader.readBootstrap(options.workspaceId, syncGroups, sequencer.readHotRows(syncGroups));
+              return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
+            },
+          });
+          return respond(req, { ...boot, syncGroups });
         }
 
         if (url.pathname === "/sync/delta") {

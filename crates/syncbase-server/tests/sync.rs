@@ -508,7 +508,13 @@ async fn reads_and_sockets_serve_only_the_groups_the_client_asked_for() {
             ids
         };
         // The caller holds a and b. `c` is not its own, and an empty list means public rows only.
-        for (asked, want) in [(None, vec!["ia", "ib", "pub"]), (Some("a,c"), vec!["ia", "pub"]), (Some(""), vec!["pub"])] {
+        for (asked, given, want) in [
+            (None, vec!["a", "b"], vec!["ia", "ib", "pub"]),
+            (Some("a,c"), vec!["a"], vec!["ia", "pub"]),
+            (Some(""), vec![], vec!["pub"]),
+        ] {
+            let given: Vec<String> = given.into_iter().map(String::from).collect();
+            let named = |v: &WireValue| arr(v.get("syncGroups")).iter().map(|g| s(Some(g))).collect::<Vec<_>>();
             let param = asked.map(|g| format!("&syncGroups={g}")).unwrap_or_default();
             let body = asked.map(|g| json!(g.split(',').filter(|g| !g.is_empty()).collect::<Vec<_>>()));
             let slice = "model=Issue&index=teamId&value=t";
@@ -516,6 +522,8 @@ async fn reads_and_sockets_serve_only_the_groups_the_client_asked_for() {
             assert_eq!(event_ids(&d), want, "delta {asked:?}");
             let (_, b) = call(&mut conn, "GET", &format!("/sync/bootstrap?models=Issue{param}"), "u", "a,b", json!(null)).await;
             assert_eq!(rows(&b), want, "bootstrap {asked:?}");
+            // Of the groups asked for, those the user has.
+            assert_eq!(named(&b), given, "bootstrap {asked:?}");
             let (_, p) = call(&mut conn, "GET", &format!("/sync/partial?{slice}{param}"), "u", "a,b", json!(null)).await;
             assert_eq!(rows(&p), want, "partial {asked:?}");
             let mut item = json!({"model": "Issue", "indexName": "teamId", "keyValue": "t"});
@@ -531,7 +539,9 @@ async fn reads_and_sockets_serve_only_the_groups_the_client_asked_for() {
                 hello["syncGroups"] = groups.clone();
             }
             send_json(&mut ws, hello).await;
-            assert_eq!(s(next(&mut ws).await.get("type")), "hello_ack");
+            let ack = next(&mut ws).await;
+            assert_eq!(s(ack.get("type")), "hello_ack");
+            assert_eq!(named(&ack), given, "socket {asked:?}");
             send_json(&mut ws, json!({"type": "delta", "id": 1, "lastSeq": 0})).await;
             assert_eq!(event_ids(next(&mut ws).await.get("result").unwrap()), want, "socket {asked:?}");
         }

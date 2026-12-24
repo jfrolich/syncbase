@@ -580,14 +580,15 @@ pub fn delta<E: Emit + ?Sized>(e: &mut E, d: &Delta) {
     );
 }
 
-/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion }`.
+/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion, syncGroups }`.
 pub fn bootstrap<E: Emit + ?Sized>(
     e: &mut E,
     rows: &[(RowKey, RowState)],
     head_seq: u64,
     schema_version: u32,
+    sync_groups: &[String],
 ) {
-    e.obj(3);
+    e.obj(4);
     e.key("rows");
     e.arr(rows.len());
     for (k, row) in rows {
@@ -603,6 +604,8 @@ pub fn bootstrap<E: Emit + ?Sized>(
     e.num(head_seq as f64);
     e.key("schemaVersion");
     e.num(f64::from(schema_version));
+    e.key("syncGroups");
+    str_array(e, sync_groups);
     e.end();
 }
 

@@ -84,6 +84,11 @@ export interface PartialLoadResult {
 export interface BootstrapResult {
   rows: Array<{ key: RowKey; row: RowState }>;
   headSeq: number;
+  /**
+   * Those of the groups asked for that the rows are of: the ones the user has. With a transport
+   * that does not repair on connect, fewer than asked for makes every connect bootstrap again.
+   */
+  syncGroups?: string[];
   partitionSeqs?: PartitionCursorMap;
   schemaVersion?: number;
 }
@@ -211,8 +216,11 @@ export interface SyncTransport {
   readonly repairsOnConnect?: boolean;
   readonly files?: SyncbaseFiles;
   connect(params: {
-    /** Runs before live traffic and writes. The signal lasts until this socket closes or is replaced. */
-    repair?(target?: import("./types.ts").SyncHead, signal?: AbortSignal): Promise<void>;
+    /**
+     * Runs before live traffic and writes. The signal lasts until this socket closes or is replaced.
+     * `syncGroups`: those of the groups asked for that the user has, as the server says.
+     */
+    repair?(target?: import("./types.ts").SyncHead, signal?: AbortSignal, syncGroups?: string[]): Promise<void>;
     drained?(signal?: AbortSignal): Promise<void>;
     clientId: string;
     userId: string;
@@ -513,10 +521,10 @@ export class WebSocketSyncTransport implements SyncTransport {
       };
       this._deadline = { left: this.handshakeTimeoutMs, started: 0, expire: () => restart("hello timeout") };
       this.runDeadline();
-      const complete = async (target?: import("./types.ts").SyncHead) => {
+      const complete = async (target?: import("./types.ts").SyncHead, syncGroups?: string[]) => {
         if (repairing || settled) return;
         repairing = true;
-        if (params.repair) await params.repair(target, socket.signal);
+        if (params.repair) await params.repair(target, socket.signal, syncGroups);
         do {
           if (!isCurrent() || settled) return;
           for (const frame of buffer) {
@@ -584,7 +592,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (raw.length + bytes > this.maxHandshakeBytes) return restart("hello buffer overflow");
         const msg = isSyncbaseBinary(raw) ? decodeWire<any>(raw) : JSON.parse(new TextDecoder().decode(raw));
         if (msg.type === "hello_ack" || (msg.type === "subscribed" && msg.ackId === 0 && !msg.capabilities?.includes("hello_ack"))) {
-          void complete(msg.type === "hello_ack" ? msg : undefined).catch(err => restart("repair failed", err));
+          void complete(msg.type === "hello_ack" ? msg : undefined, msg.syncGroups).catch(err => restart("repair failed", err));
         } else if (["subscribed", "upgrade_required", "scope_revoked", "revoke"].includes(msg.type)) this.handleMessage(ev);
         else {
           bytes += raw.length;

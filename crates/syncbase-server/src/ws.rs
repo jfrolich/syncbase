@@ -17,7 +17,7 @@
 //!   (`{ spec, syncGroups?, analyze? }`) are answered `result { id, result }`
 //!   (what the HTTP endpoint answers) or `error { id, error, status }`
 //!
-//! Server to client: `hello_ack { headSeq, capabilities }` after installing
+//! Server to client: `hello_ack { headSeq, syncGroups, capabilities }` after installing
 //! subscriptions, `delta { batch }` with visible events and `evictedKeys`
 //! together for each commit group that changes the connection's view,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
@@ -412,6 +412,11 @@ fn on_message(
                 c.last_sent = c.last_sent.max(head);
                 let mut fields = vec![
                     ("headSeq".into(), WireValue::number(head as f64)),
+                    // Which of the groups it asked for the user has: a client drops the rows of the others.
+                    (
+                        "syncGroups".into(),
+                        WireValue::Array(c.user.sync_groups.iter().cloned().map(WireValue::String).collect()),
+                    ),
                     (
                         "capabilities".into(),
                         WireValue::Array(vec![WireValue::String(
