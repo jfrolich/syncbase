@@ -655,8 +655,9 @@ impl Workspace {
             events: std::mem::take(&mut events),
             rejected: Vec::new(),
         };
-        if engine.apply_server_batch(&batch).is_err() {
+        if let Err(err) = engine.apply_server_batch(&batch) {
             self.wal.clear_staged();
+            refused(err)?;
             // Nothing of the batch applied: apply its events one at a time, renumbered,
             // and reject the ones the engine refuses.
             let mut kept = Vec::with_capacity(planned.len());
@@ -675,6 +676,7 @@ impl Workspace {
                     }
                     Err(err) => {
                         self.wal.clear_staged();
+                        let err = refused(err)?;
                         outcomes[p.request]
                             .rejected
                             .extend(p.ids.iter().map(|c| RejectedEvent {
@@ -1108,6 +1110,20 @@ impl History {
     }
 }
 
+/// The error of an engine that refuses an event. One of the store says nothing
+/// about the event: the commit fails, and its client tries again.
+fn refused(e: Error) -> Result<Error> {
+    match e {
+        Error::Storage(_)
+        | Error::NotFound(_)
+        | Error::BlockTransform(_)
+        | Error::ManifestConflict { .. }
+        | Error::Conflict(_)
+        | Error::Fenced { .. } => Err(e),
+        e => Ok(e),
+    }
+}
+
 /// A planned event of a commit group (the event itself goes alongside).
 struct Planned {
     request: usize,
@@ -1341,6 +1357,21 @@ mod tests {
     fn rows(ws: &Workspace) -> Result<usize> {
         ws.bootstrap(&["M".into()], &SyncFilter::default())
             .map(|r| r.0.len())
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_fails_a_commit_and_does_not_reject_it() {
+        let root = temp("full");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        *ws.wal.faults().room.lock() = Some(20);
+        // A rejected mutation is one that its client drops.
+        ws.commit(put("2")).await.unwrap_err();
+        *ws.wal.faults().room.lock() = None;
+        let again = ws.commit(put("2")).await.unwrap();
+        assert_eq!((again.events.len(), again.head_seq), (1, 2));
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
