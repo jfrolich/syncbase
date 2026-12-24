@@ -109,8 +109,8 @@ follow `yrs`.
 **Swift and Kotlin**
 
 - A command handler that throws, or an internal failure, gives an error. A release build of the
-  Rust library ends the app. The handlers of our Swift and Kotlin packages turn what the app throws
-  into an error themselves, so only an app that uses the generated bindings directly sees this.
+  Rust library ends the app. Our Swift package turns what an app's command throws into an error
+  itself, so only an app that uses the generated bindings directly sees this.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
 - A process can hold about 65,500 objects.
 - There are no libraries for Intel Macs, the iOS simulator on them, or 32-bit and x86-64 Android.
