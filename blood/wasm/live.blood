@@ -150,7 +150,7 @@ priv fn fresh_result(mut s: Engine, data: [u8]) -> str needs { syncbase.core.Obj
     let (result, _) = syncbase.core.run_subscription(s.e, req, mut s.caches)
     reword(mut s, req, mut result)
     // Only an update writes results: take this one out of an update with nothing else.
-    let text = syncbase.core.utf8(syncbase.core.UpdateHeader { results: [result] }.encode()?)?
+    let text = syncbase.core.utf8(syncbase.core.UpdateHeader { results: [result] }.encode())?
     let start = "{\"epoch\":0,\"appliedLocalSeq\":0,\"results\":[".len()
     text[start..text.len() - 2].clone()
 }
