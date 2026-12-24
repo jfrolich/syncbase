@@ -46,7 +46,7 @@ fn stage(path: str, data: [u8]) -> (str, std.os.Fd) from {} needs { std.sys.Fs }
     let fd = std.sys.Fs.open(tmp, .Truncate)?
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
-        let _ = try std.sys.Fs.remove(tmp)
+        std.sys.Fs.remove(tmp) ?? ()
         fail e
     } }
     (tmp, move fd)
@@ -55,7 +55,7 @@ fn stage(path: str, data: [u8]) -> (str, std.os.Fd) from {} needs { std.sys.Fs }
 fn discard(move staged: (str, std.os.Fd)) needs { std.sys.Fs } {
     let (tmp, fd) = move staged
     std.sys.Fs.close_quiet(move fd)
-    let _ = try std.sys.Fs.remove(tmp)
+    std.sys.Fs.remove(tmp) ?? ()
 }
 /// Put what `stage` made in the place of `path`, once it is durable.
 fn publish(root: str, path: str, move staged: (str, std.os.Fd)) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -63,7 +63,7 @@ fn publish(root: str, path: str, move staged: (str, std.os.Fd)) needs { std.sys.
     let synced = try std.sys.Fs.sync(fd, .Stable)
     std.sys.Fs.close_quiet(move fd)
     if synced.is_err() || (try std.sys.Fs.rename(tmp, path)).is_err() {
-        let _ = try std.sys.Fs.remove(tmp)
+        std.sys.Fs.remove(tmp) ?? ()
         fail .Storage
     }
     sync_dir(root)?
