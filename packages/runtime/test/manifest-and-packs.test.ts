@@ -782,7 +782,7 @@ describe("authorized page prefixes", () => {
       await expect(repair({ headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
       expect(first.host.opfsHost!.workspaceCursor).toBe(3);
     }
-    await first.host.opfsHost!.flushL0(true);
+    await first.host.opfsHost!.flushL0();
     first.host.dispose();
     const reopened = open();
     await reopened.host.withEngine(async h => {

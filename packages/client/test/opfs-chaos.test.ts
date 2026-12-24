@@ -22,10 +22,10 @@ import {
   field,
   model,
   type OpfsDirectoryHandleLike,
-  type OpfsFileHandleLike,
   type PendingMutation,
   type RustWasmModule,
 } from "../src/index.ts";
+import { createSyncAccessOpfs, killSweep } from "./opfs-kill.ts";
 import { rid } from "./rid.ts";
 
 @model({ name: "Note", loadStrategy: "instant" })
@@ -35,109 +35,6 @@ class Note extends Model {
 }
 
 const SCHEMA_JSON = JSON.stringify(buildSchemaDescriptor([Note]));
-
-type FaultHook = (fileKey: string, op: "truncate" | "write" | "flush") => void;
-
-/**
- * Simulates Chrome/Safari Dedicated Worker OPFS (`createSyncAccessHandle`) with
- * injectable faults after `truncate(0)` or during `write()`.
- */
-function createSyncAccessOpfs(): {
-  root: OpfsDirectoryHandleLike;
-  files: Map<string, Uint8Array>;
-  setFault: (hook: FaultHook | null) => void;
-} {
-  const files = new Map<string, Uint8Array>();
-  let faultHook: FaultHook | null = null;
-
-  function makeDir(prefix: string): OpfsDirectoryHandleLike {
-    return {
-      async getDirectoryHandle(name) {
-        return makeDir(`${prefix}${name}/`);
-      },
-      async getFileHandle(name, opts) {
-        const key = `${prefix}${name}`;
-        if (!opts?.create && !files.has(key)) {
-          throw new DOMException(`Not found: ${key}`, "NotFoundError");
-        }
-        if (opts?.create && !files.has(key)) {
-          files.set(key, new Uint8Array(0));
-        }
-        const handle: OpfsFileHandleLike = {
-          async createSyncAccessHandle() {
-            return {
-              getSize() {
-                return (files.get(key) ?? new Uint8Array(0)).byteLength;
-              },
-              truncate(newSize: number) {
-                const cur = files.get(key) ?? new Uint8Array(0);
-                const next = new Uint8Array(newSize);
-                next.set(cur.subarray(0, Math.min(cur.byteLength, newSize)));
-                files.set(key, next);
-                faultHook?.(key, "truncate");
-              },
-              read(buf: ArrayBufferView, opts?: { at?: number }) {
-                const at = opts?.at ?? 0;
-                const src = files.get(key) ?? new Uint8Array(0);
-                const dst = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-                const slice = src.subarray(at, at + dst.byteLength);
-                dst.set(slice);
-                return slice.byteLength;
-              },
-              write(buf: ArrayBufferView, opts?: { at?: number }) {
-                faultHook?.(key, "write");
-                const at = opts?.at ?? 0;
-                const src = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-                const cur = files.get(key) ?? new Uint8Array(0);
-                const end = at + src.byteLength;
-                const next = new Uint8Array(Math.max(cur.byteLength, end));
-                next.set(cur);
-                next.set(src, at);
-                files.set(key, next);
-                return src.byteLength;
-              },
-              flush() {
-                faultHook?.(key, "flush");
-              },
-              close() {},
-            };
-          },
-        };
-        return handle;
-      },
-      async removeEntry(name, opts) {
-        const target = `${prefix}${name}`;
-        files.delete(target);
-        if (opts?.recursive) {
-          const dirPrefix = `${target}/`;
-          for (const k of Array.from(files.keys())) {
-            if (k.startsWith(dirPrefix)) files.delete(k);
-          }
-        }
-      },
-      async *keys() {
-        const seen = new Set<string>();
-        for (const k of files.keys()) {
-          if (!k.startsWith(prefix)) continue;
-          const rest = k.slice(prefix.length);
-          const seg = rest.split("/")[0]!;
-          if (!seen.has(seg)) {
-            seen.add(seg);
-            yield seg;
-          }
-        }
-      },
-    };
-  }
-
-  return {
-    root: makeDir(""),
-    files,
-    setFault(hook) {
-      faultHook = hook;
-    },
-  };
-}
 
 function makeBatch(seq: number, id: string, title: string) {
   return JSON.stringify({
@@ -190,6 +87,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-db");
+    host1.setSyncGroups([]);
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed v1"));
     await host1.idle();
 
@@ -215,7 +113,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     // Also inject QuotaExceededError on PRIMARY `pending.sbw1` write RIGHT AFTER truncate(0)!
     opfs.setFault((key, op) => {
       if (key.endsWith("/pending.sbw1") && op === "write") {
-        throw new DOMException("Quota exceeded", "QuotaExceededError");
+        throw new DOMException("No room for writes", "QuotaExceededError");
       }
     });
     const p2 = makePending(rid("offline-2"), "Unsent offline draft 2");
@@ -223,6 +121,8 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     await host1.trackLiveWrite(p2);
     await host1.idle();
     expect(opfs.files.get("syncbase-chaos-db/pending.sbw1")?.byteLength).toBe(0);
+    // `save()` resolved, as the server still gets the write: the app hears that it is not saved.
+    expect(host1.storageError).toBe("No room for writes");
 
     // Session 2 (cold reopen after crash, quota cleared): MUST recover BOTH confirmed rows AND BOTH pending mutations!
     opfs.setFault(null);
@@ -244,6 +144,24 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       `ce-${rid("offline-1")}`,
       `ce-${rid("offline-2")}`,
     ]);
+
+    // Only the backup of the manifest is good: a save that fails now does not harm it.
+    opfs.setFault((key, op) => { if (key.includes("manifest.json") && op === "write") throw new DOMException("Quota exceeded", "QuotaExceededError"); });
+    await host2.applyServerBatch(makeBatch(3, "n-3", "Confirmed v3"));
+    await host2.flushL0();
+    opfs.setFault(null);
+    const host3 = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => opfs.root, idleFlushMs: 0 });
+    expect(await host3.init(SCHEMA_JSON, "chaos-db")).toMatchObject({ headSeq: 2, hasSnapshot: true });
+
+    // With room again, the next flush makes the save that failed, though nothing changed since.
+    host3.setSyncGroups([]);
+    opfs.setFault((key, op) => { if (key.includes("manifest.json") && op === "write") throw new DOMException("Quota exceeded", "QuotaExceededError"); });
+    await host3.applyServerBatch(makeBatch(3, "n-3", "Confirmed v3"));
+    await host3.flushL0();
+    opfs.setFault(null);
+    await host3.flushL0();
+    const host4 = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => opfs.root, idleFlushMs: 0 });
+    expect(await host4.init(SCHEMA_JSON, "chaos-db")).toMatchObject({ headSeq: 3, hasSnapshot: true });
   });
 
   test("survives QuotaExceededError during .bak pre-write and torn segment object writes", async () => {
@@ -256,6 +174,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-bak-db");
+    host1.setSyncGroups([]);
     await host1.applyServerBatch(makeBatch(1, "n-1", "Stable v1"));
     await host1.idle();
 
@@ -282,6 +201,10 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     expect(rows.map((r) => r.key.id)).toEqual(["n-1"]);
   });
 
+  test.each(["group lost", "group gained"] as const)("a host killed during a %s reopens as it was before or after", async (scenario) => {
+    expect((await killSweep({ scenario, partitions: true, scoped: true }, { every: 17 })).problems).toEqual([]);
+  });
+
   test("a host killed after a compaction or eviction keeps the rows that changed since the last flush", async () => {
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const cases = {
@@ -292,7 +215,9 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       const opfs = createSyncAccessOpfs();
       const open = async () => {
         const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => opfs.root, idleFlushMs: 0 });
-        return { host, headSeq: (await host.init(SCHEMA_JSON, name)).headSeq };
+        const { headSeq } = await host.init(SCHEMA_JSON, name);
+        host.setSyncGroups([]);
+        return { host, headSeq };
       };
       const { host } = await open();
       for (const [i, id] of ["edited", "leaves", "other", "stays"].entries()) {
@@ -322,6 +247,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       const open = async (root: OpfsDirectoryHandleLike, onStep = () => {}) => {
         const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => root, idleFlushMs: 0, scheduleStep: async (step) => { onStep(); step(); } });
         await host.init(SCHEMA_JSON, "clash");
+        host.setSyncGroups([]);
         return host;
       };
       const from = (partitionId: string, seq: number, id: string) => {
@@ -347,6 +273,45 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  test("a host killed after a clear that came in while a flush ran keeps the replica saved before", async () => {
+    const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
+    let steps = 0;
+    for (let at = 0; at <= steps; at++) {
+      const { root, files, setFault } = createSyncAccessOpfs();
+      const saved: Array<Map<string, Uint8Array>> = [];
+      let step = -1;
+      let cleared: Promise<unknown> | undefined;
+      const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => root, idleFlushMs: 0, stepBudgetMs: 0, scheduleStep: async (run) => {
+        if (step >= 0 && step++ === at) cleared = host.clearOpfs(true);
+        run();
+      } });
+      await host.init(SCHEMA_JSON, "clear");
+      host.setSyncGroups([]);
+      const add = (seq: number) => host.applySyncPage((engine) => {
+        engine.applyServerBatch(makeBatch(seq, rid(`n${seq}`), "x"));
+        host.advanceSource(seq);
+      });
+      for (const seq of [1, 2]) {
+        await add(seq);
+        await host.flushL0();
+      }
+      await add(3);
+      setFault((_key, op) => void (op !== "write" && saved.push(new Map(files))));
+      step = 0;
+      await host.flushL0();
+      steps = Math.max(steps, step - 1);
+      await cleared;
+      await host.flushL0();
+      for (const copy of saved) {
+        const reopened = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(copy).root, idleFlushMs: 0 });
+        await reopened.init(SCHEMA_JSON, "clear");
+        expect([at, reopened.complete, decodeRows(reopened.engine!.exportConfirmedRows!(false)).length]).toEqual([at, true, reopened.workspaceCursor]);
+      }
+      expect([at, cleared === undefined]).toEqual([at, at > steps]);
+    }
+    expect(steps).toBeGreaterThan(2);
   });
 
   test("a host opens on full storage, and a saved write it drops is reported once the file is saved without it", async () => {
@@ -407,6 +372,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
       autoFlushThreshold: 1,
     });
     await host1.init(SCHEMA_JSON, "chaos-corrupt-db");
+    host1.setSyncGroups([]);
     await host1.applyServerBatch(makeBatch(1, "n-1", "Confirmed"));
     await host1.idle();
     const pending = makePending(rid("offline-keep"), "Must survive corrupt cache");

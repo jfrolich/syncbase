@@ -796,8 +796,11 @@ export class SharedSyncbaseHost {
         return host.syncState();
       case "evictRows":
         return this._sync.evictRows(req.keys, req.atSeq);
-      case "flushL0":
-        return host.flushL0();
+      case "flushL0": {
+        const flushed = await host.flushL0();
+        if (host.storageError) throw new Error(host.storageError);
+        return flushed;
+      }
       case "clearOpfs":
         this._sync.forgetSlices();
         return host.clearOpfs();
@@ -1111,9 +1114,6 @@ export class SharedSyncbaseHost {
     this._asks.add(asking);
   }
 
-  /** Window queries being asked of the server (`settled` waits for the ones the server answers). */
-  private readonly _asks = new Set<Promise<void>>();
-  private readonly _askWaiting: Array<() => void> = [];
   /** The view shows what the replica gives instead of waiting for an answer. */
   private unanswered(tab: TabSession, w: WaitingSub): void {
     if (tab.remoteSubs.get(w.req.subId) === w && tab.liveTab !== undefined) this._opfsHost?.engine?.liveUnanswered?.(tab.liveTab, w.req.subId);
@@ -1128,6 +1128,9 @@ export class SharedSyncbaseHost {
     }, ANSWER_WAIT_MS);
   }
 
+  /** Window queries being asked of the server (`settled` waits for the ones the server answers). */
+  private readonly _asks = new Set<Promise<void>>();
+  private readonly _askWaiting: Array<() => void> = [];
   private _askSlots = MAX_WINDOW_ASKS;
 
   /**

@@ -50,6 +50,8 @@ describe("Real Rust syncbase-wasm end-to-end integration", () => {
     const up1 = emittingTransport();
     const tab1 = hostStore({ models: [Issue], transport: up1.transport, opfs, syncGroups: ["team:eng"] });
     await tab1.store.connect();
+    // The replica follows the row: one of a partial model that nothing asked for goes at the next start.
+    await tab1.store.load(Issue, rid("i1"));
 
     // Apply initial confirmed row via server batch and flush to immutable SBSEG001 bytes!
     up1.emit({

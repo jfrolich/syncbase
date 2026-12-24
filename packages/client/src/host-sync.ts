@@ -70,7 +70,7 @@ export interface HostSyncStatus {
   provisional: number;
   /** Writes the host holds for the server. */
   pending: number;
-  /** The sync groups the host syncs (the union of its tabs'). */
+  /** The sync groups whose rows the replica holds (before the first bootstrap: the ones its tabs ask for). */
   syncGroups: string[];
   /** The last sync error (cleared by the next success). */
   error: string | null;
@@ -79,6 +79,11 @@ export interface HostSyncStatus {
   idClashes?: IdClash[];
   /** Writes that will not reach the server, or that it refused when their tab was closed (up to 100). */
   droppedWrites?: DroppedWrite[];
+  /**
+   * Why the browser's storage did not take the last save (it is full): the waiting writes, or the
+   * replica, are in memory only and lost when the app closes. Saved again with the next change.
+   */
+  storageError?: string;
   /**
    * The host of another build of the app (an older worker whose tabs are still open) keeps the
    * local database and did not hand it over (`OpfsWorkerHostOptions.onDatabaseUnavailable`):
@@ -247,11 +252,13 @@ export class HostSync {
   });
   private _upstream: UpstreamState = { status: "idle" };
   private _bootstrapped = false;
-  /** Only a successful snapshot can grow coverage. A request can only narrow it. */
-  private _heldGroups: string[] | null = null;
+  /** The engine host once it opened the replica (`restoreSlices`). */
+  private _host: OpfsWorkerHost | null = null;
+  /** The groups asked of the server: the tabs', and the replica's (`applyGroups`). Which ones the replica holds, the host says. */
   private _requestedGroups: string[] | null = null;
-  private get groupsBehind(): boolean {
-    return !!this._requestedGroups?.some(g => !this._heldGroups?.includes(g));
+  /** Whether the replica lacks the rows of one of `groups`. */
+  private lacks(host: OpfsWorkerHost, groups: readonly string[]): boolean {
+    return !host.syncGroups || groups.some(g => !host.syncGroups!.includes(g));
   }
   private _connection: ConnectionState = "disconnected";
   private _syncing: HostSyncStatus["syncing"] = null;
@@ -262,7 +269,6 @@ export class HostSync {
   private readonly _kept = new Map<string, Kept>();
   /** `followWrite` added rows since the connection was last given the set. */
   private _followedAnew = false;
-  private _slicesRestored = false;
   private readonly _partialLoads = new Map<string, Promise<void>>();
   /** Slices being fetched: subscribed before their rows are asked for (section 8.9). */
   private readonly _fetching = new Map<string, { slice: SliceKey; n: number }>();
@@ -316,7 +322,7 @@ export class HostSync {
     if (!this._connectRequested || !host?.engine) return;
     this._connectRequested = false;
     if (this._bootstrapped || !this._deps.transport() || this._upstream.status !== "idle") return;
-    if (this.replicaRestored(host)) return;
+    if (host.complete) return;
     this.hold(new Set(this.instantModels(host)));
   }
 
@@ -379,7 +385,7 @@ export class HostSync {
     tab.online = true;
     this.restoreSlices(host);
     // A restored replica is usable at once; the catch-up follows.
-    if (this.replicaRestored(host)) this._bootstrapped = true;
+    if (host.complete) this._bootstrapped = true;
     await this.applyGroups();
     try {
       await this.goOnline();
@@ -418,10 +424,11 @@ export class HostSync {
     });
   }
 
-  private changeGroups(update: () => void): Promise<number> {
+  /** `removed`: only those leave the replica. Without it, every group outside the tabs' union does. */
+  private changeGroups(update: () => void, removed?: Set<string>): Promise<number> {
     const run = this.groupTransition.then(() => {
       update();
-      return this.applyGroups(true);
+      return this.applyGroups(true, removed);
     });
     // Serialize local purges, not network repair. A later revoke must be
     // able to cancel a growth bootstrap or handshake that is still waiting.
@@ -430,9 +437,9 @@ export class HostSync {
       if (!change) return 0;
       if (change.epoch === this.authEpoch) {
         if (this.wantsOnline()) await this.goOnline();
-        else if (this.groupsBehind && this._bootstrapped) {
+        else if (this._host?.complete && this.lacks(this._host, this._requestedGroups!)) {
           const signal = this._auth.signal;
-          await this.enqueue(() => this.rebootstrap(signal));
+          await this.enqueue(() => this.rebootstrap(signal, this._requestedGroups!));
         }
         this.pushStatus();
       }
@@ -447,7 +454,7 @@ export class HostSync {
       for (const t of this._tabs.values()) {
         if (t.params) t.params = { ...t.params, syncGroups: t.params.syncGroups.filter((g) => !gone.has(g)) };
       }
-    });
+    }, gone);
   }
 
   /**
@@ -564,7 +571,7 @@ export class HostSync {
       if (counts !== undefined) await this.fetchPendingBases(host, counts);
       if (epoch !== this.readEpoch) return;
       const partitioned = Object.keys(host.partitionSeqs).length > 0;
-      const synced = (this._bootstrapped || this.replicaRestored(host)) && Boolean(this._deps.transport()?.fetchDelta);
+      const synced = host.complete && Boolean(this._deps.transport()?.fetchDelta);
       const head = host.workspaceCursor;
       const newest = rows.reduce((n, r) => Math.max(n, r.row.updatedSeq ?? 0), 0);
       const behind = synced && (partitioned ? rows.length > 0 : newest > head || (headSeq > head && host.liveWrites().length > 0));
@@ -673,17 +680,11 @@ export class HostSync {
   }
 
   /**
-   * The groups the replica syncs: the tabs' union once one connected (`applyGroups`). Before
-   * that, a restored replica's are the groups it was saved with plus the tabs': a restarted host
-   * whose tabs are all offline still loads slices, and its catch-up may turn into a rebootstrap;
-   * fetched for no groups, that cleared every row and kept the server's cursor
-   * (`sync loop, regression seed 269268543`).
+   * The groups rows are fetched for: those the replica holds, so that it never holds rows of a
+   * group it does not name. Until a bootstrap finished, the ones asked for.
    */
-  private groups(host?: OpfsWorkerHost): string[] {
-    if (this._requestedGroups) return this._requestedGroups;
-    if (host?.engine) this.replicaRestored(host);
-    const saved = this._replicaRestored ? this._replicaGroups : null;
-    return saved ? [...new Set([...saved, ...this.unionGroups()])].sort() : this.unionGroups();
+  private groups(): string[] {
+    return this._host?.syncGroups ?? this._requestedGroups ?? this.unionGroups();
   }
 
   /** Slices the replica holds whole. */
@@ -787,11 +788,12 @@ export class HostSync {
       durableSeq: this._durableSeq === null ? null : Math.min(this._durableSeq, head),
       provisional: this._provisional.size,
       pending: host?.livePendingCount ?? 0,
-      syncGroups: [...this.groups(host ?? undefined)],
+      syncGroups: [...this.groups()],
       error: this._error,
       upgradeRequired: this._upgradeRequired,
       ...(host?.idClashes.size ? { idClashes: [...host.idClashes.values()] } : {}),
       ...(host?.droppedWrites.length ? { droppedWrites: [...host.droppedWrites] } : {}),
+      ...(host?.storageError ? { storageError: host.storageError } : {}),
     };
   }
 
@@ -871,27 +873,13 @@ export class HostSync {
     });
   }
 
-  private _replicaRestored: boolean | null = null;
-  /** The groups a restored replica was saved with. */
-  private _replicaGroups: string[] | null = null;
-
-  /** The host opened a replica with a cursor (decided once, before any slice of this session moves the head). */
-  private replicaRestored(host: OpfsWorkerHost): boolean {
-    if (this._replicaRestored === null) {
-      this._replicaRestored = host.synced && (host.workspaceCursor > 0 || Object.keys(host.partitionSeqs).length > 0);
-      this._replicaGroups = host.syncGroups;
-    }
-    return this._replicaRestored;
-  }
-
   /**
    * Take over what the replica was saved with, once: right after the host opened it, before a tab
    * is answered. `trim`: no tab shows rows of it yet, so the ones used longest ago may go.
    */
   restoreSlices(host: OpfsWorkerHost, trim = false): void {
-    this.replicaRestored(host);
-    if (this._slicesRestored) return;
-    this._slicesRestored = true;
+    if (this._host) return;
+    this._host = host;
     for (const { rows = "whole", facts, ...slice } of JSON.parse(host.slicesJson) as SavedSlice[]) {
       // Of a schema that had it: the server would refuse to fetch it again.
       if (!this.inSchema(host, slice)) continue;
@@ -917,44 +905,35 @@ export class HostSync {
   }
 
   /**
-   * The only cleanup of the replica: as the app starts, the lists and rows used longest ago leave
-   * it, past `LISTS_KEPT` and `ROWS_KEPT`, with the rows of those lists that nothing kept holds.
-   * A row with a waiting write, which is followed, stays: an eviction drops the write. While the app runs a row
-   * goes only when the server says so or the app asks (`evictRows`).
+   * The only cleanup of the replica, as the app starts: the lists and rows used longest ago leave
+   * it, past `LISTS_KEPT` and `ROWS_KEPT`, and so does every row that nothing kept holds. Of the
+   * rows only queries that name no list brought in, the `ROWS_KEPT` changed last stay, so those
+   * queries still show something offline. A row with a waiting write, which is followed, stays: an
+   * eviction drops the write. While the app runs a row goes only when the server says so or the
+   * app asks (`evictRows`).
    */
   private trim(host: OpfsWorkerHost): void {
     const engine = host.engine!;
+    const models = Object.entries(this.schema(host)?.models ?? {}).flatMap(([name, m]) => m.loadStrategy === "partial" && !m.scope ? [name] : []);
+    if (models.length === 0 || !host.complete) return;
     const kept = [...this._kept.values()];
     const waiting = new Set<string>();
     for (const p of pendingInEngine(host)) for (const key of rowsOf(p.op, p.rows)) waiting.add(rowKey(key));
     const ids = kept.filter(({ slice: s }) => s.indexName === "id" && !waiting.has(rowKey({ model: s.model, id: s.keyValue })));
     const lists = kept.filter(({ slice: s }) => s.indexName !== "id");
-    const dropped = [...ids.slice(0, -ROWS_KEPT), ...lists.slice(0, -LISTS_KEPT)];
-    if (dropped.length === 0) return;
-    for (const { slice } of dropped) this._kept.delete(sliceKey(slice));
-    const covered = this.covering(host);
-    const gone = new Map<string, RowKey>();
-    for (const { slice: s } of dropped) {
-      const one = s.indexName === "id" ? engine.getRawConfirmed?.(s.model, s.keyValue) : undefined;
-      const rows = s.indexName === "id" ? (one ? [{ key: { model: s.model, id: s.keyValue }, row: decodeRow(one) }] : [])
-        : decodeRows(isModelSlice(s) ? engine.scanModel(s.model) : engine.scanIndex(s.model, s.indexName, s.keyValue));
-      for (const { key, row } of rows) if (!covered(key, row)) gone.set(rowKey(key), key);
-    }
+    for (const { slice } of [...ids.slice(0, -ROWS_KEPT), ...lists.slice(0, -LISTS_KEPT)]) this._kept.delete(sliceKey(slice));
+    const slices = [...this._kept.values()].flatMap(({ slice: s }) => isModelSlice(s) ? [] : [[s.model, s.indexName, s.keyValue]]);
+    const spare = new Map<string, number>([...this._kept.values()].flatMap(({ slice: s }) => isModelSlice(s) ? [[s.model, ROWS_KEPT]] : []));
+    const gone = (JSON.parse(engine.uncoveredRows(JSON.stringify(models), JSON.stringify(slices))) as RowKey[]).filter(({ model }) => {
+      const left = spare.get(model) ?? 0;
+      spare.set(model, left - 1);
+      return left <= 0;
+    });
+    if (gone.length === 0) return;
     // A query of the whole model that is kept may have shown some of them.
-    const models = new Set([...gone.values()].map((k) => k.model));
-    for (const k of this._kept.values()) if (isModelSlice(k.slice) && models.has(k.slice.model)) k.facts.clear();
-    host.evictAtOpen([...gone.values()]);
-  }
-
-  /**
-   * Whether a kept list or row by id holds a row. The window of a model holds none: one query
-   * that names no slice would keep every row there ever was.
-   */
-  private covering(host: OpfsWorkerHost): (key: RowKey, row: RowState) => boolean {
-    const lists = [...this._kept.values()].flatMap(({ slice: s }) =>
-      s.indexName === "id" || isModelSlice(s) ? [] : [{ model: s.model, matches: this.sliceFilter(host, s) }]);
-    return ({ model, id }, row) => this._kept.has(sliceKey({ model, indexName: "id", keyValue: id })) ||
-      lists.some((l) => l.model === model && l.matches((f) => (row.fields[f] as { value?: unknown } | undefined)?.value));
+    const changed = new Set(gone.map((k) => k.model));
+    for (const k of this._kept.values()) if (isModelSlice(k.slice) && changed.has(k.slice.model)) k.facts.clear();
+    host.evictAtOpen(gone);
   }
 
   /** Servers hash a row's typed values, so a key is written as they write it (`"0"` names `false` too). */
@@ -1032,14 +1011,17 @@ export class HostSync {
   }
 
   /**
-   * `revoking`: groups were taken away (`setSyncGroups`, a revoke), so rows outside the new
-   * union go even when the replica's groups are unknown. A connect never purges: it only adds
-   * groups (tabs reconnect one by one after a reload, so the first one's groups are not the
-   * union yet; dropping the others' rows would drop their pending writes with them).
+   * `revoking`: groups were taken away, by a tab (`setSyncGroups`: rows outside the new union go,
+   * even when the replica's groups are unknown) or by the server (`removed`). A connect never
+   * purges: it only adds groups (tabs reconnect one by one after a reload, so the first one's
+   * groups are not the union yet; dropping the others' rows would drop their pending writes with
+   * them). The groups the replica was saved with are asked for too, and the server's answer says
+   * which of them the user still has (`confirmGroups`).
    */
-  private async applyGroups(revoking = false) {
-    const prev = this._requestedGroups ?? (this._replicaRestored ? this._replicaGroups : null);
-    const next = revoking || prev === null ? this.unionGroups() : [...new Set([...prev, ...this.unionGroups()])].sort();
+  private async applyGroups(revoking = false, removed?: Set<string>) {
+    const prev = this._requestedGroups ?? this._host?.syncGroups ?? null;
+    const next = prev === null || (revoking && !removed) ? this.unionGroups()
+      : [...new Set([...prev, ...this.unionGroups()])].filter(g => !removed?.has(g)).sort();
     if (!this.purgePending && this._requestedGroups && prev?.length === next.length && prev.every((g, i) => g === next[i])) return;
     // Invalidate reads before yielding. Even a superseded transition must run
     // its purge: the successor only knows which groups it removed itself.
@@ -1054,27 +1036,44 @@ export class HostSync {
     this._requestedGroups = next;
     const purged = await this.enqueue(async () => {
       const host = await this._deps.ready();
-      const held = this._heldGroups ?? (this.replicaRestored(host) ? host.syncGroups : null);
-      this._heldGroups = held?.filter(g => next.includes(g)) ?? [];
-      host.setSyncGroups(this._heldGroups);
       this._basesAsked.clear();
       if (!this.purgePending && (!revoking || (prev && prev.every(g => next.includes(g))))) return 0;
       this.purgePending = true;
-      const n = host.purge(next);
-      this.scopes.parentsChanged(host);
-      this._deps.flushLive();
-      for (const k of this._kept.values()) k.facts.clear();
-      host.slicesChanged();
-      this._deps.batchApplied?.(null);
-      if (this.hasProvisionalState()) {
-        await this.rebootstrap(this._auth.signal);
-        await this.replayProvisional(host);
-      }
-      await host.flushL0(true);
+      const n = await this.dropGroups(host, next, this._auth.signal);
       this.purgePending = false;
       return n;
     });
     return { epoch, purged };
+  }
+
+  /** Take out the rows of every group outside `allowed`, and the unsent writes on them (`droppedWrites`). Returns how many rows went. */
+  private async dropGroups(host: OpfsWorkerHost, allowed: string[], signal: AbortSignal): Promise<number> {
+    if (host.syncGroups) host.setSyncGroups(host.syncGroups.filter(g => allowed.includes(g)));
+    this.invalidateReads();
+    const n = host.purge(allowed);
+    this.scopes.parentsChanged(host);
+    this._deps.flushLive();
+    for (const k of this._kept.values()) k.facts.clear();
+    host.slicesChanged();
+    this._deps.batchApplied?.(null);
+    if (this.hasProvisionalState()) {
+      await this.rebootstrap(signal);
+      await this.replayProvisional(host);
+    }
+    await host.flushL0();
+    return n;
+  }
+
+  /**
+   * The server said which of the groups asked for the user has (`given`): the rows of the others
+   * go, and the replica is fetched again when it lacks the rows of one.
+   */
+  private async confirmGroups(host: OpfsWorkerHost, given: string[], signal: AbortSignal, replace = false): Promise<void> {
+    if (host.syncGroups?.some(g => !given.includes(g))) await this.dropGroups(host, given, signal);
+    // The rows may be of events that are gone (`rollbackProvisional`).
+    const provisional = this.hasProvisionalState();
+    if (provisional || replace || this.lacks(host, given)) await this.rebootstrap(signal, given);
+    if (provisional) await this.replayProvisional(host);
   }
 
   private disconnectUpstream(): void {
@@ -1146,22 +1145,17 @@ export class HostSync {
     if (this._disposed) return;
     const p = this.defaultParams();
     const pSeqs = host.partitionSeqs;
-    const groups = this.groups(host);
+    const groups = this._requestedGroups ?? this.groups();
     await transport.connect({
-      repair: async (target, socketSignal) => {
+      repair: async (target, socketSignal, given = groups) => {
         attempt.throwIfAborted();
         const signal = socketSignal ? AbortSignal.any([attempt, socketSignal]) : attempt;
         this._socketSignal = signal;
         this._repair = {};
         await this.enqueue(async () => {
           signal.throwIfAborted();
-          if (this.hasProvisionalState()) {
-            // The transport owns retries and cancellation for this attempt.
-            await this.rebootstrap(signal);
-            await this.replayProvisional(host);
-          } else if (this.missing().length > 0 || target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!))) {
-            await this.rebootstrap(signal);
-          }
+          // The transport owns retries and cancellation for this attempt.
+          await this.confirmGroups(host, given, signal, target?.partitionSeqs && Object.keys(host.partitionSeqs).some(pid => !(pid in target.partitionSeqs!)));
           await this.catchUp(host, target, signal);
         });
       },
@@ -1205,21 +1199,21 @@ export class HostSync {
   private async ensureBootstrapped(host: OpfsWorkerHost, signal: AbortSignal): Promise<void> {
     const transport = this._deps.transport();
     if (!transport) return;
-    // Whether the replica had the server's state when the host opened it: slices loaded since
-    // (before this bootstrap) move the engine's head but do not make it a synced replica.
-    const hasCursor = this.replicaRestored(host) || this._bootstrapped;
-    if (hasCursor && (this.groupsBehind || this.missing().length > 0)) await this.rebootstrap(signal);
-    else if (hasCursor && transport.fetchDelta && !transport.repairsOnConnect) await this.catchUp(host, undefined, signal);
-    // Slices loaded before the first bootstrap (offline, or while it failed) hold their rows as
-    // of their fetch: the snapshot's cursor would skip every event of them in between, so their
-    // rows are fetched again with it (`sync loop, regression seed 1981513777`).
-    else if (!hasCursor && (this.slices().length > 0 || host.workspaceCursor > 0 || Object.keys(host.partitionSeqs).length)) await this.rebootstrap(signal);
-    else if (!hasCursor) await this.bootstrap(host, signal);
+    if (host.complete) {
+      // A transport that repairs on connect catches up then, for the groups the server confirms.
+      if (transport.repairsOnConnect) {}
+      else if (this.lacks(host, this._requestedGroups!)) await this.rebootstrap(signal, this._requestedGroups!);
+      else if (transport.fetchDelta) await this.catchUp(host, undefined, signal);
+    }
+    // Rows of a bootstrap that failed, or slices loaded before the first one (offline, or while it
+    // failed), are as of their fetch: the snapshot's cursor would skip every event of them in
+    // between, so they are replaced with it (`sync loop, regression seed 1981513777`).
+    else if (this._kept.size > 0 || Number(host.engine!.headSeq()) > 0) await this.rebootstrap(signal);
+    else await this.bootstrap(host, signal);
     signal.throwIfAborted();
     this._bootstrapped = true;
     await this.fetchPendingBases(host);
     signal.throwIfAborted();
-    host.markSynced();
     this.pushStatus();
   }
 
@@ -1238,7 +1232,7 @@ export class HostSync {
     try {
       const trace = this._deps.trace;
       const t0 = trace?.now() ?? 0;
-      const groups = this.groups(host);
+      const groups = this.groups();
       const request = this.fetchSignal(signal, false);
       const boot = await readUntilAbort(transport.fetchBootstrap(groups, p.schemaVersion, request), request);
       request.throwIfAborted();
@@ -1246,8 +1240,7 @@ export class HostSync {
       const t1 = trace?.now() ?? 0;
       await this.ingestBootstrap(host, boot, true);
       signal.throwIfAborted();
-      this._heldGroups = groups;
-      host.setSyncGroups(groups);
+      host.setSyncGroups(boot.syncGroups ?? groups);
       trace?.add("bootstrap.ingest", t1, { n: boot.rows.length });
     } finally {
       this._syncing = null;
@@ -1338,7 +1331,7 @@ export class HostSync {
         const pSeqs = { ...host.partitionSeqs };
         const hasPartitions = !!through?.partitionSeqs || Object.keys(pSeqs).length > 0;
         const request = this.fetchSignal(signal);
-        const delta = await readUntilAbort(transport.fetchDelta(cursor, this.groups(host), {
+        const delta = await readUntilAbort(transport.fetchDelta(cursor, this.groups(), {
           limit: DELTA_PAGE, signal: request,
           subscriptions: this.sliceHashes(host), through,
           ...(hasPartitions ? { partitionSeqs: pSeqs } : {}),
@@ -1380,9 +1373,9 @@ export class HostSync {
    * Replace the confirmed state with a fresh bootstrap (pending writes kept). Fetched first;
    * then cleared and ingested while live updates wait (`beginReplace`), so every tab goes from
    * the old state to the new one in one update (RFC 0004 section 6.8). Slices loaded before are
-   * fetched again after it.
+   * fetched again after it. The replica saved before stays on disk until this one is complete.
    */
-  private async rebootstrap(signal?: AbortSignal): Promise<void> {
+  private async rebootstrap(signal?: AbortSignal, groups = this.groups()): Promise<void> {
     const transport = this._deps.transport();
     if (!transport) return;
     const host = await this._deps.ready();
@@ -1390,13 +1383,8 @@ export class HostSync {
     this._syncing = { phase: "rebootstrap", rows: 0 };
     this.pushStatus();
     try {
-      const groups = this.groups(host);
       await this.whileLoading(() => this.replaceSnapshot(host, transport, groups, signal));
       await this.syncSubscriptions();
-      if (this._requestedGroups === groups) {
-        this._heldGroups = groups;
-        host.setSyncGroups(groups);
-      }
     } finally {
       this._syncing = prev;
       this.pushStatus();
@@ -1424,6 +1412,7 @@ export class HostSync {
       }
       const slices = this.missing();
       for (const s of slices) this.keep(host, s, "whole");
+      host.setSyncGroups(boot.syncGroups ?? groups);
       this._deps.slicesReady?.(slices);
       this.scopes.resume(host);
     } catch (err) {
@@ -1690,7 +1679,7 @@ export class HostSync {
       await this.rollbackProvisional();
       await this.enqueue(() => this.catchUp(host));
     }
-    else if ((this.groupsBehind || this.missing().length > 0) && this._bootstrapped) await this.enqueue(() => this.rebootstrap());
+    else if (this._bootstrapped && this.lacks(host, this._requestedGroups!)) await this.enqueue(() => this.rebootstrap(undefined, this._requestedGroups!));
     else await this.enqueue(() => this.catchUp(host));
     // The pending writes again, on the new connection (the server acknowledges committed ones).
     await this._deps.sendLiveWrites();
@@ -1800,7 +1789,7 @@ export class HostSync {
 
   /** Whether the replica is behind a partial result's snapshot, so it catches up first (see `fetchSlicesNow`). */
   private behind(host: OpfsWorkerHost, r: PartialLoadResult): boolean {
-    if (!(this._bootstrapped || this.replicaRestored(host)) || !this._deps.transport()?.fetchDelta) return false;
+    if (!host.complete || !this._deps.transport()?.fetchDelta) return false;
     return r.partitionSeqs
       ? Object.entries(r.partitionSeqs).some(([p, seq]) => seq > (host.partitionSeqs[p] ?? 0))
       : r.firstSeq > host.workspaceCursor;

@@ -72,6 +72,8 @@ export class ScriptedServer {
   readonly partitionSeqs: PartitionCursorMap = {};
   /** Fail the next connect / fetches (an outage). */
   down = false;
+  /** The sync groups the user has (`null`: all). With it, transports work as `WebSocketSyncTransport`: see `ScriptedTransport.repairsOnConnect`. */
+  readonly access: Set<string> | null;
   private readonly commands = new Map<string, CommandDefinition<any>>();
 
   /**
@@ -99,8 +101,9 @@ export class ScriptedServer {
     wasm: RustWasmModule,
     readonly schema: SchemaDescriptor,
     commands: ReadonlyArray<CommandDefinition<any>> = [],
-    opts: { partitions?: string[] } = {},
+    opts: { partitions?: string[]; access?: string[] } = {},
   ) {
+    this.access = opts.access ? new Set(opts.access) : null;
     this.engine = new wasm.WasmEngine(JSON.stringify(schema));
     for (const c of commands) {
       this.engine.registerCommand!(c.name, commandApply(c));
@@ -108,6 +111,11 @@ export class ScriptedServer {
     }
     this.partitions = opts.partitions ?? null;
     for (const p of this.partitions ?? []) this.partitionSeqs[p] = 0;
+  }
+
+  /** Those of `groups` the user has. */
+  given(groups: readonly string[]): string[] {
+    return groups.filter((g) => !this.access || this.access.has(g));
   }
 
   transport(): ScriptedTransport {
@@ -267,7 +275,7 @@ export class ScriptedServer {
 
   /** Catch-up after `lastSeq` (or the partition cursors) for `groups`. */
   delta(lastSeq: number, groups: readonly string[], opts: { limit?: number; partitionSeqs?: PartitionCursorMap }): ServerBatch {
-    const allowed = new Set(groups);
+    const allowed = new Set(this.given(groups));
     const limit = opts.limit ?? 250;
     if (this.partitions) {
       const cursors = opts.partitionSeqs ?? {};
@@ -304,13 +312,15 @@ export class ScriptedServer {
   }
 
   bootstrap(groups: readonly string[]): BootstrapResult {
-    const rows = this.rows(groups).filter((r) => this.schema.models[r.key.model]?.loadStrategy === "instant");
-    if (this.partitions) return { rows, headSeq: 0, partitionSeqs: { ...this.partitionSeqs } };
-    return { rows, headSeq: this.seq };
+    const given = this.given(groups);
+    const rows = this.rows(given).filter((r) => this.schema.models[r.key.model]?.loadStrategy === "instant");
+    const syncGroups = this.access ? { syncGroups: given } : {};
+    if (this.partitions) return { rows, headSeq: 0, partitionSeqs: { ...this.partitionSeqs }, ...syncGroups };
+    return { rows, headSeq: this.seq, ...syncGroups };
   }
 
   partial(req: PartialLoadRequest): PartialLoadResult {
-    const rows = this.rows(req.syncGroups).filter((r) => {
+    const rows = this.rows(this.given(req.syncGroups)).filter((r) => {
       if (r.key.model !== req.model) return false;
       if (req.indexName === "id") return r.key.id === req.keyValue;
       const f = r.row.fields[req.indexName];
@@ -382,6 +392,7 @@ function strip(ev: LogEvent): CommittedEvent {
 }
 
 type Listener<T> = (v: T) => void;
+type ConnectParams = Pick<Parameters<SyncTransport["connect"]>[0], "syncGroups" | "lastSeq" | "partitionSeqs" | "repair" | "drained">;
 
 /** One host's connection to the scripted server. */
 export class ScriptedTransport implements SyncTransport {
@@ -414,14 +425,58 @@ export class ScriptedTransport implements SyncTransport {
   holdQueries = false;
   private readonly heldQueries: Array<() => void> = [];
 
-  constructor(readonly server: ScriptedServer) {}
+  /**
+   * On a server with `access` the transport works as `WebSocketSyncTransport`: the server answers
+   * the hello with its head and the groups the user has, the client repairs up to that head, and
+   * what the server sent meanwhile follows. So does every reconnect.
+   */
+  readonly repairsOnConnect: boolean;
+  private params: ConnectParams | null = null;
+  /** The hello was answered and the repair runs: what the server sends waits here. */
+  private greeted: { socket: AbortController; buffer: ServerBatch[] } | null = null;
 
-  async connect(params: { syncGroups: string[]; lastSeq: number; partitionSeqs?: PartitionCursorMap }): Promise<void> {
+  constructor(readonly server: ScriptedServer) {
+    this.repairsOnConnect = server.access !== null;
+  }
+
+  private async greet(params: ConnectParams, attempt: number): Promise<void> {
+    const socket = new AbortController();
+    const open = (this.greeted = { socket, buffer: [] });
+    this.groups = this.server.given(params.syncGroups);
+    this.lastSent = this.server.seq;
+    this.lastSentP = { ...this.server.partitionSeqs };
+    try {
+      await params.repair?.(this.server.partitions ? { headSeq: 0, partitionSeqs: { ...this.lastSentP } } : { headSeq: this.lastSent }, socket.signal, [...this.groups]);
+      do {
+        for (const b of open.buffer.splice(0)) this.deliver(b);
+        await params.drained?.(socket.signal);
+      } while (open.buffer.length > 0);
+      socket.signal.throwIfAborted();
+      if (this.attempt !== attempt) throw new Error("connection cancelled");
+    } catch (err) {
+      if (this.greeted === open) this.greeted = null;
+      throw err;
+    }
+    this.greeted = null;
+    this.socket = socket;
+    this.gapOpen = false;
+    this.connected = true;
+    this.everConnected = true;
+    for (const l of this.conn) l("connected");
+  }
+  private socket: AbortController | null = null;
+
+  async connect(params: ConnectParams): Promise<void> {
     this.calls.connect++;
     const attempt = (this.attempt = ++this.attempts);
+    this.greeted?.socket.abort();
     await Promise.resolve();
     if (this.attempt !== attempt) throw new Error("connection cancelled");
     if (this.server.down) throw new Error("server unreachable");
+    if (this.repairsOnConnect) {
+      this.params = params;
+      return this.greet(params, attempt);
+    }
     this.groups = [...params.syncGroups];
     // The stream starts at the client's cursor: what was committed after it (between the
     // client's catch-up and this connect) comes first, as a server's connect catch-up.
@@ -445,7 +500,11 @@ export class ScriptedTransport implements SyncTransport {
 
   /** The server drops the connection; `restore` reopens it (a reconnect: the client catches up). */
   drop(): void {
+    this.greeted?.socket.abort();
+    this.greeted = null;
     if (!this.connected) return;
+    this.socket?.abort();
+    if (this.repairsOnConnect) this.held.length = 0;
     this.connected = false;
     for (const l of this.conn) l("disconnected");
   }
@@ -453,6 +512,13 @@ export class ScriptedTransport implements SyncTransport {
   restore(): void {
     // A server that is down takes no connection (`serverDown` restores once it is up).
     if (this.connected || !this.everConnected || !this.attempt || this.server.down) return;
+    if (this.repairsOnConnect) {
+      if (this.greeted) return;
+      const attempt = this.attempt;
+      // A repair that failed starts over, as a socket that closed does.
+      void this.greet(this.params!, attempt).catch(() => setTimeout(() => this.attempt === attempt && this.restore(), 1));
+      return;
+    }
     this.lastSent = this.server.seq;
     this.lastSentP = { ...this.server.partitionSeqs };
     this.connected = true;
@@ -504,7 +570,7 @@ export class ScriptedTransport implements SyncTransport {
     await Promise.resolve();
     if (this.holdQueries) await new Promise<void>((r) => this.heldQueries.push(r));
     if (this.server.down) throw new Error("server unreachable");
-    const filter = JSON.stringify({ syncGroups: opts?.syncGroups ?? this.groups, subscriptions: [] });
+    const filter = JSON.stringify({ syncGroups: this.server.given(opts?.syncGroups ?? this.groups), subscriptions: [] });
     const frame = this.server.engine.query!(JSON.stringify(toWireQuerySpec(spec)), filter);
     return { ...structuredClone(queryResultFromFrame(frame)), headSeq: this.server.seq };
   }
@@ -514,7 +580,7 @@ export class ScriptedTransport implements SyncTransport {
     this.calls.query++;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    const filter = JSON.stringify({ syncGroups: opts?.syncGroups ?? this.groups, subscriptions: [] });
+    const filter = JSON.stringify({ syncGroups: this.server.given(opts?.syncGroups ?? this.groups), subscriptions: [] });
     const json = this.server.engine.aggregateJson!(JSON.stringify(toWireQuerySpec(spec)), filter);
     return { ...fromWireAggregateResult(JSON.parse(json) as WireAggregateResult), headSeq: this.server.seq };
   }
@@ -547,8 +613,9 @@ export class ScriptedTransport implements SyncTransport {
   }
 
   revoke(groups: string[]): void {
+    for (const g of groups) this.server.access?.delete(g);
     // A closed socket cannot deliver a live revoke frame.
-    if (!this.connected) return;
+    if (!this.connected && !this.greeted) return;
     this.groups = this.groups.filter((g) => !groups.includes(g));
     for (const l of this.revokes) l(groups);
   }
@@ -561,7 +628,7 @@ export class ScriptedTransport implements SyncTransport {
    * cursors this connection had.
    */
   batchFor(evs: LogEvent[]): ServerBatch | null {
-    if (!this.connected) return null;
+    if (!this.connected && !this.greeted) return null;
     const allowed = new Set(this.groups);
     const events: CommittedEvent[] = [];
     const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
@@ -605,12 +672,12 @@ export class ScriptedTransport implements SyncTransport {
 
   // Acknowledgements and rejects carry no cursor (`headSeq: 0`), as the runtime's fanout sends them.
   ack(cid: string): void {
-    if (!this.connected) return;
+    if (!this.connected && !this.greeted) return;
     this.emit({ events: [], rejected: [], headSeq: 0, ackedClientEventIds: [cid] });
   }
 
   reject(cid: string, reason: string): void {
-    if (!this.connected) return;
+    if (!this.connected && !this.greeted) return;
     this.emit({ events: [], rejected: [{ clientEventId: cid, reason }], headSeq: 0 });
   }
 
@@ -620,10 +687,18 @@ export class ScriptedTransport implements SyncTransport {
       this.gapOpen = true;
       return;
     }
+    if (this.greeted) {
+      this.greeted.buffer.push(b);
+      return;
+    }
     if (this.holding) {
       this.held.push(b);
       return;
     }
+    this.deliver(b);
+  }
+
+  private deliver(b: ServerBatch): void {
     const copy = structuredClone(b);
     for (const l of this.batches) l(copy);
   }
@@ -632,6 +707,28 @@ export class ScriptedTransport implements SyncTransport {
     this.holding = false;
     for (const b of this.held.splice(0)) for (const l of this.batches) l(structuredClone(b));
   }
+}
+
+/** `opfs` as one host sees it: after `kill`, no write or removal reaches it, or ends. */
+export function killable(opfs: OpfsDirectoryHandleLike): { root: OpfsDirectoryHandleLike; kill(): void } {
+  let dead = false;
+  const alive = async <T>(run: () => Promise<T>): Promise<T> => (dead ? new Promise<T>(() => {}) : run());
+  const dir = (d: OpfsDirectoryHandleLike): OpfsDirectoryHandleLike => ({
+    getDirectoryHandle: async (name, opts) => dir(await d.getDirectoryHandle(name, opts)),
+    getFileHandle: async (name, opts) => {
+      const f = await d.getFileHandle(name, opts);
+      return {
+        getFile: () => f.getFile!(),
+        async createWritable() {
+          const w = await f.createWritable!();
+          return { write: (data) => alive(() => w.write(data)), close: () => alive(() => w.close()) };
+        },
+      };
+    },
+    removeEntry: (name, opts) => alive(() => d.removeEntry(name, opts)),
+    keys: () => d.keys!(),
+  });
+  return { root: dir(opfs), kill: () => void (dead = true) };
 }
 
 /** An in-memory OPFS root (`keys` / `del`: a test wipes the replica and keeps the pending file). */

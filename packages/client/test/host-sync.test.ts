@@ -583,7 +583,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   };
   const pending = (host: ReturnType<typeof open>) => (JSON.parse(host.host.opfsHost!.engine!.pendingMutations!()) as Array<{ op: { id: string; fields?: Record<string, unknown> } }>).map((p) => p.op);
 
-  test("an identical shrink waits for the first manifest write and retries it on failure", async () => {
+  test("an identical shrink waits for the first one to be saved; a save that fails is reported, keeps the tab online, and the next one makes up for it", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put(rid("x"), "A"), put(rid("y"), "B")]);
     const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -607,15 +607,20 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(done).toBeFalse();
     release.resolve();
-    await expect(shrink).rejects.toThrow("disk full");
+    expect(await shrink).toBe(1);
     await duplicate;
+    expect(sync.status(null).error).toBeNull();
+    expect(sync.status(first.host.opfsHost!).storageError).toBe("disk full");
+    srv.commit([put(rid("z"), "A")]);
+    await first.settled();
+    await first.host.opfsHost!.flushL0();
+    expect(sync.status(first.host.opfsHost!).storageError).toBeUndefined();
     first.host.dispose();
     const reopened = open(srv, root);
     await reopened.host.withEngine(async h => {
       await h.init(JSON.stringify(schema), "reopen");
       expect(h.syncGroups).toEqual(["A"]);
-      expect(h.engine!.get("Issue", rid("x"))).toBeDefined();
-      expect(h.engine!.get("Issue", rid("y"))).toBeUndefined();
+      expect(["x", "y", "z"].filter((id) => h.engine!.get("Issue", rid(id)))).toEqual(["x", "z"]);
     });
     reopened.host.dispose();
   });
@@ -672,6 +677,37 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     expect(a2.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("y"), fields: { title: "edited offline" } }, error: expect.stringContaining("denied") }]);
     a2.dispose();
     h2.host.dispose();
+  });
+
+  test("groups the user lost while the app was closed go on connect, whichever ones the app passes, with their unsent edits reported", async () => {
+    for (const passed of [["g:1", "g:2"], ["g:1"]]) {
+      const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+      srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
+      const opfs = memoryOpfs();
+      const h1 = open(srv, opfs);
+      const a = tab(h1, ["g:1", "g:2"]);
+      await a.connect();
+      await settle(h1, [a]);
+      a.disconnect();
+      const y = (await a.load(Issue, rid("y")))!;
+      y.title = "edited offline";
+      await y.save();
+      await a.flushPersistence();
+      a.dispose();
+      h1.host.dispose();
+
+      srv.access!.delete("g:2");
+      srv.access!.add("g:3");
+      srv.commit([put(rid("z"), "g:3")]);
+      const h2 = open(srv, opfs);
+      const b = tab(h2, [...passed, "g:3"]);
+      await b.connect();
+      await settle(h2, [b]);
+      expect(["x", "y", "z"].filter((id) => b.get(Issue, rid(id)) ?? h2.host.opfsHost!.engine!.get("Issue", rid(id)))).toEqual(["x", "z"]);
+      expect(b.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("y"), fields: { title: "edited offline" } }, error: expect.stringContaining("access to it ended") }]);
+      b.dispose();
+      h2.host.dispose();
+    }
   });
 
   test("a refusal is reported when the tab that made the write is closed", async () => {
@@ -1050,5 +1086,22 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     expect(s2.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: "y" }, error: expect.stringContaining("invalid row ID 'y'") }]);
     s2.dispose();
     h2.host.dispose();
+
+    // A version that cannot read them reports them: an older one, and a newer one without a migration.
+    let saved = 2;
+    for (const version of [1, 3]) {
+      const h3 = open(srv, opfs, { schemaVersion: version });
+      const s3 = tab(h3, ["g:1"], version);
+      await s3.connect();
+      await settle(h3, [s3]);
+      expect(pending(h3)).toEqual([]);
+      expect(s3.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("x") }, error: expect.stringContaining(`version ${saved} of the app's schema`) }]);
+      const again = (await s3.load(Issue, rid("x")))!;
+      again.title = `v${version} title`;
+      await again.save();
+      saved = version;
+      s3.dispose();
+      h3.host.dispose();
+    }
   });
 });

@@ -107,6 +107,7 @@ self.onmessage = async (ev) => {
         },
       });
       const opened = await host.init(SCHEMA_JSON, dbName);
+      host.setSyncGroups([]);
       const rows = decodeRows(host.engine.exportConfirmedRows(false)).map((r) => ({
         id: r.key.id,
         title: r.row.fields.title?.value,
