@@ -53,6 +53,10 @@ pub enum Error {
     #[error("serialization error: {0}")]
     Serialization(String),
 
+    /// A Yjs update that may not be stored.
+    #[error("{0}")]
+    Yjs(#[from] crate::yjs::YjsError),
+
     /// A conditional write (`PutCondition`) lost: the object exists
     /// (`IfAbsent`) or its etag no longer matches (`IfMatch`).
     #[error("conditional write conflict: {0}")]

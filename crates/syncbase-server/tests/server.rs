@@ -711,3 +711,27 @@ async fn http_contract_in_json_and_sbw1() {
         .contains("0 unflushed rows (head 2, flushed 2) and row segments L0: 1"));
     server.close();
 }
+
+#[tokio::test]
+async fn a_yjs_client_id_over_32_bits_is_rejected_and_the_others_go_in() {
+    let dir = TempDir::new("yjs");
+    let schema = r#"{"models":{"m":{"name":"m","fields":[{"name":"doc","fieldType":"crdt","crdtCodec":"yrs"}]}}}"#;
+    let ws = Workspace::open(&dir.0, serde_json::from_str(schema).unwrap(), Options::default()).unwrap();
+    // One insert of "a" by a client of 5 or 4,294,967,296.
+    let write = |cid: &str, client: &[u8]| Mutation {
+        client_event_id: cid.into(),
+        coalesced_client_event_ids: Vec::new(),
+        op: Ok(syncbase_core::MutationOp::CrdtUpdate {
+            model: "m".into(),
+            id: "1".into(),
+            field: "doc".into(),
+            update: [&[1, 1], client, &[0, 4, 1, 1, 116, 1, 97, 0]].concat(),
+            sync_groups: None,
+        }),
+    };
+    let large = [128, 128, 128, 128, 16];
+    let out = commit(&ws, &[], vec![write("a", &[5]), write("b", &large), write("c", &[5])]).await;
+    assert_eq!((out.events.len(), out.rejected.len(), out.head_seq), (2, 1, 2));
+    assert_eq!(out.rejected[0].client_event_id, "b");
+    assert_eq!(out.rejected[0].reason, "invalid mutation: a client id in the Yjs update has more than 32 bits");
+}

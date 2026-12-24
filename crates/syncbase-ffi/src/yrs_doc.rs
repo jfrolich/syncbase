@@ -421,10 +421,12 @@ fn json_to_sticky_index(pos: RelPosJson) -> Option<StickyIndex> {
     } else {
         Assoc::After
     };
+    // A longer client id is of no document, and `yrs` would cut it off.
+    let id = |id: RelIdJson| u32::try_from(id.client).ok().map(|c| ID::new(ClientID::new(c.into()), id.clock));
     let scope = if let Some(item) = pos.item {
-        IndexScope::Relative(ID::new(ClientID::new(item.client), item.clock))
+        IndexScope::Relative(id(item)?)
     } else if let Some(ty) = pos.r#type {
-        IndexScope::Nested(ID::new(ClientID::new(ty.client), ty.clock))
+        IndexScope::Nested(id(ty)?)
     } else {
         let tname = pos.tname?;
         IndexScope::Root(Arc::from(tname.as_str()))
@@ -549,6 +551,7 @@ impl YrsDocument {
 
     /// Apply a remote v1 update (idempotent, commutative).
     pub fn apply_update(&self, update: Vec<u8>) -> FfiResult<()> {
+        syncbase_core::yjs::YjsUpdate::read(&update).map_err(yrs_err)?;
         let update = Update::decode_v1(&update).map_err(yrs_err)?;
         let doc = self.lock();
         let mut txn = doc.transact_mut();

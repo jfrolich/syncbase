@@ -1536,3 +1536,13 @@ fn a_new_yjs_node_at_the_start_goes_first() {
     let nodes: serde_json::Value = serde_json::from_str(&doc.get_xml_fragment_json("f".into()).unwrap()).unwrap();
     assert_eq!((nodes[0]["tag"].as_str(), nodes[1]["tag"].as_str()), (Some("new"), Some("old")));
 }
+
+#[test]
+fn a_yjs_client_id_over_32_bits_is_refused() {
+    let large = vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, b't', 1, b'a', 0];
+    let doc = YrsDocument::new();
+    let messages = [doc.apply_update(large.clone()).unwrap_err(), merge_yrs_updates(vec![large]).unwrap_err()];
+    for m in messages {
+        assert_eq!(m.to_string(), "yrs error: a client id has more than 32 bits");
+    }
+}

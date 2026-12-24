@@ -644,6 +644,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.manifest,
                 &self.footer_cache,
                 &self.commands,
+                Some(&self.schema),
                 ev,
                 self.manifest.replica,
             )?;
@@ -723,6 +724,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
         for (key, row) in &rows {
+            #[cfg(feature = "yrs")]
+            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
             max_seq = max_seq.max(row.updated_seq);
             touched.insert(key.clone());
         }
@@ -873,6 +876,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.manifest,
             &self.footer_cache,
             &self.commands,
+            Some(&self.schema),
             &ev,
             self.manifest.replica,
         )?;
@@ -1811,6 +1815,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.manifest,
             &self.footer_cache,
             &self.commands,
+            None,
             ev,
             self.manifest.replica,
         )?;
@@ -1968,7 +1973,8 @@ impl FlushedBases {
     }
 }
 
-/// Expand and apply one confirmed event without mutating `layer`: base rows
+/// Expand and apply one confirmed event without mutating `layer`; `incoming`
+/// is the schema unless the event is in the log already. Base rows
 /// resolve from `staged` (earlier events of the same batch) first, then from
 /// `layer` plus immutable segments. On error `staged` is left unchanged.
 #[allow(clippy::too_many_arguments)]
@@ -1980,6 +1986,7 @@ fn stage_event<O: ObjectStore>(
     manifest: &Manifest,
     footer_cache: &SegmentFooters,
     commands: &CommandRegistry,
+    incoming: Option<&SchemaDescriptor>,
     ev: &CommittedEvent,
     replica: bool,
 ) -> Result<()> {
@@ -2004,6 +2011,7 @@ fn stage_event<O: ObjectStore>(
     // state that already holds them. See the join below.
     let mut tied: BTreeMap<RowKey, RowState> = BTreeMap::new();
     for prim in &expanded {
+        crate::overlay::check_incoming(incoming, prim)?;
         let key = prim.row_key();
         if !local.contains_key(&key) {
             let base = if staged.contains_key(&key) || layer.contains_key(&key) {
