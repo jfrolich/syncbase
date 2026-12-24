@@ -55,6 +55,27 @@ test "the log of a batch has the events that are new" {
     }
 }
 
+test "the log of a batch has what its commands came down to" {
+    let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
+    let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
+    provide { ObjectStore.Memory(objects), WalStore.Memory(wal), BlockHost.None, CrdtHost.None, NoCommands } {
+        let e = SyncbaseEngine.open(issues())?
+        e.register_command("write", 0)
+        let command = MutationOp { key: RowKey { model: "m", id: "1" }, action: .Command("write", .Null) }
+        let both = MutationOp { key: RowKey { model: "m", id: "2" }, action: .Batch([put("2", "a", "b", "c"), command.clone()]) }
+        let _ = e.apply_server_batch(ServerBatch { head_seq: 4, events: [
+            CommittedEvent.new(1, .Some("a"), put("1", "a", "b", "c")), CommittedEvent.new(2, .Some("b"), command.clone())
+            CommittedEvent.new(3, .Some("c"), both), CommittedEvent.new(4, .Some("d"), put("3", "a", "b", "c"))
+        ] })?
+        let _ = e.commit_authoritative(.Some("e"), command)?
+        let log = WalStore.read_events(0)?
+        assert [x.seq for x in log] == [1, 2, 3, 4, 5]
+        assert log[0].op.action is .Put(_) && log[3].op.action is .Put(_)
+        for i in [1u64, 4] { assert log[i].op.action is .Batch(ops) && ops.len() == 1 && ops[0].action is .CrdtUpdate(_, _) }
+        assert log[2].op.action is .Batch(ops) && ops.len() == 2 && ops[0].action is .Put(_) && ops[1].action is .CrdtUpdate(_, _)
+    }
+}
+
 test "a count in memory is that of an execution" {
     let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
     let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
