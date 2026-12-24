@@ -377,7 +377,7 @@ pub fn recount_stats(schema: SchemaDescriptor, rows: Vec<(RowKey, RowState)>) ->
 priv fn read_stored_list(object: str, footer: IndexFooter, key: PostingKey, t: Transformer) -> Frame needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let (first, end) = footer.blocks_for(key)
     let blocks: Vec<IndexBlock> = []
-    for i in first..end { blocks.push(footer.read_block(i, ObjectStore.get_range(object, footer.blocks[i].offset, footer.blocks[i].size.to_u64())?, object, t)?) }
+    for i in first..end { blocks.push(footer.read_block(i, ObjectStore.get_range(object, footer.blocks.at(i).offset, footer.blocks.at(i).size.to_u64())?, object, t)?) }
     let c = ListCursor.new(key, blocks)
     let out = Frame {}
     while c.next(blocks)?.is_some() { out.push_from(c.frame, c.pos - 1) }

@@ -206,7 +206,7 @@ pub fn merge_index_files(inputs: Vec<IndexFile>, deleted: std.BTreeMap<str, DocS
         for i in 0..inputs.len() {
             if !queues[i].is_at(key) { continue }
             // Up to the block with the next key, so that damage in it is found first, as in Rust.
-            while next[i] < inputs[i].footer.blocks.len() && inputs[i].footer.blocks[next[i] - 1].last.key == key {
+            while next[i] < inputs[i].footer.blocks.len() && inputs[i].footer.blocks.at(next[i] - 1).last.compare_key(PosRef.of(key)) == .Equal {
                 queues[i].push(inputs[i].load(next[i])?)
                 next[i] += 1
             }

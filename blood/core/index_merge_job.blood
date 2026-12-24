@@ -81,7 +81,7 @@ priv enum Wanted {
 priv struct Pending { what: Wanted, offset: u64, len: u64 }
 
 /// A file of the job. Its footer is empty unless `loaded`.
-priv struct JobFile { file: MergeFile, loaded: bool = false, footer: IndexFooter = IndexFooter { blocks: [] } }
+priv struct JobFile { file: MergeFile, loaded: bool = false, footer: IndexFooter = IndexFooter { blocks: IndexTable {} } }
 
 /// How far an input was read.
 priv struct Chain {
@@ -191,11 +191,11 @@ priv fn IndexMergeJob.advance(mut j: IndexMergeJob, supplied: Vec<[u8]>) -> Merg
         for i in 0..j.chains.len() { if j.starts_below_resume(i) { j.ask_window(i, j.chains[i].next_block) } }
         if !j.pending.is_empty() { return j.need() }
 
-        let .Some(key) = j.next_key() else { return if j.writer.is_empty() { .Done(j.stats) } else { j.cut()? } }
+        let .Some(key) = j.next_key()? else { return if j.writer.is_empty() { .Done(j.stats) } else { j.cut()? } }
         for i in 0..j.chains.len() {
             if !j.is_at(i, key) { continue }
             let end = j.chains[i].next_block
-            while j.has_block(i, end) && j.footer(i).blocks[end].first.key <= key { end += 1 }
+            while j.has_block(i, end) && j.footer(i).blocks.at(end).first.compare_key(PosRef.of(key)) != .Greater { end += 1 }
             if end > j.chains[i].next_block { j.ask_window(i, end - 1) }
         }
         if !j.pending.is_empty() {
@@ -272,7 +272,7 @@ priv fn IndexMergeJob.absorb(mut j: IndexMergeJob, p: Pending, bytes: [u8]) need
         .Window { chain, first, last } => {
             let file = j.chains[chain].files[j.chains[chain].at]
             for i in first..=last {
-                let e = j.files[file].footer.blocks[i]
+                let e = j.files[file].footer.blocks.at(i)
                 let at = e.offset - p.offset
                 j.queues[chain].waiting.push_back(WaitingBlock { index: i, stored: copy_bytes(bytes[at..at + e.size.to_u64()]) })
             }
@@ -307,21 +307,21 @@ priv fn IndexMergeJob.footer(j: IndexMergeJob, i: u64) -> view IndexFooter { j.f
 priv fn IndexMergeJob.has_block(j: IndexMergeJob, i: u64, n: u64) -> bool { j.chains[i].started && n < j.footer(i).blocks.len() }
 
 /// The key chain `i` goes on with: of its next loaded list, or its next block.
-priv fn IndexMergeJob.chain_key(j: IndexMergeJob, i: u64) -> Option<PostingKey> {
+priv fn IndexMergeJob.chain_key(j: IndexMergeJob, i: u64) -> Option<PostingKey> fails { Error } {
     let n = j.chains[i].next_block
-    if !j.queues[i].is_empty() { .Some(j.queues[i].key().to_owned()) } else if j.has_block(i, n) { .Some(j.footer(i).blocks[n].first.key.clone()) } else { .None }
+    if !j.queues[i].is_empty() { .Some(j.queues[i].key().to_owned()) } else if j.has_block(i, n) { .Some(j.footer(i).blocks.at(n).first.key()?) } else { .None }
 }
 
 priv fn IndexMergeJob.is_at(j: IndexMergeJob, i: u64, key: PostingKey) -> bool {
     let n = j.chains[i].next_block
-    if j.queues[i].is_empty() { j.has_block(i, n) && j.footer(i).blocks[n].first.key == key } else { j.queues[i].is_at(key) }
+    if j.queues[i].is_empty() { j.has_block(i, n) && j.footer(i).blocks.at(n).first.compare_key(PosRef.of(key)) == .Equal } else { j.queues[i].is_at(key) }
 }
 
 /// The least key that a chain goes on with.
-priv fn IndexMergeJob.next_key(j: IndexMergeJob) -> Option<PostingKey> {
+priv fn IndexMergeJob.next_key(j: IndexMergeJob) -> Option<PostingKey> fails { Error } {
     let best: Option<PostingKey> = .None
     for i in 0..j.chains.len() {
-        let .Some(key) = j.chain_key(i) else { continue }
+        let .Some(key) = j.chain_key(i)? else { continue }
         let less = if best is .Some(b) { key < b } else { true }
         if less { best = .Some(key) }
     }
@@ -331,7 +331,7 @@ priv fn IndexMergeJob.next_key(j: IndexMergeJob) -> Option<PostingKey> {
 priv fn IndexMergeJob.starts_below_resume(j: IndexMergeJob, i: u64) -> bool {
     let .Some(done) = j.spec.resume_after else { return false }
     let n = j.chains[i].next_block
-    j.queues[i].is_empty() && j.has_block(i, n) && j.footer(i).blocks[n].first.key <= done
+    j.queues[i].is_empty() && j.has_block(i, n) && j.footer(i).blocks.at(n).first.compare_key(PosRef.of(done)) != .Greater
 }
 
 /// Move past files whose last key is known to be done.
@@ -345,7 +345,7 @@ priv fn Chain.skip_files(mut c: Chain, files: Vec<JobFile>, resume_after: Option
 }
 
 priv fn IndexMergeJob.drop_footer(mut j: IndexMergeJob, file: u64) {
-    j.files[file].footer = IndexFooter { blocks: [] }
+    j.files[file].footer = IndexFooter { blocks: IndexTable {} }
     j.files[file].loaded = false
 }
 
@@ -374,7 +374,7 @@ priv fn IndexMergeJob.ask_footers(mut j: IndexMergeJob) fails { Error } {
                 j.ask_footer(file)?
                 break
             }
-            let first = if j.spec.resume_after is .Some(done) { j.files[file].footer.blocks.view_of().partition_point { b => b.last.key <= done } } else { 0 }
+            let first = if j.spec.resume_after is .Some(done) { j.files[file].footer.blocks.count_while(true, { p => p.compare_key(PosRef.of(done)) != .Greater }) } else { 0 }
             j.chains[i].started = true
             j.chains[i].next_block = first
             j.finish_file(i)
@@ -386,10 +386,10 @@ priv fn IndexMergeJob.ask_footers(mut j: IndexMergeJob) fails { Error } {
 priv fn IndexMergeJob.ask_window(mut j: IndexMergeJob, i: u64, last: u64) {
     let f = j.files[j.chains[i].files[j.chains[i].at]].footer
     let first = j.chains[i].next_block
-    let offset = f.blocks[first].offset
+    let offset = f.blocks.at(first).offset
     let end = last
-    while end + 1 < f.blocks.len() && f.blocks[end + 1].offset + f.blocks[end + 1].size.to_u64() - offset <= j.spec.read_ahead_bytes { end += 1 }
-    let len = f.blocks[end].offset + f.blocks[end].size.to_u64() - offset
+    while end + 1 < f.blocks.len() && f.blocks.at(end + 1).offset + f.blocks.at(end + 1).size.to_u64() - offset <= j.spec.read_ahead_bytes { end += 1 }
+    let len = f.blocks.at(end).offset + f.blocks.at(end).size.to_u64() - offset
     j.pending.push(Pending { what: .Window { chain: i, first, last: end }, offset, len })
     j.chains[i].next_block = end + 1
 }
@@ -410,7 +410,7 @@ priv fn IndexMergeJob.ask_deletes(mut j: IndexMergeJob) fails { Error } {
                 for block in first..last {
                     let what = Wanted.Delete { file, block }
                     // Lists of two models can share a block.
-                    if !j.pending.any({ p => p.what == what }) { j.pending.push(Pending { what, offset: f.blocks[block].offset, len: f.blocks[block].size.to_u64() }) }
+                    if !j.pending.any({ p => p.what == what }) { j.pending.push(Pending { what, offset: f.blocks.at(block).offset, len: f.blocks.at(block).size.to_u64() }) }
                 }
             }
         }

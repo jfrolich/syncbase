@@ -26,7 +26,7 @@ fn ListReq.posting_range(q: ListReq) -> PostingRange { PostingRange { model: q.m
 fn ListReq.may_be_in(q: ListReq, lo: PostingKey, hi: PostingKey) -> bool {
     if q.range {
         let r = q.posting_range()
-        return !r.is_below(hi) && !r.is_above(lo)
+        return !r.is_below(PosRef.of(hi)) && !r.is_above(PosRef.of(lo))
     }
     let k = q.posting_key()
     lo <= k && k <= hi
@@ -170,8 +170,8 @@ fn FileList.add_block(mut l: FileList, q: ListReq, b: IndexBlock, mut f: Frame) 
     }
     let r = q.posting_range()
     let ids: Vec<u64> = []
-    for i in b.lists.view_of().partition_point({ x => r.is_below(x.key) })..b.lists.len() {
-        if r.is_above(b.lists[i].key) { break }
+    for i in b.lists.view_of().partition_point({ x => r.is_below(PosRef.of(x.key)) })..b.lists.len() {
+        if r.is_above(PosRef.of(b.lists[i].key)) { break }
         ids.clear()
         for j in b.lists[i].first..b.lists[i].end {
             f.decode(b.lists[i].kind, b.frames[j].header, b.body(j))?

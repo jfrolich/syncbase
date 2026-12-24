@@ -45,20 +45,8 @@ pub struct IndexFileMeta {
     footer: FooterLoc
 }
 
-pub struct IndexBlockEntry {
-    first: PostingPos
-    last: PostingPos
-    offset: u64
-    size: u32
-    crc: u32
-    compressed: bool
-    postings: u32
-    /// Present when the block holds one full-text list only.
-    bound: Option<ScoreBound>
-}
-
 /// The blocks of an index file, ascending by posting; they fill the file up to its footer.
-pub struct IndexFooter { blocks: Vec<IndexBlockEntry> }
+pub struct IndexFooter { blocks: IndexTable }
 
 /// Check that a footer ends where the trailer of a file of `size` bytes starts.
 pub fn FooterLoc.check_index(loc: FooterLoc, size: u64) fails { Error } {
@@ -78,49 +66,14 @@ pub fn index_footer_loc(trailer: [u8], size: u64) -> FooterLoc fails { Error } {
 
 pub fn IndexFooter.encode(f: IndexFooter, mut w: std.bytes.Bytes) {
     w.push_u32_le(f.blocks.len().to_u32())
-    for b in f.blocks {
-        for end in 0..2 {
-            let pos = if end == 0 { b.first } else { b.last }
-            pos.key.encode(mut w)
-            w.push_u64_le(pos.doc)
-        }
-        w.push_u64_le(b.offset)
-        w.push_u32_le(b.size)
-        w.push_u32_le(b.crc)
-        w.push_byte((if b.compressed { BLOCK_LZ4 } else { 0 }) | (if b.bound.is_some() { BLOCK_BOUND } else { 0 }))
-        w.push_u32_le(b.postings)
-        if b.bound is .Some(bound) {
-            w.push_u32_le(bound.max_tf)
-            w.push_byte(bound.min_len_code)
-        }
-    }
+    w.push_bytes(f.blocks.raw)
 }
 
 /// Decode a footer that starts at `offset` of its file.
 pub fn IndexFooter.decode(data: [u8], offset: u64) -> IndexFooter fails { Error } {
     let r = Input { data }
     let n = r.count(61)?
-    let blocks: Vec<IndexBlockEntry> = Vec.with_capacity(n)
-    let end: u64 = 8
-    for i in 0..n {
-        let first = PostingPos { key: r.posting_key()?, doc: r.long()? }
-        let last = PostingPos { key: r.posting_key()?, doc: r.long()? }
-        let fixed = r.take(17)?
-        let at = std.bytes.load_u64_le(fixed, 0)
-        let (size, crc) = (std.bytes.load_u32_le(fixed, 8), std.bytes.load_u32_le(fixed, 12))
-        let flags = fixed[16]
-        if flags > 3 { fail .Corrupt }
-        let postings = r.word()?
-        let bound: Option<ScoreBound> = if flags & BLOCK_BOUND != 0 { .Some(ScoreBound { max_tf: r.word()?, min_len_code: r.byte()? }) } else { .None }
-        if last < first || (i > 0 && first <= blocks[i - 1].last) { fail .Corrupt }
-        // `end` grows by less than 2^32 for each entry read, so it cannot overflow.
-        if at != end || size == 0 || postings == 0 { fail .Corrupt }
-        if bound.is_some() && (first.key != last.key || ListKind.of(first.key.index) != .FullText) { fail .Corrupt }
-        end += size.to_u64()
-        blocks.push(IndexBlockEntry { first, last, offset: at, size, crc, compressed: flags & BLOCK_LZ4 != 0, postings, bound })
-    }
-    if r.pos != data.len() || end != offset { fail .Corrupt }
-    IndexFooter { blocks }
+    IndexFooter { blocks: r.index_table(n, offset)? }
 }
 
 /// Decode the stored footer of the file stored under `object`.
@@ -132,32 +85,30 @@ pub fn IndexFooter.read(stored: [u8], loc: FooterLoc, object: str, t: Transforme
 /// The blocks `first..end` that hold postings of `key` for documents in `lo..=hi`.
 pub fn IndexFooter.blocks_for(f: IndexFooter, key: PostingKey, lo: u64 = 0, hi: u64 = std.u64.MAX) -> (u64, u64) {
     if lo > hi { return (0, 0) }
-    let from = PostingPos { key: key.clone(), doc: lo }
-    let to = PostingPos { key: key.clone(), doc: hi }
-    let first = f.blocks.view_of().partition_point { b => b.last < from }
-    let end = f.blocks.view_of().partition_point { b => b.first <= to }
+    let first = f.blocks.count_while(true, { p => p.compare(PosRef.of(key, lo)) == .Less })
+    let end = f.blocks.count_while(false, { p => p.compare(PosRef.of(key, hi)) != .Greater })
     (first, std.num.max(first, end))
 }
 
 /// The blocks `first..end` that may hold keys in `range`.
 pub fn IndexFooter.blocks_for_range(f: IndexFooter, range: PostingRange) -> (u64, u64) {
-    let first = f.blocks.view_of().partition_point { b => range.is_below(b.last.key) }
-    let end = f.blocks.view_of().partition_point { b => !range.is_above(b.first.key) }
+    let first = f.blocks.count_while(true, { p => range.is_below(p) })
+    let end = f.blocks.count_while(false, { p => !range.is_above(p) })
     (first, std.num.max(first, end))
 }
 
 /// Decode the stored bytes of block `i` of the file stored under `object`, and check
 /// that it holds what its entry says.
 pub fn IndexFooter.read_block(f: IndexFooter, i: u64, stored: [u8], object: str, t: Transformer = Transformer {}) -> IndexBlock needs { BlockHost } fails { Error, StoreError } {
-    let e = f.blocks[i]
+    let e = f.blocks.at(i)
     if stored.len() != e.size.to_u64() { fail .Corrupt }
     let space = std.bytes.Bytes.new()
     let data = open_block(stored, e.crc, t, .IndexData, object, e.offset, mut space)?
     let raw = if e.compressed { unpack(data)? } else { std.bytes.Bytes.from_vec(copy_bytes(data)) }
     let b = IndexBlock.parse(raw)?
     let end = b.lists[b.lists.len() - 1]
-    if b.lists[0].key != e.first.key || b.frames[0].header.first_doc != e.first.doc || end.key != e.last.key
-        || b.frames[end.end - 1].header.last_doc != e.last.doc || b.posting_count() != e.postings.to_u64() || b.bound() != e.bound { fail .Corrupt }
+    if PosRef.of(b.lists[0].key, b.frames[0].header.first_doc).compare(e.first) != .Equal
+        || PosRef.of(end.key, b.frames[end.end - 1].header.last_doc).compare(e.last) != .Equal || b.posting_count() != e.postings.to_u64() || b.bound() != e.bound { fail .Corrupt }
     b.stored = stored.len()
     b
 }
@@ -177,7 +128,7 @@ pub fn IndexFile.read(data: [u8], object: str = "", transformer: Transformer = T
 }
 
 pub fn IndexFile.load(f: IndexFile, i: u64) -> IndexBlock needs { BlockHost } fails { Error, StoreError } {
-    let e = f.footer.blocks[i]
+    let e = f.footer.blocks.at(i)
     f.footer.read_block(i, f.bytes.view_range(e.offset, e.offset + e.size.to_u64()), f.object, f.transformer)?
 }
 

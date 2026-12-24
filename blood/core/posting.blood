@@ -32,30 +32,30 @@ pub struct PostingRange {
     max: std.Bound<str> = .Unbounded
 }
 
-priv fn PostingRange.cmp_index(r: PostingRange, k: PostingKey) -> Ordering {
-    let order = k.model.cmp(r.model)
-    if order != .Equal { order } else { k.index.cmp(r.index) }
+priv fn PostingRange.cmp_index(r: PostingRange, k: PosRef) -> Ordering {
+    let order = std.bytes.cmp(k.model, r.model)
+    if order != .Equal { order } else { std.bytes.cmp(k.index, r.index) }
 }
 
 /// Whether `k` sorts before every key in the range.
-pub fn PostingRange.is_below(r: PostingRange, k: PostingKey) -> bool {
+pub fn PostingRange.is_below(r: PostingRange, k: PosRef) -> bool {
     match r.cmp_index(k) {
         .Less => true
         .Greater => false
-        .Equal => match r.min { .Unbounded => false, .Included(m) => k.key < m, .Excluded(m) => k.key <= m }
+        .Equal => match r.min { .Unbounded => false, .Included(m) => std.bytes.cmp(k.key, m) == .Less, .Excluded(m) => std.bytes.cmp(k.key, m) != .Greater }
     }
 }
 
 /// Whether `k` sorts after every key in the range.
-pub fn PostingRange.is_above(r: PostingRange, k: PostingKey) -> bool {
+pub fn PostingRange.is_above(r: PostingRange, k: PosRef) -> bool {
     match r.cmp_index(k) {
         .Less => false
         .Greater => true
-        .Equal => match r.max { .Unbounded => false, .Included(m) => k.key > m, .Excluded(m) => k.key >= m }
+        .Equal => match r.max { .Unbounded => false, .Included(m) => std.bytes.cmp(k.key, m) == .Greater, .Excluded(m) => std.bytes.cmp(k.key, m) != .Less }
     }
 }
 
-pub fn PostingRange.contains(r: PostingRange, k: PostingKey) -> bool { !r.is_below(k) && !r.is_above(k) }
+pub fn PostingRange.contains(r: PostingRange, k: PostingKey) -> bool { !r.is_below(PosRef.of(k)) && !r.is_above(PosRef.of(k)) }
 
 /// Index of a model's deleted document ids; its key is empty.
 pub const DELETE_INDEX: str = "__del"

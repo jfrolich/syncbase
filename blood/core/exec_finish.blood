@@ -31,8 +31,9 @@ fn IndexExecution.resolve_ids(mut e: IndexExecution, s: Supply, mut c: ReadCache
             let (first, end) = footer.blocks_for(key)
             let wanted: Vec<u64> = []
             for b in first..end {
-                let lo = if footer.blocks[b].first.key == key { footer.blocks[b].first.doc } else { 0 }
-                let hi = if footer.blocks[b].last.key == key { footer.blocks[b].last.doc } else { std.u64.MAX }
+                let entry = footer.blocks.at(b)
+                let lo = if entry.first.compare_key(PosRef.of(key)) == .Equal { entry.first.doc } else { 0 }
+                let hi = if entry.last.compare_key(PosRef.of(key)) == .Equal { entry.last.doc } else { std.u64.MAX }
                 if e.missing_ids.intersects_range(lo, hi) { wanted.push(b) }
             }
             for b in wanted { if e.io.index_block(x.file, b, s, mut c)? is .Some(slot) { slots.push(slot) } else { complete = false } }

@@ -231,7 +231,8 @@ fn ExecIo.index_block(mut io: ExecIo, f: u64, b: u64, s: Supply, mut c: ReadCach
     let key = (f << 32) | b
     if io.index_blocks.find(key) is .Some(p) { return .Some(io.index_blocks.value(p).to_owned()) }
     let .Some(footer) = c.footers.index.at(io.files[f].footer) else { fail Error.Corrupt }
-    let w = Want { kind: .IndexBlock, at: f, offset: footer.blocks[b].offset, len: footer.blocks[b].size.to_u64() }
+    let e = footer.blocks.at(b)
+    let w = Want { kind: .IndexBlock, at: f, offset: e.offset, len: e.size.to_u64() }
     let name: Option<str> = if io.cache.blocks { .Some("$b:${io.files[f].name}") } else { .None }
     if name is .Some(n) && c.index_blocks.take_pin(n) is .Some(slot) {
         io.stats.block_cache_hits += 1

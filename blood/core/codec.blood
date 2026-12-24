@@ -18,18 +18,27 @@ pub fn Input.take(mut r: Input, n: u64) -> [u8] fails { Error } {
     r.data[start..r.pos]
 }
 
-pub fn Input.byte(mut r: Input) -> u8 fails { Error } { r.take(1)?[0] }
+// Not by way of `take`: a call is slow until the JavaScript engine has optimized the module.
+pub fn Input.byte(mut r: Input) -> u8 fails { Error } {
+    if r.pos >= r.data.len() { fail .Eof }
+    r.pos += 1
+    r.data[r.pos - 1]
+}
 
 pub fn Input.flag(mut r: Input) -> bool fails { Error } {
     match r.byte()? { 0 => false, 1 => true, _ => fail .InvalidTag }
 }
 
 pub fn Input.word(mut r: Input) -> u32 fails { Error } {
-    std.bytes.load_u32_le(r.take(4)?, 0)
+    if r.pos + 4 > r.data.len() { fail .Eof }
+    r.pos += 4
+    std.bytes.load_u32_le(r.data, r.pos - 4)
 }
 
 pub fn Input.long(mut r: Input) -> u64 fails { Error } {
-    std.bytes.load_u64_le(r.take(8)?, 0)
+    if r.pos + 8 > r.data.len() { fail .Eof }
+    r.pos += 8
+    std.bytes.load_u64_le(r.data, r.pos - 8)
 }
 
 pub fn Input.varint(mut r: Input) -> u64 fails { Error } {

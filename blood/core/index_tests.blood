@@ -45,7 +45,7 @@ test "a cursor reports a damaged frame at every call, not only the first" {
         let f = IndexFile.read(file.bytes, "index/a.sbidx")?
         let blocks = [f.load(0)?]
         blocks[0].frames[1].header.last_doc += 1
-        let c = ListCursor.new(f.footer.blocks[0].first.key, blocks)
+        let c = ListCursor.new(f.footer.blocks.at(0).first.key()?, blocks)
         assert c.seek(128, blocks)? == .Some(128)
         for _ in 0..2 {
             let next: Option<Option<u64>> = try c.next(blocks)
