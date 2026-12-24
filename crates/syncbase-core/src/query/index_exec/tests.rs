@@ -3596,3 +3596,28 @@ fn a_plan_of_the_largest_limit_and_offset_is_described() {
         assert!(plan.selection.contains(&format!("k={}", usize::MAX)), "{}", plan.selection);
     }
 }
+
+/// A key given twice counted its flushed version twice in the statistics, and
+/// kept the version of its first copy hidden.
+#[test]
+fn a_host_tail_counts_a_key_given_twice_once() {
+    let schema = schema_variant(false);
+    let row = |id: &str, doc: Option<u64>| TailRow {
+        key: RowKey::new(MODEL, id),
+        row: seed_row(1, &Fields::new(), &[]),
+        flushed_doc_id: doc,
+        flushed_lens: doc.map(|d| [("title".to_string(), d as u32)].into()).unwrap_or_default(),
+    };
+    for (rows, last) in [
+        (vec![row("a", Some(5)), row("b", Some(7)), row("a", Some(5))], vec![row("a", Some(5)), row("b", Some(7))]),
+        (vec![row("a", Some(5)), row("a", Some(6))], vec![row("a", Some(6))]),
+        (vec![row("a", Some(5)), row("a", None)], vec![row("a", None)]),
+    ] {
+        let mut twice = HostTail::new(&schema, MODEL, rows);
+        let once = HostTail::new(&schema, MODEL, last);
+        assert_eq!(twice.masked, once.masked);
+        assert_eq!(twice.masked_stats, once.masked_stats);
+        twice.apply(&schema, Vec::new(), &[RowKey::new(MODEL, "a"), RowKey::new(MODEL, "b")]);
+        assert!(twice.masked.is_empty() && twice.masked_stats.is_empty());
+    }
+}

@@ -1495,20 +1495,26 @@ impl HostTail {
         &self.model
     }
 
-    /// Hold exactly `rows` (those of another model are skipped).
+    /// Hold exactly `rows` (those of another model are skipped; of a key
+    /// given twice the last row counts).
     pub fn update(&mut self, schema: &SchemaDescriptor, rows: Vec<TailRow>) {
         let rows: Vec<TailRow> = rows.into_iter().filter(|t| t.key.model == self.model).collect();
         self.masked = DocSet64::new();
         self.masked_stats.clear();
         self.flushed.clear();
         self.masked_refs.clear();
-        for t in &rows {
-            self.mask(&t.key, t.flushed_doc_id, &t.flushed_lens);
-        }
         // Rows only ever leave together (a flush), so a row that left, or
         // a key given twice, starts the layer over.
         let keys: BTreeSet<&RowKey> = rows.iter().map(|t| &t.key).collect();
-        let kept = keys.len() == rows.len() && self.layer.rows().keys().all(|k| keys.contains(k));
+        let twice = keys.len() < rows.len();
+        for t in &rows {
+            if twice {
+                // The last copy of a key counts, for its flushed version too.
+                self.unmask(&t.key);
+            }
+            self.mask(&t.key, t.flushed_doc_id, &t.flushed_lens);
+        }
+        let kept = !twice && self.layer.rows().keys().all(|k| keys.contains(k));
         if !kept {
             self.layer = Arc::default();
         }
