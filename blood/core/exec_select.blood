@@ -124,6 +124,7 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         }
     }
     let leaves: Vec<DocAnswer> = [e.leaf_answer(l, t, c)? for l in e.lowered.leaves]
+    if e.lowered.has_text { e.score_stats = e.statistics(gone, leaves, t, c) }
     let out = if e.lowered.root is .Leaf(i) { std.mem.take(mut leaves[i]) } else { eval_node(e.lowered.root, leaves, universe) }
     if !gone.is_empty() {
         out.sure = out.sure.difference(gone)
@@ -142,17 +143,14 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         if ok { let _ = out.sure.insert(doc) }
     }
     e.found = out
-    if e.lowered.has_text {
-        e.score_stats = e.statistics(gone, t, c)
-        e.score(t, c)
-    }
+    if e.lowered.has_text { e.score(t, c) }
 }
 
 fn IndexExecution.sorts_by_score(e: IndexExecution) -> bool { e.lowered.has_text && e.spec.sort.any { s => s.field == "_score" } }
 
 /// The statistics of the visible documents: those of the index without the versions that rows
 /// in memory supersede, and with those rows. A later page by score takes them from its cursor.
-fn IndexExecution.statistics(e: IndexExecution, gone: DocSet64, t: TailRows, c: ReadCaches) -> ScoreStats {
+fn IndexExecution.statistics(e: IndexExecution, gone: DocSet64, leaves: Vec<DocAnswer>, t: TailRows, c: ReadCaches) -> ScoreStats {
     if e.sorts_by_score() && e.spec.after is .Some(cursor) && cursor.score_stats is .Some(s) { return s.clone() }
     let out = ScoreStats {}
     for term in e.lowered.score_terms {
@@ -160,10 +158,18 @@ fn IndexExecution.statistics(e: IndexExecution, gone: DocSet64, t: TailRows, c: 
         let (base, less, more) = (e.stats.get_cloned(field) ?? FieldStats {}, e.masked_stats.stats_of(field), e.tail_stats.stats_of(field))
         out.fields.insert(field.clone(), FieldStats { docs: base.docs.saturating_sub(less.docs) + more.docs, tokens: base.tokens.saturating_sub(less.tokens) + more.tokens })
         let index = full_text_index_name(field)
-        let (ids, held) = (DocSet64 {}, DocSet64 {})
-        e.add_key(ListReq.key(e.spec.model, index, token), c, mut ids)
-        t.add_list(index, token, mut held)
-        let df = ids.len() - ids.intersect_len(gone) + held.len() - held.intersect_len(e.hidden)
+        let df: u64 = 0
+        // Without rows in memory, the leaf of the token has its documents.
+        let leaf: Option<u64> = if t.models.is_empty() { e.lowered.leaves.find_index({ x => match x { .Key { key, .. } => key.key == token && key.index == index && key.model == e.spec.model, _ => false } }) } else { .None }
+        if leaf is .Some(i) {
+            let ids: view DocSet64 = if leaves[i].sure.is_empty() { leaves[i].maybe } else { leaves[i].sure }
+            df = ids.len() - ids.intersect_len(gone)
+        } else {
+            let (ids, held) = (DocSet64 {}, DocSet64 {})
+            e.add_key(ListReq.key(e.spec.model, index, token), c, mut ids)
+            t.add_list(index, token, mut held)
+            df = ids.len() - ids.intersect_len(gone) + held.len() - held.intersect_len(e.hidden)
+        }
         let tokens = out.df.get_cloned(field) ?? std.BTreeMap.new<str, u64>()
         tokens.insert(token, df)
         out.df.insert(field, tokens)
@@ -188,11 +194,15 @@ fn IndexExecution.score(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
         if e.reqs.find_index({ x => x == q }) is .Some(r) {
             for x in e.lists[r] {
                 let .Some(l) = c.lists.at(x.slot) else { continue }
-                let i: u64 = 0
-                for k in 0..l.docs.len() {
+                // Both ascend, and either may be much the longer.
+                let (i, k): (u64, u64) = (0, 0)
+                while k < l.docs.len() {
                     i = gallop(docs, i, l.docs[k])
                     if i == docs.len() { break }
-                    if docs[i] == l.docs[k] { scores[i] += term_score(l.tfs[k], decode_field_len(l.len_codes[k]), idf, avg) }
+                    if docs[i] == l.docs[k] {
+                        scores[i] += term_score(l.tfs[k], decode_field_len(l.len_codes[k]), idf, avg)
+                        k += 1
+                    } else { k = gallop(l.docs, k, docs[i]) }
                 }
             }
         }
