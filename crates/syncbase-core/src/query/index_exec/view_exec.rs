@@ -460,6 +460,29 @@ fn derived_scan<O: ObjectStore>(
     Ok(rows.into_iter().map(|(_, k, r)| (k, r)).collect())
 }
 
+/// The live rows of `model` that none of `lists` (`(index, key)`) holds. The index tells which
+/// they are, so rows of a list are not read. A key that only an inexact filter covers counts
+/// as held.
+pub fn outside<O: ObjectStore>(
+    view: &ReadView<'_, O>,
+    model: &str,
+    lists: &[(&str, &str)],
+) -> Result<Vec<(RowKey, RowState)>> {
+    let Some(m) = view.schema.get_model(model) else { return Ok(Vec::new()) };
+    let clauses = lists
+        .iter()
+        .flat_map(|(index, key)| m.equality_sources(index).into_iter().map(move |fields| (fields, *key)))
+        .map(|(fields, key)| equality_filter(&fields, key).unwrap_or(FilterExpr::All))
+        .collect();
+    let query = QuerySpec {
+        filter: Some(FilterExpr::Not { clause: Box::new(FilterExpr::Or { clauses }) }),
+        ..QuerySpec::new(model)
+    };
+    let limits = QueryLimits { max_clauses: usize::MAX, max_membership_values: usize::MAX, ..QueryLimits::default() };
+    let hits = query_all(view, &query, None, &limits)?;
+    Ok(hits.into_iter().filter_map(|h| Some((RowKey::new(model, h.id), h.row?))).collect())
+}
+
 /// [`scan_frame`] of one equality key of an `indexed` field: its ordered
 /// list read at the key of each value that prints as `key` (the old list's
 /// rows, RFC 0004 section 10.6), the rows lent where they are and encoded

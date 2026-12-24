@@ -1670,17 +1670,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// when it opens a replica.
     pub fn uncovered_rows(&self, models: &[String], slices: &[(String, String, String)]) -> Result<Vec<RowKey>> {
         let view = self.confirmed_view();
-        let mut covered: BTreeSet<RowKey> = BTreeSet::new();
-        for (model, index, key) in slices {
-            if index == "id" {
-                covered.insert(RowKey::new(model, key));
-            } else {
-                covered.extend(view.scan_index(model, index, key, None)?.into_iter().map(|(k, _)| k));
-            }
-        }
         let mut out = Vec::new();
         for model in models {
-            out.extend(view.scan_model(model, None)?.into_iter().filter(|(k, _)| !covered.contains(k)));
+            let of = || slices.iter().filter(|(m, _, _)| m == model);
+            let ids: BTreeSet<&str> = of().filter(|(_, index, _)| index == "id").map(|(_, _, id)| id.as_str()).collect();
+            let lists: Vec<(&str, &str)> = of().filter(|(_, index, _)| index != "id").map(|(_, index, key)| (index.as_str(), key.as_str())).collect();
+            out.extend(crate::query::index_exec::view_exec::outside(&view, model, &lists)?.into_iter().filter(|(k, _)| !ids.contains(k.id.as_str())));
         }
         out.sort_by_key(|(_, row)| std::cmp::Reverse(row.updated_seq));
         Ok(out.into_iter().map(|(k, _)| k).collect())
@@ -3673,6 +3668,44 @@ mod tests {
         let row = reopen(e).get("Todo", &rid("slice")).unwrap().unwrap();
         assert_eq!(row.fields["title"].seq, 71);
         assert_eq!(row.scalar_field("title"), Some(&Value::String("newer".into())));
+    }
+
+    #[test]
+    fn uncovered_rows_are_the_live_rows_in_no_list_the_newest_first() {
+        let mut e = replica_engine();
+        let teams = [Some("a"), Some("b"), Some("a\u{1f}x"), None];
+        let status = [Some("x"), Some("y"), Some("x\u{1f}x"), None];
+        for i in 0..64usize {
+            let mut fields = BTreeMap::from([("title".to_string(), Value::String("t".into()))]);
+            for (field, values) in [("teamId", teams[i % 4]), ("status", status[i / 4 % 4])] {
+                fields.extend(values.map(|v| (field.to_string(), Value::String(v.into()))));
+            }
+            e.commit_authoritative(None, MutationOp::Put { model: "Todo".into(), id: rid(&format!("r{i:02}")), fields, sync_groups: vec![] }).unwrap();
+            if i % 20 == 19 {
+                e.flush_l0().unwrap();
+            }
+        }
+        // Flushed rows that moved to another list, and that went.
+        for i in 0..8 {
+            let fields = BTreeMap::from([("teamId".to_string(), Value::String("b".into()))]);
+            e.commit_authoritative(None, MutationOp::Patch { model: "Todo".into(), id: rid(&format!("r{i:02}")), fields, sync_groups: None }).unwrap();
+        }
+        e.commit_authoritative(None, del("r11")).unwrap();
+        let slice = |index: &str, key: &str| ("Todo".to_string(), index.to_string(), key.to_string());
+        let one = rid("r30");
+        for lists in [vec![], vec![slice("teamId", "a")], vec![slice("teamId", "b"), slice("status", "x"), slice("id", &one)],
+            vec![slice("team_status", "a\u{1f}x\u{1f}x"), slice("teamId", "none")], vec![slice("gone", "a")]] {
+            let held: BTreeSet<RowKey> = lists.iter().flat_map(|(m, index, key)| match index.as_str() {
+                "id" => vec![RowKey::new(m, key)],
+                _ => e.confirmed_view().scan_index(m, index, key, None).unwrap().into_iter().map(|(k, _)| k).collect(),
+            }).collect();
+            let mut rows = e.confirmed_view().scan_model("Todo", None).unwrap();
+            rows.retain(|(k, _)| !held.contains(k));
+            rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.updated_seq));
+            let want: Vec<RowKey> = rows.into_iter().map(|(k, _)| k).collect();
+            assert!(!want.is_empty() && (lists.is_empty() || lists[0].1 == "gone" || want.len() < 63), "{lists:?}");
+            assert_eq!(e.uncovered_rows(&["Todo".into()], &lists).unwrap(), want, "{lists:?}");
+        }
     }
 
     #[test]
