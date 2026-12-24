@@ -47,7 +47,7 @@ priv fn write_hydrated(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>,
     e.hydrate_rows(move rows,head)?
 }
 priv fn write_evicted(mut e: SyncbaseEngine, move keys: Vec<RowKey>, mut c: ReadCaches) -> Vec<AffectedRow>
-    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost, StepClock } fails { Error, ObjectError, StoreError } {
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     std.mem.swap(mut c,mut e.caches)
     defer std.mem.swap(mut c,mut e.caches)
     e.evict_rows(move keys)?
