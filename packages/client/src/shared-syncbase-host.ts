@@ -1455,7 +1455,11 @@ export class SharedSyncbaseHost {
               else if (tab.liveMidUpdate && !more) tab.port.postMessage({ type: "liveUpdateEnd", status, ...ack });
               if (frame || !more) tab.liveMidUpdate = more;
               if (!more) tab.liveAsked = false;
-              if (!capped) tab.ackedSeq = Math.max(tab.ackedSeq ?? 0, target);
+              if (!capped) {
+                // Nothing went out that carries it: an earlier update capped it, and its save ended since.
+                if (!frame && !more && target > (tab.ackedSeq ?? 0)) tab.port.postMessage({ type: "liveAck", appliedLocalSeq: target });
+                tab.ackedSeq = Math.max(tab.ackedSeq ?? 0, target);
+              }
               else {
                 void durable.then(() => {
                   if (target <= (tab.ackedSeq ?? 0)) return;

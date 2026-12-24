@@ -674,6 +674,51 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h2.host.dispose();
   });
 
+  test("save() resolves when an update with nothing in it runs as the write's save to disk ends", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put(rid("x"), "g:1")]);
+    let release: (() => void) | null = null;
+    let started = () => {};
+    let gate: Promise<void> | null = null;
+    const h = open(srv, memoryOpfs(async (name) => {
+      if (name !== "pending.sbw1" || !gate) return;
+      started();
+      await gate;
+    }));
+    const store = tab(h, ["g:1"]);
+    await store.connect();
+    await settle(h, [store]);
+    // As when a held row was written again with the same content (`SYNC_SEED=376624341`).
+    const engine = h.host.opfsHost!.engine!;
+    const hasUpdate = engine.liveHasUpdate!.bind(engine);
+    let empty = false;
+    engine.liveHasUpdate = (tab: number) => hasUpdate(tab) || (empty && !(empty = false));
+    const row = (await store.load(Issue, rid("x")))!;
+    const unsaved: number[] = [];
+    // Which turn of the save the update falls in depends on the host's inner steps: try each.
+    for (let turns = 0; turns < 20; turns++) {
+      gate = new Promise((r) => (release = r));
+      const writing = new Promise<void>((r) => (started = r));
+      row.title = `t${turns}`;
+      let saved = false;
+      void row.save().then(() => (saved = true));
+      await writing;
+      await Bun.sleep(0);
+      gate = null;
+      release!();
+      for (let i = 0; i < turns; i++) await Promise.resolve();
+      empty = true;
+      void h.host.withEngine(() => {});
+      for (let i = 0; i < 5; i++) await Bun.sleep(0);
+      if (!saved) unsaved.push(turns);
+      srv.process();
+      await settle(h, [store]);
+    }
+    expect(unsaved).toEqual([]);
+    store.dispose();
+    h.host.dispose();
+  });
+
   test("object files no saved manifest names (a crash between an object and its manifest) are removed on open", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:1")]);
