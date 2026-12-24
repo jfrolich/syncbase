@@ -991,7 +991,7 @@ export class OpfsWorkerHost {
     for (const [cid, writer] of this._writers) if (writer === tab) this._writers.delete(cid);
   }
 
-  /** Writes dropped while opening that `pending.sbw1` still lists. */
+  /** Dropped writes `pending.sbw1` may still list: a restart would send them, so they are not reported yet. */
   private readonly _unsavedDrops: DroppedWrite[] = [];
 
   /** Report writes that were dropped, once `pending.sbw1` no longer lists them. */
@@ -1160,12 +1160,9 @@ export class OpfsWorkerHost {
     const dropped = ready.engine.takeDroppedWrites?.();
     if (dropped) {
       const error = "its row left this client before the server confirmed the write: access to it ended, or the app evicted it";
-      // Reported once saved: a restart that still found the write would send it.
-      void this.savePendingFile(ready).then(() => {
-        this.reportDropped((JSON.parse(dropped) as Array<{ clientEventId: string; op: Record<string, any>; partition?: string }>)
-          .map((p) => ({ clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), error })));
-        this._onNotice?.();
-      });
+      this._unsavedDrops.push(...(JSON.parse(dropped) as Array<{ clientEventId: string; op: Record<string, any>; partition?: string }>)
+        .map((p) => ({ clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), error })));
+      void this.savePendingFile(ready);
     }
     if (ready.livePending.size === 0) return false;
     const json = ready.engine.pendingClientEventIds?.() ?? "[]";
@@ -1222,7 +1219,7 @@ export class OpfsWorkerHost {
   }
 
   private async writePendingNow(ready: ReadyHost): Promise<void> {
-    if (!ready.dirs) return;
+    if (!ready.dirs) return this.reportUnsavedDrops(this._unsavedDrops.length);
     const pending = new Map(ready.livePending);
     for (const m of this.heldWrites) pending.set(m.clientEventId, m);
     try {
@@ -1236,9 +1233,15 @@ export class OpfsWorkerHost {
 
   /** Save `pending.sbw1`: the unsent writes, and the schema version they are written for. */
   private async writePending(dirs: OpfsDirs, writes: PendingMutation[]): Promise<void> {
+    // One dropped while the file is written may still be in it: the next save reports that one.
+    const dropped = this._unsavedDrops.length;
     await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire({ schemaVersion: this._schemaVersion, writes } satisfies SavedPending));
-    if (this._unsavedDrops.length === 0) return;
-    this.reportDropped(this._unsavedDrops.splice(0));
+    this.reportUnsavedDrops(dropped);
+  }
+
+  private reportUnsavedDrops(n: number): void {
+    if (n === 0) return;
+    this.reportDropped(this._unsavedDrops.splice(0, n));
     this._onNotice?.();
   }
 

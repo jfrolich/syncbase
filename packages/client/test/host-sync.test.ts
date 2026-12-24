@@ -710,6 +710,44 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     }
   });
 
+  test("an edit dropped while the storage is full is reported once the saved queue no longer lists it", async () => {
+    for (const restart of [true, false]) {
+      let full = false;
+      const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+      srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
+      const opfs = memoryOpfs(async () => { if (full) throw new DOMException("full", "QuotaExceededError"); });
+      let h = open(srv, opfs), a = tab(h, ["g:1", "g:2"]);
+      await a.connect();
+      await settle(h, [a]);
+      await a.flushPersistence();
+      a.disconnect();
+      const y = (await a.load(Issue, rid("y")))!;
+      y.title = "edited offline";
+      await y.save();
+      await settle(h, [a]);
+      full = true;
+      await a.setSyncGroups(["g:1"]);
+      await settle(h, [a]);
+      let reported = a.hostSyncStatus?.droppedWrites?.length ?? 0;
+      full = false;
+      if (restart) {
+        a.dispose();
+        h.host.dispose();
+        h = open(srv, opfs);
+        a = tab(h, ["g:1", "g:2"]);
+      } else await a.flushPersistence();
+      await a.connect();
+      await settle(h, [a]);
+      srv.process();
+      await settle(h, [a]);
+      reported += a.hostSyncStatus?.droppedWrites?.length ?? 0;
+      // Either the server gets the edit or the app hears that it will not.
+      expect([srv.field("Issue", rid("y"), "title") === "edited offline", reported]).toEqual(restart ? [true, 0] : [false, 1]);
+      a.dispose();
+      h.host.dispose();
+    }
+  });
+
   test("a refusal is reported when the tab that made the write is closed", async () => {
     const srv = new ScriptedServer(wasm, schema);
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:1")]);
