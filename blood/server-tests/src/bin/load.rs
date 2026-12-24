@@ -174,11 +174,25 @@ async fn fill(port: u16, rows: u64) {
         let ops: Vec<String> = (from..from + 1000).map(|n| put(&format!("r{n}"), n)).collect();
         call(&mut s, &mut buf, "mutate", &format!(r#"{{"mutations":[{}]}}"#, ops.join(","))).await;
     }
-    // The jobs that these rows ask for are not part of what is measured.
-    let _ = tokio::time::timeout(Duration::from_secs(20), async {
-        s.write_all(b"POST /_admin/settle HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n").await.unwrap();
-        s.read(&mut [0; 1024]).await.unwrap()
-    }).await;
+    admin(port, "settle").await;
+}
+
+/// Have a server do its jobs, so that these are not part of what is measured.
+async fn admin(port: u16, what: &str) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(format!("POST /_admin/{what} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n").as_bytes()).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(20), s.read(&mut [0; 1024])).await;
+}
+
+/// Bring a server to the same state as the other: how many rows are still in memory after `fill` is
+/// a matter of time, and reads cost more with them. Then write `tail` rows again, which stay there.
+async fn even(port: u16, tail: u64, stamp: usize) {
+    admin(port, "flush").await;
+    admin(port, "settle").await;
+    if tail == 0 { return }
+    let ops: Vec<String> = (0..tail).map(|n| put(&format!("r{}", n * 7), n * 7).replacen("\"r", &format!("\"even{stamp}-"), 1)).collect();
+    let (mut s, mut buf) = (TcpStream::connect(("127.0.0.1", port)).await.unwrap(), Vec::new());
+    call(&mut s, &mut buf, "mutate", &format!(r#"{{"mutations":[{}]}}"#, ops.join(","))).await;
 }
 
 fn stop((mut child, _): (Child, u16)) {
@@ -220,7 +234,9 @@ async fn main() {
     }
     println!("| load, {conns} connections | rust /s | p50 us | p99 us | CPU us | blood /s | p50 us | p99 us | CPU us | time | p99 | CPU |");
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
-    for mode in modes {
+    // Rows that the reads find in memory, not in a segment.
+    let tail = std::env::var("TAIL").map_or(0, |n| n.parse().unwrap());
+    for (stamp, mode) in modes.into_iter().enumerate() {
         let restart = mode == "open" || mode == "recover";
         let more: &[&str] = if mode == "recover" { &["--flush-rows", "1000000"] } else { &[] };
         if restart {
@@ -230,6 +246,7 @@ async fn main() {
                 stop(s);
             }
         }
+        if !restart { for s in &servers { even(s.1, tail, stamp).await } }
         // Of each round: the rate, both times and the CPU time per request.
         let mut all: [Vec<[f64; 4]>; 2] = [vec![], vec![]];
         for round in 0..rounds {
