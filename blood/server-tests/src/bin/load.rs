@@ -4,8 +4,9 @@
 //! The modes: `commit` (one row), `commit100` (100 rows), `point`, `query`, `mixed`, `partial`
 //! (the 400 rows of a team), `delta` (100 commits), `bootstrap` (all 20,000 rows), `watch` (a
 //! commit until every one of the connections, which are WebSockets, has it), `open` (from the
-//! start of a server to the first answer of a workspace with 100,000 rows) and `recover` (the
-//! same with 20,000 rows that are only in the log).
+//! start of a server to the first answer of a workspace with 100,000 rows), `reopen` (the same
+//! when the last 4,000 changes to them are only in the log) and `recover` (the same with 20,000
+//! rows that are only in the log).
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -20,6 +21,8 @@ const SCHEMA: &str = r#"{"models":{"Issue":{"name":"Issue","fields":[
   {"name":"teamId","fieldType":"string","indexed":true},{"name":"status","fieldType":"string","indexed":true},
   {"name":"priority","fieldType":"number","indexed":true},{"name":"title","fieldType":"string","fullText":true}]}}}"#;
 const ROWS: u64 = 20_000;
+/// The modes that start a server for each measurement.
+const RESTARTS: [&str; 3] = ["open", "reopen", "recover"];
 
 fn put(key: &str, n: u64) -> String {
     format!(
@@ -225,7 +228,7 @@ async fn main() {
     std::fs::write(dir.join("schema.json"), SCHEMA).unwrap();
     let exes = [("rust", &args[2]), ("blood", &args[1])];
     let mut servers = Vec::new();
-    if modes.iter().any(|m| *m != "open" && *m != "recover") {
+    if modes.iter().any(|m| !RESTARTS.contains(m)) {
         for (name, exe) in exes {
             servers.push(start(exe, &dir, name, &[]));
             fill(servers.last().unwrap().1, ROWS).await;
@@ -237,12 +240,14 @@ async fn main() {
     // Rows that the reads find in memory, not in a segment.
     let tail = std::env::var("TAIL").map_or(0, |n| n.parse().unwrap());
     for (stamp, mode) in modes.into_iter().enumerate() {
-        let restart = mode == "open" || mode == "recover";
+        let restart = RESTARTS.contains(&mode);
         let more: &[&str] = if mode == "recover" { &["--flush-rows", "1000000"] } else { &[] };
         if restart {
             for (name, exe) in exes {
                 let s = start(exe, &dir, &format!("{name}-{mode}"), more);
-                if mode == "open" { fill(s.1, 5 * ROWS).await } else { fill(s.1, ROWS).await }
+                fill(s.1, if mode == "recover" { ROWS } else { 5 * ROWS }).await;
+                // Otherwise it is a matter of time how many rows are left to replay.
+                if mode != "recover" { even(s.1, if mode == "open" { 0 } else { 4000 }, stamp).await }
                 stop(s);
             }
         }
