@@ -34,7 +34,7 @@ priv fn put_in_chunk(mut d: Doc, c: u32, i: u32) {
     let k = c.to_u64()
     d.chunks[k].units += visible(d.items[i.to_u64()])
     d.chunks[k].count += 1
-    if d.items[i.to_u64()].kind == 6 { d.chunks[k].marks += 1 }
+    if hidden(d.items[i.to_u64()].kind) { d.chunks[k].marks += 1 }
     d.items[i.to_u64()].chunk = c
 }
 
@@ -88,6 +88,17 @@ pub fn Doc.leave_chunk(mut d: Doc, to: u32, j: u32, item: Item) {
         if next != 0 { d.chunks[next.to_u64()].prev = prev }
         d.unused_chunks.push(item.chunk)
     } else if d.chunks[c].first == j { d.chunks[c].first = item.next }
+}
+
+/// The first item of the next chunk, if `i` is the first one of a chunk in which all is deleted.
+/// An edit only adds items before the place it is at, so what it added is not passed.
+@inline(always)
+pub fn Doc.past_chunk(d: Doc, i: u32) -> u32 {
+    let c = d.items[i.to_u64()].chunk.to_u64()
+    // An item keeps its old chunk when its sequence drops them.
+    if c == 0 || d.branches[d.items[i.to_u64()].seq.to_u64()].chunks == 0 { return 0 }
+    let k = d.chunks[c]
+    if k.first != i || k.units != 0 || k.marks != 0 || k.next == 0 { 0 } else { d.chunks[k.next.to_u64()].first }
 }
 
 /// Where to start a walk to unit `n` of a sequence. All before it has less than `n` units.

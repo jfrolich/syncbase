@@ -367,6 +367,17 @@ pub fn Doc.find(d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u32 {
     0
 }
 
+/// `find` for what is in a node.
+pub fn Doc.inside(d: Doc, node: u32) -> u32 {
+    // Of the sequences of a type, only this one has no key.
+    let s = d.items[node.to_u64()].child
+    for _ in 0..MANY {
+        if s == 0 || !d.branches[s.to_u64()].keyed { return s }
+        s = d.branches[s.to_u64()].sibling
+    }
+    d.find(node, "", false, "")
+}
+
 priv fn Doc.branch_key(d: Doc, s: u32) -> BranchKey {
     let q = d.branches[s.to_u64()]
     BranchKey { owner: d.items[q.owner.to_u64()].id.raw, name: q.name.clone(), keyed: q.keyed, key: q.key.clone() }
@@ -1025,7 +1036,7 @@ priv fn Doc.count(mut d: Doc) {
         if d.branches[s].chunks == 0 { continue }
         if bulk { d.drop_chunks(now.seq); continue }
         d.chunks[now.chunk.to_u64()].units = d.chunks[now.chunk.to_u64()].units + visible(now) - visible(old)
-        if old.kind == 6 && now.kind != 6 { d.chunks[now.chunk.to_u64()].marks -= 1 }
+        if hidden(old.kind) && !hidden(now.kind) { d.chunks[now.chunk.to_u64()].marks -= 1 }
     }
     for k in d.base..d.items.len() {
         let it = d.items[k]
@@ -1165,8 +1176,12 @@ pub fn Doc.encode_diff(d: Doc, data: [u8]) -> Vec<u8> fails { Error } {
     d.encode(remote)
 }
 
+/// Whether a block that is not deleted has no units: a mark, or a move.
 @inline(always)
-priv fn visible(i: Item) -> u64 { if i.kind <= 1 || i.kind == 6 || i.kind == 11 { 0 } else { i.size.to_u64() } }
+priv fn hidden(kind: u8) -> bool { kind == 6 || kind == 11 }
+
+@inline(always)
+priv fn visible(i: Item) -> u64 { if i.kind <= 1 || hidden(i.kind) { 0 } else { i.size.to_u64() } }
 
 @inline(always)
 priv fn text_len(i: Item) -> u64 { if i.kind == 4 { i.len.to_u64() } else { 0 } }
@@ -1206,6 +1221,8 @@ pub fn Doc.item(d: Doc, i: u32) -> Item { d.items[i.to_u64()] }
 pub fn Doc.kind(d: Doc, i: u32) -> u8 { d.items[i.to_u64()].kind }
 @inline(always)
 pub fn Doc.after(d: Doc, i: u32) -> u32 { d.items[i.to_u64()].next }
+@inline(always)
+pub fn Doc.shown(d: Doc, i: u32) -> u64 { visible(d.items[i.to_u64()]) }
 pub fn Doc.first_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].first }
 pub fn Doc.last_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].last }
 pub fn Doc.units_of(d: Doc, seq: u32) -> u64 { d.branches[seq.to_u64()].units }

@@ -5,15 +5,7 @@ priv fn target(mut d: Doc, field: str, path: [u32]) -> u32 fails { Error } {
     let i: u32 = 0
     for index in path {
         if i != 0 && d.xml_kind(i) != 3 { fail .Invalid }
-        let spot = near(mut d, children(d, field, i), index.to_u64() + 1)
-        i = spot.item
-        let n = spot.rest
-        while i != 0 {
-            let size = visible(d.item(i))
-            if n <= size { break }
-            n -= size
-            i = d.item(i).next
-        }
+        i = unit_at(mut d, children(d, field, i), index.to_u64() + 1).item
         if i == 0 { fail .Invalid }
         let kind = d.xml_kind(i)
         if kind != 3 && kind != 4 && kind != 6 { fail .Invalid }
@@ -21,9 +13,20 @@ priv fn target(mut d: Doc, field: str, path: [u32]) -> u32 fails { Error } {
     i
 }
 
+/// The item with unit `n` of a sequence, counted from one, and which of its units that is.
+priv fn unit_at(mut d: Doc, seq: u32, n: u64) -> Spot {
+    let spot = near(mut d, seq, n)
+    while spot.item != 0 {
+        let size = d.shown(spot.item)
+        if spot.rest <= size && size != 0 { break }
+        spot = Spot { item: d.after(spot.item), rest: spot.rest - size }
+    }
+    spot
+}
+
 /// The sequence of what is in a node.
 priv fn children(d: Doc, field: str, node: u32) -> u32 {
-    if node == 0 { d.find(0, field, false, "") } else { d.find(node, "", false, "") }
+    if node == 0 { d.find(0, field, false, "") } else { d.inside(node) }
 }
 
 /// The marks in force at a place.
@@ -63,13 +66,11 @@ pub fn Doc.xml_relative_position_json(mut d: Doc, field: str, path: [u32], index
         else { w.push_str("{\"type\":"); write_id(mut w, d.item(node).id) }
     } else {
         if !before { n += 1 }
-        let spot = near(mut d, seq, n)
+        let spot = unit_at(mut d, seq, n)
         let i = spot.item
-        n = spot.rest
-        while i != 0 && n > visible(d.item(i)) { n -= visible(d.item(i)); i = d.item(i).next }
         if i == 0 { return .None }
         w.push_str("{\"item\":")
-        write_id(mut w, Id { raw: d.item(i).id.raw + n - 1 })
+        write_id(mut w, Id { raw: d.item(i).id.raw + spot.rest - 1 })
     }
     w.push_str(if before { ",\"assoc\":-1}" } else { ",\"assoc\":0}" })
     .Some(w.into_str() catch { std.Malformed { .. } => fail .Invalid })

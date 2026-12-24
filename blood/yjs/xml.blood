@@ -121,7 +121,7 @@ priv fn trimmed(s: str) -> view str {
 
 priv fn push_deltas(d: Doc, node: u32, mut out: std.bytes.Bytes) fails { Error } {
     let attrs: Vec<Attr> = []
-    let i = d.first_of(d.find(node, "", false, ""))
+    let i = d.first_of(d.inside(node))
     let run = std.bytes.Bytes.new()
     let first = true
     loop {
@@ -193,7 +193,7 @@ pub fn Doc.write_xml_json(d: Doc, field: str, mut out: std.bytes.Bytes) fails { 
             out.push_str(",\"attrs\":")
             push_element_attrs(d, i, mut out)?
             out.push_str(",\"children\":[")
-            stack.push(Level { next: d.first_of(d.find(i, "", false, "")) })
+            stack.push(Level { next: d.first_of(d.inside(i)) })
         } else {
             out.push_str("{\"kind\":\"text\",\"deltas\":[")
             push_deltas(d, i, mut out)?
@@ -222,14 +222,14 @@ pub fn Doc.get_xml_fragment_plain_text(d: Doc, field: str) -> str fails { Error 
         let kind = d.xml_kind(now.next)
         if kind == 3 {
             if now.leaf { out.truncate(now.start); stack[depth].leaf = false }
-            stack.push(Line { next: d.first_of(d.find(now.next, "", false, "")), start: out.len() })
+            stack.push(Line { next: d.first_of(d.inside(now.next)), start: out.len() })
         } else if kind == 6 && now.leaf { push_plain(d, now.next, mut out)? }
     }
     out.into_str() catch { std.Malformed { .. } => fail .Invalid }
 }
 
 priv fn push_plain(d: Doc, node: u32, mut out: std.bytes.Bytes) fails { Error } {
-    let i = d.first_of(d.find(node, "", false, ""))
+    let i = d.first_of(d.inside(node))
     while i != 0 {
         let it = d.item(i)
         if it.kind == 4 { out.push_bytes(d.content(it)) }

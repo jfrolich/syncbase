@@ -4,7 +4,7 @@ namespace syncbase.yjs
 /// document already, and what it deletes, which `finish` does.
 priv struct Draft {
     old: Before
-    blocks: Out = Out {}
+    blocks: Out
     count: u64 = 0
     start: u64
     clock: u64
@@ -25,23 +25,26 @@ priv struct Cursor {
     attrs: Vec<Attr> = []
 }
 
+/// Room before the blocks for what comes first in the update: at most four numbers of five bytes.
+const HEAD: u64 = 20
+
 priv fn draft(mut d: Doc) -> Draft {
     let clock = d.clock(d.client_id())
-    Draft { old: d.begin(), start: clock, clock }
+    Draft { old: d.begin(), blocks: Out { buf: Vec.zeroed_u8(80), at: HEAD }, start: clock, clock }
 }
 
 priv fn finish(mut d: Doc, move u: Draft, result: Result<(), Error>) -> Vec<u8> fails { Error } {
     if result is .Err(e) { d.close(move u.old, false); fail e }
     let id = Id.of(d.client_id(), u.start)
-    let w = Out.of(u.blocks.at + 12 * u.deletes.len() + 24)
-    put(mut w, if u.count == 0 { 0 } else { 1 })
+    let start = put_at(mut u.blocks.buf, 0, if u.count == 0 { 0 } else { 1 })
     if u.count != 0 {
-        put(mut w, u.count)
-        id.write(mut w)
-        w.bytes(u.blocks.buf[0..u.blocks.at])
+        start = put_at(mut u.blocks.buf, start, u.count)
+        start = put_id_at(mut u.blocks.buf, start, id)
     }
+    u.blocks.buf.copy_within(start, HEAD, u.blocks.at - HEAD)
+    u.blocks.at = start + u.blocks.at - HEAD
     normalize(mut u.deletes)
-    write_deletes(u.deletes, mut w)
+    write_deletes(u.deletes, mut u.blocks)
     if u.clock != u.start { d.wake(id.client(), u.start, u.clock) }
     // What waited for these blocks can cut an item, and then only its clocks tell what to delete.
     let direct = !d.wakes()
@@ -49,7 +52,9 @@ priv fn finish(mut d: Doc, move u: Draft, result: Result<(), Error>) -> Vec<u8> 
     let rest = if direct { try d.settle(mut u.parts) } else { try d.settle(mut u.deletes) }
     d.close(move u.old, rest.is_ok())
     if rest is .Err(e) { fail e }
-    w.into_vec()
+    let update = std.mem.take(mut u.blocks.buf)
+    update.truncate(u.blocks.at)
+    update
 }
 
 /// A place inside a character is the end of it.
@@ -76,7 +81,15 @@ priv fn seek(mut d: Doc, owner: u32, seq: u32, index: u64) -> Cursor {
 /// Go to the next item that is not deleted.
 @inline(always)
 priv fn pass_deleted(d: Doc, mut c: Cursor) {
-    while c.right != 0 && d.kind(c.right) <= 1 { step(d, mut c) }
+    let (left, right) = (c.left, c.right)
+    if right == 0 || d.kind(right) > 1 { return }
+    while right != 0 && d.kind(right) <= 1 {
+        let next = d.past_chunk(right)
+        if next != 0 { left = d.item(next).prev; right = next } else { left = right; right = d.after(right) }
+    }
+    c.left = left
+    c.right = right
+    c.offset = 0
 }
 
 @inline(always)
@@ -295,6 +308,8 @@ priv fn format(mut d: Doc, mut u: Draft, field: str, path: [u32], index: u32, le
     let total = d.units_of(seq)
     let n = std.num.min(len.to_u64(), total - std.num.min(index.to_u64(), total))
     if n == 0 { return }
+    // To pass what is deleted.
+    need_chunks(mut d, seq)
     let c = seek(mut d, node, seq, index.to_u64())
     c.attrs = attrs_before(d, c)?
     styled(mut d, mut u, mut c, mut marks, "", n)?
