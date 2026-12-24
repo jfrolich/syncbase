@@ -17,6 +17,7 @@ use syncbase_core::{
 use syncbase_server::auth::{sign_token, verify_token};
 use syncbase_server::value::{self, parse_json, to_json};
 use syncbase_server::{Auth, CommitRequest, Mutation, Options, Server, User, Workspace};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -678,6 +679,37 @@ async fn bootstrap_partial_loads_and_explain() {
 // ---------------------------------------------------------------------------
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test]
+async fn a_handshake_needs_a_key_of_16_bytes() {
+    let dir = TempDir::new("key");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let cases = [
+        ("dGhlIHNhbXBsZSBub25jZQ==", 101),
+        ("", 400),
+        ("x", 400),
+        ("dGhlIHNhbXBsZSBub25jZQ", 400),
+        ("dGhlIHNhbXBsZSBub25j", 400),
+        ("dGhlIHNhbXBsZSBub25jZSE=", 400),
+    ];
+    for (key, expected) in cases {
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let headers = [
+            ("connection", "Upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", key),
+        ];
+        let head = "GET /sync/ws?user=u HTTP/1.1\r\nhost: x\r\n".to_string()
+            + &headers.map(|(k, v)| format!("{k}: {v}\r\n")).concat()
+            + "\r\n";
+        conn.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        conn.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer[9..], *expected.to_string().as_bytes(), "{key}");
+    }
+    server.close();
+}
 
 async fn connect(addr: SocketAddr, user: &str, groups: &str) -> Ws {
     let url =

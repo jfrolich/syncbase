@@ -31,6 +31,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
@@ -134,6 +136,12 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
+/// Whether `key` is 16 bytes in base64, as RFC 6455 (section 4.2.1) demands of
+/// a handshake that a server accepts.
+fn is_key(key: &[u8]) -> bool {
+    STANDARD.decode(key).is_ok_and(|k| k.len() == 16)
+}
+
 /// Answer the upgrade of `req` and serve the connection once it is upgraded.
 pub fn upgrade(
     ws: Arc<Workspace>,
@@ -145,6 +153,7 @@ pub fn upgrade(
     let key = req
         .headers()
         .get("sec-websocket-key")
+        .filter(|k| is_key(k.as_bytes()))
         .map(|k| derive_accept_key(k.as_bytes()));
     let is_upgrade = req
         .headers()
