@@ -56,6 +56,9 @@ pub struct EventGroups {
     pub removed: Vec<String>,
 }
 
+/// Events of the log, in order.
+pub type Logged = Vec<(CommittedEvent, Option<EventGroups>)>;
+
 #[derive(Clone)]
 pub struct ServerWal {
     inner: Arc<Inner>,
@@ -284,10 +287,7 @@ impl ServerWal {
 
     /// Every event after `after_seq` with its groups (`None` for events of
     /// a JSON record). Cuts off the torn end of a log that was just opened.
-    pub fn read_history(
-        &self,
-        after_seq: u64,
-    ) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+    pub fn read_history(&self, after_seq: u64) -> Result<Logged> {
         let mut files = self.inner.files.lock();
         // The open file is never cut: its zeros are its end, not a torn record.
         let out = read_files(&files.after(after_seq), after_seq, files.current.is_none())?;
@@ -300,10 +300,7 @@ impl ServerWal {
     /// Every event after `after_seq`, or `None` if the log does not reach back
     /// to it. Appends and syncs go on meanwhile, so the end may be newer or
     /// older than an event that is under way.
-    pub fn read_since(
-        &self,
-        after_seq: u64,
-    ) -> Result<Option<Vec<(CommittedEvent, Option<EventGroups>)>>> {
+    pub fn read_since(&self, after_seq: u64) -> Result<Option<Logged>> {
         let reaches = || self.first_seq().is_some_and(|first| first <= after_seq + 1);
         let files = self.inner.files.lock().after(after_seq);
         if !reaches() {
@@ -369,11 +366,7 @@ impl Files {
 
 /// The events after `after_seq` of `files`, the last of which is the newest of
 /// the log (and is cut after its last valid record when `cut`).
-fn read_files(
-    files: &[PathBuf],
-    after_seq: u64,
-    cut: bool,
-) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+fn read_files(files: &[PathBuf], after_seq: u64, cut: bool) -> Result<Logged> {
     let mut out = Vec::new();
     for (i, path) in files.iter().enumerate() {
         let last = i + 1 == files.len();
@@ -387,11 +380,7 @@ fn read_files(
 /// records (the zeros a file was filled with). A torn or corrupt record of
 /// the newest file (`last`) ends them too, and is cut off when `cut`; in an
 /// older file it is an error.
-fn read_file(
-    path: &Path,
-    last: bool,
-    cut: bool,
-) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+fn read_file(path: &Path, last: bool, cut: bool) -> Result<Logged> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -435,7 +424,7 @@ fn read_file(
 }
 
 /// One record's events: binary, or a JSON array of a WAL written before it.
-pub fn decode_payload(payload: &[u8]) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+pub fn decode_payload(payload: &[u8]) -> Result<Logged> {
     if payload.starts_with(EVENTS_MAGIC) {
         return decode_events(&payload[EVENTS_MAGIC.len()..])
             .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());

@@ -45,7 +45,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::auth::Auth;
 use crate::ids::MOST_IDS;
-use crate::wal::{sync_dir, EventGroups, ServerWal};
+use crate::wal::{sync_dir, EventGroups, Logged, ServerWal};
 
 pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
 
@@ -160,7 +160,7 @@ impl Record {
 
 /// Events of the log (or of its end, from some event on), marked where one may
 /// have moved its row to other groups.
-fn logged(events: Vec<(CommittedEvent, Option<EventGroups>)>) -> Vec<Record> {
+fn logged(events: Logged) -> Vec<Record> {
     let mut last: HashMap<RowKey, Vec<String>> = HashMap::new();
     events
         .into_iter()
@@ -1422,6 +1422,8 @@ impl Dedup {
 }
 
 #[cfg(test)]
+// A test that stalls the disk holds a lock that only the thread of the log takes.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use crate::wal::tests::{temp, SYNCED};
