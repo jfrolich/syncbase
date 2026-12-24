@@ -20,10 +20,12 @@ import {
   createSyncbaseWorker,
   createWasmSegmentCodec,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function createMemorySql(): SqlStorageLike {
   const db = new Database(":memory:");
   return {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
       if (/^\s*SELECT/i.test(query)) {
@@ -67,11 +69,11 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
     });
 
     const docs = [
-      { id: "d1", teamId: "eng", dueDate: "2026-01-05", title: "Rust storage engine design" },
-      { id: "d2", teamId: "eng", dueDate: "2026-01-10", title: "Rust WASM range query planner" },
-      { id: "d3", teamId: "eng", dueDate: "2026-01-15", title: "Cloudflare R2 range read caching" },
-      { id: "d4", teamId: "eng", dueDate: "2026-01-20", title: "Rust full-text inverted index" },
-      { id: "d5", teamId: "design", dueDate: "2026-01-12", title: "Rust design system tokens" },
+      { id: rid("d1"), teamId: "eng", dueDate: "2026-01-05", title: "Rust storage engine design" },
+      { id: rid("d2"), teamId: "eng", dueDate: "2026-01-10", title: "Rust WASM range query planner" },
+      { id: rid("d3"), teamId: "eng", dueDate: "2026-01-15", title: "Cloudflare R2 range read caching" },
+      { id: rid("d4"), teamId: "eng", dueDate: "2026-01-20", title: "Rust full-text inverted index" },
+      { id: rid("d5"), teamId: "design", dueDate: "2026-01-12", title: "Rust design system tokens" },
     ];
 
     await seq.commitBatch({
@@ -132,17 +134,17 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
       limit: 2,
     };
     const page1 = await post(range);
-    expect(page1.hits.map((h) => h.id)).toEqual(["d1", "d2"]);
+    expect(page1.hits.map((h) => h.id)).toEqual([rid("d1"), rid("d2")]);
     expect(page1.hasNext).toBe(true);
     expect(page1.nextCursor).toBeDefined();
     const page2 = await post({ ...range, after: page1.nextCursor });
-    expect(page2.hits.map((h) => h.id)).toEqual(["d3", "d4"]);
+    expect(page2.hits.map((h) => h.id)).toEqual([rid("d3"), rid("d4")]);
     expect(page2.hasNext).toBe(false);
     expect(page2.nextCursor).toBeUndefined();
 
     // 2. Multi-token full-text search through the index (sync-group filtered: excludes team:design's d5!)
     const ft = await post({ model: "Doc", filter: { type: "text", field: "title", query: "rust range" } });
-    expect(ft.hits.map((h) => h.id)).toEqual(["d2"]);
+    expect(ft.hits.map((h) => h.id)).toEqual([rid("d2")]);
     expect(encodeCompositeIndexKey(["eng", "2026-01-05"])).toBe("eng\x1f2026-01-05");
   });
 
@@ -191,7 +193,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "put",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             fields: { teamId: "eng", dueDate: "2026-01-01", title: "CRDT doc" },
             syncGroups: ["team:eng"],
           },
@@ -202,7 +204,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "crdtUpdate",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             field: "votes",
             update: uC1,
             syncGroups: ["team:eng"],
@@ -214,7 +216,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "crdtUpdate",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             field: "tags",
             update: uS1,
             syncGroups: ["team:eng"],
@@ -226,7 +228,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "crdtUpdate",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             field: "order",
             update: uO1,
             syncGroups: ["team:eng"],
@@ -246,7 +248,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "crdtUpdate",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             field: "votes",
             update: uC2,
             syncGroups: ["team:eng"],
@@ -258,7 +260,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "crdtUpdate",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             field: "tags",
             update: uS2,
             syncGroups: ["team:eng"],
@@ -270,7 +272,7 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
           op: {
             op: "crdtUpdate",
             model: "Doc",
-            id: "doc-1",
+            id: rid("doc-1"),
             field: "order",
             update: uO2,
             syncGroups: ["team:eng"],

@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { createPolicyBeforeWriteHook, EdgeSegmentReader, FanoutShardRegistry, WorkspaceSequencer, type BeforeWriteHook, type CommitBatchEntry, type CompactionSliceCheckpoint, type WriteHookContext } from "@syncbase/cf";
+import type { DeltaOptions } from "@syncbase/client";
 import { CONTROL_WORKSPACE_ID, controlRow } from "../shared/control-schema.ts";
 import type { PartitionStats, ServerBatch } from "../shared/types.ts";
 import { evaluatePolicy } from "../shared/policies.ts";
 import { found, permit } from "./http.ts";
 import { Records, migrations, root, shardName, shardNames, type EngineConfig, type Identity } from "./platform.ts";
+import { resolver } from "./partitions.ts";
 import { segmentCodec, storage, wasm } from "./storage.ts";
 
 function compile(config: EngineConfig) {
@@ -41,7 +43,7 @@ export class SequencerDO extends DurableObject {
     // Every shard is also an active delta mirror, even without a socket.
     for (const shardKey of shardNames(c)) registry.register({
       shardKey,
-      broadcastDelta: (batch, hashes, evictions) => this.env.FANOUT.getByName(shardKey).broadcast(c, batch, hashes, evictions),
+      broadcastDelta: (batch) => this.env.FANOUT.getByName(shardKey).broadcast(c, batch),
     });
     const hooks = compile(c);
     const sql = this.ctx.storage.sql;
@@ -62,14 +64,20 @@ export class SequencerDO extends DurableObject {
         if (!currentRow && op.op !== "put") return { ok: false, reason: "Row not found" };
         const field = c.partitions.strategy === "field" && c.partitions.fields[op.model];
         if (field && currentRow && "fields" in op && field in op.fields && currentRow.fields[field]?.value !== op.fields[field]) {
-          return { ok: false, reason: "Partition field is immutable" };
+          return { ok: false, reason: "immutable_partition_key" };
+        }
+        // A row stays where it is while its partition's group is one of its groups, in any order.
+        // The claim below keeps a new row out of a partition the directory did not choose.
+        if (c.partitions.strategy === "syncGroup" && op.syncGroups !== undefined && !op.syncGroups.includes(pid) &&
+            resolver(c.partitions).resolveOp(op, [...context.userSyncGroups]) !== pid) {
+          return { ok: false, reason: "immutable_partition_key" };
         }
         // Claim only after checking policy. Two concurrent puts on different
         // partitions must never create two owners of one logical row.
         if (!currentRow && (field || c.partitions.strategy === "syncGroup")) {
           const key = JSON.stringify([op.model, op.id]);
           const owner = await this.env.FANOUT.getByName(shardName(c, key)).locate(key, pid);
-          if (owner !== pid) return { ok: false, reason: "Partition conflict" };
+          if (owner !== pid) return { ok: false, reason: "immutable_partition_key" };
         }
         return result;
       },
@@ -145,12 +153,12 @@ export class SequencerDO extends DurableObject {
     const seq = await this.get(c, "");
     const reader = new EdgeSegmentReader(storage(this.env.SEGMENTS, c), segmentCodec(), { keyPrefixMode: "hashed" });
     const { rows } = await reader.readBootstrap(root(c), [], seq.readHotRows([]));
-    return rows.map(({ key, row }) => controlRow(key.model, key.id, row));
+    return rows.map(({ key, row }) => controlRow(key.model, row));
   }
   groups() { return this.db.list<string>("group:"); }
   async tail(c: EngineConfig, pid: string, model: string) { return (await this.get(c, pid)).readTail(model); }
   async hot(c: EngineConfig, pid: string, groups: string[], model?: string) { return (await this.get(c, pid)).readHotRows(groups, model); }
-  async delta(c: EngineConfig, pid: string, cursor: number, groups: string[], limit?: number) { return (await this.get(c, pid)).readDelta(cursor, groups, { limit }); }
+  async delta(c: EngineConfig, pid: string, cursor: number, groups: string[], options?: DeltaOptions) { return (await this.get(c, pid)).readDelta(cursor, groups, options); }
   async row(c: EngineConfig, pid: string, model: string, key: string) { return (await this.get(c, pid)).getAuthoritativeRow(model, key); }
   async migration(c: EngineConfig, pid: string) { return (await this.get(c, pid)).getMigrationStatus(); }
   async stats(c: EngineConfig, pid: string, force: boolean): Promise<PartitionStats> {

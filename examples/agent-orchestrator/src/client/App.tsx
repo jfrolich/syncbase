@@ -72,6 +72,8 @@ import {
   ChatMessage,
   type InlineToolCall,
   ORCHESTRATOR_MODELS,
+  PROJECT_GROUP,
+  PROJECT_ID,
   Project,
   type RunStatus,
   type StepKind,
@@ -145,7 +147,7 @@ export function App() {
           : new Worker(new URL("./syncbase.worker.ts", import.meta.url), { type: "module", name }),
       baseUrl: SERVER_URL,
       userId: operator,
-      syncGroups: ["proj:syncbase"],
+      syncGroups: [PROJECT_GROUP],
       dbName: `orchestrator-${operator}${ROOM_SUFFIX}`,
     }),
   );
@@ -271,7 +273,7 @@ function OrchestratorShell({ operator }: { operator: string }) {
           <NewSessionDialog
             drivers={drivers}
             defaultDriver={defaultDriver}
-            projectId={project?.id ?? "syncbase"}
+            projectId={project?.id ?? PROJECT_ID}
             onStarted={(runId) => {
               setShowNew(false);
               selectRun(runId);

@@ -266,8 +266,8 @@ impl FieldEntry {
 /// out of nothing (a patch of a row this engine does not hold: one it
 /// evicted, or one whose slice has not arrived yet) is `incomplete` and
 /// hidden from reads like a tombstone until a `Put` or a merge with a
-/// complete row (a hydration) completes it (RFC 0004 section 10.9). An
-/// optimistic overlay starts a row it lacks as a complete one, as before.
+/// complete row (a hydration) completes it (RFC 0004 section 10.9). A pending
+/// write makes one of a row the replica lacks too.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RowState {
     pub fields: BTreeMap<String, FieldEntry>,
@@ -283,9 +283,7 @@ pub struct RowState {
     /// No `Put` and no complete row reached this row yet (see above).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
-    /// Partitioned workspaces: the partition whose `Put` made the row last
-    /// (its `recreated_seq`). A delete from another partition is a move's
-    /// and leaves the live row (RFC 0004 sections 6.8 and 10.9).
+    /// Immutable source of this row's field clocks, including tombstones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
 }
@@ -330,7 +328,8 @@ impl RowState {
     /// CRDT fields, max for sequence watermarks and tombstones.
     pub fn merge_from(&mut self, other: &RowState) {
         self.updated_seq = self.updated_seq.max(other.updated_seq);
-        // The partition follows the newest put (ties: the larger name, so the merge commutes).
+        // The engine never merges rows of two partitions. Data stored before that rule can hold
+        // two: the newest put decides (ties: the larger name, so the merge commutes).
         if (other.recreated_seq, &other.partition) > (self.recreated_seq, &self.partition) {
             self.partition = other.partition.clone();
         }
@@ -625,6 +624,14 @@ impl RowBytes {
                 }
             }
         }
+        if flags & 8 != 0 {
+            for _ in 0..r.read_count(13, "RowState.fences")?.0 {
+                text(r)?;
+                r.read_u64()?;
+                r.read_bool()?;
+            }
+            canonical = false;
+        }
         let len = start - r.remaining();
         let bytes = all.clone().read_raw(len, "row")?;
         if canonical {
@@ -766,6 +773,21 @@ pub fn encode_row(row: &RowState) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// `JSON.stringify` of a number: `Number.prototype.toString` of finite numbers, `null` otherwise.
+/// Rust's own formatter will not do: of two equally short spellings of a number JavaScript takes
+/// the closer one, or the even one, and Rust may take the other.
+pub fn write_number(out: &mut String, x: f64) {
+    use std::fmt::Write;
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        let _ = write!(out, "{}", x as i64);
+    } else if x.is_finite() {
+        out.push_str(ryu_js::Buffer::new().format_finite(x));
+    } else {
+        out.push_str("null");
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +814,7 @@ mod tests {
             recreated_seq: 1,
             deleted_at: Some(3),
             sync_groups_seq: 2,
+            partition: Some("p:a".into()),
             ..Default::default()
         };
         a.sync_groups.insert("g:a".into());
@@ -807,6 +830,7 @@ mod tests {
             updated_seq: 6,
             recreated_seq: 4,
             sync_groups_seq: 2,
+            partition: Some("p:b".into()),
             ..Default::default()
         };
         b.sync_groups.insert("g:b".into());
@@ -823,6 +847,7 @@ mod tests {
             recreated_seq: 1,
             deleted_at: Some(7),
             sync_groups_seq: 7,
+            partition: Some("p:c".into()),
             ..Default::default()
         };
         c.fields.insert("u".into(), scalar(7, "c"));

@@ -16,7 +16,7 @@ import { DOCS_SEED_GROUPS, docsGroupsFor, docsSeedMutations, docsWriteCheck } fr
 import { DOCS_COMMANDS, DOCS_MODELS } from "../../docs/src/shared/models.ts";
 import docsLockfile from "../../docs/syncbase.lock.json";
 import { LINEAR_SEED_GROUPS, linearSeedMutations } from "../../linear/server/seed.ts";
-import { LINEAR_COMMANDS, LINEAR_MODELS } from "../../linear/src/shared/models.ts";
+import { LINEAR_COMMANDS, LINEAR_MODELS, TEAM_IDS } from "../../linear/src/shared/models.ts";
 import linearLockfile from "../../linear/syncbase.lock.json";
 import { SPREADSHEET_SEED_GROUPS, spreadsheetSeedMutations } from "../../spreadsheet/server/seed.ts";
 import { SPREADSHEET_COMMANDS, SPREADSHEET_MODELS } from "../../spreadsheet/src/shared/models.ts";
@@ -66,7 +66,7 @@ export const APPS: Record<AppSlug, ExampleApp> = {
     sharedRoom: true,
     defaultUser: "jaap",
     // `carol` only belongs to the design team, which demonstrates sync-group filtering.
-    groupsFor: (userId) => (userId === "carol" ? ["team:des"] : LINEAR_SEED_GROUPS),
+    groupsFor: (userId) => (userId === "carol" ? [`team:${TEAM_IDS.des}`] : LINEAR_SEED_GROUPS),
     seedGroups: LINEAR_SEED_GROUPS,
     seed: linearSeedMutations,
   }),

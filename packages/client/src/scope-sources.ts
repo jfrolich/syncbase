@@ -2,7 +2,7 @@ import { parseScopeKey } from "./decorators.ts";
 import type { HostSyncTabParams } from "./host-sync.ts";
 import type { OpfsWorkerHost } from "./opfs-worker.ts";
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
-import { SyncHttpError, type SyncTransport } from "./transport.ts";
+import { syncFetchSignal, SyncHttpError, type SyncTransport } from "./transport.ts";
 import { isRowDeleted, type RowKey, type ServerBatch, type StreamRelayFrame, type MutationOp } from "./types.ts";
 
 export interface ScopeSyncStatus {
@@ -156,90 +156,128 @@ export class ScopeSources {
 
   private async open(s: Slot, gen: number) {
     const { host, key } = s;
-    const current = () => gen === s.generation;
+    let signal: AbortSignal | undefined;
+    const current = () => gen === s.generation && !signal?.aborted;
     const cursor = () => host.scopeSeqs[key] ?? 0;
     this.set(s, cursor() ? "catchingUp" : "bootstrapping");
     const transport = s.transport = this.deps.transport(key);
     const params = this.deps.params();
-    const inbox: ServerBatch[] = [];
-    const snapshot = async () => {
-      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion);
+    const inbox: (ServerBatch | StreamRelayFrame)[] = [];
+    const load = async () => {
+      const request = syncFetchSignal(signal, undefined, false);
+      const boot = await transport.fetchBootstrap(params.syncGroups, host.schemaVersion, request);
+      request.throwIfAborted();
       if (!current()) return;
       await this.deps.publish(async () => {
         if (!current()) return;
         await host.replaceScopeConfirmed(key, encodeRows(boot.rows));
         host.advanceSource(boot.headSeq, key);
+        this.deps.clear(key);
         this.deps.flush();
       });
     };
+    const snapshot = () => transport.whileLoading?.(load) ?? load();
     const apply = (batch: ServerBatch) => this.deps.publish(async () => {
       if (!current()) return;
       await this.deps.apply(host, batch, key);
       for (const ev of batch.events) {
         this.deps.clear(key, affected(ev.op), ev.seq);
         if (ev.clientEventId) s.sent.delete(ev.clientEventId);
-        for (const id of ev.coalescedClientEventIds ?? []) s.sent.delete(id);
       }
       for (const id of batch.ackedClientEventIds ?? []) s.sent.delete(id);
       for (const r of batch.rejected) s.sent.delete(r.clientEventId);
       this.deps.status();
     });
-    const catchUp = async () => {
-      if (!transport.fetchDelta) return snapshot();
-      while (current()) {
+    const catchUp = async (target?: number) => {
+      let replaced = false;
+      while (current() && (target === undefined || cursor() < target)) {
         const from = cursor();
-        const page = await transport.fetchDelta(from, params.syncGroups, { schemaVersion: host.schemaVersion });
+        const request = syncFetchSignal(signal);
+        const page = await transport.fetchDelta?.(from, params.syncGroups, { signal: request, schemaVersion: host.schemaVersion, through: target === undefined ? undefined : { headSeq: target } });
+        request.throwIfAborted();
         if (!current()) return;
-        if (page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) return snapshot();
+        if (!page || page.rebootstrapRequired || page.rebootstrapPartitions?.length || page.headSeq < from) {
+          if (replaced) throw new Error("repeated scope snapshot behind hello");
+          replaced = true;
+          await snapshot();
+          if (target === undefined || !current()) return;
+          if (cursor() <= from) throw new Error("scope snapshot made no progress");
+          continue;
+        }
         await apply(page);
-        if (!page.hasMore) return;
+        if (!page.hasMore && target === undefined) return;
         if (cursor() <= from) throw new Error("scope delta made no progress");
       }
     };
     let draining = false;
-    const drain = async () => {
+    const drain = async (handshake = false) => {
       if (draining) return;
       draining = true;
       while (current() && inbox.length) {
         const b = inbox.shift()!;
+        if ("baseSeq" in b) {
+          this.deps.relay(b);
+          continue;
+        }
         const prev = Math.max(b.prevSeq ?? 0, b.prevPartitionSeqs?.[`$scope:${key}`] ?? 0);
-        if (prev > cursor()) await catchUp();
+        if (prev > cursor()) await catchUp(prev);
         if (!current()) return;
         if (prev > cursor()) throw new Error("gap in scope stream");
         await apply(b);
       }
       draining = false;
-      if (!current()) return;
+      if (!current() || handshake) return;
       s.attempt = 0;
       this.set(s, "live");
       this.send(s);
     };
-    s.unsub.push(transport.onServerBatch(b => {
+    // A preview can arrive before the durable row update reaches the tabs.
+    const enqueue = (b: ServerBatch | StreamRelayFrame) => {
       inbox.push(b);
       if (s.state === "live") void drain().catch(err => this.fail(s, gen, err));
-    }));
+    };
+    s.unsub.push(transport.onServerBatch(enqueue));
     if (transport.onStreamRelay) s.unsub.push(transport.onStreamRelay(frame => {
-      if (current() && frame.scopeKey === key) this.deps.relay(frame);
+      if (current() && frame.scopeKey === key) enqueue(frame);
     }));
-    if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (current()) this.remove(s, true); }));
+    if (transport.onScopeRevoked) s.unsub.push(transport.onScopeRevoked(() => { if (gen === s.generation) this.remove(s, true); }));
     let connected = false;
     if (transport.onConnectionState) s.unsub.push(transport.onConnectionState(state => {
       if (state === "connected") connected = true;
       if (connected && state === "disconnected") queueMicrotask(() => this.fail(s, gen, state));
     }));
     try {
-      await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [] });
+      await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],
+        repair: async (target, attempt) => {
+          signal = attempt;
+          if (!cursor()) {
+            await snapshot();
+            if (!target) return;
+          }
+          await catchUp(target?.headSeq);
+        },
+        drained: () => drain(true),
+      });
     } catch (err) {
       // Browsers hide the HTTP status of a failed WebSocket upgrade. A
       // one-event delta distinguishes revoked access from an outage.
       if (current() && !(err instanceof SyncHttpError)) {
-        await transport.fetchDelta?.(cursor(), params.syncGroups, { schemaVersion: host.schemaVersion, limit: 1 });
+        const diagnostic = new AbortController();
+        const timeout = setTimeout(() => diagnostic.abort(), 1000);
+        s.unsub.push(() => diagnostic.abort());
+        try {
+          await transport.fetchDelta?.(cursor(), params.syncGroups, {
+            schemaVersion: host.schemaVersion, limit: 1, signal: diagnostic.signal,
+          });
+        } finally { clearTimeout(timeout); }
       }
       throw err;
     }
     if (!current()) return;
-    if (cursor()) await catchUp();
-    else await snapshot();
+    if (!transport.repairsOnConnect) {
+      if (cursor()) await catchUp();
+      else await snapshot();
+    }
     await drain();
   }
 

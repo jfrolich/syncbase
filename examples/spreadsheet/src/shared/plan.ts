@@ -1,8 +1,8 @@
-import type { MutationOp } from "@syncbase/client";
+import { type MutationOp, stableId } from "@syncbase/client";
 import { type Category, type Department, QUARTERS, type Quarter, type RowStatus } from "./models.ts";
 
 /** The workbook the demo opens, and the sync group its lines and comments live in. */
-export const WORKBOOK_ID = "fy2026";
+export const WORKBOOK_ID = stableId("fy2026");
 export const SHEET_GROUP = `sheet:${WORKBOOK_ID}`;
 
 export interface Person {

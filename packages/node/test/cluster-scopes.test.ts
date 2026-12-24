@@ -7,6 +7,7 @@ import { scopeStoragePrefix, scopeTombstoneKey } from "@syncbase/runtime";
 import { scoped, docs, targets } from "../../runtime/test/scope-helpers.ts";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 import { GROUPS, startCluster, until } from "./cluster-suite.ts";
+import { rid } from "../../client/test/rid.ts";
 
 test("standalone scope outbox and search tail survive reopening the SQLite databases", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "syncbase-scopes-"));
@@ -23,7 +24,7 @@ test("standalone scope outbox and search tail survive reopening the SQLite datab
   let server: Awaited<ReturnType<typeof createStandaloneSyncbaseServer>> = await open();
   try {
     const headers = { "content-type": "application/json" };
-    const op = { op: "put", model: "Issue", id: "m", fields: { teamId: "eng" }, syncGroups: [] };
+    const op = { op: "put", model: "Issue", id: rid("m"), fields: { teamId: "eng" }, syncGroups: [] };
     const response = await fetch(`${server.url}/sync/scopes/session%3Aeng/mutate`, { method: "POST", headers,
       body: JSON.stringify({ mutations: [{ op, localSeq: 1, clientEventId: "new" }] }) });
     expect(await response.json()).toMatchObject({ headSeq: 1 });
@@ -33,17 +34,17 @@ test("standalone scope outbox and search tail survive reopening the SQLite datab
     server.close();
     server = await open();
     const search = await fetch(`${server.url}/sync/query`, { method: "POST", headers, body: JSON.stringify({ model: "Doc" }) });
-    expect(await search.json()).toMatchObject({ hits: [{ id: "m" }] });
+    expect(await search.json()).toMatchObject({ hits: [{ id: rid("m") }] });
   } finally {
     server.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
-test("scope lease, remote relays, cold snapshots and takeover use the scope prefix", async () => {
+test("remote client patches stay ordered through scope snapshots and takeover", async () => {
   const acl = { aclSeq: 1, syncGroups: GROUPS };
   const c = await startCluster("follower", { schema: scoped, authorizeScope: () => ({ allowed: true, acl }),
-    streamCoalescing: { fields: ["Issue.title"], flushIntervalMs: 10000 }, projectionTargets: targets,
+    projectionTargets: targets,
     resolveQueryOnlyPartitions: () => ["_search"] });
   const key = "session:eng", prefix = scopeStoragePrefix("org", key), path = "/sync/scopes/session%3Aeng";
   const [a, b] = c.replicas;
@@ -57,24 +58,22 @@ test("scope lease, remote relays, cold snapshots and takeover use the scope pref
     const observer = b === owner ? 1 : 0;
     const writer = sockets[1 - observer]!;
     const tokens: string[] = [], seqs: number[] = [];
-    sockets[observer]!.onStreamRelay(f => tokens.push(f.fields.title!));
+    sockets[observer]!.onStreamRelay(f => tokens.push(f.value));
     sockets[observer]!.onServerBatch(batch => seqs.push(...batch.events.map(e => e.seq)));
-    const row = { model: "Issue", id: "m" };
+    const row = { model: "Issue", id: rid("m") };
     await writer.sendMutations([{ localSeq: 1, clientEventId: "a", op: { ...row, op: "put", syncGroups: GROUPS, fields: { teamId: "eng", title: "first" } } }]);
     await until(() => seqs.includes(1), "initial remote put", 1500);
     await writer.sendMutations([{ localSeq: 2, clientEventId: "b", op: { ...row, op: "patch", fields: { title: "token" } } }]);
-    await until(() => tokens.includes("token"), "remote relay", 1500);
     await writer.sendMutations([{ localSeq: 3, clientEventId: "c", op: { ...row, op: "patch", fields: { title: "token 2" } } }]);
     await writer.sendMutations([{ localSeq: 4, clientEventId: "d", op: { ...row, op: "patch", fields: { votes: 1 } } }]);
-    await until(() => seqs.includes(3), "remote barrier before the stream timer", 1500);
-    expect(tokens).toEqual(["token", "token 2"]);
+    await until(() => seqs.includes(4), "remote ordered patches", 1500);
+    expect(tokens).toBeEmpty();
     expect((await owner.scopeRoom("org", key)!.readScopeDelta(1)).events).toMatchObject([
-      { seq: 2, coalescedClientEventIds: ["b", "c"] }, { seq: 3, op: { fields: { votes: 1 } } },
+      { seq: 2, clientEventId: "b" }, { seq: 3, clientEventId: "c" }, { seq: 4, op: { fields: { votes: 1 } } },
     ]);
     await writer.sendMutations([{ localSeq: 5, clientEventId: "e", op: { ...row, op: "patch", fields: { title: "last token" } } }]);
-    await until(() => tokens.includes("last token"), "last preview", 1500);
     writer.disconnect();
-    await until(() => seqs.includes(4), "disconnect flush", 1500);
+    await until(() => seqs.includes(5), "last durable patch", 1500);
     await owner.updateScopeAcl("org", key, { ...acl, aclSeq: 2 });
     expect(await c.store.get(`${prefix}/scope-meta.json`)).toBeTruthy();
     await c.crash(owner);
@@ -87,7 +86,7 @@ test("scope lease, remote relays, cold snapshots and takeover use the scope pref
       method: "POST", headers: { authorization: "Bearer org|probe", "content-type": "application/json" },
       body: JSON.stringify({ model: "Doc", distinctBy: "teamId", includeTotal: true }),
     });
-    expect(await search.json()).toMatchObject({ total: 1, hits: [{ id: "eng-0" }], headSeq: 2, partitionSeqs: { _search: 2 } });
+    expect(await search.json()).toMatchObject({ total: 1, hits: [{ id: rid("eng-0") }], headSeq: 2, partitionSeqs: { _search: 2 } });
     await next.deleteScope("org", key, 0);
     expect(await c.store.get(scopeTombstoneKey("org", key))).toBeTruthy();
     expect((await c.get(next, "org", `${path}/bootstrap`)).status).toBe(410);
@@ -110,7 +109,7 @@ test("failed projection cannot hide acknowledged WAL; GC resumes terminal delive
   });
   try {
     const first = c.live()[0]!;
-    const op = { op: "put", model: "Issue", id: "m", fields: { teamId: "eng" }, syncGroups: GROUPS };
+    const op = { op: "put", model: "Issue", id: rid("m"), fields: { teamId: "eng" }, syncGroups: GROUPS };
     const write = await fetch(`${first.url}${path}/mutate`, { method: "POST",
       headers: { authorization: "Bearer org|probe", "content-type": "application/json" },
       body: JSON.stringify({ mutations: [{ op, localSeq: 1, clientEventId: "seed" }] }) });
@@ -118,7 +117,7 @@ test("failed projection cannot hide acknowledged WAL; GC resumes terminal delive
     const owner = c.live().find(r => r.scopeRoom("org", key))!;
     await owner.evictIdle({ idleMs: 0 });
     const other = c.live().find(r => r !== owner)!;
-    expect(await (await c.get(other, "org", `${path}/bootstrap`)).json()).toMatchObject({ headSeq: 1, rows: [{ key: { id: "m" } }] });
+    expect(await (await c.get(other, "org", `${path}/bootstrap`)).json()).toMatchObject({ headSeq: 1, rows: [{ key: { id: rid("m") } }] });
     const active = c.live().find(r => r.scopeRoom("org", key))!;
     await expect(active.deleteScope("org", key, 0)).rejects.toThrow("queue down");
     await c.crash(active);

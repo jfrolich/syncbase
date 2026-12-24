@@ -20,6 +20,7 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { issueSchema, loadIndexWasm } from "./search-index-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const TOTAL_ROWS = Number(process.env.SYNCBASE_SOAK_ROWS ?? "1500");
 const BATCH_SIZE = 100;
@@ -63,7 +64,7 @@ describe("Cloudflare 128 MB scale & memory-ceiling soak", () => {
           ops.push({
             op: "put",
             model: "Issue",
-            id: `row-${String(i).padStart(6, "0")}`,
+            id: rid(`row-${String(i).padStart(6, "0")}`),
             fields: {
               title: `${w1} ${w2} item ${i}`,
               votes: i % 100,

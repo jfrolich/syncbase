@@ -7,7 +7,7 @@
  * 3. Replaying User A's `QueryCursor` as restricted User B
  * 4. Shared Edge Worker footer & block caches between Admin and restricted User B
  * 5. Spoofing unauthorized `syncGroups` on `Put`/`Patch` and `allowedSyncGroupPrefixes`
- * 6. Row `syncGroups` shrinkage (`evictionsBySeq`) removing access from previously authorized users
+ * 6. Row `syncGroups` shrinkage (an event's `routes`) removing access from previously authorized users
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
@@ -22,6 +22,7 @@ import {
   createSyncbaseWorker,
   createWasmSegmentCodec,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const SCHEMA: SchemaDescriptor = {
   models: {
@@ -99,7 +100,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
           op: {
             op: "put" as const,
             model: "SecretDoc",
-            id: `alpha-${i}`,
+            id: rid(`alpha-${i}`),
             fields: { title: `confidential roadmap ${i}`, org: "shared-label", rank: i * 2 },
             syncGroups: ["org:alpha"],
           },
@@ -110,7 +111,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
           op: {
             op: "put" as const,
             model: "SecretDoc",
-            id: `beta-${i}`,
+            id: rid(`beta-${i}`),
             fields: { title: `confidential roadmap ${i}`, org: "shared-label", rank: i * 2 + 1 },
             syncGroups: ["org:beta"],
           },
@@ -171,12 +172,12 @@ describe("Adversarial syncGroups isolation & revocation", () => {
       includeTotal: true,
     });
     expect(betaReplayed.total).toBe(6);
-    expect(betaReplayed.hits.every((h) => h.id.startsWith("beta-"))).toBe(true);
+    expect(betaReplayed.hits.every((h) => h.id.startsWith(rid("beta-").slice(0, 11)))).toBe(true);
 
     // 3. Direct `_id` lookup for an `org:alpha` row by `beta-user` returns 0 hits.
     const directProbe = await runQuery("beta-user", ["org:beta"], {
       model: "SecretDoc",
-      filter: { type: "eq", field: "_id", value: "alpha-0" },
+      filter: { type: "eq", field: "_id", value: rid("alpha-0") },
       includeTotal: true,
     });
     expect(directProbe.hits).toEqual([]);
@@ -193,7 +194,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
     expect(partialRes.status).toBe(200);
     const partial = (await partialRes.json()) as { rows: Array<{ key: { id: string } }> };
     expect(partial.rows.length).toBe(6);
-    expect(partial.rows.every((r) => r.key.id.startsWith("beta-"))).toBe(true);
+    expect(partial.rows.every((r) => r.key.id.startsWith(rid("beta-").slice(0, 11)))).toBe(true);
   });
 
   test("spoofed syncGroups prefixes, unauthorized writes, and row group-removal evictions are enforced", async () => {
@@ -213,8 +214,8 @@ describe("Adversarial syncGroups isolation & revocation", () => {
       segmentCodec: codec,
       fanoutTargets: [
         {
-          broadcastDelta: async (batch, hashes, evictions) => {
-            await fanout.broadcastDelta(batch, hashes, evictions);
+          broadcastDelta: async (batch) => {
+            await fanout.broadcastDelta(batch);
           },
         },
       ],
@@ -249,7 +250,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
           op: {
             op: "put",
             model: "SecretDoc",
-            id: "bad-1",
+            id: rid("bad-1"),
             fields: { title: "spoof", org: "x", rank: 1 },
             syncGroups: ["evil:group"],
           },
@@ -270,7 +271,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
           op: {
             op: "put",
             model: "SecretDoc",
-            id: "bad-2",
+            id: rid("bad-2"),
             fields: { title: "spoof", org: "alpha", rank: 1 },
             syncGroups: ["org:alpha"],
           },
@@ -291,7 +292,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
           op: {
             op: "put",
             model: "SecretDoc",
-            id: "doc-shared",
+            id: rid("doc-shared"),
             fields: { title: "joint memo", org: "both", rank: 1 },
             syncGroups: ["org:alpha", "org:beta"],
           },
@@ -311,7 +312,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
           op: {
             op: "patch",
             model: "SecretDoc",
-            id: "doc-shared",
+            id: rid("doc-shared"),
             fields: { title: "TOP SECRET ALPHA ONLY" },
             syncGroups: ["org:alpha"],
           },
@@ -323,8 +324,7 @@ describe("Adversarial syncGroups isolation & revocation", () => {
     expect(JSON.stringify(betaFrames)).not.toContain("TOP SECRET ALPHA ONLY");
     const sawEvict = betaFrames.some(
       (f) =>
-        (f.type === "evict" && f.keys?.some((k: any) => k.id === "doc-shared")) ||
-        (f.type === "delta" && f.batch?.evictions?.some((k: any) => k.id === "doc-shared")),
+        (f.type === "delta" && f.batch?.evictedKeys?.some((k: any) => k.id === rid("doc-shared"))),
     );
     expect(sawEvict).toBe(true);
 
@@ -354,12 +354,12 @@ describe("Adversarial syncGroups isolation & revocation", () => {
               syncGroups: ["org:alpha"],
             },
             syncGroups: ["org:alpha"],
+            routes: [{ model: "SecretDoc", id: "post-revoke-alpha", before: null, after: { groups: ["org:alpha"], hashes: [] } }],
           },
         ],
         rejected: [],
         headSeq: 99,
       },
-      {},
     );
     expect(JSON.stringify(sockAlpha.sent)).not.toContain("EYES ONLY AFTER REVOKE");
   });

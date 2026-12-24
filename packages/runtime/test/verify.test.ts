@@ -34,6 +34,7 @@ import { FileSystemObjectStore } from "@syncbase/node";
 import { runVerifyCommand } from "../../cli/src/verify.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { issueSchema, loadIndexWasm } from "./search-index-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 /** Minimal AES-256-GCM key-bound wrapper (object key as AAD) to test ciphertext-swap detection. */
 async function createKeyBoundEncryptedStore(inner: MemoryObjectStore): Promise<ObjectStoreLike> {
@@ -136,14 +137,14 @@ async function seedCleanWorkspace(store: ObjectStoreLike, workspaceId = "ws-veri
       {
         op: "put",
         model: "Issue",
-        id: "i-1",
+        id: rid("i-1"),
         fields: { title: "alpha rust", votes: 1, teamId: "a" },
         syncGroups: ["team:a"],
       },
       {
         op: "put",
         model: "Issue",
-        id: "i-2",
+        id: rid("i-2"),
         fields: { title: "beta index", votes: 2, teamId: "a" },
         syncGroups: ["team:a"],
       },
@@ -156,7 +157,7 @@ async function seedCleanWorkspace(store: ObjectStoreLike, workspaceId = "ws-veri
       {
         op: "patch",
         model: "Issue",
-        id: "i-1",
+        id: rid("i-1"),
         fields: { title: "alpha updated" },
       },
     ]),
@@ -171,10 +172,11 @@ async function seedCleanWorkspace(store: ObjectStoreLike, workspaceId = "ws-veri
       seq: 1,
       clientEventId: "e1",
       syncGroups: ["team:a"],
+      routes: [{ model: "Issue", id: rid("i-1"), before: null, after: { groups: ["team:a"], hashes: [] } }],
       op: {
         op: "put",
         model: "Issue",
-        id: "i-1",
+        id: rid("i-1"),
         fields: { title: "alpha rust", votes: 1, teamId: "a" },
         syncGroups: ["team:a"],
       },

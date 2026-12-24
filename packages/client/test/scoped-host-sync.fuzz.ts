@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { setup, Message, row, key } from "./scoped-helpers.ts";
+import { rid } from "./rid.ts";
 
 test("two tabs share a source across offline opens, eviction, streaming, log trim and revocation", async () => {
   for (let run = 0; run < 10; run++) {
@@ -17,8 +18,10 @@ test("two tabs share a source across offline opens, eviction, streaming, log tri
         leases.pop()!();
         if (!leases.length) await wait("detached");
       } else if (action === 2) {
-        stream(step, "preview");
+        await store.load(Message, rid("m"));
+        stream(1, "preview", scope.seq);
         await settle();
+        expect((await store.load(Message, rid("m")))?.text).toBe("preview");
       } else if (action === 3) {
         while (leases.length) leases.pop()!();
         await wait("detached");
@@ -30,17 +33,19 @@ test("two tabs share a source across offline opens, eviction, streaming, log tri
         scope.down = false;
       }
       value = `step-${step}`;
-      scope.commit([{ op: { op: "patch", ...row, fields: { text: value } } }]);
+      scope.commit([{
+        op: { op: "patch", ...row, fields: { text: value } },
+      }]);
       if (!leases.length && Math.random() < .5) scope.trimmedBelow = scope.seq;
       await settle();
-      if (leases.length) expect((await store.load(Message, "m"))?.text).toBe(value);
+      if (leases.length) expect((await store.load(Message, rid("m")))?.text).toBe(value);
     }
     store.attachScope(key);
     await wait("live");
-    expect((await second.load(Message, "m"))?.text).toBe(value);
+    expect((await second.load(Message, rid("m")))?.text).toBe(value);
     workspace.commit([{ op: { op: "delete", model: "Session", id: "a" } }]);
     await wait("revoked");
-    expect(await second.load(Message, "m")).toBeUndefined();
+    expect(await second.load(Message, rid("m"))).toBeUndefined();
     host.host.dispose();
   }
 }, 30000);

@@ -1,4 +1,4 @@
-import { decodeWire, encodeWire, generateId, parseScopeKey, type PendingMutation, type RowKey, type RowState, type ScalarValue } from "@syncbase/client";
+import { decodeWire, encodeWire, generateId, parseScopeKey, rowIdError, type PendingMutation, type RowKey, type RowState, type ScalarValue } from "@syncbase/client";
 import type { SqlStorageLike } from "./bindings.ts";
 import type { ScopeAcl } from "./commit-pipeline.ts";
 import type { ObjectStoreLike } from "./object-store.ts";
@@ -174,6 +174,8 @@ export class SearchProjectionIngestor implements SearchProjectionSink {
       const stage = (key: RowKey, fields?: Record<string, ScalarValue>) => {
         const target = models.find(m => m.model === key.model);
         if (!target || (fields && fields[target.scopeIdField] !== id)) throw new Error("invalid projection target");
+        const invalid = rowIdError(key.id);
+        if (invalid) throw new Error(invalid);
         const k = docKey(key);
         const prev = staged.get(k) ?? index.docs.get(k);
         if (prev && prev.scopeKey !== ev.scopeKey) throw new Error("projection id belongs to another scope");

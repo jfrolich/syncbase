@@ -11,10 +11,10 @@
  * request, no Durable Object timer and nothing that reschedules itself.
  */
 import * as Y from "yjs";
-import type { MutationOp, RowState, ScalarValue } from "@syncbase/client";
-import type { AgentRole, InlineToolCall, RunStatus, StepKind } from "../../agent-orchestrator/src/shared/models.ts";
+import { type MutationOp, type RowState, type ScalarValue, generateId } from "@syncbase/client";
+import { type AgentRole, type InlineToolCall, PROJECT_ID, type RunStatus, type StepKind } from "../../agent-orchestrator/src/shared/models.ts";
 import { type SequencerClient, toMutations } from "./durable-objects.ts";
-import { ORCHESTRATOR_GROUPS, ORCHESTRATOR_PROJECT, SEED_GATE_COMMAND, yjsText } from "./orchestrator-seed.ts";
+import { ORCHESTRATOR_GROUPS, SEED_GATE_COMMAND, yjsText } from "./orchestrator-seed.ts";
 
 const GROUPS = ORCHESTRATOR_GROUPS;
 const AGENT_USER = "agent:demo";
@@ -59,7 +59,6 @@ packages/reactive/test/state-machines.test.ts:
 Ran 41 tests across 4 files. [212.00ms]`;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const shortId = (n: number) => crypto.randomUUID().replace(/-/g, "").slice(0, n);
 const json = (payload: unknown, status = 200) => Response.json(payload, { status });
 
 function scalar<T>(row: RowState | null, field: string): T | undefined {
@@ -103,7 +102,7 @@ class AgentSession {
         id: params.id,
         fields: {
           runId: params.runId,
-          projectId: ORCHESTRATOR_PROJECT,
+          projectId: PROJECT_ID,
           sender: params.sender,
           authorName: params.authorName,
           status: params.status ?? "done",
@@ -134,8 +133,8 @@ class AgentSession {
     return {
       op: "put",
       model: "AgentStep",
-      id: `step-${shortId(10)}`,
-      fields: { runId, projectId: ORCHESTRATOR_PROJECT, kind, toolName, summary, detail, createdAt: Date.now() },
+      id: generateId(),
+      fields: { runId, projectId: PROJECT_ID, kind, toolName, summary, detail, createdAt: Date.now() },
       syncGroups: GROUPS,
     };
   }
@@ -197,7 +196,7 @@ class AgentSession {
 /** One scripted conversational turn on `runId`. */
 async function runTurn(agent: AgentSession, runId: string, text: string): Promise<void> {
   const lower = text.toLowerCase();
-  const messageId = `msg-${shortId(10)}`;
+  const messageId = generateId();
   const toolCalls: InlineToolCall[] = [];
 
   await agent.commit([
@@ -206,7 +205,7 @@ async function runTurn(agent: AgentSession, runId: string, text: string): Promis
   ]);
 
   const runTool = async (tool: string, summary: string, output: string, stepSummary: string) => {
-    const call: InlineToolCall = { id: `tc-${shortId(6)}`, tool, summary, status: "running" };
+    const call: InlineToolCall = { id: generateId(), tool, summary, status: "running" };
     toolCalls.push(call);
     await agent.commit([agent.toolCallsOp(messageId, toolCalls)]);
     await sleep(350);
@@ -226,8 +225,8 @@ async function runTurn(agent: AgentSession, runId: string, text: string): Promis
   }
 
   if (/\b(spawn|worker|subagent)/.test(lower)) {
-    const childId = `run-${shortId(8)}`;
-    const call: InlineToolCall = { id: `tc-${shortId(6)}`, tool: "spawn_worker", summary: `Spawned child worker ${childId}`, status: "done" };
+    const childId = generateId();
+    const call: InlineToolCall = { id: generateId(), tool: "spawn_worker", summary: "Spawned a builder worker", status: "done" };
     toolCalls.push(call);
     await agent.commit([
       {
@@ -242,7 +241,7 @@ async function runTurn(agent: AgentSession, runId: string, text: string): Promis
           modelName: "scripted-demo",
           externalSessionId: "",
           status: "done",
-          projectId: ORCHESTRATOR_PROJECT,
+          projectId: PROJECT_ID,
           parentRunId: runId,
           tokensUsed: 320,
           costCents: 0.4,
@@ -252,20 +251,20 @@ async function runTurn(agent: AgentSession, runId: string, text: string): Promis
         syncGroups: GROUPS,
       },
       ...agent.messageOps({
-        id: `msg-${shortId(10)}`,
+        id: generateId(),
         runId: childId,
         sender: "assistant",
         authorName: "Builder worker",
-        text: `Spawned from \`${runId}\`. Ready for follow-up chat.`,
+        text: "Spawned from the parent session. Ready for follow-up chat.",
       }),
       agent.toolCallsOp(messageId, toolCalls),
     ]);
-    shown ??= `Spawned child worker ${childId}`;
+    shown ??= "Spawned a builder worker";
   }
 
   if (/\b(test|verify)/.test(lower)) {
-    const gateId = `gate-${shortId(8)}`;
-    toolCalls.push({ id: `tc-${shortId(6)}`, tool: "approval_gate", summary: `Request approval: ${SEED_GATE_COMMAND}`, status: "done" });
+    const gateId = generateId();
+    toolCalls.push({ id: generateId(), tool: "approval_gate", summary: `Request approval: ${SEED_GATE_COMMAND}`, status: "done" });
     await agent.commit([
       {
         op: "put",
@@ -273,7 +272,7 @@ async function runTurn(agent: AgentSession, runId: string, text: string): Promis
         id: gateId,
         fields: {
           runId,
-          projectId: ORCHESTRATOR_PROJECT,
+          projectId: PROJECT_ID,
           title: "Run reactive unit tests",
           command: SEED_GATE_COMMAND,
           status: "pending",
@@ -316,7 +315,7 @@ async function runApproval(agent: AgentSession, runId: string, approved: boolean
   if (!approved) {
     await agent.commit([
       ...agent.messageOps({
-        id: `msg-${shortId(10)}`,
+        id: generateId(),
         runId,
         sender: "system",
         authorName: "Orchestrator",
@@ -328,8 +327,8 @@ async function runApproval(agent: AgentSession, runId: string, approved: boolean
     return;
   }
 
-  const messageId = `msg-${shortId(10)}`;
-  const toolCalls: InlineToolCall[] = [{ id: `tc-${shortId(6)}`, tool: "bash", summary: command, status: "running" }];
+  const messageId = generateId();
+  const toolCalls: InlineToolCall[] = [{ id: generateId(), tool: "bash", summary: command, status: "running" }];
   await agent.commit([
     agent.statusOp(runId, "running"),
     ...(parentRunId ? [agent.statusOp(parentRunId, "running")] : []),
@@ -350,7 +349,7 @@ async function runApproval(agent: AgentSession, runId: string, approved: boolean
     ...(parentRunId
       ? [
           ...agent.messageOps({
-            id: `msg-${shortId(10)}`,
+            id: generateId(),
             runId: parentRunId,
             sender: "assistant",
             authorName: "Orchestrator",
@@ -388,7 +387,7 @@ export async function handleOrchestratorApi(
     const body = (await request.json()) as { title?: string; prompt?: string; role?: AgentRole };
     const prompt = String(body.prompt ?? "").slice(0, 2000);
     if (!prompt.trim()) return json({ error: "prompt is required" }, 400);
-    const runId = `run-${shortId(8)}`;
+    const runId = generateId();
     await agent.commit([
       {
         op: "put",
@@ -402,7 +401,7 @@ export async function handleOrchestratorApi(
           modelName: "scripted-demo",
           externalSessionId: "",
           status: "queued",
-          projectId: ORCHESTRATOR_PROJECT,
+          projectId: PROJECT_ID,
           parentRunId: "",
           tokensUsed: 0,
           costCents: 0,
@@ -411,7 +410,7 @@ export async function handleOrchestratorApi(
         },
         syncGroups: GROUPS,
       },
-      ...agent.messageOps({ id: `msg-${shortId(10)}`, runId, sender: "user", authorName: ctx.userId, text: prompt }),
+      ...agent.messageOps({ id: generateId(), runId, sender: "user", authorName: ctx.userId, text: prompt }),
     ]);
     ctx.waitUntil(guarded(agent, runId, runTurn(agent, runId, prompt)));
     return json({ runId });
@@ -423,7 +422,7 @@ export async function handleOrchestratorApi(
     const text = String(body.text ?? "").slice(0, 2000);
     if (!text.trim()) return json({ error: "text is required" }, 400);
     if (!(await ctx.seq.row("AgentRun", runId))) return json({ error: "unknown run" }, 404);
-    const messageId = `msg-${shortId(10)}`;
+    const messageId = generateId();
     await agent.commit(agent.messageOps({ id: messageId, runId, sender: "user", authorName: ctx.userId, text }));
     ctx.waitUntil(guarded(agent, runId, runTurn(agent, runId, text)));
     return json({ ok: true, messageId });
@@ -435,7 +434,7 @@ export async function handleOrchestratorApi(
     await agent.commit([
       agent.statusOp(runId, "cancelled"),
       ...agent.messageOps({
-        id: `msg-${shortId(10)}`,
+        id: generateId(),
         runId,
         sender: "system",
         authorName: "Orchestrator",

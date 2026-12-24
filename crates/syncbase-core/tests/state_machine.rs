@@ -152,17 +152,9 @@ impl Oracle {
         self.apply_in(seq, op, None);
     }
 
-    /// `op` committed by partition `part` (a partitioned workspace's event):
-    /// a put records the partition, and a delete from another partition than
-    /// the live row's last put is a move's source half and changes nothing.
     fn apply_in(&mut self, seq: u64, op: &OpSpec, part: Option<&str>) {
-        if let (OpSpec::Delete { key, .. }, Some(p)) = (op, part) {
-            if self.rows.get(key).is_some_and(|r| self.shows(r) && r.partition.as_deref().is_some_and(|own| own != p)) {
-                return;
-            }
-        }
-        if let (OpSpec::Put { key, .. }, Some(p)) = (op, part) {
-            self.rows.entry(key.clone()).or_default().partition = Some(p.to_string());
+        if let Some(p) = part {
+            self.rows.entry(op.key()).or_default().partition = Some(p.to_string());
         }
         match op {
             OpSpec::Batch {
@@ -514,8 +506,7 @@ type SeedRow = (RowKey, Fields, Vec<String>);
 enum Action {
     Op(OpSpec),
     /// A server event of partition `p{n}` (`apply_server_batch` with a
-    /// `partition_id`): puts record their partition, deletes from another
-    /// partition than the live row's are a move's and skipped.
+    /// `partition_id`): all events of one row share a partition.
     PartOp(OpSpec, u8),
     Flush,
     Compact,
@@ -901,10 +892,10 @@ impl Harness {
             }
             Action::PartOp(op, p) => {
                 let seq = self.engine.head_seq() + 1;
-                let part = format!("p{p}");
+                let part = self.oracle.rows.get(&op.key()).and_then(|r| r.partition.clone()).unwrap_or_else(|| format!("p{p}"));
                 let mut ev = CommittedEvent::new(seq, None, op.to_op_at(seq));
                 ev.partition_id = Some(part.clone());
-                let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: seq };
+                let batch = ServerBatch { events: vec![ev], rejected: vec![], head_seq: seq, ..Default::default() };
                 self.engine.apply_server_batch(&batch).unwrap();
                 self.diff.apply_server_batch(&batch).unwrap();
                 prop_assert_eq!(self.engine.head_seq(), seq);
@@ -1200,23 +1191,17 @@ fn regression_a_row_deleted_late_in_a_flush_keeps_its_document_id() {
     }
 }
 
-/// RFC 0004 section 10.9: a row records the partition of its last put, so a
-/// cross-partition move's source delete arriving after the destination's put
-/// leaves the row, also once the row was flushed and the engine reopened
-/// (the host's in-memory map forgot it on a restart). A delete from the
-/// row's own partition still removes it.
 #[test]
-fn a_moved_rows_source_delete_leaves_it_after_a_flush_and_a_reopen() {
+fn partition_survives_a_flush_and_a_reopen() {
     let mut h = Harness::new();
     let key = RowKey::new("Todo", "a");
     let put = |p: u8, t: &str| {
         Action::PartOp(OpSpec::Put { key: key.clone(), fields: vec![("title".into(), Value::String(t.into()))], groups: vec![] }, p)
     };
-    for step in [put(1, "in p1"), put(2, "moved to p2"), Action::Flush, Action::Compact, Action::Reopen] {
+    for step in [put(2, "in p2"), Action::Flush, Action::Compact, Action::Reopen] {
         h.step(&step).unwrap();
     }
-    h.step(&Action::PartOp(OpSpec::Delete { key: key.clone(), groups: None }, 1)).unwrap();
-    let row = h.engine.get("Todo", "a").unwrap().expect("the move's source delete left the row");
+    let row = h.engine.get("Todo", "a").unwrap().expect("live row");
     assert_eq!(row.partition.as_deref(), Some("p2"));
     h.step(&Action::PartOp(OpSpec::Delete { key: key.clone(), groups: None }, 2)).unwrap();
     assert!(h.engine.get("Todo", "a").unwrap().is_none());

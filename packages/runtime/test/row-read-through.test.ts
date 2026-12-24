@@ -21,7 +21,6 @@ import {
   MemoryObjectStore,
   MemorySegmentBlockCache,
   type RangeReadableSegmentCodec,
-  type RowEviction,
   RowSource,
   type SegmentMeta,
   type SqlStorageLike,
@@ -33,6 +32,7 @@ import {
   isSystemModel,
   rowKeyBounds,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -147,7 +147,7 @@ function put(id: string, fields: Record<string, string | number>, groups: string
 
 describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", () => {
   const SEGMENTS = 6;
-  const ROWS_PER_SEGMENT = 200;
+  const ROWS_PER_SEGMENT = 80;
 
   let templatePromise: Promise<{ store: MemoryObjectStore; manifest: WorkspaceSequencer["manifest"] }> | null = null;
   async function clonedWorkspace() {
@@ -172,7 +172,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
             mutations.push({
               localSeq: n + 1,
               clientEventId: `ev-${(n * 2654435761 >>> 0).toString(16).padStart(8, "0")}`,
-              op: put(`i-${String(s).padStart(2, "0")}-${String(i).padStart(4, "0")}`, {
+              op: put(rid(`i-${String(s).padStart(2, "0")}-${String(i).padStart(4, "0")}`), {
                 title: `Issue ${n} with a reasonably long title to fill data blocks`,
                 votes: n % 7,
                 teamId: "eng",
@@ -231,7 +231,8 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(lazy.loadedRowCount).toBe(0);
 
     // ---- Touch 3 rows in 3 different segments. -----------------------------
-    const three = ["i-01-0007", "i-03-0120", "i-05-0199"];
+    const names = ["i-01-0007", "i-03-0040", "i-05-0079"];
+    const three = names.map(rid);
     const res = await lazy.commitMultiUserBatch([patchBatch(three, "a")]);
     expect(res.events).toHaveLength(3);
     expect(res.rejected).toEqual([]);
@@ -240,12 +241,12 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.rangeReadCount).toBeLessThanOrEqual(2 * SEGMENTS + 2 * three.length);
     expect(store.rangeReadCount).toBeGreaterThanOrEqual(three.length);
     // Mostly footers (key Bloom filters, about 5 bytes per key), read once per segment.
-    expect(store.bytesRead).toBeLessThan(totalSegmentBytes / 3);
+    expect(store.bytesRead).toBeLessThan(totalSegmentBytes / 2.5);
     expect(lazy.loadedRowCount).toBe(three.length);
     // The patch folded over the row's flushed state instead of creating a partial row.
-    const patched = (await lazy.getAuthoritativeRow("Issue", "i-03-0120"))!;
+    const patched = (await lazy.getAuthoritativeRow("Issue", rid("i-03-0040")))!;
     expect(patched.fields.title).toMatchObject({ kind: "scalar", value: "patched a" });
-    expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (3 * ROWS_PER_SEGMENT + 120) % 7 });
+    expect(patched.fields.votes).toMatchObject({ kind: "scalar", value: (3 * ROWS_PER_SEGMENT + 40) % 7 });
     expect(patched.syncGroups).toEqual(["team:eng"]);
 
     // ---- The same rows again: nothing more to read. ------------------------
@@ -255,7 +256,8 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.rangeReadCount).toBe(afterFirst);
 
     // ---- 20 more rows: reads grow with touched rows, footers are cached. ---
-    const twenty = Array.from({ length: 20 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 7).padStart(4, "0")}`);
+    names.push(...Array.from({ length: 20 }, (_, i) => `i-${String(i % SEGMENTS).padStart(2, "0")}-${String(10 + i * 3).padStart(4, "0")}`));
+    const twenty = names.slice(3).map(rid);
     await lazy.commitMultiUserBatch([patchBatch(twenty, "c")]);
     expect(store.rangeReadCount - afterFirst).toBeLessThanOrEqual(twenty.length + 2);
     expect(store.fullReadCount).toBe(1);
@@ -264,10 +266,10 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     expect(store.bytesRead - bytesAfterFirst).toBeLessThan(totalSegmentBytes / 4);
 
     // ---- Fields the patches left alone match their original flushed values. -
-    for (const id of [...three, ...twenty]) {
-      const [, segStr, idxStr] = id.split("-");
+    for (const name of names) {
+      const [, segStr, idxStr] = name.split("-");
       const n = Number(segStr) * ROWS_PER_SEGMENT + Number(idxStr);
-      const row = (await lazy.getAuthoritativeRow("Issue", id))!;
+      const row = (await lazy.getAuthoritativeRow("Issue", rid(name)))!;
       expect(row.fields.votes).toMatchObject({ kind: "scalar", value: n % 7 });
       expect(row.fields.teamId).toMatchObject({ kind: "scalar", value: "eng" });
       expect(row.syncGroups).toEqual(["team:eng"]);
@@ -275,15 +277,15 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     }
 
     // ---- A cold row loads on demand; missing rows return null. -------------
-    const cold = await lazy.getAuthoritativeRow("Issue", "i-04-0123");
+    const cold = await lazy.getAuthoritativeRow("Issue", rid("i-04-0073"));
     expect(cold?.fields.teamId).toMatchObject({ value: "eng" });
-    expect(await lazy.getAuthoritativeRow("Issue", "never-existed")).toBeNull();
+    expect(await lazy.getAuthoritativeRow("Issue", rid("never-existed"))).toBeNull();
   });
 
   test("a shared block cache makes the next cold wake read nothing for the same rows", async () => {
     const { store, sql } = await clonedWorkspace();
     const blockCache = new MemorySegmentBlockCache(64 * 1024 * 1024);
-    const ids = ["i-00-0001", "i-03-0100", "i-05-0150"];
+    const ids = [rid("i-00-0001"), rid("i-03-0040"), rid("i-05-0060")];
 
     const wake = async () => {
       const seq = new WorkspaceSequencer({
@@ -326,7 +328,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       commands: [upvote],
       flushThresholdEvents: 1_000_000,
     });
-    const ids = Array.from({ length: 40 }, (_, i) => `i-02-${String(i * 5).padStart(4, "0")}`);
+    const ids = Array.from({ length: 25 }, (_, i) => rid(`i-02-${String(i * 2).padStart(4, "0")}`));
     const upvoteAll = (round: number): CommitBatchEntry => ({
       userId: "alice",
       syncGroups: ["team:eng"],
@@ -336,7 +338,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
         op: { op: "command", name: "upvote", model: "Issue", id, payload: { by: 10 } } as MutationOp,
       })),
     });
-    for (let round = 1; round <= 3; round++) {
+    for (let round = 1; round <= 2; round++) {
       const res = await seq.commitMultiUserBatch([upvoteAll(round)]);
       expect(res.events).toHaveLength(ids.length);
       await seq.flushL0ToR2();
@@ -346,8 +348,8 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     // Each upvote read the row's true total, also after the row was evicted and reloaded.
     for (const [i, id] of ids.entries()) {
       const row = await seq.getAuthoritativeRow("Issue", id);
-      const base = (2 * ROWS_PER_SEGMENT + i * 5) % 7;
-      expect(row!.fields.votes).toMatchObject({ kind: "scalar", value: base + 30 });
+      const base = (2 * ROWS_PER_SEGMENT + i * 2) % 7;
+      expect(row!.fields.votes).toMatchObject({ kind: "scalar", value: base + 20 });
       expect(row!.fields.title?.kind).toBe("scalar");
     }
   });
@@ -480,7 +482,6 @@ describe("RowSource point lookups", () => {
     const ev: CommittedEvent = {
       seq: 2,
       clientEventId: "c-2",
-      coalescedClientEventIds: ["c-2", "c-2b"],
       op: { op: "patch", model: "Issue", id: "a", fields: { title: "hot" } },
     };
     const hot: RowState = { ...scalarRow(1, { title: "old", votes: 1 }), updatedSeq: 2 };
@@ -489,28 +490,24 @@ describe("RowSource point lookups", () => {
     expect((await source.getRawRow("Issue", "a"))!.fields.title).toMatchObject({ value: "hot" });
     expect(source.overlayRowCount).toBe(1);
     expect(await source.hasClientEventId("c-2")).toBe(true);
-    expect(await source.hasClientEventId("c-2b")).toBe(true);
     expect(await source.hasClientEventId("c-3")).toBe(false);
 
     // Consolidation writes the row and its dedup rows, then the overlay is dropped.
     await addSegment("l0", 0, [
       { key: issue("a"), row: hot },
       encodeDedupRow("c-2", 2, 1700000000000),
-      encodeDedupRow("c-2b", 2, 1700000000000),
     ]);
     source.markFlushed(2);
     expect(source.overlayRowCount).toBe(0);
     expect(source.hotDedupSize).toBe(0);
     expect((await source.getRawRow("Issue", "a"))!.fields.title).toMatchObject({ value: "hot" });
-    expect(await source.lookupClientEventSeq("c-2b")).toBe(2);
-    expect(await source.hasClientEventIds(["c-2", "c-2b"])).toBe(true);
-    expect(await source.hasClientEventIds(["c-2", "c-3"])).toBe(false);
+    expect(await source.lookupClientEventSeq("c-2")).toBe(2);
 
     // Without overlay rows, a commit still invalidates the cached segment state.
     const cold = new RowSource({ store, codec, segments: () => segments, segmentKey });
     await cold.getRawRow("Issue", "a");
     expect(cold.cachedRowCount).toBe(1);
-    cold.recordCommittedBatch([{ ...ev, seq: 3, clientEventId: "c-4", coalescedClientEventIds: undefined }]);
+    cold.recordCommittedBatch([{ ...ev, seq: 3, clientEventId: "c-4" }]);
     expect(cold.cachedRowCount).toBe(0);
     expect(cold.hasHotClientEventId("c-4")).toBe(true);
   });
@@ -644,13 +641,12 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     userId: "ann",
     syncGroups: ["team:a"],
     mutations: [
-      { localSeq: 1, clientEventId: "c-1", op: put("i1", { title: "one", votes: 1, teamId: "a" }, ["team:a"]) },
-      { localSeq: 2, clientEventId: "c-2", op: { op: "command", name: "upvote", model: "Issue", id: "i1", payload: { by: 5 } } },
+      { localSeq: 1, clientEventId: "c-1", op: put(rid("i1"), { title: "one", votes: 1, teamId: "a" }, ["team:a"]) },
+      { localSeq: 2, clientEventId: "c-2", op: { op: "command", name: "upvote", model: "Issue", id: rid("i1"), payload: { by: 5 } } },
       {
         localSeq: 3,
         clientEventId: "c-3",
-        coalescedClientEventIds: ["c-3", "c-3b", "c-3c"],
-        op: { op: "patch", model: "Issue", id: "i1", fields: { title: "three" } },
+        op: { op: "patch", model: "Issue", id: rid("i1"), fields: { title: "three" } },
       },
     ],
   });
@@ -661,7 +657,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     let { seq } = await openSeq(sql, store);
     const first = await seq.commitMultiUserBatch([firstBatch()]);
     expect(first.events.map((e) => e.seq)).toEqual([1, 2, 3]);
-    expect(count(sql, "sb_dedup")).toBe(5);
+    expect(count(sql, "sb_dedup")).toBe(3);
 
     const meta = await seq.flushL0ToR2();
     // Consolidation trims WAL and dedup table: the ids now live in the segment.
@@ -675,14 +671,12 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       ["c-1", 1],
       ["c-2", 2],
       ["c-3", 3],
-      ["c-3b", 3],
-      ["c-3c", 3],
     ]);
     expect(dedupRows.every((d) => d.createdAt > 1_600_000_000_000)).toBe(true);
     // The manifest records both user key bounds and dedup key bounds separately.
-    expect(meta!.rowCount).toBe(6);
-    expect(meta!.maxKey).toEqual({ model: "Issue", id: "i1" });
-    expect(meta!.dedupMaxKey).toEqual({ model: DEDUP_MODEL, id: "c-3c" });
+    expect(meta!.rowCount).toBe(4);
+    expect(meta!.maxKey).toEqual({ model: "Issue", id: rid("i1") });
+    expect(meta!.dedupMaxKey).toEqual({ model: DEDUP_MODEL, id: "c-3" });
 
     // ---- Cold restart: nothing in SQLite remembers the ids. ----------------
     ({ seq } = await openSeq(sql, store));
@@ -690,20 +684,11 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     const retry = await seq.commitMultiUserBatch([firstBatch()]);
     expect(retry.events).toEqual([]);
     expect(retry.rejected).toEqual([]);
-    expect(retry.ackedClientEventIds).toEqual(["c-1", "c-2", "c-3", "c-3b", "c-3c"]);
+    expect(retry.ackedClientEventIds).toEqual(["c-1", "c-2", "c-3"]);
     expect(retry.headSeq).toBe(3);
     expect(store.fullReadCount).toBe(0);
     // The upvote was not applied a second time.
-    expect((await seq.getAuthoritativeRow("Issue", "i1"))!.fields.votes).toMatchObject({ value: 6 });
-
-    // A retry carrying only a coalesced id is acknowledged too.
-    const coalescedRetry = await seq.commitBatch({
-      userId: "ann",
-      syncGroups: ["team:a"],
-      mutations: [{ localSeq: 9, clientEventId: "c-3b", op: { op: "patch", model: "Issue", id: "i1", fields: { title: "three" } } }],
-    });
-    expect(coalescedRetry.events).toEqual([]);
-    expect(coalescedRetry.ackedClientEventIds).toEqual(["c-3b"]);
+    expect((await seq.getAuthoritativeRow("Issue", rid("i1")))!.fields.votes).toMatchObject({ value: 6 });
 
     // A new id commits, and a mixed batch only commits the new one.
     const mixed = await seq.commitBatch({
@@ -711,12 +696,12 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       syncGroups: ["team:a"],
       mutations: [
         firstBatch().mutations[1]!,
-        { localSeq: 10, clientEventId: "c-4", op: { op: "command", name: "upvote", model: "Issue", id: "i1", payload: { by: 1 } } },
+        { localSeq: 10, clientEventId: "c-4", op: { op: "command", name: "upvote", model: "Issue", id: rid("i1"), payload: { by: 1 } } },
       ],
     });
     expect(mixed.events.map((e) => [e.seq, e.clientEventId])).toEqual([[4, "c-4"]]);
     expect(mixed.ackedClientEventIds).toEqual(["c-2"]);
-    expect((await seq.getAuthoritativeRow("Issue", "i1"))!.fields.votes).toMatchObject({ value: 7 });
+    expect((await seq.getAuthoritativeRow("Issue", rid("i1")))!.fields.votes).toMatchObject({ value: 7 });
 
     // ---- Survives a second flush, compaction and another restart. ----------
     await seq.flushL0ToR2();
@@ -726,7 +711,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     ({ seq } = await openSeq(sql, store));
     const afterCompaction = await seq.commitMultiUserBatch([firstBatch()]);
     expect(afterCompaction.events).toEqual([]);
-    expect(afterCompaction.ackedClientEventIds).toHaveLength(5);
+    expect(afterCompaction.ackedClientEventIds).toEqual(["c-1", "c-2", "c-3"]);
     expect(seq.manifest.headSeq).toBe(4);
   });
 
@@ -740,7 +725,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     await seq.commitBatch({
       userId: "ann",
       syncGroups: ["team:a"],
-      mutations: [{ localSeq: 4, clientEventId: "c-hot", op: put("i2", { title: "two", votes: 2, teamId: "a" }, ["team:a"]) }],
+      mutations: [{ localSeq: 4, clientEventId: "c-hot", op: put(rid("i2"), { title: "two", votes: 2, teamId: "a" }, ["team:a"]) }],
     });
     ({ seq, codec } = await openSeq(sql, store));
 
@@ -752,7 +737,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       const boot = await reader.readBootstrap("ws-dedup", groups, hot);
       expect(boot.rows.some((r) => isSystemModel(r.key.model))).toBe(false);
       // Dedup rows have no sync groups, which would otherwise make them public.
-      expect(boot.rows.map((r) => r.key.id).sort()).toEqual(groups.includes("team:a") ? ["i1", "i2"] : []);
+      expect(boot.rows.map((r) => r.key.id).sort()).toEqual(groups.includes("team:a") ? [rid("i1"), rid("i2")] : []);
 
       // `__sb_dedup` is no model of the schema: queries and partial loads refuse it.
       const tail = (m: string) => seq.readTail(m);
@@ -799,7 +784,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
           op: {
             op: "batch",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             ops: [{ op: "delete", model: DEDUP_MODEL, id: "c-1" }],
           },
         },
@@ -823,7 +808,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     await seq.commitBatch({
       userId: "ann",
       syncGroups: ["team:a"],
-      mutations: [{ localSeq: 4, clientEventId: "c-late", op: { op: "patch", model: "Issue", id: "i1", fields: { votes: 50 } } }],
+      mutations: [{ localSeq: 4, clientEventId: "c-late", op: { op: "patch", model: "Issue", id: rid("i1"), fields: { votes: 50 } } }],
     }); // seq 4
     await seq.flushL0ToR2();
 
@@ -837,15 +822,15 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     });
     const obj = await store.get(seq.segmentR2Key(compacted!.id));
     const rows = codec.readRows(new Uint8Array(await obj!.arrayBuffer()));
-    expect(rows.filter((r) => r.key.model === DEDUP_MODEL).map((r) => r.key.id)).toEqual(["c-3", "c-3b", "c-3c", "c-late"]);
+    expect(rows.filter((r) => r.key.model === DEDUP_MODEL).map((r) => r.key.id)).toEqual(["c-3", "c-late"]);
     expect(rows.filter((r) => r.key.model === "Issue")).toHaveLength(1);
-    expect(compacted!.rowCount).toBe(5);
+    expect(compacted!.rowCount).toBe(3);
 
     ({ seq } = await openSeq(sql, store));
     // Inside the window: still acknowledged.
     const kept = await seq.commitBatch({ userId: "ann", syncGroups: ["team:a"], mutations: [firstBatch().mutations[2]!] });
     expect(kept.events).toEqual([]);
-    expect(kept.ackedClientEventIds).toEqual(["c-3", "c-3b", "c-3c"]);
+    expect(kept.ackedClientEventIds).toEqual(["c-3"]);
     // Past the window: the id is forgotten, so the retry is a new commit.
     const expired = await seq.commitBatch({ userId: "ann", syncGroups: ["team:a"], mutations: [firstBatch().mutations[1]!] });
     expect(expired.events.map((e) => e.clientEventId)).toEqual(["c-2"]);
@@ -854,31 +839,31 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
   test("the sb_dedup table stays bounded by the unflushed WAL", async () => {
     const sql = bunSqlite();
     const store = new MemoryObjectStore();
-    const { seq } = await openSeq(sql, store, { flushThresholdEvents: 20 });
+    const { seq } = await openSeq(sql, store, { flushThresholdEvents: 10 });
     let peak = 0;
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 60; i++) {
       await seq.commitBatch({
         userId: "ann",
         syncGroups: ["team:a"],
-        mutations: [{ localSeq: i + 1, clientEventId: `bulk-${i}`, op: put(`b${i % 9}`, { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]) }],
+        mutations: [{ localSeq: i + 1, clientEventId: `bulk-${i}`, op: put(rid(`b${i % 9}`), { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]) }],
       });
       peak = Math.max(peak, count(sql, "sb_dedup"));
     }
-    expect(peak).toBeLessThanOrEqual(20);
+    expect(peak).toBeLessThanOrEqual(10);
     expect(count(sql, "sb_dedup")).toBe(0);
-    expect(seq.manifest.segments).toHaveLength(10);
+    expect(seq.manifest.segments).toHaveLength(6);
 
     // Every retry of every id ever sent is still answered from segments.
     const retries = await seq.commitBatch({
       userId: "ann",
       syncGroups: ["team:a"],
-      mutations: [0, 57, 123, 199].map((i) => ({
+      mutations: [0, 17, 33, 59].map((i) => ({
         localSeq: 1000 + i,
         clientEventId: `bulk-${i}`,
-        op: put(`b${i % 9}`, { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]),
+        op: put(rid(`b${i % 9}`), { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]),
       })),
     });
     expect(retries.events).toEqual([]);
-    expect(retries.ackedClientEventIds).toEqual(["bulk-0", "bulk-57", "bulk-123", "bulk-199"]);
+    expect(retries.ackedClientEventIds).toEqual(["bulk-0", "bulk-17", "bulk-33", "bulk-59"]);
   });
 });

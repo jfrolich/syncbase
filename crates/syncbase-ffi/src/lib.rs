@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
-    CommandOpIR, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
-    MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
+    schema::LoadStrategy, CommandOpIR, Coverage, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
+    LocalWrite, MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
     SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
 
@@ -223,6 +223,38 @@ pub struct SyncbaseNativeEngine {
     inner: Mutex<Engine>,
 }
 
+/// One list of a partial model: its rows whose index `index` is `key`. Index `id` names one row.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReplicaSlice {
+    pub model: String,
+    pub index: String,
+    pub key: String,
+}
+
+impl ReplicaSlice {
+    fn key(self) -> (String, String, String) {
+        (self.model, self.index, self.key)
+    }
+}
+
+/// Lists, and rows in none of them, that stay in the replica when the app starts
+/// (`LISTS_KEPT` and `ROWS_KEPT` of the browser host).
+const LISTS_KEPT: usize = 200;
+const ROWS_KEPT: usize = 1_000;
+
+/// A server refuses the writes of a message after this many.
+const MAX_MESSAGE_WRITES: usize = 500;
+
+/// The rows `op` names.
+fn follow_rows(op: &MutationOp, out: &mut BTreeSet<RowKey>) {
+    match op {
+        MutationOp::Batch { ops, .. } => ops.iter().for_each(|op| follow_rows(op, out)),
+        _ => {
+            out.insert(op.row_key());
+        }
+    }
+}
+
 impl SyncbaseNativeEngine {
     fn lock(&self) -> FfiResult<MutexGuard<'_, Engine>> {
         // A command handler runs while the engine is locked: calling back in would wait forever.
@@ -271,6 +303,9 @@ impl SyncbaseNativeEngine {
             ),
         };
         let mut engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
+        // The clients hold part of the server's rows.
+        engine.set_replica(true)?;
+        engine.trim_replica(LISTS_KEPT, ROWS_KEPT)?;
         for (name, command) in commands {
             engine.register_command(name, command);
         }
@@ -295,8 +330,8 @@ impl SyncbaseNativeEngine {
 
     /// Apply an optimistic local `MutationOp`. Returns `{"pending", "affected"}`.
     pub fn apply_local(&self, client_event_id: String, op_json: String) -> FfiResult<String> {
-        let op: MutationOp = serde_json::from_str(&op_json)?;
-        let (pending, affected) = self.lock()?.apply_local(client_event_id, op)?;
+        let write = LocalWrite::from_json(&op_json)?;
+        let (pending, affected) = self.lock()?.apply_local(client_event_id, write)?;
         to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
     }
 
@@ -321,10 +356,8 @@ impl SyncbaseNativeEngine {
         client_event_id: String,
         op_json: String,
     ) -> FfiResult<String> {
-        let op: MutationOp = serde_json::from_str(&op_json)?;
-        let (pending, affected) = self
-            .lock()?
-            .apply_local_to_overlay(&name, client_event_id, op)?;
+        let write = LocalWrite::from_json(&op_json)?;
+        let (pending, affected) = self.lock()?.apply_local_to_overlay(&name, client_event_id, write)?;
         to_json(&serde_json::json!({ "pending": pending, "affected": affected }))
     }
 
@@ -347,11 +380,71 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.apply_server_batch(&batch)?)
     }
 
+    /// Rows of two partitions with one ID met since the last call, as `IdClash[]`.
+    pub fn take_id_clashes(&self) -> FfiResult<String> {
+        to_json(&self.lock()?.take_id_clashes())
+    }
+
+    /// Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+    pub fn take_dropped_writes(&self) -> FfiResult<String> {
+        to_json(&self.lock()?.take_dropped_writes())
+    }
+
+    pub fn partition_seqs(&self) -> FfiResult<String> {
+        to_json(&self.lock()?.manifest().partition_seqs)
+    }
+
+    /// Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
+    /// those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
+    pub fn replace_replica(
+        &self,
+        rows_json: String,
+        head_seq: u64,
+        partitions_json: String,
+        groups: Vec<String>,
+        slices: Vec<ReplicaSlice>,
+    ) -> FfiResult<String> {
+        let rows = serde_json::from_str(&rows_json)?;
+        let partitions = serde_json::from_str(&partitions_json)?;
+        let coverage = Coverage { groups: Some(groups.into_iter().collect()), slices: slices.into_iter().map(ReplicaSlice::key).collect() };
+        to_json(&self.lock()?.replace_replica(rows, head_seq, partitions, coverage)?)
+    }
+
+    /// Whether the replica is a whole bootstrap of this schema version. Until then the client
+    /// fetches one, whatever `head_seq` says.
+    pub fn is_complete(&self) -> FfiResult<bool> {
+        Ok(self.lock()?.manifest().coverage.groups.is_some())
+    }
+
+    /// The lists the replica holds whole and, by `id`, its other rows of partial models: what the
+    /// server must be asked to follow.
+    pub fn held_slices(&self) -> FfiResult<Vec<ReplicaSlice>> {
+        Ok(self.lock()?.held_slices()?.into_iter().map(|(model, index, key)| ReplicaSlice { model, index, key }).collect())
+    }
+
+    /// Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
+    pub fn hydrate_slice(&self, slice: ReplicaSlice, rows_json: String) -> FfiResult<String> {
+        let rows = serde_json::from_str(&rows_json)?;
+        to_json(&self.lock()?.hydrate_slice(slice.key(), rows)?)
+    }
+
+    /// The server said which of the sync groups asked for the user has: the rows of the others go.
+    /// Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
+    /// no rows of one of them yet.
+    pub fn confirm_groups(&self, groups: Vec<String>) -> FfiResult<String> {
+        let (affected, lacks) = self.lock()?.confirm_groups(&groups.into_iter().collect())?;
+        to_json(&serde_json::json!({ "affected": affected, "lacks": lacks }))
+    }
+
     /// Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
     /// Returns `AffectedRow[]`.
     pub fn hydrate_rows(&self, rows_json: String, head_seq: Option<u64>) -> FfiResult<String> {
         let rows: Vec<(RowKey, RowState)> = serde_json::from_str(&rows_json)?;
-        to_json(&self.lock()?.hydrate_rows(&rows, head_seq)?)
+        let mut engine = self.lock()?;
+        to_json(&match head_seq {
+            Some(_) => engine.hydrate_rows(&rows, head_seq)?,
+            None => engine.hydrate_partial_rows(rows)?,
+        })
     }
 
     /// Live `RowState` JSON, or `None` if absent or deleted.
@@ -527,6 +620,34 @@ impl SyncbaseNativeEngine {
     /// Unconfirmed local mutations as `PendingMutation[]`.
     pub fn pending_mutations_json(&self) -> FfiResult<String> {
         to_json(self.lock()?.pending_mutations())
+    }
+
+    /// How many local writes the server has not settled.
+    pub fn pending_count(&self) -> FfiResult<u64> {
+        Ok(self.lock()?.pending_mutations().len() as u64)
+    }
+
+    /// The next message of unconfirmed writes after the one numbered `after` (0: from the first):
+    /// `{mutations, rows, through}`. `mutations` go to the server as they are, `rows` are the rows
+    /// of partial models they change, which the client must follow before it sends them, and
+    /// `through` is the `after` of the next call.
+    pub fn next_writes(&self, after: u64) -> FfiResult<String> {
+        let engine = self.lock()?;
+        let pending = engine.pending_mutations();
+        let start = pending.partition_point(|p| p.local_seq <= after);
+        let part = &pending[start..pending.len().min(start + MAX_MESSAGE_WRITES)];
+        let mut rows = BTreeSet::new();
+        for p in part {
+            follow_rows(&p.op, &mut rows);
+            rows.extend(p.rows.iter().cloned());
+        }
+        let models = &engine.schema().models;
+        rows.retain(|key| models.get(&key.model).is_some_and(|m| m.load_strategy == LoadStrategy::Partial));
+        to_json(&serde_json::json!({
+            "mutations": client_json::mutations_from_engine(&serde_json::to_value(part)?)?,
+            "rows": rows,
+            "through": part.last().map_or(after, |p| p.local_seq),
+        }))
     }
 
     /// Flush the confirmed memtable to an L0 segment. Returns `SegmentMeta`.

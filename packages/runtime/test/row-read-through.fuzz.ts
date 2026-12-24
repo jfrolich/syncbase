@@ -17,13 +17,13 @@ import {
   EdgeSegmentReader,
   MemoryObjectStore,
   type RangeReadableSegmentCodec,
-  type RowEviction,
   type SqlStorageLike,
   WorkspaceSequencer,
   compactWorkspaceR2,
   createWasmSegmentCodec,
   isSystemModel,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -142,7 +142,7 @@ const USERS: Array<{ userId: string; syncGroups: string[] }> = [
   { userId: "cy", syncGroups: ["team:b", "team:c"] },
   { userId: "dee", syncGroups: [] },
 ];
-const IDS = Array.from({ length: 28 }, (_, i) => `iss-${String(i).padStart(2, "0")}`);
+const IDS = Array.from({ length: 28 }, (_, i) => rid(`iss-${String(i).padStart(2, "0")}`));
 
 function generateScript(seed: number, steps: number): Step[] {
   const rnd = mulberry32(seed);
@@ -204,13 +204,9 @@ function generateScript(seed: number, steps: number): Step[] {
             localSeq: localSeq++,
             clientEventId,
             op: randomOp(),
-            ...(rnd() < 0.08 ? { coalescedClientEventIds: [`${clientEventId}-co1`, `${clientEventId}-co2`] } : {}),
           };
           mutations.push(mutation);
           sent.push({ user, mutation });
-          if (mutation.coalescedClientEventIds && rnd() < 0.5) {
-            sent.push({ user, mutation: { ...mutation, clientEventId: `${clientEventId}-co1`, coalescedClientEventIds: undefined } });
-          }
         }
         entries.push({ userId: user.userId, syncGroups: user.syncGroups, mutations });
       }
@@ -233,7 +229,7 @@ interface Harness {
   sql: SqlStorageLike;
   codec: RangeReadableSegmentCodec;
   seq: WorkspaceSequencer;
-  broadcasts: Array<{ batch: ServerBatch; hashes: Record<number, number[]>; evictions?: Record<number, RowEviction[]> }>;
+  broadcasts: ServerBatch[];
   open(): Promise<void>;
 }
 
@@ -262,8 +258,8 @@ async function makeHarness(
         rowCacheSize: caps.rowCacheSize,
         fanoutTargets: [
           {
-            broadcastDelta: async (batch, hashes, evictions) => {
-              h.broadcasts.push({ batch, hashes, evictions });
+            broadcastDelta: async (batch) => {
+              h.broadcasts.push(batch);
             },
           },
         ],
@@ -336,8 +332,10 @@ describe("RFC 0002 Phase 2: cold restarts and aggressive eviction match an in-me
 
       expect(cold.broadcasts).toEqual(warm.broadcasts);
       for (const b of warm.broadcasts) {
-        seen.evictions += Object.keys(b.evictions ?? {}).length;
-        for (const ev of b.batch.events) if (ev.op.op === "put") seen.resurrections++;
+        for (const ev of b.events) {
+          if (ev.routes!.some(r => r.before?.groups.some(g => !r.after.groups.includes(g)))) seen.evictions++;
+          if (ev.op.op === "put") seen.resurrections++;
+        }
       }
 
       for (const h of [warm, cold]) {

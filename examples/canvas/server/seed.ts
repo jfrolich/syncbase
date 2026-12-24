@@ -1,11 +1,8 @@
-import { FractionalOrderCrdtCodec, FractionalOrderDoc, fractionalKeysBetween, type MutationOp, type PendingMutation, PnCounterCrdtCodec, PnCounterDoc } from "@syncbase/client";
-import type { ConnectorStyle, NodeColor, NodeKind } from "../src/shared/models.ts";
-
-/** The seeded board. */
-export const CANVAS_BOARD_ID = "main";
+import { FractionalOrderCrdtCodec, FractionalOrderDoc, fractionalKeysBetween, type MutationOp, type PendingMutation, PnCounterCrdtCodec, PnCounterDoc, stableId } from "@syncbase/client";
+import { BOARD_ID, type ConnectorStyle, type NodeColor, type NodeKind } from "../src/shared/models.ts";
 
 /** Sync groups the Canvas demo seed writes into. */
-export const CANVAS_SEED_GROUPS = [`board:${CANVAS_BOARD_ID}`];
+export const CANVAS_SEED_GROUPS = [`board:${BOARD_ID}`];
 
 interface SeedNode {
   id: string;
@@ -64,7 +61,7 @@ const CONNECTORS: Array<{ id: string; from: string; to: string; label: string; s
 export function canvasSeedMutations(): PendingMutation[] {
   const syncGroups = CANVAS_SEED_GROUPS;
   const ops: MutationOp[] = [
-    { op: "put", model: "Board", id: CANVAS_BOARD_ID, fields: { title: "Syncbase architecture brainstorm", background: "dots" }, syncGroups },
+    { op: "put", model: "Board", id: BOARD_ID, fields: { title: "Syncbase architecture brainstorm", background: "dots" }, syncGroups },
   ];
 
   // Back to front: frames first, then everything else in seed order. Keys without jitter and
@@ -72,14 +69,15 @@ export function canvasSeedMutations(): PendingMutation[] {
   const layered = [...NODES.filter((n) => n.kind === "frame"), ...NODES.filter((n) => n.kind !== "frame")];
   const keys = fractionalKeysBetween(null, null, layered.length, { jitter: false });
   const order = new FractionalOrderDoc();
-  order.mergeState({ positions: Object.fromEntries(layered.map((n, i) => [n.id, { key: keys[i]!, ts: i + 1 }])) });
+  order.mergeState({ positions: Object.fromEntries(layered.map((n, i) => [stableId(n.id), { key: keys[i]!, ts: i + 1 }])) });
   ops.push({
-    op: "crdtUpdate", model: "Board", id: CANVAS_BOARD_ID, field: "layerOrder",
+    op: "crdtUpdate", model: "Board", id: BOARD_ID, field: "layerOrder",
     update: FractionalOrderCrdtCodec.encodeState(order), syncGroups,
   });
 
-  for (const { votes, id, ...fields } of NODES) {
-    ops.push({ op: "put", model: "CanvasNode", id, fields: { boardId: CANVAS_BOARD_ID, locked: false, ...fields }, syncGroups });
+  for (const { votes, id: name, ...fields } of NODES) {
+    const id = stableId(name);
+    ops.push({ op: "put", model: "CanvasNode", id, fields: { boardId: BOARD_ID, locked: false, ...fields }, syncGroups });
     if (votes) {
       const counter = new PnCounterDoc();
       for (const [user, n] of Object.entries(votes)) counter.increment(user, n);
@@ -89,8 +87,8 @@ export function canvasSeedMutations(): PendingMutation[] {
   }
   for (const c of CONNECTORS) {
     ops.push({
-      op: "put", model: "Connector", id: c.id,
-      fields: { boardId: CANVAS_BOARD_ID, fromNodeId: c.from, toNodeId: c.to, label: c.label, style: c.style },
+      op: "put", model: "Connector", id: stableId(c.id),
+      fields: { boardId: BOARD_ID, fromNodeId: stableId(c.from), toNodeId: stableId(c.to), label: c.label, style: c.style },
       syncGroups,
     });
   }

@@ -28,6 +28,8 @@ import {
 import {
   LINEAR_COMMANDS,
   LINEAR_MODELS,
+  TEAM_GROUPS,
+  TEAM_IDS,
 } from "../../../examples/linear/src/shared/models.ts";
 import lockfile from "../../../examples/linear/syncbase.lock.json";
 import { memoryOpfs } from "../../../packages/client/test/scripted-server.ts";
@@ -97,7 +99,7 @@ const store = new SyncedStore({
   lockfile,
   host,
   userId: "jaap",
-  syncGroups: ["team:eng", "team:des", "team:plt"],
+  syncGroups: TEAM_GROUPS,
 });
 const sync = (
   host.host as unknown as {
@@ -142,7 +144,7 @@ let t = performance.now();
 await store.connect();
 await settle();
 mark("connect + instant bootstrap", t);
-for (const teamId of ["eng", "des", "plt"]) {
+for (const teamId of Object.values(TEAM_IDS)) {
   t = performance.now();
   await preloadView(store, { kind: "team", teamId, filter: "all" });
   mark(`team ${teamId}: first screen`, t);
@@ -173,7 +175,7 @@ const off = autorun(
   () =>
     void groupQuery(
       store,
-      { kind: "team", teamId: "eng", filter: "all" },
+      { kind: "team", teamId: TEAM_IDS.eng, filter: "all" },
       "backlog",
       "",
       2500,

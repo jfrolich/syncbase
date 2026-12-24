@@ -28,6 +28,7 @@ import {
   createClusterSyncbaseServer,
 } from "../src/index.ts";
 import { type MockS3, startMockS3 } from "./mock-s3.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Memo", loadStrategy: "instant" })
 class Memo extends Model {
@@ -51,7 +52,7 @@ async function until(cond: () => boolean | Promise<boolean>, what: string, timeo
   const start = Date.now();
   while (!(await cond())) {
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for ${what}`);
-    await Bun.sleep(3);
+    await Bun.sleep(1);
   }
 }
 
@@ -145,7 +146,7 @@ async function startS3Cluster(walMode: ClusterWalMode, overrides: Partial<Cluste
     client(workspaceId, userId, replica) {
       const s = transportStore({
         models: [Memo],
-        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 40 }),
+        transport: new WebSocketSyncTransport({ baseUrl: replica.url, token: `${workspaceId}|${userId}`, userId, reconnectBaseDelayMs: 8 }),
         userId,
         syncGroups: GROUPS,
       });
@@ -257,8 +258,8 @@ for (const walMode of ["follower", "epoch"] as const) {
       const delivered: number[] = [];
       for (let i = 0; i < 5; i++) {
         const started = performance.now();
-        await write(writer, `live-${i}`, `live ${i}`);
-        await until(() => reader.get(Memo, `live-${i}`) !== undefined, `delta ${i} on the other replica`);
+        await write(writer, rid(`live-${i}`), `live ${i}`);
+        await until(() => reader.get(Memo, rid(`live-${i}`)) !== undefined, `delta ${i} on the other replica`);
         delivered.push(performance.now() - started);
       }
       await until(() => settled(writer) && texts(seed).length === 5, "the owner's client to see every write");
@@ -294,11 +295,11 @@ for (const walMode of ["follower", "epoch"] as const) {
       await until(() => owner.fanoutBus.shards(key).includes(others[0]!.url), "the fan-out replica to register");
 
       // Warm up: every non-owner routes each kind of request once.
-      await write(onShard, "warm-ws", "warm over the socket");
+      await write(onShard, rid("warm-ws"), "warm over the socket");
       await until(() => settled(onShard), "the warm-up write");
       for (const [i, other] of others.entries()) {
         expect((await c.get(other, ws, "/sync/delta?lastSeq=0")).status).toBe(200);
-        expect((await httpMutate(other, ws, `warm-http-${i}`, "warm over HTTP")).status).toBe(200);
+        expect((await httpMutate(other, ws, rid(`warm-http-${i}`), "warm over HTTP")).status).toBe(200);
       }
       for (const other of others) expect(other.coordinator.peekCachedRemote(key)?.ownerUrl).toBe(owner.url);
 
@@ -309,9 +310,9 @@ for (const walMode of ["follower", "epoch"] as const) {
           const res = await c.get(other, ws, "/sync/delta?lastSeq=0");
           expect(res.status).toBe(200);
           expect(((await res.json()) as ServerBatch).events.length).toBeGreaterThanOrEqual(3);
-          expect((await httpMutate(other, ws, `http-${i}-${j}`, `http ${i} ${j}`)).status).toBe(200);
+          expect((await httpMutate(other, ws, rid(`http-${i}-${j}`), `http ${i} ${j}`)).status).toBe(200);
         }
-        await write(onShard, `ws-${i}`, `socket ${i}`);
+        await write(onShard, rid(`ws-${i}`), `socket ${i}`);
       }
       const total = 3 + rounds * 3;
       await until(() => settled(onShard) && texts(onShard).length === total && texts(seed).length === total, "every write on both sockets");
@@ -346,7 +347,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       await b.connect();
       const acked: string[] = [];
       for (let i = 0; i < 6; i++) {
-        await write(i % 2 ? a : b, `acked-${i}`, `acked ${i}`);
+        await write(i % 2 ? a : b, rid(`acked-${i}`), `acked ${i}`);
         acked.push(`acked ${i}`);
       }
       await until(() => settled(a) && settled(b) && texts(a).length === 6 && texts(b).length === 6, "six acknowledged writes");
@@ -376,7 +377,7 @@ for (const walMode of ["follower", "epoch"] as const) {
 
       // The clients on the survivors reconnect and keep writing; nothing acknowledged is gone.
       await until(() => settled(a) && settled(b), "the clients to reconnect", 15_000);
-      await write(a, "after", "written after the failover");
+      await write(a, rid("after"), "written after the failover");
       const expected = [...acked, "written after the failover"].sort();
       await until(() => settled(a) && texts(a).length === 7 && texts(b).length === 7, "both clients to converge after the crash", 15_000);
       expect(texts(a)).toEqual(expected);
@@ -401,7 +402,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       await early.connect();
       const expected: string[] = [];
       for (let i = 0; i < 4; i++) {
-        await write(early, `first-${i}`, `first owner ${i}`);
+        await write(early, rid(`first-${i}`), `first owner ${i}`);
         expected.push(`first owner ${i}`);
       }
       await until(() => settled(early) && texts(early).length === 4, "four acknowledged writes");
@@ -436,7 +437,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       await a.connect();
       await until(() => texts(a).length === 4, "the first owner's writes on the last replica");
       for (let i = 0; i < 3; i++) {
-        await write(a, `second-${i}`, `second owner ${i}`);
+        await write(a, rid(`second-${i}`), `second owner ${i}`);
         expected.push(`second owner ${i}`);
       }
       await until(() => settled(a) && texts(a).length === 7, "three writes on the second owner");
@@ -447,7 +448,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       await until(() => c.ownerOf(ws) === last, "the last replica to take over", 15_000);
       await until(() => a.connectionState === "connected" && settled(a), "the client to reconnect", 15_000);
       expect((await c.manifest(ws)).flushedSeq).toBe(7);
-      await write(a, "hot", "only in the last owner's WAL");
+      await write(a, rid("hot"), "only in the last owner's WAL");
       expected.push("only in the last owner's WAL");
       await until(() => settled(a) && texts(a).length === 8, "a write on the last owner");
       // Expire the crashed node's lease in S3 (live replicas keep their 5 s TTL).

@@ -12,6 +12,7 @@ import {
   resolveDefaultSegmentCodec,
   wrapR2Bucket,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 class SimulatedCrashError extends Error {
   constructor(readonly writeIndex: number, readonly op: string) {
@@ -146,7 +147,7 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
               op: {
                 op: "put",
                 model: "Issue",
-                id: "i1",
+                id: rid("i1"),
                 fields: { title: "First", teamId: "eng" },
                 syncGroups: ["team:eng"],
               },
@@ -157,15 +158,15 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
               op: {
                 op: "put",
                 model: "Issue",
-                id: "i2",
+                id: rid("i2"),
                 fields: { title: "Second", teamId: "eng" },
                 syncGroups: ["team:eng"],
               },
             },
           ],
         });
-        acked.set("i1", { title: "First", deleted: false });
-        acked.set("i2", { title: "Second", deleted: false });
+        acked.set(rid("i1"), { title: "First", deleted: false });
+        acked.set(rid("i2"), { title: "Second", deleted: false });
 
         await seq.flushL0ToR2();
 
@@ -174,11 +175,11 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
           userId: "alice",
           syncGroups: ["team:eng"],
           mutations: [
-            { localSeq: 3, clientEventId: "c3", op: { op: "delete", model: "Issue", id: "i1" } },
+            { localSeq: 3, clientEventId: "c3", op: { op: "delete", model: "Issue", id: rid("i1") } },
             {
               localSeq: 4,
               clientEventId: "c4",
-              op: { op: "patch", model: "Issue", id: "i2", fields: { title: "Second v2" } },
+              op: { op: "patch", model: "Issue", id: rid("i2"), fields: { title: "Second v2" } },
             },
             {
               localSeq: 5,
@@ -186,16 +187,16 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
               op: {
                 op: "put",
                 model: "Issue",
-                id: "i3",
+                id: rid("i3"),
                 fields: { title: "Third", teamId: "eng" },
                 syncGroups: ["team:eng"],
               },
             },
           ],
         });
-        acked.set("i1", { title: "First", deleted: true });
-        acked.set("i2", { title: "Second v2", deleted: false });
-        acked.set("i3", { title: "Third", deleted: false });
+        acked.set(rid("i1"), { title: "First", deleted: true });
+        acked.set(rid("i2"), { title: "Second v2", deleted: false });
+        acked.set(rid("i3"), { title: "Third", deleted: false });
 
         await seq.flushL0ToR2();
 
@@ -219,14 +220,14 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
               op: {
                 op: "put",
                 model: "Issue",
-                id: "i4",
+                id: rid("i4"),
                 fields: { title: "Hot", teamId: "eng" },
                 syncGroups: ["team:eng"],
               },
             },
           ],
         });
-        acked.set("i4", { title: "Hot", deleted: false });
+        acked.set(rid("i4"), { title: "Hot", deleted: false });
       } catch (err) {
         if (
           !(err instanceof SimulatedCrashError) &&
@@ -289,7 +290,7 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
             op: {
               op: "put",
               model: "Issue",
-              id: "i-post",
+              id: rid("i-post"),
               fields: { title: "Recovered OK", teamId: "eng" },
               syncGroups: ["team:eng"],
             },
@@ -299,10 +300,10 @@ describe("Layer 5 (TS/CF): Exhaustive single-point crash consistency across DO S
       await recovered.flushL0ToR2();
       const edge = new EdgeSegmentReader(inner);
       const boot = await edge.readBootstrap("ws-crash", ["team:eng"]);
-      const postRow = boot.rows.find((r) => r.key.id === "i-post");
+      const postRow = boot.rows.find((r) => r.key.id === rid("i-post"));
       expect(postRow?.row.fields.title).toMatchObject({ kind: "scalar", value: "Recovered OK" });
-      if (acked.get("i1")?.deleted) {
-        expect(boot.rows.find((r) => r.key.id === "i1")).toBeUndefined();
+      if (acked.get(rid("i1"))?.deleted) {
+        expect(boot.rows.find((r) => r.key.id === rid("i1"))).toBeUndefined();
       }
 
       return { writeCount: ctrl.writeCount, hitCrash: ctrl.hitCrash };

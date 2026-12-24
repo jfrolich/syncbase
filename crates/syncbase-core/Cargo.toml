@@ -13,6 +13,7 @@ serde_json.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
 lz4_flex.workspace = true
+ryu-js = "1"
 yrs = { version = "0.21", optional = true }
 
 [features]

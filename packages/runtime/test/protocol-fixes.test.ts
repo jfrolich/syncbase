@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import {
+  type CommittedEvent,
   type RustWasmModule,
   createInProcessHost,
   type RowKey,
@@ -25,6 +26,7 @@ import {
   WorkspaceSequencer,
   compactWorkspaceR2,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -85,7 +87,107 @@ function makeMockSocket() {
   return { ws, sent };
 }
 
+/** A committed put of a new row, as the sequencer hands it to the fan-out. */
+const putEvent = (seq: number, id: string, syncGroups: string[], hashes: number[]): CommittedEvent => ({
+  seq,
+  clientEventId: null,
+  op: { op: "put", model: "Issue", id, fields: {}, syncGroups },
+  routes: [{ model: "Issue", id, before: null, after: { groups: syncGroups, hashes } }],
+});
+
 describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () => {
+  test("hello samples the owner after installing subscriptions, without rewinding a concurrent broadcast", async () => {
+    const head = Promise.withResolvers<{ headSeq: number }>();
+    const fanout = new WorkspaceFanout({}, {
+      getHeadSeq: async () => head.promise,
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    });
+    const { sent, ws } = makeMockSocket();
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+    const handshake = fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 2, subscriptions: [3] }));
+    const push = (seq: number) => fanout.broadcastDelta({ headSeq: seq, rejected: [], events: [putEvent(seq, "i", [], [3])] });
+    await push(5);
+    head.resolve({ headSeq: 4 });
+    await handshake;
+    await push(6);
+    expect(sent.map(m => m.type)).toEqual(["delta", "hello_ack", "delta"]);
+    expect(sent[0].batch.prevSeq).toBe(4);
+    expect(sent[1].headSeq).toBe(4);
+    expect(sent[2].batch.prevSeq).toBe(5);
+  });
+
+  test("a revoke invalidates the vector sampled by an outstanding hello", async () => {
+    const head = Promise.withResolvers<{ headSeq: number }>();
+    const fanout = new WorkspaceFanout({}, {
+      getHeadSeq: async () => head.promise,
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    });
+    const { sent, ws } = makeMockSocket();
+    let closed: number | undefined;
+    ws.close = code => { closed = code; };
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: ["a", "b"], subscriptions: [] });
+    const hello = fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello" }));
+    await fanout.revokeSyncGroups("u", ["b"]);
+    head.resolve({ headSeq: 4 });
+    await hello;
+    expect(sent.map(m => m.type)).toEqual(["revoke"]);
+    expect(closed).toBe(1012);
+  });
+
+  test("cold direct fanout signals a missed first event even on a filtered push", async () => {
+    for (const visible of [true, false]) {
+      const fanout = new WorkspaceFanout({}, { getHeadSeq: async () => ({ headSeq: 0 }),
+        commitBatch: async () => { throw new Error("unexpected"); } }, { hotTailMaxEvents: visible ? 100 : 0 });
+      const { sent, ws } = makeMockSocket();
+      fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+      await fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 0, subscriptions: [3] }));
+      await fanout.broadcastDelta({ headSeq: 2, rejected: [], events: [putEvent(2, "i", [], [visible ? 3 : 4])] });
+      expect(sent[1].batch.prevSeq).toBe(1);
+      expect(sent[1].batch.events).toHaveLength(visible ? 1 : 0);
+      await fanout.broadcastDelta({ headSeq: 2, partitionId: "B", partitionSeqs: { B: 2 }, rejected: [],
+        events: [putEvent(2, "b", [], [4])],
+      });
+      expect(sent[2].batch).toMatchObject({ prevPartitionSeqs: { B: 1 }, events: [] });
+    }
+  });
+
+  test("a failed fanout RPC rejects its caller and pumps the next queued submission", async () => {
+    const first = Promise.withResolvers<ServerBatch>();
+    let calls = 0;
+    const fanout = new WorkspaceFanout({}, { commitBatch: async () => ++calls === 1 ? first.promise :
+      { headSeq: 0, rejected: [], events: [], ackedClientEventIds: ["b"] } });
+    const submit = (clientEventId: string) => fanout.submitMutations({ userId: "u", syncGroups: [],
+      mutations: [{ localSeq: 1, clientEventId, op: { op: "patch", model: "Issue", id: "i", fields: {} } }] });
+    const a = submit("a"), b = submit("b");
+    first.reject(new Error("offline"));
+    await expect(a).rejects.toThrow("offline");
+    expect((await b).ackedClientEventIds).toEqual(["b"]);
+  });
+
+  test("a filtered shard push still signals a missed prefix with the mirror disabled", async () => {
+    const fanout = new WorkspaceFanout({}, {
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    }, { hotTailMaxEvents: 0 });
+    const { sent, ws } = makeMockSocket();
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: ["team:a"], subscriptions: [] });
+    await fanout.broadcastDelta({ headSeq: 3, prevSeq: 2, rejected: [], events: [putEvent(3, "i", ["team:b"], [])] });
+    expect(sent).toEqual([{ type: "delta", batch: { prevSeq: 2, headSeq: 3, events: [], rejected: [] } }]);
+  });
+
+  test("an unreachable owner closes hello with 1012 instead of acknowledging zero", async () => {
+    const fanout = new WorkspaceFanout({}, {
+      getHeadSeq: async () => { throw new Error("owner unavailable"); },
+      commitBatch: async () => { throw new Error("unexpected write"); },
+    });
+    const { sent, ws } = makeMockSocket();
+    let closed: number | undefined;
+    ws.close = code => { closed = code; };
+    fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+    await fanout.onWebSocketMessage(ws, JSON.stringify({ type: "hello", lastSeq: 3 }));
+    expect(sent).toBeEmpty();
+    expect(closed).toBe(1012);
+  });
+
   test("New Bug A + Bug 1 (1A): tombstones flush to R2, Patch does not resurrect, Put resurrects cleanly", async () => {
     const sql = bunSqlite();
     const r2 = new MemoryR2Bucket();
@@ -110,7 +212,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Initial", votes: 1, teamId: "eng" },
             syncGroups: ["team:eng"],
           },
@@ -124,11 +226,11 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 2, clientEventId: "c-2", op: { op: "delete", model: "Issue", id: "i1" } },
+        { localSeq: 2, clientEventId: "c-2", op: { op: "delete", model: "Issue", id: rid("i1") } },
         {
           localSeq: 3,
           clientEventId: "c-3",
-          op: { op: "patch", model: "Issue", id: "i1", fields: { title: "Late patch" } },
+          op: { op: "patch", model: "Issue", id: rid("i1"), fields: { title: "Late patch" } },
         },
       ],
     });
@@ -145,7 +247,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       flushThresholdEvents: 100,
     });
     await restarted.ensureInitialized();
-    expect(await restarted.getAuthoritativeRow("Issue", "i1")).toBeNull();
+    expect(await restarted.getAuthoritativeRow("Issue", rid("i1"))).toBeNull();
 
     // EdgeSegmentReader must NOT return the deleted+patched row
     const edge = new EdgeSegmentReader(r2);
@@ -163,7 +265,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Revived", votes: 2, teamId: "eng" },
             syncGroups: ["team:eng"],
           },
@@ -237,7 +339,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             fields: { title: "Cmd test", votes: 10, teamId: "eng" },
             syncGroups: ["team:eng"],
           },
@@ -249,7 +351,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
             op: "command",
             name: "upvote",
             model: "Issue",
-            id: "i1",
+            id: rid("i1"),
             payload: { by: 5 },
           },
         },
@@ -265,7 +367,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     // A client with NO command handler registered can still apply the broadcast batch!
     const dumbClient = new RustEngine((await loadSyncbaseWasm()) as unknown as RustWasmModule, schema);
     await dumbClient.applyServerBatch(broadcastEvents[0]!);
-    expect(dumbClient.get("Issue", "i1")?.fields.votes).toEqual({
+    expect(dumbClient.get("Issue", rid("i1"))?.fields.votes).toEqual({
       seq: 2,
       kind: "scalar",
       value: 15,
@@ -280,7 +382,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       schema,
       sql: bunSqlite(),
       r2: new MemoryR2Bucket(),
-      fanoutTargets: [{ broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev) }],
+      fanoutTargets: [{ broadcastDelta: (b) => fanout.broadcastDelta(b) }],
     });
     fanout = new WorkspaceFanout(doState, seq);
     const closing = makeMockSocket();
@@ -298,7 +400,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         {
           localSeq: 1,
           clientEventId: "closing-1",
-          op: { op: "put", model: "Issue", id: "i1", fields: { title: "Heard", votes: 0, teamId: "eng" }, syncGroups: ["team:eng"] },
+          op: { op: "put", model: "Issue", id: rid("i1"), fields: { title: "Heard", votes: 0, teamId: "eng" }, syncGroups: ["team:eng"] },
         },
       ],
     });
@@ -318,7 +420,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       r2,
       fanoutTargets: [
         {
-          broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev),
+          broadcastDelta: (b) => fanout.broadcastDelta(b),
         },
       ],
     });
@@ -350,7 +452,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "s1",
+            id: rid("s1"),
             fields: { title: "Injected", votes: 0, teamId: "secret" },
             syncGroups: ["team:secret"],
           },
@@ -373,7 +475,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "s1",
+            id: rid("s1"),
             fields: { title: "Top Secret", votes: 0, teamId: "secret" },
             syncGroups: ["team:secret"],
           },
@@ -381,7 +483,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         {
           localSeq: 2,
           clientEventId: "sec-2",
-          op: { op: "patch", model: "Issue", id: "s1", fields: { title: "Still Secret" } },
+          op: { op: "patch", model: "Issue", id: rid("s1"), fields: { title: "Still Secret" } },
         },
       ],
     });
@@ -393,7 +495,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     expect(aliceDelta.events).toHaveLength(0);
 
     // 3. Bug 7b: Admin creates a shared row in [team:eng, team:secret], then moves it to [team:secret] only.
-    //    Alice (team:eng) MUST receive an `evict` frame for that row!
+    //    Alice (team:eng) MUST receive an eviction in the delta for that row!
     await seq.commitBatch({
       userId: "admin",
       syncGroups: ["team:eng", "team:secret"],
@@ -404,7 +506,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "put",
             model: "Issue",
-            id: "shared-1",
+            id: rid("shared-1"),
             fields: { title: "Shared", votes: 0, teamId: "eng" },
             syncGroups: ["team:eng", "team:secret"],
           },
@@ -424,16 +526,15 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
           op: {
             op: "patch",
             model: "Issue",
-            id: "shared-1",
+            id: rid("shared-1"),
             fields: { title: "Now Secret Only" },
             syncGroups: ["team:secret"],
           },
         },
       ],
     });
-    const evictMsg = engSock.sent.find((m) => m.type === "evict");
-    expect(evictMsg).toBeDefined();
-    expect(evictMsg.keys).toEqual([{ model: "Issue", id: "shared-1" }]);
+    expect(engSock.sent.some(m => m.type === "evict")).toBe(false);
+    expect(engSock.sent.at(-1)?.batch.evictedKeys).toEqual([{ model: "Issue", id: rid("shared-1") }]);
   });
 
   test("Bug 6: Fan-out prevSeq detects dropped frames without false positives on filtered events", async () => {
@@ -452,7 +553,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       sql: bunSqlite(),
       r2,
       fanoutTargets: [
-        { broadcastDelta: (b, h, ev) => fanout.broadcastDelta(b, h, ev) },
+        { broadcastDelta: (b) => fanout.broadcastDelta(b) },
       ],
     });
     fanout = new WorkspaceFanout(doState, seq);
@@ -470,28 +571,28 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 1, clientEventId: "g1", op: { op: "put", model: "Issue", id: "i1", fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 1, clientEventId: "g1", op: { op: "put", model: "Issue", id: rid("i1"), fields: { title: "One", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
     await seq.commitBatch({
       userId: "bob",
       syncGroups: ["team:other"],
       mutations: [
-        { localSeq: 1, clientEventId: "g2", op: { op: "put", model: "Issue", id: "o1", fields: { title: "Other", teamId: "other" }, syncGroups: ["team:other"] } },
+        { localSeq: 1, clientEventId: "g2", op: { op: "put", model: "Issue", id: rid("o1"), fields: { title: "Other", teamId: "other" }, syncGroups: ["team:other"] } },
       ],
     });
     await seq.commitBatch({
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 2, clientEventId: "g3", op: { op: "put", model: "Issue", id: "i3", fields: { title: "Three", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 2, clientEventId: "g3", op: { op: "put", model: "Issue", id: rid("i3"), fields: { title: "Three", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
     await seq.commitBatch({
       userId: "alice",
       syncGroups: ["team:eng"],
       mutations: [
-        { localSeq: 3, clientEventId: "g4", op: { op: "put", model: "Issue", id: "i4", fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] } },
+        { localSeq: 3, clientEventId: "g4", op: { op: "put", model: "Issue", id: rid("i4"), fields: { title: "Four", teamId: "eng" }, syncGroups: ["team:eng"] } },
       ],
     });
 
@@ -511,9 +612,11 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       updateSubscriptions: async () => {},
       fetchBootstrap: async () => ({ rows: [], headSeq: 0 }),
       fetchPartial: async () => ({ rows: [], firstSeq: 0 }),
-      fetchDelta: async (lastSeq, groups) => {
+      fetchDelta: async (lastSeq, groups, options) => {
         fetchDeltaCalls++;
-        return seq.readDelta(lastSeq, groups);
+        // A filtered page may cover only the missing other team's event.
+        if (lastSeq === 1) return { events: [], rejected: [], headSeq: 2, hasMore: true };
+        return seq.readDelta(lastSeq, groups, options);
       },
       sendAwareness: () => {},
       onServerBatch: (l) => {
@@ -548,13 +651,13 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     // DROP frame 1 (seq 3, prevSeq=1) and deliver frame 2 (seq 4, prevSeq=3) directly!
     // The host MUST detect prevSeq(3) > headSeq(1), fetchDelta(1), recover i3 AND apply i4!
     await deliver(sock.sent[2].batch);
-    expect(fetchDeltaCalls).toBe(1);
+    expect(fetchDeltaCalls).toBe(2);
     expect(sync().headSeq).toBe(4);
     expect(store.headSeq).toBe(4);
-    expect(await title("i1")).toBe("One");
-    expect(await title("i3")).toBe("Three");
-    expect(await title("i4")).toBe("Four");
-    expect(await store.load(IssueModel, "o1")).toBeUndefined();
+    expect(await title(rid("i1"))).toBe("One");
+    expect(await title(rid("i3"))).toBe("Three");
+    expect(await title(rid("i4"))).toBe("Four");
+    expect(await store.load(IssueModel, rid("o1"))).toBeUndefined();
     store.dispose();
     host.host.dispose();
   });

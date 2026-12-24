@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type CrdtFieldController,
   Model,
   SimpleTextCrdtCodec,
+  type SimpleTextDoc,
   buildSchemaDescriptor,
+  crdtField,
   decodeWire,
   field,
   model,
@@ -21,11 +24,13 @@ import {
   signSyncbaseToken,
   verifySyncbaseToken,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Doc", loadStrategy: "instant" })
 class Doc extends Model {
   @field() accessor title = "";
   @field() accessor ownerId = "";
+  @crdtField(SimpleTextCrdtCodec) accessor body!: CrdtFieldController<SimpleTextDoc>;
 }
 
 const schema = buildSchemaDescriptor([Doc]);
@@ -42,6 +47,10 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     expect(claims?.sub).toBe("alice");
     expect(claims?.syncGroups).toEqual(["team:eng", "team:ops"]);
     expect(await verifySyncbaseToken(token, "wrong-secret")).toBeNull();
+    for (const group of ["", "team:eng,team:ops"]) {
+      const invalid = await signSyncbaseToken({ sub: "alice", workspaceId: "ws-1", syncGroups: [group] }, secret);
+      expect(await verifySyncbaseToken(invalid, secret)).toBeNull();
+    }
 
     const expired = await signSyncbaseToken(
       { sub: "alice", workspaceId: "ws-1", syncGroups: ["team:eng"], exp: 1000 },
@@ -96,17 +105,17 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
         {
           localSeq: 1,
           clientEventId: "e1",
-          op: { op: "put", model: "Doc", id: "d1", fields: { title: "A", ownerId: "alice" }, syncGroups: ["team:eng"] },
+          op: { op: "put", model: "Doc", id: rid("d1"), fields: { title: "A", ownerId: "alice" }, syncGroups: ["team:eng"] },
         },
         {
           localSeq: 2,
           clientEventId: "e2",
-          op: { op: "crdtUpdate", model: "Doc", id: "d1", field: "body", update: u1, syncGroups: ["team:eng"] },
+          op: { op: "crdtUpdate", model: "Doc", id: rid("d1"), field: "body", update: u1, syncGroups: ["team:eng"] },
         },
         {
           localSeq: 3,
           clientEventId: "e3",
-          op: { op: "crdtUpdate", model: "Doc", id: "d1", field: "body", update: u2, syncGroups: ["team:eng"] },
+          op: { op: "crdtUpdate", model: "Doc", id: rid("d1"), field: "body", update: u2, syncGroups: ["team:eng"] },
         },
         // Oversized payload should be rejected without failing e1..e3!
         {
@@ -126,7 +135,7 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     const bobDel = await seq.commitBatch({
       userId: "bob",
       syncGroups: ["team:eng"],
-      mutations: [{ localSeq: 1, clientEventId: "bob-del", op: { op: "delete", model: "Doc", id: "d1" } }],
+      mutations: [{ localSeq: 1, clientEventId: "bob-del", op: { op: "delete", model: "Doc", id: rid("d1") } }],
     });
     expect(bobDel.rejected.length).toBe(1);
 
@@ -142,7 +151,7 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     const segObj = await r2.get(seq.segmentR2Key(segMeta!.id));
     const codec = await resolveDefaultSegmentCodec();
     const parsedRows = codec.readRows(new Uint8Array(await segObj!.arrayBuffer()));
-    const d1Row = parsedRows.find((r) => r.key.id === "d1")!.row;
+    const d1Row = parsedRows.find((r) => r.key.id === rid("d1"))!.row;
     const bodyField = d1Row.fields.body;
     expect(bodyField?.kind).toBe("crdt");
     if (bodyField?.kind === "crdt") {
@@ -184,7 +193,7 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
     const registry = new FanoutShardRegistry();
     registry.register({
       shardKey: "ws-1:shard-0",
-      broadcastDelta: (b, h) => fanout.broadcastDelta(b, h),
+      broadcastDelta: (b) => fanout.broadcastDelta(b),
       revokeSyncGroups: async (u, g) => {
         await fanout.revokeSyncGroups(u, g);
       },
@@ -196,21 +205,14 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
       },
     });
 
-    await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 }, {});
+    await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 });
     expect(registry.activeShardKeys()).toEqual(["ws-1:shard-0"]);
+    // An empty cold broadcast cannot certify sequence 1. Repair before advancing.
+    expect(decodeWire(received.shift() as Uint8Array)).toMatchObject({ type: "delta", batch: { prevSeq: 1, headSeq: 1 } });
 
     await registry.revokeSyncGroups("alice", ["team:secret"]);
     expect(received.length).toBe(1);
     const frame = decodeWire<{ type: string; removedGroups: string[] }>(received[0] as Uint8Array);
     expect(frame).toEqual({ type: "revoke", removedGroups: ["team:secret"] });
-  });
-
-  test("FanoutShardRegistry passes a batch's row evictions to every shard", async () => {
-    const got: unknown[] = [];
-    const registry = new FanoutShardRegistry();
-    registry.register({ shardKey: "ws-1:shard-0", broadcastDelta: async (_b, _h, evictions) => void got.push(evictions) });
-    const evictions = { 1: [{ key: { model: "Doc", id: "d1" }, removedFromGroups: ["team:eng"], keptGroups: ["team:ops"] }] };
-    await registry.broadcastDelta({ events: [], rejected: [], headSeq: 1 }, {}, evictions);
-    expect(got).toEqual([evictions]);
   });
 });

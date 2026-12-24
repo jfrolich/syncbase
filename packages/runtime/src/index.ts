@@ -1,4 +1,8 @@
 export * from "./bindings.ts";
+export * from "./app.ts";
+export { defineOutboxHandler, LeaseLostError, encodeTuple, type OutboxCommand, type OutboxContext, type OutboxEmit, type OutboxHandler,
+  type OutboxFilter, type OutboxJob, type OutboxOptions, type OutboxRunOutcome, type OutboxStatus, type OutboxWalOp,
+  type OutboxWrite, type ReceiptRetention, type WorkspaceCommand, type FailureDisposition } from "./outbox.ts";
 export * from "./object-store.ts";
 export * from "./host-adapters.ts";
 export * from "./node-lease-coordinator.ts";
@@ -24,9 +28,11 @@ export { parseScopeKey, type StreamRelayFrame } from "@syncbase/client";
 export * from "./scoped-room.ts";
 export * from "./scope-state.ts";
 export * from "./search-projection.ts";
-export * from "./crdt-coalescer.ts";
 export * from "./fanout.ts";
 export * from "./partitioned-sequencer.ts";
+export {
+  type PartitionResolver, hashPartitionResolver, modelPartitionResolver, syncGroupPartitionResolver,
+} from "@syncbase/client";
 export * from "./compactor.ts";
 export * from "./edge-query.ts";
 export * from "./bootstrap.ts";

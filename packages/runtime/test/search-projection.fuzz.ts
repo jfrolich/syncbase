@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { MemoryObjectStore, WorkspaceSequencer, SearchProjectionIngestor, ObjectProjectionStateStore, type SearchProjectionEvent } from "../src/index.ts";
 import { bunSqlite } from "./phase3-helpers.ts";
 import { common, docs, targets, source } from "./scope-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 test("duplicated, shuffled deliveries converge to the newest doc and ACL unless terminal", async () => {
   const objectStore = new MemoryObjectStore();
@@ -15,7 +16,7 @@ test("duplicated, shuffled deliveries converge to the newest doc and ACL unless 
     const first = docs(1, count, id);
     events.push(first, first, docs(3, 1, id, 2), { ...source, kind: "aclUpdate", scopeKey, aclSeq: 3, scopeSyncGroups: ["team:3"] });
     if (n && Math.random() < 0.35) events.push({ ...source, scopeKey, kind: "scopeDelete", sourceSeq: 4 });
-    else for (let i = 0; i < count; i++) expected.set(`${id}-${i}`, i ? "1" : "3");
+    else for (let i = 0; i < count; i++) expected.set(rid(`${id}-${i}`), i ? "1" : "3");
   }
   for (let i = events.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));

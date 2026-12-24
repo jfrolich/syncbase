@@ -25,6 +25,7 @@ import {
   model,
   opToRustJson,
 } from "../src/index.ts";
+import { rid } from "./rid.ts";
 
 @model({ name: "Issue", loadStrategy: "instant" })
 class Issue extends Model {
@@ -106,7 +107,7 @@ function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 describe("main-thread cache: identity (RFC 0004 section 10.1)", () => {
   test("an unchanged result keeps its array, an unchanged row keeps its object, a changed row keeps its instance", async () => {
     const { store, server, settle, put } = setup();
-    await server([put("a", { title: "A", status: "todo" }), put("b", { title: "B", status: "todo" }), put("c", { title: "C", status: "done" })]);
+    await server([put(rid("a"), { title: "A", status: "todo" }), put(rid("b"), { title: "B", status: "todo" }), put("c", { title: "C", status: "done" })]);
     const q = store.query(Issue).where("status", "todo").orderBy("title");
     const seen: Issue[][] = [];
     const stop = autorun(() => {
@@ -114,7 +115,7 @@ describe("main-thread cache: identity (RFC 0004 section 10.1)", () => {
     });
     await settle();
     const first = seen.at(-1)!;
-    expect(first.map((i) => i.id)).toEqual(["a", "b"]);
+    expect(first.map((i) => i.id)).toEqual([rid("a"), rid("b")]);
     const runs = seen.length;
 
     // A row outside the result changes: no new result, no re-run.
@@ -123,7 +124,7 @@ describe("main-thread cache: identity (RFC 0004 section 10.1)", () => {
     expect(q.all()).toBe(first);
 
     // A field of a row in the result changes: the instance is updated in place, the array kept.
-    await server([put("a", { title: "A2", status: "todo" })]);
+    await server([put(rid("a"), { title: "A2", status: "todo" })]);
     expect(q.all()).toBe(first);
     expect(first[0]!.title).toBe("A2");
 
@@ -131,7 +132,7 @@ describe("main-thread cache: identity (RFC 0004 section 10.1)", () => {
     await server([put("d", { title: "D", status: "todo" })]);
     const next = q.all();
     expect(next).not.toBe(first);
-    expect(next.map((i) => i.id)).toEqual(["a", "b", "d"]);
+    expect(next.map((i) => i.id)).toEqual([rid("a"), rid("b"), "d"]);
     expect(next[0]).toBe(first[0]!);
     expect(next[1]).toBe(first[1]!);
     stop();
@@ -227,7 +228,7 @@ describe("main-thread cache: update cost (RFC 0004 section 10.8)", () => {
 
   test("the cache watches only instances something reads now: none after rows leave a list and its view unmounts; a row back after a deleted look shows again", async () => {
     const { store, server, settle, put, rejectAll } = setup();
-    await server(Array.from({ length: 6 }, (_, i) => put(`w${i}`, { title: `t${i}`, status: "todo", prio: i })));
+    await server(Array.from({ length: 6 }, (_, i) => put(rid(`w${i}`), { title: `t${i}`, status: "todo", prio: i })));
     const list = store.query(Issue).where("status", "todo").orderBy("prio");
     const shown: string[][] = [];
     const stop = autorun(() => void shown.push(list.all().map((i) => i.title + (i.isDeleted ? "!" : ""))));
@@ -235,13 +236,13 @@ describe("main-thread cache: update cost (RFC 0004 section 10.8)", () => {
     expect(store.cache.watchedCount).toBe(6);
     // A local delete (shown deleted until the server answers), two server deletes, two rows that
     // leave by a change; one row stays.
-    const w0 = list.all().find((i) => i.id === "w0")!;
+    const w0 = list.all().find((i) => i.id === rid("w0"))!;
     await w0.delete();
     await server([
-      { op: "delete", model: "Issue", id: "w1" } as MutationOp,
-      { op: "delete", model: "Issue", id: "w2" } as MutationOp,
-      { op: "patch", model: "Issue", id: "w3", fields: { status: "done" } } as MutationOp,
-      { op: "patch", model: "Issue", id: "w4", fields: { status: "done" } } as MutationOp,
+      { op: "delete", model: "Issue", id: rid("w1") } as MutationOp,
+      { op: "delete", model: "Issue", id: rid("w2") } as MutationOp,
+      { op: "patch", model: "Issue", id: rid("w3"), fields: { status: "done" } } as MutationOp,
+      { op: "patch", model: "Issue", id: rid("w4"), fields: { status: "done" } } as MutationOp,
     ]);
     expect(shown.at(-1)).toEqual(["t5"]);
     stop();
@@ -252,14 +253,14 @@ describe("main-thread cache: update cost (RFC 0004 section 10.8)", () => {
     const stopAgain = autorun(() => void again.push(list.all().map((i) => i.title + (i.isDeleted ? "!" : ""))));
     await rejectAll();
     expect(again.at(-1)).toEqual(["t0", "t5"]);
-    const w0back = store.get(Issue, "w0")!;
+    const w0back = store.get(Issue, rid("w0"))!;
     expect([w0back.isDeleted, w0back.title]).toEqual([false, "t0"]);
     // And a server delete of a row a mounted list shows, then the row back.
-    await server([{ op: "delete", model: "Issue", id: "w5" } as MutationOp]);
+    await server([{ op: "delete", model: "Issue", id: rid("w5") } as MutationOp]);
     expect(again.at(-1)).toEqual(["t0"]);
-    await server([put("w5", { title: "t5b", status: "todo", prio: 5 })]);
+    await server([put(rid("w5"), { title: "t5b", status: "todo", prio: 5 })]);
     expect(again.at(-1)).toEqual(["t0", "t5b"]);
-    expect(store.get(Issue, "w5")?.title).toBe("t5b");
+    expect(store.get(Issue, rid("w5"))?.title).toBe("t5b");
     stopAgain();
     await settle();
     expect(store.cache.watchedCount).toBe(0);
@@ -269,9 +270,9 @@ describe("main-thread cache: update cost (RFC 0004 section 10.8)", () => {
 describe("main-thread cache: patch layer (RFC 0004 section 6.5)", () => {
   test("a local edit shows at once, server changes show under it, a reject leaves no trace", async () => {
     const { store, server, settle, rejectAll, put } = setup();
-    await server([put("a", { title: "A", status: "todo", prio: 1 })]);
-    await store.load(Issue, "a");
-    const a = store.get(Issue, "a")!;
+    await server([put(rid("a"), { title: "A", status: "todo", prio: 1 })]);
+    await store.load(Issue, rid("a"));
+    const a = store.get(Issue, rid("a"))!;
     const titles: string[] = [];
     const stop = autorun(() => {
       titles.push(`${a.title}/${a.prio}`);
@@ -287,7 +288,7 @@ describe("main-thread cache: patch layer (RFC 0004 section 6.5)", () => {
     await saved;
 
     // A server change to another field shows under the pending write.
-    await server([{ op: "patch", model: "Issue", id: "a", fields: { prio: 5 } } as MutationOp]);
+    await server([{ op: "patch", model: "Issue", id: rid("a"), fields: { prio: 5 } } as MutationOp]);
     expect(`${a.title}/${a.prio}`).toBe("mine/5");
 
     // The server rejects the write: the server's title, no trace of "mine".
@@ -301,7 +302,7 @@ describe("main-thread cache: patch layer (RFC 0004 section 6.5)", () => {
 
   test("a patched row does not move between results until the host says so; a delete leaves at once", async () => {
     const { store, server, settle, put } = setup();
-    await server([put("a", { title: "A", status: "todo" }), put("b", { title: "B", status: "todo" })]);
+    await server([put(rid("a"), { title: "A", status: "todo" }), put(rid("b"), { title: "B", status: "todo" })]);
     const todo = store.query(Issue).where("status", "todo").orderBy("title");
     const done = store.query(Issue).where("status", "done");
     const stop = autorun(() => {
@@ -309,18 +310,18 @@ describe("main-thread cache: patch layer (RFC 0004 section 6.5)", () => {
       done.all();
     });
     await settle();
-    const a = store.get(Issue, "a")!;
+    const a = store.get(Issue, rid("a"))!;
     a.status = "done";
     const p = a.save();
     // The cache evaluates no filter: membership is the host's.
-    expect(todo.all().map((i) => i.id)).toEqual(["a", "b"]);
+    expect(todo.all().map((i) => i.id)).toEqual([rid("a"), rid("b")]);
     expect(done.all().map((i) => i.id)).toEqual([]);
     await settle();
     await p;
-    expect(todo.all().map((i) => i.id)).toEqual(["b"]);
-    expect(done.all().map((i) => i.id)).toEqual(["a"]);
+    expect(todo.all().map((i) => i.id)).toEqual([rid("b")]);
+    expect(done.all().map((i) => i.id)).toEqual([rid("a")]);
 
-    const b = store.get(Issue, "b")!;
+    const b = store.get(Issue, rid("b"))!;
     const del = b.delete();
     expect(todo.all().map((i) => i.id)).toEqual([]);
     await settle();
@@ -331,9 +332,9 @@ describe("main-thread cache: patch layer (RFC 0004 section 6.5)", () => {
 
   test("a field a row lacks shows its initializer after a reject, observed or not", async () => {
     const { store, server, settle, rejectAll, put } = setup();
-    await server([put("a", { status: "todo" })]);
-    await store.load(Issue, "a");
-    const a = store.get(Issue, "a")!;
+    await server([put(rid("a"), { status: "todo" })]);
+    await store.load(Issue, rid("a"));
+    const a = store.get(Issue, rid("a"))!;
     const stop = autorun(() => {
       void a.title;
     });
@@ -354,7 +355,7 @@ describe("main-thread cache: bounds and updates in parts", () => {
     // Bug: rows of a result held for the last part were not pinned yet; with a small bound the
     // cache released them, the host re-ran the subscription and sent them again, forever.
     const { store, server, settle, put } = setup({ maxCachedModels: 1, liveUpdateBudgetMs: 0 });
-    await server([put("a", { status: "todo", prio: 1 }), put("b", { status: "done", prio: 2 })]);
+    await server([put(rid("a"), { status: "todo", prio: 1 }), put(rid("b"), { status: "done", prio: 2 })]);
     const todo = store.query(Issue).where("status", "todo");
     const done = store.query(Issue).where("status", "done");
     const byPrio = store.query(Issue).orderBy("prio").limit(1);
@@ -364,10 +365,30 @@ describe("main-thread cache: bounds and updates in parts", () => {
       byPrio.all();
     });
     await within(settle(), 5_000, "first results");
-    await within(server([put("c", { status: "done", prio: 0 }), put("a", { status: "done", prio: 1 })]), 5_000, "an update in parts");
+    await within(server([put("c", { status: "done", prio: 0 }), put(rid("a"), { status: "done", prio: 1 })]), 5_000, "an update in parts");
     expect(todo.all().map((i) => i.id)).toEqual([]);
-    expect(done.all().map((i) => i.id).sort()).toEqual(["a", "b", "c"]);
+    expect(done.all().map((i) => i.id).sort()).toEqual([rid("a"), rid("b"), "c"]);
     expect(byPrio.all().map((i) => i.id)).toEqual(["c"]);
+    stop();
+  });
+
+  test("no part of a commit shows before the rest of it", async () => {
+    // Bug (sync seed 2318564686): rows applied part by part, so a list showed one row of a commit
+    // next to the other row from before it.
+    const { store, server, settle, put } = setup({ liveUpdateBudgetMs: 0 });
+    const write = (note: string) => server(Array.from({ length: 300 }, (_, i) => put(rid(`r${i}`), { status: "todo", prio: i, note })));
+    await write("old");
+    const list = store.query(Issue).where("status", "todo");
+    const stop = autorun(() => void list.all());
+    await settle();
+    const client = store.cache.client;
+    const before = client.updates;
+    const shown: string[] = [];
+    const off = client.onUpdate(() => shown.push([...new Set(list.all().map((i) => i.note))].join(" and ")));
+    await write("new");
+    expect(client.updates - before).toBeGreaterThan(1);
+    expect([...new Set(shown)]).toEqual(["old", "new"]);
+    off();
     stop();
   });
 
@@ -428,19 +449,19 @@ describe("main-thread cache: bounds and updates in parts", () => {
     // Bug: the last part re-ran a subscription whose result did not change, so the host had no
     // frame to send and the tab kept the earlier part's results held (`liveUpdateEnd`).
     const { host, server, settle, put } = setup({ liveUpdateBudgetMs: 0 });
-    await server([put("a", { status: "todo", prio: 0 }), put("b", { status: "todo", prio: 9 })]);
+    await server([put(rid("a"), { status: "todo", prio: 0 }), put(rid("b"), { status: "todo", prio: 9 })]);
     const t = host.connectClient();
     const s1 = t.subscribe({ spec: { model: "Issue", filter: { type: "eq", field: "status", value: "done" } }, mode: "rows" });
     const s2 = t.subscribe({ spec: { model: "Issue", sort: [{ field: "prio", direction: "asc" }], limit: 1 }, mode: "rows" });
     await until(() => t.result(s1) !== undefined && t.result(s2) !== undefined, "first results");
     expect(t.result(s1)?.ids ?? []).toEqual([]);
-    expect(t.result(s2)?.ids).toEqual(["a"]);
+    expect(t.result(s2)?.ids).toEqual([rid("a")]);
     // `x` enters s1; s2 re-runs (prio 5 is a candidate) with the same result (`hasNext` was true).
     const before = t.updates;
     await server([put("x", { status: "done", prio: 5 })]);
     await until(() => t.updates > before && !t.midUpdate, "the update");
     expect(t.result(s1)?.ids).toEqual(["x"]);
-    expect(t.result(s2)?.ids).toEqual(["a"]);
+    expect(t.result(s2)?.ids).toEqual([rid("a")]);
     t.dispose();
   });
 
@@ -450,12 +471,12 @@ describe("main-thread cache: bounds and updates in parts", () => {
     // left it out. The host sent the row again after the release with no change to the result,
     // and the view kept showing the list without it.
     const { host, store, server, settle, put } = setup();
-    await server([put("a", { status: "todo", prio: 0 })]);
+    await server([put(rid("a"), { status: "todo", prio: 0 })]);
     const list = store.query(Issue).where("status", "todo").orderBy("prio");
     const shown: string[][] = [];
     const stop = autorun(() => void shown.push(list.all().map((i) => i.id)));
     await settle();
-    expect(shown.at(-1)).toEqual(["a"]);
+    expect(shown.at(-1)).toEqual([rid("a")]);
     // The tab releases `x` (a row it held before); the host takes an update naming `x` (with
     // its row) before the release reaches it: the release message is held back until then.
     const client = store.cache.client as unknown as { send(m: unknown): void };
@@ -465,18 +486,18 @@ describe("main-thread cache: bounds and updates in parts", () => {
     store.cache.client.release([{ model: "Issue", id: "x" }]);
     client.send = send;
     await server([put("x", { status: "todo", prio: 1 })]);
-    expect(list.all().map((i) => i.id)).toEqual(["a"]);
+    expect(list.all().map((i) => i.id)).toEqual([rid("a")]);
     for (const m of held) send(m);
     await settle();
-    expect(list.all().map((i) => i.id)).toEqual(["a", "x"]);
-    expect(shown.at(-1)).toEqual(["a", "x"]);
+    expect(list.all().map((i) => i.id)).toEqual([rid("a"), "x"]);
+    expect(shown.at(-1)).toEqual([rid("a"), "x"]);
     stop();
   });
 
   test("a tab that reaches a restarted host accepts its epochs from 0", async () => {
     // Bug: the client kept the old host's epoch, so every update of the new host threw.
     const a = setup();
-    await a.server([a.put("a", { status: "todo" })]);
+    await a.server([a.put(rid("a"), { status: "todo" })]);
     const t = a.host.connectClient();
     const s = t.subscribe({ spec: { model: "Issue" }, mode: "rows" });
     await until(() => t.result(s) !== undefined, "first result");

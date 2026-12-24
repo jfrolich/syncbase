@@ -14,7 +14,7 @@
  * `fromWireExplainReport` convert between the two.
  */
 
-import type { RowState, ScalarValue } from "./types.ts";
+import type { RowState, ScalarValue, SchemaDescriptor } from "./types.ts";
 import { type RustRowStateJson, rustJsonToRowState } from "./engine-binding.ts";
 
 // =============================================================================
@@ -724,6 +724,27 @@ const utf8 = new TextEncoder();
 /** A composite index's key value (`store.load(Model, index, key)`): its parts joined by `\x1f`, as the Rust schema writes them. */
 export function encodeCompositeIndexKey(parts: readonly (string | number | boolean)[]): string {
   return parts.map((p) => String(p)).join("\x1f");
+}
+
+/** The field values the key `keyValue` of index `indexName` stands for: one, or one per field of a composite index. */
+export function indexKeyFields(
+  schema: SchemaDescriptor,
+  model: string,
+  indexName: string,
+  keyValue: string,
+): Array<[field: string, value: string | number | boolean]> {
+  const m = schema.models[model];
+  const fields = m?.indexes?.find((i) => i.name === indexName && i.fields.length > 0)?.fields ?? [indexName];
+  const parts = fields.length > 1 ? keyValue.split("\x1f") : [keyValue];
+  return fields.map((field, i) => {
+    const raw = parts[i] ?? "";
+    const type = m?.fields.find((f) => f.name === field)?.fieldType;
+    if (type === "number") {
+      const n = Number(raw);
+      return [field, raw.trim() !== "" && Number.isFinite(n) ? n : raw];
+    }
+    return [field, type === "boolean" ? raw === "1" || raw === "true" : raw];
+  });
 }
 
 /**

@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { WorkspaceFanout, responseJson, type CommitBatchEntry, type HibernatableWebSocket, type RowEviction } from "@syncbase/cf";
-import { decodeWire, encodeWire, isSyncbaseBinary, type PartitionCursorMap } from "@syncbase/client";
+import { WorkspaceFanout, responseJson, type CommitBatchEntry, type HibernatableWebSocket } from "@syncbase/cf";
+import { decodeWire, encodeWire, isSyncbaseBinary, type DeltaOptions } from "@syncbase/client";
 import type { Connection, ServerBatch } from "../shared/types.ts";
 import { check, found, id, permit } from "./http.ts";
 import { Records, shardNames, type EngineConfig, type Identity } from "./platform.ts";
@@ -63,7 +63,7 @@ export class FanoutDO extends DurableObject {
       commitMultiUserBatch: entries => commit(this.env, this.config!, entries),
     }, { wasm: wasm(), schema: c.schema, schemaVersion: c.schemaVersion, adaptiveLingerMs: 2 });
   }
-  async submit(c: EngineConfig, identity: Identity, entry: CommitBatchEntry): Promise<ServerBatch> {
+  async submit(c: EngineConfig, identity: Identity, entry: CommitBatchEntry, socket?: Socket): Promise<ServerBatch> {
     this.configure(c);
     check(Array.isArray(entry.mutations) && entry.mutations.length <= 500);
     const groups = new Set(entry.syncGroups);
@@ -73,16 +73,11 @@ export class FanoutDO extends DurableObject {
       return { clientEventId, localSeq, op };
     });
     // Authenticated role sets must stay separate even for two tokens for the same user.
-    const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion });
-    // The coalescer's HTTP slice returns events and rejections only. A retry
-    // already in the log produces neither, and must still drain the SDK queue.
-    const answered = new Set([...batch.events, ...batch.rejected].map(item => item.clientEventId));
-    const retries = mutations.map(m => m.clientEventId).filter(key => !answered.has(key));
-    if (retries.length) batch.ackedClientEventIds = retries;
+    const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion }, socket);
     if (!identity.trusted) batch.events = batch.events.filter(e => !e.syncGroups?.length || e.syncGroups.some(g => groups.has(g)));
     return batch;
   }
-  async broadcast(c: EngineConfig, batch: ServerBatch, hashes: Record<number, number[]>, evictions?: Record<number, RowEviction[]>) {
+  async broadcast(c: EngineConfig, batch: ServerBatch) {
     this.configure(c);
     const pid = batch.partitionId ?? "";
     if (batch.events[0]?.seq !== (this.heads.get(pid) ?? 0) + 1) this.complete = false;
@@ -91,9 +86,9 @@ export class FanoutDO extends DurableObject {
       try { ws.send(responseJson({ type: "delta", workspaceId: c.workspaceId, batch })); }
       catch { ws.close(1011, "Stream interrupted"); }
     }
-    await this.get().broadcastDelta(batch, hashes, evictions);
+    await this.get().broadcastDelta(batch);
   }
-  delta(after: number, groups: string[], opts: { limit?: number; partitionSeqs?: PartitionCursorMap }) {
+  delta(after: number, groups: string[], opts: DeltaOptions) {
     if (!this.fanout || !this.complete) return { hit: false };
     return this.fanout.readDelta(after, groups, opts);
   }
@@ -208,7 +203,7 @@ export class FanoutDO extends DurableObject {
       }
       if (message.type !== "mutate") return await this.get().onWebSocketMessage(ws, raw);
       const config = found(this.config);
-      const batch = await this.submit(config, client.identity, { userId: client.userId, syncGroups: client.syncGroups, mutations: message.mutations ?? [] });
+      const batch = await this.submit(config, client.identity, { userId: client.userId, syncGroups: client.syncGroups, mutations: message.mutations ?? [] }, ws);
       if (config.hasWebhooks && batch.events.length) {
         const control = this.env.PROJECT.getByName(config.projectId);
         this.ctx.waitUntil(control.listWebhooks().then(list => dispatchBatchWebhooks(list, config.projectId, config.workspaceId, batch,

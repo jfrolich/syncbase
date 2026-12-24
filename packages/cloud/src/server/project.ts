@@ -10,7 +10,7 @@ import { controlConfig, controlShard, disconnectControlReader, syncControlPlane 
 import { BUCKET_NAME_RE, BucketStore, deleteBucketObjects } from "./files.ts";
 import { ApiFailure, check, found, id, ok, permit, respond, scope, secret } from "./http.ts";
 import { advisors, overview } from "./observability.ts";
-import { parsePartitions } from "./partitions.ts";
+import { fanoutShardsChanged, parsePartitions } from "./partitions.ts";
 import { engineConfig, Records, root, scopes, sequencer, shardNames, type DirectoryEntry, type EngineConfig, type Runtime } from "./platform.ts";
 import { SnapshotStore } from "./snapshots.ts";
 import { Directory } from "./users.ts";
@@ -356,7 +356,7 @@ export class ProjectDO extends DurableObject {
         case "GET ": return Response.json({ project: r.project });
         case "PATCH ": {
           const patch = projectSettings.parse(body);
-          const shardsChanged = patch.fanoutShards !== undefined && patch.fanoutShards !== (r.project.fanoutShards ?? 4);
+          const shardsChanged = fanoutShardsChanged(r.partitions, r.project.fanoutShards, patch.fanoutShards);
           if (shardsChanged) await this.disconnectAll();
           Object.assign(r.project, patch);
           this.save(r);

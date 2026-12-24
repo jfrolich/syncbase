@@ -4,9 +4,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -22,7 +22,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 97000
           }
@@ -32,9 +32,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -50,7 +50,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 90000
           }
@@ -60,9 +60,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -78,7 +78,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q2": 103000
           }
@@ -88,9 +88,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -106,7 +106,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q2": 96000
           }
@@ -116,9 +116,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -134,7 +134,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q3": 111000
           }
@@ -144,9 +144,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -162,7 +162,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q3": 104000
           }
@@ -172,9 +172,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -190,7 +190,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q4": 123000
           }
@@ -200,9 +200,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -218,7 +218,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q4": 116000
           }
@@ -228,9 +228,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 0,
         "q2": 98000,
@@ -246,7 +246,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 3
           }
@@ -256,9 +256,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 0,
         "q2": 98000,
@@ -274,7 +274,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": -2
           }
@@ -284,9 +284,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 10,
@@ -302,7 +302,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q2": 0
           }
@@ -312,9 +312,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026"
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9"
       },
       "payload": {
         "quarter": "q3",
@@ -324,7 +324,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q3": 1000
           }
@@ -334,9 +334,9 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -352,7 +352,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q4": 7
           }
@@ -362,7 +362,7 @@
     {
       "name": "adjustQuarter",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": null,
       "payload": {
         "quarter": "q2",
@@ -372,7 +372,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q2": 1000
           }
@@ -382,9 +382,9 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -399,7 +399,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 101200,
             "q2": 107800,
@@ -412,9 +412,9 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -429,7 +429,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 78200,
             "q2": 83300,
@@ -442,9 +442,9 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -462,7 +462,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q4": 129800
           }
@@ -472,9 +472,9 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 5,
         "q2": -5,
@@ -489,7 +489,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 6,
             "q2": -5,
@@ -502,9 +502,9 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 25,
         "q2": -25,
@@ -519,7 +519,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 23,
             "q2": -22,
@@ -532,9 +532,9 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 8200,
         "q2": 8600,
@@ -553,7 +553,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 10931,
             "q2": 11464
@@ -564,7 +564,7 @@
     {
       "name": "scaleRow",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": null,
       "payload": {
         "percent": 10
@@ -573,7 +573,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "q1": 0,
             "q2": 0,
@@ -586,9 +586,9 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -603,7 +603,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "status": "approved"
           }
@@ -613,9 +613,9 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -633,7 +633,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "status": "approved"
           }
@@ -643,9 +643,9 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -664,9 +664,9 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026",
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9",
         "item": "AWS production compute",
         "q1": 92000,
         "q2": 98000,
@@ -685,7 +685,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "status": "planned"
           }
@@ -695,9 +695,9 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": {
-        "workbookId": "fy2026"
+        "workbookId": "62915d04-96d6-5a27-addf-554a9e6348f9"
       },
       "payload": {
         "status": "approved",
@@ -709,7 +709,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "status": "approved"
           }
@@ -719,7 +719,7 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": null,
       "payload": {
         "status": "flagged",
@@ -731,7 +731,7 @@
         {
           "op": "patch",
           "model": "BudgetRow",
-          "id": "r1",
+          "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
           "fields": {
             "status": "flagged"
           }
@@ -741,7 +741,7 @@
     {
       "name": "setRowStatus",
       "model": "BudgetRow",
-      "id": "r1",
+      "id": "bf45ae47-6032-5957-abd4-9d16e3fa9ffa",
       "current": null,
       "payload": {
         "status": "flagged",

@@ -13,6 +13,7 @@ import {
   field,
   hasMany,
   model,
+  stableId,
 } from "@syncbase/client";
 
 export type BoardBackground = "dots" | "grid" | "plain";
@@ -21,6 +22,9 @@ export type NodeColor = "yellow" | "orange" | "pink" | "violet" | "blue" | "gree
 export type ConnectorStyle = "solid" | "dashed";
 
 export const NODE_COLORS: readonly NodeColor[] = ["yellow", "orange", "pink", "violet", "blue", "green", "gray"];
+
+/** The board the demo opens. */
+export const BOARD_ID = stableId("main");
 
 @model({ name: "Board", syncGroups: (b: Board) => [`board:${b.id}`] })
 export class Board extends Model {

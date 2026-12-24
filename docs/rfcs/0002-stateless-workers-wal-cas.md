@@ -72,7 +72,7 @@ Per workspace partition, under the existing prefix (`workspaces/<ws>` or `worksp
 | `packs/<lastSeq, 20d>-<firstSeq, 20d>.sbpack` | Immutable | Create-if-absent | All | Consolidated deltas in seq order + footer index (seq→offset, sync groups per block). Kept forever. |
 | `own.json` | Mutable | `If-Match: <etag>` (first write: `If-None-Match: *`) | Multi-node | `{ nodeId, ownerUrl, epoch }`. Written only on activation or takeover, never renewed per workspace. |
 | `nodes/<nodeId>.json` | Mutable | `If-Match: <etag>` | Multi-node (bucket root) | `{ nodeId, ownerUrl, expiresAt }`. One lease per cluster node (renewed every ~5 s, O(nodes) PUTs). |
-| `wal/e<epoch, 10d>/<batch, 10d>.sbwal` | Immutable | `If-None-Match: *` | Multi-node (direct object WAL) | One committed batch (`firstSeq`, `lastSeq`, `events[]`, `subHashesBySeq`, `evictionsBySeq`), or a 0-byte fence seal. |
+| `wal/e<epoch, 10d>/<batch, 10d>.sbwal` | Immutable | `If-None-Match: *` | Multi-node (direct object WAL) | One committed batch (`firstSeq`, `lastSeq`, `events[]` with their `routes`), or a 0-byte fence seal. |
 | `nodes/<nodeId>/bundles/<seq, 10d>.sbwal` | Immutable | `If-None-Match: *` | Multi-node (follower + bundled WAL) | Cross-workspace WAL bundle packing frames from all active workspaces on `nodeId` into one PUT (or a 0-byte node-log seal on failover). |
 
 ### `manifest.json`
@@ -282,7 +282,7 @@ All four profiles write the exact same `manifest.json` + `manifests/` + `segment
 
 1. **Fast collaborator delivery on a dedicated owner (~1–5 ms even over R2):**
    - **Durable fast path:** use DO SQLite (Cloudflare) or `FollowerWalStore` (multi-node) for fast durable commits and ~100× fewer object-store PUTs across thousands of continuously active workspaces.
-   - **Speculative relay + `durableSeq` (for object-store WALs):** because a dedicated owner serializes the workspace in memory, it can broadcast a committed batch to connected collaborators *immediately* (~1–5 ms) while the epoch WAL PUT runs asynchronously, and emit a `durableSeq` watermark advance once `1..k` WAL PUTs finish. Authors keep pending mutations in their local queue until `durableSeq` covers them; if the owner crashes in that ~250 ms window, collaborators roll back provisional events above `durableSeq` on reconnect and sync from the new owner. (For CRDT fields, `relayPeersImmediately` already does this.)
+   - **Speculative relay + `durableSeq` (for object-store WALs):** because a dedicated owner serializes the workspace in memory, it can broadcast a committed batch to connected collaborators *immediately* (~1–5 ms) while the epoch WAL PUT runs asynchronously, and emit a `durableSeq` watermark advance once `1..k` WAL PUTs finish. Authors keep pending mutations in their local queue until `durableSeq` covers them; if the owner crashes in that ~250 ms window, collaborators roll back provisional events above `durableSeq` on reconnect and sync from the new owner.
 2. **S3 prefix distribution:** support optional hash-prefixed keys (`<2-hex-hash>/workspaces/<ws>/...`) via `keyPrefixMode: "hashed" | "plain"` so sudden multi-tenant write bursts never hit S3's per-prefix warm-up ceiling.
 3. **Cold-row write bursts & multi-100 GB workspaces:**
    - Multi-node owners can plug a local disk/NVMe cache (`SegmentBlockCache`) under `RowSource` (segments and footers are immutable, so caching is trivial and eliminates ~50 ms cold range-read misses).

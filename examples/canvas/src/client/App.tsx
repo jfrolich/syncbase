@@ -56,6 +56,7 @@ import { type ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState
 import lockfile from "../../syncbase.lock.json";
 import {
   type AlignEdge,
+  BOARD_ID,
   Board,
   type BoardBackground,
   CANVAS_MODELS,
@@ -72,7 +73,6 @@ import { ACCENT, ConnectorLayer, type Geo, GhostLayer, NodeView, PeerCursors, Pe
 import { CURRENT_HANDLE, PEOPLE, ROOM_SUFFIX, SERVER_URL, personFor, urlAs } from "./routes.ts";
 
 /** The board this example edits (seeded by `server/seed.ts`). */
-const BOARD_ID = "main";
 const SYNC_GROUPS = [`board:${BOARD_ID}`];
 const CHANNEL = `board:${BOARD_ID}`;
 

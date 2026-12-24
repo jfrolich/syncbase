@@ -19,6 +19,7 @@ import {
   fromWireAggregateResult,
   fromWireExplainReport,
   fromWireQueryResult,
+  indexKeyFields,
   isRowDeleted,
   toMigrationRegistry,
 } from "@syncbase/client";
@@ -120,24 +121,11 @@ export function partialQuerySpec(
   indexName: string,
   keyValue: string,
 ): QuerySpec {
-  const m = schema.models[model];
-  const typed = (field: string, raw: string): string | number | boolean => {
-    const t = m?.fields.find((f) => f.name === field)?.fieldType;
-    if (t === "number") {
-      const n = Number(raw);
-      return raw.trim() !== "" && Number.isFinite(n) ? n : raw;
-    }
-    if (t === "boolean") return raw === "1" || raw === "true";
-    return raw;
-  };
   let filter: FilterExpr;
   if (indexName === "id" || indexName === "_id") {
     filter = { type: "eq", field: "_id", value: keyValue };
   } else {
-    const compound = m?.indexes.find((i) => i.name === indexName && i.fields.length > 0);
-    const fields = compound ? compound.fields : [indexName];
-    const parts = fields.length > 1 ? keyValue.split("\x1f") : [keyValue];
-    const clauses: FilterExpr[] = fields.map((f, i) => ({ type: "eq", field: f, value: typed(f, parts[i] ?? "") }));
+    const clauses: FilterExpr[] = indexKeyFields(schema, model, indexName, keyValue).map(([field, value]) => ({ type: "eq", field, value }));
     filter = clauses.length === 1 ? clauses[0]! : { type: "and", clauses };
   }
   return { model, filter, sort: [{ field: "_id", direction: "asc" }] };
@@ -391,7 +379,9 @@ export interface PackDeltaOptions {
    * The owner's hot delta after `flushedSeq` (its `readDelta(flushedSeq, syncGroups)`),
    * appended to the pack events. Without it the result ends at `flushedSeq`.
    */
-  hotTail?: (flushedSeq: number) => Promise<ServerBatch> | ServerBatch;
+  hotTail?: (flushedSeq: number, remaining?: number) => Promise<ServerBatch> | ServerBatch;
+  subscriptions?: number[];
+  through?: import("@syncbase/client").SyncHead;
   /** Hot WAL bytes, counted against the catch-up cutoff (default 0). */
   walBytes?: number;
   /** Catch-up cutoff factor (default 1.0, see `shouldCatchUpFromPacks`). */
@@ -402,6 +392,7 @@ export interface PackDeltaOptions {
 /** Where `readDeltaFromPacksAt` reads one workspace partition's manifest and packs. */
 export interface PackDeltaContext {
   r2: R2BucketLike;
+  partitionId?: string;
   /** `null`: the bucket cannot list, so nothing can be served from packs. */
   packStore: ObjectStoreLike | null;
   /** Storage prefix of the workspace or workspace partition. */
@@ -421,7 +412,7 @@ export async function readDeltaFromPacksAt(
   options: PackDeltaOptions = {},
 ): Promise<ServerBatch> {
   const resolved = await readResolvedManifest(ctx.r2, ctx.prefix, { cache: ctx.levelsCache });
-  const flushedSeq = resolved?.manifest.flushedSeq ?? 0;
+  const flushedSeq = Math.min(resolved?.manifest.flushedSeq ?? 0, options.through?.headSeq ?? Infinity);
   const rebootstrap = (headSeq: number): ServerBatch => ({
     events: [],
     rejected: [],
@@ -430,10 +421,11 @@ export async function readDeltaFromPacksAt(
     hasMore: false,
   });
 
-  let fold = new DeltaFold(syncGroups, afterSeq);
+  let fold = new DeltaFold(syncGroups, afterSeq, options);
   if (afterSeq < flushedSeq) {
     if (!ctx.packStore || !resolved) return rebootstrap(flushedSeq);
     const caughtUp = await catchUpFromPacks(ctx.packStore, ctx.prefix, {
+      limit: options.limit, subscriptions: options.subscriptions,
       afterSeq,
       flushedSeq,
       syncGroups,
@@ -448,31 +440,41 @@ export async function readDeltaFromPacksAt(
 
   let headSeq = Math.max(flushedSeq, fold.lastSeq);
   const events: CommittedEvent[] = fold.events;
-  const evicted = new Map(fold.evictedKeys.map((k) => [`${k.model}\x1f${k.id}`, k]));
-  let tailHasMore = false;
-  if (options.hotTail) {
-    const tail = await options.hotTail(Math.max(flushedSeq, afterSeq));
-    if (tail.rebootstrapRequired) return rebootstrap(Math.max(headSeq, tail.headSeq));
-    for (const ev of tail.events) {
-      if (ev.seq <= fold.lastSeq) continue;
-      events.push(ev);
-      // Visible again after a pack event evicted it.
-      evicted.delete(`${ev.op.model}\x1f${ev.op.id}`);
+  const evicted = new Map(fold.evictions(ctx.partitionId).map((k) => [`${k.model}\x1f${k.id}`, k]));
+  let hasMore = fold.full && fold.lastSeq < headSeq;
+  if (hasMore) headSeq = fold.lastSeq;
+  if (!hasMore && options.hotTail && headSeq < (options.through?.headSeq ?? Infinity)) {
+    const remaining = options.limit ? options.limit - events.length : undefined;
+    const tail = await options.hotTail(headSeq, remaining === 0 ? 1 : remaining);
+    if (tail.rebootstrapRequired) return rebootstrap(tail.headSeq);
+    // A callback may ignore the budget. Never slice an already-folded eviction set.
+    if (remaining === 0) {
+      hasMore = tail.headSeq > headSeq;
+    } else if (remaining !== undefined && tail.events.length > remaining && tail.evictedKeys?.length) {
+      if (!events.length) return rebootstrap(tail.headSeq);
+      hasMore = true;
+    } else {
+      for (const ev of tail.events) {
+        if (ev.seq <= headSeq) continue;
+        if (fold.full) { hasMore = true; break; }
+        events.push(ev);
+        headSeq = ev.seq;
+        for (const op of ev.op.op === "batch" ? ev.op.ops : [ev.op]) evicted.delete(`${op.model}\x1f${op.id}`);
+      }
+      if (!hasMore) {
+        for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
+        headSeq = Math.max(headSeq, tail.headSeq);
+        hasMore = !!tail.hasMore;
+      }
     }
-    for (const k of tail.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
-    headSeq = Math.max(headSeq, tail.headSeq);
-    tailHasMore = tail.hasMore === true;
   }
-  const limit = options.limit ?? 0;
-  const sliced = limit > 0 && events.length > limit;
-  if (sliced || tailHasMore) headSeq = events[sliced ? limit - 1 : events.length - 1]?.seq ?? afterSeq;
   const evictedKeys = Array.from(evicted.values());
   return {
-    events: sliced ? events.slice(0, limit) : events,
+    events,
     rejected: [],
     headSeq,
     rebootstrapRequired: false,
-    hasMore: sliced || tailHasMore,
+    hasMore,
     ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
   };
 }

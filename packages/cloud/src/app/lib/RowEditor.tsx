@@ -27,6 +27,7 @@ import { parseRows } from "../../shared/rows.ts";
 import type { ModelSchema, MutationOp, RowState } from "../../shared/types.ts";
 import { message, Modal, Status, ui, useAction } from "./common.tsx";
 import { inspectCrdt } from "./crdt.ts";
+import { EXAMPLE_ID } from "../pages/part4/examples.ts";
 import { byteArray, bytePreview, parseValue } from "./query.tsx";
 import { useWorkspaceRow, type WorkspaceSession } from "./workspace-sync.ts";
 
@@ -425,7 +426,7 @@ export function ImportRows({ model, workspace, session, close }: EditorProps) {
         }}
         placeholder={
           format === "json"
-            ? `[{"model":"${model.name}","id":"row-1","fields":{},"syncGroups":[]}]`
+            ? `[{"model":"${model.name}","id":"${EXAMPLE_ID}","fields":{},"syncGroups":[]}]`
             : "model,id,fields,syncGroups"
         }
       />

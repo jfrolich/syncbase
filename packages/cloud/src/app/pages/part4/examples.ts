@@ -1,5 +1,8 @@
 import type { ModelSchema } from "../../../shared/types.ts";
 
+/** Row IDs are UUIDs. */
+export const EXAMPLE_ID = "00000000-0000-4000-8000-000000000001";
+
 // CRDTs use separate update operations, never scalar put fields.
 export function exampleFields(model: ModelSchema) {
   return Object.fromEntries(
@@ -16,7 +19,7 @@ export function exampleFields(model: ModelSchema) {
           case "json":
             return [f.name, { example: true }];
           default:
-            return [f.name, f.name.endsWith("Id") ? "example-1" : "Example text"];
+            return [f.name, f.name.endsWith("Id") ? EXAMPLE_ID : "Example text"];
         }
       }),
   );

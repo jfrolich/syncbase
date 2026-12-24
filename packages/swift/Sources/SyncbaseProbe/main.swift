@@ -13,6 +13,12 @@ import Syncbase
 let host = URL(string: "https://examples.syncbase.org")!
 let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../..").standardized
 
+// The rows the examples seed: `stableId("main")`, `stableId("fy2026")`, `stableId("eng")` and `stableId("apache-spark")`.
+let boardId = "b65d8920-62e3-598e-8222-23179f08ca57"
+let workbookId = "62915d04-96d6-5a27-addf-554a9e6348f9"
+let engTeamId = "f7b56b88-7384-5a48-b1f6-5f9ed781979d"
+let sparkTeamId = "576dec86-f533-5df7-9c6d-ea59f4abc735"
+
 func log(_ text: String) {
     let t = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withTime, .withColonSeparatorInTime])
     print("[\(t)] \(text)")
@@ -86,12 +92,12 @@ func canvas() async throws {
     let roomURL = room!
     log("canvas room \(roomURL.absoluteString)")
     let client = try SyncbaseClient(config: SyncbaseClientConfig(
-        baseURL: roomURL, lockfile: lockfile("canvas"), userId: "swift-probe", syncGroups: ["board:main"]
+        baseURL: roomURL, lockfile: lockfile("canvas"), userId: "swift-probe", syncGroups: ["board:\(boardId)"]
     ))
     try await client.connect()
-    let nodes = client.liveQuery(CanvasNode.self, SyncbaseQuery(CanvasNode.self).where("boardId", "main").orderBy("y"))
+    let nodes = client.liveQuery(CanvasNode.self, SyncbaseQuery(CanvasNode.self).where("boardId", .string(boardId)).orderBy("y"))
     let connectors = client.liveQuery(SyncbaseQuery("Connector"))
-    let board = client.row("Board", "main")
+    let board = client.row("Board", boardId)
     log("bootstrap: headSeq=\(client.headSeq) board=\(board?["title"]?.stringValue ?? "-") nodes=\(nodes.items.count) connectors=\(connectors.rows.count) state=\(client.connectionState)")
     guard let first = nodes.items.first(where: { $0.kind == "sticky" && !$0.locked }) ?? nodes.items.first else { fail("no nodes") }
     for n in nodes.items.prefix(3) {
@@ -114,7 +120,7 @@ func canvas() async throws {
     log("  votes \(before.value) -> \(after.value) (swift-probe's slot \(before.contribution(of: "swift-probe")) -> \(after.contribution(of: "swift-probe")))")
     guard after.value == before.value + 1 else { fail("vote did not count") }
 
-    try await listen(client, channel: "board:main", nodes: nodes) { cursor in
+    try await listen(client, channel: "board:\(boardId)", nodes: nodes) { cursor in
         ["n": "Swift probe", "c": "#0a84ff", "x": 120 + cursor, "y": 260, "sel": [first.id]]
     }
 }
@@ -180,11 +186,11 @@ func spreadsheet() async throws {
     let roomURL = room!
     log("spreadsheet room \(roomURL.absoluteString)")
     let client = try SyncbaseClient(config: SyncbaseClientConfig(
-        baseURL: roomURL, lockfile: lockfile("spreadsheet"), userId: "swift-probe", syncGroups: ["sheet:fy2026"]
+        baseURL: roomURL, lockfile: lockfile("spreadsheet"), userId: "swift-probe", syncGroups: ["sheet:\(workbookId)"]
     ))
     try await client.connect()
-    let rows = client.liveQuery(BudgetRow.self, SyncbaseQuery(BudgetRow.self).where("workbookId", "fy2026").orderBy("sortOrder"))
-    log("bootstrap: headSeq=\(client.headSeq) workbook=\(client.row("Workbook", "fy2026")?["title"]?.stringValue ?? "-") rows=\(rows.items.count)")
+    let rows = client.liveQuery(BudgetRow.self, SyncbaseQuery(BudgetRow.self).where("workbookId", .string(workbookId)).orderBy("sortOrder"))
+    log("bootstrap: headSeq=\(client.headSeq) workbook=\(client.row("Workbook", workbookId)?["title"]?.stringValue ?? "-") rows=\(rows.items.count)")
     guard let target = rows.items.first else { fail("no budget rows") }
     log("  row \(target.id) \(target.department) \"\(target.item)\" q1=\(target.q1)")
     let q1 = target.q1 + 1000
@@ -198,10 +204,10 @@ func spreadsheet() async throws {
     try await client.loadSlice(SyncbaseSlice(model: "RowComment", field: "rowId", value: target.id))
     let comments = client.liveQuery(SyncbaseQuery("RowComment").where("rowId", .string(target.id)).orderBy("createdAt"))
     log("  loaded slice RowComment.rowId=\(target.id): \(comments.rows.count) comments")
-    let commentId = "swift-\(UUID().uuidString.prefix(8).lowercased())"
+    let commentId = UUID().uuidString.lowercased()
     try await writeAndAck(client, "create RowComment \(commentId)") {
         try client.create("RowComment", id: commentId, fields: [
-            "workbookId": "fy2026", "rowId": .string(target.id), "authorId": "swift-probe",
+            "workbookId": .string(workbookId), "rowId": .string(target.id), "authorId": "swift-probe",
             "body": "Checked from the Swift SDK", "createdAt": .int(Int64(Date().timeIntervalSince1970 * 1000)),
         ])
     }
@@ -209,13 +215,13 @@ func spreadsheet() async throws {
     // A comment on a row whose comments were never loaded is confirmed too.
     let other = rows.items[1]
     try await writeAndAck(client, "create RowComment on unloaded row \(other.id)") {
-        try client.create("RowComment", id: "swift-\(UUID().uuidString.prefix(8).lowercased())", fields: [
-            "workbookId": "fy2026", "rowId": .string(other.id), "authorId": "swift-probe",
+        try client.create("RowComment", id: UUID().uuidString.lowercased(), fields: [
+            "workbookId": .string(workbookId), "rowId": .string(other.id), "authorId": "swift-probe",
             "body": "Also checked from the Swift SDK", "createdAt": .int(Int64(Date().timeIntervalSince1970 * 1000)),
         ])
     }
 
-    try await listen(client, channel: "sheet:fy2026", nodes: rows) { step in
+    try await listen(client, channel: "sheet:\(workbookId)", nodes: rows) { step in
         ["u": "swift-probe", "r": target.id, "c": "q\(1 + step % 4)", "e": false]
     }
 }
@@ -251,13 +257,13 @@ func linear() async throws {
 
     // One page of one team's column: the server answers it, its rows load into the replica.
     let page = client.liveQuery(Issue.self, SyncbaseQuery(Issue.self)
-        .where("teamId", "apache-spark").where("status", "done").orderBy("sortOrder").limit(60).withTotal())
+        .where("teamId", .string(sparkTeamId)).where("status", "done").orderBy("sortOrder").limit(60).withTotal())
     await waitUntil("the first page", timeout: 30) { !page.isLoading }
     if let error = page.error { fail("page: \(error)") }
     log("page apache-spark/done: \(page.items.count) issues of \(page.total ?? -1); replica holds \(count("Issue")) issues")
     for i in page.items.prefix(3) { log("  \(i.identifier) p\(i.priority) \(i.labels ?? []) \"\(i.title.prefix(50))\"") }
     let sorted = page.items.map(\.sortOrder) == page.items.map(\.sortOrder).sorted()
-    guard page.items.count == 60, sorted, page.items.allSatisfy({ $0.teamId == "apache-spark" && $0.status == "done" }) else {
+    guard page.items.count == 60, sorted, page.items.allSatisfy({ $0.teamId == sparkTeamId && $0.status == "done" }) else {
         fail("page is not the team's first 60 done issues in order")
     }
 
@@ -266,8 +272,8 @@ func linear() async throws {
     log("scrolled: \(page.items.count) issues; replica holds \(count("Issue")) issues")
 
     // A whole (small) team: its slice loads, then writes to it are acked.
-    try await client.loadSlice(SyncbaseSlice(model: "Issue", field: "teamId", value: "eng"))
-    let eng = client.liveQuery(Issue.self, SyncbaseQuery(Issue.self).where("teamId", "eng").orderBy("sortOrder"))
+    try await client.loadSlice(SyncbaseSlice(model: "Issue", field: "teamId", value: engTeamId))
+    let eng = client.liveQuery(Issue.self, SyncbaseQuery(Issue.self).where("teamId", .string(engTeamId)).orderBy("sortOrder"))
     log("loaded team eng: \(eng.items.count) issues (\(eng.items.map(\.identifier).joined(separator: ", "))); replica holds \(count("Issue")) issues")
     guard let issue = eng.items.first else { fail("team eng is empty") }
     let estimate = issue.estimate == 3 ? 5.0 : 3.0
@@ -277,7 +283,7 @@ func linear() async throws {
     guard eng.items.first(where: { $0.id == issue.id })?.estimate == estimate else { fail("estimate did not stick") }
     log("  live query shows \(issue.identifier).estimate = \(estimate)")
 
-    try await listen(client, channel: "team:eng", nodes: eng) { _ in ["n": "Swift probe"] }
+    try await listen(client, channel: "team:\(engTeamId)", nodes: eng) { _ in ["n": "Swift probe"] }
 }
 
 let mode = CommandLine.arguments.dropFirst().first ?? ""

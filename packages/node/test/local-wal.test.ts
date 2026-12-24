@@ -38,12 +38,24 @@ const segmentFiles = (dir: string, nodeId: string) =>
     .sort();
 
 describe("LocalAppendWal", () => {
+  test("a v4 frame starts a new segment with an incompatible header", async () => {
+    const dir = tmp();
+    const wal = new LocalAppendWal({ dir });
+    const legacy = frame("n1", 1, 1);
+    const next = frame("n1", 2, 2, { batch: { ...mkBatch("next", 2), formatVersion: 4, commitPosition: 2 } });
+    await wal.append(legacy);
+    await wal.append(next);
+    await wal.close();
+    expect(segmentFiles(dir, "n1").map(name => readFileSync(path.join(dir, "n1", name))[4])).toEqual([1, 4]);
+    expect(await new LocalAppendWal({ dir }).tail("n1", 0)).toEqual([legacy, next]);
+  });
+
   test("concurrent appends share fdatasyncs, and every frame reads back exactly, binary fields included", async () => {
     const dir = tmp();
     const wal = new LocalAppendWal({ dir });
     const bytes = new Uint8Array([0, 1, 254, 255]);
     const frames = Array.from({ length: 64 }, (_, i) =>
-      frame("n/1", 1 + Math.floor(i / 10), i + 1, i === 5 ? { batch: { ...mkBatch("bin", 6), subHashesBySeq: { 6: [bytes] } } as never } : {}),
+      frame("n/1", 1 + Math.floor(i / 10), i + 1, i === 5 ? { batch: { ...mkBatch("bin", 6), extra: bytes } as never } : {}),
     );
     await Promise.all(frames.map((f) => wal.append(f)));
     expect(wal.stats.appends).toBe(64);

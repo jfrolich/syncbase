@@ -26,6 +26,7 @@ import {
   objectStoreAsR2Bucket,
 } from "../src/index.ts";
 import { QueryOracle } from "./query-oracle.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const rustWasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -81,7 +82,7 @@ export function rng(seed: number) {
 }
 export type Rng = ReturnType<typeof rng>;
 
-export const idOf = (n: number) => `i-${String(n).padStart(3, "0")}`;
+export const idOf = (n: number) => rid(`i-${String(n).padStart(3, "0")}`);
 
 export function randomOp(r: Rng, ids: number, groups: readonly string[]): MutationOp {
   const id = idOf(r.int(ids));
@@ -188,15 +189,15 @@ export async function buildOracle(
   roots: Map<string, EventRows>,
   rootsFor: (groups: string[]) => string[] = () => [...roots.keys()],
 ): Promise<Oracle> {
-  const mergedOf = (pids: string[]) => {
+  // Of an ID two partitions use: the row a caller may see in the partition whose name sorts first.
+  const mergedOf = (pids: string[], visible: (row: RowState) => boolean = () => true) => {
     const merged = new Map<string, { key: RowKey; row: RowState }>();
-    for (const pid of pids) {
+    for (const pid of [...pids].sort()) {
       const root = roots.get(pid);
       if (!root) continue;
       for (const r of root.rows()) {
         const k = `${r.key.model}\x1f${r.key.id}`;
-        const prev = merged.get(k);
-        if (!prev || r.row.updatedSeq > prev.row.updatedSeq) merged.set(k, r);
+        if (!merged.has(k) && visible(r.row)) merged.set(k, r);
       }
     }
     return [...merged.values()];
@@ -205,7 +206,7 @@ export async function buildOracle(
   const all = new QueryOracle(mergedOf([...roots.keys()]), fullText);
   const perUser = new Map<string, { oracle: QueryOracle; rows: Array<{ key: RowKey; row: RowState }> }>();
   for (const [u, groups] of Object.entries(USERS)) {
-    const rows = mergedOf(rootsFor(groups)).filter((r) => visibleTo(groups)(r.row));
+    const rows = mergedOf(rootsFor(groups), visibleTo(groups));
     perUser.set(u, { oracle: new QueryOracle(rows, fullText), rows });
   }
   return {

@@ -5,14 +5,13 @@ import {
   type MigrationRegistry,
   type MutationOp,
   type PartitionCursorMap,
-  type PendingMutation,
+  type PartitionResolver,
   type QueryCursor,
   type QueryResult,
   type QuerySpec,
   type RejectedEvent,
   type RowKey,
   type RowState,
-  type ScalarValue,
   type SchemaDescriptor,
   type ServerBatch,
   type WireAggregateResult,
@@ -20,8 +19,9 @@ import {
   fromWireAggregateResult,
   fromWireExplainReport,
   fromWireQueryResult,
-  generateId,
+  isPartitioned,
   isRowDeleted,
+  partitionAccessError,
   toMigrationRegistry,
 } from "@syncbase/client";
 import { mergeRowStates } from "./row-merge.ts";
@@ -55,6 +55,7 @@ import {
 } from "./object-store.ts";
 import { isDedupOnlySegment, isSystemModel } from "./row-source.ts";
 import type { SyncbaseIndexWasm, TailSnapshot } from "./search-index.ts";
+import type { RequestResult } from "./commit-pipeline.ts";
 import type { CommitBatchEntry, WorkspaceSequencer } from "./sequencer.ts";
 import { DeclarativeQueryError, resolveDefaultSegmentCodec } from "./wasm-codec.ts";
 
@@ -70,137 +71,31 @@ export interface PartitionedDeclarativeReadOptions extends DeclarativeReadOption
   partitionIds: string[];
 }
 
-/** Merge rows sharing a `(model, id)` with the commutative `mergeRowStates`. */
-function mergeRowsByKey(
-  lists: ReadonlyArray<ReadonlyArray<{ key: RowKey; row: RowState }>>,
-): Array<{ key: RowKey; row: RowState }> {
-  const merged = new Map<string, { key: RowKey; row: RowState }>();
-  for (const list of lists) {
-    for (const item of list) {
-      const k = `${item.key.model}\x1f${item.key.id}`;
-      const prev = merged.get(k);
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
-    }
-  }
-  return Array.from(merged.values());
-}
-
-/**
- * Strategy mapping mutations and users to owning workspace partition IDs.
- * Each partition gets its own independent Sequencer DO, SQLite WAL, R2 prefix,
- * and compaction loop so workspace write throughput scales linearly with shards.
- */
-export interface PartitionResolver {
-  /** Determine the owning partition ID for a mutation. */
-  resolveOp(op: MutationOp, userSyncGroups: readonly string[]): string;
-  /** Return all partition IDs that may contain rows visible to a user. */
-  partitionsForUser(userSyncGroups: readonly string[]): string[];
-}
-
-/**
- * Partition by owning sync group (e.g. `team:eng`, `project:alpha`), with optional
- * per-model overrides (e.g. routing high-churn `AgentEvent` logs to a dedicated shard).
- */
-export function syncGroupPartitionResolver(options?: {
-  defaultPartition?: string;
-  modelOverrides?: Record<string, string>;
-}): PartitionResolver {
-  const defaultPartition = options?.defaultPartition ?? "default";
-  const modelOverrides = options?.modelOverrides ?? {};
-  const overrideValues = Array.from(new Set(Object.values(modelOverrides)));
-
-  return {
-    resolveOp(op, userSyncGroups) {
-      const modelOverride = modelOverrides[op.model];
-      if (modelOverride) return modelOverride;
-      const opGroups =
-        "syncGroups" in op && Array.isArray(op.syncGroups) ? op.syncGroups : [];
-      if (opGroups.length > 0) return opGroups[0]!;
-      if (userSyncGroups.length > 0) return userSyncGroups[0]!;
-      return defaultPartition;
-    },
-    partitionsForUser(userSyncGroups) {
-      const set = new Set<string>(overrideValues);
-      if (userSyncGroups.length === 0) {
-        set.add(defaultPartition);
-      } else {
-        for (const g of userSyncGroups) set.add(g);
-      }
-      return Array.from(set);
-    },
-  };
-}
-
-/**
- * Partition deterministically into `shardCount` shards by FNV-1a hashing `(model, id)`.
- */
-export function hashPartitionResolver(
-  shardCount: number,
-  options?: { prefix?: string },
-): PartitionResolver {
-  const count = Math.max(1, shardCount);
-  const prefix = options?.prefix ?? "p";
-  const allShards = Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
-
-  return {
-    resolveOp(op) {
-      const key = `${op.model}\x1f${op.id}`;
-      let hash = 2166136261;
-      for (let i = 0; i < key.length; i++) {
-        hash ^= key.charCodeAt(i);
-        hash = Math.imul(hash, 16777619) >>> 0;
-      }
-      return `${prefix}-${hash % count}`;
-    },
-    partitionsForUser() {
-      return [...allShards];
-    },
-  };
-}
-
-/**
- * Partition by model name (e.g. isolating high-churn event/message models onto
- * dedicated Sequencer DOs while keeping core metadata models together).
- */
-export function modelPartitionResolver(
-  mapping: Record<string, string>,
-  defaultPartition = "core",
-): PartitionResolver {
-  const all = Array.from(new Set([defaultPartition, ...Object.values(mapping)]));
-  return {
-    resolveOp(op) {
-      return mapping[op.model] ?? defaultPartition;
-    },
-    partitionsForUser() {
-      return [...all];
-    },
-  };
-}
-
 /**
  * Structural interface for a single partition Sequencer (either an in-process
  * `WorkspaceSequencer` or an RPC client stub talking to a remote Partition Sequencer DO).
  */
 export interface PartitionSequencerTarget {
+  getHeadSeq?(): Promise<{ headSeq: number }>;
   readonly partitionId?: string;
   commitBatch(params: CommitBatchEntry): Promise<ServerBatch>;
   commitMultiUserBatch?(entries: CommitBatchEntry[]): Promise<ServerBatch>;
   readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number },
+    options?: import("@syncbase/client").DeltaOptions & { evictionPartition?: string },
   ): Promise<ServerBatch>;
   readHotRows(
     syncGroups: string[],
     model?: string,
   ): Array<{ key: RowKey; row: RowState }> | Promise<Array<{ key: RowKey; row: RowState }>>;
-  getAuthoritativeRow?(model: string, id: string): RowState | null | Promise<RowState | null>;
+  /**
+   * Commit and check each write against the split. A target without it (a sequencer reached over
+   * RPC) needs `partitions` in its own options.
+   */
+  commitPartitionBatch?(entries: CommitBatchEntry[], resolver: PartitionResolver): Promise<ServerBatch>;
   /** Unflushed rows of `model` with their flushed document ids (`WorkspaceSequencer.readTail`). */
   readTail?(model: string): Record<string, TailSnapshot> | Promise<Record<string, TailSnapshot>>;
-  /** Optional Lamport clock floor bump so cross-shard moves get destSeq > srcDeleteSeq. */
-  ensureSeqFloor?(minSeq: number): void | Promise<void>;
-  /** Optional current manifest snapshot (used to read source headSeq before move). */
-  readonly manifest?: WorkspaceManifest;
   flushL0ToR2?(): Promise<SegmentMeta | null>;
   waitForBackgroundWork?(): Promise<void>;
 }
@@ -214,12 +109,6 @@ export interface PartitionedWorkspaceSequencerOptions {
    * `WorkspaceSequencer({ workspaceId, partitionId, ... })`.
    */
   getPartition: (partitionId: string) => PartitionSequencerTarget;
-}
-
-export interface MoveRowPartitionResult {
-  putBatch: ServerBatch;
-  deleteBatch: ServerBatch;
-  partitionSeqs: PartitionCursorMap;
 }
 
 /**
@@ -257,18 +146,29 @@ export class PartitionedWorkspaceSequencer {
   }
 
   /**
-   * Partition a coalesced multi-user batch by `resolver.resolveOp()`, dispatch to
-   * every touched Partition Sequencer DO in parallel, and merge the results with
-   * a unified `partitionSeqs` vector clock.
+   * Partition a coalesced multi-user batch by the partition each write names (or
+   * `resolver.resolveOp()` where the key alone decides it), dispatch to every touched
+   * Partition Sequencer DO in parallel, and merge the results with a unified
+   * `partitionSeqs` vector clock.
    */
   async commitMultiUserBatch(entries: CommitBatchEntry[]): Promise<ServerBatch> {
     // Map partitionId -> Map<userKey, CommitBatchEntry>
     const byPartition = new Map<string, Map<string, CommitBatchEntry>>();
+    const refused: RejectedEvent[] = [];
+    const refusals: RequestResult[] = [];
 
     for (const entry of entries) {
-      const userKey = `${entry.userId}\x1f${entry.clientSchemaVersion ?? ""}\x1f${[...entry.syncGroups].sort().join(",")}`;
+      const userKey = entry.requestId ?? JSON.stringify([entry.userId, entry.clientSchemaVersion, entry.syncGroups]);
       for (const mut of entry.mutations) {
-        const pid = this.resolver.resolveOp(mut.op, entry.syncGroups);
+        const named = isPartitioned(this.resolver, mut.op?.model) ? mut.op?.partition : this.resolver.resolveOp(mut.op, entry.syncGroups);
+        const reason = partitionAccessError(this.resolver, mut.op?.model, named, entry.syncGroups);
+        if (reason) {
+          const rejected = [{ clientEventId: mut.clientEventId, reason }];
+          refused.push(...rejected);
+          if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected, ackedClientEventIds: [], seqs: [] });
+          continue;
+        }
+        const pid = named!;
         let pUsers = byPartition.get(pid);
         if (!pUsers) {
           pUsers = new Map();
@@ -277,6 +177,7 @@ export class PartitionedWorkspaceSequencer {
         let uEntry = pUsers.get(userKey);
         if (!uEntry) {
           uEntry = {
+            requestId: entry.requestId,
             userId: entry.userId,
             syncGroups: entry.syncGroups,
             mutations: [],
@@ -291,7 +192,7 @@ export class PartitionedWorkspaceSequencer {
     }
 
     if (byPartition.size === 0) {
-      return { events: [], rejected: [], headSeq: 0, partitionSeqs: {} };
+      return { events: [], rejected: refused, headSeq: 0, partitionSeqs: {}, ...(refusals.length && { requestResults: refusals }) };
     }
 
     const results = await Promise.all(
@@ -299,26 +200,33 @@ export class PartitionedWorkspaceSequencer {
         const target = this.getPartition(pid);
         const pEntries = Array.from(userMap.values());
         let batch: ServerBatch;
-        if (target.commitMultiUserBatch) {
+        if (target.commitPartitionBatch) {
+          batch = await target.commitPartitionBatch(pEntries, this.resolver);
+        } else if (target.commitMultiUserBatch) {
           batch = await target.commitMultiUserBatch(pEntries);
         } else {
           const events: CommittedEvent[] = [];
           const rejected: RejectedEvent[] = [];
+          const ackedClientEventIds: string[] = [];
+          const requestResults = [];
           let headSeq = 0;
           for (const pe of pEntries) {
             const sub = await target.commitBatch(pe);
             events.push(...sub.events);
             rejected.push(...sub.rejected);
+            ackedClientEventIds.push(...sub.ackedClientEventIds ?? []);
+            if (pe.requestId) requestResults.push({ requestId: pe.requestId, seqs: sub.events.map(e => e.seq),
+              rejected: sub.rejected, ackedClientEventIds: sub.ackedClientEventIds ?? [] });
             if (sub.headSeq > headSeq) headSeq = sub.headSeq;
           }
-          batch = { events, rejected, headSeq };
+          batch = { events, rejected, headSeq, ackedClientEventIds, ...(requestResults.length && { requestResults }) };
         }
         return { pid, batch };
       }),
     );
 
     const events: CommittedEvent[] = [];
-    const rejected: RejectedEvent[] = [];
+    const rejected: RejectedEvent[] = [...refused];
     const partitionSeqs: PartitionCursorMap = {};
     let maxHeadSeq = 0;
 
@@ -332,77 +240,62 @@ export class PartitionedWorkspaceSequencer {
       if (pHead > maxHeadSeq) maxHeadSeq = pHead;
     }
 
+    const acked = results.flatMap(({ batch }) => batch.ackedClientEventIds ?? []);
+    const replies = [...refusals, ...results.flatMap(({ batch, pid }) =>
+      (batch as ServerBatch & { requestResults?: RequestResult[] })
+        .requestResults?.map(r => ({ ...r, partitionId: pid })) ?? [])];
     return {
       events,
       rejected,
+      ...(acked.length && { ackedClientEventIds: acked }),
+      ...(replies.length && { requestResults: replies }),
       headSeq: maxHeadSeq,
       partitionSeqs,
     };
   }
 
-  /**
-   * Fan out delta catchup across all partitions visible to the user in parallel,
-   * using each partition's individual cursor from `options.partitionSeqs`.
-   */
+  async getHeadSeq(groups: string[]) {
+    const partitionSeqs = Object.fromEntries(await Promise.all(this.resolver.partitionsForUser(groups).map(async pid => {
+      const target = this.getPartition(pid);
+      if (!target.getHeadSeq) throw new Error("owner unavailable");
+      return [pid, (await target.getHeadSeq()).headSeq] as const;
+    })));
+    return { headSeq: Math.max(0, ...Object.values(partitionSeqs)), partitionSeqs };
+  }
+
+  // Give each reader only the remaining budget. Slicing a folded page could
+  // lose an eviction cancelled by a later re-entry beyond the cut.
   async readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options: import("@syncbase/client").DeltaOptions = {},
   ): Promise<ServerBatch> {
-    const partitionSet = new Set<string>(this.resolver.partitionsForUser(syncGroups));
-    if (options?.partitionSeqs) {
-      for (const pid of Object.keys(options.partitionSeqs)) {
-        partitionSet.add(pid);
-      }
-    }
-    const partitions = Array.from(partitionSet);
-
-    const perPartition = await Promise.all(
-      partitions.map(async (pid) => {
-        const target = this.getPartition(pid);
-        const cursor = options?.partitionSeqs?.[pid] ?? afterSeq;
-        const batch = await target.readDelta(cursor, syncGroups, { limit: options?.limit });
-        return { pid, batch };
-      }),
-    );
-
+    const partitions = [...new Set(this.resolver.partitionsForUser(syncGroups))];
+    const partitionSeqs = Object.fromEntries(partitions.map(pid => [pid, options.partitionSeqs ? options.partitionSeqs[pid] ?? 0 : afterSeq]));
     const events: CommittedEvent[] = [];
-    const partitionSeqs: PartitionCursorMap = {};
-    const rebootstrapPartitions: string[] = [];
-    const evictedKeys: RowKey[] = [];
-    let maxHeadSeq = 0;
+    const evictedKeys: NonNullable<ServerBatch["evictedKeys"]> = [];
+    const behind: string[] = [];
     let hasMore = false;
-
-    for (const { pid, batch } of perPartition) {
-      const pHead = batch.partitionSeqs?.[pid] ?? batch.headSeq;
-      partitionSeqs[pid] = pHead;
-      if (pHead > maxHeadSeq) maxHeadSeq = pHead;
-      if (batch.rebootstrapRequired) {
-        rebootstrapPartitions.push(pid);
-      }
-      if (batch.hasMore) hasMore = true;
-      for (const key of batch.evictedKeys ?? []) evictedKeys.push(key);
-      for (const ev of batch.events) {
-        events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
-      }
+    for (const pid of partitions) {
+      const cursor = partitionSeqs[pid]!;
+      const end = options.through?.partitionSeqs?.[pid];
+      if (options.through?.partitionSeqs && end === undefined) continue;
+      if (end !== undefined && end <= cursor) continue;
+      if (options.limit && events.length >= options.limit) { hasMore = true; break; }
+      const batch = await this.getPartition(pid).readDelta(cursor, syncGroups, {
+        evictionPartition: pid,
+        limit: options.limit ? options.limit - events.length : undefined,
+        subscriptions: options.subscriptions, through: end === undefined ? undefined : { headSeq: end },
+      });
+      if (batch.rebootstrapRequired || batch.evictedKeys?.some(k => k.seq === undefined)) { behind.push(pid); continue; }
+      partitionSeqs[pid] = batch.partitionSeqs?.[pid] ?? batch.headSeq;
+      for (const ev of batch.events) events.push(ev.partitionId ? ev : { ...ev, partitionId: pid });
+      for (const key of batch.evictedKeys ?? []) evictedKeys.push({ ...key, partitionId: pid });
+      if (batch.hasMore) { hasMore = true; break; }
     }
-
-    const limit = options?.limit ?? 0;
-    if (limit > 0 && events.length > limit) {
-      hasMore = true;
-      events.length = limit;
-    }
-
-    return {
-      events,
-      rejected: [],
-      headSeq: maxHeadSeq,
-      partitionSeqs,
-      rebootstrapRequired: rebootstrapPartitions.length > 0,
-      ...(rebootstrapPartitions.length > 0 ? { rebootstrapPartitions } : {}),
-      ...(evictedKeys.length > 0 ? { evictedKeys } : {}),
-      hasMore,
-    };
+    return { events, rejected: [], partitionSeqs, headSeq: Math.max(0, ...Object.values(partitionSeqs)), hasMore,
+      rebootstrapRequired: !!behind.length, ...(behind.length ? { rebootstrapPartitions: behind } : {}),
+      ...(evictedKeys.length ? { evictedKeys } : {}) };
   }
 
   /**
@@ -430,142 +323,10 @@ export class PartitionedWorkspaceSequencer {
   ): Promise<Array<{ key: RowKey; row: RowState }>> {
     const partitions = this.resolver.partitionsForUser(syncGroups);
     const lists = await Promise.all(
-      partitions.map((pid) => Promise.resolve(this.getPartition(pid).readHotRows(syncGroups, model))),
+      partitions.map(async (pid) => (await this.getPartition(pid).readHotRows(syncGroups, model))
+        .map(({ key, row }) => ({ key, row: { ...row, partition: pid } }))),
     );
-    // A moved row lives in two partitions (source tombstone + destination
-    // copy); merge both states instead of keeping only the newer one, so
-    // tombstones, sync-group moves, and per-field LWW all survive.
-    return mergeRowsByKey(lists);
-  }
-
-  /**
-   * 2-step cross-partition row handoff (e.g. moving an issue from `team:eng` to `team:design`):
-   * 1. Copies scalar + CRDT state to `toPartition` with updated `syncGroups`.
-   * 2. Tombstones the row on `fromPartition`.
-   */
-  async moveRowPartition(params: {
-    userId: string;
-    syncGroups: string[];
-    model: string;
-    id: string;
-    fromPartition: string;
-    toPartition: string;
-    newSyncGroups?: string[];
-  }): Promise<MoveRowPartitionResult> {
-    if (params.fromPartition === params.toPartition) {
-      throw new Error("fromPartition and toPartition must differ");
-    }
-    const source = this.getPartition(params.fromPartition);
-    const dest = this.getPartition(params.toPartition);
-
-    let row: RowState | null = null;
-    if (source.getAuthoritativeRow) {
-      row = await source.getAuthoritativeRow(params.model, params.id);
-    } else {
-      const hot = await source.readHotRows(params.syncGroups, params.model);
-      row = hot.find((r) => r.key.id === params.id)?.row ?? null;
-    }
-
-    if (!row || isRowDeleted(row)) {
-      throw new Error(
-        `Cannot move ${params.model}(${params.id}): row not found in partition '${params.fromPartition}'`,
-      );
-    }
-
-    const nextGroups = params.newSyncGroups ?? [params.toPartition];
-    const scalarFields: Record<string, ScalarValue> = {};
-    const crdtOps: MutationOp[] = [];
-
-    for (const [fieldName, entry] of Object.entries(row.fields)) {
-      if (entry.kind === "scalar") {
-        scalarFields[fieldName] = entry.value;
-      } else {
-        if (entry.value.checkpoint.length > 0) {
-          crdtOps.push({
-            op: "crdtUpdate",
-            model: params.model,
-            id: params.id,
-            field: fieldName,
-            update: entry.value.checkpoint,
-            syncGroups: nextGroups,
-          });
-        }
-        for (const u of entry.value.updates) {
-          crdtOps.push({
-            op: "crdtUpdate",
-            model: params.model,
-            id: params.id,
-            field: fieldName,
-            update: u.bytes,
-            syncGroups: nextGroups,
-          });
-        }
-      }
-    }
-
-    const moveTag = generateId();
-    const putMutations: PendingMutation[] = [
-      {
-        localSeq: 1,
-        clientEventId: `move-put:${moveTag}:0`,
-        op: {
-          op: "put",
-          model: params.model,
-          id: params.id,
-          fields: scalarFields,
-          syncGroups: nextGroups,
-        },
-      },
-      ...crdtOps.map((op, i) => ({
-        localSeq: i + 2,
-        clientEventId: `move-put:${moveTag}:${i + 1}`,
-        op,
-      })),
-    ];
-
-    // Lamport clock bump: ensure the destination partition's Put receives a strictly
-    // higher seq than the source partition's upcoming Delete tombstone so clients and
-    // multi-partition readers converge to the live row regardless of shard delivery order.
-    const srcHeadSeq = source.manifest?.headSeq ?? row.updatedSeq;
-    if (dest.ensureSeqFloor) {
-      await dest.ensureSeqFloor(srcHeadSeq + 1);
-    }
-
-    const putBatch = await dest.commitBatch({
-      userId: params.userId,
-      syncGroups: params.syncGroups,
-      mutations: putMutations,
-    });
-    if (putBatch.rejected.length > 0) {
-      throw new Error(
-        `Partition move failed writing destination '${params.toPartition}': ${putBatch.rejected[0]!.reason}`,
-      );
-    }
-
-    const deleteBatch = await source.commitBatch({
-      userId: params.userId,
-      syncGroups: params.syncGroups,
-      mutations: [
-        {
-          localSeq: 1,
-          clientEventId: `move-del:${moveTag}`,
-          op: {
-            op: "delete",
-            model: params.model,
-            id: params.id,
-            syncGroups: row.syncGroups,
-          },
-        },
-      ],
-    });
-
-    const partitionSeqs: PartitionCursorMap = {
-      [params.toPartition]: putBatch.partitionSeqs?.[params.toPartition] ?? putBatch.headSeq,
-      [params.fromPartition]:
-        deleteBatch.partitionSeqs?.[params.fromPartition] ?? deleteBatch.headSeq,
-    };
-
-    return { putBatch, deleteBatch, partitionSeqs };
+    return lists.flat();
   }
 
   /** Flush all active partitions' hot WALs to R2 in parallel. */
@@ -677,6 +438,7 @@ export class PartitionedEdgeSegmentReader {
       {
         r2: this._r2,
         packStore: this._packStore,
+        partitionId,
         prefix: this.partitionPrefix(workspaceId, partitionId),
         levelsCache: this._levelsCache,
         blockCache: this._blockCache,
@@ -846,7 +608,6 @@ export class PartitionedEdgeSegmentReader {
   }> {
     const codec = await this.getCodec();
     const allowed = new Set(syncGroups);
-    const merged = new Map<string, { key: RowKey; row: RowState }>();
     const partitionSeqs: PartitionCursorMap = {};
     let maxHeadSeq = 0;
 
@@ -892,32 +653,26 @@ export class PartitionedEdgeSegmentReader {
       }),
     );
 
-    for (const { pid, manifest, partMerged } of perPartition) {
+    const byPartition = new Map(perPartition.map(({ pid, partMerged }) => [pid, partMerged]));
+    for (const { pid, manifest } of perPartition) {
       const pHead = manifest?.headSeq ?? 0;
       partitionSeqs[pid] = pHead;
       if (pHead > maxHeadSeq) maxHeadSeq = pHead;
-      for (const [k, item] of partMerged) {
-        const prev = merged.get(k);
-        merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
-      }
     }
 
     for (const item of hotRows) {
+      const pid = item.row.partition ?? "";
+      let rows = byPartition.get(pid);
+      if (!rows) byPartition.set(pid, (rows = new Map()));
       const k = `${item.key.model}\x1f${item.key.id}`;
-      const prev = merged.get(k);
-      const itemAllowed =
-        item.row.syncGroups.length === 0 ||
-        item.row.syncGroups.some((g) => allowed.has(g));
-      if (!prev && !itemAllowed) continue;
-      merged.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : { key: item.key, row: item.row });
+      const prev = rows.get(k);
+      rows.set(k, prev ? { key: item.key, row: mergeRowStates(prev.row, item.row) } : item);
     }
 
-    const rows = Array.from(merged.values()).filter(
-      (r) =>
-        !isRowDeleted(r.row) &&
-        !isSystemModel(r.key.model) &&
-        (r.row.syncGroups.length === 0 || r.row.syncGroups.some((g) => allowed.has(g))),
-    );
+    // Both rows of an ID two partitions use: the replica keeps one and reports the clash.
+    const rows = [...byPartition.values()].flatMap((part) => [...part.values()]
+      .filter(({ key, row }) => !isRowDeleted(row) && !isSystemModel(key.model) &&
+        (row.syncGroups.length === 0 || row.syncGroups.some((g) => allowed.has(g)))));
     return { rows, headSeq: maxHeadSeq, partitionSeqs };
   }
 }

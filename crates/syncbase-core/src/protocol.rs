@@ -57,11 +57,31 @@ pub struct RejectedEvent {
     pub reason: String,
 }
 
+/// A row left the reader's audience at this source position. Scalar and
+/// single-source pages can supply the position on the batch instead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eviction {
+    #[serde(flatten)]
+    pub key: RowKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
 /// Authoritative batch pushed from the server (or fetched via `/sync/delta`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerBatch {
     pub events: Vec<CommittedEvent>,
+    /// The unlogged host already filtered events by workspace, partition or room cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_filtered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_seqs: Option<std::collections::BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_keys: Vec<Eviction>,
     #[serde(default)]
     pub rejected: Vec<RejectedEvent>,
     /// Authoritative head sequence number covered by this batch.
@@ -88,4 +108,16 @@ pub struct AwarenessFrame {
     pub user_id: String,
     pub payload: Vec<u8>,
     pub timestamp_ms: u64,
+}
+
+/// Two live rows of different partitions with one `(model, id)`. IDs are the app's to keep
+/// unique; when they are not, a replica shows the row of the partition whose name sorts first
+/// and reports the other here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdClash {
+    pub key: RowKey,
+    /// The partition whose row is shown.
+    pub shown: String,
+    /// The partition whose row is not.
+    pub hidden: String,
 }

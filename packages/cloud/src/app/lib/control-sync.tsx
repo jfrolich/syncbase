@@ -44,7 +44,7 @@ export function ControlSyncProvider({ projectId, children }: { projectId: string
         for (const id of page.ids ?? []) {
           const row = client.row(model, id);
           if (!row) return;
-          rows.push(controlRow(model, id, row));
+          rows.push(controlRow(model, row));
         }
       }
       const next = controlRowsToState(rows);

@@ -6,15 +6,15 @@
 //
 //   bun scripts/command-vectors.ts           # rewrite command-vectors.json
 //   bun scripts/command-vectors.ts --check   # fail when it is out of date
-import type { RowState } from "@syncbase/client";
+import { type RowState, stableId } from "@syncbase/client";
 import { DOCS_COMMANDS } from "../src/shared/models.ts";
 
 /** A case: command name, model, id, target row's plain field values (`null`: no row), and payload. */
 type Case = [name: string, model: string, id: string, current: Record<string, unknown> | null, payload: unknown];
 
 const draftPage = {
-  spaceId: "handbook",
-  parentId: "welcome",
+  spaceId: stableId("handbook"),
+  parentId: stableId("welcome"),
   syncGroup: "space:handbook",
   title: "Your first week",
   status: "draft",
@@ -26,7 +26,7 @@ const draftPage = {
 };
 
 const openComment = {
-  pageId: "welcome",
+  pageId: stableId("welcome"),
   syncGroup: "space:handbook",
   authorId: "bob",
   body: "Could we link the buddy program?",
@@ -37,19 +37,19 @@ const openComment = {
 
 const CASES: Case[] = [
   // publishPage: draft -> rev 1, published -> rev 2, archived -> published, missing revision / null row.
-  ["publishPage", "DocPage", "first-week", draftPage, { by: "alice", at: 1_765_000_000_000 }],
-  ["publishPage", "DocPage", "welcome", { ...draftPage, status: "published", revision: 1, publishedBy: "priya" }, { by: "bob", at: 1_765_000_001_000 }],
-  ["publishPage", "DocPage", "old-doc", { ...draftPage, status: "archived", revision: 4 }, { by: "alice", at: 1_765_000_002_000 }],
-  ["publishPage", "DocPage", "no-rev", { spaceId: "handbook", title: "Fresh" }, { by: "alice", at: 1_765_000_003_000 }],
-  ["publishPage", "DocPage", "null-rev", { ...draftPage, revision: null }, { by: "alice", at: 1_765_000_004_000 }],
-  ["publishPage", "DocPage", "missing", null, { by: "alice", at: 1_765_000_005_000 }],
+  ["publishPage", "DocPage", stableId("first-week"), draftPage, { by: "alice", at: 1_765_000_000_000 }],
+  ["publishPage", "DocPage", stableId("welcome"), { ...draftPage, status: "published", revision: 1, publishedBy: "priya" }, { by: "bob", at: 1_765_000_001_000 }],
+  ["publishPage", "DocPage", stableId("old-doc"), { ...draftPage, status: "archived", revision: 4 }, { by: "alice", at: 1_765_000_002_000 }],
+  ["publishPage", "DocPage", stableId("no-rev"), { spaceId: stableId("handbook"), title: "Fresh" }, { by: "alice", at: 1_765_000_003_000 }],
+  ["publishPage", "DocPage", stableId("null-rev"), { ...draftPage, revision: null }, { by: "alice", at: 1_765_000_004_000 }],
+  ["publishPage", "DocPage", stableId("missing"), null, { by: "alice", at: 1_765_000_005_000 }],
 
   // toggleCommentResolved: open -> resolved, resolved -> reopened, missing field, null row.
-  ["toggleCommentResolved", "DocComment", "welcome-c1", openComment, { by: "alice" }],
-  ["toggleCommentResolved", "DocComment", "welcome-c1", { ...openComment, resolved: true, resolvedBy: "alice" }, { by: "bob" }],
-  ["toggleCommentResolved", "DocComment", "welcome-c2", { pageId: "welcome", body: "No resolved field" }, { by: "alice" }],
-  ["toggleCommentResolved", "DocComment", "welcome-c3", { ...openComment, resolved: null }, { by: "bob" }],
-  ["toggleCommentResolved", "DocComment", "missing-c", null, { by: "alice" }],
+  ["toggleCommentResolved", "DocComment", stableId("welcome", "c1"), openComment, { by: "alice" }],
+  ["toggleCommentResolved", "DocComment", stableId("welcome", "c1"), { ...openComment, resolved: true, resolvedBy: "alice" }, { by: "bob" }],
+  ["toggleCommentResolved", "DocComment", stableId("welcome", "c2"), { pageId: stableId("welcome"), body: "No resolved field" }, { by: "alice" }],
+  ["toggleCommentResolved", "DocComment", stableId("welcome", "c3"), { ...openComment, resolved: null }, { by: "bob" }],
+  ["toggleCommentResolved", "DocComment", stableId("missing-c"), null, { by: "alice" }],
 ];
 
 /** The row a command reads, as the engine hands it to `apply`. */

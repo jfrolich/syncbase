@@ -18,6 +18,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { rid } from "./rid.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const WASM_BG_PATH = resolve(REPO_ROOT, "packages/wasm/pkg/syncbase_wasm_bg.wasm");
@@ -32,6 +33,7 @@ import {
   decodeRows,
   field,
   model,
+  stableId,
 } from "${resolve(REPO_ROOT, "packages/client/src/index.ts")}";
 import { opToRustJson } from "${resolve(REPO_ROOT, "packages/client/src/engine-binding.ts")}";
 
@@ -105,6 +107,7 @@ self.onmessage = async (ev) => {
         },
       });
       const opened = await host.init(SCHEMA_JSON, dbName);
+      host.setSyncGroups([]);
       const rows = decodeRows(host.engine.exportConfirmedRows(false)).map((r) => ({
         id: r.key.id,
         title: r.row.fields.title?.value,
@@ -140,7 +143,7 @@ self.onmessage = async (ev) => {
     if (cmd === "burst-no-await") {
       // Fire rapid writes so the parent can call worker.terminate() mid-flush!
       for (let i = 0; i < 15; i++) {
-        void host.applyServerBatch(makeBatch(seq + i, "burst-" + i, "Burst " + i));
+        void host.applyServerBatch(makeBatch(seq + i, stableId("burst", String(i)), "Burst " + i));
       }
       self.postMessage({ id, ok: true });
       return;
@@ -190,8 +193,8 @@ function spawnWorker() {
 window.__runPhase1 = async function(dbName) {
   const w1 = spawnWorker();
   const init1 = await w1.call({ cmd: "init", dbName });
-  await w1.call({ cmd: "commit", seq: 1, rowId: "t-1", title: "Durable before kill" });
-  await w1.call({ cmd: "pending", pendingId: "offline-p1", rowId: "t-off", title: "Offline draft" });
+  await w1.call({ cmd: "commit", seq: 1, rowId: "${rid("t-1")}", title: "Durable before kill" });
+  await w1.call({ cmd: "pending", pendingId: "offline-p1", rowId: "${rid("t-off")}", title: "Offline draft" });
 
   // Spawn Worker 2 on the SAME DB while Worker 1 holds the exclusive Web Lock!
   // Worker 1 receives onDatabaseTakeover and stalls -> Worker 2 waits on the Web Lock.
@@ -213,7 +216,7 @@ window.__runPhase1 = async function(dbName) {
   // Worker 2 must now automatically acquire the Web Lock and open OPFS cleanly!
   const init2 = await init2Promise;
   const nextSeq = Math.max(init2.opened.headSeq, 1) + 1;
-  await w2.call({ cmd: "commit", seq: nextSeq, rowId: "t-after", title: "Committed after takeover" });
+  await w2.call({ cmd: "commit", seq: nextSeq, rowId: "${rid("t-after")}", title: "Committed after takeover" });
   w2.worker.terminate();
 
   return {
@@ -249,7 +252,7 @@ window.__runDowngradeCheck = async function(dbName) {
     workerUrl: "/worker-v2.js",
     stallOnTakeover: false,
   });
-  await newer.call({ cmd: "commit", seq: 1, rowId: "r-new", title: "Newer build row" });
+  await newer.call({ cmd: "commit", seq: 1, rowId: "${rid("r-new")}", title: "Newer build row" });
 
   // Stale build (buildTime=1000) asks for the lock -> MUST be denied with newer's address,
   // and its aborted Web Lock request must NOT steal OPFS later when newer terminates!
@@ -382,7 +385,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
         expect(phase1.init2Opfs).toBe(true);
         // Committed row & offline pending write survived hard worker.terminate() mid-flush!
         expect(phase1.init2HeadSeq).toBeGreaterThanOrEqual(1);
-        expect(phase1.init2Rows.some((r) => r.id === "t-1" && r.title === "Durable before kill")).toBe(
+        expect(phase1.init2Rows.some((r) => r.id === rid("t-1") && r.title === "Durable before kill")).toBe(
           true,
         );
         expect(phase1.init2Pending).toContain("offline-p1");
@@ -402,9 +405,9 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
 
         expect(phase2.opfs).toBe(true);
         expect(phase2.headSeq).toBeGreaterThanOrEqual(phase1.afterSeq);
-        expect(phase2.rows.some((r) => r.id === "t-1")).toBe(true);
+        expect(phase2.rows.some((r) => r.id === rid("t-1"))).toBe(true);
         expect(
-          phase2.rows.some((r) => r.id === "t-after" && r.title === "Committed after takeover"),
+          phase2.rows.some((r) => r.id === rid("t-after") && r.title === "Committed after takeover"),
         ).toBe(true);
         expect(phase2.pending).toContain("offline-p1");
 
@@ -426,7 +429,7 @@ describe("Real Chromium OPFS + Web Locks + Worker-kill chaos", () => {
         expect(dg.staleOpfs).toBe(false);
         expect(dg.staleRedirectedTo).toBe("/worker-v2.js");
         expect(dg.newestOpfs).toBe(true);
-        expect(dg.newestRows.some((r) => r.id === "r-new" && r.title === "Newer build row")).toBe(true);
+        expect(dg.newestRows.some((r) => r.id === rid("r-new") && r.title === "Newer build row")).toBe(true);
       } finally {
         try {
           await runAgentBrowser(session, ["close"]);

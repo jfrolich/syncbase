@@ -17,9 +17,9 @@
 //!   (`{ spec, syncGroups?, analyze? }`) are answered `result { id, result }`
 //!   (what the HTTP endpoint answers) or `error { id, error, status }`
 //!
-//! Server to client: `delta { batch }` for every commit group with events
-//! the connection sees (its sync groups, and its subscription hashes when it
-//! has any), `evict { keys, seq, headSeq }` for rows that left its groups,
+//! Server to client: `hello_ack { headSeq, syncGroups, capabilities }` after installing
+//! subscriptions, `delta { batch }` with visible events and `evictedKeys`
+//! together for each commit group that changes the connection's view,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
 //! closes), `upgrade_required` (then close 4426). A connection that falls
 //! behind the live stream gets an empty batch whose `prevSeq` is the head:
@@ -37,7 +37,7 @@ use hyper::header::HeaderValue;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
-use syncbase_core::{decode_wire, is_syncbase_binary, RowKey, WireValue};
+use syncbase_core::{decode_wire, is_syncbase_binary, WireValue};
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -49,7 +49,11 @@ use crate::auth::User;
 use crate::emit::{self, Emit};
 use crate::http::{self, respond};
 use crate::value::{self, Batch};
-use crate::workspace::{has, sees, Published, Workspace};
+use crate::workspace::{filter_prefix, has, Published, Workspace};
+
+/// Events in one live frame. A client applies a frame in one go, which blocks its queries: a
+/// commit group of 5,000 writes took it about 100 ms as one frame, and 500 take about 10.
+const MAX_FRAME_EVENTS: usize = 500;
 
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
@@ -383,6 +387,10 @@ fn on_message(
                 c.subscriptions = h.into_iter().collect();
             }
             if kind == "hello" {
+                match value::sync_groups(msg.get("syncGroups")) {
+                    Ok(asked) => c.user.sync_groups = http::narrow(&c.user.sync_groups, asked),
+                    Err(_) => return Step::Close(Vec::new(), 1008, "invalid sync group name"),
+                }
                 if let Some(seq) = msg.get("lastSeq").and_then(WireValue::as_f64) {
                     c.last_sent = seq.max(0.0) as u64;
                 }
@@ -400,6 +408,26 @@ fn on_message(
                         "upgrade_required",
                     );
                 }
+                let head = ws.durable_head();
+                c.last_sent = c.last_sent.max(head);
+                let mut fields = vec![
+                    ("headSeq".into(), WireValue::number(head as f64)),
+                    // Which of the groups it asked for the user has: a client drops the rows of the others.
+                    (
+                        "syncGroups".into(),
+                        WireValue::Array(c.user.sync_groups.iter().cloned().map(WireValue::String).collect()),
+                    ),
+                    (
+                        "capabilities".into(),
+                        WireValue::Array(vec![WireValue::String(
+                            "unsupported_command_host".into(),
+                        )]),
+                    ),
+                ];
+                if let Some(id) = msg.get("ackId") {
+                    fields.push(("ackId".into(), id.clone()));
+                }
+                return sent(message(binary, "hello_ack", fields));
             }
             Step::Send(ack(c))
         }
@@ -462,6 +490,7 @@ fn on_message(
             };
             let ws = ws.clone();
             let out = out.clone();
+            let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
             tokio::spawn(async move {
                 let result = ws.commit(req).await;
                 let frames = match (result, id) {
@@ -489,11 +518,20 @@ fn on_message(
                                 },
                             ));
                         }
-                        if !o.acked_client_event_ids.is_empty() {
+                        // A commit the sender's own filter hides from it has no event to
+                        // confirm it.
+                        let mut acked = o.acked_client_event_ids;
+                        for r in &o.events {
+                            let seen = filter_prefix(std::slice::from_ref(r), r.event.seq, &sender_groups, &subscriptions, 0);
+                            if seen.events.is_empty() {
+                                acked.extend(r.event.client_event_id.clone());
+                            }
+                        }
+                        if !acked.is_empty() {
                             f.push(batch_frame(
                                 binary,
                                 &Batch {
-                                    acked: &o.acked_client_event_ids,
+                                    acked: &acked,
                                     ..Batch::new(&[], 0)
                                 },
                             ));
@@ -511,7 +549,14 @@ fn on_message(
         "delta" => {
             let num = |k: &str| msg.get(k).and_then(WireValue::as_f64);
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
-            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups);
+            let result = http::delta_for(
+                ws,
+                after,
+                num("limit").unwrap_or(0.0),
+                groups,
+                &c.subscriptions,
+                u64::MAX,
+            );
             sent(match (result, id) {
                 (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
                 (Ok(d), None) => frame(binary, |e| {
@@ -551,60 +596,24 @@ impl Conn {
                 },
             )];
         }
-        let groups = &self.user.sync_groups;
-        let matching: Vec<_> = p
-            .records
-            .iter()
-            .filter(|r| {
-                sees(groups, r.visible_groups())
-                    && (self.subscriptions.is_empty()
-                        || r.sub_hashes.is_empty()
-                        || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h)))
-            })
-            .cloned()
-            .collect();
-        let mut out = Vec::new();
-        if !matching.is_empty() {
+        let mut frames = Vec::new();
+        for records in p.records.chunks(MAX_FRAME_EVENTS) {
+            let head = records.last().map_or(p.head_seq, |r| r.event.seq);
+            let delta = filter_prefix(records, head, &self.user.sync_groups, &self.subscriptions, 0);
+            if delta.events.is_empty() && delta.evicted.is_empty() {
+                continue;
+            }
             let prev = self.last_sent;
-            self.last_sent = prev.max(p.head_seq);
-            out.push(batch_frame(
+            self.last_sent = prev.max(head);
+            frames.push(batch_frame(
                 self.binary,
                 &Batch {
                     prev_seq: Some(prev),
-                    ..Batch::new(&matching, p.head_seq)
+                    evicted: &delta.evicted,
+                    ..Batch::new(&delta.events, head)
                 },
             ));
         }
-        // Rows that moved out of this connection's groups.
-        let mut evicted: Vec<RowKey> = Vec::new();
-        let mut seq = 0;
-        for r in &p.records {
-            let had = r.groups.removed.iter().any(|g| has(groups, g));
-            if had && !sees(groups, &r.groups.after) {
-                evicted.push(r.event.op.row_key());
-                seq = seq.max(r.event.seq);
-            }
-        }
-        if !evicted.is_empty() {
-            let keys = evicted
-                .into_iter()
-                .map(|k| {
-                    WireValue::Object(vec![
-                        ("model".into(), WireValue::String(k.model)),
-                        ("id".into(), WireValue::String(k.id)),
-                    ])
-                })
-                .collect();
-            out.push(message(
-                self.binary,
-                "evict",
-                vec![
-                    ("keys".into(), WireValue::Array(keys)),
-                    ("seq".into(), WireValue::number(seq as f64)),
-                    ("headSeq".into(), WireValue::number(p.head_seq as f64)),
-                ],
-            ));
-        }
-        out
+        frames
     }
 }

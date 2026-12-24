@@ -66,35 +66,40 @@ final class DocsCommandsTests: XCTestCase {
             carol.disconnect()
         }
 
+        // The seed's `stableId` of "handbook", "strategy-2027" and "first-week".
+        let handbook = "8d7bed45-0bce-547a-b27d-61c1de9cab9a"
+        let strategy = "6b7d9085-82d1-508a-8676-f86db34efb1c"
+        let firstWeek = "6b9bb896-cfdc-505c-86fd-f784d9d6b211"
+
         // Sync-group isolation: Alice sees all 3 spaces, Carol only sees Company Handbook.
         let aliceSpaces = try alice.rows(SyncbaseQuery("Space").orderBy("sortKey"))
         let carolSpaces = try carol.rows(SyncbaseQuery("Space").orderBy("sortKey"))
-        XCTAssertEqual(aliceSpaces.map(\.id), ["handbook", "eng", "exec"])
-        XCTAssertEqual(carolSpaces.map(\.id), ["handbook"])
-        XCTAssertNil(carol.row("DocPage", "strategy-2027"))
-        XCTAssertNotNil(alice.row("DocPage", "strategy-2027"))
+        XCTAssertEqual(aliceSpaces.map(\.id), [handbook, "f7b56b88-7384-5a48-b1f6-5f9ed781979d", "63995eb6-9f52-53f0-94f5-b54f353bda03"])
+        XCTAssertEqual(carolSpaces.map(\.id), [handbook])
+        XCTAssertNil(carol.row("DocPage", strategy))
+        XCTAssertNotNil(alice.row("DocPage", strategy))
 
         // Read & edit rich-text Y.XmlFragment body on `first-week`.
-        let initialRow = try XCTUnwrap(alice.row("DocPage", "first-week"))
+        let initialRow = try XCTUnwrap(alice.row("DocPage", firstWeek))
         let bodyDoc = try YrsXmlFragmentDocument(fieldName: "body", initialUpdates: initialRow.crdtUpdates["body"] ?? [])
         XCTAssertTrue(bodyDoc.plainText.contains("Day one"))
         let update = try bodyDoc.insertNodes([.paragraph([YrsXmlDelta(insert: "Synced from macOS Swift test.")])], at: UInt32(bodyDoc.nodes.count))
         _ = try alice.write([
-            "op": "crdtUpdate", "model": "DocPage", "id": "first-week", "field": "body",
+            "op": "crdtUpdate", "model": "DocPage", "id": firstWeek, "field": "body",
             "update": ["$bytes": [UInt8](update)], "syncGroups": ["space:handbook"],
         ])
 
         // Publish `first-week` via native command.
-        _ = try alice.runCommand("publishPage", model: "DocPage", id: "first-week", payload: ["by": "alice", "at": 1_765_000_000_000.0])
-        XCTAssertEqual(alice.row("DocPage", "first-week")?["status"]?.stringValue, "published")
-        XCTAssertEqual(alice.row("DocPage", "first-week")?["revision"]?.intValue, 1)
+        _ = try alice.runCommand("publishPage", model: "DocPage", id: firstWeek, payload: ["by": "alice", "at": 1_765_000_000_000.0])
+        XCTAssertEqual(alice.row("DocPage", firstWeek)?["status"]?.stringValue, "published")
+        XCTAssertEqual(alice.row("DocPage", firstWeek)?["revision"]?.intValue, 1)
 
         // Wait for Carol to receive both the Yjs rich-text update and published status.
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline {
             if alice.pendingCount == 0,
-               carol.row("DocPage", "first-week")?["status"]?.stringValue == "published",
-               let updates = carol.row("DocPage", "first-week")?.crdtUpdates["body"],
+               carol.row("DocPage", firstWeek)?["status"]?.stringValue == "published",
+               let updates = carol.row("DocPage", firstWeek)?.crdtUpdates["body"],
                let carolDoc = try? YrsXmlFragmentDocument(fieldName: "body", initialUpdates: updates),
                carolDoc.plainText.contains("Synced from macOS Swift test.")
             {
@@ -103,7 +108,7 @@ final class DocsCommandsTests: XCTestCase {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
 
-        let carolRow = try XCTUnwrap(carol.row("DocPage", "first-week"))
+        let carolRow = try XCTUnwrap(carol.row("DocPage", firstWeek))
         XCTAssertEqual(carolRow["status"]?.stringValue, "published")
         XCTAssertEqual(carolRow["revision"]?.intValue, 1)
         let carolDoc = try YrsXmlFragmentDocument(fieldName: "body", initialUpdates: carolRow.crdtUpdates["body"] ?? [])

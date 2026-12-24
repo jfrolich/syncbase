@@ -561,24 +561,28 @@ export class HostCache implements RowSource {
 
   private readonly _streamOverlay = new Map<string, Map<string, StreamRelayFrame>>();
 
+  private streamOpen(frame: StreamRelayFrame) {
+    const row = this.client.row(frame.model, frame.id, "__confirmed") ?? this.client.row(frame.model, frame.id);
+    return row && !isRowDeleted(row) && row.updatedSeq === frame.baseSeq;
+  }
+
   streamRelay(frame: StreamRelayFrame) {
+    if (!this.streamOpen(frame)) return;
     const key = viewKey(undefined, frame.model, frame.id);
     let fields = this._streamOverlay.get(key);
     if (!fields) this._streamOverlay.set(key, fields = new Map());
-    let changed = false;
-    for (const name of Object.keys(frame.fields)) {
-      if ((fields.get(name)?.relaySeq ?? -1) >= frame.relaySeq) continue;
-      fields.set(name, frame);
-      changed = true;
-    }
-    if (changed) this.rehydrate(undefined, frame.model, frame.id, true);
+    const prior = fields.get(frame.field);
+    if (prior?.scopeKey === frame.scopeKey && prior.baseSeq === frame.baseSeq &&
+        (prior.attempt > frame.attempt || (prior.attempt === frame.attempt && prior.streamSeq >= frame.streamSeq))) return;
+    fields.set(frame.field, frame);
+    this.rehydrate(undefined, frame.model, frame.id, true);
   }
 
   clearStream(scopeKey: string, rows?: RowKey[], seq = Infinity) {
     for (const [key, fields] of this._streamOverlay) {
       let changed: RowKey | undefined;
       for (const [name, f] of fields) {
-        if (scopeKey !== f.scopeKey || seq <= f.baseSeq || (rows && !rows.some(r => r.model === f.model && r.id === f.id))) continue;
+        if (scopeKey !== f.scopeKey || (rows && (seq <= f.baseSeq || !rows.some(r => r.model === f.model && r.id === f.id)))) continue;
         fields.delete(name);
         changed = f;
       }
@@ -596,7 +600,7 @@ export class HostCache implements RowSource {
       base = { ...base, fields: { ...base.fields } };
       for (const [name, f] of stream) {
         const local = [...this._sent.values()].some(({ op, overlay }) => !overlay && op.model === model && op.id === id && "fields" in op && Object.hasOwn(op.fields, name));
-        if (!local) base.fields[name] = { kind: "scalar", value: f.fields[name]!, seq: f.baseSeq };
+        if (!local && this.streamOpen(f)) base.fields[name] = { kind: "scalar", value: f.value, seq: base.updatedSeq };
       }
     }
     const ps = this._patchByKey.get(key);
@@ -940,19 +944,32 @@ export class HostCache implements RowSource {
     let budget = this._lru.size;
     for (const [vk, r] of this._lru) {
       if (this._pins.size + this._lru.size <= this.maxRows || budget-- <= 0) break;
-      const pool = this.pool(r.view, r.model);
-      const m = pool.get(r.id);
-      if (this._patchByKey.has(vk) || m?._isObserved()) {
-        // Still on screen: kept, and looked at again last.
-        this.lruTouch(vk, r);
-        continue;
-      }
-      this._lru.delete(vk);
-      if (m) this.release(m);
-      pool.delete(r.id);
-      this.client.forget(r.model, r.id, r.view);
-      this.queueRelease(r.view, { model: r.model, id: r.id });
+      // Still on screen: kept, and looked at again last.
+      if (!this.releaseRow(vk, r)) this.lruTouch(vk, r);
     }
+  }
+
+  /** Let go of the rows of `ids` no query, view or write in flight uses; returns how many went. */
+  releaseUnused(model: string, ids: readonly string[]): number {
+    let n = 0;
+    for (const id of ids) {
+      const vk = viewKey(undefined, model, id);
+      const r = this._lru.get(vk);
+      if (r && this.releaseRow(vk, r)) n++;
+    }
+    return n;
+  }
+
+  private releaseRow(vk: string, r: { view?: string; model: string; id: string }): boolean {
+    const pool = this.pool(r.view, r.model);
+    const m = pool.get(r.id);
+    if (this._patchByKey.has(vk) || m?._isObserved()) return false;
+    this._lru.delete(vk);
+    if (m) this.release(m);
+    pool.delete(r.id);
+    this.client.forget(r.model, r.id, r.view);
+    this.queueRelease(r.view, { model: r.model, id: r.id });
+    return true;
   }
 
   private queueRelease(view: string | undefined, key: RowKey): void {

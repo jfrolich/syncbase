@@ -28,10 +28,12 @@ import {
   walBundleKey,
   workspaceStoragePrefix,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function bunSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
   return {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
       if (/^\s*SELECT/i.test(query)) {
@@ -172,7 +174,7 @@ describe("DoSqliteWalStore", () => {
   const ev = (seq: number, extra: Partial<CommittedEvent> = {}): CommittedEvent => ({
     seq,
     clientEventId: `c-${seq}`,
-    op: { op: "patch", model: "Issue", id: `i${seq}`, fields: { title: `t${seq}` } },
+    op: { op: "patch", model: "Issue", id: rid(`i${seq}`), fields: { title: `t${seq}` } },
     ...extra,
   });
   const batch = (batchNum: number, events: CommittedEvent[]): WalBatch => ({
@@ -190,13 +192,13 @@ describe("DoSqliteWalStore", () => {
     expect(await wal.recover(0, 0, 0)).toEqual([]);
 
     const crdt = ev(3, {
-      op: { op: "crdtUpdate", model: "Issue", id: "i3", field: "notes", update: new Uint8Array([1, 2, 255]) },
+      op: { op: "crdtUpdate", model: "Issue", id: rid("i3"), field: "notes", update: new Uint8Array([1, 2, 255]) },
       syncGroups: ["team:a"],
-      removedSyncGroups: ["team:b"],
+      routes: [{ model: "Issue", id: rid("i3"), before: { groups: ["team:b"], hashes: [11] }, after: { groups: ["team:a"], hashes: [22] } }],
     });
     // More rows than one multi-row INSERT may bind (33 WAL rows, 50 dedup rows).
-    const many = Array.from({ length: 120 }, (_, i) => ev(4 + i, { coalescedClientEventIds: [`c-${4 + i}`, `co-${4 + i}`] }));
-    const restricted = ev(2, { syncGroups: ["team:a"], removedSyncGroups: [] });
+    const many = Array.from({ length: 120 }, (_, i) => ev(4 + i));
+    const restricted = ev(2, { syncGroups: ["team:a"], routes: [{ model: "Issue", id: rid("i2"), before: { groups: [], hashes: [] }, after: { groups: ["team:a"], hashes: [] } }] });
     expect(await wal.append(0, 1, batch(1, [ev(1), restricted, crdt]))).toBe("ok");
     expect(await wal.append(0, 2, batch(2, many))).toBe("ok");
 
@@ -208,8 +210,8 @@ describe("DoSqliteWalStore", () => {
     // Binary payloads, sync groups and the partition survive the round trip.
     expect(recovered[0]!.events[1]).toEqual({ ...restricted, partitionId: "p1" });
     expect(recovered[0]!.events[2]).toEqual({ ...crdt, partitionId: "p1" });
-    expect(wal.readDedup()).toHaveLength(3 + 240);
-    expect(wal.readDedup().find((d) => d.clientEventId === "co-50")?.seq).toBe(50);
+    expect(wal.readDedup()).toHaveLength(123);
+    expect(wal.readDedup().find((d) => d.clientEventId === "c-50")?.seq).toBe(50);
 
     // Only what the manifest does not cover yet.
     expect((await wal.recover(0, 0, 100))[0]!.firstSeq).toBe(101);
@@ -218,7 +220,7 @@ describe("DoSqliteWalStore", () => {
     await wal.trim(100);
     expect(wal.readEvents().map((e) => e.seq)).toEqual(Array.from({ length: 23 }, (_, i) => 101 + i));
     // Plain trim keeps dedup rows; consolidation with __sb_dedup rows drops them too.
-    expect(wal.readDedup()).toHaveLength(243);
+    expect(wal.readDedup()).toHaveLength(123);
     wal.deleteUpTo(123, { trimDedup: true });
     expect(wal.readEvents()).toEqual([]);
     expect(wal.readDedup()).toEqual([]);
@@ -247,14 +249,14 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
         headSeq: () => headSeq,
         getRow: (model, id) => engine.get(model, id),
         getRawRow: (model, id) => engine.getRawConfirmed(model, id),
-        hasClientEventIds: (ids) => ids.every((id) => dedup.has(id)),
+        hasClientEventId: (id) => dedup.has(id),
         applyEvent: async (e) => {
           await engine.applyServerBatch({ events: [e], rejected: [], headSeq: e.seq });
         },
-        recordCommitted: (e, ids) => {
+        recordCommitted: (e) => {
           headSeq = e.seq;
           log.push(e);
-          for (const id of ids) dedup.add(id);
+          dedup.add(e.clientEventId!);
         },
       },
     };
@@ -263,9 +265,9 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
       userId: "ann",
       syncGroups: ["team:a"],
       mutations: [
-        { localSeq: 1, clientEventId: "c1", op: { op: "put" as const, model: "Issue", id: "i1", fields: { title: "one", teamId: "a" }, syncGroups: ["team:a"] } },
-        { localSeq: 2, clientEventId: "c2", op: { op: "put" as const, model: "Issue", id: "i2", fields: { title: "nope", teamId: "b" }, syncGroups: ["team:b"] } },
-        { localSeq: 3, clientEventId: "c3", op: { op: "patch" as const, model: "Issue", id: "i1", fields: { teamId: "c" }, syncGroups: ["team:a", "team:c"] } },
+        { localSeq: 1, clientEventId: "c1", op: { op: "put" as const, model: "Issue", id: rid("i1"), fields: { title: "one", teamId: "a" }, syncGroups: ["team:a"] } },
+        { localSeq: 2, clientEventId: "c2", op: { op: "put" as const, model: "Issue", id: rid("i2"), fields: { title: "nope", teamId: "b" }, syncGroups: ["team:b"] } },
+        { localSeq: 3, clientEventId: "c3", op: { op: "patch" as const, model: "Issue", id: rid("i1"), fields: { teamId: "c" }, syncGroups: ["team:a", "team:c"] } },
       ],
     };
     const plan = await planCommit(ctx, [entry]);
@@ -273,20 +275,19 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
     expect(plan.rejected.map((r) => r.clientEventId)).toEqual(["c2", "c3"]);
     expect(plan.events[0]!.syncGroups).toEqual(["team:a"]);
     // The model's hash, the row id's, and the indexed teamId's.
-    expect(plan.subHashesBySeq[1]).toHaveLength(3);
+    expect(plan.events[0]!.routes![0]!.after.hashes).toHaveLength(3);
     expect(log).toEqual(plan.events);
 
-    // A user in both groups moves the row: the plan carries the eviction for fan-out.
+    // A user in both groups moves the row: its event carries both groups for fan-out.
     const move = await planCommit(ctx, [
       {
         userId: "root",
         syncGroups: ["team:a", "team:c"],
-        mutations: [{ localSeq: 1, clientEventId: "c4", op: { op: "patch", model: "Issue", id: "i1", fields: { teamId: "c" }, syncGroups: ["team:c"] } }],
+        mutations: [{ localSeq: 1, clientEventId: "c4", op: { op: "patch", model: "Issue", id: rid("i1"), fields: { teamId: "c" }, syncGroups: ["team:c"] } }],
       },
     ]);
-    expect(move.events[0]!.removedSyncGroups).toEqual(["team:a"]);
-    expect(move.evictionsBySeq[2]).toEqual([
-      { key: { model: "Issue", id: "i1" }, removedFromGroups: ["team:a"], keptGroups: ["team:c"] },
+    expect(move.events[0]!.routes).toMatchObject([
+      { model: "Issue", id: rid("i1"), before: { groups: ["team:a"] }, after: { groups: ["team:c"] } },
     ]);
 
     // A retry is acknowledged and changes nothing.
@@ -318,7 +319,7 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
           headSeq: () => headSeq,
           getRow: (model, id) => engine.get(model, id),
           getRawRow: (model, id) => engine.getRawConfirmed(model, id),
-          hasClientEventIds: (ids) => ids.every((id) => dedup.has(id)),
+          hasClientEventId: (id) => dedup.has(id),
           applyEvent: async (e) => {
             applied.push([e.seq]);
             await engine.applyServerBatch({ events: [e], rejected: [], headSeq: e.seq });
@@ -331,9 +332,9 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
                 },
               }
             : {}),
-          recordCommitted: (e, ids) => {
+          recordCommitted: (e) => {
             headSeq = e.seq;
-            for (const id of ids) dedup.add(id);
+            dedup.add(e.clientEventId!);
           },
         },
       };
@@ -348,18 +349,18 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
             userId: "ann",
             syncGroups: ["team:a", "team:b"],
             mutations: [
-              put("p1", "i1", "a"),
-              put("p2", "i2", "a"),
-              put("p3", "i3", "b"),
+              put("p1", rid("i1"), "a"),
+              put("p2", rid("i2"), "a"),
+              put("p3", rid("i3"), "b"),
               // The same row again: what is planned is applied first, and this reads it.
-              { localSeq: 0, clientEventId: "p4", op: { op: "patch", model: "Issue", id: "i1", fields: { teamId: "b" }, syncGroups: ["team:b"] } },
-              put("p5", "i4", "c"), // rejected: not the user's group
-              put("p4", "i5", "a"), // a retry of an id planned in this batch: acknowledged
-              { localSeq: 0, clientEventId: "p6", op: { op: "delete", model: "Issue", id: "i2" } },
-              put("p7", "i6", "b"),
+              { localSeq: 0, clientEventId: "p4", op: { op: "patch", model: "Issue", id: rid("i1"), fields: { teamId: "b" }, syncGroups: ["team:b"] } },
+              put("p5", rid("i4"), "c"), // rejected: not the user's group
+              put("p4", rid("i5"), "a"), // a retry of an id planned in this batch: acknowledged
+              { localSeq: 0, clientEventId: "p6", op: { op: "delete", model: "Issue", id: rid("i2") } },
+              put("p7", rid("i6"), "b"),
             ],
           },
-          { userId: "bob", syncGroups: ["team:b"], mutations: [{ localSeq: 0, clientEventId: "p8", op: { op: "patch", model: "Issue", id: "i3", fields: { title: "bob" } } }] },
+          { userId: "bob", syncGroups: ["team:b"], mutations: [{ localSeq: 0, clientEventId: "p8", op: { op: "patch", model: "Issue", id: rid("i3"), fields: { title: "bob" } } }] },
         ]),
         // The last run of a plan is applied before it returns: a patch of the row it deleted is rejected.
         await planCommit(ctx, [
@@ -367,13 +368,13 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
             userId: "ann",
             syncGroups: ["team:a", "team:b"],
             mutations: [
-              { localSeq: 0, clientEventId: "q1", op: { op: "patch", model: "Issue", id: "i2", fields: { title: "ghost" } } },
-              put("q2", "i7", "a"),
+              { localSeq: 0, clientEventId: "q1", op: { op: "patch", model: "Issue", id: rid("i2"), fields: { title: "ghost" } } },
+              put("q2", rid("i7"), "a"),
             ],
           },
         ]),
       ];
-      const rows = ["i1", "i2", "i3", "i5", "i6", "i7"].map((id) => engine.getRawConfirmed("Issue", id));
+      const rows = [rid("i1"), rid("i2"), rid("i3"), rid("i5"), rid("i6"), rid("i7")].map((id) => engine.getRawConfirmed("Issue", id));
       return { plans, rows, applied, headSeq };
     };
     const one = await run(false);

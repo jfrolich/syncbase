@@ -1,6 +1,6 @@
 import { segmentFooterLoc } from "../src/row-source.ts";
 import { mergeRowStates } from "../src/row-merge.ts";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
 import {
   MigrationRegistry,
   type RowKey,
@@ -56,6 +56,7 @@ import {
   emptyManifestIndex,
 } from "../src/index.ts";
 import { bunSqlite, del, entry, pad, patch, put, schema, sortRows, uniqueTag } from "./phase3-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
 const PREFIX = "workspaces/ws";
@@ -134,7 +135,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     for (let round = 0; round < rounds; round++) {
       const ops = Array.from({ length: 20 }, (_, i) => {
         // Spread writes over the key space, and rewrite older rows too.
-        const id = `i-${pad((n * 37) % 250)}`;
+        const id = rid(`i-${pad((n * 37) % 250)}`);
         n++;
         const title = `round ${round} item ${i} ${"lorem ipsum ".repeat(4)}`;
         expected.set(id, title);
@@ -187,7 +188,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const options = { maxSegmentBytes: 2 * 1024, l0FanIn: 2, levelSizeMultiplier: 64 };
     // L1: many small segments across a..z.
     await seq.commitBatch(
-      entry(uniqueTag("b"), Array.from({ length: 130 }, (_, i) => put(`${String.fromCharCode(97 + (i % 26))}-${pad(i)}`, { title: `base ${i} ${"x".repeat(60)}`, votes: i }, ["team:a"]))),
+      entry(uniqueTag("b"), Array.from({ length: 130 }, (_, i) => put(rid(`${String.fromCharCode(97 + (i % 26))}-${pad(i)}`), { title: `base ${i} ${"x".repeat(60)}`, votes: i }, ["team:a"]))),
     );
     await seq.flushL0ToR2();
     const first = await seq.compactLeveled({ ...options, force: true });
@@ -199,10 +200,10 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
 
     // Two consolidations that touch only keys starting with "m".
     for (let round = 0; round < 2; round++) {
-      await seq.commitBatch(entry(uniqueTag("b"), [put(`m-new-${round}`, { title: `new ${round}`, votes: 1 }, ["team:a"]), patch("m-0012", { title: `patched ${round}` })]));
+      await seq.commitBatch(entry(uniqueTag("b"), [put(rid(`m-new-${round}`), { title: `new ${round}`, votes: 1 }, ["team:a"]), patch(rid("m-0012"), { title: `patched ${round}` })]));
       await seq.flushL0ToR2();
     }
-    const touchedRange = { min: { model: "Issue", id: "m-0012" }, max: { model: "Issue", id: "m-new-1" } };
+    const touchedRange = { min: { model: "Issue", id: rid("m-0012") }, max: { model: "Issue", id: rid("m-new-1") } };
     const overlapping = l1Before.filter(
       (s) => cmpRowKeys(s.minKey!, touchedRange.max) <= 0 && cmpRowKeys(touchedRange.min, s.maxKey!) <= 0,
     );
@@ -229,8 +230,8 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     await seq.refreshManifest();
     const titles = new Map(await bootstrapTitles(store));
     expect(titles.size).toBe(132);
-    expect(titles.get("m-0012")).toBe("patched 1");
-    expect(titles.get("m-new-0")).toBe("new 0");
+    expect(titles.get(rid("m-0012"))).toBe("patched 1");
+    expect(titles.get(rid("m-new-0"))).toBe("new 0");
     // Nothing due now.
     expect(await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, options })).toBeNull();
   });
@@ -240,14 +241,14 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const seq = v2Sequencer(store, bunSqlite());
     await seq.commitBatch(
       entry(uniqueTag("t"), [
-        put("doomed", { title: "old copy that must never come back", votes: 1 }, ["team:a"]),
-        put("keeper", { title: "stays", votes: 2 }, ["team:a"]),
-        put("zebra", { title: "far away", votes: 3 }, ["team:a"]),
+        put(rid("doomed"), { title: "old copy that must never come back", votes: 1 }, ["team:a"]),
+        put(rid("keeper"), { title: "stays", votes: 2 }, ["team:a"]),
+        put(rid("zebra"), { title: "far away", votes: 3 }, ["team:a"]),
       ]),
     );
     await seq.flushL0ToR2();
-    await seq.commitBatch(entry(uniqueTag("t"), [del("doomed"), put("lonely", { title: "deleted with nothing below", votes: 1 }, ["team:a"])]));
-    await seq.commitBatch(entry(uniqueTag("t"), [del("lonely")]));
+    await seq.commitBatch(entry(uniqueTag("t"), [del(rid("doomed")), put(rid("lonely"), { title: "deleted with nothing below", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("t"), [del(rid("lonely"))]));
     await seq.flushL0ToR2();
     const [oldSeg, tombSeg] = seq.manifestV2!.l0;
     const headSeq = seq.manifest.headSeq;
@@ -255,8 +256,8 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     // Arrange the levels by hand: the old copy sits two levels down (L2), the
     // tombstone is still in l0, and "lonely" was only ever written in l0 (its key
     // sorts after seg-l2-old's range and before seg-l2-zebra's).
-    const oldRows = (await segmentRows(store, oldSeg!)).filter((r) => r.key.id !== "zebra");
-    const zebraRows = (await segmentRows(store, oldSeg!)).filter((r) => r.key.id === "zebra");
+    const oldRows = (await segmentRows(store, oldSeg!)).filter((r) => r.key.id !== rid("zebra"));
+    const zebraRows = (await segmentRows(store, oldSeg!)).filter((r) => r.key.id === rid("zebra"));
     const putSeg = async (id: string, level: number, rows: typeof oldRows): Promise<SegmentMeta> => {
       const bytes = codec.buildSegment(schema, rows, id, level, 1);
       await store.put(segmentObjectKey(PREFIX, id), bytes);
@@ -269,7 +270,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const levelsKey = await writeLevelsManifest(store, PREFIX, [l2a, l2z]);
     await manifests.swap(cur.etag, { ...cur.manifest, l0: [tombSeg!], levels: levelsKey });
     await store.delete(segmentObjectKey(PREFIX, oldSeg!.id));
-    expect(new Map(await bootstrapTitles(store)).has("doomed")).toBe(false);
+    expect(new Map(await bootstrapTitles(store)).has(rid("doomed"))).toBe(false);
 
     // l0 -> L1 with the watermark past both deletes. A deeper level (L2) covers
     // "doomed", so its tombstone must stay: dropping it would resurrect the L2
@@ -286,10 +287,10 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(toL1.targetLevel).toBe(1);
     expect(toL1.prunedTombstones).toBe(1);
     const l1Rows = (await Promise.all(toL1.outputs.map((s) => segmentRows(store, s)))).flat();
-    expect(l1Rows.filter((r) => isRowDeleted(r.row)).map((r) => r.key.id).sort()).toEqual(["doomed"]);
-    expect(l1Rows.filter((r) => !isSystemModel(r.key.model)).map((r) => r.key.id)).toEqual(["doomed"]);
+    expect(l1Rows.filter((r) => isRowDeleted(r.row)).map((r) => r.key.id).sort()).toEqual([rid("doomed")]);
+    expect(l1Rows.filter((r) => !isSystemModel(r.key.model)).map((r) => r.key.id)).toEqual([rid("doomed")]);
     expect(toL1.manifest.tombstoneWatermark).toBe(headSeq);
-    expect(new Map(await bootstrapTitles(store)).has("doomed")).toBe(false);
+    expect(new Map(await bootstrapTitles(store)).has(rid("doomed"))).toBe(false);
     expect((await resolved(store)).segments.byLevel.get(2)!.map((s) => s.id)).toEqual(["seg-l2-old", "seg-l2-zebra"]);
 
     // L1 is over its (tiny) byte target: its segment moves into L2, the bottom
@@ -313,19 +314,19 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const allRows = (await Promise.all(final.segments.all.map((s) => segmentRows(store, s))))
       .flat()
       .filter((r) => !isSystemModel(r.key.model));
-    expect(allRows.map((r) => r.key.id).sort()).toEqual(["keeper", "zebra"]);
+    expect(allRows.map((r) => r.key.id).sort()).toEqual([rid("keeper"), rid("zebra")]);
     expect(allRows.some((r) => isRowDeleted(r.row))).toBe(false);
     expectLeveled(final.segments.byLevel, 64);
     expect(await bootstrapTitles(store)).toEqual([
-      ["keeper", "stays"],
-      ["zebra", "far away"],
+      [rid("keeper"), "stays"],
+      [rid("zebra"), "far away"],
     ]);
 
     // Below the watermark nothing is pruned even at the bottom.
     const store2 = new MemoryObjectStore();
     const seq2 = v2Sequencer(store2, bunSqlite());
-    await seq2.commitBatch(entry(uniqueTag("t"), [put("x", { title: "x", votes: 1 }, ["team:a"])]));
-    await seq2.commitBatch(entry(uniqueTag("t"), [del("x")]));
+    await seq2.commitBatch(entry(uniqueTag("t"), [put(rid("x"), { title: "x", votes: 1 }, ["team:a"])]));
+    await seq2.commitBatch(entry(uniqueTag("t"), [del(rid("x"))]));
     await seq2.flushL0ToR2();
     const kept = (await compactLeveledOnce({ store: store2, prefix: PREFIX, schema, codec, force: true }))!;
     expect(kept.prunedTombstones).toBe(0);
@@ -337,7 +338,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const sql = bunSqlite();
     const seq = v2Sequencer(store, sql);
     for (let round = 0; round < 3; round++) {
-      await seq.commitBatch(entry(uniqueTag("r"), Array.from({ length: 6 }, (_, i) => put(`i-${round}-${i}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))));
+      await seq.commitBatch(entry(uniqueTag("r"), Array.from({ length: 6 }, (_, i) => put(rid(`i-${round}-${i}`), { title: `r${round} ${i}`, votes: i }, ["team:a"]))));
       await seq.flushL0ToR2();
     }
     const l0Before = seq.manifestV2!.l0.map((s) => s.id);
@@ -353,7 +354,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
       beforeSwap: async (attempt) => {
         if (attempt !== 1) return;
         // The owner consolidates while the compactor is about to swap.
-        await seq.commitBatch(entry(uniqueTag("r"), [put("i-late", { title: "written during compaction", votes: 1 }, ["team:a"]), patch("i-0-0", { title: "patched during compaction" })]));
+        await seq.commitBatch(entry(uniqueTag("r"), [put(rid("i-late"), { title: "written during compaction", votes: 1 }, ["team:a"]), patch(rid("i-0-0"), { title: "patched during compaction" })]));
         lateSegment = (await seq.flushL0ToR2())!.id;
       },
     }))!;
@@ -367,15 +368,15 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(after.segments.byLevel.get(1)!.map((s) => s.id)).toEqual(result.outputs.map((s) => s.id));
     const titles = new Map(await bootstrapTitles(store));
     expect(titles.size).toBe(19);
-    expect(titles.get("i-late")).toBe("written during compaction");
-    expect(titles.get("i-0-0")).toBe("patched during compaction");
+    expect(titles.get(rid("i-late"))).toBe("written during compaction");
+    expect(titles.get(rid("i-0-0"))).toBe("patched during compaction");
 
     // The owner picks the new layout up at its next consolidation (its etag is stale).
-    await seq.commitBatch(entry(uniqueTag("r"), [patch("i-1-1", { title: "after compaction" })]));
+    await seq.commitBatch(entry(uniqueTag("r"), [patch(rid("i-1-1"), { title: "after compaction" })]));
     await seq.flushL0ToR2();
     expect(seq.manifestV2!.l0).toHaveLength(2);
     expect(seq.manifestV2!.levels).toBe(after.root.levels);
-    expect(new Map(await bootstrapTitles(store)).get("i-1-1")).toBe("after compaction");
+    expect(new Map(await bootstrapTitles(store)).get(rid("i-1-1"))).toBe("after compaction");
 
     // Two compactions racing for the same l0: the loser aborts and cleans up after itself.
     const keysBefore = () => store.keys().filter((k) => k.includes("/segments/") || k.includes("/manifests/")).length;
@@ -404,7 +405,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
     for (let round = 0; round < 3; round++) {
-      await seq.commitBatch(entry(uniqueTag("e"), Array.from({ length: 8 }, (_, i) => put(`i-${round}-${i}`, { title: `r${round} ${i}`, votes: i, teamId: "eng" }, ["team:a"]))));
+      await seq.commitBatch(entry(uniqueTag("e"), Array.from({ length: 8 }, (_, i) => put(rid(`i-${round}-${i}`), { title: `r${round} ${i}`, votes: i, teamId: "eng" }, ["team:a"]))));
       await seq.flushL0ToR2();
     }
     const staleManifest = await (await store.get(`${PREFIX}/manifest.json`))!.text();
@@ -457,7 +458,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const make = () => v2Sequencer(store, sql, { segmentCodec: wasmCodec });
     const writer = make();
     for (let round = 0; round < 4; round++) {
-      await writer.commitBatch(entry(uniqueTag("w"), Array.from({ length: 40 }, (_, i) => put(`i-${round}-${pad(i)}`, { title: `r${round} ${i}`, votes: i }, ["team:a"]))));
+      await writer.commitBatch(entry(uniqueTag("w"), Array.from({ length: 40 }, (_, i) => put(rid(`i-${round}-${pad(i)}`), { title: `r${round} ${i}`, votes: i }, ["team:a"]))));
       await writer.flushL0ToR2();
     }
     // A cold owner that knows the pre-compaction manifest.
@@ -475,10 +476,10 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expectLeveled(layout.segments.byLevel, options.maxSegmentBytes);
 
     // The owner's segments are gone: the point lookup 404s, reloads the manifest, and retries.
-    const res = await owner.commitBatch(entry(uniqueTag("w"), [patch("i-2-0007", { votes: 77 })]));
+    const res = await owner.commitBatch(entry(uniqueTag("w"), [patch(rid("i-2-0007"), { votes: 77 })]));
     expect(res.rejected).toEqual([]);
     expect(owner.manifest.segments.map((s) => s.id).sort()).toEqual(layout.segments.all.map((s) => s.id).sort());
-    const row = await owner.getAuthoritativeRow("Issue", "i-2-0007");
+    const row = await owner.getAuthoritativeRow("Issue", rid("i-2-0007"));
     expect(row!.fields.title).toMatchObject({ value: "r2 7" });
     expect(row!.fields.votes).toMatchObject({ value: 77 });
 
@@ -486,12 +487,12 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const source = owner.rowSource!;
     const levels = layout.segments.byLevel.size;
     const beforeLookups = source.stats.segmentLookups;
-    expect(await owner.getAuthoritativeRow("Issue", "i-0-0031")).not.toBeNull();
+    expect(await owner.getAuthoritativeRow("Issue", rid("i-0-0031"))).not.toBeNull();
     expect(source.stats.segmentLookups - beforeLookups).toBeLessThanOrEqual(layout.root.l0.length + levels);
     expect(source.stats.segmentLookups - beforeLookups).toBeGreaterThan(0);
     expect(await owner.getAuthoritativeRow("Issue", "nope")).toBeNull();
     // Idempotency survived the merges (`__sb_dedup` rows moved down with the data).
-    const replay = await owner.commitBatch({ userId: "alice", syncGroups: ["team:a"], mutations: [{ localSeq: 1, clientEventId: res.events[0]!.clientEventId!, op: patch("i-2-0007", { votes: 1 }) }] });
+    const replay = await owner.commitBatch({ userId: "alice", syncGroups: ["team:a"], mutations: [{ localSeq: 1, clientEventId: res.events[0]!.clientEventId!, op: patch(rid("i-2-0007"), { votes: 1 }) }] });
     expect(replay.events).toEqual([]);
     expect(replay.rejected).toEqual([]);
   });
@@ -501,7 +502,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const seq = v2Sequencer(store, bunSqlite());
     const options = { maxSegmentBytes: 1024, l0FanIn: 2, levelSizeMultiplier: 2, perLevelManifestThresholdSegments: 3 };
     for (let round = 0; round < 4; round++) {
-      await seq.commitBatch(entry(uniqueTag("m"), Array.from({ length: 30 }, (_, i) => put(`i-${pad(round * 30 + i)}`, { title: `row ${round}-${i} ${"x".repeat(50)}`, votes: i }, ["team:a"]))));
+      await seq.commitBatch(entry(uniqueTag("m"), Array.from({ length: 30 }, (_, i) => put(rid(`i-${pad(round * 30 + i)}`), { title: `row ${round}-${i} ${"x".repeat(50)}`, votes: i }, ["team:a"]))));
       await seq.flushL0ToR2();
       await seq.compactLeveled(options);
     }
@@ -521,14 +522,14 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
 
     // An l0 compaction rewrites L1's list only; the deeper level's object is reused.
     const deepest = Math.max(...Object.keys(map).map(Number));
-    await seq.commitBatch(entry(uniqueTag("m"), [patch("i-0000", { title: "touch a" })]));
+    await seq.commitBatch(entry(uniqueTag("m"), [patch(rid("i-0000"), { title: "touch a" })]));
     await seq.flushL0ToR2();
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, force: true, options: { ...options, levelSizeMultiplier: 1024 } }))!;
     expect(step.targetLevel).toBe(1);
     const next = (await resolved(store)).root.levels as Record<number, string>;
     expect(next[1]).not.toBe(map[1]);
     expect(next[deepest]).toBe(map[deepest]!);
-    expect(new Map(await bootstrapTitles(store)).get("i-0000")).toBe("touch a");
+    expect(new Map(await bootstrapTitles(store)).get(rid("i-0000"))).toBe("touch a");
     // The sequencer and a fresh reader both resolve the map.
     await seq.refreshManifest();
     expect(seq.manifest.segments.length).toBe((await resolved(store)).segments.all.length);
@@ -538,11 +539,11 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
     for (let round = 0; round < 3; round++) {
-      await seq.commitBatch(entry(uniqueTag("o"), [put(`i-${round}`, { title: `t${round}`, votes: 1 }, ["team:a"])]));
+      await seq.commitBatch(entry(uniqueTag("o"), [put(rid(`i-${round}`), { title: `t${round}`, votes: 1 }, ["team:a"])]));
       await seq.flushL0ToR2();
     }
     await seq.compactLeveled({ force: true });
-    await seq.commitBatch(entry(uniqueTag("o"), [put("i-9", { title: "t9", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("o"), [put(rid("i-9"), { title: "t9", votes: 1 }, ["team:a"])]));
     await seq.flushL0ToR2();
     const referencedBefore = store.keys().sort();
     const packs = store.keys().filter((k) => k.includes("/packs/"));
@@ -580,7 +581,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite());
     for (let round = 0; round < 3; round++) {
-      await seq.commitBatch(entry(uniqueTag("k"), [put(`i-${round}`, { title: `t${round}`, votes: 1 }, ["team:a"])]));
+      await seq.commitBatch(entry(uniqueTag("k"), [put(rid(`i-${round}`), { title: `t${round}`, votes: 1 }, ["team:a"])]));
       await seq.flushL0ToR2();
     }
     await seq.compactLeveled({ force: true });
@@ -637,7 +638,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     };
     const onlyLevels = await sweepOrphans(spy, PREFIX, { graceMs: 0, kinds: { segments: false, index: false } });
     expect(onlyLevels.deleted).toEqual([orphanLevels]);
-    expect(listed).toEqual([`${PREFIX}/manifests/`]);
+    expect(listed).toEqual([`${PREFIX}/txstate/`, `${PREFIX}/manifests/`]);
     // The index levels object lives under `manifests/` and is not a levels manifest: it is still there.
     expect(store.keys().sort()).toEqual([...referenced, orphanIndexFile, orphanIndexLevels].sort());
 
@@ -652,7 +653,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const sql = bunSqlite();
     const v1 = v2Sequencer(store, sql);
     for (let round = 0; round < 3; round++) {
-      await v1.commitBatch(entry(uniqueTag("g"), Array.from({ length: 10 }, (_, i) => put(`i-${round}-${i}`, { title: `old ${round}-${i}`, votes: i }, ["team:a"]))));
+      await v1.commitBatch(entry(uniqueTag("g"), Array.from({ length: 10 }, (_, i) => put(rid(`i-${round}-${i}`), { title: `old ${round}-${i}`, votes: i }, ["team:a"]))));
       await v1.flushL0ToR2();
       if (round === 0) await v1.compactLeveled({ force: true });
     }
@@ -666,7 +667,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const renamed = defineMigration({
       fromVersion: 1,
       toVersion: 2,
-      up: (row, key) => ({ key: { model: "Issue", id: `v2-${key.id}` }, row }),
+      up: (row, key) => ({ key: { model: "Issue", id: rid(`v2-${key.id}`) }, row }),
     });
     // Below the fan-in and not forced: the outdated segments alone make it due.
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [renamed] }))!;
@@ -685,8 +686,8 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(userSegments.reduce((n, s) => n + s.rowCount, 0)).toBe(30);
     expectLeveled(after.segments.byLevel, 16 * 1024 * 1024);
     const ids = (await bootstrapTitles(store)).map(([id]) => id);
-    expect(ids).toHaveLength(30);
-    expect(ids.every((id) => id.startsWith("v2-"))).toBe(true);
+    const rekeyed = Array.from({ length: 30 }, (_, i) => rid(`v2-${rid(`i-${Math.floor(i / 10)}-${i % 10}`)}`));
+    expect(ids.sort()).toEqual(rekeyed.sort());
     // Nothing but the referenced segments is left: the sorted runs are gone.
     const live = after.segments.all.map((s) => segmentObjectKey(PREFIX, s.id)).sort();
     expect(store.keys().filter((k) => k.includes("/segments/")).sort()).toEqual(live);
@@ -697,9 +698,9 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     const store = new MemoryObjectStore();
     const sql = bunSqlite();
     const seq = v2Sequencer(store, sql);
-    await seq.commitBatch(entry("dedup-a", [put("i-1", { title: "one", votes: 1 }, ["team:a"])]));
+    await seq.commitBatch(entry("dedup-a", [put(rid("i-1"), { title: "one", votes: 1 }, ["team:a"])]));
     await seq.flushL0ToR2();
-    await seq.commitBatch(entry("dedup-b", [put("i-2", { title: "two", votes: 2 }, ["team:a"])]));
+    await seq.commitBatch(entry("dedup-b", [put(rid("i-2"), { title: "two", votes: 2 }, ["team:a"])]));
     await seq.flushL0ToR2();
     const first = (await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, force: true, options: { dedupRetention: { beforeSeq: 1 } } }))!;
     const rows = (await Promise.all(first.outputs.map((s) => segmentRows(store, s)))).flat();
@@ -707,7 +708,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     await seq.refreshManifest();
 
     // `compactWorkspaceR2` still works against a v2 sequencer: it swaps through `commitCompaction`.
-    await seq.commitBatch(entry("dedup-c", [put("i-3", { title: "three", votes: 3 }, ["team:a"])]));
+    await seq.commitBatch(entry("dedup-c", [put(rid("i-3"), { title: "three", votes: 3 }, ["team:a"])]));
     await seq.flushL0ToR2();
     const legacy = await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: seq, codec });
     expect(legacy!.level).toBe(1);
@@ -715,7 +716,7 @@ describe("RFC 0002 Phase 3: automatic leveled compaction", () => {
     expect(root.l0).toEqual([]);
     expect(segments.all.map((s) => s.id)).toEqual([legacy!.id]);
     expect(store.keys().filter((k) => k.includes("/manifests/"))).toEqual([root.levels as string]);
-    expect((await bootstrapTitles(store)).map(([id]) => id)).toEqual(["i-1", "i-2", "i-3"]);
+    expect((await bootstrapTitles(store)).map(([id]) => id)).toEqual([rid("i-1"), rid("i-2"), rid("i-3")]);
     expect((await sweepOrphans(store, PREFIX, { graceMs: 0 })).deleted).toEqual([]);
   });
 });
@@ -789,11 +790,11 @@ function randomLayer(rand: () => number, opts: { ids: number; pick: number; seqB
     if (updatedSeq === 0 && !deleted) continue;
     updatedSeq = Math.max(updatedSeq, deletedAt ?? 0);
     rows.push({
-      key: { model, id: `i-${pad(n)}` },
+      key: { model, id: rid(`i-${pad(n)}`) },
       row: { fields, deletedAt, recreatedSeq: 0, syncGroupsSeq: opts.seqBase + 1, syncGroups: ["team:a"], updatedSeq },
     });
   }
-  for (let d = 0; d < 12; d++) rows.push(encodeDedupRow(`${opts.dedupTag}-${pad(d)}`, opts.seqBase + 1 + d, 1_000));
+  for (let d = 0; d < 12; d++) rows.push(encodeDedupRow(rid(`${opts.dedupTag}-${pad(d)}`), opts.seqBase + 1 + d, 1_000));
   return sortRows(rows);
 }
 
@@ -841,10 +842,10 @@ async function buildLeveledFixture(seed: number, models: string[]): Promise<Fixt
         out.push(await putSeg(`fx-l${level}-dedup`, level, layer.filter((r) => isSystemModel(r.key.model))));
         return out;
       };
-      const l2 = await leveled(2, 3, randomLayer(rand, { ids: 400, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
-      const l1 = await leveled(1, 2, randomLayer(rand, { ids: 400, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
-      const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
-      const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 400, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
+      const l2 = await leveled(2, 3, randomLayer(rand, { ids: 280, pick: 0.8, seqBase: 0, models, dedupTag: "d2" }));
+      const l1 = await leveled(1, 2, randomLayer(rand, { ids: 280, pick: 0.45, seqBase: 1_000, models, dedupTag: "d1" }));
+      const l0a = await putSeg("fx-l0-a", 0, randomLayer(rand, { ids: 280, pick: 0.3, seqBase: 2_000, models, dedupTag: "d0a" }));
+      const l0b = await putSeg("fx-l0-b", 0, randomLayer(rand, { ids: 280, pick: 0.3, seqBase: 3_000, models, dedupTag: "d0b" }));
       // Every segment with user rows spans many data blocks.
       for (const seg of [...l2, ...l1, l0a, l0b]) {
         if (!isSystemModel(seg.minKey!.model)) expect(seg.byteSize).toBeGreaterThan(8 * 512);
@@ -1139,7 +1140,7 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     const keys = await Promise.all(
       Array.from({ length: 6 }, async (_, s) => {
         const rows: TestRow[] = Array.from({ length: 40 }, (_, i) => ({
-          key: { model: "Issue", id: `s${s}-${pad(i)}` },
+          key: { model: "Issue", id: rid(`s${s}-${pad(i)}`) },
           row: {
             fields: { title: { seq: 1 + i, kind: "scalar", value: `row ${i} of segment ${s} ${"lorem ipsum ".repeat(4)}` } },
             deletedAt: null,
@@ -1201,9 +1202,9 @@ describe("RFC 0002 hardening: block-streaming compaction", () => {
     const metas: SegmentMeta[] = [];
     for (const [n, tag] of ["old", "new"].entries()) {
       const rows = ids.map((id, i) => mk(id, 10 * (n + 1) + i, `${tag} ${i}`));
-      const bytes = wasmCodec.buildSegment(streamSchema, rows, `u-${tag}`, 0, 1);
-      await store.put(segmentObjectKey(PREFIX, `u-${tag}`), bytes);
-      metas.push({ id: `u-${tag}`, level: 0, minSeq: 1, maxSeq: 30, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! });
+      const bytes = wasmCodec.buildSegment(streamSchema, rows, rid(`u-${tag}`), 0, 1);
+      await store.put(segmentObjectKey(PREFIX, rid(`u-${tag}`)), bytes);
+      metas.push({ id: rid(`u-${tag}`), level: 0, minSeq: 1, maxSeq: 30, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: [], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! });
     }
     await new ObjectManifestStore(store, PREFIX).swap(null, { formatVersion: 3, index: emptyManifestIndex(), epoch: 0, compactorEpoch: 0, flushedSeq: 30, l0: metas, levels: null, tombstoneWatermark: 0, schemaVersion: 1 });
     const step = (await compactLeveledOnce({ store, prefix: PREFIX, schema: streamSchema, codec: wasmCodec, force: true }))!;
@@ -1301,6 +1302,25 @@ describe("RFC 0002 hardening: per-segment streaming migration", () => {
     expect(next?.migration ?? false).toBe(false);
   });
 
+  test("a migration that returns a row ID no write can name fails and publishes nothing", async () => {
+    const store = new MemoryObjectStore();
+    const v1 = v2Sequencer(store, bunSqlite());
+    await v1.commitBatch(entry(uniqueTag("g"), [put(rid("i1"), { title: "kept", votes: 1 }, ["team:a"])]));
+    await v1.flushL0ToR2();
+    const before = store.keys().sort();
+    const root = await (await store.get(`${PREFIX}/manifest.json`))!.text();
+    const bad = defineMigration({ fromVersion: 1, toVersion: 2, up: (row, key) => ({ key: { model: key.model, id: "bad" }, row }) });
+    await expect(compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [bad] })).rejects.toThrow(
+      `migration v1 -> v2 of Issue '${rid("i1")}': invalid row ID 'bad'`,
+    );
+    expect(store.keys().sort()).toEqual(before);
+    expect(await (await store.get(`${PREFIX}/manifest.json`))!.text()).toBe(root);
+    // The key it gets is a copy: changing that renames nothing.
+    const inPlace = defineMigration({ fromVersion: 1, toVersion: 2, up: (row, key) => { key.id = "bad"; return row; } });
+    await compactLeveledOnce({ store, prefix: PREFIX, schema, codec, schemaVersion: 2, migrations: [inPlace] });
+    expect((await bootstrapTitles(store)).map(([id]) => id)).toEqual([rid("i1")]);
+  });
+
   test("a failed migration deletes everything it uploaded", async () => {
     const fx = await buildLeveledFixture(23, ["Draft", "Issue"]);
     const before = fx.store.keys().sort();
@@ -1369,16 +1389,16 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
       const store = new MemoryObjectStore();
       // Default retention: 30 days.
       const seq = v2Sequencer(store, bunSqlite(), { catchUpFactor: 1_000_000 });
-      const live = (id: string) => put(id, { title: `${id} v1`, votes: 1 }, ["team:a"]);
+      const live = (name: string) => put(rid(name), { title: `${name} v1`, votes: 1 }, ["team:a"]);
       await seq.commitBatch(entry(uniqueTag("w"), ["doomed", "keeper", "late", "shadowed", "zebra"].map(live)));
       await seq.flushL0ToR2();
       const offlineSince = seq.manifest.headSeq;
       now += 2 * DAY;
-      await seq.commitBatch(entry(uniqueTag("w"), [del("doomed"), del("shadowed")]));
+      await seq.commitBatch(entry(uniqueTag("w"), [del(rid("doomed")), del(rid("shadowed"))]));
       await seq.flushL0ToR2();
       const earlyDeletes = seq.manifest.headSeq;
       now += 2 * DAY;
-      await seq.commitBatch(entry(uniqueTag("w"), [del("late")]));
+      await seq.commitBatch(entry(uniqueTag("w"), [del(rid("late"))]));
       await seq.flushL0ToR2();
       const lateDelete = seq.manifest.headSeq;
       // Nothing is old enough yet.
@@ -1395,8 +1415,8 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
         await store.put(segmentObjectKey(PREFIX, id), bytes);
         return { id, level, minSeq: 1, maxSeq: offlineSince, byteSize: bytes.byteLength, rowCount: rows.length, syncGroups: ["team:a"], schemaVersion: 1, footer: segmentFooterLoc(bytes), ...rowKeyBounds(rows)! };
       };
-      const l1 = await putSeg("seg-l1-first", 1, ["doomed", "keeper", "late"]);
-      const l2 = await putSeg("seg-l2-first", 2, ["shadowed", "zebra"]);
+      const l1 = await putSeg("seg-l1-first", 1, [rid("doomed"), rid("keeper"), rid("late")]);
+      const l2 = await putSeg("seg-l2-first", 2, [rid("shadowed"), rid("zebra")]);
       const manifests = new ObjectManifestStore(store, PREFIX);
       const cur = (await manifests.load())!;
       await manifests.swap(cur.etag, { ...cur.manifest, l0: tombstones, levels: await writeLevelsManifest(store, PREFIX, [l1, l2]) });
@@ -1428,21 +1448,21 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
       // "doomed": deleted long ago and no deeper segment covers its key: gone, tombstone and old copy.
       expect(toL1!.prunedTombstones).toBe(1);
       let state = await userRows();
-      expect(state.rows.has("doomed")).toBe(false);
+      expect(state.rows.has(rid("doomed"))).toBe(false);
       // "shadowed": just as old, but L2 still holds a copy under it: the tombstone stays.
-      expect(state.rows.get("shadowed")).toEqual([{ level: 1, deleted: true }, { level: 2, deleted: false }]);
+      expect(state.rows.get(rid("shadowed"))).toEqual([{ level: 1, deleted: true }, { level: 2, deleted: false }]);
       // "late": at the bottom for its key, but deleted after the watermark: stays.
-      expect(state.rows.get("late")).toEqual([{ level: 1, deleted: true }]);
+      expect(state.rows.get(rid("late"))).toEqual([{ level: 1, deleted: true }]);
       expect(state.root.tombstoneWatermark).toBe(earlyDeletes);
-      expect(await bootstrapTitles(store)).toEqual([["fresh", "fresh v1"], ["keeper", "keeper v1"], ["zebra", "zebra v1"]]);
+      expect(await bootstrapTitles(store)).toEqual([[rid("fresh"), "fresh v1"], [rid("keeper"), "keeper v1"], [rid("zebra"), "zebra v1"]]);
 
       // A client offline since before the deletes still gets every one of them from the delta packs.
       const delta = await seq.readDelta(offlineSince, ["team:a"]);
       expect(delta.rebootstrapRequired).toBe(false);
-      expect(delta.events.filter((e) => e.op.op === "delete").map((e) => e.op.id).sort()).toEqual(["doomed", "late", "shadowed"]);
-      expect(delta.events.some((e) => e.op.op === "put" && e.op.id === "fresh")).toBe(true);
+      expect(delta.events.filter((e) => e.op.op === "delete").map((e) => e.op.id).sort()).toEqual([rid("doomed"), rid("late"), rid("shadowed")]);
+      expect(delta.events.some((e) => e.op.op === "put" && e.op.id === rid("fresh"))).toBe(true);
       const cold = await v2Sequencer(store, undefined, { catchUpFactor: 1_000_000 }).readDelta(offlineSince, ["team:a"]);
-      expect(cold.events.filter((e) => e.op.op === "delete").map((e) => e.op.id).sort()).toEqual(["doomed", "late", "shadowed"]);
+      expect(cold.events.filter((e) => e.op.op === "delete").map((e) => e.op.id).sort()).toEqual([rid("doomed"), rid("late"), rid("shadowed")]);
 
       // Two more days: the late delete ages out as well, and the next compaction drops it.
       now += 2 * DAY;
@@ -1452,8 +1472,8 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
       const [again] = await seq.compactLeveled({ force: true, l0FanIn: 100 });
       expect(again!.prunedTombstones).toBe(1);
       state = await userRows();
-      expect(state.rows.has("late")).toBe(false);
-      expect(state.rows.get("shadowed")).toEqual([{ level: 1, deleted: true }, { level: 2, deleted: false }]);
+      expect(state.rows.has(rid("late"))).toBe(false);
+      expect(state.rows.get(rid("shadowed"))).toEqual([{ level: 1, deleted: true }, { level: 2, deleted: false }]);
       expect(state.root.seqCheckpoints!.length).toBeLessThanOrEqual(MAX_SEQ_CHECKPOINTS);
 
       // A compaction run outside the sequencer derives the same watermark from the checkpoints
@@ -1461,7 +1481,7 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
       const outside = new MemoryObjectStore();
       const other = v2Sequencer(outside, bunSqlite(), { tombstoneRetentionMs: null });
       await other.commitBatch(entry(uniqueTag("w"), [live("a"), live("x"), live("zz")]));
-      await other.commitBatch(entry(uniqueTag("w"), [del("x")]));
+      await other.commitBatch(entry(uniqueTag("w"), [del(rid("x"))]));
       await other.flushL0ToR2();
       expect(other.manifestV2!.seqCheckpoints).toBeUndefined();
       const m = new ObjectManifestStore(outside, PREFIX);
@@ -1530,7 +1550,7 @@ describe("compaction checkpoints", () => {
     const store = new MemoryObjectStore();
     const seq = v2Sequencer(store, bunSqlite(), options);
     for (let round = 0; round < 3; round++) {
-      await seq.commitBatch(entry(uniqueTag("c"), Array.from({ length: 6 }, (_, i) => put(`i-${round}-${i}`, { title: `r${round} ${i}`, votes: i, teamId: "eng" }, ["team:a"]))));
+      await seq.commitBatch(entry(uniqueTag("c"), Array.from({ length: 6 }, (_, i) => put(rid(`i-${round}-${i}`), { title: `r${round} ${i}`, votes: i, teamId: "eng" }, ["team:a"]))));
       await seq.flushL0ToR2();
     }
     return { store, seq };
@@ -1640,7 +1660,7 @@ describe("compaction checkpoints", () => {
     let firstStepKeys = 0;
     const steps = 24;
     for (let i = 0; i < steps; i++) {
-      await seq.commitBatch(entry(uniqueTag("b"), [put(`i-${pad(i % 7)}`, { title: `round ${i}`, votes: i }, ["team:a"]), put(`j-${pad(i)}`, { title: "kept", votes: 1 }, ["team:a"])]));
+      await seq.commitBatch(entry(uniqueTag("b"), [put(rid(`i-${pad(i % 7)}`), { title: `round ${i}`, votes: i }, ["team:a"]), put(rid(`j-${pad(i)}`), { title: "kept", votes: 1 }, ["team:a"])]));
       await seq.flushL0ToR2();
       const step = (await compactLeveledOncePinned({ store, prefix: PREFIX, schema, codec, force: true, options: { nowMs: now } }))!;
       expect(step.status).toBe("compacted");
@@ -1682,7 +1702,7 @@ describe("compaction checkpoints", () => {
       options: { l0FanIn: 3 },
       beforeSwap: async (attempt) => {
         if (attempt !== 1) return;
-        await seq.commitBatch(entry(uniqueTag("c"), [put("i-late", { title: "late", votes: 1, teamId: "eng" }, ["team:a"])]));
+        await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-late"), { title: "late", votes: 1, teamId: "eng" }, ["team:a"])]));
         await seq.flushL0ToR2();
       },
     }))!;
@@ -1696,7 +1716,7 @@ describe("compaction checkpoints", () => {
 
     // An index compaction lands before a row compaction's swap: the row step
     // rebases and both sets of replaced objects end up in one entry.
-    await seq.commitBatch(entry(uniqueTag("c"), [put("i-more", { title: "more", votes: 2, teamId: "ops" }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-more"), { title: "more", votes: 2, teamId: "ops" }, ["team:a"])]));
     await seq.flushL0ToR2();
     let index: Awaited<ReturnType<typeof compactIndexOnce>> = null;
     const rows = (await compactLeveledOncePinned({
@@ -1722,7 +1742,7 @@ describe("compaction checkpoints", () => {
     expect(await present(store, all)).toEqual(all);
 
     // Two compactions race for the same l0: the loser leaves no checkpoint object behind.
-    await seq.commitBatch(entry(uniqueTag("c"), [put("i-race", { title: "race", votes: 3, teamId: "eng" }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-race"), { title: "race", votes: 3, teamId: "eng" }, ["team:a"])]));
     await seq.flushL0ToR2();
     let winner: Awaited<ReturnType<typeof compactLeveledOncePinned>> = null;
     const loser = (await compactLeveledOncePinned({
@@ -1748,27 +1768,34 @@ describe("compaction checkpoints", () => {
 
   test("the sequencer reclaims on its own: at the next compaction, consolidation, or reclaimCheckpoints()", async () => {
     // No `autoCompaction`: reclaiming does not depend on it.
-    const { store, seq } = await threeSegments({ checkpointLifetimeMs: 20 });
+    const lifetime = 60_000;
+    const { store, seq } = await threeSegments({ checkpointLifetimeMs: lifetime });
+    const realNow = Date.now;
+    onTestFinished(() => {
+      Date.now = realNow;
+    });
+    let ahead = 0;
+    Date.now = () => realNow() + ahead;
     const replaced = await namedKeys(store);
     // The legacy compactor swaps through `commitCompaction`, which pins what it removes.
     await compactWorkspaceR2({ workspaceId: "ws", schema, r2: store, sequencer: seq, codec });
     expect(seq.manifestV2!.checkpoints).toHaveLength(1);
     expect(await present(store, replaced)).toEqual(replaced);
-    await new Promise((r) => setTimeout(r, 40));
+    ahead += 2 * lifetime;
     await seq.reclaimCheckpoints();
     expect(seq.manifestV2!.checkpoints).toBeUndefined();
     expect(dataKeys(store)).toEqual(await namedKeys(store));
 
     // A forced compaction pins; a consolidation after the lifetime reclaims
     // although no compaction is due.
-    await seq.commitBatch(entry(uniqueTag("c"), [put("i-x", { title: "x", votes: 1, teamId: "eng" }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-x"), { title: "x", votes: 1, teamId: "eng" }, ["team:a"])]));
     await seq.flushL0ToR2();
     await seq.compactLeveled({ force: true });
-    // Rows and index were merged; at this lifetime each step has its own entry.
+    // Rows and index were merged.
     expect(seq.manifestV2!.checkpoints!.length).toBeGreaterThan(0);
     expect(dataKeys(store).length).toBeGreaterThan((await namedKeys(store)).length);
-    await new Promise((r) => setTimeout(r, 40));
-    await seq.commitBatch(entry(uniqueTag("c"), [put("i-y", { title: "y", votes: 1, teamId: "eng" }, ["team:a"])]));
+    ahead += 2 * lifetime;
+    await seq.commitBatch(entry(uniqueTag("c"), [put(rid("i-y"), { title: "y", votes: 1, teamId: "eng" }, ["team:a"])]));
     await seq.flushL0ToR2();
     expect(seq.manifestV2!.l0).toHaveLength(1);
     expect(seq.manifestV2!.checkpoints).toBeUndefined();
@@ -1781,7 +1808,7 @@ describe("compaction checkpoints", () => {
     // Compactions here delete at once (lifetime 0): only the snapshot keeps anything.
     const { store, seq } = await threeSegments();
     await seq.compactLeveled({ force: true });
-    await seq.commitBatch(entry(uniqueTag("c"), [patch("i-0-0", { title: "second version" })]));
+    await seq.commitBatch(entry(uniqueTag("c"), [patch(rid("i-0-0"), { title: "second version" })]));
     await seq.flushL0ToR2();
 
     const titles = await bootstrapTitles(store);
@@ -1792,7 +1819,7 @@ describe("compaction checkpoints", () => {
     expect((await resolved(store)).root).toEqual({ ...snap.manifest, checkpoints: [snap.checkpoint] });
 
     // Writes and compactions of rows and index go on.
-    await seq.commitBatch(entry(uniqueTag("c"), [patch("i-0-0", { title: "third version" }), del("i-1-1"), put("i-new", { title: "new", votes: 1, teamId: "eng" }, ["team:a"])]));
+    await seq.commitBatch(entry(uniqueTag("c"), [patch(rid("i-0-0"), { title: "third version" }), del(rid("i-1-1")), put(rid("i-new"), { title: "new", votes: 1, teamId: "eng" }, ["team:a"])]));
     await seq.flushL0ToR2();
     const lateSegment = segmentObjectKey(PREFIX, seq.manifestV2!.l0.at(-1)!.id);
     const [step] = await seq.compactLeveled({ force: true });
@@ -1804,7 +1831,7 @@ describe("compaction checkpoints", () => {
     const named = await namedKeys(store);
     const onlySnapshot = pinnedKeys.filter((k) => !named.includes(k));
     expect(onlySnapshot.length).toBeGreaterThan(pinnedKeys.length / 2);
-    expect(new Map(await bootstrapTitles(store)).get("i-0-0")).toBe("third version");
+    expect(new Map(await bootstrapTitles(store)).get(rid("i-0-0"))).toBe("third version");
 
     // The snapshot reads as the workspace was, and never expires on its own.
     const view = (await readCheckpoint(store, PREFIX, "backup"))!;

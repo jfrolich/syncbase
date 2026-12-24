@@ -2,6 +2,7 @@ import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { Model, SyncedStore, buildSchemaDescriptor, createInProcessHost, field, model,
   type RustWasmModule, type StreamRelayFrame } from "../src/index.ts";
 import { ScriptedServer, memoryOpfs } from "./scripted-server.ts";
+import { rid } from "./rid.ts";
 
 @model({ name: "Session" })
 export class Session extends Model {
@@ -16,28 +17,26 @@ const models = [Session, Message];
 const schema = buildSchemaDescriptor(models);
 const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
 export const key = "session:a";
-export const row = { model: "Message", id: "m" };
+export const row = { model: "Message", id: rid("m") };
 
-export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1) {
+export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer, workspaceSeq = 10) {
   const workspace = new ScriptedServer(wasm, schema);
-  workspace.seq = 9;
+  workspace.seq = workspaceSeq - 1;
   workspace.commit([{ op: { op: "put", model: "Session", id: "a", fields: { title: "ten" }, syncGroups: [] } }]);
-  const scope = new ScriptedServer(wasm, schema);
-  scope.seq = 899;
-  scope.commit([{ op: { op: "put", ...row, fields: { sessionId: "a", text: "initial" }, syncGroups: [] } }]);
+  const scope = existingScope ?? new ScriptedServer(wasm, schema);
+  if (!existingScope) scope.seq = 899;
+  if (!existingScope) scope.commit([{ op: { op: "put", ...row, fields: { sessionId: "a", text: "initial" }, syncGroups: [] } }]);
   const socket = scope.transport();
   const transport = workspace.transport();
   const offline = new ScriptedServer(wasm, schema);
   offline.down = true;
   let relay: ((frame: StreamRelayFrame) => void) | undefined;
-  const stream = (relaySeq: number, text: string) => relay?.({ ...row, scopeKey: key, fields: { text }, baseSeq: scope.seq,
-    relaySeq, userId: "u", clientId: "c", timestampMs: 1 });
+  const stream = (streamSeq: number, value: string, baseSeq = 900, attempt = 1) =>
+    relay?.({ ...row, scopeKey: key, field: "text", value, baseSeq, attempt, streamSeq });
   const scoped = Object.assign(socket, { onStreamRelay(listener: typeof relay) { relay = listener; return () => { relay = undefined; }; } });
   socket.fetchBootstrap = async groups => {
     socket.calls.bootstrap++;
-    const rows = scope.rows(groups);
-    for (const r of rows) r.row.updatedSeq = scope.seq;
-    return { rows, headSeq: scope.seq };
+    return { rows: scope.rows(groups), headSeq: scope.seq };
   };
   const dbName = "scopes";
   const host = createInProcessHost({ schema, wasm, transport, dbName, scopeDetachMs: 0, maxCachedScopes: limit, schemaVersion,

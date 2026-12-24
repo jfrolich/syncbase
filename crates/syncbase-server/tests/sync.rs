@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{request, TempDir};
+use common::{name_of, request, rid, with_rids, TempDir};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use syncbase_core::{
@@ -45,7 +45,9 @@ async fn serve(dir: &Path, opts: Options) -> (Arc<Server>, SocketAddr) {
     (server, addr)
 }
 
-fn js(v: serde_json::Value) -> WireValue {
+/// `v` names its rows; the server gets their `rid`s.
+fn js(mut v: serde_json::Value) -> WireValue {
+    with_rids(&mut v);
     parse_json(v.to_string().as_bytes()).unwrap()
 }
 
@@ -56,8 +58,9 @@ async fn call(
     path: &str,
     user: &str,
     groups: &str,
-    body: serde_json::Value,
+    mut body: serde_json::Value,
 ) -> (u16, WireValue) {
+    with_rids(&mut body);
     let text = if body.is_null() {
         Vec::new()
     } else {
@@ -108,18 +111,18 @@ fn s(v: Option<&WireValue>) -> String {
     v.and_then(WireValue::as_str).expect("a string").to_string()
 }
 
-/// Ids of the events of a `ServerBatch`.
+/// Row names of the events of a `ServerBatch`.
 fn event_ids(batch: &WireValue) -> Vec<String> {
     arr(batch.get("events"))
         .iter()
-        .map(|e| s(e.get("op").and_then(|o| o.get("id"))))
+        .map(|e| name_of(&s(e.get("op").and_then(|o| o.get("id")))))
         .collect()
 }
 
 fn keys(v: Option<&WireValue>) -> Vec<String> {
     match v {
         None => Vec::new(),
-        Some(_) => arr(v).iter().map(|k| s(k.get("id"))).collect(),
+        Some(_) => arr(v).iter().map(|k| name_of(&s(k.get("id")))).collect(),
     }
 }
 
@@ -173,6 +176,8 @@ fn jwt_tokens_are_checked_as_verify_syncbase_token_checks_them() {
         json!({"sub": "u", "workspaceId": "", "syncGroups": []}),
         json!({"sub": "u", "workspaceId": "w"}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": "a"}),
+        json!({"sub": "u", "workspaceId": "w", "syncGroups": [""]}),
+        json!({"sub": "u", "workspaceId": "w", "syncGroups": ["a,b"]}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": ["a", 1]}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": [], "exp": "200"}),
         json!({"sub": "u", "workspaceId": "w", "syncGroups": [], "exp": null}),
@@ -229,7 +234,7 @@ async fn jwt_auth_guards_http_and_websocket_and_picks_the_workspace() {
         );
         let bearer = format!("Bearer {token}");
         let mut conn = TcpStream::connect(addr).await.unwrap();
-        let body = json!({"mutations": [put("c1", "Team", "t1", json!({"name": "A"}), &["a"])]})
+        let body = json!({"mutations": [put("c1", "Team", &rid("t1"), json!({"name": "A"}), &["a"])]})
             .to_string();
 
         // The dev headers mean nothing here.
@@ -407,6 +412,11 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     let dir = TempDir::new("delta");
     let (server, addr) = serve(&dir.0, Options::default()).await;
     let mut conn = TcpStream::connect(addr).await.unwrap();
+    let (_, result) = call(&mut conn, "POST", "/sync/mutate", "admin", "a,b", json!({"mutations": [
+        {"clientEventId": "cmd", "op": {"op": "command", "model": "Issue", "id": "i1", "name": "close"}},
+    ]})).await;
+    assert_eq!(s(arr(result.get("rejected"))[0].get("reason")), "unsupported_command_host");
+    assert_eq!(num(result.get("headSeq")), 0.0);
     let (status, _) = call(&mut conn, "POST", "/sync/mutate", "admin", "a,b", json!({"mutations": [
         put("c1", "Issue", "i1", json!({"title": "first", "teamId": "a", "status": "open", "priority": 1}), &["a"]),
         put("c2", "Issue", "i2", json!({"title": "second", "teamId": "b", "status": "open", "priority": 2}), &["b"]),
@@ -429,6 +439,12 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     ]})).await;
     assert_eq!(status, 200, "{res:?}");
 
+    let hash = subscription_hash("Issue", "teamId", "a");
+    let path = format!("/sync/delta?lastSeq=0&subscriptions={hash}&through=%7B%22headSeq%22%3A3%7D");
+    let (_, cut) = call(&mut conn, "GET", &path, "ua", "a", json!(null)).await;
+    assert_eq!(num(cut.get("headSeq")), 3.0);
+    assert_eq!(event_ids(&cut), vec!["i1"]);
+    assert!(cut.get("evictedKeys").is_none());
     // a loses it; b gets all of it.
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=3", "ua", "a", json!(null)).await;
     assert_eq!(event_ids(&d), Vec::<String>::new());
@@ -439,7 +455,6 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     assert_eq!(s(op.get("op")), "put");
     assert_eq!(s(op.get("fields").and_then(|f| f.get("title"))), "first");
     assert_eq!(s(op.get("fields").and_then(|f| f.get("status"))), "moved");
-    assert_eq!(to_json(ev.get("removedSyncGroups").unwrap()), br#"["a"]"#.to_vec());
     assert!(d.get("evictedKeys").is_none());
     // From the start, a sees i1 arrive and leave.
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0", "ua", "a", json!(null)).await;
@@ -457,6 +472,7 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0&limit=2", "admin", "a,b", json!(null)).await;
     assert_eq!(event_ids(&d), vec!["i1", "i2"]);
     assert_eq!(d.get("hasMore"), Some(&WireValue::Bool(true)));
+    assert_eq!(num(d.get("headSeq")), 2.0);
     let (_, posted) = call(&mut conn, "POST", "/sync/delta", "admin", "a,b", json!({"lastSeq": 0, "limit": 2})).await;
     assert_eq!(to_json(&posted), to_json(&d));
     let (_, bin) = request(
@@ -473,6 +489,67 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_and_sockets_serve_only_the_groups_the_client_asked_for() {
+    // Boxed: a debug build of this future outgrows the test thread's stack.
+    Box::pin(async move {
+        let dir = TempDir::new("narrowed");
+        let (server, addr) = serve(&dir.0, Options::default()).await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let issue = |id: &str, groups: &[&str]| {
+            put(id, "Issue", id, json!({"title": id, "teamId": "t", "status": "open", "priority": 1}), groups)
+        };
+        let seed = json!({"mutations": [issue("ia", &["a"]), issue("ib", &["b"]), issue("pub", &[])]});
+        call(&mut conn, "POST", "/sync/mutate", "u", "a,b", seed).await;
+        let rows = |v: &WireValue| {
+            let mut ids: Vec<String> = arr(v.get("rows")).iter()
+                .map(|r| name_of(&s(r.get("key").and_then(|k| k.get("id"))))).collect();
+            ids.sort();
+            ids
+        };
+        // The caller holds a and b. `c` is not its own, and an empty list means public rows only.
+        for (asked, given, want) in [
+            (None, vec!["a", "b"], vec!["ia", "ib", "pub"]),
+            (Some("a,c"), vec!["a"], vec!["ia", "pub"]),
+            (Some(""), vec![], vec!["pub"]),
+        ] {
+            let given: Vec<String> = given.into_iter().map(String::from).collect();
+            let named = |v: &WireValue| arr(v.get("syncGroups")).iter().map(|g| s(Some(g))).collect::<Vec<_>>();
+            let param = asked.map(|g| format!("&syncGroups={g}")).unwrap_or_default();
+            let body = asked.map(|g| json!(g.split(',').filter(|g| !g.is_empty()).collect::<Vec<_>>()));
+            let slice = "model=Issue&index=teamId&value=t";
+            let (_, d) = call(&mut conn, "GET", &format!("/sync/delta?lastSeq=0{param}"), "u", "a,b", json!(null)).await;
+            assert_eq!(event_ids(&d), want, "delta {asked:?}");
+            let (_, b) = call(&mut conn, "GET", &format!("/sync/bootstrap?models=Issue{param}"), "u", "a,b", json!(null)).await;
+            assert_eq!(rows(&b), want, "bootstrap {asked:?}");
+            // Of the groups asked for, those the user has.
+            assert_eq!(named(&b), given, "bootstrap {asked:?}");
+            let (_, p) = call(&mut conn, "GET", &format!("/sync/partial?{slice}{param}"), "u", "a,b", json!(null)).await;
+            assert_eq!(rows(&p), want, "partial {asked:?}");
+            let mut item = json!({"model": "Issue", "indexName": "teamId", "keyValue": "t"});
+            if let Some(groups) = &body {
+                item["syncGroups"] = groups.clone();
+            }
+            let (_, p) = call(&mut conn, "POST", "/sync/partial-batch", "u", "a,b", json!({"requests": [item]})).await;
+            assert_eq!(rows(&arr(p.get("results"))[0]), want, "batch {asked:?}");
+
+            let (mut ws, _) = connect_async(format!("ws://{addr}/sync/ws?user=u&groups=a,b&workspace=w")).await.unwrap();
+            let mut hello = json!({"type": "hello", "clientId": "c", "lastSeq": 0});
+            if let Some(groups) = &body {
+                hello["syncGroups"] = groups.clone();
+            }
+            send_json(&mut ws, hello).await;
+            let ack = next(&mut ws).await;
+            assert_eq!(s(ack.get("type")), "hello_ack");
+            assert_eq!(named(&ack), given, "socket {asked:?}");
+            send_json(&mut ws, json!({"type": "delta", "id": 1, "lastSeq": 0})).await;
+            assert_eq!(event_ids(next(&mut ws).await.get("result").unwrap()), want, "socket {asked:?}");
+        }
+        server.close();
+    })
+    .await;
+}
+
 fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRequest {
     CommitRequest {
         user_id: "u".into(),
@@ -481,7 +558,6 @@ fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRe
             .into_iter()
             .map(|(cid, op)| Mutation {
                 client_event_id: cid.into(),
-                coalesced_client_event_ids: Vec::new(),
                 op: value::mutation_op(&js(op)),
             })
             .collect(),
@@ -497,7 +573,90 @@ fn seqs(d: &syncbase_server::workspace::Delta) -> Vec<u64> {
 }
 
 fn evicted(d: &syncbase_server::workspace::Delta) -> Vec<String> {
-    d.evicted.iter().map(|k| k.id.clone()).collect()
+    d.evicted.iter().map(|k| name_of(&k.id)).collect()
+}
+
+// Same seven-event history and page boundaries as manifest-and-packs.test.ts.
+#[tokio::test]
+async fn subscription_prefixes_match_the_mirror_and_packs_after_restart() {
+    let dir = TempDir::new("prefixes");
+    let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
+    let mut third = issue("three", "a");
+    third["fields"]["teamId"] = json!("other");
+    let result = ws.commit(commit_req(&["a", "b"], vec![
+        ("1", issue("one", "a")),
+        ("2", issue("two", "a")),
+        ("3", third),
+        ("4", json!({"op":"batch", "model":"Issue", "id":"one", "ops":[
+            {"op":"patch", "model":"Issue", "id":"one", "fields":{"title":"updated"}},
+            {"op":"patch", "model":"Issue", "id":"two", "fields":{"title":"secret"}, "syncGroups":["b"]},
+            {"op":"patch", "model":"Issue", "id":"three", "fields":{"title":"outside"}}
+        ]})),
+        ("5", json!({"op":"patch", "model":"Issue", "id":"one", "fields":{"teamId":"other"}})),
+        ("6", json!({"op":"patch", "model":"Issue", "id":"three", "fields":{"teamId":"a"}})),
+        ("7", json!({"op":"patch", "model":"Issue", "id":"one", "fields":{"teamId":"a"}})),
+    ])).await.unwrap();
+    assert!(result.rejected.is_empty());
+    ws.close();
+    let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
+    // The slice of the indexed field, and that of the declared index over it and `status`.
+    let single = subscription_hash("Issue", "teamId", "a");
+    let compound = subscription_hash("Issue", "team_status", "a\u{1f}open");
+    let pages = [
+        (0, 2, 2, vec![1, 2], vec![]),
+        (2, 1, 4, vec![4], vec!["two"]),
+        (4, 1, 6, vec![6], vec!["one"]),
+        (4, 2, 7, vec![6, 7], vec![]),
+    ];
+    for (hash, (cursor, limit, head, events, lost)) in [single, compound]
+        .into_iter()
+        .flat_map(|h| pages.clone().map(|p| (h, p)))
+    {
+        let subscriptions = [hash].into();
+        let page = ws
+            .delta_for(cursor, &["a".into()], limit, &subscriptions, u64::MAX)
+            .unwrap();
+        assert_eq!(
+            (page.head_seq, page.has_more, seqs(&page)),
+            (head, head < 7, events)
+        );
+        assert_eq!(evicted(&page), lost);
+        if head == 4 {
+            let syncbase_core::MutationOp::Batch { ops, .. } = &page.events[0].event.op else {
+                panic!()
+            };
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].row_key().id, rid("one"));
+        }
+    }
+    ws.close();
+}
+
+#[tokio::test]
+async fn a_slice_keyed_by_a_number_uses_its_javascript_spelling() {
+    let dir = TempDir::new("numbers");
+    let ws = Workspace::open(&dir.0, schema(), Options::default()).unwrap();
+    // `String(x)` in JavaScript, on both sides of where it changes notation.
+    let keys = [
+        (json!(1e-6), "0.000001"),
+        (json!(1e-7), "1e-7"),
+        (json!(-2.5e-10), "-2.5e-10"),
+        (json!(1e20), "100000000000000000000"),
+        (json!(1e21), "1e+21"),
+        (json!(9007199254740993_i64), "9007199254740992"),
+        // Two spellings of 17 digits are equally close; Rust prints `.13`.
+        (json!(100000000000000.13), "100000000000000.12"),
+        (json!(-7), "-7"),
+    ];
+    for (i, (priority, key)) in keys.iter().enumerate() {
+        let id = format!("n{i}");
+        let op = json!({"op": "put", "model": "Issue", "id": &id, "fields": {"priority": priority}, "syncGroups": ["a"]});
+        ws.commit(commit_req(&["a"], vec![(&id, op)])).await.unwrap();
+        let slice = [subscription_hash("Issue", "priority", key)].into();
+        let page = ws.delta_for(0, &["a".into()], 100, &slice, u64::MAX).unwrap();
+        assert_eq!(seqs(&page), vec![i as u64 + 1], "{key}");
+    }
+    ws.close();
 }
 
 #[tokio::test]
@@ -527,6 +686,14 @@ async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
     assert!(!d.rebootstrap_required);
     assert_eq!((seqs(&d), evicted(&d)), (vec![2, 3, 4, 5], vec!["r1".to_string()]));
 
+    let page = ws.delta(1, &a, 2).unwrap();
+    assert!(page.has_more && page.evicted.is_empty());
+    assert_eq!((page.head_seq, seqs(&page)), (3, vec![2, 3]));
+    let second = ws.delta(page.head_seq, &a, 2).unwrap();
+    assert_eq!((second.head_seq, seqs(&second)), (5, vec![4, 5]));
+    assert!(second.evicted.is_empty());
+    let last = ws.delta(second.head_seq, &a, 2).unwrap();
+    assert_eq!((last.head_seq, evicted(&last)), (6, vec!["r1".to_string()]));
     // The groups survive a restart (the WAL records them).
     ws.close();
     let ws = Workspace::open(&dir.0, schema(), opts.clone()).unwrap();
@@ -569,7 +736,7 @@ async fn bootstrap_partial_loads_and_explain() {
         put("c3", "Issue", "i3", json!({"title": "three", "teamId": "b", "status": "open", "priority": 3}), &["b"]),
     ]})).await;
     let row_ids = |v: &WireValue| -> Vec<String> {
-        arr(v.get("rows")).iter().map(|r| s(r.get("key").and_then(|k| k.get("id")))).collect()
+        arr(v.get("rows")).iter().map(|r| name_of(&s(r.get("key").and_then(|k| k.get("id"))))).collect()
     };
 
     // Instant models only, the caller's groups only.
@@ -600,7 +767,7 @@ async fn bootstrap_partial_loads_and_explain() {
     let encoded: String = cursor.bytes().map(|b| format!("%{b:02X}")).collect();
     let (_, p) = call(&mut conn, "GET", &format!("/sync/partial?model=Issue&index=teamId&value=a&limit=1&cursor={encoded}"), "admin", "a,b", json!(null)).await;
     assert_eq!(row_ids(&p), vec!["i2"]);
-    let (_, p) = call(&mut conn, "POST", "/sync/partial", "admin", "a,b", json!({"model": "Issue", "indexName": "id", "keyValue": "i3"})).await;
+    let (_, p) = call(&mut conn, "POST", "/sync/partial", "admin", "a,b", json!({"model": "Issue", "indexName": "id", "keyValue": rid("i3")})).await;
     assert_eq!(row_ids(&p), vec!["i3"]);
 
     let (_, pb) = call(&mut conn, "POST", "/sync/partial-batch", "admin", "a,b", json!({"requests": [
@@ -633,7 +800,8 @@ async fn bootstrap_partial_loads_and_explain() {
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-async fn send_json(ws: &mut Ws, v: serde_json::Value) {
+async fn send_json(ws: &mut Ws, mut v: serde_json::Value) {
+    with_rids(&mut v);
     ws.send(Message::Text(v.to_string().into())).await.unwrap();
 }
 
@@ -681,6 +849,34 @@ async fn drain(ws: &mut Ws, ms: u64) -> Vec<WireValue> {
     out
 }
 
+/// A client applies a frame in one go, so a large commit group must not come as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_commit_group_reaches_a_socket_in_frames_that_follow_each_other() {
+    let dir = TempDir::new("frames");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let (mut b, _) = connect_async(format!("ws://{addr}/sync/ws?workspace=w&user=ub&groups=a&clientId=cb&lastSeq=0")).await.unwrap();
+    send_json(&mut b, json!({"type": "hello", "lastSeq": 0})).await;
+    next(&mut b).await;
+    // Rows 400 to 1049 are not B's: the second frame has none of them and is not sent.
+    let mutations: Vec<_> = (0..1_200)
+        .map(|i| put(&format!("m{i}"), "Issue", &format!("r{i}"), json!({"title": "t"}), &[if (400..1_050).contains(&i) { "b" } else { "a" }]))
+        .collect();
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let (status, _) = call(&mut conn, "POST", "/sync/mutate", "ua", "a,b", json!({"mutations": mutations})).await;
+    assert_eq!(status, 200);
+    let mut got = Vec::new();
+    let mut frames = Vec::new();
+    while got.len() < 550 {
+        let frame = next(&mut b).await;
+        let batch = frame.get("batch").unwrap();
+        frames.push((num(batch.get("prevSeq")), num(batch.get("headSeq"))));
+        got.extend(event_ids(batch));
+    }
+    assert_eq!(frames, vec![(0.0, 500.0), (500.0, 1_200.0)]);
+    assert_eq!(got, (0..400).chain(1_050..1_200).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    server.close();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
@@ -693,6 +889,12 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     let (mut b, _) = connect_async(url("user=ub&groups=a&clientId=cb&lastSeq=0")).await.unwrap();
     send_bin(&mut a, json!({"type": "hello", "clientId": "ca", "userId": "ua", "syncGroups": ["a", "b"], "lastSeq": 0, "subscriptions": [], "schemaVersion": 1})).await;
     send_json(&mut b, json!({"type": "hello", "clientId": "cb", "userId": "ub", "syncGroups": ["a"], "lastSeq": 0, "subscriptions": [], "schemaVersion": 1})).await;
+    for socket in [&mut a, &mut b] {
+        let hello = next(socket).await;
+        assert_eq!(s(hello.get("type")), "hello_ack");
+        assert_eq!(num(hello.get("headSeq")), 0.0);
+        assert!(arr(hello.get("capabilities")).contains(&WireValue::String("unsupported_command_host".into())));
+    }
     send_json(&mut b, json!({"type": "ping"})).await;
     assert_eq!(s(next(&mut b).await.get("type")), "pong");
 
@@ -725,12 +927,23 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
         {"clientEventId": "m3", "op": {"op": "patch", "model": "Issue", "id": "x1", "fields": {}, "syncGroups": ["b"]}},
     ]})).await;
     let evict = next(&mut b).await;
-    assert_eq!(s(evict.get("type")), "evict");
-    assert_eq!(keys(evict.get("keys")), vec!["x1"]);
-    assert_eq!(num(evict.get("seq")), 4.0);
+    assert_eq!(s(evict.get("type")), "delta");
+    let lost = evict.get("batch").unwrap();
+    assert_eq!(keys(lost.get("evictedKeys")), vec!["x1"]);
+    assert_eq!(num(lost.get("headSeq")), 4.0);
+    // Read before B leaves, which A hears of too.
     let op = next(&mut a).await;
     let op = arr(op.get("batch").and_then(|b| b.get("events")))[0].get("op").cloned().unwrap();
     assert_eq!((s(op.get("op")), s(op.get("fields").and_then(|f| f.get("title")))), ("put".into(), "visible".into()));
+    // Disconnect at the first cursor-bearing frame. No second frame may be required.
+    b.close(None).await.unwrap();
+    let (_, fresh) = call(&mut conn, "GET", "/sync/bootstrap", "ub", "a", json!(null)).await;
+    assert!(arr(fresh.get("rows")).is_empty());
+    let (_, repaired) = call(&mut conn, "GET", "/sync/delta?lastSeq=4", "ub", "a", json!(null)).await;
+    assert!(event_ids(&repaired).is_empty());
+    (b, _) = connect_async(url("user=ub&groups=a&clientId=cb&lastSeq=4")).await.unwrap();
+    send_json(&mut b, json!({"type": "hello", "lastSeq": 4})).await;
+    assert_eq!(num(next(&mut b).await.get("headSeq")), 4.0);
 
     // B may not write into b: the refusal comes back to B alone, without moving its cursor.
     send_json(&mut b, json!({"type": "mutate", "mutations": [put("m4", "Issue", "x4", json!({"title": "no"}), &["b"])]})).await;
@@ -749,6 +962,13 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
         put("m6", "Issue", "y2", json!({"title": "elsewhere", "teamId": "t-z", "status": "open", "priority": 1}), &["a"]),
     ]})).await;
     assert_eq!(event_ids(next(&mut b).await.get("batch").unwrap()), vec!["y1"]);
+    // B's own write outside its slice has no event for B, so B gets an acknowledgement.
+    send_json(&mut b, json!({"type": "mutate", "mutations": [
+        put("own", "Issue", "y3", json!({"title": "own", "teamId": "t-z", "status": "open", "priority": 1}), &["a"]),
+    ]})).await;
+    let own = next(&mut b).await;
+    let own = own.get("batch").unwrap();
+    assert_eq!((event_ids(own), arr(own.get("ackedClientEventIds")).iter().map(|c| s(Some(c))).collect()), (vec![], vec!["own".to_string()]));
     // A moves y2 into the slice: B hears it (its old and new keys both count).
     send_bin(&mut a, json!({"type": "mutate", "mutations": [
         {"clientEventId": "m7", "op": {"op": "patch", "model": "Issue", "id": "y2", "fields": {"teamId": "t-a"}}},
@@ -759,17 +979,17 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     send_json(&mut b, json!({"type": "query", "id": 1, "spec": {"model": "Issue", "sort": [{"field": "_id"}]}})).await;
     let res = next(&mut b).await;
     assert_eq!((s(res.get("type")), num(res.get("id"))), ("result".into(), 1.0));
-    let hits: Vec<String> = arr(res.get("result").and_then(|r| r.get("hits"))).iter().map(|h| s(h.get("id"))).collect();
-    assert_eq!(hits, vec!["y1", "y2"]);
+    let hits: Vec<String> = arr(res.get("result").and_then(|r| r.get("hits"))).iter().map(|h| name_of(&s(h.get("id")))).collect();
+    assert_eq!(hits, vec!["y1", "y2", "y3"]);
     send_json(&mut b, json!({"type": "delta", "lastSeq": 0})).await;
     let d = next(&mut b).await;
     assert_eq!(s(d.get("type")), "delta");
-    assert_eq!(keys(d.get("batch").and_then(|b| b.get("evictedKeys"))), vec!["x1"]);
+    assert!(d.get("batch").unwrap().get("evictedKeys").is_none());
     send_json(&mut b, json!({"type": "mutate", "id": "w1", "mutations": [put("m8", "Issue", "z1", json!({"title": "z", "teamId": "t-a"}), &["a"])]})).await;
     let mut frames = [next(&mut b).await, next(&mut b).await];
     frames.sort_by_key(|f| s(f.get("type")));
     assert_eq!(s(frames[1].get("type")), "result");
-    assert_eq!(num(frames[1].get("result").and_then(|r| r.get("headSeq"))), 8.0);
+    assert_eq!(num(frames[1].get("result").and_then(|r| r.get("headSeq"))), 9.0);
     assert_eq!(event_ids(frames[0].get("batch").unwrap()), vec!["z1"]);
     send_json(&mut b, json!({"type": "aggregate", "id": 2, "spec": {"model": "Issue"}})).await;
     let res = next(&mut b).await;
@@ -804,6 +1024,7 @@ async fn awareness_is_relayed_stamped_and_gone_on_disconnect() {
     let (mut c, _) = connect_async(url("user=uc&groups=other&clientId=cc")).await.unwrap();
     for ws in [&mut a, &mut b, &mut c] {
         send_json(ws, json!({"type": "hello", "schemaVersion": 2, "subscriptions": []})).await;
+        assert_eq!(s(next(ws).await.get("type")), "hello_ack");
         send_json(ws, json!({"type": "ping"})).await;
         assert_eq!(s(next(ws).await.get("type")), "pong");
     }

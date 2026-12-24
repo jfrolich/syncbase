@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build `syncbase-ffi` as a macOS dylib and run the SwiftPM `SyncbaseTests`
-# suite and the Budget Planner's command tests linked against it. Pass `--ephemeral` to use temporary Cargo & SwiftPM
+# suite (with real servers for its end-to-end tests: `bun install` first) and
+# the Budget Planner's command tests linked against it. Pass `--ephemeral` to use temporary Cargo & SwiftPM
 # build directories and remove them on exit.
 set -euo pipefail
 
@@ -56,7 +57,7 @@ run_swift_tests() {
   if [[ -n "$SWIFT_SCRATCH" ]]; then
     args+=(--scratch-path "$SWIFT_SCRATCH/$(basename "$1")")
   fi
-  swift "${args[@]}"
+  bun "$ROOT/scripts/native-test-server.ts" swift "${args[@]}"
 }
 
 run_swift_tests "$ROOT/packages/swift"

@@ -35,7 +35,7 @@ class SyncbaseClientTest {
                 mapOf(
                     "op" to "put",
                     "model" to "Issue",
-                    "id" to "iss-1",
+                    "id" to "69737300-0000-0000-0000-000000000000",
                     "fields" to mapOf(
                         "title" to mapOf("t" to "String", "v" to "Kotlin durability verification"),
                         "priority" to mapOf("t" to "I64", "v" to 1),
@@ -62,7 +62,7 @@ class SyncbaseClientTest {
                 engine.applyServerBatch(serverBatch)
                 assertEquals(1uL, engine.headSeq())
                 engine.flushL0()
-                val fetched = engine.get("Issue", "iss-1")
+                val fetched = engine.get("Issue", "69737300-0000-0000-0000-000000000000")
                 assertNotNull(fetched)
                 assertTrue(fetched.contains("Kotlin durability verification"))
             }
@@ -71,7 +71,7 @@ class SyncbaseClientTest {
             SyncbaseNativeEngine.open(schemaJson, dir.absolutePath).use { reopened ->
                 reopened.setSchemaVersion(1u)
                 assertEquals(1uL, reopened.headSeq())
-                val fetched = reopened.get("Issue", "iss-1")
+                val fetched = reopened.get("Issue", "69737300-0000-0000-0000-000000000000")
                 assertNotNull(fetched)
                 assertTrue(fetched.contains("Kotlin durability verification"))
 

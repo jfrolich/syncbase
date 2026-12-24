@@ -8,6 +8,7 @@ import {
   type ModelClass,
   type OpfsDirectoryHandleLike,
   type OpfsFileHandleLike,
+  type PartitionResolver,
   type RowKey,
   type RowState,
   type RustWasmModule,
@@ -99,6 +100,8 @@ export interface HostStoreOptions {
   models: ModelClass[];
   transport?: SyncTransport;
   commands?: ReadonlyArray<CommandDefinition<any>>;
+  partitions?: PartitionResolver;
+  retryBaseDelayMs?: number;
   clientId?: string;
   userId?: string;
   syncGroups?: string[];
@@ -114,6 +117,8 @@ export function hostStore(opts: HostStoreOptions) {
     wasm: hostWasm,
     ...(opts.transport ? { transport: opts.transport } : {}),
     ...(opts.commands ? { commands: opts.commands } : {}),
+    ...(opts.partitions ? { partitions: opts.partitions } : {}),
+    ...(opts.retryBaseDelayMs !== undefined ? { retryBaseDelayMs: opts.retryBaseDelayMs } : {}),
     dbName: opts.dbName ?? "runtime-test",
     opfsOptions: { getOpfsRoot: async () => opts.opfs ?? null, idleFlushMs: 0 },
   });

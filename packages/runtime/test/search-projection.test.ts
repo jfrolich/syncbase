@@ -4,6 +4,7 @@ import { MemoryObjectStore, ObjectEpochWalStore, ScopedSyncRoom, WorkspaceSequen
   type SearchProjectionEvent, type SearchProjectionOptions } from "../src/index.ts";
 import { bunSqlite, entry, put, del } from "./phase3-helpers.ts";
 import { acl, common, docs, source, targets } from "./scope-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 for (const backend of ["sql", "object"]) {
   test(`${backend}: deleted rows remain dirty across WAL trim and owner restart`, async () => {
@@ -17,14 +18,14 @@ for (const backend of ["sql", "object"]) {
     const open = (epoch: number) => new ScopedSyncRoom({ ...common, acl, objectStore, scopeKey: source.scopeKey, searchProjection,
       deltaPacks: true, ...(backend === "sql" ? { sql } : { ownerEpoch: epoch, walStore: new ObjectEpochWalStore(objectStore, scopeStoragePrefix("org", source.scopeKey)) }) });
     const first = open(1);
-    await first.commitBatch(entry("create", [put("m", { teamId: "eng" }, []), del("m")]));
+    await first.commitBatch(entry("create", [put(rid("m"), { teamId: "eng" }, []), del(rid("m"))]));
     await first.flushL0ToR2();
     first.dispose();
     const next = open(2);
     await next.flushSearchProjection();
     await next.flushSearchProjection();
     expect(emitted).toHaveLength(1);
-    expect(emitted[0]).toMatchObject({ kind: "upsert", sourceSeq: 2, deletes: [{ model: "Issue", id: "m" }] });
+    expect(emitted[0]).toMatchObject({ kind: "upsert", sourceSeq: 2, deletes: [{ model: "Issue", id: rid("m") }] });
     next.dispose();
   });
 
@@ -36,6 +37,8 @@ for (const backend of ["sql", "object"]) {
       ? new DoSqliteProjectionStateStore(sql) : new ObjectProjectionStateStore(objectStore, "search", epoch) });
     const first = open(1);
     const change = { ...source, kind: "aclUpdate" as const, aclSeq: 2, scopeSyncGroups: ["team:2"] };
+    const named = { ...docs(1), upserts: [{ model: "Doc", id: "eng-0", fields: { teamId: "eng" } }] };
+    await expect(first.applyBatch([docs(1), named])).rejects.toThrow("invalid row ID 'eng-0'");
     await first.applyBatch([docs(1, 2), change]);
     const visible = (team: number) => sequencer.readHotRows([`team:${team}`], "Doc").filter(r => r.row.fields.title && !r.row.deletedAt);
     expect(visible(1)).toBeEmpty();
@@ -61,18 +64,18 @@ test("deny-all hides documents across reload until an explicit public grant", as
   await first.emit(docs(1));
   const change = { ...source, kind: "aclUpdate" as const, aclSeq: 2, scopeSyncGroups: [] };
   await first.emit(change);
-  expect(await sequencer.getAuthoritativeRow("Doc", "eng-0")).toBeNull();
+  expect(await sequencer.getAuthoritativeRow("Doc", rid("eng-0"))).toBeNull();
   const next = open();
   await next.emit({ ...change, aclSeq: 3, scopePublic: true });
-  expect(await sequencer.getAuthoritativeRow("Doc", "eng-0")).toMatchObject({ syncGroups: [], fields: { title: { value: "1" } } });
+  expect(await sequencer.getAuthoritativeRow("Doc", rid("eng-0"))).toMatchObject({ syncGroups: [], fields: { title: { value: "1" } } });
   await next.emit(docs(2, 1, "eng", 4));
   await next.emit({ ...docs(3, 1, "eng", 5), scopePublic: true });
-  expect(await sequencer.getAuthoritativeRow("Doc", "eng-0")).toMatchObject({ syncGroups: [], fields: { title: { value: "3" } } });
+  expect(await sequencer.getAuthoritativeRow("Doc", rid("eng-0"))).toMatchObject({ syncGroups: [], fields: { title: { value: "3" } } });
 });
 
 test("replaying an interrupted multi-chunk ACL rewrite finishes all docs, including a late upsert", async () => {
   const objectStore = new MemoryObjectStore();
-  const sequencer = new WorkspaceSequencer({ ...common, objectStore, sql: bunSqlite(), partitionId: "_search", flushThresholdEvents: 10000 });
+  const sequencer = new WorkspaceSequencer({ ...common, objectStore, sql: bunSqlite(), partitionId: "_search", flushThresholdEvents: 10000, flushThresholdBytes: 0 });
   const stateStore = new ObjectProjectionStateStore(objectStore, "search", 1);
   const first = new SearchProjectionIngestor({ sequencer, targets, stateStore });
   await first.emit(docs(1, 401));
@@ -86,9 +89,11 @@ test("replaying an interrupted multi-chunk ACL rewrite finishes all docs, includ
   const next = new SearchProjectionIngestor({ sequencer, targets, stateStore: new ObjectProjectionStateStore(objectStore, "search", 2) });
   await next.resume();
   expect(sequencer.readHotRows(["team:2"], "Doc").filter(r => r.row.fields.title)).toHaveLength(401);
-  await next.emit({ ...source, kind: "upsert", sourceSeq: 4, aclSeq: 2, scopeSyncGroups: ["team:2"], upserts: [], deletes: [{ model: "Doc", id: "eng-401" }] });
-  await next.emit(docs(3, 402));
-  expect(await sequencer.getAuthoritativeRow("Doc", "eng-401")).toBeNull();
+  await next.emit({ ...source, kind: "upsert", sourceSeq: 4, aclSeq: 2, scopeSyncGroups: ["team:2"], upserts: [], deletes: [{ model: "Doc", id: rid("eng-401") }] });
+  const late = docs(3);
+  late.upserts[0]!.id = rid("eng-401");
+  await next.emit(late);
+  expect(await sequencer.getAuthoritativeRow("Doc", rid("eng-401"))).toBeNull();
 });
 
 test("query-only models distinguish absent and empty partition resolvers", async () => {

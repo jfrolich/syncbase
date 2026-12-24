@@ -150,7 +150,7 @@ struct CommandPalette: View {
             let key = q[..<dash].uppercased()
             if let team = workspace.teams.items.first(where: { $0.key == key }) { teamId = team.id }
         }
-        var query = SyncbaseQuery(Issue.self).where("teamId", .string(teamId ?? "eng"))
+        var query = SyncbaseQuery(Issue.self).where("teamId", .string(teamId ?? engTeamId))
         if let filter = searchFilter(q) { query = query.filter(filter) }
         return query.orderBy("sortKey").select(Issue.fields).limit(q.isEmpty ? 6 : 12)
     }

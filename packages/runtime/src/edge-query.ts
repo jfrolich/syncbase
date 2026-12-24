@@ -300,7 +300,7 @@ export interface EdgeQueryOutcome {
   explain?: Record<string, unknown> & { text: string };
   /** Newest seq the answer reflects. */
   headSeq: number;
-  /** Flushed sync cursors, or the full covered heads for query-only projections. */
+  /** Newest seq the answer reflects in each partition, its unflushed tail included. */
   partitionSeqs: Record<string, number>;
   rounds: number;
   /** Executions restarted because an object was gone. */
@@ -516,7 +516,8 @@ async function execute(
         );
         let covered = Math.max(l.headSeq, tail?.headSeq ?? 0);
         for (const r of rows) covered = Math.max(covered, r.row.updatedSeq);
-        partitionSeqs[l.part.id] = p.schema.models[p.spec.model]?.syncMode === "query-only" ? covered : l.headSeq;
+        // The prefix read, not the newest row: a client compares it with its own cursor.
+        partitionSeqs[l.part.id] = Math.max(l.headSeq, tail?.headSeq ?? 0);
         headSeq = Math.max(headSeq, covered);
       });
     } catch (err) {

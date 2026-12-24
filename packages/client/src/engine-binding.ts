@@ -7,7 +7,7 @@
 import type { CommandDefinition } from "./command.ts";
 import { type QueryResult, type WireQueryResult, fromWireQueryResult } from "./query-types.ts";
 import { decodeQueryFrame, decodeRow } from "./row-codec.ts";
-import type { CrdtFieldState, FieldEntry, MutationOp, RowState, ScalarValue } from "./types.ts";
+import { type CrdtFieldState, type FieldEntry, type MutationOp, type RowState, type ScalarValue } from "./types.ts";
 
 /**
  * Structural interface matching the compiled `syncbase-wasm` `WasmEngine` class.
@@ -17,8 +17,9 @@ export interface RustWasmEngineInstance {
   /** Keep confirmed rows without postings (`true`); queries then fail. */
   setRowsOnly?(rowsOnly: boolean): void;
   manifestJson(): string;
+  /** `opJson` of a saved write also holds the `localSeq` it had: it goes back to that place. */
   applyLocal(clientEventId: string, opJson: string): string;
-  applyServerBatch(batchJson: string): string;
+  applyServerBatch(batchJson: string, completions?: Uint8Array): string;
   /** `rows`: rows frame (`encodeRows`); returns affected rows JSON. */
   hydrateRows(rows: Uint8Array, headSeq?: bigint | null): string;
   replaceScopeConfirmed?(modelsJson: string, id: string, rows: Uint8Array): string;
@@ -52,6 +53,7 @@ export interface RustWasmEngineInstance {
   get(model: string, id: string): Uint8Array | undefined;
   getConfirmed?(model: string, id: string): Uint8Array | undefined;
   getRawConfirmed?(model: string, id: string): Uint8Array | undefined;
+  uncoveredRows(modelsJson: string, slicesJson: string): string;
   exportConfirmedRows?(includeTombstones?: boolean | null): Uint8Array;
   purgeUnauthorizedRows?(allowedGroupsJson: string): string;
   evictRows?(keysJson: string): string;
@@ -123,6 +125,14 @@ export interface RustWasmEngineInstance {
   liveRemoteAnswer?(tab: number, subId: number, resultJson: string, rows: Uint8Array): boolean;
   liveGoLocal?(tab: number, subId: number): void;
   /**
+   * RFC 0004 section 6.8, "What a view keeps": the tab keeps the result of the host before this
+   * one (`liveKeep`), and a page that a server's change makes shorter (`liveAsked`), until the
+   * server's answer, `liveGoLocal`, a write that changes the result, or `liveUnanswered`.
+   */
+  liveKeep?(tab: number, subId: number): boolean;
+  liveAsked?(tab: number, subId: number): void;
+  liveUnanswered?(tab: number, subId: number): void;
+  /**
    * RFC 0004 section 6.8, windows: the replica holds a part of the rows the query reads (the
    * server's answer among them), so the engine runs it, with the server's facts (`SubResult`
    * JSON: `count`, `aggregate`, `total`, `hasNext`, `nextCursor`).
@@ -146,6 +156,10 @@ export interface RustWasmEngineInstance {
   liveHeldRows?(tab: number): string;
   queryInOverlay?(overlay: string, specJson: string, filterJson?: string | null): Uint8Array;
   setBlockCacheBytes?(bytes: number): void;
+  /** JSON `IdClash[]`: the IDs two partitions share, met since the last call. */
+  takeIdClashes?(): string | undefined;
+  /** JSON `PendingMutation[]`: unconfirmed writes that went with their row since the last call. */
+  takeDroppedWrites?(): string | undefined;
   countQueryJson?(specJson: string, filterJson?: string | null): number;
   countQueryInOverlayJson?(overlay: string, specJson: string, filterJson?: string | null): number;
   aggregateJson?(specJson: string, filterJson?: string | null): string;
@@ -215,6 +229,7 @@ export interface RustRowStateJson {
   sync_groups_seq?: number;
   sync_groups: string[];
   updated_seq: number;
+  partition?: string;
 }
 
 export function scalarToRustValue(v: ScalarValue): RustValueJson {
@@ -273,6 +288,7 @@ export function rowStateToRustJson(row: RowState): RustRowStateJson {
     sync_groups_seq: row.syncGroupsSeq ?? 0,
     sync_groups: [...row.syncGroups],
     updated_seq: row.updatedSeq,
+    ...(row.partition !== undefined && { partition: row.partition }),
   };
 }
 
@@ -304,6 +320,7 @@ export function rustJsonToRowState(raw: RustRowStateJson): RowState {
     syncGroupsSeq: raw.sync_groups_seq ?? 0,
     syncGroups: [...raw.sync_groups],
     updatedSeq: raw.updated_seq,
+    ...(raw.partition !== undefined && { partition: raw.partition }),
   };
 }
 
@@ -338,12 +355,9 @@ export function rustJsonToOp(raw: Record<string, any>): MutationOp {
 export function commandApply(
   def: CommandDefinition<any>,
 ): (model: string, id: string, row: Uint8Array | undefined, payloadJson: string) => string {
-  return (model, id, row, payloadJson) =>
-    JSON.stringify(
-      def
-        .apply({ model, id, current: row ? decodeRow(row) : null, payload: rustValueToScalar(JSON.parse(payloadJson) as RustValueJson) })
-        .map(opToRustJson),
-    );
+  return (model, id, row, payloadJson) => {
+    return JSON.stringify(def.apply({ model, id, current: row ? decodeRow(row) : null, payload: rustValueToScalar(JSON.parse(payloadJson) as RustValueJson) }).map(opToRustJson));
+  };
 }
 
 export function opToRustJson(op: MutationOp): Record<string, unknown> {

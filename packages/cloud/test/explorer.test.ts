@@ -7,6 +7,7 @@ import { inspectCrdt } from "../src/app/lib/crdt.ts";
 import { openWorkspace } from "../src/app/lib/workspace-sync.ts";
 import { formatRows, parseRows } from "../src/shared/rows.ts";
 import { parseSchema } from "../src/shared/schema.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function field<T extends ReturnType<typeof inspectCrdt>["kind"]>(kind: T, state?: CrdtFieldState) {
   const doc = inspectCrdt(kind, state);
@@ -70,7 +71,7 @@ test("runtime descriptors drive live WASM rows and counts; only server verdicts 
   });
   const client = session.client;
   const spec = { model: "Ticket" };
-  const key = { ...spec, id: "42" };
+  const key = { ...spec, id: rid("42") };
   try {
     await connected.promise;
     const rows = client.subscribe({ mode: "rows", spec });
@@ -81,7 +82,7 @@ test("runtime descriptors drive live WASM rows and counts; only server verdicts 
     const put = session.mutate([{ ...key, op: "put", fields: { rank: 7 }, syncGroups: [] }]);
     await submitted.promise;
     await client.sync();
-    expect(client.result(rows)?.ids).toEqual(["42"]);
+    expect(client.result(rows)?.ids).toEqual([rid("42")]);
     expect(client.result(count)?.count).toBe(1);
     server.process();
     await put;
@@ -89,10 +90,10 @@ test("runtime descriptors drive live WASM rows and counts; only server verdicts 
     const edit = session.mutate([{ ...key, op: "patch", fields: { rank: 9 } }]);
     await submitted.promise;
     await client.sync();
-    expect(client.row("Ticket", "42")?.fields.rank?.value).toBe(9);
+    expect(client.row("Ticket", rid("42"))?.fields.rank?.value).toBe(9);
     server.process(() => "reject");
     await expect(edit).rejects.toThrow("denied");
-    expect(client.row("Ticket", "42")?.fields.rank?.value).toBe(7);
+    expect(client.row("Ticket", rid("42"))?.fields.rank?.value).toBe(7);
     expect(transport.calls.query).toBe(0);
   } finally { session.close(); }
   expect(transport.connected).toBe(false);

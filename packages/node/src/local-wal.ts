@@ -36,7 +36,7 @@ import {
   writeSync,
 } from "node:fs";
 import path from "node:path";
-import { type FollowerFrameStorage, type NodeWalFrame, walJsonParse, walJsonStringify } from "@syncbase/runtime";
+import { type FollowerFrameStorage, type NodeWalFrame, includeWalFrame, walJsonParse, walJsonStringify } from "@syncbase/runtime";
 
 const MAGIC = [0x53, 0x42, 0x4c, 0x57]; // "SBLW"
 const VERSION = 1;
@@ -58,6 +58,7 @@ export interface LocalAppendWalOptions {
 }
 
 interface Segment {
+  version: number;
   seq: number;
   path: string;
   fd: number | null;
@@ -80,10 +81,10 @@ interface Waiter {
 
 const pad10 = (n: number) => String(n).padStart(10, "0");
 
-function fileHeader(): Uint8Array {
+function fileHeader(version: number): Uint8Array {
   const header = new Uint8Array(FILE_HEADER_BYTES);
   header.set(MAGIC, 0);
-  header[4] = VERSION;
+  header[4] = version;
   return header;
 }
 
@@ -94,7 +95,7 @@ function readLocalWalFile(bytes: Uint8Array): { frames: NodeWalFrame[]; validByt
   for (let i = 0; i < MAGIC.length; i++) {
     if (bytes[i] !== MAGIC[i]) throw new Error("not a syncbase local WAL file");
   }
-  if (bytes[4] !== VERSION) throw new Error(`unsupported local WAL version ${bytes[4]}`);
+  if (bytes[4] !== VERSION && bytes[4] !== 4) throw new Error(`unsupported local WAL version ${bytes[4]}`);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const decoder = new TextDecoder();
   let offset = FILE_HEADER_BYTES;
@@ -105,11 +106,9 @@ function readLocalWalFile(bytes: Uint8Array): { frames: NodeWalFrame[]; validByt
     if (start + length > bytes.length) break;
     const payload = bytes.subarray(start, start + length);
     if (Bun.hash.crc32(payload) !== crc) break;
-    try {
-      frames.push(walJsonParse<NodeWalFrame>(decoder.decode(payload)));
-    } catch {
-      break;
-    }
+    const frame = walJsonParse<NodeWalFrame>(decoder.decode(payload));
+    if ((frame.batch.formatVersion ?? VERSION) !== bytes[4]) throw new Error("local WAL frame version mismatch");
+    frames.push(frame);
     offset = start + length;
   }
   return { frames, validBytes: offset };
@@ -181,7 +180,8 @@ export class LocalAppendWal implements FollowerFrameStorage {
     try {
       const log = this.openLog(frame.nodeId);
       let seg = log.segments[log.segments.length - 1];
-      if (!seg || seg.fd === null || seg.bytes >= this.segmentBytes) seg = this.roll(log, seg);
+      const version = frame.batch.formatVersion ?? VERSION;
+      if (!seg || seg.fd === null || seg.bytes >= this.segmentBytes || seg.version !== version) seg = this.roll(log, seg, version);
       const record = encodeRecord(frame);
       writeFully(seg.fd!, record);
       seg.bytes += record.length;
@@ -254,7 +254,7 @@ export class LocalAppendWal implements FollowerFrameStorage {
       }
       let maxBundleSeq = 0;
       for (const f of frames) maxBundleSeq = Math.max(maxBundleSeq, f.bundleSeq);
-      log.segments.push({ seq: seg.seq, path: seg.path, fd: null, bytes: validBytes, maxBundleSeq });
+      log.segments.push({ seq: seg.seq, path: seg.path, fd: null, bytes: validBytes, maxBundleSeq, version: bytes[4] ?? VERSION });
     }
     this._logs.set(nodeId, log);
     return log;
@@ -277,7 +277,7 @@ export class LocalAppendWal implements FollowerFrameStorage {
   }
 
   /** Close `current` (once its writes are synced) and start the next file. */
-  private roll(log: NodeLog, current: Segment | undefined): Segment {
+  private roll(log: NodeLog, current: Segment | undefined, version: number): Segment {
     if (current && current.fd !== null) {
       if (this._dirty.has(current) || this._inSync.has(current)) this._closing.add(current);
       else this.closeFd(current);
@@ -285,9 +285,9 @@ export class LocalAppendWal implements FollowerFrameStorage {
     const seq = (current?.seq ?? 0) + 1;
     const filePath = path.join(log.dir, `${pad10(seq)}.sblog`);
     const fd = openSync(filePath, "wx");
-    const seg: Segment = { seq, path: filePath, fd, bytes: 0, maxBundleSeq: 0 };
+    const seg: Segment = { seq, path: filePath, fd, bytes: 0, maxBundleSeq: 0, version };
     try {
-      writeFully(fd, fileHeader());
+      writeFully(fd, fileHeader(version));
       seg.bytes = FILE_HEADER_BYTES;
       if (this.fsync) {
         fsyncSync(fd);
@@ -341,7 +341,7 @@ export class LocalAppendWal implements FollowerFrameStorage {
         throw err;
       }
       for (const f of readLocalWalFile(bytes).frames) {
-        if (f.bundleSeq > afterBundleSeq) frames.set(`${f.bundleSeq}:${f.frameSeq}`, f);
+        if (f.bundleSeq > afterBundleSeq) includeWalFrame(frames, f);
       }
     }
     return Array.from(frames.values()).sort((a, b) => a.bundleSeq - b.bundleSeq || a.frameSeq - b.frameSeq);

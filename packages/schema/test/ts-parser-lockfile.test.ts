@@ -32,6 +32,7 @@ import {
 } from "../src/index.ts";
 import { MODELS as PARITY_MODELS } from "./fixtures/descriptor-parity-models.ts";
 import { MODELS as UNTYPED_MODELS, Project, Run } from "./fixtures/untyped-models.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 
@@ -411,9 +412,9 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
       expect(partialQuerySpec(store.schema, "Run", "tokensUsed", "1200").filter).toEqual({ type: "eq", field: "tokensUsed", value: 1200 });
 
       // The host opened its engine at the lockfile's version: a store of that version connects and reads.
-      await store.create(Project, { name: "Apollo" }, { id: "p1" }).save();
-      await store.create(Run, { projectId: "p1", tokensUsed: 1200, tags: ["nightly"] }, { id: "r1" }).save();
-      await store.create(Run, { projectId: "p1", tokensUsed: 7 }, { id: "r2" }).save();
+      await store.create(Project, { name: "Apollo" }, { id: rid("p1") }).save();
+      await store.create(Run, { projectId: "p1", tokensUsed: 1200, tags: ["nightly"] }, { id: rid("r1") }).save();
+      await store.create(Run, { projectId: "p1", tokensUsed: 7 }, { id: rid("r2") }).save();
       const read = async <T,>(f: () => T): Promise<T> => {
         f();
         for (let i = 0; i < 3; i++) {
@@ -423,7 +424,7 @@ describe("Static TypeScript schema parser & syncbase.lock.json lockfile", () => 
         return f();
       };
       expect((await read(() => store.query(Run).whereRange("tokensUsed", { gte: 100 }).all())).map((r) => [r.id, r.tags])).toEqual([
-        ["r1", ["nightly"]],
+        [rid("r1"), ["nightly"]],
       ]);
       expect(host.host.opfsHost!.schemaVersion).toBe(3);
       store.dispose();

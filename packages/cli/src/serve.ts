@@ -9,6 +9,8 @@
 import path from "node:path";
 import {
   type AuthenticatedUser,
+  defineSyncbaseApp,
+  type SyncbaseApp,
   DEFAULT_WAL_SEAL_MIN_AGE_MS,
   type KeyPrefixMode,
   type NodeLeaseLostReason,
@@ -29,10 +31,11 @@ import { type SchemaIR, schemaIRToDescriptor } from "@syncbase/schema";
 import { loadSchemaIRFromInput, parseFlags } from "./shared.ts";
 
 export const SERVE_USAGE = [
-  "Usage: syncbase serve --schema <models.ts|schema.ts|syncbase.lock.json> (--jwt-secret <s> | --dev-auth) [flags]",
+  "Usage: syncbase serve (--schema <path> | --server <app.ts>) (--jwt-secret <s> | --dev-auth) [flags]",
   "",
   "  --mode cluster|standalone   cluster replica (default) or a single-workspace server",
   "  --schema <path>             @model classes, a defineSchema module, or a lockfile",
+  "  --server <path>             module with a default defineSyncbaseApp export",
   "  --port <n>                  default 8080                     [PORT]",
   "  --hostname <host>           default 0.0.0.0                  [HOST]",
   "  --advertise <url>           address other replicas reach this one at,",
@@ -112,6 +115,7 @@ export interface ServeS3Config {
 export interface ServeConfig {
   mode: ServeMode;
   schemaPath: string;
+  server?: boolean;
   port: number;
   hostname: string;
   /** `undefined`: the server advertises `http://<hostname>:<port>` with the port it bound. */
@@ -144,6 +148,7 @@ export interface ServeConfig {
 const VALUE_FLAGS = new Set([
   "mode",
   "schema",
+  "server",
   "port",
   "hostname",
   "advertise",
@@ -291,8 +296,10 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
   const walMode = oneOf("wal-mode", "SYNCBASE_WAL_MODE", ["follower", "epoch"] as const) ?? "follower";
   const keyPrefixMode = oneOf("key-prefix-mode", undefined, ["plain", "hashed"] as const);
 
-  const schemaPath = get("schema");
-  if (!schemaPath) throw new ServeUsageError("--schema <path> is required");
+  const server = get("server");
+  if (server && get("schema")) throw new ServeUsageError("choose either --schema or --server");
+  const schemaPath = server ?? get("schema");
+  if (!schemaPath) throw new ServeUsageError("--schema <path> is required unless using --server <path>");
 
   const jwtSecret = get("jwt-secret", "SYNCBASE_JWT_SECRET");
   const devAuth = flags["dev-auth"] === "true";
@@ -322,6 +329,7 @@ export function parseServeConfig(argv: readonly string[], env: Env = process.env
   return {
     mode,
     schemaPath: path.resolve(schemaPath),
+    ...(server && { server: true }),
     port: int("port", "PORT", 65_535) ?? 8080,
     hostname: get("hostname", "HOST") ?? "0.0.0.0",
     ...(advertise !== undefined ? { advertiseUrl: advertise.replace(/\/+$/, "") } : {}),
@@ -472,19 +480,16 @@ export async function startSyncbaseServe(
   const log = opts.log ?? ((line: string) => console.log(line));
   const logError = opts.logError ?? ((line: string) => console.error(line));
 
-  let loaded: LoadedServeSchema;
+  let loaded: LoadedServeSchema & SyncbaseApp;
   try {
-    loaded = await loadServeSchema(config.schemaPath);
+    loaded = config.server ? { ...defineSyncbaseApp((await import(config.schemaPath)).default), ir: null }
+      : await loadServeSchema(config.schemaPath);
   } catch (err) {
     throw new ServeUsageError(
       `cannot load the schema from ${config.schemaPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  const schemaOptions = {
-    ...(loaded.schema ? { schema: loaded.schema } : {}),
-    ...(loaded.models ? { models: loaded.models } : {}),
-    ...(loaded.commands ? { commands: loaded.commands } : {}),
-  };
+  const { ir, ...schemaOptions } = loaded;
 
   const store: S3ObjectStore | FileSystemObjectStore = config.s3
     ? s3Store(config.s3)
@@ -549,7 +554,7 @@ export async function startSyncbaseServe(
       async stop() {
         if (closed) return;
         closed = true;
-        standalone.close();
+        try { await standalone.drain(); } finally { standalone.close(); }
       },
     };
   }
@@ -595,11 +600,11 @@ export async function startSyncbaseServe(
       sealsReported = wouldDelete.length;
     },
     ...(config.keyPrefixMode ? { keyPrefixMode: config.keyPrefixMode } : {}),
-    ...(loaded.ir
+    ...(ir
       ? {
-          schemaVersion: loaded.ir.schemaVersion,
-          minClientSchemaVersion: loaded.ir.minClientVersion,
-          migrations: new MigrationRegistry(loaded.ir.migrations),
+          schemaVersion: ir.schemaVersion,
+          minClientSchemaVersion: ir.minClientVersion,
+          migrations: new MigrationRegistry(ir.migrations),
         }
       : {}),
     onLeaseLost: (reason) => {

@@ -22,6 +22,7 @@ import { decodeUpdateFrame } from "./row-codec.ts";
 import type { ModelClass } from "./decorators.ts";
 import { type SchemaLockfileLike, hostCompatKey, resolveSchema } from "./schema.ts";
 import { HOST_PROTOCOL, SharedSyncbaseHost, type SharedPortLike, type SharedSyncbaseHostOptions } from "./shared-syncbase-host.ts";
+import type { PartitionResolver } from "./partitions.ts";
 import { isRowDeleted, type CrdtFieldState, type MutationOp, type RowKey, type RowState, type SchemaDescriptor } from "./types.ts";
 import type { QuerySpec } from "./query-types.ts";
 import type { RustWasmModule } from "./engine-binding.ts";
@@ -51,12 +52,10 @@ export interface LiveSubscribeRequest {
    */
   slice?: { model: string; indexName: string; keyValue: string };
   /**
-   * The tab shows a result for this query already (a resubscribe after its host changed): if
-   * the new host holds it for its slice, the view keeps that result until the replica answers;
-   * the server is not asked (its answer would be a second change, and one without the writes
-   * the new host restored).
+   * The rows of the result the tab shows for this query already (a resubscribe after its host
+   * changed): the view keeps that result until the new host has one at least as new.
    */
-  shown?: boolean;
+  shown?: string[];
 }
 
 /** A subscription's result (Rust `SubResult`). */
@@ -147,7 +146,8 @@ export type LiveTabMessage =
   | { kind: "subscribe"; req: LiveSubscribeRequest }
   | { kind: "unsubscribe"; subId: number }
   | { kind: "read"; reqId: number; keys: RowKey[]; view?: string }
-  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string }
+  /** `shown`: the partition of the row the tab shows (`MutationOp.partition`). */
+  | { kind: "mutate"; localSeq: number; clientEventId: string; op: MutationOp; overlay?: string; scopeKey?: string; shown?: string }
   /** `reqId`: answered as a `read` once the host processed the release (rows of updates taken before it are dropped). */
   | { kind: "release"; keys: RowKey[]; view?: string; reqId?: number }
   | { kind: "overlay"; action: "create" | "discard" | "promote"; name: string; fromOptimistic?: boolean };
@@ -190,6 +190,13 @@ interface HeldRow {
   decoded?: RowState;
   delta?: { base: HeldRow; fields: LiveCrdtDelta["fields"] };
   depth?: number;
+}
+
+/** A row of an update whose last part has not arrived. */
+interface HeldPart {
+  held: HeldRow;
+  ref: LiveUpdateEvent["rows"][number];
+  gone: boolean;
 }
 
 /**
@@ -253,12 +260,10 @@ export const EAGER_DECODE_ROWS = 200;
  * updates in order, and numbers optimistic writes. The main-thread cache
  * (`cache.ts`) is built on it.
  *
- * An update in parts (`more`): rows apply as each part arrives (a row only
- * ever gets newer); the first result of a subscription applies at once;
- * changed results of subscriptions that already had one, removals,
- * acknowledgements and rejects apply together with the last part, so the
- * tab never shows some of the results of one change without the others
- * (RFC 0004 section 6.2).
+ * An update in parts (`more`) applies as a whole with its last part, so the
+ * tab never shows some of one change without the rest (RFC 0004 section
+ * 6.2). Only the first result of a subscription applies at once, with its
+ * rows, when none of them is a newer version of a row the tab has.
  */
 export class LiveHostClient {
   private _port: SharedPortLike;
@@ -268,7 +273,9 @@ export class LiveHostClient {
   private readonly _rows = new Map<string, HeldRow>();
   private readonly _listeners = new Set<(header: LiveUpdateHeader, ev: LiveUpdateEvent) => void>();
   private readonly _reads = new Map<number, (found: RowKey[]) => void>();
-  /** Changed results and removals of an update whose last part has not arrived. */
+  /** What came of an update whose last part has not arrived. */
+  private readonly _heldRows = new Map<string, HeldPart>();
+  private readonly _heldReads: NonNullable<LiveUpdateHeader["reads"]> = [];
   private readonly _heldResults = new Map<number, LiveResult>();
   private readonly _heldRemovals = new Map<string, { view?: string; model: string; id: string }>();
   /** Rows held before a rebind, not yet sent again by the new host (dropped after its first full update). */
@@ -359,7 +366,7 @@ export class LiveHostClient {
 
   /** The update in flight has parts left (results wait for them). */
   get midUpdate(): boolean {
-    return this._heldResults.size > 0 || this._heldRemovals.size > 0;
+    return this._heldRows.size > 0 || this._heldResults.size > 0 || this._heldRemovals.size > 0 || this._heldReads.length > 0;
   }
 
   /** Live messages of this turn, posted together (`flush`). */
@@ -416,7 +423,9 @@ export class LiveHostClient {
   mutate(op: MutationOp, opts: { clientEventId?: string; overlay?: string; scopeKey?: string } = {}): number {
     const localSeq = ++this._localSeq;
     const clientEventId = opts.clientEventId ?? `live-${Date.now().toString(36)}-${localSeq}-${Math.random().toString(36).slice(2, 8)}`;
-    const w = { localSeq, clientEventId, op, ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
+    const row = this.row(op.model, op.id, opts.overlay);
+    const shown = row && !isRowDeleted(row) ? row.partition : undefined;
+    const w = { localSeq, clientEventId, op, ...(shown !== undefined && { shown }), ...(opts.scopeKey && { scopeKey: opts.scopeKey }), ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}) };
     this._unacked.push(w);
     this.send({ kind: "mutate", ...w });
     return localSeq;
@@ -451,6 +460,7 @@ export class LiveHostClient {
   forget(model: string, id: string, view?: string): void {
     const vk = viewKey(view, model, id);
     this._rows.delete(vk);
+    this._heldRows.delete(vk);
     this._staleRows?.delete(vk);
   }
 
@@ -466,6 +476,7 @@ export class LiveHostClient {
     for (const k of keys) {
       const vk = viewKey(view, k.model, k.id);
       this._rows.delete(vk);
+      this._heldRows.delete(vk);
       this._staleRows?.delete(vk);
       this._releasing.set(vk, reqId);
     }
@@ -475,6 +486,11 @@ export class LiveHostClient {
 
   overlay(action: "create" | "discard" | "promote", name: string, fromOptimistic = false): void {
     this.send({ kind: "overlay", action, name, fromOptimistic });
+  }
+
+  /** Forget the messages queued for a host that was replaced. */
+  dropQueued(): void {
+    this._outbox = [];
   }
 
   /**
@@ -489,8 +505,8 @@ export class LiveHostClient {
    * are dropped then. Results stay until their new answer arrives.
    */
   rebind(port?: SharedPortLike): void {
-    // Messages queued for the old host: the resubscribes and re-sends below replace them.
-    this._outbox = [];
+    // The resubscribes and re-sends below replace them.
+    this.dropQueued();
     if (port && port !== this._port) {
       this._port.removeEventListener?.("message", this._onMessage);
       this._port = port;
@@ -504,6 +520,8 @@ export class LiveHostClient {
     // The new host holds nothing for this tab: no release is outstanding there.
     this._releasing.clear();
     this._releaseAcks.clear();
+    this._heldRows.clear();
+    this._heldReads.length = 0;
     this._heldResults.clear();
     this._heldRemovals.clear();
     // The new host says again whether it is durable, and counts epochs from its own start.
@@ -515,7 +533,8 @@ export class LiveHostClient {
     this._unanswered.clear();
     for (const req of this._requests.values()) {
       this._unanswered.add(req.subId);
-      this.send({ kind: "subscribe", req: this._results.has(req.subId) ? { ...req, shown: true } : req });
+      const result = this._results.get(req.subId);
+      this.send({ kind: "subscribe", req: result ? { ...req, shown: result.ids ?? [] } : req });
     }
     const resend = [...this._forwarded.values(), ...this._unacked].sort((a, b) => a.localSeq - b.localSeq);
     for (const w of resend) this.send({ kind: "mutate", ...w });
@@ -666,6 +685,16 @@ export class LiveHostClient {
       if (!this._releaseAcks.delete(read.reqId)) continue;
       for (const [vk, id] of this._releasing) if (id === read.reqId) this._releasing.delete(vk);
     }
+    const show = (vk: string, { held, ref, gone }: HeldPart): void => {
+      this._rows.set(vk, held);
+      if (this._staleRows?.size) this._staleRows.delete(vk);
+      rows.push(ref);
+      if (gone) deleted.push(ref);
+    };
+    if (!more) {
+      for (const [vk, part] of this._heldRows) show(vk, part);
+      this._heldRows.clear();
+    }
     let i = 0;
     const releasing = this._releasing.size > 0;
     for (const rv of h.rowViews ?? []) {
@@ -681,7 +710,7 @@ export class LiveHostClient {
           // A CRDT delta: applied to the held row when the row is read (most rows of a large
           // update are never read: RFC 0004 section 10.8). None held: the tab released it and the
           // host has not seen that yet (it forgets the row when it does), so the delta is dropped.
-          const base = this._rows.get(vk);
+          const base = this._heldRows.get(vk)?.held ?? this._rows.get(vk);
           if (!base) continue;
           held = { frame, index: i, delta: { base, fields: delta }, depth: (base.decoded ? 0 : (base.depth ?? 0)) + 1 };
           if (eager || held.depth! > MAX_DELTA_CHAIN) this.decodeHeld(held);
@@ -691,34 +720,43 @@ export class LiveHostClient {
           if (eager) this.rowsDecoded++;
           gone = held.decoded ? isRowDeleted(held.decoded) : frame.deletedAt(i);
         }
-        this._rows.set(vk, held);
-        if (this._staleRows?.size) this._staleRows.delete(vk);
         if (this._heldRemovals.size > 0) this._heldRemovals.delete(vk);
-        const r = rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk };
-        rows.push(r);
-        if (gone) deleted.push(r);
+        const ref = rv.view !== undefined ? { view: rv.view, model: key.model, id: key.id, vk } : { model: key.model, id: key.id, vk };
+        if (more) this._heldRows.set(vk, { held, ref, gone });
+        else show(vk, { held, ref, gone });
       }
     }
     for (const r of h.removed ?? []) this._heldRemovals.set(viewKey(r.view, r.model, r.id), r);
     const results: LiveResult[] = [];
     for (const r of h.results ?? []) {
-      if (!this._requests.has(r.subId)) continue;
+      const req = this._requests.get(r.subId);
+      if (!req) continue;
       this._unanswered.delete(r.subId);
-      if (!this._results.has(r.subId)) {
-        this._results.set(r.subId, r);
-        this._heldResults.delete(r.subId);
-        results.push(r);
-      } else {
-        this._heldResults.set(r.subId, r);
+      this._heldResults.set(r.subId, r);
+      if (!more || this._results.has(r.subId)) continue;
+      const view = req.overlay ?? (req.confirmed ? "__confirmed" : undefined);
+      const parts = (r.ids ?? []).flatMap((id): Array<[string, HeldPart]> => {
+        const vk = viewKey(view, req.spec.model, id);
+        const part = this._heldRows.get(vk);
+        return part ? [[vk, part]] : [];
+      });
+      if (parts.some(([vk]) => this._rows.has(vk) || this._staleRows?.has(vk))) continue;
+      for (const [vk, part] of parts) {
+        this._heldRows.delete(vk);
+        show(vk, part);
       }
+      this._heldResults.delete(r.subId);
+      this._results.set(r.subId, r);
+      results.push(r);
     }
-    for (const read of reads) {
-      this._reads.get(read.reqId)?.(read.found);
-      this._reads.delete(read.reqId);
-    }
+    this._heldReads.push(...reads);
     const removed: LiveUpdateEvent["removed"] = [];
     const rejects: LiveReject[] = [];
     if (!more) {
+      for (const read of this._heldReads.splice(0)) {
+        this._reads.get(read.reqId)?.(read.found);
+        this._reads.delete(read.reqId);
+      }
       for (const [vk, r] of this._heldRemovals) {
         this._rows.delete(vk);
         this._staleRows?.delete(vk);
@@ -810,6 +848,12 @@ export interface SyncbaseHostOptions extends Omit<SharedSyncbaseHostOptions, "sc
    */
   commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
   /**
+   * How the server splits the workspace (the resolver it was given). With a split by sync group,
+   * field or a custom rule, the host names the partition of each write: that of the row it holds,
+   * or what a new row's data gives.
+   */
+  partitions?: PartitionResolver;
+  /**
    * The app's schema version (default: the lockfile's, else 1). The host saves it with its replica and migrates a
    * replica saved at an older version when it opens it (`migrations`); a tab whose
    * `SyncedStore.schemaVersion` differs is refused at connect (`UpgradeRequiredError`, RFC 0004
@@ -856,7 +900,7 @@ declare const __SYNCBASE_BUILD_TIME__: number | undefined;
 function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostOptions["loadWasm"] }): SharedSyncbaseHostOptions {
   const resolved = opts.schema ? null : opts.models || opts.lockfile ? resolveSchema(opts) : null;
   const schema = opts.schema ?? resolved?.schema;
-  const { commands, migrations, models: _models, lockfile: _lockfile, schemaVersion: _version, buildTime: _buildTime, ...rest } = opts;
+  const { commands, migrations, partitions, models: _models, lockfile: _lockfile, schemaVersion: _version, buildTime: _buildTime, ...rest } = opts;
   const schemaVersion = resolved?.schemaVersion ?? opts.schemaVersion;
   return {
     ...rest,
@@ -867,6 +911,7 @@ function hostOptions(opts: SyncbaseHostOptions & { loadWasm: SharedSyncbaseHostO
       ...(commands ? { commands } : {}),
       ...(schemaVersion !== undefined ? { schemaVersion } : {}),
       ...(migrations ? { migrations } : {}),
+      ...(partitions ? { partitions } : {}),
     },
   };
 }

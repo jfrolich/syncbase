@@ -1,9 +1,10 @@
 import * as Y from "yjs";
-import type { PendingMutation } from "@syncbase/client";
+import { type PendingMutation, stableId } from "@syncbase/client";
+import { TEAM_GROUPS, TEAM_IDS } from "../src/shared/models.ts";
 import { DESCRIPTION_FRAGMENT, writeRichText } from "../src/shared/rich-text.ts";
 
 /** Sync groups the Linear demo seed writes into. */
-export const LINEAR_SEED_GROUPS = ["team:eng", "team:des", "team:plt"];
+export const LINEAR_SEED_GROUPS = TEAM_GROUPS;
 
 /** A description document as the rich-text editor stores it, built here without the editor. */
 function richTextUpdate(markdown: string): Uint8Array {
@@ -30,169 +31,169 @@ export function linearSeedMutations(): PendingMutation[] {
   // Seed a realistic Linear workspace: Users, Teams, Cycles, Projects, Issues, Comments, Yjs docs!
   const seedOps: Array<{ id: string; op: any }> = [
     // Users
-    { id: "u-jaap", op: { op: "put", model: "User", id: "u-jaap", fields: { name: "Jaap Frolich", handle: "jaap", color: "#5e6ad2" }, syncGroups: [] } },
-    { id: "u-elena", op: { op: "put", model: "User", id: "u-elena", fields: { name: "Elena Rostova", handle: "elena", color: "#e5484d" }, syncGroups: [] } },
-    { id: "u-marcus", op: { op: "put", model: "User", id: "u-marcus", fields: { name: "Marcus Chen", handle: "marcus", color: "#30a46c" }, syncGroups: [] } },
+    { id: "u-jaap", op: { op: "put", model: "User", id: stableId("u-jaap"), fields: { name: "Jaap Frolich", handle: "jaap", color: "#5e6ad2" }, syncGroups: [] } },
+    { id: "u-elena", op: { op: "put", model: "User", id: stableId("u-elena"), fields: { name: "Elena Rostova", handle: "elena", color: "#e5484d" }, syncGroups: [] } },
+    { id: "u-marcus", op: { op: "put", model: "User", id: stableId("u-marcus"), fields: { name: "Marcus Chen", handle: "marcus", color: "#30a46c" }, syncGroups: [] } },
     // Teams
-    { id: "t-eng", op: { op: "put", model: "Team", id: "eng", fields: { name: "Sync Engine", key: "SYN", icon: "⚡", color: "#5e6ad2" }, syncGroups: [] } },
-    { id: "t-des", op: { op: "put", model: "Team", id: "des", fields: { name: "Product Design", key: "DES", icon: "◈", color: "#e5484d" }, syncGroups: [] } },
-    { id: "t-plt", op: { op: "put", model: "Team", id: "plt", fields: { name: "Cloud Platform", key: "PLT", icon: "▲", color: "#26b5ce" }, syncGroups: [] } },
+    { id: "t-eng", op: { op: "put", model: "Team", id: TEAM_IDS.eng, fields: { name: "Sync Engine", key: "SYN", icon: "⚡", color: "#5e6ad2" }, syncGroups: [] } },
+    { id: "t-des", op: { op: "put", model: "Team", id: TEAM_IDS.des, fields: { name: "Product Design", key: "DES", icon: "◈", color: "#e5484d" }, syncGroups: [] } },
+    { id: "t-plt", op: { op: "put", model: "Team", id: TEAM_IDS.plt, fields: { name: "Cloud Platform", key: "PLT", icon: "▲", color: "#26b5ce" }, syncGroups: [] } },
     // Cycles
-    { id: "cyc-14", op: { op: "put", model: "Cycle", id: "cyc-14", fields: { name: "Cycle 14", teamId: "eng", rangeLabel: "Nov 18 – Dec 1", active: true }, syncGroups: [] } },
-    { id: "cyc-15", op: { op: "put", model: "Cycle", id: "cyc-15", fields: { name: "Cycle 15", teamId: "eng", rangeLabel: "Dec 2 – Dec 15", active: false }, syncGroups: [] } },
+    { id: "cyc-14", op: { op: "put", model: "Cycle", id: stableId("cyc-14"), fields: { name: "Cycle 14", teamId: TEAM_IDS.eng, rangeLabel: "Nov 18 – Dec 1", active: true }, syncGroups: [] } },
+    { id: "cyc-15", op: { op: "put", model: "Cycle", id: stableId("cyc-15"), fields: { name: "Cycle 15", teamId: TEAM_IDS.eng, rangeLabel: "Dec 2 – Dec 15", active: false }, syncGroups: [] } },
     // Projects
-    { id: "proj-lsm", op: { op: "put", model: "Project", id: "proj-lsm", fields: { name: "R2 Segment Engine", status: "In Progress", color: "#5e6ad2", targetDate: "Dec 12" }, syncGroups: [] } },
-    { id: "proj-crdt", op: { op: "put", model: "Project", id: "proj-crdt", fields: { name: "Collaborative Rich Text", status: "In Progress", color: "#26b5ce", targetDate: "Dec 20" }, syncGroups: [] } },
+    { id: "proj-lsm", op: { op: "put", model: "Project", id: stableId("proj-lsm"), fields: { name: "R2 Segment Engine", status: "In Progress", color: "#5e6ad2", targetDate: "Dec 12" }, syncGroups: [] } },
+    { id: "proj-crdt", op: { op: "put", model: "Project", id: stableId("proj-crdt"), fields: { name: "Collaborative Rich Text", status: "In Progress", color: "#26b5ce", targetDate: "Dec 20" }, syncGroups: [] } },
     // Sync Engine Issues
     {
       id: "syn-101",
       op: {
-        op: "put", model: "Issue", id: "syn-101",
+        op: "put", model: "Issue", id: stableId("syn-101"),
         fields: {
           identifier: "SYN-101", title: "Range-read posting blocks from R2 without loading full segments",
           status: "in_progress", priority: 1, estimate: 5, sortKey: "a1",
-          labels: ["storage", "perf"], teamId: "eng", assigneeId: "u-jaap", cycleId: "cyc-14", projectId: "proj-lsm",
+          labels: ["storage", "perf"], teamId: TEAM_IDS.eng, assigneeId: stableId("u-jaap"), cycleId: stableId("cyc-14"), projectId: stableId("proj-lsm"),
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-101-doc",
       op: {
-        op: "crdtUpdate", model: "Issue", id: "syn-101", field: "description",
+        op: "crdtUpdate", model: "Issue", id: stableId("syn-101"), field: "description",
         update: richTextUpdate("## Goal\nKeep stateless edge Worker memory under 2 MB when serving `/sync/partial` from 100 MB R2 segments.\n\n## Plan\n1. Suffix-read 32-byte trailer (`SBSEG001`)\n2. Range-read CRC32-verified footer and cache per immutable segment\n3. Binary-search posting block + target data blocks"),
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-102",
       op: {
-        op: "put", model: "Issue", id: "syn-102",
+        op: "put", model: "Issue", id: stableId("syn-102"),
         fields: {
           identifier: "SYN-102", title: "Streaming k-way compaction on Cloudflare alarm + atomic manifest swap",
           status: "in_review", priority: 2, estimate: 8, sortKey: "a2",
-          labels: ["storage", "cf"], teamId: "eng", assigneeId: "u-marcus", cycleId: "cyc-14", projectId: "proj-lsm",
+          labels: ["storage", "cf"], teamId: TEAM_IDS.eng, assigneeId: stableId("u-marcus"), cycleId: stableId("cyc-14"), projectId: stableId("proj-lsm"),
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-102-doc",
       op: {
-        op: "crdtUpdate", model: "Issue", id: "syn-102", field: "description",
+        op: "crdtUpdate", model: "Issue", id: stableId("syn-102"), field: "description",
         update: richTextUpdate("Merge L0 segments out-of-band and commit compaction via a generation-checked manifest swap on `SequencerDO`.\n\n- Runs from a single alarm, never from the commit path\n- Old segments are deleted only after the swap is durable"),
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-103",
       op: {
-        op: "put", model: "Issue", id: "syn-103",
+        op: "put", model: "Issue", id: stableId("syn-103"),
         fields: {
           identifier: "SYN-103", title: "Adaptive write coalescing in FanoutDO under reconnect storms",
           status: "todo", priority: 2, estimate: 3, sortKey: "a3",
-          labels: ["realtime"], teamId: "eng", assigneeId: "u-jaap", cycleId: "cyc-14", projectId: "proj-lsm",
+          labels: ["realtime"], teamId: TEAM_IDS.eng, assigneeId: stableId("u-jaap"), cycleId: stableId("cyc-14"), projectId: stableId("proj-lsm"),
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-104",
       op: {
-        op: "put", model: "Issue", id: "syn-104",
+        op: "put", model: "Issue", id: stableId("syn-104"),
         fields: {
           identifier: "SYN-104", title: "Commutative Yjs CRDT field compaction & checkpointing",
           status: "todo", priority: 3, estimate: 5, sortKey: "a4",
-          labels: ["crdt"], teamId: "eng", assigneeId: "u-elena", cycleId: "cyc-14", projectId: "proj-crdt",
+          labels: ["crdt"], teamId: TEAM_IDS.eng, assigneeId: stableId("u-elena"), cycleId: stableId("cyc-14"), projectId: stableId("proj-crdt"),
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-105",
       op: {
-        op: "put", model: "Issue", id: "syn-105",
+        op: "put", model: "Issue", id: stableId("syn-105"),
         fields: {
           identifier: "SYN-105", title: "LRU dehydration of unwatched ReactiveCollections above 50k rows",
           status: "backlog", priority: 4, estimate: 3, sortKey: "a5",
-          labels: ["memory", "client"], teamId: "eng", assigneeId: "u-marcus", cycleId: "cyc-15", projectId: "proj-lsm",
+          labels: ["memory", "client"], teamId: TEAM_IDS.eng, assigneeId: stableId("u-marcus"), cycleId: stableId("cyc-15"), projectId: stableId("proj-lsm"),
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "syn-106",
       op: {
-        op: "put", model: "Issue", id: "syn-106",
+        op: "put", model: "Issue", id: stableId("syn-106"),
         fields: {
           identifier: "SYN-106", title: "Custom zero-dependency signal core with React 19 Suspense support",
           status: "done", priority: 2, estimate: 5, sortKey: "a6",
-          labels: ["react", "client"], teamId: "eng", assigneeId: "u-jaap", cycleId: "cyc-14", projectId: "proj-crdt",
+          labels: ["react", "client"], teamId: TEAM_IDS.eng, assigneeId: stableId("u-jaap"), cycleId: stableId("cyc-14"), projectId: stableId("proj-crdt"),
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     // Design Issues
     {
       id: "des-201",
       op: {
-        op: "put", model: "Issue", id: "des-201",
+        op: "put", model: "Issue", id: stableId("des-201"),
         fields: {
           identifier: "DES-201", title: "Command menu (Cmd+K) fuzzy scoring and keyboard shortcut badges",
           status: "in_progress", priority: 2, estimate: 3, sortKey: "a1",
-          labels: ["ux"], teamId: "des", assigneeId: "u-elena", cycleId: "", projectId: "proj-crdt",
+          labels: ["ux"], teamId: TEAM_IDS.des, assigneeId: stableId("u-elena"), cycleId: "", projectId: stableId("proj-crdt"),
         },
-        syncGroups: ["team:des"],
+        syncGroups: [`team:${TEAM_IDS.des}`],
       },
     },
     {
       id: "des-202",
       op: {
-        op: "put", model: "Issue", id: "des-202",
+        op: "put", model: "Issue", id: stableId("des-202"),
         fields: {
           identifier: "DES-202", title: "Kanban board column density & priority iconography",
           status: "done", priority: 3, estimate: 2, sortKey: "a2",
-          labels: ["ui"], teamId: "des", assigneeId: "u-elena", cycleId: "", projectId: "",
+          labels: ["ui"], teamId: TEAM_IDS.des, assigneeId: stableId("u-elena"), cycleId: "", projectId: "",
         },
-        syncGroups: ["team:des"],
+        syncGroups: [`team:${TEAM_IDS.des}`],
       },
     },
     // Platform Issues
     {
       id: "plt-301",
       op: {
-        op: "put", model: "Issue", id: "plt-301",
+        op: "put", model: "Issue", id: stableId("plt-301"),
         fields: {
           identifier: "PLT-301", title: "Shrink syncbase_wasm_bg.wasm with wasm-opt -Oz and LTO strip",
           status: "todo", priority: 3, estimate: 2, sortKey: "a1",
-          labels: ["wasm", "build"], teamId: "plt", assigneeId: "u-marcus", cycleId: "", projectId: "proj-lsm",
+          labels: ["wasm", "build"], teamId: TEAM_IDS.plt, assigneeId: stableId("u-marcus"), cycleId: "", projectId: stableId("proj-lsm"),
         },
-        syncGroups: ["team:plt"],
+        syncGroups: [`team:${TEAM_IDS.plt}`],
       },
     },
     // Comments (partial loaded per issue!)
     {
       id: "cmt-1",
       op: {
-        op: "put", model: "Comment", id: "cmt-1",
+        op: "put", model: "Comment", id: stableId("cmt-1"),
         fields: {
-          issueId: "syn-101", teamId: "eng", authorId: "u-marcus",
+          issueId: stableId("syn-101"), teamId: TEAM_IDS.eng, authorId: stableId("u-marcus"),
           body: "Verified range reads only fetch 3 blocks on a 40-issue multi-block segment.",
           createdAt: Date.now() - 3600_000,
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
     {
       id: "cmt-2",
       op: {
-        op: "put", model: "Comment", id: "cmt-2",
+        op: "put", model: "Comment", id: stableId("cmt-2"),
         fields: {
-          issueId: "syn-101", teamId: "eng", authorId: "u-elena",
+          issueId: stableId("syn-101"), teamId: TEAM_IDS.eng, authorId: stableId("u-elena"),
           body: "Caching the decoded footer per immutable segment id drops repeat partial loads to 2 range reads.",
           createdAt: Date.now() - 1200_000,
         },
-        syncGroups: ["team:eng"],
+        syncGroups: [`team:${TEAM_IDS.eng}`],
       },
     },
   ];
@@ -203,13 +204,13 @@ export function linearSeedMutations(): PendingMutation[] {
 /* ─────────────────────── Bulk issues (benchmarks) ─────────────────────── */
 
 const BULK_TEAMS = [
-  { id: "eng", key: "SYN" },
-  { id: "des", key: "DES" },
-  { id: "plt", key: "PLT" },
+  { id: TEAM_IDS.eng, key: "SYN" },
+  { id: TEAM_IDS.des, key: "DES" },
+  { id: TEAM_IDS.plt, key: "PLT" },
 ] as const;
-const BULK_USERS = ["u-jaap", "u-elena", "u-marcus", ""];
-const BULK_CYCLES = ["cyc-14", "cyc-15", "", "", ""];
-const BULK_PROJECTS = ["proj-lsm", "proj-crdt", "", ""];
+const BULK_USERS = [stableId("u-jaap"), stableId("u-elena"), stableId("u-marcus"), ""];
+const BULK_CYCLES = [stableId("cyc-14"), stableId("cyc-15"), "", "", ""];
+const BULK_PROJECTS = [stableId("proj-lsm"), stableId("proj-crdt"), "", ""];
 const BULK_LABELS = ["storage", "perf", "cf", "realtime", "crdt", "memory", "client", "react", "ux", "ui", "wasm", "build", "bug", "docs"];
 /** Status mix of a long-lived workspace: most issues are done or in the backlog. */
 const BULK_STATUSES: Array<[string, number]> = [
@@ -248,6 +249,9 @@ function bulkDescriptions(): Uint8Array[] {
   return out;
 }
 
+/** The ID of bulk issue `i`; issue `i` belongs to team `i % 3`. */
+export const bulkIssueId = (i: number) => stableId("bulk", String(i));
+
 /**
  * `count` issues of realistic size (about 1 KB with the description) spread over the three
  * teams, with the status mix of a long-lived workspace, labels, assignees, cycles and projects.
@@ -270,7 +274,7 @@ export function linearBulkIssueMutations(count: number, firstLocalSeq = 1): Pend
     }
     const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rnd() * xs.length)]!;
     const labels = Array.from(new Set(Array.from({ length: Math.floor(rnd() * 3) }, () => pick(BULK_LABELS))));
-    const id = `bulk-${team.id}-${i}`;
+    const id = bulkIssueId(i);
     const groups = [`team:${team.id}`];
     out.push({
       localSeq: firstLocalSeq + out.length,
@@ -289,7 +293,7 @@ export function linearBulkIssueMutations(count: number, firstLocalSeq = 1): Pend
           labels,
           teamId: team.id,
           assigneeId: pick(BULK_USERS),
-          cycleId: team.id === "eng" ? pick(BULK_CYCLES) : "",
+          cycleId: team.id === TEAM_IDS.eng ? pick(BULK_CYCLES) : "",
           projectId: pick(BULK_PROJECTS),
         },
         syncGroups: groups,

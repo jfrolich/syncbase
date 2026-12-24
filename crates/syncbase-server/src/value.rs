@@ -213,15 +213,16 @@ fn str_of(v: &WireValue) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn string_list(v: Option<&WireValue>) -> Result<Option<Vec<String>>, String> {
+pub(crate) fn sync_groups(v: Option<&WireValue>) -> Result<Option<Vec<String>>, String> {
     match v {
         None | Some(WireValue::Null) | Some(WireValue::Undefined) => Ok(None),
         Some(WireValue::Array(items)) => items
             .iter()
             .map(|i| {
                 i.as_str()
+                    .filter(|g| crate::auth::valid_group(g))
                     .map(str::to_string)
-                    .ok_or_else(|| "syncGroups must be strings".to_string())
+                    .ok_or_else(|| "invalid sync group name".to_string())
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
@@ -249,7 +250,7 @@ pub fn mutation_op(v: &WireValue) -> Result<MutationOp, String> {
         .and_then(WireValue::as_str)
         .ok_or("mutation op needs `id`")?
         .to_string();
-    let groups = string_list(v.get("syncGroups"))?;
+    let groups = sync_groups(v.get("syncGroups"))?;
     let fields = || -> Result<BTreeMap<String, Value>, String> {
         match v.get("fields") {
             Some(WireValue::Object(entries)) => Ok(entries
@@ -326,16 +327,11 @@ pub fn mutation_op(v: &WireValue) -> Result<MutationOp, String> {
 }
 
 /// A committed event as clients read it (`syncGroups`: the row's groups
-/// after it, `removedSyncGroups`: the ones it lost), written straight from
-/// the record.
+/// after it), written straight from the record.
 pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
     let ev = &r.event;
-    let (after, removed) = (&r.groups.after, &r.groups.removed);
-    e.obj(
-        3 + usize::from(!after.is_empty())
-            + usize::from(ev.coalesced_client_event_ids.is_some())
-            + usize::from(!removed.is_empty()),
-    );
+    let after = &r.groups.after;
+    e.obj(3 + usize::from(!after.is_empty()));
     e.key("seq");
     seq(e, ev.seq);
     e.key("clientEventId");
@@ -348,14 +344,6 @@ pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
     if !after.is_empty() {
         e.key("syncGroups");
         str_array(e, after);
-    }
-    if let Some(c) = &ev.coalesced_client_event_ids {
-        e.key("coalescedClientEventIds");
-        str_array(e, c);
-    }
-    if !removed.is_empty() {
-        e.key("removedSyncGroups");
-        str_array(e, removed);
     }
     e.end();
 }
@@ -592,14 +580,15 @@ pub fn delta<E: Emit + ?Sized>(e: &mut E, d: &Delta) {
     );
 }
 
-/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion }`.
+/// `/sync/bootstrap`: `{ rows: [{ key, row }], headSeq, schemaVersion, syncGroups }`.
 pub fn bootstrap<E: Emit + ?Sized>(
     e: &mut E,
     rows: &[(RowKey, RowState)],
     head_seq: u64,
     schema_version: u32,
+    sync_groups: &[String],
 ) {
-    e.obj(3);
+    e.obj(4);
     e.key("rows");
     e.arr(rows.len());
     for (k, row) in rows {
@@ -615,6 +604,8 @@ pub fn bootstrap<E: Emit + ?Sized>(
     e.num(head_seq as f64);
     e.key("schemaVersion");
     e.num(f64::from(schema_version));
+    e.key("syncGroups");
+    str_array(e, sync_groups);
     e.end();
 }
 
@@ -788,7 +779,7 @@ pub fn read_body(body: &WireValue) -> Result<ReadBody, String> {
     }
     Ok(ReadBody {
         spec: query_spec(spec)?,
-        sync_groups: string_list(body.get("syncGroups"))?,
+        sync_groups: sync_groups(body.get("syncGroups"))?,
     })
 }
 
@@ -1127,14 +1118,13 @@ mod tests {
     #[test]
     fn records_write_as_the_client_reads_them() {
         let op = mutation_op(&parse_json(br#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done","n":5,"meta":{"k":[1]}},"syncGroups":["t:2"]}"#).unwrap()).unwrap();
-        let mut ev = syncbase_core::CommittedEvent::new(7, Some("c1".into()), op);
-        ev.coalesced_client_event_ids = Some(vec!["c1".into(), "c0".into()]);
+        let ev = syncbase_core::CommittedEvent::new(7, Some("c1".into()), op);
         let groups = crate::wal::EventGroups {
             after: vec!["t:2".into()],
-            removed: vec!["t:1".into()],
+            routes: vec![],
         };
-        let r = Record::new(ev, groups, Vec::new());
-        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"],"coalescedClientEventIds":["c1","c0"],"removedSyncGroups":["t:1"]}"#;
+        let r = Record::new(ev, groups);
+        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"]}"#;
         let mut json = Json::default();
         record(&mut json, &r);
         assert_eq!(String::from_utf8(json.finish()).unwrap(), expected);

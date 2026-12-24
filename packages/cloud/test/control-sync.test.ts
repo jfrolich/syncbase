@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
+import { rowIdError, type RowState, type ScalarValue } from "@syncbase/client";
 import { diffControlRows } from "../src/server/control-sync.ts";
-import { CONTROL_SCHEMA, controlRowsToState, controlSnapshotToRows, type ControlSnapshotPayload } from "../src/shared/control-schema.ts";
+import { CONTROL_SCHEMA, controlRow, controlRowId, controlRowsToState, controlSnapshotToRows, type ControlSnapshotPayload } from "../src/shared/control-schema.ts";
 import { parseSchema } from "../src/shared/schema.ts";
 
+const scalarRow = (fields: Record<string, ScalarValue>): RowState => ({ updatedSeq: 1, deletedAt: null, recreatedSeq: 0, syncGroupsSeq: 1, syncGroups: [],
+  fields: Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, { kind: "scalar", seq: 1, value }])) });
 const schema = parseSchema({ models: { Note: { fields: [{ name: "text", fieldType: "string" }] } } });
 const snapshot: ControlSnapshotPayload = {
   project: { id: "p", name: "Test", paused: false, schemaVersion: 7, configVersion: 9, fanoutShards: 2, createdAt: 1 },
@@ -29,9 +32,14 @@ test("all eleven instant models round-trip independently of row order", () => {
   for (const row of rows) {
     const model = CONTROL_SCHEMA.models[row.model]!;
     expect(model.loadStrategy).toBe("instant");
-    expect(Object.keys(row.fields).sort()).toEqual(model.fields.map(f => f.name).sort());
-    for (const field of model.fields) expect<string>(typeof Reflect.get(row.fields, field.name)).toBe(field.fieldType);
+    const fields: Record<string, ScalarValue> = { key: row.id, ...row.fields };
+    expect(Object.keys(fields).sort()).toEqual(model.fields.map(f => f.name).sort());
+    for (const field of model.fields) expect<string>(typeof fields[field.name]).toBe(field.fieldType);
   }
+  const ops = diffControlRows([], rows);
+  expect(ops.filter(op => rowIdError(op.id))).toEqual([]);
+  const stored = ops.map(op => op.op === "put" ? controlRow(op.model, scalarRow(op.fields)) : undefined);
+  expect(new Set(stored)).toEqual(new Set(rows));
   expect(controlRowsToState(rows.reverse())).toEqual(snapshot);
   expect(controlRowsToState([])).toBeUndefined();
 });
@@ -57,6 +65,8 @@ test("projection puts only changed rows, removes stale rows and advances the rev
   expect(diffControlRows(before, structuredClone(before).reverse())).toEqual([]);
   const after = controlSnapshotToRows({ ...snapshot, controlRevision: 43, buckets: [], workspaces: [{ ...snapshot.workspaces[0]!, name: "East" }] });
   expect(diffControlRows(before, after).map(({ op, model, id }) => [op, model, id])).toEqual([
-    ["put", "ControlWorkspace", "w"], ["delete", "ControlBucket", "photos"], ["put", "ControlProject", "p"],
+    ["put", "ControlWorkspace", controlRowId({ model: "ControlWorkspace", id: "w" })],
+    ["delete", "ControlBucket", controlRowId({ model: "ControlBucket", id: "photos" })],
+    ["put", "ControlProject", controlRowId({ model: "ControlProject", id: "p" })],
   ]);
 });

@@ -8,21 +8,22 @@
 //!
 //! - **Hits.** Each partition answers the query with offset 0 and limit
 //!   `offset + limit` before projection; the pages are merged by the sort
-//!   tuple (`_id` last), the offset is skipped and the page cut. A key held
-//!   live by two partitions (a row moving between them) is returned once, in
-//!   its newest version (largest `updatedSeq`).
+//!   tuple (`_id` last), the offset is skipped and the page cut. An ID two
+//!   partitions use is returned once (see below).
 //! - **`_score`.** Statistics are per partition, so a hit's score is its
 //!   BM25 score within its partition, and the merged order is by those
 //!   scores. A `_score` cursor carries every partition's statistics
 //!   (`QueryCursor::partition_score_stats`, by partition id), so every page
 //!   of a walk scores each partition the same way. With one partition the
 //!   cursor carries them in `score_stats`, exactly as a single execution.
-//! - **Rows live in two partitions.** A version of a row is superseded when
-//!   another partition holds a live version with a larger `updatedSeq`,
-//!   whether that version matches or not. With more than one partition,
-//!   every partition looks up its current versions of the rows the others
-//!   matched (one more lockstep phase, [`IndexExecution::begin_versions`]),
-//!   and superseded versions are dropped from pages, counts and aggregates.
+//! - **IDs two partitions use.** IDs are the app's to keep unique. When two
+//!   partitions hold a live row with one ID that the caller may see, the
+//!   answer has the row of the partition whose name sorts first, whether it
+//!   matches or not, as a replica does (`Clashes` in `engine.rs`). With more
+//!   than one partition, every partition looks up its current rows of the IDs
+//!   the others matched (one more lockstep phase,
+//!   [`IndexExecution::begin_versions`]), and hidden rows are dropped from
+//!   pages, counts and aggregates.
 //!   When a partition had more hits than it returned and some of its hits
 //!   were dropped, the merged page ends at the last hit every such
 //!   partition reached: it may be shorter than the limit, with `hasNext`
@@ -37,7 +38,7 @@
 //! `"<i>:<key>"`, where `<key>` is what [`IndexExecution`] names (a segment
 //! id or `index/<id>.sbidx`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
@@ -81,7 +82,7 @@ struct Part<'t> {
     /// step decides whether matched rows are read too.
     spare: Option<(Manifest, HostTail, FooterCache)>,
     /// The same inputs for a hit query with an offset, kept to continue
-    /// past a page that superseded rows emptied before its offset.
+    /// past a page that hidden rows emptied before its offset.
     inputs: Option<(Manifest, HostTail, FooterCache)>,
     /// Reads every matched row (counts and totals over partitions).
     matched: Option<IndexExecution<'t>>,
@@ -89,9 +90,9 @@ struct Part<'t> {
     /// The host's caches and this partition's namespace in them, for every
     /// execution over the partition.
     shared: Option<(Arc<ReadCaches>, String)>,
-    /// The current live versions (`updatedSeq`) this partition holds of the
-    /// rows other partitions matched.
-    versions: Option<HashMap<String, u64>>,
+    /// Of the IDs other partitions matched, those this one holds a live row
+    /// of that the caller may see.
+    held: Option<HashSet<String>>,
 }
 
 /// Where a [`PartitionedExecution`] is.
@@ -293,7 +294,7 @@ impl<'t> PartitionedExecution<'t> {
             inputs,
             matched: None,
             matched_rows: None,
-            versions: None,
+            held: None,
         });
         Ok(())
     }
@@ -440,7 +441,7 @@ impl<'t> PartitionedExecution<'t> {
         for (i, part) in self.parts.iter_mut().enumerate() {
             let supplied = per_part.remove(&i).unwrap_or_default();
             let main_open = match self.phase {
-                Phase::Versions => part.versions.is_none(),
+                Phase::Versions => part.held.is_none(),
                 _ => part.out.is_none(),
             };
             let matched_open = part.matched.is_some() && part.matched_rows.is_none();
@@ -482,13 +483,13 @@ impl<'t> PartitionedExecution<'t> {
                 match part.exec.step(to_main)? {
                     Step::Done(out) => match self.phase {
                         Phase::Versions => {
-                            let mut v = HashMap::new();
-                            for (key, row) in out.into_rows()? {
-                                if !row.is_deleted() {
-                                    v.insert(key.id, row.updated_seq);
-                                }
-                            }
-                            part.versions = Some(v);
+                            let filter = &self.sync_filter;
+                            let seen = |row: &RowState| {
+                                !row.is_deleted()
+                                    && filter.as_ref().is_none_or(|f| f.allows_sync_groups(&row.sync_groups))
+                            };
+                            let rows = out.into_rows()?.into_iter();
+                            part.held = Some(rows.filter(|(_, row)| seen(row)).map(|(key, _)| key.id).collect());
                         }
                         _ if count_rows => {
                             part.matched_rows = Some(out.into_rows()?);
@@ -538,7 +539,7 @@ impl<'t> PartitionedExecution<'t> {
                 .flat_map(|(_, ids)| ids.iter().cloned())
                 .collect();
             if ids.is_empty() {
-                p.versions = Some(HashMap::new());
+                p.held = Some(HashSet::new());
             } else {
                 p.exec.begin_versions(ids.into_iter().collect());
             }
@@ -546,26 +547,19 @@ impl<'t> PartitionedExecution<'t> {
         Ok(())
     }
 
-    /// Whether partition `i`'s version of `id` (`seq`) is superseded by a
-    /// live version in another partition (a larger `updatedSeq`, or an
-    /// equal one in an earlier partition).
-    fn superseded(&self, i: usize, id: &str, seq: u64) -> bool {
-        self.parts.iter().enumerate().any(|(j, p)| {
-            j != i
-                && p.versions
-                    .as_ref()
-                    .and_then(|v| v.get(id))
-                    .is_some_and(|&s| s > seq || (s == seq && j < i))
-        })
+    /// Whether another partition's row takes `id` from partition `i`'s.
+    fn hidden(&self, i: usize, id: &str) -> bool {
+        let own = &self.parts[i].id;
+        self.parts.iter().any(|p| p.id < *own && p.held.as_ref().is_some_and(|ids| ids.contains(id)))
     }
 
-    /// Drop superseded versions from `rows` of partition `i`.
+    /// Drop hidden rows from `rows` of partition `i`.
     fn keep_current(&self, i: usize, rows: Vec<(RowKey, RowState)>) -> Vec<(RowKey, RowState)> {
         if self.parts.len() < 2 {
             return rows;
         }
         rows.into_iter()
-            .filter(|(k, r)| !self.superseded(i, &k.id, r.updated_seq))
+            .filter(|(k, _)| !self.hidden(i, &k.id))
             .collect()
     }
 
@@ -612,8 +606,7 @@ impl<'t> PartitionedExecution<'t> {
                     let part_rows = self.parts[i].out.take().expect("finished").into_rows()?;
                     rows.extend(self.keep_current(i, part_rows));
                 }
-                rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.updated_seq.cmp(&a.1.updated_seq)));
-                rows.dedup_by(|later, earlier| later.0 == earlier.0);
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
                 self.matched_total = Some(rows.len() as u64);
                 let agg = self.spec.aggregate.as_ref().expect("checked in new");
                 let res = fold_aggregate(&rows, agg, &self.limits)?;
@@ -670,7 +663,7 @@ impl<'t> PartitionedExecution<'t> {
             p.page = None;
             p.matched = None;
             p.matched_rows = None;
-            p.versions = None;
+            p.held = None;
         }
         self.phase = Phase::Match;
         Ok(())
@@ -713,7 +706,7 @@ impl<'t> PartitionedExecution<'t> {
             let kept: Vec<ScoredRow> = if multi {
                 page.rows
                     .into_iter()
-                    .filter(|r| !self.superseded(i, &r.id, r.row.updated_seq))
+                    .filter(|r| !self.hidden(i, &r.id))
                     .collect()
             } else {
                 page.rows
@@ -745,14 +738,14 @@ impl<'t> PartitionedExecution<'t> {
                 has_next = true;
             }
         }
-        // Every hit up to the bound was superseded: an empty page whose
+        // Every hit up to the bound was hidden: an empty page whose
         // cursor continues after the bound.
         let resume = match (has_next, page.last(), &bound) {
             (false, _, _) => None,
             (true, Some(last), _) => Some((last.sort_values.clone(), last.id.clone())),
             (true, None, Some(b)) if offset == 0 => Some(b.clone()),
             (true, None, Some((sort_values, last_id))) => {
-                // Superseded rows emptied the page before its offset: the
+                // Hidden rows emptied the page before its offset: the
                 // `reached` hits up to the bound are all before it.
                 return Ok(Merged::Continue {
                     after: QueryCursor {

@@ -33,6 +33,7 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { checkRoot, issueSchema, loadIndexWasm, randomOp, rng, upperTitles } from "./search-index-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 /** Every object under `index/` that the manifest does not name (orphans). */
 async function unreferencedIndexObjects(store: MemoryObjectStore, prefix: string): Promise<string[]> {
@@ -59,8 +60,8 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     const prefix = workspaceStoragePrefix("ws");
     await seq.commitBatch(
       entry(uniqueTag("a"), [
-        { op: "put", model: "Issue", id: "a", fields: { title: "rust range", votes: 1, teamId: "a" }, syncGroups: ["team:a"] },
-        { op: "put", model: "Issue", id: "b", fields: { title: "merge index", votes: 2, teamId: "a" }, syncGroups: ["team:a"] },
+        { op: "put", model: "Issue", id: rid("a"), fields: { title: "rust range", votes: 1, teamId: "a" }, syncGroups: ["team:a"] },
+        { op: "put", model: "Issue", id: rid("b"), fields: { title: "merge index", votes: 2, teamId: "a" }, syncGroups: ["team:a"] },
       ]),
     );
     await seq.flushL0ToR2();
@@ -72,7 +73,7 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     const firstIds = manifest.index.nextDocId.Issue!;
 
     // A change to a non-indexed part keeps the id; a delete records it in `__del`.
-    await seq.commitBatch(entry(uniqueTag("b"), [{ op: "patch", model: "Issue", id: "a", fields: { title: "rust fence" } }, { op: "delete", model: "Issue", id: "b" }]));
+    await seq.commitBatch(entry(uniqueTag("b"), [{ op: "patch", model: "Issue", id: rid("a"), fields: { title: "rust fence" } }, { op: "delete", model: "Issue", id: rid("b") }]));
     await seq.flushL0ToR2();
     ({ manifest } = await checkRoot(wasm, store, prefix, schema, 1));
     expect(manifest.index.runs).toHaveLength(2);
@@ -111,11 +112,11 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
     const put = (id: string, title: string) =>
       ({ op: "put", model: "Issue", id, fields: { title, votes: 1, teamId: "a" }, syncGroups: ["team:a"] }) as MutationOp;
     // Four documents in three runs of tier 0.
-    await seq.commitBatch(entry(uniqueTag("r"), [put("a", "rust"), put("b", "range")]));
+    await seq.commitBatch(entry(uniqueTag("r"), [put(rid("a"), "rust"), put(rid("b"), "range")]));
     await seq.flushL0ToR2();
-    await seq.commitBatch(entry(uniqueTag("r"), [put("c", "index")]));
+    await seq.commitBatch(entry(uniqueTag("r"), [put(rid("c"), "index")]));
     await seq.flushL0ToR2();
-    await seq.commitBatch(entry(uniqueTag("r"), [put("d", "merge")]));
+    await seq.commitBatch(entry(uniqueTag("r"), [put(rid("d"), "merge")]));
     await seq.flushL0ToR2();
     const result = await compactIndexOnce({
       store,
@@ -126,7 +127,7 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
       beforeSwap: async (attempt) => {
         if (attempt !== 1) return;
         // Supersedes a document the merge is copying.
-        await seq.commitBatch(entry(uniqueTag("r"), [put("a", "query")]));
+        await seq.commitBatch(entry(uniqueTag("r"), [put(rid("a"), "query")]));
         await seq.flushL0ToR2();
       },
     });
@@ -163,12 +164,12 @@ describe("RFC 0003 Phase 4a: server index write path", () => {
       await seq.commitBatch(entry(uniqueTag("s"), [op]));
       await seq.flushL0ToR2();
     };
-    await flush("a", "rust range");
-    await flush("b", "merge index");
+    await flush(rid("a"), "rust range");
+    await flush(rid("b"), "merge index");
     // One merged run, its files listed by an index levels object under `manifests/`.
     await seq.compactLeveled({ force: true });
-    await flush("c", "query level");
-    await flush("d", "fence token");
+    await flush(rid("c"), "query level");
+    await flush(rid("d"), "fence token");
     const before = await checkRoot(wasm, inner, prefix, schema, 1);
     const namedLevels = before.manifest.index.levels!;
     expect(namedLevels.startsWith(`${prefix}/manifests/idx-`)).toBe(true);

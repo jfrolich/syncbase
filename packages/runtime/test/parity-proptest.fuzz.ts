@@ -191,4 +191,27 @@ describe("Layer 6: Rust/WASM vs TypeScript CRDT codecs and migrations, different
       { numRuns: 50 },
     );
   });
+
+  test("Rust spells every number as JavaScript does", async () => {
+    const wasm = (await loadSyncbaseWasm()) as any;
+    const step = JSON.stringify([{ fromVersion: 1, toVersion: 2, steps: [{ kind: "castField", model: "N", field: "n", toKind: "string" }] }]);
+    const bits = new DataView(new ArrayBuffer(8));
+    const word = () => Math.floor(Math.random() * 2 ** 32);
+    const anyDouble = () => {
+      bits.setUint32(0, word());
+      bits.setUint32(4, word());
+      return bits.getFloat64(0);
+    };
+    // Where the spacing of doubles is close to a power of ten, two short spellings are often equally close.
+    const nearATie = () => (word() * 2 ** 21 + (word() >>> 11)) / 2 ** (word() % 60);
+    for (let round = 0; round < 40; round++) {
+      const numbers = Array.from({ length: 25_000 }, (_, i) => (i % 2 ? anyDouble() : nearATie())).filter(Number.isFinite);
+      const rows = numbers.map((value, i) => ({
+        key: { model: "N", id: String(i) },
+        row: { updatedSeq: 1, deletedAt: null, recreatedSeq: 1, syncGroupsSeq: 1, syncGroups: [], fields: { n: { seq: 1, kind: "scalar" as const, value } } },
+      }));
+      const spelled = decodeRows(wasm.migrateRowsFrame(encodeRows(rows), 1, 2, step)).map((r) => (r.row.fields.n as { value: unknown }).value);
+      expect(spelled).toEqual(numbers.map(String));
+    }
+  }, 60_000);
 });

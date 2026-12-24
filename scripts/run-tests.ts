@@ -23,30 +23,36 @@ if (extraArgs.length > 0) {
   process.exit(await proc.exited);
 }
 
+// Time of each file inside a full run on 2 cores. Files not listed count as 60.
 const WEIGHT_MS: Record<string, number> = {
-  "packages/node/test/cluster.test.ts": 2350,
-  "packages/node/test/cluster-epoch.test.ts": 1500,
-  "packages/node/test/cluster-s3.test.ts": 1000,
-  "packages/node/test/cluster-scopes.test.ts": 130,
-  "packages/node/test/compaction-worker.test.ts": 1000,
-  "packages/runtime/test/search-projection.test.ts": 220,
-  "packages/client/test/scoped-host-sync.test.ts": 120,
-  "packages/cli/test/serve.test.ts": 950,
-  "packages/runtime/test/leveled-compaction.test.ts": 950,
-  "packages/runtime/test/query-engine-e2e.test.ts": 600,
-  "packages/runtime/test/edge-read-concurrency.test.ts": 480,
-  "packages/runtime/test/shared-worker.test.ts": 420,
-  "packages/react/test/react.test.tsx": 380,
-  "packages/schema/test/ts-parser-lockfile.test.ts": 330,
-  "packages/runtime/test/search-index-host.test.ts": 320,
-  "packages/client/test/host-sync.test.ts": 300,
-  "packages/client/test/cache.test.ts": 280,
-  "packages/react/test/flicker.test.tsx": 280,
-  "packages/client/test/remote-first.test.ts": 270,
-  "packages/runtime/test/row-read-through.test.ts": 260,
-  "packages/node/test/subscriptions.test.ts": 260,
-  "packages/runtime/test/workspace-compactor.test.ts": 250,
-  "packages/client/test/awareness.test.ts": 230,
+  "packages/node/test/cluster.test.ts": 2470,
+  "packages/node/test/subscriptions.test.ts": 1290,
+  "packages/runtime/test/leveled-compaction.test.ts": 1230,
+  "packages/node/test/cluster-s3.test.ts": 1170,
+  "packages/node/test/cluster-epoch.test.ts": 1130,
+  "packages/runtime/test/edge-read-concurrency.test.ts": 1100,
+  "packages/runtime/test/row-read-through.test.ts": 1000,
+  "packages/cli/test/serve.test.ts": 990,
+  "packages/node/test/compaction-worker.test.ts": 890,
+  "packages/runtime/test/query-engine-e2e.test.ts": 820,
+  "packages/client/test/remote-first.test.ts": 770,
+  "packages/runtime/test/workspace-compactor.test.ts": 640,
+  "packages/runtime/test/search-index-host.test.ts": 630,
+  "packages/runtime/test/manifest-and-packs.test.ts": 620,
+  "packages/client/test/host-sync.test.ts": 600,
+  "packages/client/test/state-machines.test.ts": 530,
+  "packages/schema/test/ts-parser-lockfile.test.ts": 470,
+  "packages/node/test/cluster-scopes.test.ts": 460,
+  "packages/react/test/flicker.test.tsx": 430,
+  "packages/node/test/outbox.test.ts": 430,
+  "packages/client/test/cache.test.ts": 430,
+  "packages/runtime/test/partitions.test.ts": 340,
+  "packages/runtime/test/migrations-e2e.test.ts": 310,
+  "packages/react/test/react.test.tsx": 310,
+  "packages/runtime/test/speculative-relay.test.ts": 310,
+  "packages/runtime/test/shared-worker.test.ts": 290,
+  "packages/runtime/test/store-conformance.test.ts": 280,
+  "packages/runtime/test/search-projection.test.ts": 250,
 };
 
 // Keep files that share heavy imports (`tsrs` in cli+schema, `react-dom` in react,
@@ -55,6 +61,7 @@ const WEIGHT_MS: Record<string, number> = {
 function affinityGroup(file: string): string {
   if (file.startsWith("packages/cli/") || file.startsWith("packages/schema/")) return "cli-schema";
   if (file.startsWith("packages/react/") || file.startsWith("packages/react-native/")) return "react";
+  if (file.endsWith("/cluster-epoch.test.ts") || file.endsWith("/cluster-s3.test.ts")) return "cluster-io";
   if (file.startsWith("packages/node/")) return "node";
   if (file.startsWith("packages/cf/")) return "cf";
   if (file.startsWith("packages/client/")) return "client";
@@ -76,7 +83,8 @@ for (const file of files) {
   groups.set(key, g);
 }
 
-const workers = Math.max(1, Math.min(os.availableParallelism(), 4, groups.size));
+// Overlap the cluster harness's network and filesystem waits with CPU-bound suites.
+const workers = Math.min(os.availableParallelism() + 1, 4, groups.size);
 const buckets: Array<{ load: number; files: string[] }> = Array.from({ length: workers }, () => ({ load: 0, files: [] }));
 const orderedGroups = [...groups.values()].sort((a, b) => b.load - a.load);
 for (const g of orderedGroups) {
@@ -90,6 +98,8 @@ const results = await Promise.all(
   buckets.map(async (bucket) => {
     const t0 = performance.now();
     const proc = Bun.spawn([process.execPath, "test", ...bucket.files], {
+      // Short-lived workers spend more time compiling optimizing JS and Wasm tiers than running them.
+      env: { BUN_JSC_useDFGJIT: "0", BUN_JSC_useOMGJIT: "0", ...process.env },
       stdout: "pipe",
       stderr: "pipe",
     });

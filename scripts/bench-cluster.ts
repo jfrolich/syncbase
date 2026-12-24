@@ -220,6 +220,7 @@ const schema: SchemaDescriptor = {
   },
 };
 const GROUPS = ["team:a"];
+const rowId = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
 const TITLE = "x".repeat(160);
 
 // ---------------------------------------------------------------------------
@@ -244,7 +245,7 @@ async function mutate(replica: ClusterSyncbaseServer, ws: string): Promise<numbe
         {
           localSeq: n,
           clientEventId: `bench-${n}`,
-          op: { op: "put", model: "Issue", id: `issue-${n}`, fields: { title: TITLE, votes: n, teamId: "a" }, syncGroups: GROUPS },
+          op: { op: "put", model: "Issue", id: rowId(n), fields: { title: TITLE, votes: n, teamId: "a" }, syncGroups: GROUPS },
         },
       ],
     }),
@@ -407,7 +408,7 @@ async function runCompaction(
         mutations: ids.slice(i, i + 500).map((id, j) => ({
           localSeq: j + 1,
           clientEventId: `c-${++event}`,
-          op: { op: "put", model: "Issue", id: `issue-${String(id).padStart(7, "0")}`, fields: { title: `${TITLE} ${event}`, votes: event, teamId: "a" }, syncGroups: GROUPS },
+          op: { op: "put", model: "Issue", id: rowId(id), fields: { title: `${TITLE} ${event}`, votes: event, teamId: "a" }, syncGroups: GROUPS },
         })),
       });
     }
@@ -477,7 +478,7 @@ async function benchPacks(): Promise<Array<Array<string | number>>> {
   const event = (seq: number): CommittedEvent => ({
     seq,
     clientEventId: `e-${seq}`,
-    op: { op: "put", model: "Issue", id: `issue-${seq}`, fields: { title: TITLE, votes: seq, teamId: "a" }, syncGroups: GROUPS },
+    op: { op: "put", model: "Issue", id: rowId(seq), fields: { title: TITLE, votes: seq, teamId: "a" }, syncGroups: GROUPS },
     syncGroups: GROUPS,
   });
   let packBytes = 0;

@@ -87,6 +87,8 @@ export interface ObjectStoreLike {
     opts?: ObjectStorePutOptions,
   ): Promise<{ etag: string } | "conflict">;
   list(opts: ObjectStoreListOptions): Promise<ObjectStoreListResult>;
+  /** Atomic If-Match removal. Hosts without it must leave stale discovery records alone. */
+  deleteIfMatch?(key: string, etag: string): Promise<boolean>;
   delete(keys: string | string[]): Promise<void>;
 }
 
@@ -358,6 +360,10 @@ export class MemoryObjectStore implements ObjectStoreLike, R2BucketLike {
     };
   }
 
+  async deleteIfMatch(key: string, etag: string) {
+    return this._objects.get(key)?.etag === etag && this._objects.delete(key);
+  }
+
   async delete(keys: string | string[]): Promise<void> {
     for (const k of Array.isArray(keys) ? keys : [keys]) this._objects.delete(k);
   }
@@ -538,6 +544,9 @@ export class FaultInjectingObjectStore implements ObjectStoreLike, R2BucketLike 
   delete(keys: string | string[]): Promise<void> {
     const first = Array.isArray(keys) ? (keys[0] ?? "") : keys;
     return this.run("delete", first, () => this.inner.delete(keys));
+  }
+  deleteIfMatch(key: string, etag: string) {
+    return this.run("delete", key, () => this.inner.deleteIfMatch?.(key, etag) ?? Promise.resolve(false));
   }
 }
 

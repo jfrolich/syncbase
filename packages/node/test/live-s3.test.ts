@@ -28,6 +28,7 @@ import {
   field,
   model,
 } from "@syncbase/client";
+import { rid } from "../../client/test/rid.ts";
 import { transportStore } from "../../client/test/transport-store.ts";
 import {
   type AuthenticatedUser,
@@ -245,8 +246,9 @@ const texts = (s: SyncedStore) =>
     .map((m) => m.text)
     .sort();
 
-async function write(s: SyncedStore, id: string, text: string): Promise<void> {
-  await s.create(Memo, { text }, { id, syncGroups: GROUPS }).save();
+/** `name` names the row: its ID is `rid(name)`. */
+async function write(s: SyncedStore, name: string, text: string): Promise<void> {
+  await s.create(Memo, { text }, { id: rid(name), syncGroups: GROUPS }).save();
 }
 
 const settled = (s: SyncedStore) => s.pendingCount === 0 && s.provisionalMutationCount === 0;
@@ -263,7 +265,7 @@ function httpMutate(replica: ClusterSyncbaseServer, workspaceId: string, id: str
         {
           localSeq: n,
           clientEventId: `live-http-${n}-${id}`,
-          op: { op: "put", model: "Memo", id, fields: { text }, syncGroups: GROUPS },
+          op: { op: "put", model: "Memo", id: rid(id), fields: { text }, syncGroups: GROUPS },
         },
       ],
     }),
@@ -367,7 +369,7 @@ describe.skipIf(!ENDPOINT)(`live S3 at ${ENDPOINT ?? "(SYNCBASE_LIVE_S3_ENDPOINT
         for (let i = 0; i < 5; i++) {
           const started = performance.now();
           await write(writer, `live-${i}`, `live ${i}`);
-          await until(() => reader.get(Memo, `live-${i}`) !== undefined, `delta ${i} on the other replica`);
+          await until(() => reader.get(Memo, rid(`live-${i}`)) !== undefined, `delta ${i} on the other replica`);
           delivered.push(performance.now() - started);
         }
         await until(() => settled(writer) && texts(seed).length === 5, "the owner's client to see every write");
@@ -623,8 +625,9 @@ describe.skipIf(!ENDPOINT)(`live S3 at ${ENDPOINT ?? "(SYNCBASE_LIVE_S3_ENDPOINT
       const event = (seq: number): CommittedEvent => ({
         seq,
         clientEventId: `e-${seq}`,
-        op: { op: "put", model: "Memo", id: `memo-${seq}`, fields: { text: `pack smoke ${seq} ${"x".repeat(96)}` }, syncGroups: GROUPS },
+        op: { op: "put", model: "Memo", id: rid(`memo-${seq}`), fields: { text: `pack smoke ${seq} ${"x".repeat(96)}` }, syncGroups: GROUPS },
         syncGroups: GROUPS,
+        routes: [{ model: "Memo", id: rid(`memo-${seq}`), before: null, after: { groups: GROUPS, hashes: [] } }],
       });
       // Written newest first: the listing order must come from the keys, not from the order of the writes.
       for (let p = PACKS - 1; p >= 0; p--) {
