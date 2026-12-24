@@ -155,6 +155,8 @@ void sbffi_run(uint32_t op, uint64_t object, const uint64_t *n, size_t nn, const
                const uint8_t *c, size_t cn, const uint8_t *d, size_t dn, const uint8_t *e, size_t en, uint64_t *out, size_t outn);
 // The same for the box of a locked engine.
 void sbffi_get(uint64_t value, const uint8_t *model, size_t mn, const uint8_t *id, size_t in, uint64_t *out, size_t outn);
+// The same for the box of a locked document.
+void sbffi_state_vector(uint64_t value, uint64_t *out, size_t outn);
 const char *blood_last_trap_msg(void);
 
 #define UNSET 255
@@ -266,15 +268,27 @@ void *sbffi_new_document(RustCallStatus *status) {
     return o;
 }
 
+// As short as `get`.
 RustBuffer sbffi_call_state_vector(void *object, RustCallStatus *status) {
     struct object *o = object;
+    struct args x = {0};
+    uint64_t out[5] = {UNSET, 0, 0, 0, 0};
     pthread_mutex_lock(&o->lock);
-    int empty = !o->value && !o->poisoned;
+    if (o->poisoned) {
+        pthread_mutex_unlock(&o->lock);
+        return sbffi_call(OP_DOC_ENCODE_STATE_VECTOR, object, &x, status).buffer;
+    }
+    int empty = !o->value;
+    if (!empty) {
+        sbffi_state_vector(o->value, out, 5);
+        if (out[0] == UNSET) poison(o);
+    }
     pthread_mutex_unlock(&o->lock);
-    if (!empty) return sbffi_call(OP_DOC_ENCODE_STATE_VECTOR, object, &(struct args){0}, status).buffer;
+    if (!empty && out[0]) return finish(OP_DOC_ENCODE_STATE_VECTOR, object, &x, out, status).buffer;
     sbffi_free(object, OP_DROP_DOC);
-    // One byte, which says that there are no clients.
-    return copied("\0\0\0\1\0", 5);
+    status->code = 0;
+    // For no clients one byte, which says so.
+    return empty ? copied("\0\0\0\1\0", 5) : (RustBuffer){out[2], out[3], (uint8_t *)(uintptr_t)out[4]};
 }
 
 EXPORT uint32_t ffi_syncbase_ffi_uniffi_contract_version(void) { return 26; }
