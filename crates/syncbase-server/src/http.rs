@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -43,11 +43,12 @@ use syncbase_core::{
     WireValue,
 };
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::auth::{Auth, User};
 use crate::emit::{self, Emit, Json, Sbw1};
 use crate::value;
-use crate::workspace::{CommitRequest, Delta, Mutation, Options, Workspace};
+use crate::workspace::{apart, CommitRequest, Delta, Mutation, Options, Workspace};
 use crate::ws::{self, Hub};
 
 pub const BINARY_MIME: &str = "application/x-syncbase-bin";
@@ -512,13 +513,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     _ => None,
                 },
             };
-            bootstrap(&ws, models, &user.sync_groups)
+            let version = server.options().schema_version;
+            bootstrap(&ws, models, &user.sync_groups, binary, version)
                 .await
-                .map(|(rows, head)| {
-                    write(binary, StatusCode::OK, |e| {
-                        value::bootstrap(e, &rows, head, server.options().schema_version)
-                    })
-                })
+                .map(|(bytes, mime)| respond(StatusCode::OK, bytes, mime))
         }
         "/sync/partial" if get || post => {
             let field = |q: &str, b: &str| {
@@ -731,12 +729,19 @@ pub async fn delta(
     Ok(d)
 }
 
-/// The rows of `models` (else of the instant models) the caller sees.
+/// Bootstraps at work: as many as there are cores, so that the rows of all
+/// that wait are not in memory at once.
+static SCANS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(4, |n| n.get())));
+
+/// The rows of `models` (else of the instant models) the caller sees, encoded.
 pub(crate) async fn bootstrap(
     ws: &Workspace,
     models: Option<Vec<String>>,
     groups: &[String],
-) -> Result<(Vec<(syncbase_core::RowKey, syncbase_core::RowState)>, u64), Failure> {
+    binary: bool,
+    schema_version: u32,
+) -> Result<(Vec<u8>, &'static str), Failure> {
     let models = match models {
         Some(m) => {
             if let Some(unknown) = m.iter().find(|m| ws.schema().get_model(m).is_none()) {
@@ -752,11 +757,15 @@ pub(crate) async fn bootstrap(
             .map(|m| m.name.clone())
             .collect(),
     };
-    let (rows, head) = ws
-        .bootstrap(&models, &filter(groups.to_vec()))
-        .map_err(failure)?;
+    let _turn = SCANS.acquire().await;
+    let (body, head) = apart(|| {
+        let (rows, head) = ws.bootstrap(&models, &filter(groups.to_vec()))?;
+        let body = encode(binary, |e| value::bootstrap(e, &rows, head, schema_version));
+        Ok((body, head))
+    })
+    .map_err(failure)?;
     ws.durable(head).await.map_err(failure)?;
-    Ok((rows, head))
+    Ok(body)
 }
 
 /// The rows of one index key (`partialQuerySpec`) and a head they are at.

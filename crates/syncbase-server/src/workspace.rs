@@ -34,7 +34,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use syncbase_core::{
     subscription_hash, AggregateResult, CommittedEvent, Error, FieldType, FieldValue,
     FsObjectStore, IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult,
@@ -95,6 +95,16 @@ impl Default for Options {
             schema_version: 1,
             min_client_version: 1,
         }
+    }
+}
+
+/// Run what may take long on this thread without holding up the requests that
+/// the runtime gave it to serve next.
+pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -357,6 +367,14 @@ impl Workspace {
         &self.opts
     }
 
+    /// The engine to read. A writer that waits for a long scan holds up every
+    /// later read of this workspace, but not the thread that others need.
+    fn reader(&self) -> RwLockReadGuard<'_, Engine> {
+        self.engine
+            .try_read_for(Duration::from_millis(1))
+            .unwrap_or_else(|| apart(|| self.engine.read()))
+    }
+
     fn fail(&self) {
         self.failed.store(true, Ordering::Release);
         // Wake those who wait for a sync that will not be.
@@ -397,7 +415,7 @@ impl Workspace {
     /// A declarative query over segments and the memtable, as `groups` may see it.
     pub fn query(&self, spec: &QuerySpec, groups: &SyncFilter) -> Result<(QueryResult, u64)> {
         self.check()?;
-        let engine = self.engine.read();
+        let engine = self.reader();
         let result = engine.confirmed_view().query(spec, Some(groups))?;
         Ok((result, engine.head_seq()))
     }
@@ -409,7 +427,7 @@ impl Workspace {
         groups: &SyncFilter,
     ) -> Result<(AggregateResult, u64)> {
         self.check()?;
-        let engine = self.engine.read();
+        let engine = self.reader();
         let result = engine.confirmed_view().aggregate(spec, Some(groups))?;
         Ok((result, engine.head_seq()))
     }
@@ -422,7 +440,7 @@ impl Workspace {
         analyze: bool,
     ) -> Result<(IndexExplain, u64)> {
         self.check()?;
-        let engine = self.engine.read();
+        let engine = self.reader();
         let result = engine
             .confirmed_view()
             .explain(spec, Some(groups), analyze)?;
@@ -436,7 +454,7 @@ impl Workspace {
         groups: &SyncFilter,
     ) -> Result<(Vec<(RowKey, RowState)>, u64)> {
         self.check()?;
-        let engine = self.engine.read();
+        let engine = self.reader();
         let view = engine.confirmed_view();
         let mut rows = Vec::new();
         for m in models {
@@ -479,7 +497,7 @@ impl Workspace {
                 .first_seq()
                 .is_some_and(|first| first <= after_seq + 1) =>
             {
-                let mut events = self.wal.read_history(after_seq)?;
+                let mut events = apart(|| self.wal.read_history(after_seq))?;
                 events.retain(|(e, _)| e.seq <= head);
                 logged(events).into_iter().map(Arc::new).collect()
             }
@@ -538,7 +556,7 @@ impl Workspace {
                 continue;
             }
             let row = {
-                let engine = self.engine.read();
+                let engine = self.reader();
                 seen = engine.head_seq();
                 engine.confirmed_view().get_raw(&key)?
             };
@@ -1514,7 +1532,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(head, 1);
-        let all = http::bootstrap(&ws, Some(vec!["M".into()]), &[]);
+        let all = http::bootstrap(&ws, Some(vec!["M".into()]), &[], false, 1);
         tokio::time::timeout(soon, all).await.unwrap_err();
         for id in ["2", "3"] {
             assert!(tokio::time::timeout(soon, point(id)).await.is_err(), "{id}");
@@ -1553,6 +1571,49 @@ mod tests {
             .unwrap_err();
         commit.await.unwrap().unwrap_err();
         ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With one thread for requests, a read of another workspace is served
+    /// while one waits, or scans.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_workspace_that_waits_does_not_hold_up_another() {
+        use crate::http;
+        let root = temp("apart");
+        let open =
+            |id: &str| Workspace::open(&root.join(id), schema(), Options::default()).unwrap();
+        let (a, b) = (open("a"), open("b"));
+        for scan in [false, true] {
+            let held = a.engine.write();
+            let waiting = {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    if scan {
+                        let all = http::bootstrap(&a, Some(vec!["M".into()]), &[], false, 1);
+                        all.await.unwrap();
+                    } else {
+                        http::partial(&a, "M", "id", "1", None, None, &[])
+                            .await
+                            .unwrap();
+                    }
+                })
+            };
+            std::thread::sleep(Duration::from_millis(20));
+            // Waited for outside the runtime, whose timer may be stuck as well.
+            let (tx, rx) = mpsc::channel();
+            let b = b.clone();
+            tokio::spawn(async move {
+                let read = http::partial(&b, "M", "id", "1", None, None, &[]).await;
+                tx.send(read.is_ok()).unwrap();
+            });
+            let served = rx.recv_timeout(Duration::from_secs(2));
+            let waits = !waiting.is_finished();
+            drop(held);
+            assert_eq!((served, waits), (Ok(true), true), "{scan}");
+            waiting.await.unwrap();
+        }
+        a.close();
+        b.close();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
