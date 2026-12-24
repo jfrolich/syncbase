@@ -32,6 +32,9 @@ priv struct Root {
     engines: Slab<Box<Engine>> = Slab {}
     /// One, once there is an object that is not an engine: every call moves the root.
     server: Vec<Server> = []
+    /// The JSON of the last schema and what it says, or nothing: hosts that open many engines
+    /// open most of them with the same one, and a copy takes less than reading it again.
+    schema: Vec<(Vec<u8>, syncbase.core.SchemaDescriptor)> = []
 }
 
 /// Made once: to work a tag out takes longer than a short call.
@@ -121,9 +124,23 @@ priv fn put_engine(h: u64, id: u32, move s: Box<Engine>) {
     std.hot.box_restore(move held, move root)
 }
 
+priv fn shared_schema(h: u64, data: [u8]) -> syncbase.core.SchemaDescriptor fails { Refused } {
+    let (held, root) = lease(h)
+    if root.schema.is_empty() || root.schema[0].0 != data {
+        let read = try schema_arg(data)
+        match move read {
+            .Ok(x) => { root.schema = [(data.to_vec(), move x)] }
+            .Err(e) => { std.hot.box_restore(move held, move root); fail e }
+        }
+    }
+    let out = root.schema[0].1.clone()
+    std.hot.box_restore(move held, move root)
+    out
+}
+
 /// Schema JSON and the number of its store, and the manifest to open, if there is one.
 priv fn open_engine(h: u64, mut r: syncbase.core.Input) needs { Js } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
-    let schema = schema_arg(arg(mut r)?)?
+    let schema = shared_schema(h, arg(mut r)?)?
     let store = r.word()?
     let saved: u64 = 0
     if arg_opt(mut r)? is .Some(data) { saved = std.hot.box_new<syncbase.core.Manifest>(manifest_arg(data)?) }
