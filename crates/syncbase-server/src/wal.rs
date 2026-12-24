@@ -59,11 +59,52 @@ struct Inner {
     manifest_path: PathBuf,
     /// `fdatasync` in [`ServerWal::sync`] (`--wal-fsync`).
     fsync: bool,
+    /// [`ROTATE_BYTES`].
+    rotate: u64,
     files: Mutex<Files>,
     /// Groups of events about to be appended, by seq ([`ServerWal::stage_groups`]).
     pending: Mutex<HashMap<u64, EventGroups>>,
     /// The manifest as last written to disk (`head_seq` aside).
     saved: Mutex<Option<Manifest>>,
+    #[cfg(test)]
+    faults: Faults,
+}
+
+/// What a test makes go wrong on the disk.
+#[cfg(test)]
+#[derive(Default)]
+struct Faults {
+    /// Bytes the log can still write; the write past them stops short and fails.
+    room: Mutex<Option<usize>>,
+}
+
+impl Inner {
+    fn write_at(&self, f: &File, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(room) = self.faults.room.lock().as_mut() {
+            if bytes.len() > *room {
+                f.write_all_at(&bytes[..*room], at)?;
+                *room = 0;
+                return Err(ErrorKind::StorageFull.into());
+            }
+            *room -= bytes.len();
+        }
+        f.write_all_at(bytes, at)
+    }
+
+    /// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
+    /// past `end`; returns the new end (the next `fdatasync` makes its size durable).
+    fn zero_fill(&self, f: &File, from: u64, end: u64) -> std::io::Result<u64> {
+        let to = end.div_ceil(PREALLOC_BYTES).max(1) * PREALLOC_BYTES;
+        let zeros = vec![0u8; 1 << 20];
+        let mut at = from;
+        while at < to {
+            let n = (to - at).min(zeros.len() as u64) as usize;
+            self.write_at(f, &zeros[..n], at)?;
+            at += n as u64;
+        }
+        Ok(to)
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +115,8 @@ struct Files {
     current_len: u64,
     /// How far the open file is zero-filled.
     allocated: u64,
+    /// A write to the open file failed: what follows `current_len` is not zero.
+    torn: bool,
     /// Highest seq appended.
     last_seq: u64,
 }
@@ -112,12 +155,15 @@ impl ServerWal {
                 dir,
                 manifest_path: root.join("manifest.json"),
                 fsync,
+                rotate: ROTATE_BYTES,
                 files: Mutex::new(Files {
                     list,
                     ..Files::default()
                 }),
                 pending: Mutex::new(HashMap::new()),
                 saved: Mutex::new(None),
+                #[cfg(test)]
+                faults: Faults::default(),
             }),
         })
     }
@@ -181,20 +227,6 @@ impl ServerWal {
         }
         Ok(out)
     }
-}
-
-/// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
-/// past `end`; returns the new end (the next `fdatasync` makes its size durable).
-fn zero_fill(f: &File, from: u64, end: u64) -> std::io::Result<u64> {
-    let to = end.div_ceil(PREALLOC_BYTES).max(1) * PREALLOC_BYTES;
-    let zeros = vec![0u8; 1 << 20];
-    let mut at = from;
-    while at < to {
-        let n = (to - at).min(zeros.len() as u64) as usize;
-        f.write_all_at(&zeros[..n], at)?;
-        at += n as u64;
-    }
-    Ok(to)
 }
 
 /// Every valid record of `path` with its groups. A zero length ends the
@@ -572,7 +604,17 @@ impl WalStore for ServerWal {
         record[4..HEADER].copy_from_slice(&crc.to_le_bytes());
 
         let mut files = self.inner.files.lock();
-        if files.current.is_some() && files.current_len >= ROTATE_BYTES {
+        if files.torn {
+            // Cut off what a failed write left: once the log goes on in another
+            // file, it would be a corrupt record of an older one.
+            if let Some(f) = &files.current {
+                f.set_len(files.current_len)
+                    .map_err(|e| io(&self.inner.dir, e))?;
+            }
+            files.allocated = files.current_len;
+            files.torn = false;
+        }
+        if files.current.is_some() && files.current_len >= self.inner.rotate {
             // The closed file must be durable before the next sync covers only the new one.
             if let Some(f) = files.current.take() {
                 f.sync_data().map_err(|e| io(&self.inner.dir, e))?;
@@ -600,12 +642,17 @@ impl WalStore for ServerWal {
         let at = files.current_len;
         let end = at + record.len() as u64;
         let f = files.current.clone().expect("open WAL file");
+        files.torn = true;
         if self.inner.fsync && end > files.allocated {
-            files.allocated =
-                zero_fill(&f, files.allocated, end).map_err(|e| io(&self.inner.dir, e))?;
+            files.allocated = self
+                .inner
+                .zero_fill(&f, files.allocated, end)
+                .map_err(|e| io(&self.inner.dir, e))?;
         }
-        f.write_all_at(&record, at)
+        self.inner
+            .write_at(&f, &record, at)
             .map_err(|e| io(&self.inner.dir, e))?;
+        files.torn = false;
         files.current_len += record.len() as u64;
         files.last_seq = files.last_seq.max(events.last().map_or(0, |e| e.seq));
         Ok(())
@@ -689,5 +736,57 @@ impl WalStore for ServerWal {
         }
         *saved = Some(manifest.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("sb-wal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    fn event(seq: u64, id: &str) -> CommittedEvent {
+        let op = MutationOp::Delete {
+            model: "M".into(),
+            id: id.into(),
+            sync_groups: None,
+        };
+        CommittedEvent::new(seq, Some(format!("c{seq}")), op)
+    }
+
+    /// Bytes after the last record must not outlive the next append: in a file
+    /// that is not the newest one they are corruption, and the log stays shut.
+    #[test]
+    fn what_a_failed_write_left_is_gone_when_the_log_goes_on_in_another_file() {
+        let dir = temp("torn");
+        let long = "x".repeat(400);
+        // The failed write stops in its header, in its payload, or in the zeros before it.
+        for (fsync, room) in [
+            (false, 5),
+            (false, 300),
+            (true, 3_000_000),
+            (true, (4 << 20) + 300),
+        ] {
+            let _ = fs::remove_dir_all(&dir);
+            {
+                let mut wal = ServerWal::open(&dir, fsync).unwrap();
+                Arc::get_mut(&mut wal.inner).unwrap().rotate = 1;
+                *wal.inner.faults.room.lock() = Some(room);
+                assert!(wal.append(&[event(1, &long)]).is_err());
+                *wal.inner.faults.room.lock() = None;
+                for seq in 1..6 {
+                    wal.append(&[event(seq, "b")]).unwrap();
+                }
+                assert_eq!(wal.inner.files.lock().list.len(), 5);
+            }
+            let wal = ServerWal::open(&dir, fsync).unwrap();
+            let seqs: Vec<u64> = wal.read_from(0).unwrap().iter().map(|e| e.seq).collect();
+            assert_eq!(seqs, [1, 2, 3, 4, 5], "{fsync} {room}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
