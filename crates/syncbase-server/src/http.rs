@@ -15,8 +15,9 @@
 //!   indexName, keyValue, limit?, cursor? }`) -> `{ rows, firstSeq, schemaVersion,
 //!   nextCursor? }`; `POST /sync/partial-batch { requests }` -> `{ results }`
 //! - `GET /sync/ws` -> the live WebSocket (`ws.rs`)
-//! - `POST /_admin/flush` | `/_admin/settle`, `GET /_admin/describe` (the
-//!   benchmark driver's commands; also on stdin, see `main.rs`)
+//! - with `--dev-auth` only, since they ask for no token: `POST /_admin/flush` |
+//!   `/_admin/settle`, `GET /_admin/describe` (the commands of a benchmark
+//!   driver or a test; always on stdin, see `main.rs`)
 //!
 //! The caller comes from [`Auth`] (`--jwt-secret` or `--dev-auth`). Bodies
 //! are JSON or `SBW1` (`content-type`), answers JSON or `SBW1` (`accept`).
@@ -422,7 +423,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             )
         }
         (&Method::POST, "/_admin/flush" | "/_admin/settle")
-        | (&Method::GET, "/_admin/describe") => {
+        | (&Method::GET, "/_admin/describe")
+            if *server.auth() == Auth::Dev =>
+        {
             let name = path.trim_start_matches("/_admin/").to_string();
             let id = header(&req, "x-workspace").map(str::to_string);
             let server = server.clone();

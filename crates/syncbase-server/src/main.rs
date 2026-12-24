@@ -7,7 +7,7 @@
 //! Prints `listening <url>` once it serves. Reads driver commands on stdin,
 //! one per line (`flush`, `settle`, `describe`), and answers each with one
 //! line `<command> <text>`, as `benchmarks/compare/src/syncbase-server.ts`
-//! does. Every flag also reads `SYNCBASE_<FLAG>` (`SYNCBASE_JWT_SECRET`,
+//! does; with `--dev-auth` also over HTTP (`/_admin/<command>`). Every flag also reads `SYNCBASE_<FLAG>` (`SYNCBASE_JWT_SECRET`,
 //! `SYNCBASE_DEV_AUTH=1`).
 //!
 //! `--wal-fsync false` (or `--no-fsync`) answers a commit once its WAL record

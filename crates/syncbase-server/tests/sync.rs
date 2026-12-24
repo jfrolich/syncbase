@@ -295,6 +295,17 @@ async fn jwt_auth_guards_http_and_websocket_and_picks_the_workspace() {
         assert_eq!(s(pong.get("type")), "pong");
         assert_eq!(num(pong.get("id")), 9.0);
 
+        // The driver's commands ask for no token, so they are not here.
+        for (method, path) in [
+            ("POST", "/_admin/flush"),
+            ("POST", "/_admin/settle"),
+            ("GET", "/_admin/describe"),
+        ] {
+            let headers = [("authorization", &*bearer), ("x-workspace", "w1")];
+            let (status, _) = request(&mut conn, method, path, &headers, b"").await;
+            assert_eq!(status, 404, "{path}");
+        }
+
         // CORS: any origin, and a preflight.
         let (status, _) = request(&mut conn, "OPTIONS", "/sync/mutate", &[], b"").await;
         assert_eq!(status, 204);
