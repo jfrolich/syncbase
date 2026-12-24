@@ -3665,3 +3665,34 @@ fn scans_of_a_field_agree_on_odd_keys_and_on_the_order() {
         }
     }
 }
+
+/// An execution finds the footers it read itself in its cache on its next
+/// step: those are no cache hits.
+#[test]
+fn explain_counts_only_footers_that_were_cached_before() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for i in 0..3 {
+        commit(&mut engine, &mut seq, put(&format!("r{i}"), &[("rank", Value::I64(i))], &[]));
+        engine.flush_l0().unwrap();
+    }
+    let files = engine.manifest().index.files().count() as u64;
+    let segments = engine.manifest().segments.len() as u64;
+    let spec = QuerySpec::new(MODEL).with_filter(FilterExpr::eq("rank", Value::I64(1)));
+    let (_, _, exec) = run_new(&engine, TailView::Confirmed, &spec, None);
+    let io = exec.io();
+    assert_eq!((io.index_footers, io.footer_cache_hits), (files, 0));
+    assert!(io.segment_footers > 0);
+    let mut used: Vec<&str> = exec.footers_used().collect();
+    used.sort();
+    used.dedup();
+    assert_eq!(used.len() as u64, files + io.segment_footers);
+    let v = engine.confirmed_view();
+    let tail = view_exec::tail(&v, MODEL).unwrap();
+    let limits = QueryLimits::default();
+    let warm = IndexExecution::query(engine.schema(), engine.manifest(), spec, None, tail, &limits, exec.footer_cache()).unwrap();
+    let (_, _, warm) = drive(warm, engine.objects());
+    assert_eq!((warm.io().index_footers, warm.io().segment_footers), (0, 0));
+    assert_eq!(warm.io().footer_cache_hits, files + io.segment_footers);
+    assert!(segments >= io.segment_footers);
+}

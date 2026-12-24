@@ -2762,7 +2762,8 @@ impl<'t> IndexExecution<'t> {
             let key = index_object_key(&self.files[i].id);
             let shared = self.shared_footers.as_ref().and_then(|c| c.index.get(&key));
             if let Some(f) = self.cache.index.get(&key).or(shared) {
-                if self.cache_hits.insert(key.clone()) {
+                // One this execution read itself is found here too.
+                if !self.objects_seen.contains(&key) && self.cache_hits.insert(key.clone()) {
                     self.io.footer_cache_hits += 1;
                 }
                 out.push(f.clone());
@@ -2820,7 +2821,7 @@ impl<'t> IndexExecution<'t> {
         let shared = self.shared_footers.as_ref().and_then(|c| c.segments.get(&seg.id));
         if let Some(f) = self.cache.segments.get(&seg.id).or(shared) {
             let f = f.clone();
-            if !self.cache_hits.contains(&seg.id) {
+            if !self.objects_seen.contains(&seg.id) && !self.cache_hits.contains(&seg.id) {
                 self.cache_hits.insert(seg.id.clone());
                 self.io.footer_cache_hits += 1;
             }
