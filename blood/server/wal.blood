@@ -17,6 +17,9 @@ pub linear struct ServerWal {
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
     priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
+    ids: SavedIds
+    /// The ids that were saved when the log was opened.
+    old_ids: Vec<(u64,str)>
 }
 
 pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -29,7 +32,8 @@ pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.s
         files.push((first,"$dir/${entry.name}"))
     }
     files.sort_by_key { f => f.0 }
-    ServerWal { root: root.clone(), files, fsync }
+    let (ids,old_ids) = SavedIds.open(root)?
+    ServerWal { root: root.clone(), files, fsync, ids, old_ids }
 }
 
 priv fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } {
@@ -52,7 +56,7 @@ pub fn ServerWal.first_seq(log: ServerWal) -> Option<u64> {
 pub fn ServerWal.stage_groups(mut log: ServerWal, seq: u64, move groups: EventGroups) { log.pending.insert(seq,move groups) }
 pub fn ServerWal.clear_staged(mut log: ServerWal) { log.pending = std.BTreeMap.new<u64,EventGroups>() }
 
-priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let pos: u64 = 0
     while pos < data.len() {
         let n = std.sys.Fs.write_at(fd, at+pos, data[pos..]) catch { _ => fail .Storage }
@@ -109,6 +113,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
     log.torn = false
     log.used = end
     log.last = std.num.max(log.last,events[events.len()-1].seq)
+    for e in events { log.ids.keep(e) }
 }
 
 priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -167,16 +172,20 @@ fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys
 fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
 
 pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    // The oldest files that hold only events up to `seq`, and the last event of those.
+    let (covered,last): (u64,u64) = (0,0)
+    if log.last > 0 && log.last <= seq { covered = log.files.len(); last = log.last }
+    else { while covered+1 < log.files.len() && (seq == std.u64.MAX || log.files[covered+1].0 <= seq+1) { covered += 1; last = log.files[covered].0.saturating_sub(1) } }
+    if covered == 0 { return }
+    // From the log to the files of ids: a crash leaves them in one or the other.
+    log.ids.save(last)?
     let removed: u64 = 0
     defer {
         let i: u64 = 0
         log.files.retain { _ => i += 1; i > removed }
     }
-    while removed < log.files.len() {
-        if removed+1 == log.files.len() {
-            if log.last == 0 || log.last > seq { break }
-            close_file(std.mem.replace(mut log.current,.None))
-        } else if seq != std.u64.MAX && log.files[removed+1].0 > seq+1 { break }
+    while removed < covered {
+        if removed+1 == log.files.len() { close_file(std.mem.replace(mut log.current,.None)) }
         std.sys.Fs.remove(log.files[removed].1) catch { e => { if !(e.kind is .NotFound) { fail .Storage } } }
         removed += 1
     }

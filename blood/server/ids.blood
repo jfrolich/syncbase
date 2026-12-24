@@ -1,0 +1,117 @@
+namespace syncbase.server
+
+/// Client event ids remembered for repeated commits, in memory and on the disk.
+const MOST_IDS: u64 = 1048576
+/// A new file is started once one holds this many ids.
+priv const FILE_IDS: u64 = 262144
+priv const IDS_VERSION: u8 = 1
+
+priv struct IdFile { path: str, count: u64, end: u64 }
+
+/// The client event ids of commits whose events have left the log, so that a client that repeats
+/// a commit after a restart is acknowledged, not applied again. `crates/syncbase-server/src/ids.rs`
+/// describes the files, `ids/<first seq>.ids`.
+struct SavedIds {
+    priv dir: str
+    /// Oldest first; the last takes the next record.
+    priv files: Vec<IdFile> = []
+    /// Those of the events in the log, by seq.
+    priv logged: Vec<(u64,str)> = []
+}
+
+/// The saved ids of a workspace, each with the seq of the last event of its record. A damaged file
+/// counts up to the damage.
+fn SavedIds.open(root: str) -> (SavedIds,Vec<(u64,str)>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let s = SavedIds { dir: "$root/ids" }
+    let out: Vec<(u64,str)> = []
+    if !(std.sys.Fs.exists(s.dir) catch { _ => fail .Storage }) { return (s,out) }
+    let names: Vec<(u64,str)> = []
+    let entries = std.sys.Fs.list_lossless(s.dir) catch { _ => fail .Storage }
+    for entry in entries.entries {
+        let name = std.text.strip_suffix(entry.name,".ids") catch { std.NotFound { .. } => continue }
+        let first = std.text.parse_u64(name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        names.push((first,"${s.dir}/${entry.name}"))
+    }
+    names.sort_by_key { f => f.0 }
+    for (_,path) in names {
+        let data = std.sys.Fs.read(path) catch { _ => fail .Storage }
+        let before = out.len()
+        let end: u64 = 0
+        while data.len()-end >= 8 {
+            let len = std.bytes.load_u32_le(data,end).to_u64()
+            if len > data.len()-end-8 { break }
+            let payload = data.view_of()[end+8..end+8+len]
+            if std.hash.crc32(payload) != std.bytes.load_u32_le(data,end+4) { break }
+            let .Ok(ids) = try read_ids(payload) else { break }
+            for pair in ids { out.push(pair.clone()) }
+            end += len+8
+        }
+        s.files.push(IdFile { path: path.clone(), count: out.len()-before, end })
+    }
+    (s,out)
+}
+priv fn read_ids(payload: [u8]) -> Vec<(u64,str)> fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(payload)
+    if r.byte()? != IDS_VERSION { fail .Corrupt }
+    let seq = r.varint()?
+    let out: Vec<(u64,str)> = []
+    for _ in 0..r.varint()? { out.push((seq,r.text()?)) }
+    let _ = r.byte() catch { syncbase.core.Error.Eof => return out, e => fail e }
+    fail .Corrupt
+}
+
+/// Keep the ids of an event of the log for when it leaves it.
+fn SavedIds.keep(mut s: SavedIds, e: syncbase.core.CommittedEvent) {
+    let own = e.client_event_id.clone()
+    if own is .Some(id) { s.logged.push((e.seq,id.clone())) }
+    if e.coalesced_client_event_ids is .Some(ids) { for id in ids { if own is .Some(o) && o == id { continue }; s.logged.push((e.seq,id.clone())) } }
+}
+
+/// Save the ids of events up to `seq`, which are about to leave the log. After an error the next
+/// call saves them.
+fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let n: u64 = 0
+    while n < s.logged.len() && s.logged[n].0 <= seq { n += 1 }
+    if n == 0 { return }
+    let record = std.bytes.Bytes.new()
+    record.push_u64_le(0)
+    record.push_byte(IDS_VERSION)
+    syncbase.core.write_varint(mut record,s.logged[n-1].0)
+    syncbase.core.write_varint(mut record,n)
+    for i in 0..n { syncbase.core.write_blob(mut record,s.logged[i].1) }
+    let len = record.len()-8
+    if len > 4294967295 { fail .Storage }
+    let crc = std.hash.crc32(record.view_of()[8..])
+    record.put_u32_le(0,len.to_u32())
+    record.put_u32_le(4,crc)
+    if s.files.is_empty() || s.files[s.files.len()-1].count >= FILE_IDS {
+        let _ = syncbase.native_store.open(s.dir)?
+        let name = ""
+        name.push_u64_pad_start(s.logged[0].0,20,std.text.Char(48))
+        let path = "${s.dir}/$name.ids"
+        std.sys.Fs.close_quiet(std.sys.Fs.open(path,.Truncate) catch { _ => fail .Storage })
+        syncbase.native_store.sync_dir(s.dir)?
+        s.files.retain { f => f.path != path }
+        s.files.push(IdFile { path, count: 0, end: 0 })
+    }
+    let last = s.files.len()-1
+    {
+        let fd = std.sys.Fs.open(s.files[last].path,.WriteOnly) catch { _ => fail .Storage }
+        defer std.sys.Fs.close_quiet(move fd)
+        // What a crash or an error left.
+        std.sys.Fs.truncate(fd,s.files[last].end) catch { _ => fail .Storage }
+        write_all_at(fd,s.files[last].end,record.view_of())?
+        std.sys.Fs.sync(fd,.Stable) catch { _ => fail .Storage }
+    }
+    s.files[last].end += record.len()
+    s.files[last].count += n
+    s.logged = [s.logged[i].clone() for i in n..s.logged.len()]
+    let count: u64 = 0
+    for f in s.files { count += f.count }
+    while count-s.files[0].count >= MOST_IDS {
+        count -= s.files[0].count
+        // One that stays is read again and deleted later.
+        std.sys.Fs.remove(s.files[0].path) catch { _ => {} }
+        let _ = s.files.try_remove(0)
+    }
+}

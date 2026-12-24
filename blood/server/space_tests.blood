@@ -185,3 +185,42 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         s.caches.seats.release(opts.readers)
     } }
 }
+
+priv fn repeat(s: Space, id: str, opts: Options) -> Vec<str> needs { std.sys.Fs } {
+    let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: id.clone() }, action: .Put([]) }
+    let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+    let done = write_group(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0
+    if done is .Some(a) { a.answers[0].acked.clone() } else { ["failed"] }
+}
+test "a commit repeated after a flush and a restart is acknowledged, whichever write of the flush fails" {
+    let opts = Options { auth: .Dev, wal_fsync: false }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (failed,emptied): (u64,u64) = (0,0)
+    for at in 0..40 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        for round in 0..2 {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            let ids: Vec<str> = if round == 0 { ["a","b"] } else { ["c","d"] }
+            for id in ids { assert repeat(s,id,opts).is_empty() }
+            // Counted from the first write of the disk: some of these come after the flush.
+            if round == 1 && at > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at*2, space: 0 }) }
+            let force = true
+            let more: Option<bool> = .Some(true)
+            while more ?? false { more = s.step(opts,mut force) }
+            if more.is_none() { failed += 1 }
+            if s.log.with({ mut w => w.first_seq().is_none() }) { emptied += 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        }
+        // What the log had when it was opened goes the same way.
+        for last in [false,true] {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            for id in ["a","b","c","d"] { assert repeat(s,id,opts) == [id.clone()] }
+            assert repeat(s,"new $last",opts).is_empty()
+            let force = true
+            while s.step(opts,mut force) ?? false {}
+            assert s.log.with({ mut w => w.first_seq().is_none() })
+        }
+    } } }
+    assert failed > 5 && emptied > 40
+}
