@@ -38,9 +38,13 @@ priv fn put_in_chunk(mut d: Doc, c: u32, i: u32) {
     d.items[i.to_u64()].chunk = c
 }
 
+@inline(always)
 priv fn need_chunks(mut d: Doc, seq: u32) {
+    if d.branches[seq.to_u64()].chunks == 0 && d.branches[seq.to_u64()].count > 2 * CHUNK { make_chunks(mut d, seq) }
+}
+
+priv fn make_chunks(mut d: Doc, seq: u32) {
     let s = seq.to_u64()
-    if d.branches[s].chunks != 0 || d.branches[s].count <= 2 * CHUNK { return }
     let i = d.branches[s].first
     let c = add_chunk(mut d, 0, i)
     d.branches[s].chunks = c
@@ -62,12 +66,12 @@ pub fn Doc.enter_chunk(mut d: Doc, i: u32) {
     while d.chunks[c.to_u64()].count > 2 * CHUNK {
         let old = c.to_u64()
         let k = d.chunks[old].first
-        let n = d.chunks[old].count
         d.chunks[old].units = 0
         d.chunks[old].marks = 0
         d.chunks[old].count = 0
-        for m in 0..n {
-            if m == CHUNK { c = add_chunk(mut d, c, k) }
+        // Other new items in it, which have no chunk yet, go in now too.
+        while k != 0 && (d.items[k.to_u64()].chunk.to_u64() == old || d.items[k.to_u64()].chunk == 0) {
+            if d.chunks[old].count == CHUNK && c.to_u64() == old { c = add_chunk(mut d, c, k) }
             put_in_chunk(mut d, c, k)
             k = d.items[k.to_u64()].next
         }
@@ -102,7 +106,14 @@ pub fn Doc.past_chunk(d: Doc, i: u32) -> u32 {
 }
 
 /// Where to start a walk to unit `n` of a sequence. All before it has less than `n` units.
+@inline(always)
 priv fn near(mut d: Doc, seq: u32, n: u64) -> Spot {
+    let first = d.branches[seq.to_u64()].first
+    if n <= visible(d.items[first.to_u64()]) { return Spot { item: first, rest: n } }
+    walk(mut d, seq, n)
+}
+
+priv fn walk(mut d: Doc, seq: u32, n: u64) -> Spot {
     let rest = n
     if d.branches[seq.to_u64()].chunks == 0 {
         // A place near the start is no reason to make chunks.

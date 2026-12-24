@@ -283,6 +283,37 @@ function surrogateEdits() {
   }
 }
 
+/** Hundreds of edits near one place, so that long rows of deleted blocks lie between the others. */
+function longEdits(random: (n: number) => number) {
+  const peer = new Replica(1);
+  const compare = (op: Op, data: Uint8Array, index = 0, n = 0) => {
+    const b = blood.call(peer.b, op, data, index, n), r = rust.call(peer.r, op, data, index, n);
+    if (op === Op.Relative) same("long position", dec.decode(b), dec.decode(r));
+  };
+  compare(Op.Replace, json([{ kind: "text", deltas: [{ insert: "hello wide world of text" }] }]));
+  for (let k = 0; k < 600; k++) {
+    const at = random(random(3) ? 8 : 40), w = random(10);
+    if (w < 6) compare(Op.Format, json(["[0]", random(2) ? '{"bold":{}}' : '{"bold":null}']), at, 1 + random(4));
+    else if (w < 7) compare(Op.XmlInsert, json(random(2) ? ["[0]", "xy"] : ["[0]", "z", '{"bold":{}}']), at);
+    else if (w < 8) compare(Op.XmlDelete, json([0]), at, 1 + random(2));
+    else if (w < 9) compare(Op.Insert, enc.encode("ab"), at);
+    else if (random(2)) compare(Op.Delete, empty, at, 2);
+    else compare(Op.Relative, json([0]), at);
+    if (k % 50 !== 49) continue;
+    const tree = dec.decode(blood.call(peer.b, Op.Xml)), text = dec.decode(blood.call(peer.b, Op.Text));
+    same("long XML", tree, dec.decode(rust.call(peer.r, Op.Xml)));
+    same("long text", text, dec.decode(rust.call(peer.r, Op.Text)));
+    // A new document each time: JavaScript deletes marks without use, and the peer here would not know.
+    const js = new Y.Doc();
+    Y.applyUpdate(js, blood.call(peer.b, Op.Full));
+    same("long text in JS", text, js.getText("body").toString());
+    const deltas = (js.getXmlFragment("xml").get(0) as Yjs.XmlText).toDelta().map((d: any) => ({ insert: d.insert, attrs: d.attributes }));
+    same("long marks in JS", JSON.stringify(JSON.parse(tree)[0].deltas), JSON.stringify(deltas));
+    js.destroy();
+  }
+  peer.close();
+}
+
 function rejectUnchanged(e: Wasm, h: bigint, data: Uint8Array) {
   const before = [Op.Full, Op.Vector, Op.Text].map(op => e.call(h, op));
   e.call(h, Op.Apply, data, 0, 0, true);
@@ -740,6 +771,7 @@ for (seed = 1; seed <= seeds; seed++) {
   fresh.close();
   for (const peer of peers) peer.close();
   if (seed % 10 === 1) rich(random);
+  if (seed % 25 === 1) longEdits(random);
 }
 console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} exactFull=${exactFull} splitDifferences=${splitDifferences} splits=${JSON.stringify(splits)} damaged=${damaged} xml=${xml} positions=${positions} histories=${5 * Math.ceil(seeds / 5)} historiesEdits=${wildEdits}`);
 

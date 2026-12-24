@@ -3,22 +3,24 @@ namespace syncbase.yjs
 /// The item of a node, or 0 for the fragment itself.
 priv fn target(mut d: Doc, field: str, path: [u32]) -> u32 fails { Error } {
     let i: u32 = 0
+    let kind: u8 = 3
     for index in path {
-        if i != 0 && d.xml_kind(i) != 3 { fail .Invalid }
+        if kind != 3 { fail .Invalid }
         i = unit_at(mut d, children(d, field, i), index.to_u64() + 1).item
         if i == 0 { fail .Invalid }
-        let kind = d.xml_kind(i)
+        kind = d.xml_kind(i)
         if kind != 3 && kind != 4 && kind != 6 { fail .Invalid }
     }
     i
 }
 
 /// The item with unit `n` of a sequence, counted from one, and which of its units that is.
+@inline(always)
 priv fn unit_at(mut d: Doc, seq: u32, n: u64) -> Spot {
     let spot = near(mut d, seq, n)
     while spot.item != 0 {
         let size = d.shown(spot.item)
-        if spot.rest <= size && size != 0 { break }
+        if spot.rest <= size { break }
         spot = Spot { item: d.after(spot.item), rest: spot.rest - size }
     }
     spot
