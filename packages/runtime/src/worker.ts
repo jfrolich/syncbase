@@ -709,8 +709,10 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const batch = await seq.commitBatch(commitEntry);
         // What a command wrote belongs to the replication stream. Returning
         // expansions here would bypass the caller's row and subscription filters.
-        const acked = new Set(batch.ackedClientEventIds);
-        const events = batch.events.filter(ev => ev.clientEventId && !acked.has(ev.clientEventId));
+        // A command whose ID was used before is committed under another one.
+        const own = new Set(commitEntry.mutations.map(m => m.clientEventId));
+        for (const id of batch.ackedClientEventIds ?? []) own.delete(id);
+        const events = batch.events.filter(ev => ev.clientEventId && own.has(ev.clientEventId));
         if (events.length !== batch.events.length || (!events.length && batch.ackedClientEventIds?.length)) {
           return wireOrJsonResponse(mutationResponse({ events, rejected: batch.rejected,
             ackedClientEventIds: batch.ackedClientEventIds, headSeq: 0 }), wantsBinary);

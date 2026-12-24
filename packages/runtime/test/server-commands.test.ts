@@ -110,9 +110,12 @@ test("a caller gets only the acknowledgement of a command that wrote rows it may
     serverCommands: [defineServerCommand({ name: "add", model: "Issue", execute: () => [put(rid("b"), { title: "secret" }, ["team:b"])] })] });
   const worker = createSyncbaseWorker({ schema, authenticate: async () => ({ workspaceId, userId: "alice", syncGroups: ["team:a"] }),
     getR2: () => new MemoryR2Bucket(), getSequencer: () => seq, upgradeToFanout: async () => new Response("ws") });
-  const response = await worker.fetch(new Request("https://sync.example/sync/mutate", { method: "POST",
-    body: JSON.stringify({ mutations: entry("http", [command(1)]).mutations }) }), {});
-  expect(await response.json()).toEqual({ events: [], rejected: [], ackedClientEventIds: ["http-0"], headSeq: 0 });
+  const post = async (id: string, op: MutationOp) => (await worker.fetch(new Request("https://sync.example/sync/mutate", { method: "POST",
+    body: JSON.stringify({ mutations: entry(id, [op]).mutations }) }), {})).json();
+  expect(await post("http", command(1))).toEqual({ events: [], rejected: [], ackedClientEventIds: ["http-0"], headSeq: 0 });
+  // Also when another write had the command's ID before.
+  await post("used", put(rid("mine"), { title: "x" }, ["team:a"]));
+  expect(JSON.stringify(await post("used", command(1)))).not.toContain("secret");
 });
 
 test("a retry whose payload an app upgrade rewrote is acknowledged; within one version it conflicts", async () => {
