@@ -72,6 +72,8 @@ export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
  */
 export const HOST_PROTOCOL = 3;
 
+const CLEARED = "the app cleared its saved data: connect this tab again before it writes";
+
 /** Minimal MessagePort abstraction (native `MessagePort`, `SharedWorker.port`, or test double). */
 export interface SharedPortLike {
   postMessage(data: unknown, transfer?: unknown[]): void;
@@ -680,6 +682,7 @@ export class SharedSyncbaseHost {
       // Releases wait behind queries and writes, as they always did (priority 1).
       const urgent = msg.msgs.filter((m) => m.kind !== "release");
       if (urgent.length > 0) tab.liveAsked = true;
+      const clears = this._sync.clearsSeen(tabId);
       const releases = msg.msgs.filter((m) => m.kind === "release");
       const run = (priority: 0 | 1, msgs: LiveTabMessage[]) =>
         msgs.length === 0
@@ -688,7 +691,7 @@ export class SharedSyncbaseHost {
               for (const m of msgs) {
                 const arrived = this.trace.now();
                 try {
-                  await this.handleLive(tab, m);
+                  await this.handleLive(tab, m, clears);
                 } catch (err) {
                   const subId = m.kind === "subscribe" ? m.req.subId : undefined;
                   tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
@@ -708,7 +711,7 @@ export class SharedSyncbaseHost {
         // task would hold the queue. Without live tabs other requests run unqueued.
         const background = msg.req.type !== "init" && msg.req.type !== "syncState" && msg.req.type !== "explain";
         const result =
-          this._liveTabs > 0 && !background ? await this._queue.run(1, () => this.engineRequest(host, msg.req)) : await this.engineRequest(host, msg.req);
+          this._liveTabs > 0 && !background ? await this._queue.run(1, () => this.engineRequest(tab, host, msg.req)) : await this.engineRequest(tab, host, msg.req);
         if (this._liveTabs > 0) this.scheduleLiveFlush();
         this.sendToTab(tab, { type: "rpcResult", rpcId: msg.rpcId, ok: true, result });
       } catch (err) {
@@ -784,7 +787,7 @@ export class SharedSyncbaseHost {
   }
 
   /** A tab's engine request (`HostEngineRequest`), run on the host's engine. */
-  private async engineRequest(host: OpfsWorkerHost, req: HostEngineRequest): Promise<unknown> {
+  private async engineRequest(tab: TabSession, host: OpfsWorkerHost, req: HostEngineRequest): Promise<unknown> {
     switch (req.type) {
       case "init":
         return this.openReplica(host, req);
@@ -798,7 +801,7 @@ export class SharedSyncbaseHost {
         return flushed;
       }
       case "clearOpfs":
-        return this._sync.clear();
+        return this._sync.clear(tab.id);
       case "explain":
         return host.explain(req.specJson, req.analyze, req.overlay);
     }
@@ -828,7 +831,7 @@ export class SharedSyncbaseHost {
     return engine;
   }
 
-  private async handleLive(tab: TabSession, msg: LiveTabMessage): Promise<void> {
+  private async handleLive(tab: TabSession, msg: LiveTabMessage, clears: number): Promise<void> {
     const engine = await this.liveEngine();
     // A connect that arrived while the engine opened decides now whether a bootstrap holds queries.
     this._sync.preparePending(this._opfsHost);
@@ -869,11 +872,15 @@ export class SharedSyncbaseHost {
         return;
       case "mutate": {
         tab.lastMutateSeq = Math.max(tab.lastMutateSeq ?? 0, msg.localSeq);
+        if (msg.overlay === undefined && clears !== this._sync.clears) {
+          engine.liveReject!(t, BigInt(msg.localSeq), msg.clientEventId, CLEARED);
+          return;
+        }
         const pendingJson = engine.liveMutate!(
           t,
           BigInt(msg.localSeq),
           msg.clientEventId,
-          this._opfsHost!.engineOp(engine, msg.op, this._sync.sliceGroups(), msg),
+          this._opfsHost!.engineOp(engine, msg.op, this._opfsHost!.syncGroups ?? this._sync.sliceGroups(), msg),
           msg.overlay ?? null,
         );
         // A write of the default view is the host's until the server settles it: saved in
@@ -891,6 +898,7 @@ export class SharedSyncbaseHost {
       case "overlay":
         if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
         else if (msg.action === "discard") engine.discardOverlay!(msg.name);
+        else if (clears !== this._sync.clears) throw new Error(CLEARED);
         else {
           const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending: Array<{ clientEventId: string; op: Record<string, any>; rows?: RowKey[] }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
@@ -1040,9 +1048,8 @@ export class SharedSyncbaseHost {
         // Unsubscribed while it waited its turn (a search box's earlier keystrokes): not asked.
         if (!current() || token !== this._sync.readToken) return;
         const signal = this._sync.fetchSignal();
-        const covering = this._sync.covering();
         const ask = (base: PageEnd | null) =>
-          remoteAnswer(transport, covering, req, host.schemaVersion, this._sync.sliceGroups(), signal, pendingRows(host.liveWrites(), req.spec.model), base ?? undefined);
+          remoteAnswer(transport, (answer) => this._sync.checked(answer, host.engine, token), req, host.schemaVersion, this._sync.sliceGroups(), signal, pendingRows(host.liveWrites(), req.spec.model), base ?? undefined);
         // Chosen now, not when the query was subscribed: a change may have arrived while it waited.
         const base = first ? this.pageBase(w) : null;
         // A cursor the server refuses (it was built for another index): the page from its first row.

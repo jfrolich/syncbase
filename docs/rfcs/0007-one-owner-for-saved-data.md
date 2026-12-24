@@ -36,9 +36,11 @@ copy.complete(groups)?;          // the only call that marks a copy complete
 engine.finish_load(copy)?;       // one step, one manifest
 ```
 
-The copy is an engine of its own, so loading needs no second set of calls. When a clear, a lost group or another load came in between, `finish_load` returns `Stale`, and the client starts over. In the browser, a clear also takes every tab offline. Nothing loads until the app connects, so rows of the old session cannot come back.
+The copy is an engine of its own, so loading needs no second set of calls. When a clear, a lost group or another load came in between, `finish_load` returns `Stale`, and the client starts over. A clear also takes the client offline, in the browser every tab. Nothing loads until the app connects, so rows of the old session cannot come back.
 
 A first load fills the empty copy directly, so small models still show while large ones load. A reload fills a second copy, catches it up to the newest list it fetched, and then swaps. Views go from one consistent state to the next and never show half a commit.
+
+The lists of a reload go into the copy first, and then the changes up to the newest of them. Nobody sees the copy yet, so a row that left meanwhile can go in and come out again. A list is fetched once, however many rows leave.
 
 The swap must be a separate copy, because one replacing call is too slow. With 50,000 rows of about 330 bytes, `replace_replica` blocked for 0.9 to 1.0 seconds in a native build. Loading the same rows in chunks of 500 took at most 11 ms per chunk. **The swap takes at most 1.3 ms in the browser build.** The browser used to clear its rows in one step first, which blocked for 229 to 314 ms. Measured through the whole browser host in Bun, with 50,000 rows, the longest block of a reload went from 254 to 301 ms down to 43 to 47 ms, and the reload itself from about 2.0 to 1.5 seconds.
 
@@ -54,6 +56,8 @@ The engine writes its pending edits through its storage, on every platform. The 
 
 `clear` drops the edits in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too: an app calls it when the user signs out, or the next user of the same folder would send the edits.
 
+In the browser another tab may still show the user who signed out. The host refuses its writes, and reports each as rejected, until that tab connects again.
+
 An edit belongs to the schema version it was made under. The browser migrates saved edits, or drops them when it cannot. The native clients have no migrations, so the engine drops them when the version changes. It gives a reason with every edit it drops, which all clients report.
 
 ## Every answer says which groups it covers
@@ -67,7 +71,11 @@ Every other answer is only compared with that hello:
 | all groups of the hello, or more | uses the rows |
 | fewer groups | throws the answer away and reconnects, with the usual backoff |
 
-So one wrong answer costs a reconnect and removes nothing, and access that really ended is handled by the next hello. The reconnect also stops the open socket from sending rows of a lost group. `setSyncGroups` reconnects when the copy lacks a requested group, so a group granted later loads at once.
+So one wrong answer costs a reconnect and removes nothing, and access that really ended is handled by the next hello. The reconnect also stops the open socket from sending rows of a lost group. `setSyncGroups` reconnects when the copy lacks a requested group, so a group granted later loads at once. A tab that connects does not: one that asks for a group the user lacks would drop the connection of every tab.
+
+A client that names no group asks for all the user may read. It keeps asking that way, and does not fill in the groups it holds, so it also gets the first row of a new group. It loads again when the hello names a group its copy lacks.
+
+The engine decides whether an answer covers enough, whether the copy lacks a group, and which models a bootstrap holds whole. The clients ask it. The browser keeps one list of groups itself: the ones its tabs asked for.
 
 This changes the TypeScript, Bun cluster, Cloud and Rust servers together. Nothing is live, so old clients and saved copies get no upgrade path.
 

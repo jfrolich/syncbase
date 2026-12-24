@@ -1214,6 +1214,134 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
+  test("a tab that asks for a group the user lacks leaves the open connection alone", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    const transport = srv.transport();
+    const h = open(srv, memoryOpfs(), { transport });
+    const tabs = [tab(h, ["g:1", "g:2"]), tab(h, ["g:1", "g:2"])];
+    for (const t of tabs) {
+      await t.connect();
+      await settle(h, tabs);
+      expect(transport.calls.connect).toBe(1);
+    }
+    for (const t of tabs) t.dispose();
+    h.host.dispose();
+  });
+
+  test("a client that names no group gets the rows of one that appears while it is offline, closed, or misses a message", async () => {
+    /** A user who may read every group, those no row had until now too. */
+    class OpenServer extends ScriptedServer {
+      override given(groups: readonly string[]) { return groups.length > 0 ? [...groups] : [...this.seen]; }
+      readonly seen = new Set<string>();
+      add(id: string, group: string) {
+        this.seen.add(group);
+        for (const t of this.transports) t.groups = [...this.seen];
+        this.commit([put(rid(id), group)]);
+      }
+    }
+    const srv = new OpenServer(wasm, schema, [], { access: [] });
+    const opfs = memoryOpfs();
+    srv.add("a", "g:a");
+    const start = async () => {
+      const transport = srv.transport();
+      const h = open(srv, opfs, { transport });
+      const a = tab(h, []);
+      await a.connect();
+      await settle(h, [a]);
+      return { transport, h, a };
+    };
+    const held = (h: ReturnType<typeof open>) => ["a", "b", "c", "d", "e"].filter((id) => h.host.opfsHost!.engine!.get("Issue", rid(id)));
+    const one = await start();
+    one.transport.drop();
+    srv.add("b", "g:b");
+    one.transport.restore();
+    for (let i = 0; i < 200 && !one.transport.connected; i++) await Bun.sleep(1);
+    await settle(one.h, [one.a]);
+    expect(held(one.h)).toEqual(["a", "b"]);
+    one.transport.dropNext = 1;
+    srv.add("c", "g:c");
+    srv.add("d", "g:a");
+    await settle(one.h, [one.a]);
+    expect(held(one.h)).toEqual(["a", "b", "c", "d"]);
+    await one.a.flushPersistence();
+    one.a.dispose();
+    one.h.host.dispose();
+    srv.add("e", "g:e");
+    const two = await start();
+    expect(held(two.h)).toEqual(["a", "b", "c", "d", "e"]);
+    two.a.dispose();
+    two.h.host.dispose();
+  });
+
+  test("a reload ends though rows keep leaving the user's groups, and shows no commit in part", async () => {
+    @model({ name: "Card", loadStrategy: "partial" })
+    class Card extends Model { @field({ indexed: true }) accessor list = ""; }
+    const cards = buildSchemaDescriptor([Issue, Card]);
+    const card = (id: string, group: string) => ({ op: { op: "put", model: "Card", id: rid(id), fields: { list: "l" }, syncGroups: [group] } as MutationOp });
+    const srv = new ScriptedServer(wasm, cards, [], { access: ["g:1"] });
+    srv.commit([card("stays", "g:1"), card("leaves", "g:1")]);
+    const transport = srv.transport();
+    const h = open(srv, memoryOpfs(), { schema: cards, transport });
+    const a = new SyncedStore({ models: [Issue, Card], host: { connect: () => h.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"] });
+    await a.connect();
+    await h.host.sync.loadPartial([{ model: "Card", indexName: "list", keyValue: "l" }]);
+    const real = transport.fetchPartial.bind(transport);
+    let asked = 0;
+    transport.fetchPartial = async (...args) => {
+      // One row leaves before each answer, and one of the list right after it was read.
+      if (asked === 0) srv.commit([put(rid("both"), "g:1"), card("both", "g:1")]);
+      if (asked++ < 5) srv.commit([put(rid(`x${asked}`), "g:1")]), srv.commit([put(rid(`x${asked}`), "g:2")]);
+      const answer = await real(...args);
+      if (asked === 1) srv.commit([card("leaves", "g:2")]);
+      return answer;
+    };
+    const shown = new Set<string>();
+    const stop = autorun(() => {
+      try {
+        shown.add([a.query(Issue).all(), a.query(Card).where("list", "l").all()].map((rows) => rows.some((r) => r.id === rid("both"))).join());
+      } catch {
+        // pending
+      }
+    });
+    await a.performRebootstrap();
+    await settle(h, [a]);
+    stop();
+    expect(asked).toBe(1);
+    expect([...shown]).toEqual(["false,false", "true,true"]);
+    expect(["stays", "leaves"].map((id) => Boolean(h.host.opfsHost!.engine!.get("Card", rid(id))))).toEqual([true, false]);
+    a.dispose();
+    h.host.dispose();
+  });
+
+  test("a write another tab makes around a clear is refused, not sent for the next user; it writes again once it connects", async () => {
+    // Before the clear reaches the host, before the tab hears of it, and long after.
+    for (const steps of [0, 4, 100]) {
+      const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+      const h = open(srv, memoryOpfs());
+      const a = tab(h, ["g:1"]), b = tab(h, ["g:1"]);
+      await a.connect();
+      await b.connect();
+      await settle(h, [a, b]);
+      const clear = a.clearPersistence();
+      for (let i = 0; i < steps; i++) await Promise.resolve();
+      const write = b.create(Issue, { title: "of the first user" }, { id: rid("x"), syncGroups: ["g:1"] }).save().then(() => "saved", String);
+      await clear;
+      await settle(h, [a, b]);
+      expect([steps, pending(h), steps ? await write : "reported"]).toEqual([steps, [], steps ? expect.stringContaining("cleared its saved data") : "reported"]);
+      srv.inbox.length = 0;
+      await a.connect();
+      await settle(h, [a, b]);
+      expect([steps, srv.inbox.length]).toEqual([steps, 0]);
+      await b.connect();
+      void b.create(Issue, { title: "of the second" }, { id: rid("y"), syncGroups: ["g:1"] }).save();
+      await settle(h, [a, b]);
+      expect([steps, srv.inbox.length]).toEqual([steps, 1]);
+      a.dispose();
+      b.dispose();
+      h.host.dispose();
+    }
+  });
+
   test("access that is gone for one answer: the replica neither misses the group's rows nor keeps them once it is gone for good", async () => {
     for (const [call, back] of [["fetchDelta", true], ["fetchBootstrap", false]] as const) {
       const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
@@ -1252,8 +1380,10 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     class PartialTag extends Model { @field({ indexed: true }) accessor team = ""; }
     @model({ name: "Tag", loadStrategy: "instant" })
     class InstantTag extends Model { @field({ indexed: true }) accessor team = ""; }
+    @model({ name: "Tag", loadStrategy: "explicit" })
+    class ExplicitTag extends Model { @field({ indexed: true }) accessor team = ""; }
     const tag = (id: string) => ({ op: { op: "put", model: "Tag", id: rid(id), fields: { team: "t" }, syncGroups: ["g:1"] } as MutationOp });
-    for (const before of [[Issue], [Issue, PartialTag]]) {
+    for (const before of [[Issue], [Issue, PartialTag], [Issue, ExplicitTag]]) {
       const srv = new ScriptedServer(wasm, buildSchemaDescriptor([Issue, InstantTag]), [], { access: ["g:1"] });
       srv.commit([put(rid("x"), "g:1"), tag("a")]);
       const opfs = memoryOpfs();

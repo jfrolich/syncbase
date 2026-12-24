@@ -133,10 +133,15 @@ export interface RustWasmEngineInstance {
   /** A bootstrap of these groups is in. */
   complete(groupsJson: string): void;
   isComplete(): boolean;
-  /** The instant models of the schema that are not held whole. */
+  /** The instant models of the schema, and those of them not held whole. */
+  instantModels(): string;
   missingModels(): string;
   /** The hello named the groups `given` of those `asked` for: the rows of others go. Whether the host must bootstrap. */
   confirmGroups(askedJson: string, givenJson: string): boolean;
+  /** Whether the host must bootstrap to hold the groups `asked` of those it is `given`. */
+  lacksGroups(askedJson: string, givenJson: string): boolean;
+  /** Whether an answer for the groups `given` covers all that the replica holds. */
+  coversGroups(givenJson: string): boolean;
   cursors(): string;
   setCursors(cursorsJson: string): void;
   /** The lists of partial models held whole (`SavedSlice[]`). */
@@ -185,6 +190,8 @@ export interface RustWasmEngineInstance {
   liveRelease?(tab: number, view: string | null | undefined, keysJson: string): void;
   liveRead?(tab: number, reqId: number, view: string | null | undefined, keysJson: string): void;
   liveMutate?(tab: number, localSeq: bigint, clientEventId: string, opJson: string, overlay?: string | null): string | undefined;
+  /** Refuse a write of a tab. */
+  liveReject?(tab: number, localSeq: bigint, clientEventId: string, error: string): void;
   /** With `budgetMs`, a part of the update: `liveHasUpdate` says whether more follows. */
   liveTakeUpdate?(tab: number, budgetMs?: number): Uint8Array | undefined;
   liveHasUpdate?(tab: number): boolean;
