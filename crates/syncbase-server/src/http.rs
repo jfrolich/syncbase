@@ -37,7 +37,7 @@ use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use parking_lot::{Mutex, RwLock};
 use syncbase_core::{
     decode_wire, AggregateResult, Error, LoadStrategy, QueryResult, SchemaDescriptor, SyncFilter,
@@ -245,17 +245,20 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Resul
         let stream = door.next().await;
         let server = server.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| {
-                let server = server.clone();
-                async move { Ok::<_, Infallible>(handle(server, req).await) }
+            let idle = stream.idle();
+            let svc = service_fn(|req| {
+                let (server, idle) = (server.clone(), idle.clone());
+                async move { Ok::<_, Infallible>(idle.answering(handle(server, req)).await) }
             });
-            let _ = http1::Builder::new()
+            let serving = http1::Builder::new()
                 .keep_alive(true)
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEAD_PATIENCE)
                 .serve_connection(TokioIo::new(stream), svc)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            tokio::select! {
+                biased;
+                _ = serving => {}
+                _ = idle.passed(HEAD_PATIENCE) => {}
+            }
         });
     }
 }

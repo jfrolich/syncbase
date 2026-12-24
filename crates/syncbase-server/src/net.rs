@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -18,6 +19,59 @@ const MAX_CONNECTIONS: usize = 10_000;
 /// A peer that takes none of its bytes for this long is gone.
 const WRITE_PATIENCE: Duration = Duration::from_secs(60);
 
+/// Since when a connection waits for a request. One timer watches it, rather than
+/// one that every request arms anew.
+pub struct Idle {
+    start: Instant,
+    /// Milliseconds after `start`, or [`BUSY`].
+    since: AtomicU64,
+}
+
+const BUSY: u64 = u64::MAX;
+
+impl Idle {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            since: AtomicU64::new(0),
+        }
+    }
+
+    /// Run what answers a request.
+    pub async fn answering<T>(&self, answer: impl Future<Output = T>) -> T {
+        self.since.store(BUSY, Ordering::Relaxed);
+        let answer = answer.await;
+        self.touch();
+        answer
+    }
+
+    fn touch(&self) {
+        let now = self.start.elapsed().as_millis() as u64;
+        self.since.store(now, Ordering::Relaxed);
+    }
+
+    /// Bytes of an answer went out, which may be that of the request before.
+    fn wrote(&self) {
+        if self.since.load(Ordering::Relaxed) != BUSY {
+            self.touch();
+        }
+    }
+
+    /// Wait until no request has come for as long as `patience`.
+    pub async fn passed(&self, patience: Duration) {
+        loop {
+            let since = match self.since.load(Ordering::Relaxed) {
+                BUSY => Instant::now(),
+                ms => self.start + Duration::from_millis(ms),
+            };
+            if since.elapsed() >= patience {
+                return;
+            }
+            tokio::time::sleep_until(since + patience).await;
+        }
+    }
+}
+
 /// A connection that fails a write once its peer takes nothing for a while,
 /// and that counts among the open ones until it is dropped.
 pub struct Conn<S> {
@@ -25,6 +79,8 @@ pub struct Conn<S> {
     /// When the peer has taken too long; a socket whose peer reads needs none.
     stuck: Option<Pin<Box<Sleep>>>,
     patience: Duration,
+    /// Told of what goes out: the next request is not due yet.
+    idle: Arc<Idle>,
     _seat: Option<OwnedSemaphorePermit>,
 }
 
@@ -34,13 +90,19 @@ impl<S> Conn<S> {
             stream,
             stuck: None,
             patience,
+            idle: Arc::new(Idle::new()),
             _seat: seat,
         }
+    }
+
+    pub fn idle(&self) -> Arc<Idle> {
+        self.idle.clone()
     }
 
     fn wrote<T>(&mut self, cx: &mut Context<'_>, p: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if p.is_ready() {
             self.stuck = None;
+            self.idle.wrote();
             return p;
         }
         let patience = self.patience;
@@ -146,5 +208,32 @@ mod tests {
         let _peer = reader.await.unwrap();
         let e = conn.write_all(&[1; 10]).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_idle_from_its_last_answer() {
+        let patience = Duration::from_millis(60);
+        let (ours, _peer) = tokio::io::duplex(10);
+        let mut conn = Conn::new(ours, patience, None);
+        let idle = conn.idle();
+        let start = Instant::now();
+        let talk = async {
+            // An answer may take longer than that, and so may its bytes.
+            idle.answering(async {
+                conn.write_all(&[1; 5]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            conn.write_all(&[1; 5]).await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = talk => {}
+            _ = idle.passed(patience) => {}
+        }
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(238), "{took:?}");
+        assert!(took < Duration::from_millis(1000), "{took:?}");
     }
 }
