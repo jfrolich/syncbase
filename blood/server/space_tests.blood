@@ -34,6 +34,35 @@ test "the engine recovers grouped server events, persists the flush and remember
     }
 }
 
+test "a row is written from its bytes with every kind of value, the same in JSON and SBW1" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev, wal_fsync: false }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema { name: "doc", field_type: .Crdt, crdt_codec: .Some("yrs") }] })
+        let s = Space.open(tmp.path(),"w",opts)?
+        defer s.close()
+        let key = syncbase.core.RowKey { model: "m", id: "1" }
+        let fields: Vec<(str,syncbase.core.Value)> = [("a",.String("x\"\n\u{e9}")),("b",.I64(-7)),("c",.F64(1.5)),("d",.Bool(true)),("e",.Null),("f",.Json("[1,{\"y\":\"z\"}]")),("g",.Bytes([0,255])),("h",.String(""))]
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: ["g"] }
+        let ops: Vec<syncbase.core.MutationOp> = [syncbase.core.MutationOp { key: key.clone(), action: .Put(fields), groups: .Some(["g"]) },
+            syncbase.core.MutationOp { key: key.clone(), action: .CrdtUpdate("doc",[1,1,5,0,4,1,1,116,1,97,0]) }]
+        let list: Vec<Mutation> = []
+        for op in ops { list.push(Mutation { client_event_id: "${list.len()}", coalesced: [], op: .Ok(op.clone()) }) }
+        let reqs: Vec<Commit> = [Commit { user: user.clone(), mutations: list }]
+        assert (provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut reqs,opts) }).is_some()
+        s.settled.store(2,.Release)
+        let text = std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body)
+        let at = "\"kind\":\"scalar\",\"value\":"
+        assert text.contains("\"a\":{\"seq\":1,$at\"x\\\"\\n\u{e9}\"}") && text.contains("\"b\":{\"seq\":1,$at-7}") && text.contains("\"c\":{\"seq\":1,${at}1.5}")
+        assert text.contains("\"d\":{\"seq\":1,${at}true}") && text.contains("\"e\":{\"seq\":1,${at}null}") && text.contains("\"f\":{\"seq\":1,$at[1,{\"y\":\"z\"}]}")
+        assert text.contains("\"g\":{\"seq\":1,$at{\"__u8\":[0,255]}}") && text.contains("\"h\":{\"seq\":1,$at\"\"}")
+        assert text.contains("\"doc\":{\"seq\":2,\"kind\":\"crdt\"") && text.contains("\"syncGroups\":[\"g\"]")
+        assert read_call(s,user,.Bootstrap(["m"]),true,opts).body == emit(parse_json(text)?,true)
+        assert read_call(s,user,.Point("m","1"),true,opts).body == emit(parse_json(read_call(s,user,.Point("m","1"),false,opts).body)?,true)
+    }
+}
+
 test "a commit with a Yjs client id over 32 bits is rejected with the reason, and the others go in" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.new()?

@@ -10,12 +10,13 @@ priv fn field(v: syncbase.core.WireValue, k: str) -> Option<str> {
     .None
 }
 priv fn strings_of(v: syncbase.core.WireValue, k: str) -> Option<Vec<str>> {
-    if v.get(k) is .Some(t) && t is .Array(items) {
-        let list: Vec<str> = []
-        for item in items { if item is .String(s) { list.push(s.clone()) } }
-        return .Some(list)
-    }
-    .None
+    if v.get(k) is .Some(t) { texts_in(t) } else { .None }
+}
+priv fn texts_in(v: syncbase.core.WireValue) -> Option<Vec<str>> {
+    let .Array(items) = v else { return .None }
+    let list: Vec<str> = []
+    for item in items { if item is .String(s) { list.push(s.clone()) } }
+    .Some(list)
 }
 priv fn num(query: Vec<(str,str)>, body: syncbase.core.WireValue, k: str) -> Option<f64> {
     if first(query,k) is .Some(s) && (try std.num.parse_f64(s)) is .Ok(n) { return .Some(n) }
@@ -35,20 +36,22 @@ priv fn partial(rt: Runtime, user: User, model: str, index: str, key: str, limit
 }
 /// The answer to a request, or the commit that will answer it.
 enum Step { Answer(Answer), Commit(Vec<Mutation>) }
-fn dispatch(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body: syncbase.core.WireValue, binary: bool) -> Step needs { std.sys.Fs, std.sys.Clock } {
+fn dispatch(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, move body: syncbase.core.WireValue, binary: bool) -> Step needs { std.sys.Fs, std.sys.Clock } {
     if kind == "mutate" {
-        return try { .Commit(mutations_of(body)?) } catch { InvalidMutation { reason } => .Answer(bad(reason)) }
+        return try { .Commit(mutations_of(move body)?) } catch { InvalidMutation { reason } => .Answer(bad(reason)) }
     }
     .Answer(read_for(rt,user,kind,query,body,binary))
 }
-priv fn mutations_of(body: syncbase.core.WireValue) -> Vec<Mutation> fails { InvalidMutation } {
+priv fn mutations_of(move body: syncbase.core.WireValue) -> Vec<Mutation> fails { InvalidMutation } {
     let mutations: Vec<Mutation> = []
-    let .Some(.Array(items)) = body.get("mutations") else { fail InvalidMutation { reason: "request body must be { mutations: PendingMutation[] }" } }
-    for m in items {
-        let .Some(id) = field(m,"clientEventId") else { fail InvalidMutation { reason: "every mutation needs a clientEventId" } }
-        let .Some(raw) = m.get("op") else { fail InvalidMutation { reason: "every mutation needs an op" } }
-        let op: Result<syncbase.core.MutationOp,InvalidMutation> = try mutation_op(raw)
-        mutations.push(Mutation { client_event_id: id, coalesced: strings_of(m,"coalescedClientEventIds") ?? [], op })
+    let top = members(move body)
+    let .Some(.Array(items)) = take_member(mut top,"mutations") else { fail InvalidMutation { reason: "request body must be { mutations: PendingMutation[] }" } }
+    for item in move items {
+        let m = members(move item)
+        let .Some(.String(id)) = take_member(mut m,"clientEventId") else { fail InvalidMutation { reason: "every mutation needs a clientEventId" } }
+        let .Some(raw) = take_member(mut m,"op") else { fail InvalidMutation { reason: "every mutation needs an op" } }
+        let op: Result<syncbase.core.MutationOp,InvalidMutation> = try mutation_op(move raw)
+        mutations.push(Mutation { client_event_id: id, coalesced: if take_member(mut m,"coalescedClientEventIds") is .Some(ids) { texts_in(ids) ?? [] } else { [] }, op })
     }
     mutations
 }

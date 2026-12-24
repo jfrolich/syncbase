@@ -68,51 +68,81 @@ pub fn row_value(v: syncbase.core.WireValue) -> syncbase.core.Value { scalar(v,9
 pub fn query_value(v: syncbase.core.WireValue) -> syncbase.core.Value { scalar(v,9007199254740992.0) }
 
 pub struct InvalidMutation { reason: str }
-priv fn required(v: syncbase.core.WireValue, name: str) -> str fails { InvalidMutation } {
-    if v.get(name) is .Some(s) && s is .String(text) { return text.clone() }
+/// The members of an object, to take them out one by one.
+fn members(move v: syncbase.core.WireValue) -> Vec<(str,syncbase.core.WireValue)> { match move v { .Object(entries) => entries, _ => [] } }
+/// Take a member: of two with one name, the last.
+fn take_member(mut entries: Vec<(str,syncbase.core.WireValue)>, name: str) -> Option<syncbase.core.WireValue> {
+    let i = entries.len()
+    while i > 0 { i -= 1; if entries[i].0 == name { return .Some(std.mem.replace(mut entries[i].1,.Undefined)) } }
+    .None
+}
+priv fn required(mut v: Vec<(str,syncbase.core.WireValue)>, name: str) -> str fails { InvalidMutation } {
+    if take_member(mut v,name) is .Some(.String(text)) { return text }
     fail InvalidMutation { reason: "mutation op needs `$name`" }
 }
-priv fn update_bytes(v: syncbase.core.WireValue) -> Vec<u8> fails { InvalidMutation } {
-    if v is .Bytes(b) { return b.clone() }
-    let .Array(items) = v else { fail InvalidMutation { reason: "crdtUpdate needs `update` bytes" } }
-    let bytes: Vec<u8> = []
-    for i in items {
-        let n = i.as_f64() ?? -1.0
-        if !(n >= 0.0 && n <= 255.0) { fail InvalidMutation { reason: "update holds a non-byte" } }
-        bytes.push(n.to_u64().to_u8())
+priv fn update_bytes(move v: syncbase.core.WireValue) -> Vec<u8> fails { InvalidMutation } {
+    match move v {
+        .Bytes(b) => b
+        .Array(items) => {
+            let bytes: Vec<u8> = []
+            for i in items {
+                let n = i.as_f64() ?? -1.0
+                if !(n >= 0.0 && n <= 255.0) { fail InvalidMutation { reason: "update holds a non-byte" } }
+                bytes.push(n.to_u64().to_u8())
+            }
+            bytes
+        }
+        _ => fail InvalidMutation { reason: "crdtUpdate needs `update` bytes" }
     }
-    bytes
 }
-pub fn mutation_op(v: syncbase.core.WireValue) -> syncbase.core.MutationOp fails { InvalidMutation } {
-    let op = required(v,"op")?
-    let key = syncbase.core.RowKey { model: required(v,"model")?, id: required(v,"id")? }
+priv fn field_value(move v: syncbase.core.WireValue) -> syncbase.core.Value {
+    match move v { .String(s) => .String(s), .Bytes(b) => .Bytes(b), x => row_value(x) }
+}
+/// The fields by name, of two with one name the last.
+priv fn sorted_fields(move entries: Vec<(str,syncbase.core.WireValue)>) -> Vec<(str,syncbase.core.Value)> {
+    let pairs: Vec<(str,syncbase.core.Value)> = []
+    let ordered = true
+    for (k,x) in move entries {
+        if x is .Undefined { continue }
+        if pairs.len() > 0 && pairs[pairs.len()-1].0 >= k { ordered = false }
+        pairs.push((k,field_value(move x)))
+    }
+    if ordered { return pairs }
+    let fields = std.BTreeMap.new<str,syncbase.core.Value>()
+    for (k,x) in move pairs { fields.insert(k,x) }
+    let out: Vec<(str,syncbase.core.Value)> = []
+    fields.for_each { k,x => out.push((k.clone(),x.clone())) }
+    out
+}
+/// The op that a client sent.
+pub fn mutation_op(move raw: syncbase.core.WireValue) -> syncbase.core.MutationOp fails { InvalidMutation } {
+    let v = members(move raw)
+    let op = required(mut v,"op")?
+    let key = syncbase.core.RowKey { model: required(mut v,"model")?, id: required(mut v,"id")? }
     let groups: Option<Vec<str>> = .None
-    if v.get("syncGroups") is .Some(g) && !(g is .Null) && !(g is .Undefined) {
-        let .Array(items) = g else { fail InvalidMutation { reason: "syncGroups must be an array of strings" } }
+    if take_member(mut v,"syncGroups") is .Some(g) && !(g is .Null) && !(g is .Undefined) {
+        let .Array(items) = move g else { fail InvalidMutation { reason: "syncGroups must be an array of strings" } }
         let list: Vec<str> = []
-        for item in items { let .String(s) = item else { fail InvalidMutation { reason: "syncGroups must be strings" } }; list.push(s.clone()) }
+        for item in move items { let .String(s) = move item else { fail InvalidMutation { reason: "syncGroups must be strings" } }; list.push(s) }
         groups = .Some(list)
     }
     let action: syncbase.core.Action = .Delete
     if op == "put" || op == "patch" {
-        let .Some(.Object(entries)) = v.get("fields") else { fail InvalidMutation { reason: "$op needs `fields`" } }
-        let fields = std.BTreeMap.new<str,syncbase.core.Value>()
-        for p in entries { if !(p.1 is .Undefined) { fields.insert(p.0.clone(),row_value(p.1)) } }
-        let pairs: Vec<(str,syncbase.core.Value)> = []
-        fields.for_each { k,val => pairs.push((k.clone(),val.clone())) }
+        let .Some(.Object(entries)) = take_member(mut v,"fields") else { fail InvalidMutation { reason: "$op needs `fields`" } }
+        let pairs = sorted_fields(entries)
         if op == "put" { action = .Put(pairs); if groups is .None { groups = .Some([]) } } else { action = .Patch(pairs) }
     } else if op == "crdtUpdate" {
-        if v.get("field") is .None { fail InvalidMutation { reason: "crdtUpdate needs `field`" } }
-        let .Some(update) = v.get("update") else { fail InvalidMutation { reason: "crdtUpdate needs `update` bytes" } }
-        action = .CrdtUpdate(required(v,"field") ?? "",update_bytes(update)?)
+        if !v.any({ p => p.0 == "field" }) { fail InvalidMutation { reason: "crdtUpdate needs `field`" } }
+        let .Some(update) = take_member(mut v,"update") else { fail InvalidMutation { reason: "crdtUpdate needs `update` bytes" } }
+        action = .CrdtUpdate(required(mut v,"field") ?? "",update_bytes(move update)?)
     } else if op == "batch" {
-        let .Some(.Array(items)) = v.get("ops") else { fail InvalidMutation { reason: "batch needs `ops`" } }
+        let .Some(.Array(items)) = take_member(mut v,"ops") else { fail InvalidMutation { reason: "batch needs `ops`" } }
         let ops: Vec<syncbase.core.MutationOp> = []
-        for item in items { ops.push(mutation_op(item)?) }
+        for item in move items { ops.push(mutation_op(move item)?) }
         action = .Batch(ops)
     } else if op == "command" {
-        let payload: syncbase.core.Value = if v.get("payload") is .Some(p) { row_value(p) } else { .Null }
-        action = .Command(required(v,"name") ?? "",payload)
+        let payload: syncbase.core.Value = if take_member(mut v,"payload") is .Some(p) { field_value(move p) } else { .Null }
+        action = .Command(required(mut v,"name") ?? "",payload)
     } else if op != "delete" { fail InvalidMutation { reason: "unsupported mutation op `$op`" } }
     syncbase.core.MutationOp { key, action, groups }
 }

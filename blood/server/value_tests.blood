@@ -7,8 +7,11 @@ test "lockfile codecs and ordered JSON and SBW1 mutations" {
     let v = parse_json(body)?
     let decoded = parse_body(emit(v,true),true)?
     assert to_json(decoded) == body
-    assert mutation_op(decoded)?.action is .CrdtUpdate(f,b) && f == "doc" && b == [1,255]
-    assert op_js(mutation_op(decoded)?) == body
+    let op = mutation_op(move decoded)?
+    assert op.action is .CrdtUpdate(f,b) && f == "doc" && b == [1,255]
+    assert op_js(op) == body
+    let twice = parse_json("{\"op\":\"put\",\"model\":\"M\",\"id\":\"old\",\"id\":\"x\",\"fields\":{\"b\":\"1\",\"a\":[1],\"b\":2}}")?
+    assert op_js(mutation_op(move twice)?) == "{\"op\":\"put\",\"model\":\"M\",\"id\":\"x\",\"fields\":{\"a\":[1],\"b\":2}}"
     assert (try parse_json("{\"__u8\":[256]}")) is .Err(_)
 }
 

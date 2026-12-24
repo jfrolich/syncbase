@@ -83,7 +83,7 @@ fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
     defer l.syncs.close()
     let queue: Vec<Ticket> = []
     loop {
-        if queue.is_empty() { match (try l.writes.recv()) { .Ok(t) => queue.push(move t), .Err(_) => break } }
+        if queue.is_empty() { match next(l.writes) { .Some(t) => queue.push(move t), .None => break } }
         let .Some(first) = queue.try_remove(0) else { break }
         for _ in 0..l.writes.len() { match l.writes.try_recv() { .Ok(t) => queue.push(move t), .Err(_) => break } }
         let (space,requests,replies) = take_group(move first,mut queue,opts.max_group_mutations)
@@ -170,7 +170,7 @@ fn Space.publish(s: Space, post: Post, mut records: Vec<History>, head: u64, opt
     if !live.is_empty() { post.send(.Published(Published { workspace_id: s.id.clone(), head, records: live })) }
 }
 fn syncer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
-    while (try l.syncs.recv()) is .Ok(first) {
+    while next(l.syncs) is .Some(first) {
         let groups: Vec<Group> = []
         groups.push(move first)
         for _ in 0..l.syncs.len() { match l.syncs.try_recv() { .Ok(next) => groups.push(move next), .Err(_) => break } }
@@ -186,7 +186,7 @@ fn syncer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
     }
 }
 fn job_thread(l: Lane, opts: Options, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock } {
-    while (try l.jobs.recv()) is .Ok(space) {
+    while next(l.jobs) is .Some(space) {
         space.with { s =>
             s.due.store(false,.Release)
             let force = false

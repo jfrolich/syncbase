@@ -112,7 +112,7 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
     let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
     let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
     if !(post && (read || write)) && !(get && read) { return .Done(plain(404,"Not Found")) }
-    match dispatch(rt,user,path[6..].clone(),query,body,binary) {
+    match dispatch(rt,user,path[6..].clone(),query,move body,binary) {
         .Commit(mutations) => .Commit(user,mutations,binary)
         .Answer(a) => .Done(send_answer(move a,binary))
     }

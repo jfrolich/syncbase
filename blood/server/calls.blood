@@ -1,5 +1,17 @@
 namespace syncbase.server
 
+/// The next item, or `None` once the channel is closed and empty. `recv` first spins for some
+/// microseconds in the hope of one, but here the disk or a client comes first.
+fn next<T: ?Discard + std.Portable>(c: std.sync.Channel<T>) -> Option<T> {
+    loop {
+        match c.recv_timeout(3600000000000) {
+            .Ok(item) => return .Some(move item)
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return .None
+        }
+    }
+}
+
 /// A message of a WebSocket, long ones not yet parsed.
 enum Words { Raw(Vec<u8>), Parsed(syncbase.core.WireValue) }
 /// What a call on a WebSocket's answer needs: the id in it, and whether it is binary.
@@ -125,16 +137,16 @@ priv fn answer_http(rt: Runtime, move job: http.OffloadJob<http.Outcome>, req: h
 /// More than the reactor takes connections, each with one request at a time.
 priv const MAX_CALLS: u64 = 65536
 
-priv fn on_words(rt: Runtime, peer: u64, user: User, words: Words, binary: bool, answer: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn on_words(rt: Runtime, peer: u64, user: User, move words: Words, binary: bool, answer: bool) needs { std.sys.Fs, std.sys.Clock } {
     let msg: syncbase.core.WireValue = .Null
-    match words {
-        .Parsed(v) => msg = v.clone()
+    match move words {
+        .Parsed(v) => msg = move v
         .Raw(b) => { let .Ok(v) = try parse_body(b,binary) else { rt.post.send(.Ready(peer,false)); return }; msg = move v }
     }
     let kind = kind_of(msg)
     if !needs_engine(kind) { rt.post.send(.Light(peer,msg)); rt.post.send(.Ready(peer,false)); return }
     let ask = Ask { id: if msg.get("id") is .Some(v) { .Some(v.to_owned()) } else { .None }, binary: answer }
-    match dispatch(rt,user,kind,[],msg,answer) {
+    match dispatch(rt,user,kind,[],move msg,answer) {
         .Commit(mutations) => {
             // In this order the peer's next commit cannot overtake this one.
             rt.commit(Commit { user: user.clone(), mutations },.Peer(peer,ask))
@@ -148,12 +160,12 @@ priv fn on_words(rt: Runtime, peer: u64, user: User, words: Words, binary: bool,
 }
 fn worker(rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
     loop {
-        match (try rt.calls.work.recv()) {
-            .Err(_) => { return }
-            .Ok(w) => match w {
+        match next(rt.calls.work) {
+            .None => { return }
+            .Some(w) => match w {
                 .Http(job,req) => answer_http(rt,move job,req,false)
                 .Commit(job,c,binary) => rt.commit(move c,.Http(move job,binary))
-                .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,words,binary,answer)
+                .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,move words,binary,answer)
                 .Join(peer,id) => {
                     let head: Option<u64> = .None
                     if rt.space(id) is .Some(s) { head = .Some(s.with({ x => x.head_for_live() })); let_go(move s) }
