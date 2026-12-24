@@ -26,7 +26,7 @@ priv fn Expansion.push(mut e: Expansion, move op: MutationOp, resolve: |RowKey| 
     let row = e.rows.remove(op.key)
     if row.is_none() { row = e.lookup(op.key,resolve)? }
     let base = row ?? RowState {}
-    let _ = apply_primitive_op(mut base, e.seq, op)?
+    write_primitive_op(mut base, e.seq, op)?
     e.rows.insert(op.key.clone(), move base)
     e.out.push(move op)
 }

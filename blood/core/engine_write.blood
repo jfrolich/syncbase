@@ -183,7 +183,8 @@ pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBat
     let broken: Option<ObjectError> = .None
     let result = try stage_batch_over(batch,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,e.unlogged,mut broken)
     let .Ok(staged) = move result else { store_failure(broken)?; fail Error.Corrupt }
-    save_head(mut e.manifest,staged.head,staged.log,mut e.replay_logged)?
+    if staged.log is .Some(log) { save_head(mut e.manifest,staged.head,log,mut e.replay_logged)? }
+    else { save_head(mut e.manifest,staged.head,batch.events,mut e.replay_logged)? }
     let touched = commit_staged(mut e,move staged.changes)?
     rebase_overlays(mut e,mut touched,staged.settled)?
     affected_rows(mut e,.None,move touched)?

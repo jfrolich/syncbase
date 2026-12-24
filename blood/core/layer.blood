@@ -140,11 +140,7 @@ priv fn add_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
 
 priv fn KeyLists.add(mut l: KeyLists, key: str, slot: u32) {
     let p = l.keys.seek(key)
-    if l.keys.is_at(p, key) { let _ = l.keys.chunks[p.chunk].values[p.at].insert(slot) } else {
-        let set = DocSet {}
-        let _ = set.insert(slot)
-        l.keys.insert_at(p, key.clone(), set)
-    }
+    if l.keys.is_at(p, key) { let _ = l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, key.clone(), DocSet.of(slot)) }
 }
 
 priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
@@ -243,21 +239,11 @@ priv fn text_docs(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<(s
     out
 }
 
-priv fn RowState.scalar_bytes(a: RowState, name: str) -> Option<view Vec<u8>> {
-    let i = a.fields.find_index({ f => f.name == name && !f.scalar.is_empty() })?
-    .Some(a.fields[i].scalar)
-}
-
 /// Whether two rows have the same full-text fields.
 priv fn same_full_text(schema: SchemaDescriptor, model: str, a: RowState, b: RowState) -> bool {
     let .Some(m) = schema.get_model(model) else { return false }
     for f in m.fields {
-        if !f.full_text { continue }
-        match (a.scalar_bytes(f.name), b.scalar_bytes(f.name)) {
-            (.None, .None) => {}
-            (.Some(x), .Some(y)) => { if x != y { return false } }
-            _ => return false
-        }
+        if f.full_text && !a.same_scalar(b, f.name) { return false }
     }
     true
 }
@@ -382,13 +368,14 @@ pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: Ro
     let (before, after): (Vec<EntryKey>, Vec<EntryKey>) = ([], [])
     let text: Option<Vec<(str, TextDoc)>> = .None
     if !l.rows_only {
-        after = plain_entries(schema, key.model, row)?
         let same = false
         if old is .Some(o) {
-            before = plain_entries(schema, key.model, o)?
-            // A change of other fields keeps the row's words as they are.
-            same = !o.is_deleted() && !row.is_deleted() && same_full_text(schema, key.model, o, row)
-        }
+            // A change of other fields keeps the row's words and keys as they are.
+            let both = !o.is_deleted() && !row.is_deleted()
+            before = plain_entries(schema, key.model, o, if both { .Some(row) } else { .None })?
+            after = plain_entries(schema, key.model, row, if both { .Some(o) } else { .None })?
+            same = both && same_full_text(schema, key.model, o, row)
+        } else { after = plain_entries(schema, key.model, row)? }
         if !same { text = .Some(text_docs(schema, key.model, row)?) }
     }
     l.touch()
@@ -405,7 +392,7 @@ pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: Ro
     }
     if l.rows_only { return }
     l.models[i].set_plain(slot, before, after)
-    if text is .Some(t) { l.models[i].set_text(slot, t.clone()) }
+    if move text is .Some(t) { l.models[i].set_text(slot, move t) }
     let _ = if row.is_deleted() { l.models[i].live.remove(slot) } else { l.models[i].live.insert(slot) }
 }
 

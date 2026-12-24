@@ -20,7 +20,7 @@ priv fn stage_one(op: MutationOp, seq: u64, schema: SchemaDescriptor, commands: 
             row = move base
         }
         let value = row ?? RowState {}
-        let _ = apply_primitive_op(mut value,seq,prim) catch { _ => fail .Invalid }
+        write_primitive_op(mut value,seq,prim) catch { _ => fail .Invalid }
         staged.insert(prim.key.clone(),move value)
     }
     staged

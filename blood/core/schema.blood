@@ -110,17 +110,41 @@ pub fn SchemaDescriptor.add_model(mut s: SchemaDescriptor, move m: ModelSchema) 
 }
 pub fn SchemaDescriptor.get_model(s: SchemaDescriptor, name: str) -> Option<view ModelSchema> { s.models.get_view(name) }
 
-priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, full: bool, only: Option<str>) -> Vec<(str, str)> fails { Error } {
+/// Whether every list of a model gets its keys from one index or field: none has two indexes of
+/// one name, or one that is named like the lists we add.
+priv fn ModelSchema.has_distinct_lists(m: ModelSchema) -> bool {
+    for i in 0..m.indexes.len() {
+        if m.indexes[i].name.starts_with("__") { return false }
+        for j in 0..i { if m.indexes[j].name == m.indexes[i].name { return false } }
+    }
+    true
+}
+
+/// The place of a field with a scalar.
+priv fn RowState.scalar_slot(a: RowState, name: str) -> Option<u64> { a.fields.find_index { f => f.name == name && !f.scalar.is_empty() } }
+
+/// Whether two rows have the same scalar in a field.
+fn RowState.same_scalar(a: RowState, b: RowState, name: str) -> bool {
+    let .Some(i) = a.scalar_slot(name) else { return b.scalar_slot(name).is_none() }
+    let .Some(j) = b.scalar_slot(name) else { return false }
+    a.fields[i].scalar == b.fields[j].scalar
+}
+
+/// Without those that `other`, a row that is not deleted either, surely has too.
+priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, full: bool, only: Option<str>, other: Option<view RowState> = .None) -> Vec<(str, str)> fails { Error } {
     let keys: Vec<(str, str)> = []
     if row.is_deleted() { return keys }
     let .Some(m) = s.get_model(model) else { return keys }
+    let skips = other.is_some() && m.has_distinct_lists()
     for f in m.fields {
         if !f.indexed { continue }
+        if skips && other is .Some(o) && row.same_scalar(o, f.name) { continue }
         if only is .Some(o) { if o != ordered_index_name(f.name) { continue } }
         let .Some(v) = row.scalar_field(f.name)? else { continue }
         if encode_ordered_index_key(v) is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
     }
     for idx in m.indexes {
+        if skips && other is .Some(o) && idx.fields.all({ f => row.same_scalar(o, f) }) { continue }
         if idx.fields.len() >= 2 {
             if only is .Some(o) { if o != compound_ordered_index_name(idx.name) { continue } }
             if compound_key(idx, row)? is .Some(k) { keys.push((compound_ordered_index_name(idx.name), k)) }
@@ -143,8 +167,8 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
     keys
 }
 
-pub fn SchemaDescriptor.extract_plain_index_keys(s: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, str)> fails { Error } {
-    s.keys(model, row, false, .None)?
+pub fn SchemaDescriptor.extract_plain_index_keys(s: SchemaDescriptor, model: str, row: RowState, other: Option<view RowState> = .None) -> Vec<(str, str)> fails { Error } {
+    s.keys(model, row, false, .None, other)?
 }
 pub fn SchemaDescriptor.extract_index_keys(s: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, str)> fails { Error } {
     s.keys(model, row, true, .None)?

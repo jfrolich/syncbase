@@ -110,7 +110,7 @@ priv fn migrate_op(move op: MutationOp, chain: Vec<u64>, migrations: Vec<Migrati
     let target: Target = match op.action { .Put(_) => .Put, .Patch(_) => .Patch, _ => .Row }
     if target != .Row {
         let row = RowState {}
-        let _ = apply_primitive_op(mut row, 0, op)?
+        write_primitive_op(mut row, 0, op)?
         if !migrate_fields(mut op.key, mut row, target, chain, migrations)? { return .None }
         let fields: Vec<(str, Value)> = []
         for f in move row.fields {
