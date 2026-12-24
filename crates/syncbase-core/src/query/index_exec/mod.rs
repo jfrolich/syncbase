@@ -54,6 +54,7 @@ mod tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -3019,20 +3020,24 @@ impl<'t> IndexExecution<'t> {
     }
 
     /// Key of this execution's [`FlushedAuth`] in the shared caches: the
-    /// storage root, the model, its index files and the caller's groups.
+    /// storage root, the model, its index files and the caller's groups. The
+    /// length of each part precedes it: a group may hold any character, so no
+    /// separator tells the groups `["a", "b"]` from one that contains it.
     fn auth_key(&self) -> String {
-        let mut key = self.cache_key(&self.spec.model);
-        for f in &self.files {
-            key.push('\x1f');
-            key.push_str(&f.id);
+        fn part(key: &mut String, s: &str) {
+            let _ = write!(key, "{}:{s}", s.len());
         }
-        key.push('\x1e');
+        let mut key = String::new();
+        part(&mut key, &self.cache_key(&self.spec.model));
+        let _ = write!(key, "{}/", self.files.len());
+        for f in &self.files {
+            part(&mut key, &f.id);
+        }
         match &self.sync_filter {
             None => key.push('*'),
             Some(sf) => {
                 for g in &sf.sync_groups {
-                    key.push('\x1f');
-                    key.push_str(g);
+                    part(&mut key, g);
                 }
             }
         }

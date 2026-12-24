@@ -266,7 +266,7 @@ export class PartitionedWorkspaceSequencer {
     const byPartition = new Map<string, Map<string, CommitBatchEntry>>();
 
     for (const entry of entries) {
-      const userKey = `${entry.userId}\x1f${entry.clientSchemaVersion ?? ""}\x1f${[...entry.syncGroups].sort().join(",")}`;
+      const userKey = JSON.stringify([entry.userId, entry.clientSchemaVersion ?? null, [...entry.syncGroups].sort()]);
       for (const mut of entry.mutations) {
         const pid = this.resolver.resolveOp(mut.op, entry.syncGroups);
         let pUsers = byPartition.get(pid);

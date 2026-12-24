@@ -1236,7 +1236,7 @@ export class WorkspaceFanout implements FanoutTarget {
         for (const item of pending) {
           if (item.httpWaiter) waiters.push(item.httpWaiter);
           if (item.streamWaiters) waiters.push(...item.streamWaiters);
-          const groupKey = `${item.userId}\x1f${item.clientSchemaVersion ?? ""}\x1f${[...item.syncGroups].sort().join(",")}`;
+          const groupKey = JSON.stringify([item.userId, item.clientSchemaVersion ?? null, [...item.syncGroups].sort()]);
           // Preserve cross-user barriers in scope rooms.
           let group = this.scope ? undefined : byUser.get(groupKey);
           if (!group) {

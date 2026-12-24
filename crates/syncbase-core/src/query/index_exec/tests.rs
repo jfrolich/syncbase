@@ -3562,3 +3562,23 @@ fn scalar_patches_keep_text_postings_and_text_patches_replace_them() {
     assert_eq!(search(&engine, "delta").iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["p0"]);
     assert_eq!(search(&engine, "alpha").len(), 5);
 }
+
+/// What the index files say about authorization is cached per set of groups:
+/// a group that contains the old separator shared the entry of two groups,
+/// and its caller read their rows.
+#[test]
+fn cached_authorization_is_kept_apart_per_set_of_groups() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    for (id, group) in [("1", "a"), ("2", "b"), ("3", "a\x1fb")] {
+        commit(&mut engine, &mut seq, put(id, &[("rank", Value::I64(1))], &[group]));
+    }
+    engine.flush_l0().unwrap();
+    let query = |groups: &[&str]| {
+        let sf = SyncFilter { sync_groups: groups.iter().map(|g| g.to_string()).collect(), subscriptions: Default::default() };
+        let spec = QuerySpec::new(MODEL).with_filter(FilterExpr::eq("rank", Value::I64(1)));
+        ids_of(&engine.confirmed_view().query(&spec, Some(&sf)).unwrap())
+    };
+    assert_eq!(query(&["a", "b"]), ["1", "2"]);
+    assert_eq!(query(&["a\x1fb"]), ["3"]);
+}

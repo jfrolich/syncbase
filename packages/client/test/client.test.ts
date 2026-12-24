@@ -200,6 +200,14 @@ describe("@syncbase/client", () => {
     store.dispose();
   });
 
+  test("a slice and a page of another slice are different collections, whatever the key value holds", () => {
+    const store = hostStore();
+    const paged = store.where(Todo, "teamId", "a", { pageSize: 7 });
+    expect(store.where(Todo, "teamId", "a\x1f7\x1f")).not.toBe(paged);
+    expect(store.where(Todo, "teamId", "a", { pageSize: 7 })).toBe(paged);
+    store.dispose();
+  });
+
   test("multi-client sync, semantic command replay, CRDT concurrent edits, and awareness", async () => {
     const backend = createInMemoryBackend();
     const hub = new InMemorySyncHub(backend);
