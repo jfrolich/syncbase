@@ -48,6 +48,8 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
 
 /// The groups of the templates in `list` for `row`, each written as soon as its template is read.
 priv fn sync_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { syncbase.core.Error, std.json.Bad } {
+    let quick: Option<std.bytes.Bytes> = try plain_groups(list, row)
+    if move quick is .Some(b) { return b }
     let values = syncbase.core.Json.parse(row)?
     let p = std.json.Pull.with_surrogates(list, .Reject)
     let w = std.json.Writer.new()
@@ -57,6 +59,96 @@ priv fn sync_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { syncbase.c
     w.end_array()
     if !p.at_end() { fail syncbase.core.Error.Corrupt }
     w.finish_bytes()
+}
+
+/// The members of a row. A name ends where the next begins, in `names`; its value is
+/// `row[from..to]`. `odd` if the text of the value in a group is another.
+priv struct Members { row: [u8], names: std.bytes.Bytes, list: Vec<Member> }
+@derive(Copy)
+priv struct Member { name: u64, from: u64, to: u64, odd: bool }
+
+priv fn escaped(s: [u8]) -> bool { s.any({ b => b == '\\' }) }
+
+priv fn members_of(row: [u8]) -> Members fails { Rare, syncbase.core.Error, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(row, .Reject)
+    let names = std.bytes.Bytes.with_capacity(row.len())
+    let list: Vec<Member> = []
+    p.enter_object()?
+    loop {
+        let name = names.len()
+        let .Some(raw) = p.next_field_key()? else { break }
+        if escaped(raw) { fail Rare {} }
+        names.push_bytes(raw)
+        let kind = p.peek_kind()?
+        let from = p.offset()
+        let odd = match kind {
+            .Str => { let s = p.read_str_raw()?; from += 1; escaped(s) }
+            .Null | .Bool => { p.skip_value()?; false }
+            .Number => {
+                let n = p.read_raw()?
+                let long = n.len() > 9 || n.any({ b => b < '0' || b > '9' })
+                // For its range.
+                if long { let _ = syncbase.core.Json.parse(n)? }
+                long
+            }
+            _ => { let _ = syncbase.core.json_tree(mut p, 1)?; true }
+        }
+        let to = if kind is .Str { p.offset() - 1 } else { p.offset() }
+        list.push(Member { name, from, to, odd })
+    }
+    if !p.at_end() { fail Rare {} }
+    Members { row, names, list }
+}
+
+/// `sync_groups` where every text is copied as it is: names, templates and the values they name
+/// have no escapes and no long number, list or object. Fails for others, and for bad JSON.
+priv fn plain_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { Rare, syncbase.core.Error, std.json.Bad } {
+    let members = members_of(row)?
+    let t = std.json.Pull.with_surrogates(list, .Reject)
+    let out = std.bytes.Bytes.with_capacity(list.len() + row.len())
+    out.push_byte('[')
+    t.enter_array()?
+    while t.next_elem_kind()?.is_some() {
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_byte('"')
+        put_group(mut out, t.read_str_raw()?, members)?
+        out.push_byte('"')
+    }
+    out.push_byte(']')
+    if !t.at_end() { fail Rare {} }
+    out
+}
+
+/// `syncbase.core.eval_sync_group` of texts as they are in JSON.
+priv fn put_group(mut out: std.bytes.Bytes, tpl: [u8], members: Members) fails { Rare } {
+    let (i, start): (u64, u64) = (0, 0)
+    while i < tpl.len() {
+        if tpl[i] == '\\' { fail Rare {} }
+        if tpl[i] != '{' { i += 1; continue }
+        let at = i
+        i += 1
+        while i < tpl.len() && (tpl[i] == '_' || std.text.is_ascii_alnum(tpl[i])) { i += 1 }
+        if i == at + 1 || i == tpl.len() || tpl[i] != '}' { continue }
+        out.push_bytes(tpl[start..at])
+        put_member(mut out, tpl[at + 1..i], members)?
+        i += 1
+        start = i
+    }
+    out.push_bytes(tpl[start..])
+}
+
+/// The text of the last member of that name.
+priv fn put_member(mut out: std.bytes.Bytes, name: [u8], members: Members) fails { Rare } {
+    let (i, end) = (members.list.len(), members.names.len())
+    while i > 0 {
+        i -= 1
+        let m = members.list[i]
+        if !std.bytes.eq(members.names.view_range(m.name, end), name) { end = m.name; continue }
+        if m.odd { fail Rare {} }
+        out.push_bytes(members.row[m.from..m.to])
+        return
+    }
+    out.push_bytes(b"undefined")
 }
 
 /// The patch of a declarative command as JSON, or `null` if it has none.

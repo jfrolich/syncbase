@@ -48,7 +48,7 @@ fn encode_json_wire(json: [u8]) -> Vec<u8> fails { Failure } {
 }
 
 /// Leave the text to `write_json_wire`: it is not valid, or has something rare.
-priv struct Rare {}
+struct Rare {}
 
 /// Write a JSON text as the inside of a frame, or say that it is not for this.
 priv fn frame_of(mut w: std.bytes.Bytes, json: [u8]) -> bool {

@@ -5,7 +5,8 @@ namespace syncbase.core
 pub enum Json {
     Missing, Null, Bool(bool), Number(Value), String(str), Array(Vec<Json>), Object(Vec<(str, Json)>)
 }
-priv fn json_tree(mut p: std.json.Pull, depth: u64) -> Json fails { Error, std.json.Bad } {
+/// The next value of `p`, `depth` lists and objects deep. A caller that wants an answer for bad JSON asks `Json.parse`.
+pub fn json_tree(mut p: std.json.Pull, depth: u64) -> Json fails { Error, std.json.Bad } {
     match p.peek_kind()? {
         .Null => { p.read_null()?; .Null }
         .Bool => .Bool(p.read_bool()?)

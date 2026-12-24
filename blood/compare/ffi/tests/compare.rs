@@ -346,6 +346,24 @@ fn frames_of_long_lists_and_numbers_are_the_same() {
     finish();
 }
 
+/// Where the short way to the groups of a row ends: escapes, long numbers, lists, equal names.
+#[test]
+fn groups_of_odd_rows_are_the_same() {
+    let values = ["1", "0", "-0", "-7", "999999999", "1000000000", "12345678901234567890", "1.50", "1e3", "1e999", "01", "true", "false", "null", "tru",
+        "\"\"", "\"x y\"", "\"é{b}\"", "\"a\\n\\\"\"", "\"\\ud800\"", "\"\u{7f}\"", "\"\n\"", "[]", "[1,null,\"q\"]", "[1e999]", "{\"b\":2}"];
+    let templates = ["[\"a:{a}\"]", "[ \"{a}{b}\" , \"{b\",\"{}\",\"{{a}}\",\"{a b}\",\"\"]", "[\"\\u007ba}\",\"{a}\\n\"]", "[\"é{aé}{A_1}\"]", "[]", "[\"{a}\",]", "[\"{a}\"] 1", "[\"{a}\",1]", "[\"{b}\""];
+    for v in values { for t in templates {
+        for row in [format!("{{\"a\":{v}}}"), format!(" {{ \"a\" : 5 , \"b\" : {v} , \"a\" : \"last\" }} "), format!("{{\"\\u0061\":{v},\"A_1\":2}}"), format!("{{\"a\":{v}}}}}"), format!("{{\"a\":{v},}}"), format!("{{\"a\":{v}")] {
+            both(&format!("groups {t} of {row}"), || result(eval_sync_groups(t.into(), row.clone())));
+        }
+    } }
+    for n in [126, 127, 128] {
+        let row = format!("{{\"b\":1,\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
+        both(&format!("groups {n} deep"), || result(eval_sync_groups("[\"{b}\"]".into(), row.clone())));
+    }
+    finish();
+}
+
 #[test]
 fn functions_answer_the_same_text() {
     for j in ["1", "1.0", "-0.0", "1e300", "123456789012345678901", "18446744073709551615", "-9223372036854775808", "[]", "{}", "{\"b\":1,\"a\":{\"$bytes\":[1,2]}}", "{\"$bytes\":[256]}", "{\"$bytes\":1}", "{\"$bytes\":[1],\"x\":1}", "{\"$bytes\":[-1]}", "{\"a\":1,\"a\":2}", "\"\\u0000\\ud83e\\udd8a\"", "null"] {
