@@ -21,11 +21,11 @@ pub linear struct ServerWal {
     priv torn: bool = false
     /// Begin another file once this many bytes are used.
     priv rotate: u64 = 16777216
+    /// The log as `read_first` found it, until something reads or changes it.
+    priv first: Option<Vec<History>> = .None
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
     priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
-    /// The log as `read_first` found it, until something reads or changes it.
-    priv first: Option<Vec<History>> = .None
 }
 
 pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -191,9 +191,9 @@ fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys
 fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
 
 pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
-    log.first = .None
     let removed: u64 = 0
     defer {
+        log.first = .None
         let i: u64 = 0
         log.files.retain { _ => i += 1; i > removed }
     }
