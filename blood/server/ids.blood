@@ -111,7 +111,7 @@ fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbas
     while count-s.files[0].count >= MOST_IDS {
         count -= s.files[0].count
         // One that stays is read again and deleted later.
-        std.sys.Fs.remove(s.files[0].path) catch { _ => {} }
+        std.sys.Fs.remove(s.files[0].path) ?? ()
         let _ = s.files.try_remove(0)
     }
 }
