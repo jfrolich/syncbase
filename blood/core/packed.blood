@@ -272,7 +272,10 @@ priv fn Input.any_span(mut r: Input) -> (FieldSpan, bool) fails { Error } {
     (FieldSpan { from, name_end, seq, value, end: r.pos }, crdt)
 }
 
+/// Whether an encoded value is an F64 that is not equal to itself.
+priv fn is_nan(value: [u8]) -> bool { value.len() == 9 && value[0] == 3 && std.f64.from_bits(std.bytes.load_u64_le(value, 1)).is_nan() }
 /// The names of the fields whose scalars differ, also if only one row has it; none if the sync groups do.
+/// A NaN differs from any, as in Rust, which compares the values.
 pub fn RowView.changed_scalars(a: RowView, b: RowView) -> Option<Vec<str>> fails { Error } {
     let x = a.head()?
     let y = b.head()?
@@ -291,7 +294,7 @@ pub fn RowView.changed_scalars(a: RowView, b: RowView) -> Option<Vec<str>> fails
             else { order = .Less }
         } else if g.is_some() { order = .Greater } else { break }
         if order == .Equal && f is .Some(p) && g is .Some(q) {
-            let same = if p.1 || q.1 { p.1 && q.1 } else { a.bytes[p.0.value..p.0.end] == b.bytes[q.0.value..q.0.end] }
+            let same = if p.1 || q.1 { p.1 && q.1 } else { a.bytes[p.0.value..p.0.end] == b.bytes[q.0.value..q.0.end] && !is_nan(a.bytes[p.0.value..p.0.end]) }
             if !same { out.push(utf8(a.bytes[p.0.from + 4..p.0.name_end])?) }
         } else if order == .Less {
             if f is .Some(p) && !p.1 { out.push(utf8(a.bytes[p.0.from + 4..p.0.name_end])?) }
