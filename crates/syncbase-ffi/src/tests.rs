@@ -1288,8 +1288,8 @@ fn a_store_with_a_command_in_its_log_opens_with_the_apps_commands() {
     assert_eq!(e.head_seq(), 1);
     assert_eq!(sheet_row(&e, "r1")["fields"]["q1"], json!(50));
     drop(e);
-    let err = open(Vec::new(), None).err().expect("no handler").to_string();
-    assert!(err.contains("adjustQuarter"), "{err}");
+    let err = format!("{:?}", open(Vec::new(), None).err().expect("no handler"));
+    assert!(err.contains("unknown command: adjustQuarter"), "{err}");
 }
 
 fn sheet_row(e: &SyncbaseNativeEngine, id: &str) -> Json {
