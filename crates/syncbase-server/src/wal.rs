@@ -16,12 +16,15 @@
 //! requests in it) before it answers them. A torn or corrupt last record is
 //! cut off when the WAL is read back.
 //!
+//! Before a WAL file is deleted, the client event ids of its events are saved in
+//! `ids/` (`src/ids.rs`).
+//!
 //! The manifest is saved to disk only when something other than `head_seq`
 //! changed (a flush, a compaction, an index merge): reopen replays the WAL
 //! from `flushed_seq` and recovers the head from the events, so saving every
 //! commit's new head would only cost an fsync and a rename per group.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
@@ -33,6 +36,8 @@ use syncbase_core::codec::{BinReader, BinWriter};
 use syncbase_core::{
     create_dir_durable, CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore,
 };
+
+use crate::ids::SavedIds;
 
 /// A WAL file is closed and a new one started once it holds this many bytes.
 const ROTATE_BYTES: u64 = 16 << 20;
@@ -64,6 +69,7 @@ struct Inner {
     /// [`ROTATE_BYTES`].
     rotate: u64,
     files: Mutex<Files>,
+    ids: Mutex<Ids>,
     /// Groups of events about to be appended, by seq ([`ServerWal::stage_groups`]).
     pending: Mutex<HashMap<u64, EventGroups>>,
     /// The manifest as last written to disk (`head_seq` aside).
@@ -133,6 +139,15 @@ impl Inner {
     }
 }
 
+/// The client event ids of the workspace's commits.
+struct Ids {
+    saved: SavedIds,
+    /// What was saved when the log was opened ([`ServerWal::saved_ids`]).
+    old: Vec<(u64, String)>,
+    /// Those of the events in the WAL, by seq.
+    logged: VecDeque<(u64, String)>,
+}
+
 #[derive(Default)]
 struct Files {
     /// `(first seq, path)` of every WAL file, oldest first; the last is open.
@@ -151,7 +166,7 @@ struct Files {
     broken: bool,
 }
 
-fn io(ctx: &Path, e: std::io::Error) -> Error {
+pub(crate) fn io(ctx: &Path, e: std::io::Error) -> Error {
     Error::Storage(format!("{}: {e}", ctx.display()))
 }
 
@@ -182,6 +197,7 @@ impl ServerWal {
             }
         }
         list.sort();
+        let (saved, old) = SavedIds::open(root)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 dir,
@@ -191,6 +207,11 @@ impl ServerWal {
                 files: Mutex::new(Files {
                     list,
                     ..Files::default()
+                }),
+                ids: Mutex::new(Ids {
+                    saved,
+                    old,
+                    logged: VecDeque::new(),
                 }),
                 pending: Mutex::new(HashMap::new()),
                 saved: Mutex::new(None),
@@ -232,6 +253,18 @@ impl ServerWal {
     #[cfg(test)]
     pub(crate) fn faults(&self) -> &Faults {
         &self.inner.faults
+    }
+
+    /// The client event ids of commits that had left the WAL when it was opened,
+    /// oldest first, each with the seq of a commit no older than its own.
+    pub fn saved_ids(&self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.inner.ids.lock().old)
+    }
+
+    /// Keep the client event ids of an event of the WAL for when it leaves it.
+    /// Called for each event that was there on opening; appends do it themselves.
+    pub fn keep_ids(&self, ev: &CommittedEvent) {
+        self.inner.ids.lock().keep(ev);
     }
 
     /// Record the groups of events the next appends write, by seq.
@@ -285,7 +318,43 @@ impl ServerWal {
     }
 }
 
+impl Ids {
+    fn keep(&mut self, ev: &CommittedEvent) {
+        for (i, id) in ev.confirmed_client_ids().enumerate() {
+            // The coalesced ids name the event's own again.
+            if i == 0 || ev.client_event_id.as_ref() != Some(id) {
+                self.logged.push_back((ev.seq, id.clone()));
+            }
+        }
+    }
+
+    /// Save the ids of events up to `seq`, which are about to leave the WAL.
+    fn save(&mut self, seq: u64) -> Result<()> {
+        let n = self.logged.partition_point(|(s, _)| *s <= seq);
+        self.saved.save(&self.logged.make_contiguous()[..n])?;
+        self.logged.drain(..n);
+        Ok(())
+    }
+}
+
 impl Files {
+    /// How many of the oldest files hold only events up to `seq`, and the last
+    /// event of those.
+    fn covered(&self, seq: u64) -> (usize, u64) {
+        if self.last_seq > 0 && self.last_seq <= seq {
+            return (self.list.len(), self.last_seq);
+        }
+        // Every event of a closed file is below the next file's first seq.
+        let next = self.list.iter().skip(1).map(|(first, _)| *first);
+        let n = next.take_while(|n| *n <= seq.saturating_add(1)).count();
+        (
+            n,
+            self.list
+                .get(n)
+                .map_or(0, |(first, _)| first.saturating_sub(1)),
+        )
+    }
+
     /// The files that may hold events after `after_seq`.
     fn after(&self, after_seq: u64) -> Vec<PathBuf> {
         let next = self.list.iter().skip(1).map(|(first, _)| Some(*first));
@@ -745,6 +814,9 @@ impl WalStore for ServerWal {
         files.torn = false;
         files.current_len += record.len() as u64;
         files.last_seq = files.last_seq.max(events.last().map_or(0, |e| e.seq));
+        drop(files);
+        let mut ids = self.inner.ids.lock();
+        events.iter().for_each(|ev| ids.keep(ev));
         Ok(())
     }
 
@@ -757,16 +829,15 @@ impl WalStore for ServerWal {
     }
 
     fn trim_up_to(&self, seq: u64) -> Result<()> {
+        let (n, last) = self.inner.files.lock().covered(seq);
+        if n == 0 {
+            return Ok(());
+        }
+        // Nothing appends meanwhile (the engine does either), and syncs go on.
+        self.inner.ids.lock().save(last)?;
         let mut files = self.inner.files.lock();
-        while let Some((_, path)) = files.list.first() {
-            // Every event of a closed file is below the next file's first seq.
-            let covered = match files.list.get(1) {
-                Some((next, _)) => *next <= seq.saturating_add(1),
-                None => files.last_seq > 0 && files.last_seq <= seq,
-            };
-            if !covered {
-                break;
-            }
+        for _ in 0..n {
+            let path = &files.list[0].1;
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}

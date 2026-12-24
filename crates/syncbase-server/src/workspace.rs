@@ -44,12 +44,11 @@ use syncbase_core::{
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::auth::Auth;
+use crate::ids::MOST_IDS;
 use crate::wal::{sync_dir, EventGroups, ServerWal};
 
 pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
 
-/// Client event ids remembered for idempotent retries.
-const DEDUP_CAPACITY: usize = 1 << 20;
 /// Commit groups a live connection may fall behind before it is told to catch up.
 const LIVE_BACKLOG: usize = 1024;
 /// Requests of at most this many mutations read their rows before they queue
@@ -297,17 +296,24 @@ impl Workspace {
         let mut engine = SyncbaseEngine::open(schema.clone(), objects, wal.clone())?;
         engine.set_defer_jobs(true);
         engine.set_block_cache_bytes(opts.cache_bytes);
-        // Client retries of events still in the WAL stay idempotent across a
-        // restart, and `/sync/delta` serves them from memory.
+        // Client retries stay idempotent across a restart, and `/sync/delta`
+        // serves the events still in the WAL from memory.
         let mut dedup = Dedup::default();
         let replayed = wal.read_history(0)?;
         let head = engine.head_seq();
+        for (seq, id) in wal.saved_ids() {
+            // Unless the store was put back to a state before that commit.
+            if seq <= head {
+                dedup.insert(id);
+            }
+        }
         let mut history = History {
             records: VecDeque::new(),
             covered_from: replayed.first().map_or(head, |(e, _)| e.seq - 1),
             head,
         };
         for r in logged(replayed) {
+            wal.keep_ids(&r.event);
             for id in r.event.confirmed_client_ids() {
                 dedup.insert(id.clone());
             }
@@ -1406,7 +1412,7 @@ impl Dedup {
     fn insert(&mut self, id: String) {
         if self.ids.insert(id.clone()) {
             self.order.push_back(id);
-            if self.order.len() > DEDUP_CAPACITY {
+            if self.order.len() > MOST_IDS {
                 if let Some(old) = self.order.pop_front() {
                     self.ids.remove(&old);
                 }
@@ -1680,6 +1686,63 @@ mod tests {
         assert_eq!(served, Ok(true));
         assert!(opening.await.unwrap());
         server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The ids of commits outlive the WAL, also if a crash comes between the
+    /// flush and the ids, or between those and the end of the WAL files.
+    #[tokio::test]
+    async fn a_commit_repeated_after_a_flush_and_a_restart_is_acknowledged() {
+        let root = temp("repeat");
+        let open = || Workspace::open(&root, schema(), Options::default()).unwrap();
+        let logs = || std::fs::read_dir(root.join("wal")).unwrap().count();
+        async fn known(ws: &Workspace, ids: &[&str]) {
+            for id in ids {
+                let out = ws.commit(put(id)).await.unwrap();
+                assert_eq!(out.acked_client_event_ids, [format!("c{id}")]);
+                assert!(out.events.is_empty());
+            }
+        }
+        let ws = open();
+        let mut both = put("1");
+        both.mutations[0].coalesced_client_event_ids = vec!["c1".into(), "c0".into()];
+        ws.commit(both).await.unwrap();
+        ws.commit(put("2")).await.unwrap();
+        // The ids cannot be saved: the flush is there, and the WAL stays.
+        std::fs::write(root.join("ids"), "").unwrap();
+        ws.flush().unwrap_err();
+        assert_eq!((ws.engine.read().manifest().flushed_seq, logs()), (2, 1));
+        ws.close();
+        std::fs::remove_file(root.join("ids")).unwrap();
+
+        let ws = open();
+        known(&ws, &["0", "1", "2"]).await;
+        ws.commit(put("3")).await.unwrap();
+        let old_logs: Vec<_> = std::fs::read_dir(root.join("wal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        ws.flush().unwrap();
+        assert_eq!(logs(), 0);
+        ws.close();
+        let ws = open();
+        known(&ws, &["0", "1", "2", "3"]).await;
+        ws.close();
+
+        // As after a crash before the WAL files were deleted.
+        for (path, bytes) in old_logs {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let ws = open();
+        known(&ws, &["0", "1", "2", "3"]).await;
+        ws.commit(put("4")).await.unwrap();
+        ws.flush().unwrap();
+        ws.close();
+        let ws = open();
+        known(&ws, &["0", "1", "2", "3", "4"]).await;
+        assert_eq!(ws.head_seq(), 4);
+        ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

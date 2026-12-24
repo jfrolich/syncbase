@@ -12,6 +12,7 @@
 pub mod auth;
 pub mod emit;
 pub mod http;
+mod ids;
 mod net;
 pub mod schema;
 pub mod value;
