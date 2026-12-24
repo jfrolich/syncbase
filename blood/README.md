@@ -54,7 +54,8 @@ message until `scripts/build-wasm-blood.sh` has run. Nothing else needs a Blood 
   `SYNCBASE_ENGINE` exists only in our test scripts and benchmarks; published packages do not read it.
 - **Swift and Kotlin**: link the library of `scripts/build-ffi-blood.sh` in place of the Rust one.
 - **Server**: `cd blood && blood build server --release --lto full -o syncbase-server`. It takes
-  the options of the Rust server and reads its files. Without `--lto full` it is about a tenth slower.
+  the options of the Rust server and reads its files. Without `--lto full` it is about a tenth slower. It needs a processor
+  with AVX2, unlike the Rust server; `BLOOD_CPU=generic` builds one for any 64-bit x86.
 
 ## Differences from Rust
 
