@@ -137,6 +137,31 @@ fn json_map_to_attrs(map: &JsonMap<String, JsonValue>) -> Attrs {
     attrs
 }
 
+/// Whether text has characters of two UTF-16 units.
+fn is_wide(text: &str) -> bool {
+    text.bytes().any(|b| b >= 0xf0)
+}
+
+/// `at`, or the end of the character that it is inside of.
+fn whole<T: ReadTxn>(text: &impl Text, txn: &T, at: u32) -> u32 {
+    let mut left = at;
+    for diff in text.diff(txn, YChange::identity) {
+        let Out::Any(Any::String(s)) = diff.insert else {
+            left = left.saturating_sub(1);
+            continue;
+        };
+        let (byte, torn) = yjs::byte_at(&s, left);
+        if torn {
+            return at + 1;
+        }
+        if byte < s.len() {
+            return at;
+        }
+        left -= s.encode_utf16().count() as u32;
+    }
+    at
+}
+
 fn parse_marks_json(marks_json: &str) -> FfiResult<Attrs> {
     let val: JsonValue = serde_json::from_str(marks_json)?;
     match val {
@@ -512,13 +537,15 @@ struct State {
 /// What a text in the document can have, so that others need no search for it.
 #[derive(Clone, Copy, Default)]
 struct Has {
+    /// Characters of two UTF-16 units.
+    wide: bool,
     /// Values between its characters.
     values: bool,
 }
 
 /// A `yrs::Doc` holding named text and XML fragment fields. Text indexes count
 /// UTF-16 code units, matching Yjs in JS and native string indexes in
-/// Swift/Kotlin. Every edit
+/// Swift/Kotlin; an index inside a character means the end of it. Every edit
 /// returns the v1 binary update to send to other replicas (or append as a
 /// `CrdtUpdate` on a `yrs` CRDT field).
 #[derive(uniffi::Object)]
@@ -548,32 +575,37 @@ impl YrsDocument {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Run `f` in a transaction.
+    /// Run `f` in a transaction. `adds` is what it can add to the text.
     fn edit(
         &self,
         field: &str,
+        adds: &str,
         f: impl FnOnce(&yrs::TextRef, &mut yrs::TransactionMut, Has),
     ) -> Vec<u8> {
-        let state = self.lock();
+        let mut state = self.lock();
         let text = state.doc.get_or_insert_text(field);
         let mut txn = state.doc.transact_mut();
         f(&text, &mut txn, state.has);
         let update = txn.encode_update_v1();
         drop(txn);
+        state.has.wide |= is_wide(adds);
         update
     }
 
     fn edit_xml(
         &self,
         field: &str,
+        adds: &str,
         f: impl FnOnce(&XmlFragmentRef, &mut yrs::TransactionMut, Has) -> FfiResult<()>,
     ) -> FfiResult<Vec<u8>> {
-        let state = self.lock();
+        let mut state = self.lock();
         let fragment = state.doc.get_or_insert_xml_fragment(field);
         let mut txn = state.doc.transact_mut();
         f(&fragment, &mut txn, state.has)?;
         let update = txn.encode_update_v1();
         drop(txn);
+        // JSON can also escape such characters.
+        state.has.wide |= is_wide(adds) || adds.contains("\\u");
         Ok(update)
     }
 }
@@ -588,11 +620,12 @@ impl State {
     }
 }
 
-/// `index` and the end of `len` units from there, both in the text.
-fn clamp<T: ReadTxn>(text: &impl Text, txn: &T, index: u32, len: u32) -> (u32, u32) {
+/// `index` and the end of `len` units from there, both in the text and at whole characters.
+fn clamp<T: ReadTxn>(text: &impl Text, txn: &T, wide: bool, index: u32, len: u32) -> (u32, u32) {
     let total = text.len(txn);
-    let start = index.min(total);
-    (start, start.saturating_add(len).min(total))
+    let at = |i: u32| if wide && i > 0 && i < total { whole(text, txn, i) } else { i.min(total) };
+    let start = at(index);
+    (start, if len == 0 { start } else { at(start.saturating_add(len)) })
 }
 
 /// Delete `len` units from `index` on, which are in the text.
@@ -667,6 +700,7 @@ impl YrsDocument {
         }
         state.waiting = plan.later;
         state.special |= read.special;
+        state.has.wide |= read.wide;
         state.has.values |= read.values;
         Ok(())
     }
@@ -717,7 +751,7 @@ impl YrsDocument {
 
     /// Replace the whole text of `field`. Returns the v1 update.
     pub fn set_text(&self, field: String, value: String) -> Vec<u8> {
-        self.edit(&field, |text, txn, has| {
+        self.edit(&field, &value, |text, txn, has| {
             let len = text.len(txn);
             if len > 0 {
                 remove(text, txn, has.values, 0, len);
@@ -731,8 +765,8 @@ impl YrsDocument {
     /// Insert `chunk` at UTF-16 `index` (clamped to the text length).
     /// Returns the v1 update.
     pub fn insert_text(&self, field: String, index: u32, chunk: String) -> Vec<u8> {
-        self.edit(&field, |text, txn, _| {
-            let (index, _) = clamp(text, txn, index, 0);
+        self.edit(&field, &chunk, |text, txn, has| {
+            let (index, _) = clamp(text, txn, has.wide, index, 0);
             text.insert(txn, index, &chunk);
         })
     }
@@ -740,8 +774,8 @@ impl YrsDocument {
     /// Delete `len` UTF-16 units starting at `index` (clamped to the text).
     /// Returns the v1 update.
     pub fn delete_text(&self, field: String, index: u32, len: u32) -> Vec<u8> {
-        self.edit(&field, |text, txn, has| {
-            let (index, end) = clamp(text, txn, index, len);
+        self.edit(&field, "", |text, txn, has| {
+            let (index, end) = clamp(text, txn, has.wide, index, len);
             if end > index {
                 remove(text, txn, has.values, index, end - index);
             }
@@ -789,7 +823,7 @@ impl YrsDocument {
         nodes_json: String,
     ) -> FfiResult<Vec<u8>> {
         let nodes = parse_nodes_json(&nodes_json)?;
-        self.edit_xml(&field, |fragment, txn, _| {
+        self.edit_xml(&field, &nodes_json, |fragment, txn, _| {
             let parent = resolve_parent(fragment, txn, &parent_path)?;
             for (at, node) in (index.min(parent.len(txn))..).zip(nodes.iter()) {
                 insert_xml_node(&parent, txn, at, node);
@@ -807,7 +841,7 @@ impl YrsDocument {
         index: u32,
         len: u32,
     ) -> FfiResult<Vec<u8>> {
-        self.edit_xml(&field, |fragment, txn, _| {
+        self.edit_xml(&field, "", |fragment, txn, _| {
             let parent = resolve_parent(fragment, txn, &parent_path)?;
             let total = parent.len(txn);
             let index = index.min(total);
@@ -829,7 +863,7 @@ impl YrsDocument {
         value_json: String,
     ) -> FfiResult<Vec<u8>> {
         let value: JsonValue = serde_json::from_str(&value_json)?;
-        self.edit_xml(&field, |fragment, txn, _| {
+        self.edit_xml(&field, "", |fragment, txn, _| {
             let el = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_element()
                 .filter(|el| !is_hook(el))
@@ -855,11 +889,11 @@ impl YrsDocument {
             Some(ref s) => Some(parse_marks_json(s)?),
             None => None,
         };
-        self.edit_xml(&field, |fragment, txn, _| {
+        self.edit_xml(&field, &chunk, |fragment, txn, has| {
             let text = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_text()
                 .ok_or_else(|| yrs_err("target xml node is not an XmlText"))?;
-            let (index, _) = clamp(&text, txn, index, 0);
+            let (index, _) = clamp(&text, txn, has.wide, index, 0);
             if let Some(attrs) = marks {
                 text.insert_with_attributes(txn, index, &chunk, attrs);
             } else {
@@ -878,11 +912,11 @@ impl YrsDocument {
         index: u32,
         len: u32,
     ) -> FfiResult<Vec<u8>> {
-        self.edit_xml(&field, |fragment, txn, has| {
+        self.edit_xml(&field, "", |fragment, txn, has| {
             let text = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_text()
                 .ok_or_else(|| yrs_err("target xml node is not an XmlText"))?;
-            let (index, end) = clamp(&text, txn, index, len);
+            let (index, end) = clamp(&text, txn, has.wide, index, len);
             if end > index {
                 remove(&text, txn, has.values, index, end - index);
             }
@@ -902,11 +936,11 @@ impl YrsDocument {
         marks_json: String,
     ) -> FfiResult<Vec<u8>> {
         let attrs = parse_marks_json(&marks_json)?;
-        self.edit_xml(&field, |fragment, txn, _| {
+        self.edit_xml(&field, "", |fragment, txn, has| {
             let text = resolve_xml_out(fragment, txn, &path)?
                 .into_xml_text()
                 .ok_or_else(|| yrs_err("target xml node is not an XmlText"))?;
-            let (index, end) = clamp(&text, txn, index, len);
+            let (index, end) = clamp(&text, txn, has.wide, index, len);
             if end > index {
                 text.format(txn, index, end - index, attrs);
             }
@@ -922,7 +956,7 @@ impl YrsDocument {
         nodes_json: String,
     ) -> FfiResult<Vec<u8>> {
         let nodes = parse_nodes_json(&nodes_json)?;
-        self.edit_xml(&field, |fragment, txn, _| {
+        self.edit_xml(&field, &nodes_json, |fragment, txn, _| {
             let len = fragment.len(txn);
             if len > 0 {
                 fragment.remove_range(txn, 0, len);

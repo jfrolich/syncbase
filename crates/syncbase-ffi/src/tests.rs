@@ -1534,6 +1534,23 @@ fn yjs_edits_inside_an_emoji_keep_all_other_text() {
     let inside = yjs(1, 2, 0, b"\xc4\x01\x01\x01\x02\x01X");
     assert_eq!(yjs_text(&[&base, &inside]), "a\u{fffd}X\u{fffd}b");
     assert_eq!(yjs_text(&[&base, &[0, 1, 1, 1, 2, 1]]), "a\u{fffd}b");
+
+    // An edit made here takes the whole character.
+    let edited = |f: &dyn Fn(&YrsDocument)| {
+        let d = YrsDocument::from_update(base.clone()).unwrap();
+        f(&d);
+        d.get_text("body".into())
+    };
+    let body = || "body".to_string();
+    assert_eq!(edited(&|d| drop(d.insert_text(body(), 2, "x".into()))), "a😀xb");
+    assert_eq!(edited(&|d| drop(d.delete_text(body(), 1, 1))), "ab");
+    assert_eq!(edited(&|d| drop(d.delete_text(body(), 2, 1))), "a😀");
+    let d = YrsDocument::new();
+    let f = || "f".to_string();
+    d.xml_insert_nodes_json(f(), vec![], 0, r#"[{"kind":"text","deltas":[{"insert":"a\ud83d\ude00b"}]}]"#.into()).unwrap();
+    d.xml_text_insert(f(), vec![0], 2, "x".into(), None).unwrap();
+    d.xml_text_delete(f(), vec![0], 1, 1).unwrap();
+    assert_eq!(d.get_xml_fragment_json(f()).unwrap(), r#"[{"kind":"text","deltas":[{"insert":"axb"}]}]"#);
 }
 
 #[test]
