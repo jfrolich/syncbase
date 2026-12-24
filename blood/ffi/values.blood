@@ -44,7 +44,7 @@ fn blobs_in(data: [u8]) -> Vec<Vec<u8>> {
     let (out, at): (Vec<Vec<u8>>, u64) = ([], 4)
     for _ in 0..length(data, 0) {
         let b = blob_in(data[at..])
-        out.push(b.to_vec())
+        out.push(syncbase.yjs.copied(b))
         at += 4 + b.len()
     }
     out

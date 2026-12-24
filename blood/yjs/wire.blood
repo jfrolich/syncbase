@@ -124,6 +124,13 @@ priv fn blob(mut w: Out, data: [u8]) {
     w.bytes(data)
 }
 
+/// `to_vec` copies one byte at a time.
+pub fn copied(data: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity_u8(data.len())
+    v.push_bytes(data)
+    v
+}
+
 /// Copy `len` bytes of the source, of which a few go faster with those after them.
 @inline(always)
 priv fn copy_run(mut to: [u8], at: u64, from: [u8], start: u64, len: u64) {
@@ -260,6 +267,11 @@ pub fn Reader.place(mut r: Reader) -> Id fails { Error } {
 }
 @inline(always)
 pub fn Id.write(id: Id, mut w: Out) { put(mut w, id.client()); put(mut w, id.clock()) }
+@inline(always)
+priv fn put_id_at(mut to: [u8], at: u64, id: Id) -> u64 {
+    let next = put_at(mut to, at, id.client())
+    put_at(mut to, next, id.clock())
+}
 
 /// A block in an update. What it names is in the bytes of the update.
 @derive(Copy)
@@ -373,8 +385,8 @@ priv fn write_head(mut w: Out, kind: u8, h: Head, root: [u8], key: [u8]) {
     w.room(24)
     let at = w.at + 1
     w.buf[w.at] = info
-    if h.origin.present() { at = put_at(mut w.buf, at, h.origin.client()); at = put_at(mut w.buf, at, h.origin.clock()) }
-    if h.right.present() { at = put_at(mut w.buf, at, h.right.client()); at = put_at(mut w.buf, at, h.right.clock()) }
+    if h.origin.present() { at = put_id_at(mut w.buf, at, h.origin) }
+    if h.right.present() { at = put_id_at(mut w.buf, at, h.right) }
     w.at = at
     if (info & 192) == 0 {
         if h.parent.present() { w.byte(0); h.parent.write(mut w) }

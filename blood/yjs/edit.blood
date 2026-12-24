@@ -9,6 +9,10 @@ priv struct Draft {
     start: u64
     clock: u64
     deletes: Vec<Deletion> = []
+    /// Items that are deleted as a whole. `deletes` has their clocks.
+    whole: Vec<u32> = []
+    /// What it deletes of other items.
+    parts: Vec<Deletion> = []
 }
 
 /// A place between two items, or inside the right one.
@@ -39,7 +43,10 @@ priv fn finish(mut d: Doc, move u: Draft, result: Result<(), Error>) -> Vec<u8> 
     normalize(mut u.deletes)
     write_deletes(u.deletes, mut w)
     if u.clock != u.start { d.wake(id.client(), u.start, u.clock) }
-    let rest = try d.settle(mut u.deletes)
+    // What waited for these blocks can cut an item, and then only its clocks tell what to delete.
+    let direct = !d.wakes()
+    if direct { for i in u.whole { d.remove(i) } }
+    let rest = if direct { try d.settle(mut u.parts) } else { try d.settle(mut u.deletes) }
     d.close(move u.old, rest.is_ok())
     if rest is .Err(e) { fail e }
     w.into_vec()
@@ -66,9 +73,16 @@ priv fn seek(mut d: Doc, owner: u32, seq: u32, index: u64) -> Cursor {
     Cursor { owner, seq, left: if i == 0 { d.last_of(seq) } else { d.item(i).prev }, right: i }
 }
 
+/// Go to the next item that is not deleted.
+@inline(always)
+priv fn pass_deleted(d: Doc, mut c: Cursor) {
+    while c.right != 0 && d.kind(c.right) <= 1 { step(d, mut c) }
+}
+
+@inline(always)
 priv fn step(d: Doc, mut c: Cursor) {
     c.left = c.right
-    c.right = d.item(c.right).next
+    c.right = d.after(c.right)
     c.offset = 0
 }
 
@@ -127,17 +141,29 @@ priv fn emit_mark(mut d: Doc, mut u: Draft, mut c: Cursor, a: Attr) fails { Erro
 
 priv fn delete_item(d: Doc, mut u: Draft, i: u32) {
     let it = d.item(i)
+    u.whole.push(i)
     u.deletes.push(Deletion { id: it.id, end: it.end() })
 }
 
+/// Delete the units `from` to `to` of an item.
+priv fn delete_part(d: Doc, mut u: Draft, i: u32, from: u64, to: u64) {
+    let it = d.item(i)
+    if from == 0 && to == it.size.to_u64() { return delete_item(d, mut u, i) }
+    let gone = Deletion { id: Id { raw: it.id.raw + from }, end: it.id.clock() + to }
+    u.deletes.push(gone)
+    u.parts.push(gone)
+}
+
 priv fn minimize(d: Doc, mut c: Cursor, mut marks: Vec<Attr>, restoring: bool) fails { Error } {
-    while c.right != 0 {
+    loop {
+        pass_deleted(d, mut c)
+        if c.right == 0 { return }
         let it = d.item(c.right)
         if it.kind == 6 {
             let m = mark_of(d.content(it))?
-            if !marks.contains(m) { break }
+            if !marks.contains(m) { return }
             if restoring { marks.retain { a => a.key != m.key } }
-        } else if it.kind > 1 { break }
+        } else { return }
         advance(d, mut c)?
     }
 }
@@ -167,10 +193,12 @@ priv fn styled(mut d: Doc, mut u: Draft, mut c: Cursor, mut marks: Vec<Attr>, ch
     if len == 0 { emit(mut d, "", mut u, mut c, 4, chunk, true)? }
     else {
         let remaining = len
-        while c.right != 0 {
+        while remaining != 0 || restore.len() != 0 {
+            pass_deleted(d, mut c)
+            if c.right == 0 { break }
             let it = d.item(c.right)
             let size = visible(it)
-            if remaining == 0 && (restore.len() == 0 || size > 0) { break }
+            if remaining == 0 && size > 0 { break }
             if it.kind == 6 {
                 if sets_any(d.content(it), marks)? {
                     let m = mark_of(d.content(it))?
@@ -200,7 +228,7 @@ priv fn erase_text(d: Doc, mut u: Draft, mut c: Cursor, len: u64) {
         if size > 0 {
             let requested = std.num.min(remaining, size - c.offset)
             let n = rounded(d, it, c.offset + requested)
-            u.deletes.push(Deletion { id: Id { raw: it.id.raw + c.offset }, end: it.id.clock() + n })
+            delete_part(d, mut u, c.right, c.offset, n)
             remaining -= requested
             if n < size { c.offset = n; return }
         }
@@ -211,7 +239,7 @@ priv fn erase_text(d: Doc, mut u: Draft, mut c: Cursor, len: u64) {
 pub fn Doc.insert_text(mut d: Doc, field: str, index: u32, chunk: str) -> Vec<u8> fails { Error } {
     let u = draft(mut d)
     let c = seek(mut d, 0, d.find(0, field, false, ""), index.to_u64())
-    while c.right != 0 && c.offset == 0 && d.item(c.right).kind <= 1 { step(d, mut c) }
+    pass_deleted(d, mut c)
     let result = try emit(mut d, field, mut u, mut c, 4, chunk, true)
     finish(mut d, move u, result)?
 }
@@ -247,7 +275,7 @@ priv fn insert_styled(mut d: Doc, mut u: Draft, field: str, path: [u32], index: 
         c.attrs = attrs_before(d, c)?
         styled(mut d, mut u, mut c, mut marks, chunk, 0)?
     } else {
-        while c.right != 0 && c.offset == 0 && d.item(c.right).kind <= 1 { step(d, mut c) }
+        pass_deleted(d, mut c)
         emit(mut d, "", mut u, mut c, 4, chunk, true)?
     }
 }
@@ -284,7 +312,9 @@ priv fn remove_range(d: Doc, mut u: Draft, mut c: Cursor, len: u32) fails { Erro
     let start = c.right
     let initial = attrs_before(d, c)?
     let partial = false
-    while remaining != 0 && c.right != 0 {
+    while remaining != 0 {
+        pass_deleted(d, mut c)
+        if c.right == 0 { break }
         let it = d.item(c.right)
         let size = visible(it)
         if size > 0 {
@@ -292,7 +322,7 @@ priv fn remove_range(d: Doc, mut u: Draft, mut c: Cursor, len: u32) fails { Erro
             let n = rounded(d, it, c.offset + requested)
             partial = n < size
             if it.kind == 7 { todo.push(c.right) }
-            else { u.deletes.push(Deletion { id: Id { raw: it.id.raw + c.offset }, end: it.id.clock() + n }) }
+            else { delete_part(d, mut u, c.right, c.offset, n) }
             remaining -= requested
         }
         step(d, mut c)

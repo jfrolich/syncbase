@@ -92,10 +92,22 @@ pub fn Doc.leave_chunk(mut d: Doc, to: u32, j: u32, item: Item) {
 
 /// Where to start a walk to unit `n` of a sequence. All before it has less than `n` units.
 priv fn near(mut d: Doc, seq: u32, n: u64) -> Spot {
-    need_chunks(mut d, seq)
-    let c = d.branches[seq.to_u64()].chunks
-    if c == 0 { return Spot { item: d.branches[seq.to_u64()].first, rest: n } }
     let rest = n
+    if d.branches[seq.to_u64()].chunks == 0 {
+        // A place near the start is no reason to make chunks.
+        let i = d.branches[seq.to_u64()].first
+        for _ in 0..CHUNK {
+            if i == 0 { break }
+            let size = visible(d.items[i.to_u64()])
+            if rest <= size { return Spot { item: i, rest } }
+            rest -= size
+            i = d.items[i.to_u64()].next
+        }
+        need_chunks(mut d, seq)
+        if d.branches[seq.to_u64()].chunks == 0 { return Spot { item: i, rest } }
+        rest = n
+    }
+    let c = d.branches[seq.to_u64()].chunks
     loop {
         let chunk = d.chunks[c.to_u64()]
         if chunk.next == 0 || rest <= chunk.units { return Spot { item: chunk.first, rest } }

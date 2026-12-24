@@ -18,13 +18,32 @@ priv fn read_deletes(mut r: Reader, mut deletes: Vec<Deletion>) fails { Error } 
     }
 }
 
-priv fn normalize(mut ds: Vec<Deletion>) {
-    let sorted = true
-    for i in 1..ds.len() {
-        let (a, b) = (ds[i - 1], ds[i])
-        if a.id > b.id { sorted = false; break }
+/// Sort numbers whose upper half is the key and whose lower half is a place, unless they are sorted.
+priv fn sort_places(mut keys: [u64]) {
+    for i in 1..keys.len() { if keys[i - 1] > keys[i] { std.slice.sort_u64(mut keys); return } }
+}
+
+/// By client, then by clock. Two sorts of plain numbers take less time than one that compares ranges.
+priv fn sort_deletions(mut ds: Vec<Deletion>) {
+    let keys = Vec.with_capacity<u64>(ds.len())
+    for i in 0..ds.len() { keys.push(ds[i].id.client() << 32 | i) }
+    sort_places(mut keys[..])
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = from + 1
+        while to < keys.len() && (keys[to] >> 32) == (keys[from] >> 32) { to += 1 }
+        if to - from > 1 {
+            for k in from..to { keys[k] = ds[keys[k] & 0xffff_ffff].id.clock() << 32 | (keys[k] & 0xffff_ffff) }
+            sort_places(mut keys[from..to])
+        }
+        from = to
     }
-    if !sorted { ds.sort_unstable_by { a, b => a.id.raw.cmp(b.id.raw) } }
+    ds = [ds[k & 0xffff_ffff] for k in keys]
+}
+
+/// Sort the ranges, and join those that touch.
+priv fn normalize(mut ds: Vec<Deletion>) {
+    for i in 1..ds.len() { if ds[i - 1].id > ds[i].id { sort_deletions(mut ds); break } }
     let n: u64 = 0
     for i in 0..ds.len() {
         let d = ds[i]
@@ -51,12 +70,14 @@ priv fn write_deletes(deletes: [Deletion], mut w: Out) {
         let client = deletes[start].id.client()
         let end = start + 1
         while end < deletes.len() && deletes[end].id.client() == client { end += 1 }
-        put(mut w, client)
-        put(mut w, end - start)
+        w.room(20 * (end - start + 1))
+        let at = put_at(mut w.buf, w.at, client)
+        at = put_at(mut w.buf, at, end - start)
         for i in start..end {
-            put(mut w, deletes[i].id.clock())
-            put(mut w, deletes[i].end - deletes[i].id.clock())
+            at = put_at(mut w.buf, at, deletes[i].id.clock())
+            at = put_at(mut w.buf, at, deletes[i].end - deletes[i].id.clock())
         }
+        w.at = at
         start = end
     }
 }

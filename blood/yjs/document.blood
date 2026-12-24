@@ -512,7 +512,8 @@ priv fn Doc.erase(mut d: Doc, range: Deletion) fails { Error } {
     }
 }
 
-priv fn Doc.remove(mut d: Doc, i: u32) {
+pub fn Doc.remove(mut d: Doc, i: u32) {
+    if d.items[i.to_u64()].kind <= 1 { return }
     d.deleted = true
     d.save(i)
     if d.items[i.to_u64()].child != 0 { d.dirty.push(i) }
@@ -588,7 +589,7 @@ priv fn Doc.receive(mut d: Doc, b: Block) fails { Error } {
     let before = d.waiting.get_cloned(key)
     if before is .Some(old) && again(old, b.id)?.end() >= b.end() { return }
     d.queued.push(Queued { key, before: move before })
-    d.waiting.insert(key, b.raw.to_vec())
+    d.waiting.insert(key, copied(b.raw))
 }
 
 /// Take up what waited for these clocks.
@@ -684,6 +685,9 @@ priv fn Doc.drain_rest(mut d: Doc, mut r: Reader, first: Id, count: u64, more: u
         }
     }
 }
+
+/// Whether something that waited can go on now.
+pub fn Doc.wakes(d: Doc) -> bool { d.ready.len() != 0 }
 
 /// Add what waited and can go on now, then delete.
 pub fn Doc.settle(mut d: Doc, mut deletes: Vec<Deletion>) fails { Error } {
@@ -1051,22 +1055,27 @@ priv fn Doc.write_item(d: Doc, i: Item, skip: u64, mut w: Out) {
     write_content(mut w, i.kind, d.content(i), from, i.size.to_u64() - skip)
 }
 
-/// `write_item` for the most common one: text between others.
+/// `write_item` for the most common ones: all of a text or a type, that is not in a root by itself.
 @inline(always)
-priv fn Doc.write_text(d: Doc, i: u64, mut w: Out) -> bool {
+priv fn Doc.write_common(d: Doc, i: u64, mut w: Out) -> bool {
     let it = d.items[i]
-    if it.kind != 4 || !it.origin.present() { return false }
+    if it.kind != 4 && it.kind != 7 { return false }
+    let s = it.seq.to_u64()
+    let keyed = d.branches[s].keyed
+    let lone = !it.origin.present() && !it.right.present()
+    if lone && (keyed || d.branches[s].owner == 0) { return false }
     let len = it.len.to_u64()
-    w.room(len + 40)
-    let info: u8 = if it.right.present() { 196 } else { 132 }
-    w.buf[w.at] = if d.branches[it.seq.to_u64()].keyed { info | 32 } else { info }
-    let at = put_at(mut w.buf, w.at + 1, it.origin.client())
-    at = put_at(mut w.buf, at, it.origin.clock())
-    if it.right.present() {
-        at = put_at(mut w.buf, at, it.right.client())
-        at = put_at(mut w.buf, at, it.right.clock())
+    w.room(len + 48)
+    let info = if keyed { it.kind | 32 } else { it.kind }
+    let at = w.at + 1
+    if lone {
+        w.buf[at] = 0
+        at = put_id_at(mut w.buf, at + 1, d.items[d.branches[s].owner.to_u64()].id)
     }
-    at = put_at(mut w.buf, at, len)
+    if it.origin.present() { info |= 128; at = put_id_at(mut w.buf, at, it.origin) }
+    if it.right.present() { info |= 64; at = put_id_at(mut w.buf, at, it.right) }
+    w.buf[w.at] = info
+    if it.kind == 4 { at = put_at(mut w.buf, at, len) }
     copy_run(mut w.buf, at, d.heap, it.at.to_u64(), len)
     w.at = at + len
     true
@@ -1091,18 +1100,21 @@ priv fn Doc.encode(d: Doc, remote: [u64]) -> Vec<u8> {
         put(mut w, clock)
         let first = slots[start]
         d.write_item(d.items[first & 0xffff_ffff], clock - std.num.min(first >> 32, clock), mut w)
-        for entry in slots[start + 1..] { if !d.write_text(entry & 0xffff_ffff, mut w) { d.write_item(d.items[entry & 0xffff_ffff], 0, mut w) } }
+        for entry in slots[start + 1..] { if !d.write_common(entry & 0xffff_ffff, mut w) { d.write_item(d.items[entry & 0xffff_ffff], 0, mut w) } }
     }
     let deletes: Vec<Deletion> = []
     if d.deleted {
         for entry in d.order {
+            // The clocks of a client have no holes, so a range ends where the next live item starts.
+            let start = std.u64.MAX
             for slot in d.clients[entry & 0xffff_ffff].slots {
-                let i = d.items[slot & 0xffff_ffff]
-                if i.kind > 1 { continue }
-                let last = deletes.len()
-                if last != 0 && deletes[last - 1].id.client() == i.id.client() && deletes[last - 1].end == i.id.clock() { deletes[last - 1].end = i.end() }
-                else { deletes.push(Deletion { id: i.id, end: i.end() }) }
+                let gone = d.items[slot & 0xffff_ffff].kind <= 1
+                if gone == (start != std.u64.MAX) { continue }
+                if gone { start = slot >> 32; continue }
+                deletes.push(Deletion { id: Id.of(entry >> 32, start), end: slot >> 32 })
+                start = std.u64.MAX
             }
+            if start != std.u64.MAX { deletes.push(Deletion { id: Id.of(entry >> 32, start), end: d.end_of(entry & 0xffff_ffff) }) }
         }
     }
     write_deletes(deletes, mut w)
@@ -1189,6 +1201,10 @@ pub fn Doc.text_size(d: Doc, field: str) -> u64 { d.branches[d.find(0, field, fa
 // What the edits need of the document.
 @inline(always)
 pub fn Doc.item(d: Doc, i: u32) -> Item { d.items[i.to_u64()] }
+@inline(always)
+pub fn Doc.kind(d: Doc, i: u32) -> u8 { d.items[i.to_u64()].kind }
+@inline(always)
+pub fn Doc.after(d: Doc, i: u32) -> u32 { d.items[i.to_u64()].next }
 pub fn Doc.first_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].first }
 pub fn Doc.last_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].last }
 pub fn Doc.units_of(d: Doc, seq: u32) -> u64 { d.branches[seq.to_u64()].units }

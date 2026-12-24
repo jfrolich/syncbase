@@ -144,7 +144,7 @@ priv fn push_deltas(d: Doc, node: u32, mut out: std.bytes.Bytes) fails { Error }
             if it.kind == 5 {
                 let r = Reader { data: d.content(it), trusts: true }
                 let json = r.string()?
-            let parsed = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
+                let parsed = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
                 if parsed.root().as_str_bytes() is .Some(s) { push_delta(mut out, mut first, s, mut attrs) }
             }
         }
