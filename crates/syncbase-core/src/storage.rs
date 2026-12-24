@@ -336,15 +336,16 @@ impl ObjectStore for MemoryObjectStore {
             .map
             .get(key)
             .ok_or_else(|| Error::NotFound(key.to_string()))?;
-        let start = offset as usize;
-        let end = start.saturating_add(len);
-        if start > data.len() || end > data.len() {
-            return Err(Error::CorruptSegment(format!(
-                "range {start}..{end} out of bounds for '{key}' (len {})",
+        // An offset past `usize` (4 GB on wasm32) is past the end, not a
+        // place near the start.
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let range = data.get(start..start.saturating_add(len));
+        range.map(<[u8]>::to_vec).ok_or_else(|| {
+            Error::CorruptSegment(format!(
+                "range {offset}+{len} out of bounds for '{key}' (len {})",
                 data.len()
-            )));
-        }
-        Ok(data[start..end].to_vec())
+            ))
+        })
     }
 
     fn len(&self, key: &str) -> Result<u64> {
