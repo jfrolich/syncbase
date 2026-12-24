@@ -89,3 +89,35 @@ test "a count in memory is that of an execution" {
     let _ = std.hot.try_box_drop<MemoryObjects>(objects)
     let _ = std.hot.try_box_drop<MemoryWal>(wal)
 }
+
+test "a merge passes many deleted documents between two of a list" {
+    let objects = std.hot.box_new_shared<MemoryObjects>(MemoryObjects.new())
+    let wal = std.hot.box_new_shared<MemoryWal>(MemoryWal.new())
+    provide { ObjectStore.Memory(objects), WalStore.Memory(wal), BlockHost.None, CrdtHost.None, NoCommands } {
+        let s = SchemaDescriptor.new()
+        s.add_model(ModelSchema { name: "m", fields: [FieldSchema { name: "a", field_type: .String, indexed: true }, FieldSchema { name: "b", field_type: .String }, FieldSchema { name: "c", field_type: .String, full_text: true }] })
+        let e = SyncbaseEngine.open(s)?
+        let rows: Vec<(RowKey, RowState)> = []
+        for i in 0u64..400 {
+            let op = put("${1000 + i}", "a${i % 40}", "b", if i % 2 == 0 { "one two" } else { "one" })
+            rows.push((op.key.clone(), row_of(op)?))
+        }
+        let _ = e.hydrate_rows(rows, .Some(5))?
+        assert e.flush_l0()?.is_some()
+        // A run of 200 documents, then single ones: some lists lose none, some all but the ends.
+        let _ = e.evict_rows([RowKey { model: "m", id: "${1100 + i}" } for i in 0u64..200])?
+        let _ = e.evict_rows([RowKey { model: "m", id: "${1000 + i * 7}" } for i in 0u64..14])?
+        let _ = e.compact_all(0)?
+        let c = ReadCaches.new()
+        for k in 0u64..40 {
+            let left: u64 = 0
+            for i in 0u64..400 { if i % 40 == k && !(i >= 100 && i < 300) && !(i % 7 == 0 && i < 98) { left += 1 } }
+            assert e.view().count_query(QuerySpec { model: "m", filter: .Some(eq("a", "a$k")) }, .None, mut c)? == left
+        }
+        // 93 of the 186 rows that are left have two words.
+        let .Some(stats) = e.manifest.index.stats.get_view("m") else { fail Error.Corrupt }
+        assert stats.get_view("c") is .Some(f) && f.docs == 186 && f.tokens == 279
+    }
+    let _ = std.hot.try_box_drop<MemoryObjects>(objects)
+    let _ = std.hot.try_box_drop<MemoryWal>(wal)
+}
