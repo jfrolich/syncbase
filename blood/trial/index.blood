@@ -676,8 +676,8 @@ priv fn cache_program(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails 
         w.push_u64_le(c.bytes)
         w.push_u64_le(c.len)
     }
-    for s in [c.stats.main, c.stats.reader, c.stats.compactor, c.stats.gc] { put_role(mut w, s) }
-    w.push_u64_le(c.stats.evictions)
+    for s in [c.stats().main, c.stats().reader, c.stats().compactor, c.stats().gc] { put_role(mut w, s) }
+    w.push_u64_le(c.stats().evictions)
 }
 
 /// Decoded inputs, so that a timed run does only the work it names.

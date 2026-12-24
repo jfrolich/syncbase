@@ -4,9 +4,9 @@ pub service CommandHost {
     fn lookup(source: u64, key: RowKey) -> Result<Option<RowState>, Error>;
     fn execute(handler: u32, key: RowKey, current: Option<RowState>, payload: Value) -> Result<Vec<MutationOp>, Error>;
 }
-pub struct CommandRegistry { handlers: std.BTreeMap<str, u32> }
-pub fn CommandRegistry.new() -> CommandRegistry { CommandRegistry { handlers: std.BTreeMap.new<str, u32>() } }
-pub fn CommandRegistry.register(mut r: CommandRegistry, name: str, id: u32) { r.handlers.insert(name.clone(), id) }
+pub struct CommandRegistry { handlers: SortedMap<str, u32> }
+pub fn CommandRegistry.new() -> CommandRegistry { CommandRegistry { handlers: SortedMap.new<str, u32>() } }
+pub fn CommandRegistry.register(mut r: CommandRegistry, name: str, id: u32) { let _ = r.handlers.insert(name.clone(), id) }
 pub fn CommandRegistry.execute(r: CommandRegistry, name: str, key: RowKey, row: Option<RowState>, payload: Value) -> Vec<MutationOp> needs { CommandHost } fails { Error } {
     let .Some(id) = r.handlers.get_cloned(name) else { fail .Corrupt }
     let .Ok(ops) = CommandHost.execute(id, key, row, payload) else { fail .Corrupt }

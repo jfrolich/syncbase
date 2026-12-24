@@ -79,7 +79,7 @@ pub fn json_schema(mut p: std.json.Pull) -> SchemaDescriptor fails { std.json.Ba
     p.enter_object()?
     while json_field(mut p, SCHEMA_FIELDS, mut seen)?.is_some() {
         let inside = false
-        while json_key(mut p, mut inside)? is .Some(name) { out.models.insert(name, json_model_schema(mut p)?) }
+        while json_key(mut p, mut inside)? is .Some(name) { let _ = out.models.insert(name, json_model_schema(mut p)?) }
     }
     json_require(p, seen, 1)?
     out

@@ -5,7 +5,7 @@ priv struct MergeJob {
     supplied: Vec<Vec<u8>> = []
     outputs: Vec<IndexFileMeta> = []
     merged: bool = false
-    deleted: Option<std.BTreeMap<str,DocSet64>> = .None
+    deleted: Option<SortedMap<str,DocSet64>> = .None
     written: Vec<str> = []
 }
 

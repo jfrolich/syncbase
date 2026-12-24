@@ -7,7 +7,7 @@ pub fn SyncbaseEngine.step_job(mut e: SyncbaseEngine, mut budget: StepBudget) ->
         fail Error.Corrupt
     }
     if e.checkpoint.take() is .Some(j) {
-        let result = step_checkpoint(mut e,mut j,mut budget) catch { err => { delete_objects(j.written); fail err } }
+        let result = step_checkpoint(mut e,mut j.slot[0u64],mut budget) catch { err => { delete_objects(j.view().written); fail err } }
         if move result is .Some(done) { return .Done(move done) }
         e.checkpoint = .Some(move j)
         return .Running(.Checkpoint)
@@ -15,25 +15,25 @@ pub fn SyncbaseEngine.step_job(mut e: SyncbaseEngine, mut budget: StepBudget) ->
     let .Some(job) = e.job.take() else { return .Idle }
     match move job {
         .Merge(j) => {
-            let result = step_merge(mut e,mut j,mut budget) catch { err => { delete_objects(j.written); fail err } }
+            let result = step_merge(mut e,mut j.slot[0u64],mut budget) catch { err => { delete_objects(j.view().written); fail err } }
             if move result is .Some(done) { return .Done(move done) }
             e.job = .Some(.Merge(move j))
             .Running(.IndexMerge)
         }
         .Flush(j) => {
-            let result = step_flush(mut e,mut j,mut budget) catch { err => { delete_objects(j.written); fail err } }
+            let result = step_flush(mut e,mut j.slot[0u64],mut budget) catch { err => { delete_objects(j.view().written); fail err } }
             if move result is .Some(done) { return .Done(move done) }
             e.job = .Some(.Flush(move j))
             .Running(.Flush)
         }
         .Compact(j) => {
-            let result = step_compact(mut e,mut j,mut budget) catch { err => { delete_objects(j.written); fail err } }
+            let result = step_compact(mut e,mut j.slot[0u64],mut budget) catch { err => { delete_objects(j.view().written); fail err } }
             if move result is .Some(done) { return .Done(move done) }
             e.job = .Some(.Compact(move j))
             .Running(.Compact)
         }
         .Evict(j) => {
-            let result = step_evict(mut e,mut j,mut budget) catch { err => { delete_objects(j.written); fail err } }
+            let result = step_evict(mut e,mut j.slot[0u64],mut budget) catch { err => { delete_objects(j.view().written); fail err } }
             if move result is .Some(done) { return .Done(move done) }
             e.job = .Some(.Evict(move j))
             .Running(.Evict)
@@ -126,7 +126,7 @@ pub fn SyncbaseEngine.replace_scope_confirmed(mut e: SyncbaseEngine, fields: Vec
     }
     let .Some(j) = start_evict(e,move keys,.None)? else { return [] }
     j.replacement = .Some(move rows)
-    e.job = .Some(.Evict(move j))
+    e.job = .Some(.Evict(Box.new(move j)))
     let done = complete_job(mut e)?
     move done.affected
 }

@@ -28,9 +28,8 @@ priv fn replay_record(mut e: SyncbaseEngine, record: ReplayRecord, lookup: |RowK
 // Record sequence numbers identify the last event *before* the record.
 // Loading a persisted head does not suppress events: only a checkpoint or
 // a flush proves that their rows have already been recovered.
-priv fn replay_log(mut e: SyncbaseEngine, lookup: |RowKey| -> Result<ResolvedRow,Error>)
-    needs { ObjectStore, WalStore, CommandHost } fails { ObjectError, Error } {
-    let events = WalStore.read_events(e.manifest.replay_from())?
+priv fn replay_log(mut e: SyncbaseEngine, events: Vec<CommittedEvent>, lookup: |RowKey| -> Result<ResolvedRow,Error>)
+    needs { ObjectStore, CommandHost } fails { ObjectError, Error } {
     e.replay_logged = events.len()
     let records = std.mem.take(mut e.manifest.replay)
     let at: u64 = 0

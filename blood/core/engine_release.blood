@@ -1,7 +1,7 @@
 namespace syncbase.core
 
 priv enum Garbage {
-    Layer(LayerGarbage), Bases(std.BTreeMap<RowKey,BaseEntry>), Ids(std.BTreeMap<RowKey,u64>),
+    Layer(LayerGarbage), Bases(SortedMap<RowKey,BaseEntry>), Ids(std.BTreeMap<RowKey,u64>),
     Segments(Vec<str>), Footer(Vec<Entry>), CachedBlocks(str)
 }
 
@@ -64,7 +64,7 @@ pub fn SyncbaseEngine.reclaim_step(mut e: SyncbaseEngine, max: u64) -> bool need
                 if !ids.is_empty() { e.garbage.push(.Ids(move ids)) }
             }
             .Bases(bases) => {
-                for _ in 0..n { if bases.pop_first().is_none() { break } }
+                for _ in 0..n { if bases.pop_last().is_none() { break } }
                 if !bases.is_empty() { e.garbage.push(.Bases(move bases)) }
             }
         }
@@ -79,7 +79,8 @@ pub fn SyncbaseEngine.reclaim_step(mut e: SyncbaseEngine, max: u64) -> bool need
 
 priv fn release_frozen(mut e: SyncbaseEngine, mut j: FlushJob, dropped: Vec<str>)
     needs { ObjectStore, WalStore } fails { Error, ObjectError } {
-    let .Some(f) = e.frozen.take() else { fail Error.Corrupt }
+    let .Some(boxed) = e.frozen.take() else { fail Error.Corrupt }
+    let f = boxed.take()
     while f.rewritten.pop_first() is .Some(key) {
         if !e.memtable.contains_key(key) { continue }
         let base: Option<(RowState,u64)> = .None

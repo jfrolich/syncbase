@@ -20,7 +20,7 @@ pub struct ModelSchema {
     indexes: Vec<IndexSchema> = []
     allowed_sync_group_prefixes: Vec<str> = []
 }
-pub struct SchemaDescriptor { models: std.BTreeMap<str, ModelSchema> }
+pub struct SchemaDescriptor { models: SortedMap<str, ModelSchema> }
 
 pub const FULL_TEXT_INDEX_PREFIX: str = "__ft:"
 pub const ORDERED_INDEX_PREFIX: str = "__ord:"
@@ -103,10 +103,10 @@ pub fn ModelSchema.stores_equality_list(m: ModelSchema, name: str) -> bool {
     found
 }
 
-pub fn SchemaDescriptor.new() -> SchemaDescriptor { SchemaDescriptor { models: std.BTreeMap.new<str, ModelSchema>() } }
+pub fn SchemaDescriptor.new() -> SchemaDescriptor { SchemaDescriptor { models: SortedMap.new<str, ModelSchema>() } }
 pub fn SchemaDescriptor.add_model(mut s: SchemaDescriptor, move m: ModelSchema) {
     let key = m.name.clone()
-    s.models.insert(move key, move m)
+    let _ = s.models.insert(move key, move m)
 }
 pub fn SchemaDescriptor.get_model(s: SchemaDescriptor, name: str) -> Option<view ModelSchema> { s.models.get_view(name) }
 

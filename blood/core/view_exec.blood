@@ -59,7 +59,7 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
     if v.overlays.is_empty() { return out }
     let versions: Vec<u64> = [l.version() for l in out.layers]
     // Taken out, since a miss reads through the caches.
-    let cache = std.mem.replace(mut caches.versions, FlushedVersions {})
+    let cache = caches.versions.try_pop() ?? FlushedVersions {}
     cache.settle(v.manifest)
     let at = cache.views.find_index({ x => x.0 == model && x.1 == versions }) ?? cache.views.len()
     if at == cache.views.len() {
@@ -70,7 +70,7 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
     }
     out.masked.union_with(cache.views[at].2.ids)
     add_stats(mut out.stats, cache.views[at].2.stats)
-    caches.versions = cache
+    caches.versions.push(cache)
     out
 }
 

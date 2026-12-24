@@ -1,7 +1,7 @@
 namespace syncbase.core
 
 priv fn publish_changes(schema: SchemaDescriptor, transformer: Transformer, mut next: Manifest,
-    mut deleted: std.BTreeMap<str,DocSet64>, mut changes: DocChanges, mut num: u64)
+    mut deleted: SortedMap<str,DocSet64>, mut changes: DocChanges, mut num: u64)
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let gone = changes.deleted()
     let file: Option<IndexOutput> = .None
@@ -24,7 +24,7 @@ priv struct StagedIncoming {
 // transformed and its document IDs are local to another store. The segment
 // keeps the incoming state; the index describes its join with flushed rows.
 priv fn stage_incoming(bytes: [u8], id: str, level: u8, schema: SchemaDescriptor, transformer: Transformer,
-    mut next: Manifest, mut deleted: std.BTreeMap<str,DocSet64>, mut num: u64,
+    mut next: Manifest, mut deleted: SortedMap<str,DocSet64>, mut num: u64,
     lookup: |RowKey| -> Result<ResolvedRow,Error>, buffered: |RowKey| -> bool) -> StagedIncoming
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let ext = Segment.read(bytes,"import")?

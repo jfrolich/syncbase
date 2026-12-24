@@ -68,7 +68,7 @@ priv fn live_views(l: LiveTable) -> Vec<LiveView> {
     let views = std.BTreeSet.new<LiveView>()
     l.tabs.for_each { _,t =>
         for s in t.subs { let _ = views.insert(s.which.clone()) }
-        t.held_counts.for_each { v,_ => let _ = views.insert(v.clone()) }
+        for v in move t.held_counts.keys_cloned() { let _ = views.insert(move v) }
     }
     views.to_vec_cloned()
 }
@@ -160,7 +160,7 @@ priv fn mark_models(mut l: LiveTable, move models: std.BTreeSet<str>, affected: 
         let .Some(t) = l.tabs.remove(tab) else { continue }
         for s in mut t.subs { if models.contains(s.req.spec.model) { s.dirty = true; marked += 1 } }
         for hk in move t.held.keys_cloned() { if models.contains(hk.1.model) { let _ = t.touched.insert(move hk) } }
-        l.tabs.insert(tab,move t)
+        let _ = l.tabs.insert(tab,move t)
     }
     marked
 }
@@ -196,7 +196,8 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
             for v in move live_views(l) { if !p.views.contains(v) { p.views.push(move v) } }
             let selected = keys.to_vec_cloned()
             let tabs: Vec<(u32,Tab)> = []
-            while l.tabs.pop_first() is .Some(pair) { tabs.push(move pair) }
+            while l.tabs.pop_last() is .Some(pair) { tabs.push(move pair) }
+            tabs.reverse()
             let groups = index_subs(tabs,selected.len() > 8)
             let remote = tabs.any({ t => !t.1.remote_rows.is_empty() })
             let any = false
@@ -225,7 +226,7 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
                     }
                 }
             }
-            for t in move tabs { l.tabs.insert(t.0,move t.1) }
+            for t in move tabs { let _ = l.tabs.insert(t.0,move t.1) }
             if !any && marked == 0 { return }
             l.epoch += 1
         }

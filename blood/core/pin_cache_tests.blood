@@ -1,0 +1,23 @@
+namespace syncbase.core
+
+test "entries used longest ago go first, and pinned ones stay" {
+    let c = PinCache.new<u64>(8)
+    assert c.len() == 0 && !c.contains("a")
+    for i in 0u64..4 { c.insert("k$i", i, 2) }
+    let old = c.take_pin("k0") ?? 99
+    let used = c.take_pin("k1") ?? 99
+    c.unpin(used)
+    c.insert("k4", 4, 2)
+    // Down to 7 of 8: k2 and k3 go, k0 is read and k1 was used after them.
+    assert c.contains("k0") && c.contains("k1") && !c.contains("k2") && !c.contains("k3") && c.contains("k4")
+    assert c.weight() == 6 && c.len() == 3 && c.pinned() == 1
+    assert c.remove("k0") == .None && c.at(old) is .Some(v) && v == 0
+    c.unpin(old)
+    assert c.at(old).is_none() && c.pinned() == 0
+    // A freed slot is used again.
+    let n = c.add(9)
+    assert n < 5 && c.pop_first() == .Some(("k1", 1))
+    c.unpin(n)
+    c.clear()
+    assert c.len() == 0 && c.weight() == 0
+}

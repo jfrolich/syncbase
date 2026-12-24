@@ -30,7 +30,7 @@ pub fn SyncbaseEngine.export_confirmed_rows(e: SyncbaseEngine, include_tombstone
             merge_export(mut all,move key,item.row)?
         }
     }
-    if e.frozen is .Some(f) { export_layer(mut all,f.mem)? }
+    if e.frozen is .Some(f) { export_layer(mut all,f.view().mem)? }
     export_layer(mut all,e.memtable)?
     let out: Vec<(RowKey,RowState)> = []
     while all.pop_first() is .Some(item) {

@@ -19,10 +19,10 @@ priv struct Engine {
     store: u32
     /// Rows the last finished job changed, for `takeJobAffected`.
     job_affected: Vec<syncbase.core.AffectedRow> = []
-    ingest: Option<Ingest> = .None
+    ingest: Option<Box<Ingest>> = .None
     ingest_affected: u64 = 0
     /// Why writes of tabs were rejected, by client event id, until their update takes it.
-    rejects: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    rejects: syncbase.core.SortedMap<str, str> = syncbase.core.SortedMap.new<str, str>()
 }
 
 /// Of the engine's own caches: writes look up few rows, and reads keep theirs apart.
@@ -32,8 +32,9 @@ priv fn new_engine(move schema: syncbase.core.SchemaDescriptor, store: u32, save
     needs { Js } fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     provide { JsObjects(store), JsCommands, NoLog(saved), syncbase.core.BlockHost.None } {
         let e = syncbase.core.SyncbaseEngine.open(move schema)?
+        let caches = syncbase.core.ReadCaches.new(WRITE_CACHE_BYTES)
         // Reads get the footers that opening read.
-        let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(WRITE_CACHE_BYTES))
+        std.mem.swap(mut caches, mut e.caches)
         Engine { e, caches, store }
     }
 }
@@ -232,7 +233,8 @@ priv fn step_job(mut s: Engine, budget_ms: f64) -> str
 priv fn ingest_slice(mut s: Engine, most: u64) -> bool
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
-    let .Some(job) = s.ingest.take() else { fail Refused { text: "no ingest in progress" } }
+    let .Some(taken) = s.ingest.take() else { fail Refused { text: "no ingest in progress" } }
+    let job = taken.take()
     match move job {
         .Batch(batch, next) => {
             let end = std.num.min(next.saturating_add(most), batch.events.len())
@@ -241,7 +243,7 @@ priv fn ingest_slice(mut s: Engine, most: u64) -> bool
             if last { slice.rejected = std.mem.take(mut batch.rejected) } else { slice.head_seq = batch.events[end - 1].seq }
             check_batch(s.e, slice)?
             s.ingest_affected += s.live.apply_server_batch(mut s.e, slice, mut s.caches)?.len()
-            if !last { s.ingest = .Some(.Batch(batch, end)) }
+            if !last { s.ingest = .Some(Box.new(.Batch(batch, end))) }
             last
         }
         .Rows { frame, at, left, head } => {
@@ -253,7 +255,7 @@ priv fn ingest_slice(mut s: Engine, most: u64) -> bool
             let next = at + total - r.remaining()
             let last = left == n
             s.ingest_affected += s.live.hydrate_rows(mut s.e, rows, if last { head } else { .None }, mut s.caches)?.len()
-            if !last { s.ingest = .Some(.Rows { frame, at: next, left: left - n, head }) }
+            if !last { s.ingest = .Some(Box.new(.Rows { frame, at: next, left: left - n, head })) }
             last
         }
     }
@@ -303,7 +305,7 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         111 => s.e.register_command(arg_text(mut r)?, r.word()?)
         112 => {
             if s.ingest.is_some() { fail Refused { text: "an ingest is in progress" } }
-            s.ingest = .Some(.Batch(server_batch(arg(mut r)?) catch { _ => fail bad_json("") }, 0))
+            s.ingest = .Some(Box.new(.Batch(server_batch(arg(mut r)?) catch { _ => fail bad_json("") }, 0)))
             s.ingest_affected = 0
         }
         113 => {
@@ -311,7 +313,7 @@ priv fn engine_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
             let head = arg_opt_u64(mut r)?
             let frame = arg(mut r)?
             let left = syncbase.core.RowsFrameCursor.new(frame)?.remaining()
-            s.ingest = .Some(.Rows { frame: frame.to_vec(), at: 4, left, head })
+            s.ingest = .Some(Box.new(.Rows { frame: frame.to_vec(), at: 4, left, head }))
             s.ingest_affected = 0
         }
         114 => ingest_step(mut s, arg_f64(mut r)?, r.word()?.to_u64())?

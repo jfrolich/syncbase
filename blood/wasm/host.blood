@@ -51,6 +51,7 @@ priv fn object_read(store: u32, key: str, offset: u64, len: u64) -> Vec<u8> need
 
 priv fn object_keys(store: u32, prefix: str) -> Vec<str> needs { Js } fails { syncbase.core.ObjectError } {
     let n = object_call(4, store, prefix, [])?
+    if n == 0 { return [] }
     let out = std.bytes.Bytes.zeroed(n)
     let dst = out.slice_mut(0, n)
     Js.take(0, mut dst)

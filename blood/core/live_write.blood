@@ -65,8 +65,8 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
         let applied: Option<(PendingMutation,Vec<AffectedRow>)> = try l.apply_local(mut e,cid.clone(),move op,mut c,overlay)
         if move applied is .Some(pair) {
             out = .Some(move pair.0)
-            if overlay.is_none() { l.origin.insert(cid.clone(),(tab,seq)) }
-            if l.applied_ids.insert(cid.clone()) {
+            if overlay.is_none() { let _ = l.origin.insert(cid.clone(),(tab,seq)) }
+            if l.applied_ids.insert(cid.clone(),true).is_none() {
                 l.applied_order.push_back(cid.clone())
                 if l.applied_order.len() > 16384 && l.applied_order.pop_front() is .Some(old) { let _ = l.applied_ids.remove(old) }
             }
@@ -77,7 +77,7 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
     let t = l.tabs.remove(tab) ?? Tab {}
     t.applied = std.num.max(t.applied,seq)
     if move rejected is .Some(r) { t.rejects.push(move r) }
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
     out
 }
 pub fn LiveTable.apply_server_batch(mut l: LiveTable, mut e: SyncbaseEngine, batch: ServerBatch, mut c: ReadCaches) -> Vec<AffectedRow>
@@ -93,14 +93,14 @@ pub fn LiveTable.apply_server_batch(mut l: LiveTable, mut e: SyncbaseEngine, bat
     for ev in batch.events {
         for cid in move ev.confirmed_client_ids() {
             if l.origin.remove(cid) is .Some(pair) && l.tabs.remove(pair.0) is .Some(t) {
-                t.confirmed.push(pair.1); l.tabs.insert(pair.0,move t)
+                t.confirmed.push(pair.1); let _ = l.tabs.insert(pair.0,move t)
             }
         }
     }
     for rej in batch.rejected {
         if l.origin.remove(rej.client_event_id) is .Some(pair) && l.tabs.remove(pair.0) is .Some(t) {
             t.rejects.push(LiveReject { local_seq: pair.1, client_event_id: rej.client_event_id.clone(), error: rej.reason.clone() })
-            l.tabs.insert(pair.0,move t)
+            let _ = l.tabs.insert(pair.0,move t)
         }
     }
     rows
@@ -178,7 +178,7 @@ pub fn LiveTable.observe_unpredicted(mut l: LiveTable, e: SyncbaseEngine, mut c:
     for tab in l.tabs.keys_cloned() {
         let .Some(t) = l.tabs.remove(tab) else { continue }
         for s in mut t.subs { s.scored = (s.req.mode == .Rows || s.req.mode == .Ids) && scores_full_text(s.req.spec.filter,e.schema,s.req.spec.model) }
-        l.tabs.insert(tab,move t)
+        let _ = l.tabs.insert(tab,move t)
     }
     l.observe(e,Probe { keys: .All },[],mut c)
 }
@@ -191,7 +191,7 @@ priv fn overlay_changed(mut l: LiveTable, name: str, discard: bool) {
         if discard {
             for hk in move t.held.keys_cloned() { if hk.0 == which { any = true; let _ = t.touched.insert(move hk) } }
         }
-        l.tabs.insert(tab,move t)
+        let _ = l.tabs.insert(tab,move t)
     }
     if any { l.epoch += 1 }
 }

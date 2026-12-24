@@ -1,7 +1,7 @@
 namespace syncbase.core
 
-priv fn frozen_masks(frozen: view Option<Frozen>) -> Option<view TailMasks> {
-    if frozen is .Some(f) { return .Some(f.bases.masks) }
+priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks> {
+    if frozen is .Some(f) { return .Some(f.slot[0u64].bases.masks) }
     .None
 }
 
@@ -28,7 +28,7 @@ pub fn SyncbaseEngine.get_raw_confirmed(e: SyncbaseEngine, model: str, id: str, 
     .Some(row.decode()?)
 }
 pub fn SyncbaseEngine.set_block_cache_bytes(mut e: SyncbaseEngine, n: u64) { e.caches.blocks.data.set_budget(n) }
-pub fn SyncbaseEngine.block_cache_stats(e: SyncbaseEngine) -> view CacheStats { e.caches.blocks.data.stats }
+pub fn SyncbaseEngine.block_cache_stats(e: SyncbaseEngine) -> CacheStats { e.caches.blocks.data.stats() }
 
 // Rust's model scan joins *both* memtable layers, whereas a point read
 // chooses the active version. Usually identical, except for e.g. a stale
@@ -39,10 +39,10 @@ pub fn SyncbaseEngine.scan_range(e: SyncbaseEngine, model: str, start: Option<st
     let v = e.tail_view(which)?
     let rows = v.scan_range(model,start,end,limit,filter,mut caches)?
     let .Some(f) = e.frozen else { return move rows }
-    if f.rewritten.is_empty() { return move rows }
-    let lower = MemStack { active: f.mem, frozen: .None }
+    if f.view().rewritten.is_empty() { return move rows }
+    let lower = MemStack { active: f.view().mem, frozen: .None }
     for pair in mut rows {
-        if !f.rewritten.contains(pair.0) || v.overlays.any({ ov => ov.contains_key(pair.0) }) { continue }
+        if !f.view().rewritten.contains(pair.0) || v.overlays.any({ ov => ov.contains_key(pair.0) }) { continue }
         if get_confirmed_row(lower,e.manifest,e.transformer,mut caches,pair.0)? is .Some(prior) && e.memtable.get(pair.0) is .Some(current) {
             let row = prior.decode()?
             row.merge_from(current.decode()?)?
@@ -87,7 +87,7 @@ pub fn SyncbaseEngine.tail_rows(e: SyncbaseEngine, which: LiveView, mut caches: 
     needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
     let v = e.tail_view(which)?
     let keys = std.BTreeSet.new<RowKey>()
-    if e.frozen is .Some(f) { add_layer_keys(mut keys,f.mem) }
+    if e.frozen is .Some(f) { add_layer_keys(mut keys,f.view().mem) }
     add_layer_keys(mut keys,e.memtable)
     for ov in v.overlays { add_layer_keys(mut keys,ov) }
     let out: Vec<(RowKey,RowState)> = []

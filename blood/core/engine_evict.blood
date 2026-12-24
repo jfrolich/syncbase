@@ -209,7 +209,7 @@ priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>
     for name in move e.named.keys_cloned() {
         let .Some(ov) = e.named.remove(name) else { fail .Corrupt }
         if evict_pending(mut ov,j.keys,j.allowed,replacing,mut j.touched) { rebase = true }
-        e.named.insert(move name,move ov)
+        let _ = e.named.insert(move name,move ov)
     }
     rebase
 }

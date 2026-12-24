@@ -4,7 +4,7 @@ namespace syncbase.core
 // overwrite. An entry with no document means we already checked the base.
 priv struct BaseEntry { doc: Option<(RowState,u64)>, lens: Vec<(str,u32)> = [] }
 priv struct FlushedBases {
-    entries: std.BTreeMap<RowKey,BaseEntry> = std.BTreeMap.new<RowKey,BaseEntry>()
+    entries: SortedMap<RowKey,BaseEntry> = SortedMap.new<RowKey,BaseEntry>()
     masks: TailMasks = TailMasks.new()
 }
 
@@ -20,7 +20,7 @@ priv fn insert_base(mut bases: FlushedBases, schema: SchemaDescriptor, move key:
     if entry.doc is .Some(pair) { entry.lens = full_text_lens(schema,key.model,pair.0)? }
     remove_base(mut bases,key)
     if entry.doc is .Some(pair) { bases.masks.apply(key.model,pair.1,entry.lens,true) }
-    bases.entries.insert(move key,move entry)
+    let _ = bases.entries.insert(move key,move entry)
 }
 
 priv fn commit_bases(mut bases: FlushedBases, schema: SchemaDescriptor,
@@ -32,14 +32,14 @@ priv fn commit_bases(mut bases: FlushedBases, schema: SchemaDescriptor,
 
 priv fn relens(mut bases: FlushedBases, schema: SchemaDescriptor) fails { Error } {
     let old = std.mem.replace(mut bases,FlushedBases {})
-    while old.entries.pop_first() is .Some(item) { insert_base(mut bases,schema,move item.0,move item.1.doc)? }
+    while old.entries.pop_last() is .Some(item) { insert_base(mut bases,schema,move item.0,move item.1.doc)? }
 }
 
 priv struct Frozen {
     mem: MemLayer, bases: FlushedBases, head: u64, replay_records: u64, logged: u64,
     rewritten: std.BTreeSet<RowKey> = std.BTreeSet.new<RowKey>()
 }
-priv fn mem_stack(frozen: view Option<Frozen>, active: view MemLayer) -> MemStack {
-    if frozen is .Some(f) { return MemStack { frozen: .Some(f.mem), active } }
+priv fn mem_stack(frozen: view Option<Box<Frozen>>, active: view MemLayer) -> MemStack {
+    if frozen is .Some(f) { return MemStack { frozen: .Some(f.slot[0u64].mem), active } }
     MemStack { frozen: .None, active }
 }
