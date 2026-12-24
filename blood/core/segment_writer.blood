@@ -16,7 +16,7 @@ pub struct SegmentWriter {
     priv id: str
     priv out: std.bytes.Bytes
     priv packer: Packer = Packer.new()
-    priv blocks: Vec<Entry> = []
+    priv blocks: BlockTable = BlockTable {}
     priv groups: Vec<str> = []
     priv min_seq: u64 = std.u64.MAX
     priv max_seq: u64 = 0
@@ -30,8 +30,7 @@ pub struct SegmentWriter {
     // Bloom hash of every key; their number is the row count.
     priv hashes: Vec<u64> = []
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    // Encoded footer bytes of `blocks` and of `groups`.
-    priv block_bytes: u64 = 0
+    // Encoded footer bytes of `groups`.
     priv group_bytes: u64 = 0
 }
 
@@ -91,7 +90,7 @@ pub fn SegmentWriter.size_bound(w: SegmentWriter, key: RowKey, row: Packed) -> u
         let g = r.blob()?
         if !find_group(w.groups, g).1 { groups += 4 + g.len() }
     }
-    w.out.len() + data + 41 + w.block_bytes + open + next + groups + Bloom.encoded_len(w.hashes.len() + 1) + TRAILER_BYTES
+    w.out.len() + data + 41 + w.blocks.raw.len() + open + next + groups + Bloom.encoded_len(w.hashes.len() + 1) + TRAILER_BYTES
 }
 
 priv fn write_block_key(mut w: std.bytes.Bytes, prev: Option<view RowKey>, key: RowKey) {
@@ -160,11 +159,7 @@ priv fn SegmentWriter.close_block(mut w: SegmentWriter) needs { BlockHost } fail
     let compressed = size < w.cur.len()
     let t = w.options.transformer
     let loc = if compressed { t.store(.SegmentData, w.id, w.packer.packed(), mut w.out)? } else { t.store(.SegmentData, w.id, w.cur, mut w.out)? }
-    w.block_bytes += key_bytes(w.cur_first) + key_bytes(w.last) + 21
-    w.blocks.push(Entry {
-        first: w.cur_first.clone(), last: w.last.clone(), offset: loc.offset, size: loc.len, crc: loc.crc32,
-        rows: w.cur_rows, compressed
-    })
+    w.blocks.push(w.cur_first, w.last, loc, w.cur_rows, compressed)
     w.cur_rows = 0
 }
 

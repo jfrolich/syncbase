@@ -84,7 +84,7 @@ priv fn BlockCaches.slot_of(mut c: BlockCaches, number: u64, id: str, f: Segment
 }
 
 priv fn BlockCaches.load_block(mut c: BlockCaches, number: u64, id: str, f: SegmentFooter, index: u64, t: Transformer) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    let e = f.blocks[index]
+    let e = f.blocks.at(index)
     c.data.insert(.Main, number, index, f.read_block(index, ObjectStore.get_range(id, e.offset, e.size.to_u64())?, id, t)?)
 }
 
@@ -128,9 +128,11 @@ priv struct LayerWalk { model: u64, range: RowRange }
 /// Go to the next row of the segment that the scan wants, unless it is at one.
 priv fn SegmentWalk.fill(mut w: SegmentWalk, id: str, f: SegmentFooter, start: RowKey, end: Option<str>, t: Transformer, mut c: BlockCaches) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     while !w.ready && !w.done {
-        if w.index >= f.blocks.len() || f.blocks[w.index].first.model > start.model { w.done = true; return }
+        if w.index >= f.blocks.len() { w.done = true; return }
+        let first = f.blocks.at(w.index).first
+        let order = std.bytes.cmp(first.model, start.model)
         // A block past the end is not read.
-        if end is .Some(e) && f.blocks[w.index].first.model == start.model && f.blocks[w.index].first.id >= e { w.done = true; return }
+        if order == .Greater || (if end is .Some(e) { order == .Equal && std.bytes.cmp(first.id, e) != .Less } else { false }) { w.done = true; return }
         let slot: Option<u64> = if w.entered { c.data.find(w.number, w.index) } else { .None }
         w.peek(c.data.slots[slot ?? c.slot_of(w.number, id, f, w.index, t)?].block, start)?
         if !w.ready && !w.done { w.index += 1; w.pos = 0; w.entered = false }

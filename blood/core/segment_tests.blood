@@ -166,9 +166,9 @@ test "a row merge takes exactly the ranges it asked for, and is over after a fai
         // Windows are taken apart by the offsets of the footer.
         let f = file.footer
         assert (try f.check_layout(loc.offset)).is_ok()
-        f.blocks[0].offset = 7
+        f.blocks.raw.put_u64_le(f.blocks.raw.len() - 21, 7)
         assert (try f.check_layout(loc.offset)).is_err()
-        f.blocks[0].offset = std.u64.MAX
+        f.blocks.raw.put_u64_le(f.blocks.raw.len() - 21, std.u64.MAX)
         assert (try f.check_layout(loc.offset)).is_err()
     }
 }

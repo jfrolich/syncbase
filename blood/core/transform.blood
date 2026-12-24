@@ -61,5 +61,5 @@ pub fn Transformer.store(t: Transformer, kind: BlockKind, object: str, data: [u8
     let len = out.len() - offset
     // Files name lengths in 32 bits.
     if len > std.u32.MAX.to_u64() { fail .Invalid }
-    FooterLoc { offset, len: len.to_u32(), crc32: std.hash.crc32(out.view_range(offset, out.len())) }
+    FooterLoc { offset, len: len.to_u32(), crc32: crc32(out.view_range(offset, out.len())) }
 }

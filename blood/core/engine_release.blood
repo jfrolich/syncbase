@@ -2,7 +2,7 @@ namespace syncbase.core
 
 priv enum Garbage {
     Layer(LayerGarbage), Bases(SortedMap<RowKey,BaseEntry>), Ids(std.BTreeMap<RowKey,u64>),
-    Segments(Vec<str>), Footer(Vec<Entry>), CachedBlocks(str)
+    Segments(Vec<str>), CachedBlocks(str)
 }
 
 pub fn SyncbaseEngine.objects_pending_release(e: SyncbaseEngine) -> Vec<str> {
@@ -40,9 +40,7 @@ pub fn SyncbaseEngine.reclaim_step(mut e: SyncbaseEngine, max: u64) -> bool need
                 if !ids.is_empty() { e.garbage.push(.Segments(move ids)) }
                 if id is .Ok(key) {
                     let _ = (try ObjectStore.delete(key)).is_ok()
-                    if e.caches.footers.segments.remove(key) is .Some(s) {
-                        e.garbage.push(.Footer(move s.blocks))
-                    }
+                    let _ = e.caches.footers.segments.remove(key)
                     e.garbage.push(.CachedBlocks(key.clone()))
                 }
                 left = left.saturating_sub(65536)
@@ -55,10 +53,6 @@ pub fn SyncbaseEngine.reclaim_step(mut e: SyncbaseEngine, max: u64) -> bool need
                 continue
             }
             .Layer(g) => if !g.release(n) { e.garbage.push(.Layer(move g)) }
-            .Footer(blocks) => {
-                for _ in 0..n/4+1 { if (try blocks.pop()).is_err() { break } }
-                if !blocks.is_empty() { e.garbage.push(.Footer(move blocks)) }
-            }
             .Ids(ids) => {
                 for _ in 0..n { if ids.pop_first().is_none() { break } }
                 if !ids.is_empty() { e.garbage.push(.Ids(move ids)) }

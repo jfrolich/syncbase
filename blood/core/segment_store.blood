@@ -36,7 +36,7 @@ pub fn StoredSegment.open_kept(id: str, transformer: Transformer, footers: Foote
 
 /// Read block `i` from the store.
 pub fn StoredSegment.load(s: StoredSegment, i: u64) -> Block needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    let e = s.footer.blocks[i]
+    let e = s.footer.blocks.at(i)
     s.footer.read_block(i, ObjectStore.get_range(s.id, e.offset, e.size.to_u64())?, s.id, s.transformer)?
 }
 
@@ -65,8 +65,8 @@ pub fn StoredSegment.scan(s: StoredSegment, model: str, start: Option<str>, end:
     let from = RowKey { model: model.clone(), id: start.clone() ?? "" }
     for i in s.footer.seek(from)..s.footer.blocks.len() {
         // A block past the range is not read.
-        let first = s.footer.blocks[i].first
-        if first.model != model || (if end is .Some(e) { first.id >= e } else { false }) { if first > from { break } }
+        let first = s.footer.blocks.at(i).first
+        if std.bytes.cmp(first.model, model) != .Equal || (if end is .Some(e) { std.bytes.cmp(first.id, e) != .Less } else { false }) { if first.compare(KeyRef.of(from)) == .Greater { break } }
         let slot = s.slot(i, mut cache, role)?
         let b = cache.slots[slot].block
         for pos in b.lower(from)?..b.rows.len() {

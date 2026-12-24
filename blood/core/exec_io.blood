@@ -261,7 +261,8 @@ fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCache
         return .Some(slot)
     }
     let .Some(footer) = c.footers.segments.at(io.segments[i].footer) else { fail Error.Corrupt }
-    let w = Want { kind: .DataBlock, at: i, offset: footer.blocks[b].offset, len: footer.blocks[b].size.to_u64() }
+    let e = footer.blocks.at(b)
+    let w = Want { kind: .DataBlock, at: i, offset: e.offset, len: e.size.to_u64() }
     let .Some(bytes) = s.get(w) else {
         io.want(w)
         return .None

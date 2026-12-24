@@ -55,7 +55,7 @@ priv fn hex(x: u32) -> str {
 }
 
 priv fn check_crc(data: [u8], want: u32) fails { Refused } {
-    let got = std.hash.crc32(data)
+    let got = syncbase.core.crc32(data)
     if got != want { fail Refused { text: "checksum mismatch: expected ${hex(want)}, got ${hex(got)}" } }
 }
 
@@ -85,10 +85,11 @@ priv fn footer_json(f: syncbase.core.SegmentFooter) -> std.bytes.Bytes fails { s
     w.field_u64("row_count", f.row_count)
     w.key("data_blocks")
     w.begin_array()
-    for b in f.blocks {
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
         w.begin_object()
-        syncbase.core.put_field(mut w, "min_key", b.first)
-        syncbase.core.put_field(mut w, "max_key", b.last)
+        syncbase.core.put_field(mut w, "min_key", b.first.key()?)
+        syncbase.core.put_field(mut w, "max_key", b.last.key()?)
         w.field_u64("offset", b.offset)
         w.field_u64("len", b.size.to_u64())
         w.field_u64("crc32", b.crc.to_u64())
