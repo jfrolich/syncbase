@@ -482,6 +482,15 @@ pub(super) struct EvictJob {
 /// Evicted rows from the removal cursor on.
 type EvictedRows<'a> = Box<dyn Iterator<Item = (&'a RowKey, &'a (RowState, Option<u64>))> + 'a>;
 
+/// Keys of every object `manifest` names: segments, replay records and index
+/// files.
+fn named_objects(manifest: &Manifest) -> BTreeSet<String> {
+    let mut named: BTreeSet<String> = manifest.segments.iter().map(|s| s.id.clone()).collect();
+    named.extend(manifest.replay.iter().map(|r| r.object.clone()));
+    named.extend(manifest.index.files().map(|f| index_object_key(&f.id)));
+    named
+}
+
 impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Leave due jobs to the caller (`true`, an engine host that steps them
     /// between other work) instead of running them to completion inside the
@@ -637,6 +646,26 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
     }
 
+    /// Save the manifest that publishes a job, which names the objects in
+    /// `written`. A save can report a failure and still have landed (a lost
+    /// response): the objects the stored manifest names then stay, since a
+    /// reopen needs them, and [`Self::discard`] deletes the others. A store
+    /// that does not answer leaves them all to the sweep of the next open.
+    fn save_job_manifest(&self, next: &Manifest, written: &mut Vec<String>) -> Result<()> {
+        if let Err(e) = self.wal.save_manifest(next) {
+            match self.wal.load_manifest() {
+                Ok(stored) => {
+                    let named = named_objects(&stored);
+                    written.retain(|key| !named.contains(key));
+                }
+                Err(_) => written.clear(),
+            }
+            return Err(e);
+        }
+        written.clear();
+        Ok(())
+    }
+
     fn discard(&mut self, job: Job) {
         delete_objects(&self.objects, job.written());
     }
@@ -747,9 +776,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Delete engine-made objects no manifest names: what a job (or a
     /// write) interrupted before its manifest save left behind.
     pub(super) fn sweep_orphans(&mut self) {
-        let mut named: BTreeSet<String> = self.manifest.segments.iter().map(|s| s.id.clone()).collect();
-        named.extend(self.manifest.replay.iter().map(|r| r.object.clone()));
-        named.extend(self.manifest.index.files().map(|f| index_object_key(&f.id)));
+        let named = named_objects(&self.manifest);
         let Ok(all) = self.objects.list_prefix("") else {
             return;
         };
@@ -1080,9 +1107,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         next.index.stats = j.changes.stats.clone();
         let mut deleted = self.deleted.clone();
         extend_delete_sets(&mut deleted, j.changes.deleted());
-        self.wal.save_manifest(&next)?;
+        self.save_job_manifest(&next, &mut j.written)?;
         // Published: from here nothing may fail before memory is swapped.
-        j.written.clear();
         self.manifest = next;
         self.deleted = deleted;
         self.cache_footer(j.seg_id.clone(), footer);
@@ -1193,8 +1219,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 count: u64::from(j.count),
             },
         );
-        self.wal.save_manifest(&next)?;
-        j.written.clear();
+        self.save_job_manifest(&next, &mut j.written)?;
         self.manifest = next;
         self.replay_logged = self.replay_logged.saturating_sub(j.logged) + j.count as usize;
         delete_objects(&self.objects, &old);
@@ -1364,8 +1389,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             outputs.iter().map(|(m, _)| m.clone()).collect(),
             Some(j.watermark),
         )?;
-        self.wal.save_manifest(&next)?;
-        j.written.clear();
+        self.save_job_manifest(&next, &mut j.written)?;
         self.manifest = next;
         let meta = outputs.last().map(|(m, _)| m.clone()).expect("an output");
         for (m, footer) in outputs {
@@ -1462,8 +1486,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut next = self.manifest.clone();
         next.generation += 1;
         next.index.runs = runs;
-        self.wal.save_manifest(&next)?;
-        j.written.clear();
+        self.save_job_manifest(&next, &mut j.written)?;
         self.manifest = next;
         self.deleted = j.deleted.take().expect("delete set");
         let obsolete: Vec<String> = j
@@ -1809,8 +1832,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                     next.head_seq = next.head_seq.max(row.updated_seq);
                 }
             }
-            self.wal.save_manifest(&next)?;
-            j.written.clear();
+            self.save_job_manifest(&next, &mut j.written)?;
             self.manifest = next;
             for (id, footer) in new_footers {
                 self.cache_footer(id, footer);
