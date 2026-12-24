@@ -63,7 +63,7 @@ pub struct RowMergeSpec {
 pub struct RowMergeMeta { segment: SegmentMeta, system: bool }
 
 impl ToJson for RowMergeMeta {
-    fn write_json(x: RowMergeMeta, mut w: std.json.Writer) {
+    fn write_json(x: RowMergeMeta, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "id", x.segment.id)
         put_field(mut w, "level", x.segment.level)

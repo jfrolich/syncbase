@@ -45,7 +45,7 @@ priv fn server_batch(data: [u8]) -> syncbase.core.ServerBatch fails { syncbase.c
 }
 
 priv fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> std.bytes.Bytes {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_array()
     for r in rows {
         w.begin_object()
@@ -63,7 +63,7 @@ priv fn pending_json(p: syncbase.core.PendingMutation) -> str { "{\"localSeq\":$
 priv fn sorted_json(text: [u8]) -> str fails { syncbase.core.Error } { syncbase.core.Json.parse(text)?.encode() }
 
 /// With ascending keys at every depth, like `sorted_json`, but numbers keep their last bit.
-priv fn write_op(mut w: std.json.Writer, op: syncbase.core.MutationOp) {
+priv fn write_op(mut w: syncbase.core.JsonWriter, op: syncbase.core.MutationOp) {
     w.begin_object()
     if op.action is .CrdtCheckpoint(_, b, n) { syncbase.core.put_field(mut w, "checkpoint", b); w.field_u64("covered_seq", n) }
     match op.action {
@@ -103,13 +103,13 @@ priv fn write_op(mut w: std.json.Writer, op: syncbase.core.MutationOp) {
 }
 
 /// A value as `serde` tags it.
-priv fn write_tagged(mut w: std.json.Writer, v: syncbase.core.Value) {
+priv fn write_tagged(mut w: syncbase.core.JsonWriter, v: syncbase.core.Value) {
     w.begin_object()
     match v {
         .Null => w.field_str("t", "Null")
         .Bool(b) => { w.field_str("t", "Bool"); w.field_bool("v", b) }
         .I64(i) => { w.field_str("t", "I64"); w.field_i64("v", i) }
-        .F64(f) => { w.field_str("t", "F64"); assert (try w.field_raw("v", syncbase.core.float_text(f, true))).is_ok() }
+        .F64(f) => { w.field_str("t", "F64"); w.field_raw("v", syncbase.core.float_text(f, true)) }
         .String(s) => { w.field_str("t", "String"); w.field_str("v", s) }
         .Bytes(b) => { w.field_str("t", "Bytes"); syncbase.core.put_field(mut w, "v", b) }
         .Json(s) => { w.field_str("t", "Json"); w.field_str("v", s) }
@@ -117,7 +117,7 @@ priv fn write_tagged(mut w: std.json.Writer, v: syncbase.core.Value) {
     w.end_object()
 }
 
-priv fn write_pending(mut w: std.json.Writer, p: syncbase.core.PendingMutation) {
+priv fn write_pending(mut w: syncbase.core.JsonWriter, p: syncbase.core.PendingMutation) {
     w.begin_object()
     w.field_str("clientEventId", p.client_event_id)
     w.field_u64("localSeq", p.local_seq)
@@ -128,7 +128,7 @@ priv fn write_pending(mut w: std.json.Writer, p: syncbase.core.PendingMutation) 
 
 /// `pending`: the one mutation of a write, or the list of a promoted overlay.
 priv fn put_applied(pending: Vec<syncbase.core.PendingMutation>, listed: bool, rows: Vec<syncbase.core.AffectedRow>) needs { Js } {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_object()
     w.key("affected")
     w.begin_array()

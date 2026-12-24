@@ -57,7 +57,7 @@ priv fn live_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         182 => take_update(mut s, tab, arg_opt_f64(mut r)?)?
         183 => put_flag(s.live.has_update(tab))
         184 => {
-            let w = std.json.Writer.new()
+            let w = syncbase.core.JsonWriter.new()
             w.begin_array()
             for x in s.live.held_rows(tab) {
                 w.begin_array()

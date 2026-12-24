@@ -4,7 +4,7 @@ namespace syncbase.core
 
 priv const FOOTER_LOC_FIELDS: [str; 3] = ["offset", "len", "crc32"]
 
-pub fn json_footer_loc(mut p: std.json.Pull) -> FooterLoc fails { std.json.Bad } {
+pub fn json_footer_loc(mut p: JsonReader) -> FooterLoc fails { std.json.Bad } {
     let out = FooterLoc { offset: 0, len: 0, crc32: 0 }
     let seen: u64 = 0
     p.enter_object()?
@@ -20,7 +20,7 @@ pub fn json_footer_loc(mut p: std.json.Pull) -> FooterLoc fails { std.json.Bad }
 }
 
 impl ToJson for FooterLoc {
-    fn write_json(x: FooterLoc, mut w: std.json.Writer) {
+    fn write_json(x: FooterLoc, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "offset", x.offset)
         put_field(mut w, "len", x.len)
@@ -31,7 +31,7 @@ impl ToJson for FooterLoc {
 
 priv const ROW_KEY_FIELDS: [str; 2] = ["model", "id"]
 
-pub fn json_row_key(mut p: std.json.Pull) -> RowKey fails { std.json.Bad } {
+pub fn json_row_key(mut p: JsonReader) -> RowKey fails { std.json.Bad } {
     let out = RowKey { model: "", id: "" }
     let seen: u64 = 0
     p.enter_object()?
@@ -46,7 +46,7 @@ pub fn json_row_key(mut p: std.json.Pull) -> RowKey fails { std.json.Bad } {
 }
 
 impl ToJson for RowKey {
-    fn write_json(x: RowKey, mut w: std.json.Writer) {
+    fn write_json(x: RowKey, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "model", x.model)
         put_field(mut w, "id", x.id)
@@ -56,7 +56,7 @@ impl ToJson for RowKey {
 
 priv const POSTING_KEY_FIELDS: [str; 3] = ["model", "index_name", "key_value"]
 
-pub fn json_posting_key(mut p: std.json.Pull) -> PostingKey fails { std.json.Bad } {
+pub fn json_posting_key(mut p: JsonReader) -> PostingKey fails { std.json.Bad } {
     let out = PostingKey { model: "", index: "", key: "" }
     let seen: u64 = 0
     p.enter_object()?
@@ -72,7 +72,7 @@ pub fn json_posting_key(mut p: std.json.Pull) -> PostingKey fails { std.json.Bad
 }
 
 impl ToJson for PostingKey {
-    fn write_json(x: PostingKey, mut w: std.json.Writer) {
+    fn write_json(x: PostingKey, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "model", x.model)
         put_field(mut w, "index_name", x.index)
@@ -83,7 +83,7 @@ impl ToJson for PostingKey {
 
 priv const SEGMENT_META_FIELDS: [str; 11] = ["id", "level", "minSeq", "maxSeq", "byteSize", "rowCount", "footer", "minKey", "maxKey", "syncGroups", "schemaVersion"]
 
-pub fn json_segment_meta(mut p: std.json.Pull) -> SegmentMeta fails { std.json.Bad } {
+pub fn json_segment_meta(mut p: JsonReader) -> SegmentMeta fails { std.json.Bad } {
     let out = SegmentMeta {
         id: "", level: 0, min_seq: 0, max_seq: 0, min_key: .None, max_key: .None, byte_size: 0, row_count: 0,
         sync_groups: [], schema_version: 1, footer: FooterLoc { offset: 0, len: 0, crc32: 0 }
@@ -109,14 +109,14 @@ pub fn json_segment_meta(mut p: std.json.Pull) -> SegmentMeta fails { std.json.B
     out
 }
 
-pub fn json_segment_metas(mut p: std.json.Pull) -> Vec<SegmentMeta> fails { std.json.Bad } {
+pub fn json_segment_metas(mut p: JsonReader) -> Vec<SegmentMeta> fails { std.json.Bad } {
     let (out, inside): (Vec<SegmentMeta>, bool) = ([], false)
     while json_item(mut p, mut inside)? { out.push(json_segment_meta(mut p)?) }
     out
 }
 
 impl ToJson for SegmentMeta {
-    fn write_json(x: SegmentMeta, mut w: std.json.Writer) {
+    fn write_json(x: SegmentMeta, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "id", x.id)
         put_field(mut w, "level", x.level)
@@ -134,18 +134,18 @@ impl ToJson for SegmentMeta {
 }
 
 /// A list of two numbers.
-fn json_pair(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
+fn json_pair(mut p: JsonReader) -> (u64, u64) fails { std.json.Bad } {
     p.enter_array()?
-    if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+    if !p.next_item()? { fail refuse(p, "two numbers") }
     let first = p.read_u64()?
-    if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+    if !p.next_item()? { fail refuse(p, "two numbers") }
     let last = p.read_u64()?
-    if p.next_elem_kind()?.is_some() { fail refuse(p, "two numbers") }
+    if p.next_item()? { fail refuse(p, "two numbers") }
     (first, last)
 }
 
 /// `[first, last]` by model.
-priv fn json_ranges(mut p: std.json.Pull) -> Vec<DocRange> fails { std.json.Bad } {
+priv fn json_ranges(mut p: JsonReader) -> Vec<DocRange> fails { std.json.Bad } {
     let (map, inside) = (std.BTreeMap.new<str, (u64, u64)>(), false)
     while json_key(mut p, mut inside)? is .Some(model) { map.insert(model, json_pair(mut p)?) }
     let out: Vec<DocRange> = []
@@ -153,7 +153,7 @@ priv fn json_ranges(mut p: std.json.Pull) -> Vec<DocRange> fails { std.json.Bad 
     out
 }
 
-priv fn put_ranges(mut w: std.json.Writer, ranges: Vec<DocRange>) {
+priv fn put_ranges(mut w: JsonWriter, ranges: Vec<DocRange>) {
     w.key("docRanges")
     w.begin_object()
     for r in ranges { put_field(mut w, r.model, (r.first, r.last)) }
@@ -162,7 +162,7 @@ priv fn put_ranges(mut w: std.json.Writer, ranges: Vec<DocRange>) {
 
 priv const INDEX_FILE_META_FIELDS: [str; 9] = ["id", "minKey", "maxKey", "byteSize", "footer", "docRanges", "docs", "deletes", "analyzers"]
 
-pub fn json_index_file_meta(mut p: std.json.Pull) -> IndexFileMeta fails { std.json.Bad } {
+pub fn json_index_file_meta(mut p: JsonReader) -> IndexFileMeta fails { std.json.Bad } {
     let out = IndexFileMeta {
         id: "", min_key: PostingKey { model: "", index: "", key: "" }, max_key: PostingKey { model: "", index: "", key: "" },
         doc_ranges: [], docs: 0, deletes: 0, byte_size: 0, analyzers: std.BTreeMap.new<str, str>(), footer: FooterLoc { offset: 0, len: 0, crc32: 0 }
@@ -186,14 +186,14 @@ pub fn json_index_file_meta(mut p: std.json.Pull) -> IndexFileMeta fails { std.j
     out
 }
 
-pub fn json_index_file_metas(mut p: std.json.Pull) -> Vec<IndexFileMeta> fails { std.json.Bad } {
+pub fn json_index_file_metas(mut p: JsonReader) -> Vec<IndexFileMeta> fails { std.json.Bad } {
     let (out, inside): (Vec<IndexFileMeta>, bool) = ([], false)
     while json_item(mut p, mut inside)? { out.push(json_index_file_meta(mut p)?) }
     out
 }
 
 impl ToJson for IndexFileMeta {
-    fn write_json(x: IndexFileMeta, mut w: std.json.Writer) {
+    fn write_json(x: IndexFileMeta, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "id", x.id)
         put_field(mut w, "minKey", x.min_key)
@@ -210,7 +210,7 @@ impl ToJson for IndexFileMeta {
 
 priv const INDEX_RUN_FIELDS: [str; 8] = ["id", "tier", "docRanges", "docs", "dead", "deletes", "byteSize", "files"]
 
-pub fn json_index_run(mut p: std.json.Pull) -> IndexRun fails { std.json.Bad } {
+pub fn json_index_run(mut p: JsonReader) -> IndexRun fails { std.json.Bad } {
     let out = IndexRun { id: "", tier: 0 }
     let seen: u64 = 0
     p.enter_object()?
@@ -230,14 +230,14 @@ pub fn json_index_run(mut p: std.json.Pull) -> IndexRun fails { std.json.Bad } {
     out
 }
 
-pub fn json_index_runs(mut p: std.json.Pull) -> Vec<IndexRun> fails { std.json.Bad } {
+pub fn json_index_runs(mut p: JsonReader) -> Vec<IndexRun> fails { std.json.Bad } {
     let (out, inside): (Vec<IndexRun>, bool) = ([], false)
     while json_item(mut p, mut inside)? { out.push(json_index_run(mut p)?) }
     out
 }
 
 impl ToJson for IndexRun {
-    fn write_json(x: IndexRun, mut w: std.json.Writer) {
+    fn write_json(x: IndexRun, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "id", x.id)
         put_field(mut w, "tier", x.tier)
@@ -253,7 +253,7 @@ impl ToJson for IndexRun {
 
 priv const FIELD_STATS_FIELDS: [str; 2] = ["docs", "tokens"]
 
-pub fn json_field_stats(mut p: std.json.Pull) -> FieldStats fails { std.json.Bad } {
+pub fn json_field_stats(mut p: JsonReader) -> FieldStats fails { std.json.Bad } {
     let out = FieldStats {}
     let seen: u64 = 0
     p.enter_object()?
@@ -268,7 +268,7 @@ pub fn json_field_stats(mut p: std.json.Pull) -> FieldStats fails { std.json.Bad
 }
 
 impl ToJson for FieldStats {
-    fn write_json(x: FieldStats, mut w: std.json.Writer) {
+    fn write_json(x: FieldStats, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "docs", x.docs)
         put_field(mut w, "tokens", x.tokens)
@@ -276,7 +276,7 @@ impl ToJson for FieldStats {
     }
 }
 
-pub fn json_stats(mut p: std.json.Pull) -> std.BTreeMap<str, std.BTreeMap<str, FieldStats>> fails { std.json.Bad } {
+pub fn json_stats(mut p: JsonReader) -> std.BTreeMap<str, std.BTreeMap<str, FieldStats>> fails { std.json.Bad } {
     let (out, inside) = (std.BTreeMap.new<str, std.BTreeMap<str, FieldStats>>(), false)
     while json_key(mut p, mut inside)? is .Some(model) {
         let (fields, within) = (std.BTreeMap.new<str, FieldStats>(), false)
@@ -288,7 +288,7 @@ pub fn json_stats(mut p: std.json.Pull) -> std.BTreeMap<str, std.BTreeMap<str, F
 
 priv const INDEX_MANIFEST_FIELDS: [str; 3] = ["runs", "nextDocId", "stats"]
 
-pub fn json_index_manifest(mut p: std.json.Pull) -> IndexManifest fails { std.json.Bad } {
+pub fn json_index_manifest(mut p: JsonReader) -> IndexManifest fails { std.json.Bad } {
     let out = IndexManifest {}
     let seen: u64 = 0
     p.enter_object()?
@@ -303,7 +303,7 @@ pub fn json_index_manifest(mut p: std.json.Pull) -> IndexManifest fails { std.js
 }
 
 impl ToJson for IndexManifest {
-    fn write_json(x: IndexManifest, mut w: std.json.Writer) {
+    fn write_json(x: IndexManifest, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "runs", x.runs)
         put_field(mut w, "nextDocId", x.next_doc_id)
@@ -312,7 +312,7 @@ impl ToJson for IndexManifest {
     }
 }
 
-priv fn json_replay_kind(mut p: std.json.Pull) -> ReplayKind fails { std.json.Bad } {
+priv fn json_replay_kind(mut p: JsonReader) -> ReplayKind fails { std.json.Bad } {
     let s = p.read_str()?
     if s == "rows" { return .Rows }
     if s == "evict" { return .Evict }
@@ -321,12 +321,12 @@ priv fn json_replay_kind(mut p: std.json.Pull) -> ReplayKind fails { std.json.Ba
 }
 
 impl ToJson for ReplayKind {
-    fn write_json(x: ReplayKind, mut w: std.json.Writer) { w.str(match x { .Rows => "rows", .Evict => "evict", .Checkpoint => "checkpoint" }) }
+    fn write_json(x: ReplayKind, mut w: JsonWriter) { w.str(match x { .Rows => "rows", .Evict => "evict", .Checkpoint => "checkpoint" }) }
 }
 
 priv const REPLAY_RECORD_FIELDS: [str; 4] = ["seq", "kind", "object", "count"]
 
-pub fn json_replay_record(mut p: std.json.Pull) -> ReplayRecord fails { std.json.Bad } {
+pub fn json_replay_record(mut p: JsonReader) -> ReplayRecord fails { std.json.Bad } {
     let out = ReplayRecord { seq: 0, kind: .Rows, object: "", count: 0 }
     let seen: u64 = 0
     p.enter_object()?
@@ -342,14 +342,14 @@ pub fn json_replay_record(mut p: std.json.Pull) -> ReplayRecord fails { std.json
     out
 }
 
-pub fn json_replay_records(mut p: std.json.Pull) -> Vec<ReplayRecord> fails { std.json.Bad } {
+pub fn json_replay_records(mut p: JsonReader) -> Vec<ReplayRecord> fails { std.json.Bad } {
     let (out, inside): (Vec<ReplayRecord>, bool) = ([], false)
     while json_item(mut p, mut inside)? { out.push(json_replay_record(mut p)?) }
     out
 }
 
 impl ToJson for ReplayRecord {
-    fn write_json(x: ReplayRecord, mut w: std.json.Writer) {
+    fn write_json(x: ReplayRecord, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "seq", x.seq)
         put_field(mut w, "kind", x.kind)
@@ -361,7 +361,7 @@ impl ToJson for ReplayRecord {
 
 priv const MANIFEST_FIELDS: [str; 9] = ["generation", "headSeq", "flushedSeq", "tombstoneWatermark", "segments", "schemaVersion", "index", "replay", "replica"]
 
-pub fn json_manifest(mut p: std.json.Pull) -> Manifest fails { std.json.Bad } {
+pub fn json_manifest(mut p: JsonReader) -> Manifest fails { std.json.Bad } {
     let out = Manifest.new()
     let seen: u64 = 0
     p.enter_object()?
@@ -383,7 +383,7 @@ pub fn json_manifest(mut p: std.json.Pull) -> Manifest fails { std.json.Bad } {
 }
 
 impl ToJson for Manifest {
-    fn write_json(x: Manifest, mut w: std.json.Writer) {
+    fn write_json(x: Manifest, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "generation", x.generation)
         put_field(mut w, "headSeq", x.head_seq)
@@ -405,12 +405,12 @@ pub fn Manifest.from_json(data: [u8]) -> Manifest fails { Error } {
     m
 }
 
-priv fn json_manifest_levels(mut p: std.json.Pull) -> ManifestLevels fails { std.json.Bad } {
-    if p.peek_kind()? is .Str { .Single(p.read_str()?) } else { .PerLevel(json_names(mut p)?) }
+priv fn json_manifest_levels(mut p: JsonReader) -> ManifestLevels fails { std.json.Bad } {
+    if p.kind() is .Str { .Single(p.read_str()?) } else { .PerLevel(json_names(mut p)?) }
 }
 
 impl ToJson for ManifestLevels {
-    fn write_json(x: ManifestLevels, mut w: std.json.Writer) {
+    fn write_json(x: ManifestLevels, mut w: JsonWriter) {
         match x { .Single(object) => w.str(object), .PerLevel(objects) => ToJson.write_json(objects, mut w) }
     }
 }
@@ -418,7 +418,7 @@ impl ToJson for ManifestLevels {
 priv const MANIFEST_V2_FIELDS: [str; 7] = ["formatVersion", "epoch", "flushedSeq", "l0", "levels", "tombstoneWatermark", "schemaVersion"]
 
 /// Refuses every format but 2.
-pub fn json_manifest_v2(mut p: std.json.Pull) -> ManifestV2 fails { std.json.Bad } {
+pub fn json_manifest_v2(mut p: JsonReader) -> ManifestV2 fails { std.json.Bad } {
     let out = ManifestV2 {}
     let seen: u64 = 0
     p.enter_object()?
@@ -438,7 +438,7 @@ pub fn json_manifest_v2(mut p: std.json.Pull) -> ManifestV2 fails { std.json.Bad
 }
 
 impl ToJson for ManifestV2 {
-    fn write_json(x: ManifestV2, mut w: std.json.Writer) {
+    fn write_json(x: ManifestV2, mut w: JsonWriter) {
         w.begin_object()
         w.field_u64("formatVersion", 2)
         put_field(mut w, "epoch", x.epoch)

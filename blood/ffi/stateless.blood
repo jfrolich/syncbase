@@ -49,11 +49,11 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
 /// The groups of the templates in `list` for `row`, each written as soon as its template is read.
 priv fn sync_groups(list: [u8], row: [u8]) -> std.bytes.Bytes fails { syncbase.core.Error, std.json.Bad } {
     let values = syncbase.core.Json.parse(row)?
-    let p = std.json.Pull.with_surrogates(list, .Reject)
+    let p = syncbase.core.JsonReader.new(list)
     let w = std.json.Writer.new()
     p.enter_array()?
     w.begin_array()
-    while p.next_elem_kind()?.is_some() { w.str(syncbase.core.eval_sync_group(p.read_str()?, values)) }
+    while p.next_item()? { w.str(syncbase.core.eval_sync_group(p.read_str()?, values)) }
     w.end_array()
     if !p.at_end() { fail syncbase.core.Error.Corrupt }
     w.finish_bytes()

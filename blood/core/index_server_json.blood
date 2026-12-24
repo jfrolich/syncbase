@@ -3,7 +3,7 @@ namespace syncbase.core
 
 priv const SERVER_INDEX_FIELDS: [str; 5] = ["runs", "levels", "nextDocId", "stats", "schema"]
 
-pub fn json_server_index(mut p: std.json.Pull) -> ServerIndex fails { std.json.Bad } {
+pub fn json_server_index(mut p: JsonReader) -> ServerIndex fails { std.json.Bad } {
     let out = ServerIndex {}
     let seen: u64 = 0
     p.enter_object()?
@@ -20,7 +20,7 @@ pub fn json_server_index(mut p: std.json.Pull) -> ServerIndex fails { std.json.B
 }
 
 impl ToJson for ServerIndex {
-    fn write_json(x: ServerIndex, mut w: std.json.Writer) {
+    fn write_json(x: ServerIndex, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "runs", x.runs)
         put_field(mut w, "levels", x.levels)
@@ -40,7 +40,7 @@ pub fn ServerIndex.from_json(data: [u8]) -> ServerIndex fails { Error } {
 
 priv const INDEX_LEVELS_FIELDS: [str; 3] = ["formatVersion", "runs", "kind"]
 
-pub fn json_index_levels(mut p: std.json.Pull) -> IndexLevels fails { std.json.Bad } {
+pub fn json_index_levels(mut p: JsonReader) -> IndexLevels fails { std.json.Bad } {
     let out = IndexLevels { kind: "" }
     let seen: u64 = 0
     p.enter_object()?
@@ -59,7 +59,7 @@ pub fn json_index_levels(mut p: std.json.Pull) -> IndexLevels fails { std.json.B
 }
 
 impl ToJson for IndexLevels {
-    fn write_json(x: IndexLevels, mut w: std.json.Writer) {
+    fn write_json(x: IndexLevels, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "formatVersion", x.format_version)
         put_field(mut w, "kind", x.kind)
@@ -76,7 +76,7 @@ pub fn IndexLevels.from_json(data: [u8]) -> IndexLevels fails { Error } {
 }
 
 impl ToJson for IndexLayout {
-    fn write_json(x: IndexLayout, mut w: std.json.Writer) {
+    fn write_json(x: IndexLayout, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "runs", x.runs)
         put_field(mut w, "levels", x.levels)
@@ -86,7 +86,7 @@ impl ToJson for IndexLayout {
 
 /// The ids, ascending.
 impl ToJson for DocSet64 {
-    fn write_json(x: DocSet64, mut w: std.json.Writer) {
+    fn write_json(x: DocSet64, mut w: JsonWriter) {
         w.begin_array()
         let at = x.seek(0)
         while x.next(mut at) is .Some(id) { w.u64(id) }
@@ -95,17 +95,17 @@ impl ToJson for DocSet64 {
 }
 
 /// `[documents, tokens]` by field, by model.
-priv fn json_stats_delta(mut p: std.json.Pull) -> std.BTreeMap<str, std.BTreeMap<str, (i64, i64)>> fails { std.json.Bad } {
+priv fn json_stats_delta(mut p: JsonReader) -> std.BTreeMap<str, std.BTreeMap<str, (i64, i64)>> fails { std.json.Bad } {
     let (out, inside) = (std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>(), false)
     while json_key(mut p, mut inside)? is .Some(model) {
         let (fields, within) = (std.BTreeMap.new<str, (i64, i64)>(), false)
         while json_key(mut p, mut within)? is .Some(field) {
             p.enter_array()?
-            if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+            if !p.next_item()? { fail refuse(p, "two numbers") }
             let docs = json_i64(mut p)?
-            if p.next_elem_kind()?.is_none() { fail refuse(p, "two numbers") }
+            if !p.next_item()? { fail refuse(p, "two numbers") }
             let tokens = json_i64(mut p)?
-            if p.next_elem_kind()?.is_some() { fail refuse(p, "two numbers") }
+            if p.next_item()? { fail refuse(p, "two numbers") }
             fields.insert(field, (docs, tokens))
         }
         out.insert(model, fields)
@@ -115,7 +115,7 @@ priv fn json_stats_delta(mut p: std.json.Pull) -> std.BTreeMap<str, std.BTreeMap
 
 priv const INDEX_UPDATE_FIELDS: [str; 6] = ["baseNextDocId", "nextDocId", "statsDelta", "schema", "deleted", "file"]
 
-pub fn json_index_update(mut p: std.json.Pull) -> IndexUpdate fails { std.json.Bad } {
+pub fn json_index_update(mut p: JsonReader) -> IndexUpdate fails { std.json.Bad } {
     let out = IndexUpdate { base_next_doc_id: std.BTreeMap.new<str, u64>(), next_doc_id: std.BTreeMap.new<str, u64>(), stats_delta: std.BTreeMap.new<str, std.BTreeMap<str, (i64, i64)>>(), schema: "" }
     let seen: u64 = 0
     p.enter_object()?
@@ -141,7 +141,7 @@ pub fn json_index_update(mut p: std.json.Pull) -> IndexUpdate fails { std.json.B
 }
 
 impl ToJson for IndexUpdate {
-    fn write_json(x: IndexUpdate, mut w: std.json.Writer) {
+    fn write_json(x: IndexUpdate, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "baseNextDocId", x.base_next_doc_id)
         put_field(mut w, "nextDocId", x.next_doc_id)

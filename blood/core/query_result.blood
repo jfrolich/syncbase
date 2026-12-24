@@ -2,7 +2,7 @@
 namespace syncbase.core
 
 impl ToJson for RowState {
-    fn write_json(x: RowState, mut w: std.json.Writer) {
+    fn write_json(x: RowState, mut w: JsonWriter) {
         w.begin_object()
         w.key("fields")
         w.begin_object()
@@ -38,7 +38,7 @@ impl ToJson for RowState {
 }
 
 impl ToJson for CrdtFieldState {
-    fn write_json(x: CrdtFieldState, mut w: std.json.Writer) {
+    fn write_json(x: CrdtFieldState, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "checkpoint", x.checkpoint)
         put_field(mut w, "checkpoint_covered_seq", x.covered)
@@ -59,7 +59,7 @@ impl ToJson for CrdtFieldState {
 
 /// Rows that are stored were checked when they were read, so they decode.
 impl ToJson for Packed {
-    fn write_json(x: Packed, mut w: std.json.Writer) {
+    fn write_json(x: Packed, mut w: JsonWriter) {
         let row: Option<RowState> = try x.decode()
         RowState.write_json(row ?? RowState.absent(), mut w)
     }
@@ -131,7 +131,7 @@ fn SortedMap.insert_new<V>(mut m: SortedMap<str, V>, move k: str, move v: V) {
 }
 
 impl ToJson for QueryHit {
-    fn write_json(x: QueryHit, mut w: std.json.Writer) {
+    fn write_json(x: QueryHit, mut w: JsonWriter) {
         w.begin_object()
         x.put_head(mut w)
         if x.row is .Some(row) { put_field(mut w, "row", row) }
@@ -140,9 +140,9 @@ impl ToJson for QueryHit {
 }
 
 /// All but the row. The fields of a whole row are not kept beside it.
-fn QueryHit.put_head(x: QueryHit, mut w: std.json.Writer) {
+fn QueryHit.put_head(x: QueryHit, mut w: JsonWriter) {
     w.field_str("id", x.id)
-    if x.score is .Some(s) { assert (try w.field_raw("score", float_text(s, true))).is_ok() }
+    if x.score is .Some(s) { w.field_raw("score", float_text(s, true)) }
     let .Some(row) = x.row else {
         put_field(mut w, "fields", x.fields)
         return
@@ -153,14 +153,14 @@ fn QueryHit.put_head(x: QueryHit, mut w: std.json.Writer) {
     w.end_object()
 }
 
-fn QueryResult.put_tail(x: QueryResult, mut w: std.json.Writer) {
+fn QueryResult.put_tail(x: QueryResult, mut w: JsonWriter) {
     if x.total is .Some(n) { put_field(mut w, "total", n) }
     w.field_bool("hasNext", x.has_next)
     if x.next_cursor is .Some(c) { put_field(mut w, "nextCursor", c) }
 }
 
 impl ToJson for QueryResult {
-    fn write_json(x: QueryResult, mut w: std.json.Writer) {
+    fn write_json(x: QueryResult, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "hits", x.hits)
         x.put_tail(mut w)
@@ -214,7 +214,7 @@ pub fn QueryResult.to_frame(x: QueryResult) -> std.bytes.Bytes {
     }
     w.push_str("],")
     // Never empty: `hasNext` is always there.
-    let tail = std.json.Writer.new()
+    let tail = JsonWriter.new()
     tail.begin_object()
     x.put_tail(mut tail)
     tail.end_object()
@@ -230,7 +230,7 @@ pub fn QueryResult.to_frame(x: QueryResult) -> std.bytes.Bytes {
 }
 
 impl ToJson for AggregateRow {
-    fn write_json(x: AggregateRow, mut w: std.json.Writer) {
+    fn write_json(x: AggregateRow, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "columns", x.columns)
         w.end_object()
@@ -238,7 +238,7 @@ impl ToJson for AggregateRow {
 }
 
 impl ToJson for AggregateResult {
-    fn write_json(x: AggregateResult, mut w: std.json.Writer) {
+    fn write_json(x: AggregateResult, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "groups", x.groups)
         put_field(mut w, "totalGroups", x.total_groups)

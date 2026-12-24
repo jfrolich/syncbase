@@ -92,7 +92,7 @@ pub fn IndexExplain.format_text(x: IndexExplain) -> str {
 }
 
 impl ToJson for IoStats {
-    fn write_json(x: IoStats, mut w: std.json.Writer) {
+    fn write_json(x: IoStats, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "rounds", x.rounds)
         put_field(mut w, "requests", x.requests)
@@ -113,7 +113,7 @@ impl ToJson for IoStats {
 }
 
 impl ToJson for ExecCounts {
-    fn write_json(x: ExecCounts, mut w: std.json.Writer) {
+    fn write_json(x: ExecCounts, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "sureDocs", x.sure_docs)
         put_field(mut w, "maybeDocs", x.maybe_docs)
@@ -127,7 +127,7 @@ impl ToJson for ExecCounts {
 }
 
 impl ToJson for IndexExplain {
-    fn write_json(x: IndexExplain, mut w: std.json.Writer) {
+    fn write_json(x: IndexExplain, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "model", x.model)
         put_field(mut w, "filter", x.filter)
@@ -144,7 +144,7 @@ impl ToJson for IndexExplain {
 
 /// The report with its `text`, as `explainJson` of the hosts answers it: its keys ascend.
 pub fn IndexExplain.to_host_json(x: IndexExplain) -> std.bytes.Bytes {
-    let w = std.json.Writer.new()
+    let w = JsonWriter.new()
     w.begin_object()
     w.key("counts")
     w.begin_object()
