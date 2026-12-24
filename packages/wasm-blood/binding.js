@@ -225,13 +225,18 @@ function assertClass(instance, klass) {
   if (!(instance instanceof klass)) throw new Error(`expected instance of ${klass.name}`);
 }
 
-/** The objects of each engine, by its number. */
+/** The objects of each engine that has any, by its number. */
 const stores = new Map();
+const noObjects = new Map();
+const objectsOf = (store) => stores.get(store) ?? noObjects;
+function putObject(store, key, data) {
+  const objects = stores.get(store);
+  if (objects === undefined) stores.set(store, new Map([[key, data]]));
+  else objects.set(key, data);
+}
 let nextStore = 0;
 function newStore() {
-  nextStore = (nextStore + 1) >>> 0;
-  stores.set(nextStore, new Map());
-  return nextStore;
+  return (nextStore = (nextStore + 1) >>> 0);
 }
 
 /** The commands of all engines. */
@@ -295,14 +300,14 @@ const env = {
     part(ptr, len).set(now.blobs[i >>> 0]);
   },
   js_object(op, store, keyPtr, keyLen, offset, len, dataPtr, dataLen, outPtr, outLen) {
-    const objects = stores.get(store >>> 0);
+    const objects = objectsOf(store >>> 0);
     if (op === 4 && objects.size === 0) {
       now.taken = new Uint8Array(0);
       return 0n;
     }
     const key = text(keyPtr, keyLen);
     if (op === 0) {
-      objects.set(key, part(dataPtr, dataLen).slice());
+      putObject(store >>> 0, key, part(dataPtr, dataLen).slice());
       return 0n;
     }
     if (op === 3) {
@@ -447,7 +452,7 @@ export class WasmEngine extends Handle {
   exportObject(key) {
     packed.start().str(key);
     this.__id();
-    const data = stores.get(this.__held.store).get(key);
+    const data = objectsOf(this.__held.store).get(key);
     if (data === undefined) throw `object not found: ${key}`;
     return data.slice();
   }
@@ -600,7 +605,7 @@ export class WasmEngine extends Handle {
     }
     if (keys.length !== blobs.length) throw "openStored: one blob per key";
     const store = newStore();
-    keys.forEach((key, i) => stores.get(store).set(key, new Uint8Array(blobs[i])));
+    keys.forEach((key, i) => putObject(store, key, new Uint8Array(blobs[i])));
     const engine = Object.create(WasmEngine.prototype);
     packed.start().str(schema_json);
     openEngine(engine, store, manifest_json);
@@ -955,7 +960,7 @@ export function compactSegmentBlobsWithMigrations(schema_json, blobs, tombstone_
 
 function compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, packMigrations) {
   return withStore((store) => {
-    for (let i = 0; i < blobs.length; i++) stores.get(store).set(`in-${i}`, blobs[i]);
+    for (let i = 0; i < blobs.length; i++) putObject(store, `in-${i}`, blobs[i]);
     packed.start().str(schema_json).u32(store).u32(blobs.length).u64(tombstone_watermark).str(out_segment_id).byte(target_level);
     packMigrations();
     return run(11);
