@@ -119,6 +119,7 @@ priv fn push_engine(mut e: SyncbaseEngine, mut ov: OptimisticOverlay, move id: s
 
 pub fn SyncbaseEngine.apply_local(mut e: SyncbaseEngine, move id: str, move op: MutationOp) -> (PendingMutation,Vec<AffectedRow>)
     needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    e.finish_replay()?
     let ov = std.mem.replace(mut e.overlay,OptimisticOverlay.new())
     let pair = push_engine(mut e,mut ov,move id,move op) catch { err => { e.overlay = move ov; fail err } }
     e.overlay = move ov
@@ -127,6 +128,7 @@ pub fn SyncbaseEngine.apply_local(mut e: SyncbaseEngine, move id: str, move op: 
 
 pub fn SyncbaseEngine.apply_local_to_overlay(mut e: SyncbaseEngine, name: str, move id: str, move op: MutationOp) -> (PendingMutation,Vec<AffectedRow>)
     needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    e.finish_replay()?
     let .Some(ov) = e.named.remove(name) else { fail Error.Corrupt }
     let pair = push_engine(mut e,mut ov,move id,move op) catch { err => { e.named.insert(name.clone(),move ov); fail err } }
     e.named.insert(name.clone(),move ov)
@@ -135,6 +137,7 @@ pub fn SyncbaseEngine.apply_local_to_overlay(mut e: SyncbaseEngine, name: str, m
 
 pub fn SyncbaseEngine.promote_overlay(mut e: SyncbaseEngine, name: str) -> (Vec<PendingMutation>,Vec<AffectedRow>)
     needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
+    e.finish_replay()?
     let .Some(ov) = e.named.get_view(name) else { fail Error.Corrupt }
     let next = e.overlay.clone()
     let touched: Vec<RowKey> = []
@@ -152,6 +155,7 @@ pub fn SyncbaseEngine.promote_overlay(mut e: SyncbaseEngine, name: str) -> (Vec<
 
 pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBatch) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
+    e.finish_replay()?
     check_log(e)?
     let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let mem = mem_stack(e.frozen,e.memtable)
@@ -167,6 +171,7 @@ pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBat
 
 pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Option<str>, move op: MutationOp) -> CommittedEvent
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
+    e.finish_replay()?
     check_log(e)?
     if e.head_seq() == std.u64.MAX { fail Error.Corrupt }
     let ev = CommittedEvent.new(e.head_seq()+1,move id,move op)
@@ -176,9 +181,9 @@ pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Optio
     let broken: Option<ObjectError> = .None
     let result = try stage_event(mut staged,ev,e.schema,e.commands,e.manifest.replica,{ key => resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken) })
     e.caches = move cache
-    if result.is_err() { store_failure(broken)?; fail Error.Corrupt }
+    let .Ok(expanded) = move result else { store_failure(broken)?; fail Error.Corrupt }
     let log: Vec<CommittedEvent> = []
-    if !e.unlogged { log.push(ev.clone()) }
+    if !e.unlogged { log.push(expanded_event(ev,move expanded)) }
     save_head(mut e,ev.seq,log)?
     let _ = commit_staged(mut e,move staged)?
     ev
@@ -186,6 +191,7 @@ pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Optio
 
 priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, frame: Option<[u8]>, head: Option<u64>) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    e.finish_replay()?
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
     let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let broken: Option<ObjectError> = .None

@@ -177,7 +177,7 @@ priv fn job_name(r: syncbase.core.JobRequest) -> str {
 }
 
 priv fn start_job(mut s: Engine, mut r: syncbase.core.Input) -> bool
-    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     let kind = arg_text(mut r)?
     let n = arg_opt_f64(mut r)? ?? 0.0
     let keys = arg_opt(mut r)?

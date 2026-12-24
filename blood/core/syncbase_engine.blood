@@ -21,6 +21,8 @@ pub struct SyncbaseEngine {
     priv job: Option<EngineJob> = .None
     priv garbage: Vec<Garbage> = []
     replay_logged: u64 = 0
+    /// Stored writes that are not in the memtable yet (`finish_replay`).
+    priv unreplayed: Option<Unreplayed> = .None
     /// The log holds an event past the head, of a write that failed after (or in) its append.
     priv log_ahead: bool = false
     unlogged: bool = false
@@ -50,7 +52,6 @@ pub fn SyncbaseEngine.set_schema_version(mut e: SyncbaseEngine, version: u32) ne
     e.manifest.schema_version = std.num.max(version,1)
     WalStore.save_manifest(e.manifest)?
 }
-pub fn SyncbaseEngine.register_command(mut e: SyncbaseEngine, name: str, id: u32) { e.commands.register(name,id) }
 pub fn SyncbaseEngine.mark_partial_loaded(mut e: SyncbaseEngine, model: str, index: str, value: str) -> u32 {
     let hash = subscription_hash(model,index,value)
     let _ = e.loaded_partials.insert(hash)

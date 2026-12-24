@@ -33,7 +33,8 @@ pub fn SyncbaseEngine.due_job(e: SyncbaseEngine) -> Option<JobRequest> {
     select_due_job(e.job_kind().is_some(),e.frozen.is_some(),e.followup,e.manifest.index.runs,e.replay_logged,e.memtable.len())
 }
 pub fn SyncbaseEngine.start_job(mut e: SyncbaseEngine, move req: JobRequest) -> bool
-    needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost } fails { Error, StoreError, ObjectError } {
+    e.finish_replay()?
     if e.job_kind().is_some() || (e.frozen.is_some() && req != .Flush) { fail Error.Corrupt }
     if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
     if e.followup is .Some(next) && next == req { e.followup = .None }

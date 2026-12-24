@@ -26,7 +26,7 @@ priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut 
         // With no job left, the files and memory that the last ones freed go.
         let .Some(req) = next_job(e,opts,force) else { force = false; return !e.reclaim_step(4096)? }
         if req == .Flush { force = false }
-        if !e.start_job(move req)? { return false }
+        provide { NoCommands } { if !e.start_job(move req)? { return false } }
     }
     let now = std.sys.Clock.now()
     let end = now+std.num.min((std.u64.MAX-now)/1000,std.num.max(opts.job_step_us,1u64))*1000
