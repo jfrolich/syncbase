@@ -106,6 +106,8 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
   sorted.
 - A damaged block can name a text and an attribute as its two neighbors. `yrs` then deletes that
   text. Blood keeps it, as Yjs does.
+- A block can wait for one of this very client, if an app used a client id twice. Blood adds it with
+  the edit that makes the missing one, Rust with the next update.
 
 **Swift and Kotlin**
 

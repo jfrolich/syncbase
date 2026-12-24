@@ -81,7 +81,11 @@ fn Answer.send(x: Answer, mut out: [u64]) needs { C, std.Unsafe } {
         .Number(n) => { out[1] = n }
         .Text(s) => send_buffer(mut out, [], s)
         .Json(b) => send_buffer(mut out, [], b)
-        .Blob(b) => send_buffer(mut out, sized(false, b.len()), b)
+        .Blob(b) => {
+            let n = b.len().to_u32()
+            let head: [u8; 4] = [(n >> 24).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()]
+            send_buffer(mut out, head, b)
+        }
         .Ready(b) => put_buffer(mut out, b)
         .MaybeText(m) => { if m is .Some(s) { send_buffer(mut out, sized(true, s.len()), s) } else { send_buffer(mut out, [], [0]) } }
         .MaybeJson(m) => { if m is .Some(b) { send_buffer(mut out, sized(true, b.len()), b) } else { send_buffer(mut out, [], [0]) } }

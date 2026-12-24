@@ -1093,10 +1093,11 @@ priv fn Doc.write_common(d: Doc, i: u64, mut w: Out) -> bool {
 
 /// What is after these clocks, which are in the order of `order`.
 priv fn Doc.encode(d: Doc, remote: [u64]) -> Vec<u8> {
-    let w = Out.of(if remote.len() == 0 { d.items.len() * 12 + d.live } else { 64 })
     let n = d.order.len()
     let count: u64 = 0
     for k in 0..n { if remote.len() == 0 || remote[k] < d.end_of(d.order[k] & 0xffff_ffff) { count += 1 } }
+    if count == 0 && !d.deleted { return [0, 0] }
+    let w = Out.of(if remote.len() == 0 { d.items.len() * 12 + d.live } else { 64 })
     put(mut w, count)
     for back in 0..n {
         let k = n - 1 - back
