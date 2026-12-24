@@ -182,6 +182,36 @@ pub struct SubResult {
     pub error: Option<String>,
 }
 
+impl SubResult {
+    /// Whether `other` is the same result. Two `NaN`s count as equal, which
+    /// `==` does not say: a result that holds one would be sent on every
+    /// re-run.
+    fn same_as(&self, other: &Self) -> bool {
+        self == other || {
+            let (a, b) = (self.without_nan(), other.without_nan());
+            !a.1.is_empty() && a == b
+        }
+    }
+
+    /// The result with 0 for each `NaN` of its cursor and columns, and which
+    /// of them those were. A copy only when there is one.
+    fn without_nan(&self) -> (Option<Self>, Vec<usize>) {
+        let is_nan = |v: &Value| matches!(v, Value::F64(f) if f.is_nan());
+        let sort_values = self.next_cursor.iter().flat_map(|c| &c.sort_values);
+        let columns = self.aggregate.iter().flat_map(|a| &a.groups).flat_map(|g| g.columns.values());
+        let at: Vec<usize> =
+            sort_values.chain(columns).enumerate().filter(|(_, v)| is_nan(v)).map(|(i, _)| i).collect();
+        let copy = (!at.is_empty()).then(|| {
+            let mut r = self.clone();
+            let sort_values = r.next_cursor.iter_mut().flat_map(|c| &mut c.sort_values);
+            let columns = r.aggregate.iter_mut().flat_map(|a| &mut a.groups).flat_map(|g| g.columns.values_mut());
+            sort_values.chain(columns).filter(|v| is_nan(v)).for_each(|v| *v = Value::F64(0.0));
+            r
+        });
+        (copy, at)
+    }
+}
+
 /// A write of a tab that will not be applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1890,7 +1920,7 @@ impl LiveTable {
                     }
                 }
             }
-            if sub.last.as_ref() != Some(&result) {
+            if !sub.last.as_ref().is_some_and(|last| last.same_as(&result)) {
                 changed += 1;
                 header.results.push(result.clone());
                 sub.last = Some(result);
