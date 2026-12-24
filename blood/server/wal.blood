@@ -24,6 +24,8 @@ pub linear struct ServerWal {
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
     priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
+    /// The log as `read_first` found it, until something reads or changes it.
+    priv first: Option<Vec<History>> = .None
 }
 
 pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
@@ -71,6 +73,7 @@ priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fa
 
 pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedEvent>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     if events.len() == 0 { return }
+    log.first = .None
     log.record.clear()
     log.record.push_u64_le(0)
     encode_events(mut log.record, events, mut log.pending) catch { _ => fail .Storage }
@@ -133,8 +136,7 @@ priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>
         for entry in move events { if entry.event.seq > after { out.push(move entry) } }
         at += len+8
     }
-    for b in data[at..] {
-        if b == 0 { continue }
+    if !zero_from(data,at) {
         if !last { fail .Storage }
         if cut {
             let fd = std.sys.Fs.open(path,.WriteOnly) catch { _ => fail .Storage }
@@ -142,11 +144,24 @@ priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>
             std.sys.Fs.truncate(fd,at) catch { _ => fail .Storage }
             std.sys.Fs.sync(fd,.Stable) catch { _ => fail .Storage }
         }
-        break
     }
 }
+priv fn zero_from(data: [u8], from: u64) -> bool {
+    let at = from
+    while data.len()-at >= 8 && std.bytes.load_u64_le(data,at) == 0 { at += 8 }
+    while at < data.len() && data[at] == 0 { at += 1 }
+    at == data.len()
+}
 
+/// What an engine that opens replays. The whole log is kept for `read_history`, which follows.
+fn ServerWal.read_first(mut log: ServerWal, after: u64) -> Vec<syncbase.core.CommittedEvent> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let all = log.read_history(0)?
+    let out = [h.event.clone() for h in all if h.event.seq > after]
+    log.first = .Some(move all)
+    out
+}
 pub fn ServerWal.read_history(mut log: ServerWal, after: u64) -> Vec<History> needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if std.mem.replace(mut log.first,.None) is .Some(all) && after == 0 { return all }
     let out: Vec<History> = []
     for i in 0..log.files.len() {
         let last = i+1 == log.files.len()
@@ -176,6 +191,7 @@ fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys
 fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
 
 pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    log.first = .None
     let removed: u64 = 0
     defer {
         let i: u64 = 0

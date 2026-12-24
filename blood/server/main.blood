@@ -97,16 +97,17 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
         let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         let workers: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         let fronts: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        // The reactors first: the port takes connections already, and a first request needs few of the others.
+        for i in 0..rt.calls.fronts.len() { fronts.push_linear(fork { front(rt,servers,i,broken) }) }
+        say("listening http://$host:$bound\n")
+        for i in 0..rt.calls.desks.len() { workers.push_linear(fork { worker(rt,i) }) }
         for i in 0..rt.lanes.len() {
             tasks.push_linear(fork { writer(rt.lanes[i],rt.post,rt.opts) })
             tasks.push_linear(fork { syncer(rt.lanes[i],rt.post,rt.opts) })
             tasks.push_linear(fork { job_thread(rt.lanes[i],rt.opts,rt.stop) })
         }
-        for i in 0..rt.calls.desks.len() { workers.push_linear(fork { worker(rt,i) }) }
         workers.push_linear(fork { stdin_loop(rt) })
         tasks.push_linear(fork { sockets(rt) })
-        for i in 0..rt.calls.fronts.len() { fronts.push_linear(fork { front(rt,servers,i,broken) }) }
-        say("listening http://$host:$bound\n")
         while !broken.load(.Acquire) { match (try std.sys.Signals.wait(watcher,.Some(1000000000))) { .Ok(.None) => {}, _ => break } }
         for h in handles { h.shutdown() }
         for t in move fronts { t.join_ok() }
