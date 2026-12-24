@@ -180,7 +180,10 @@ test "after a sync that failed a workspace answers nothing" {
         let again = space.with { s => s.barrier(file) }
         let replies = Vec.new_linear<Reply>()
         replies.push(.Peer(1,Ask { id: .Some(.Int(1)), binary: false }))
-        let group = Group { space: space.share(), replies, applied, file: .Some(file) }
+        // The answer that was written meanwhile must not go out.
+        let data = answers_of(replies,applied)
+        let group = Group { space: space.share(), replies, applied, file: .Some(file), data: data.clone() }
+        assert data.len() == 1 && !std.text.from_utf8_lossy(data[0]).contains("storage error")
         group.finish(post,opts,good)
         let frames: Vec<str> = []
         for _ in 0..post.notes.len() { match post.notes.try_recv() { .Ok(.Committed(_,data)) => frames.push(std.text.from_utf8_lossy(data)), _ => assert false } }

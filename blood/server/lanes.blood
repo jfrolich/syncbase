@@ -5,7 +5,17 @@ linear enum Reply { Http(http.OffloadJob<http.Outcome>,bool), Peer(u64,Ask) }
 
 linear struct Ticket { space: std.sync.Shared<Space>, commit: Commit, reply: Reply }
 /// A group in the log and the file to sync for it. Without `applied` it failed as a whole.
-linear struct Group { space: std.sync.Shared<Space>, replies: Vec<Reply>, applied: Option<Applied>, file: Option<LogFile> }
+linear struct Group {
+    space: std.sync.Shared<Space>
+    replies: Vec<Reply>
+    applied: Option<Applied>
+    file: Option<LogFile>
+    /// The answers, if they are written before the sync. None is sent before it.
+    data: Vec<Vec<u8>> = []
+}
+priv fn answers_of(replies: Vec<Reply>, applied: Option<Applied>) -> Vec<Vec<u8>> {
+    if applied is .Some(a) { [replies[i].write(a,a.answers[i]) for i in 0..replies.len()] } else { [] }
+}
 
 /// The three threads that a share of the workspaces have in common: one applies commits, one
 /// syncs the log and one runs jobs. Workspaces open at any time, and Blood starts threads only
@@ -79,9 +89,12 @@ priv fn take_group(move first: Ticket, mut queue: Vec<Ticket>, most: u64) -> (st
     } }
 }
 
+priv const CROWD: u64 = 16
 fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
     defer l.syncs.close()
     let queue: Vec<Ticket> = []
+    // Groups to go until commits come one at a time again.
+    let crowd: u64 = 0
     loop {
         if queue.is_empty() { match next(l.writes) { .Some(t) => queue.push(move t), .None => break } }
         let .Some(first) = queue.try_remove(0) else { break }
@@ -90,9 +103,13 @@ fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
         let (applied,file,due) = space.with { s => write_group(s,mut requests,opts) }
         if due { l.nudge(space) }
         let group = Group { space, replies, applied, file }
-        // With nothing else to do, sync here: that saves a switch to the other thread.
-        if group.space.with({ s => s.syncing.load(.Acquire) }) == 0 && (group.file.is_none() || (queue.is_empty() && l.writes.len() == 0)) {
+        // If commits come one at a time, sync here: that saves a switch to the other thread.
+        // Otherwise the next ones are applied meanwhile, and all share the sync that follows.
+        crowd = if group.replies.len() > 1 || !queue.is_empty() || l.writes.len() > 0 { CROWD } else { crowd.saturating_sub(1) }
+        if group.space.with({ s => s.syncing.load(.Acquire) }) == 0 && (group.file.is_none() || crowd == 0) {
+            group.data = answers_of(group.replies,group.applied)
             let good = if group.file is .Some(f) { group.space.with { s => s.barrier(f) } } else { true }
+            if l.writes.len() > 0 { crowd = CROWD }
             group.finish(post,opts,good)
             continue
         }
@@ -130,7 +147,7 @@ fn Space.barrier(s: Space, file: LogFile) -> bool needs { std.sys.Fs } {
 }
 /// Answer a group once it is durable, after clients that catch up can see it.
 fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { std.sys.Fs } {
-    match g { Group { space, replies, applied, .. } => {
+    match g { Group { space, replies, applied, data, .. } => {
         let ok = space.with { s =>
             // After a failed sync the kernel may have dropped the pages: a later sync that
             // succeeds would say nothing about them.
@@ -148,7 +165,7 @@ fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { st
             return
         }
         // Written first, for then the history takes the records.
-        let data: Vec<Vec<u8>> = [replies[i].write(a,a.answers[i]) for i in 0..replies.len()]
+        if data.is_empty() { data = [replies[i].write(a,a.answers[i]) for i in 0..replies.len()] }
         let Applied { records, head, .. } = move a
         if !records.is_empty() { space.with { s => s.publish(post,mut records,head,opts) } }
         let_go(move space)
