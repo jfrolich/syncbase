@@ -197,7 +197,7 @@ fn Space.apply(s: Space, requests: Vec<Commit>, opts: Options) -> Option<(Applie
         due = done.due
         if done.broken {
             // Clients would miss what the log has of this group, and its numbers are taken.
-            if s.log.with({ mut w => w.last_seq() }) != before { s.failed.store(true,.Release) }
+            if s.log.with({ mut w => w.broken || w.last_seq() != before }) { s.failed.store(true,.Release) }
             return .None
         }
         for (i,ev) in done.refused {

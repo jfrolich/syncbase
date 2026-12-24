@@ -158,6 +158,35 @@ test "after a sync that failed a workspace answers nothing" {
         assert !good && again && frames.len() == 1 && frames[0].contains("storage error") && status == 500
     } }
 }
+test "a commit that waits for its sync fails if the writer's sync of that file did" {
+    let opts = Options { auth: .Dev }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let found: u64 = 0
+    for at in 1..60 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        let space = std.sync.Shared.new(Space.open("/d","w",opts)?)
+        let post = Post {}
+        space.with { s => s.log.with { mut w => w.rotate = 1 } }
+        let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let (applied,path,_) = space.with { s => write_group(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+        let next = space.with { s => put(s,"2",opts) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        // The writer still has the first file: it could not sync it.
+        let lost = !next && space.with({ s => s.log.with { mut w => w.current.is_some() && w.files.len() == 1 } })
+        let replies = Vec.new_linear<Reply>()
+        replies.push(.Peer(1,Ask { id: .Some(.Int(1)), binary: false }))
+        let good = barrier(path ?? "")
+        let group = Group { space: space.share(), replies, applied, path }
+        group.finish(post,opts,good)
+        let refused = false
+        for _ in 0..post.notes.len() { match post.notes.try_recv() { .Ok(.Committed(_,data)) => { if std.text.from_utf8_lossy(data).contains("storage error") { refused = true } }, _ => {} } }
+        let_go(move space)
+        provide { std.sys.Net.Live } { post.close() }
+        if lost { found += 1; assert good && refused }
+    } } }
+    assert found > 0
+}
 priv fn text_of(v: Option<syncbase.core.WireValue>) -> str { if v is .Some(x) { to_json(x) } else { "none" } }
 test "a read that must not wait finds rows in memory, and leaves those on the disk to others" {
     let opts = Options { auth: .Dev, wal_fsync: false }
