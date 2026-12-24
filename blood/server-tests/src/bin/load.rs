@@ -190,6 +190,8 @@ async fn admin(port: u16, what: &str) {
 /// Bring a server to the same state as the other: how many rows are still in memory after `fill` is
 /// a matter of time, and reads cost more with them. Then write `tail` rows again, which stay there.
 async fn even(port: u16, tail: u64, stamp: usize) {
+    // Twice: one that finds a flush under way ends with that, and leaves the rows that came since.
+    admin(port, "flush").await;
     admin(port, "flush").await;
     admin(port, "settle").await;
     if tail == 0 { return }
