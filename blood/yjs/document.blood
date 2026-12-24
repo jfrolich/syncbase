@@ -1,733 +1,1195 @@
 namespace syncbase.yjs
 
-// Zero is the null link. Arena slots stay stable across vector reallocations.
-priv struct Item { block: Block, seq: u64, prev: u64, next: u64, saved: bool = false, join: bool = false, child: u64 = 0 }
-@derive(Eq, Ord)
-priv struct BranchKey { parent: Id, name: str, keyed: bool, key: str }
-priv struct Sequence {
-    name: str
-    parent: Id
-    keyed: bool
-    key: str
-    first: u64 = 0
-    sibling: u64 = 0
-    units: u64 = 0
+// All links are slots in `items`, `branches` and `chunks`, of which the first
+// stands for none. The text of all blocks is in `heap`, so that a cut copies
+// none. An item is 64 bytes.
+@derive(Copy)
+pub struct Item {
+    id: Id = Id {}
+    origin: Id = Id {}
+    right: Id = Id {}
+    at: u32 = 0
+    len: u32 = 0
+    size: u32 = 0
+    seq: u32 = 0
+    prev: u32 = 0
+    next: u32 = 0
+    /// The newest sequence in this type.
+    child: u32 = 0
+    chunk: u32 = 0
+    kind: u8 = 0
+    saved: bool = false
+    join: bool = false
+    /// The text has room for 1 << room bytes, or for no more if this is 0.
+    room: u8 = 0
 }
+
+/// The blocks of a type, or the values of one key in it.
+priv struct Sequence {
+    name: str = ""
+    key: str = ""
+    keyed: bool = false
+    /// The type, or 0 for a root.
+    owner: u32 = 0
+    /// The sequence of the same owner made before this one, and how many there are.
+    sibling: u32 = 0
+    nth: u32 = 0
+    first: u32 = 0
+    last: u32 = 0
+    /// How many items it has.
+    count: u64 = 0
+    units: u64 = 0
+    /// How long its text is in bytes.
+    bytes: u64 = 0
+    /// The first of its chunks, if it is long and somebody looked for a place in it.
+    chunks: u32 = 0
+}
+
+/// Items of a sequence that follow each other, to find a place without a walk over all of them.
+@derive(Copy)
+priv struct Chunk { units: u64 = 0, marks: u64 = 0, count: u64 = 0, first: u32 = 0, prev: u32 = 0, next: u32 = 0 }
 
 // Pack the wire clock and arena slot in one word so binary search touches
 // just the index rather than chasing cache-cold pointers into the arena.
 priv struct Client { id: u64, slots: Vec<u64> = [] }
-priv struct Saved { slot: u64, block: Block }
+@derive(Copy)
+priv struct Saved { slot: u32, item: Item }
+@derive(Eq, Ord)
+priv struct BranchKey { owner: u64, name: str, keyed: bool, key: str }
 @derive(Copy, Eq, Ord)
-priv struct WaitKey { missing: Id, id: Id = Id { client: 0 } }
-priv struct Queued { key: WaitKey, before: Option<Block> }
+priv struct WaitKey { missing: Id, id: Id = Id { raw: 0 } }
+priv struct Queued { key: WaitKey, before: Option<Vec<u8>> }
+@derive(Copy)
+priv struct Range { at: u64, len: u64 }
 
-pub struct YrsDocument {
+/// A document. `YrsDocument` has one.
+pub struct Doc {
     priv client: u64
     priv items: Vec<Item> = []
-    // The first one is no sequence: it stands for the place of collected blocks, which have none.
+    priv heap: Vec<u8> = []
+    /// Bytes of the heap that are in use.
+    priv live: u64 = 0
     priv branches: Vec<Sequence> = []
-    priv made: Vec<u64> = []
-    priv unused: Vec<u64> = []
-    priv names: std.BTreeMap<BranchKey, u64> = std.BTreeMap.new<BranchKey, u64>()
+    priv chunks: Vec<Chunk> = []
+    priv made: Vec<u32> = []
+    priv unused: Vec<u32> = []
+    priv unused_chunks: Vec<u32> = []
+    /// Sequences of owners that have many.
+    priv names: std.BTreeMap<BranchKey, u32> = std.BTreeMap.new<BranchKey, u32>()
     priv clients: Vec<Client> = []
-    priv by_id: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
-    priv pending: Update = Update {}
-    priv waiting: std.BTreeMap<WaitKey, Block> = std.BTreeMap.new<WaitKey, Block>()
+    /// Client ids from low to high, with the place in `clients` in the lower half.
+    priv order: Vec<u64> = []
+    /// Blocks that wait for others, as in the update.
+    priv waiting: std.BTreeMap<WaitKey, Vec<u8>> = std.BTreeMap.new<WaitKey, Vec<u8>>()
+    /// Deletions of what is not here yet.
+    priv early: Vec<Deletion> = []
+    priv ready: Vec<(Id, Vec<u8>)> = []
     priv queued: Vec<Queued> = []
     priv woken: Vec<WaitKey> = []
     priv base: u64 = 0
     priv undo: Vec<Saved> = []
-    priv dirty: Vec<u64> = []
+    priv dirty: Vec<u32> = []
     priv deleted: bool = false
-    priv joins: Vec<u64> = []
+    priv joins: Vec<u32> = []
 }
 
-priv fn YrsDocument.save(mut d: YrsDocument, i: u64) {
-    if i < d.base && !d.items[i].saved {
-        d.undo.push(Saved { slot: i, block: d.items[i].block.clone() })
-        d.items[i].saved = true
+// From this number of changes to one client on, one pass over all its blocks
+// is cheaper than to move the slots after each change.
+priv const BULK: u64 = 16
+// A type with this many sequences has them in `names`.
+priv const MANY: u32 = 16
+// Items in a chunk when it is made. It is cut when it has twice as many.
+priv const CHUNK: u64 = 64
+
+pub fn Doc.new(client: u32) -> Doc {
+    let d = Doc { client: client.to_u64() }
+    d.items.push(Item {})
+    d.branches.push(Sequence {})
+    d.chunks.push(Chunk {})
+    d
+}
+
+pub fn Doc.client_id(d: Doc) -> u64 { d.client }
+
+@inline(always)
+pub fn Item.end(i: Item) -> u64 { i.id.clock() + i.size.to_u64() }
+@inline(always)
+pub fn Item.last(i: Item) -> Id { Id { raw: i.id.raw + i.size.to_u64() - 1 } }
+
+/// How many bytes of the heap an item keeps.
+priv fn Item.keeps(i: Item) -> u64 { if i.room == 0 { i.len.to_u64() } else { 1u64 << i.room.to_u64() } }
+
+/// The text of an item, or the rest of its content.
+@inline(always)
+pub fn Doc.content(d: Doc, i: Item) -> [u8] { d.heap[i.at.to_u64()..i.at.to_u64() + i.len.to_u64()] }
+
+pub fn Doc.save(mut d: Doc, i: u32) {
+    if i.to_u64() < d.base && !d.items[i.to_u64()].saved {
+        d.undo.push(Saved { slot: i, item: d.items[i.to_u64()] })
+        d.items[i.to_u64()].saved = true
     }
 }
 
-pub fn YrsDocument.new(client: u32) -> YrsDocument {
-    let d = YrsDocument { client: client.to_u64() }
-    d.items.push(Item { block: Block { id: Id {}, kind: 0 }, seq: 0, prev: 0, next: 0 })
-    d.branches.push(Sequence { name: "", parent: Id {}, keyed: false, key: "" })
-    d
+/// The place of a client in `clients`, or their number.
+priv fn Doc.client_slot(d: Doc, client: u64) -> u64 {
+    let n = d.clients.len()
+    if n != 0 && d.clients[0].id == client { return 0 }
+    if n <= 4 {
+        for i in 1..n { if d.clients[i].id == client { return i } }
+        return n
+    }
+    let at = d.client_rank(client)
+    if at < n && (d.order[at] >> 32) == client { d.order[at] & 0xffff_ffff } else { n }
 }
 
-pub fn YrsDocument.client_id(d: YrsDocument) -> u64 { d.client }
-
-pub fn YrsDocument.from_update(client: u32, data: [u8]) -> YrsDocument fails { Error } {
-    let d = YrsDocument.new(client)
-    d.apply_update(data)?
-    d
-}
-
-priv fn YrsDocument.client_slot(d: YrsDocument, client: u64) -> u64 {
-    if d.clients.len() != 0 && d.clients[0].id == client { return 0 }
-    d.by_id.get_cloned(client) ?? d.clients.len()
-}
-
-pub fn YrsDocument.clock(d: YrsDocument, client: u64) -> u64 {
-    let v = d.client_slot(client)
-    if v == d.clients.len() { return 0 }
-    let slots = d.clients[v].slots
-    d.items[slots[slots.len() - 1] & 0xffff_ffff].block.end()
-}
-
-// Upper bound: the preceding slot contains the queried clock. Client clocks
-// are contiguous, including tombstones and garbage-collected ranges.
-priv fn YrsDocument.upper(d: YrsDocument, v: u64, clock: u64) -> u64 {
-    let slots = d.clients[v].slots
+/// How many clients have a lower id.
+priv fn Doc.client_rank(d: Doc, client: u64) -> u64 {
     let lo: u64 = 0
-    let hi = slots.len()
-    if hi == 0 || (slots[hi - 1] >> 32) <= clock { return hi }
+    let hi = d.order.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if (slots[mid] >> 32) <= clock { lo = mid + 1 } else { hi = mid }
+        if (d.order[mid] >> 32) < client { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
-pub fn YrsDocument.lookup(d: YrsDocument, id: Id) -> u64 {
-    if !id.present() { return 0 }
-    let v = d.client_slot(id.client)
+priv fn Doc.end_of(d: Doc, v: u64) -> u64 {
     if v == d.clients.len() { return 0 }
-    let n = d.upper(v, id.clock)
-    if n == 0 { return 0 }
-    let i = d.clients[v].slots[n - 1] & 0xffff_ffff
-    if id.clock < d.items[i].block.end() { i } else { 0 }
+    let slots = d.clients[v].slots
+    d.items[slots[slots.len() - 1] & 0xffff_ffff].end()
 }
 
-// Put a block after `prev` in its sequence. The caller adds it to its client.
-priv fn YrsDocument.place(mut d: YrsDocument, seq: u64, prev: u64, move b: Block) -> u64 fails { Error } {
-    let i = d.items.len()
-    if i > 0xffff_ffff { fail .Limit }
-    if b.kind <= 1 { d.deleted = true }
-    if seq == 0 { d.items.push(Item { block: move b, seq, prev: 0, next: 0 }); return i }
-    let next = if prev == 0 { d.branches[seq].first } else { d.items[prev].next }
-    d.items.push(Item { block: move b, seq, prev, next })
-    if prev == 0 { d.branches[seq].first = i } else { d.items[prev].next = i }
-    if next != 0 { d.items[next].prev = i }
-    if d.branches[seq].keyed || d.branches[seq].parent.present() { d.dirty.push(i) }
+pub fn Doc.clock(d: Doc, client: u64) -> u64 { d.end_of(d.client_slot(client)) }
+
+// Upper bound: the preceding slot contains the queried clock. Client clocks
+// are contiguous, including tombstones and garbage-collected ranges.
+priv fn upper(slots: Vec<u64>, clock: u64) -> u64 {
+    let hi = slots.len()
+    if hi == 0 || (slots[hi - 1] >> 32) <= clock { return hi }
+    let limit = (clock + 1) << 32
+    let lo: u64 = 0
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if slots[mid] < limit { lo = mid } else { hi = mid }
+    }
+    if slots[lo] < limit { lo + 1 } else { lo }
+}
+
+pub fn Doc.lookup(d: Doc, id: Id) -> u32 {
+    if !id.present() { return 0 }
+    let v = d.client_slot(id.client())
+    if v == d.clients.len() { return 0 }
+    let slots = d.clients[v].slots
+    let n = upper(slots, id.clock())
+    if n == 0 { return 0 }
+    let i = slots[n - 1] & 0xffff_ffff
+    if id.clock() < d.items[i].end() { i.to_u32() } else { 0 }
+}
+
+// Put an item after `prev` in its sequence. The caller adds it to its client.
+pub fn Doc.place(mut d: Doc, prev: u32, item: Item) -> u32 fails { Error } {
+    let i = d.items.len().to_u32()
+    if d.items.len() >= 0xffff_ffff { fail .Limit }
+    let it = item
+    d.live += it.len.to_u64()
+    if it.kind <= 1 { d.deleted = true }
+    let q = it.seq.to_u64()
+    if q == 0 { d.items.push(it); return i }
+    let next = if prev == 0 { d.branches[q].first } else { d.items[prev.to_u64()].next }
+    it.prev = prev
+    it.next = next
+    d.items.push(it)
+    if prev == 0 { d.branches[q].first = i } else { d.items[prev.to_u64()].next = i }
+    if next == 0 { d.branches[q].last = i } else { d.items[next.to_u64()].prev = i }
+    d.branches[q].count += 1
+    let owner = d.branches[q].owner
+    if d.branches[q].keyed || (owner != 0 && d.items[owner.to_u64()].kind <= 1) { d.dirty.push(i) }
     i
 }
 
-priv fn YrsDocument.link(mut d: YrsDocument, seq: u64, prev: u64, move b: Block) -> u64 fails { Error } {
-    let id = b.id
-    let i = d.place(seq, prev, move b)?
-    let v = d.client_slot(id.client)
+/// Tell the client of an item where it is.
+pub fn Doc.index(mut d: Doc, i: u32) fails { Error } {
+    let id = d.items[i.to_u64()].id
+    let v = d.client_slot(id.client())
     if v == d.clients.len() {
-        d.by_id.insert(id.client, v)
-        d.clients.push(Client { id: id.client })
+        d.order.insert_copy(d.client_rank(id.client()), (id.client() << 32) | v) catch { NotFound { .. } => fail .Invalid }
+        d.clients.push(Client { id: id.client() })
     }
-    let at = d.upper(v, id.clock)
-    let entry = (id.clock << 32) | i
+    let entry = (id.clock() << 32) | i.to_u64()
+    let at = upper(d.clients[v].slots, id.clock())
     if at == d.clients[v].slots.len() { d.clients[v].slots.push(entry) }
     else { d.clients[v].slots.insert_copy(at, entry) catch { NotFound { .. } => fail .Invalid } }
-    i
 }
 
-// Both halves get memory of their own size: one that kept the capacity of the
-// whole would make many small edits of a long text hold that text many times.
-priv fn YrsDocument.split(mut d: YrsDocument, i: u64, offset: u64) -> u64 fails { Error } {
-    let size = d.items[i].block.size
+/// Part of the content of an item. A cut inside a character leaves half of it on both sides,
+/// for which new text is made.
+priv fn Doc.part(mut d: Doc, i: Item, from: Cut, to: Cut) -> Range fails { Error } {
+    let at = i.at.to_u64() + from.at
+    let len = to.at - from.at
+    if !from.torn && !to.torn { return Range { at, len } }
+    if to.torn { len -= 4 }
+    let start = d.heap.len()
+    if start + len + 6 > 0xffff_ffff { fail .Limit }
+    if from.torn { d.heap.push_str(HALF) }
+    let end = d.heap.len()
+    d.heap.resize_u8(end + len, 0)
+    d.heap.copy_within(end, at, len)
+    if to.torn { d.heap.push_str(HALF) }
+    Range { at: start, len: d.heap.len() - start }
+}
+
+priv fn Doc.cut(d: Doc, i: Item, n: u64) -> Cut { cut(i.kind, d.content(i), i.size.to_u64(), n) }
+
+/// An item for the units `from` to `to` of another one.
+priv fn piece(i: Item, from: u64, to: u64, text: Range) -> Item {
+    let id = Id { raw: i.id.raw + from }
+    let origin = if i.kind == 0 { Id {} } else { Id { raw: id.raw - 1 } }
+    Item { id, origin, right: i.right, at: text.at.to_u32(), len: text.len.to_u32(), size: (to - from).to_u32(), seq: i.seq, kind: i.kind }
+}
+
+pub fn Doc.split(mut d: Doc, i: u32, offset: u64) -> u32 fails { Error } {
     if offset == 0 { return i }
-    if offset == size { return d.items[i].next }
+    let it = d.items[i.to_u64()]
+    let size = it.size.to_u64()
+    if offset == size { return it.next }
     if offset > size { fail .Invalid }
-    let c = d.items[i].block.cut(Cut {}, offset)
-    let part = d.items[i].block.part(c, d.items[i].block.whole())
-    let seq = d.items[i].seq
-    let j = d.link(seq, i, move part)?
-    d.shorten(i, c)
+    let c = d.cut(it, offset)
+    let text = d.part(it, c, Cut { at: it.len.to_u64() })?
+    let j = d.place(i, piece(it, offset, size, text))?
+    d.index(j)?
+    d.shorten(i, c, offset)?
     j
 }
 
-priv fn YrsDocument.shorten(mut d: YrsDocument, i: u64, c: Cut) {
-    let head = d.items[i].block.content(Cut {}, c)
+priv fn Doc.shorten(mut d: Doc, i: u32, c: Cut, size: u64) fails { Error } {
+    let k = i.to_u64()
+    let head = d.part(d.items[k], Cut {}, c)?
     d.save(i)
-    d.items[i].block.data = move head
-    d.items[i].block.size = c.clocks
+    d.live += head.len
+    d.live -= d.items[k].keeps()
+    d.items[k].at = head.at.to_u32()
+    d.items[k].len = head.len.to_u32()
+    d.items[k].room = 0
+    d.items[k].size = size.to_u32()
 }
 
 // Split the blocks of a client at many sorted clocks in one pass. One split at
-// a time copies the rest of the text, and moves the rest of the slots, each time.
-priv fn YrsDocument.split_all(mut d: YrsDocument, v: u64, clocks: [u64]) fails { Error } {
-    if d.items.len() + clocks.len() > 0xffff_ffff { fail .Limit }
-    let slots = Vec.with_capacity<u64>(d.clients[v].slots.len() + clocks.len())
-    let k: u64 = 0
-    for n in 0..d.clients[v].slots.len() {
-        let entry = d.clients[v].slots[n]
-        slots.push(entry)
-        let i = entry & 0xffff_ffff
-        let start = entry >> 32
-        let end = d.items[i].block.end()
-        while k < clocks.len() && clocks[k] <= start { k += 1 }
-        if d.items[i].block.kind <= 1 || k == clocks.len() || clocks[k] >= end { continue }
-        let first = d.items[i].block.cut(Cut {}, clocks[k] - start)
-        let from = first
-        let prev = i
-        if d.items[i].next != 0 { d.join(d.items[i].next) }
-        while from.clocks < end - start {
-            k += 1
-            let to = if k < clocks.len() && clocks[k] < end { d.items[i].block.cut(from, clocks[k] - start) } else { d.items[i].block.whole() }
-            if to.clocks == from.clocks { continue }
-            let part = d.items[i].block.part(from, to)
-            prev = d.place(d.items[i].seq, prev, move part)?
-            slots.push((start + from.clocks) << 32 | prev)
-            from = to
-        }
-        d.shorten(i, first)
-    }
+// a time moves the rest of the slots each time.
+priv fn Doc.split_all(mut d: Doc, v: u64, clocks: [u64]) fails { Error } {
+    let old = std.mem.take(mut d.clients[v].slots)
+    let slots = Vec.with_capacity<u64>(old.len() + clocks.len())
+    let result = try d.split_slots(old, clocks, mut slots)
+    if result is .Err(e) { d.clients[v].slots = move old; fail e }
     d.clients[v].slots = move slots
 }
 
+priv fn Doc.split_slots(mut d: Doc, old: [u64], clocks: [u64], mut slots: Vec<u64>) fails { Error } {
+    let k: u64 = 0
+    for entry in old {
+        slots.push(entry)
+        let i = (entry & 0xffff_ffff).to_u32()
+        let start = entry >> 32
+        let it = d.items[i.to_u64()]
+        let end = it.end()
+        while k < clocks.len() && clocks[k] <= start { k += 1 }
+        if it.kind <= 1 || k == clocks.len() || clocks[k] >= end { continue }
+        let whole = Cut { at: it.len.to_u64() }
+        // `from` is a cut in what is left of the item, which starts at unit `n`.
+        let n = clocks[k] - start
+        let from = d.cut(it, n)
+        let first = from
+        let size = n
+        let prev = i
+        if it.next != 0 { d.join(it.next) }
+        while n < end - start {
+            k += 1
+            while k < clocks.len() && clocks[k] - start <= n { k += 1 }
+            let m = if k < clocks.len() && clocks[k] < end { clocks[k] - start } else { end - start }
+            let to = if m == end - start { whole } else { d.cut_on(it, from, n, m) }
+            let text = d.part(it, from, to)?
+            prev = d.place(prev, piece(it, n, m, text))?
+            slots.push((start + n) << 32 | prev.to_u64())
+            from = to
+            n = m
+        }
+        d.shorten(i, first, size)?
+    }
+}
+
+/// The cut at unit `m`, going on from the one at `n`.
+priv fn Doc.cut_on(d: Doc, i: Item, from: Cut, n: u64, m: u64) -> Cut {
+    let half: u64 = if from.torn { 1 } else { 0 }
+    if m <= n + half { return Cut { at: from.at } }
+    let rest = d.content(i)[from.at..]
+    let left = i.size.to_u64() - n - half
+    let c = cut(i.kind, rest, if i.size.to_u64() == i.len.to_u64() { rest.len() } else { left }, m - n - half)
+    Cut { at: from.at + c.at, torn: c.torn }
+}
+
 // Ask the commit to join this text to the text before it, if the two still touch.
-priv fn YrsDocument.join(mut d: YrsDocument, i: u64) {
-    d.items[i].join = true
+pub fn Doc.join(mut d: Doc, i: u32) {
+    d.items[i.to_u64()].join = true
     d.joins.push(i)
 }
 
-priv fn YrsDocument.sequence(mut d: YrsDocument, b: Block) -> u64 fails { Error } {
-    let key = BranchKey { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone() }
-    if d.names.get_cloned(key) is .Some(i) { return i }
-    let seq = d.branches.len()
-    if d.unused.len() != 0 { seq = d.unused[d.unused.len() - 1] }
-    let sibling: u64 = 0
-    if b.parent.present() {
-        let owner = d.lookup(b.parent)
-        if owner == 0 { fail .Invalid }
-        sibling = d.items[owner].child
-        d.items[owner].child = seq + 1
+/// The sequence of a type, or 0 if nothing was ever in it.
+pub fn Doc.find(d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u32 {
+    let s = d.items[owner.to_u64()].child
+    let n: u32 = 0
+    while s != 0 {
+        if n == MANY {
+            let k = BranchKey { owner: d.items[owner.to_u64()].id.raw, name: std.text.from_utf8_lossy(name), keyed, key: std.text.from_utf8_lossy(key) }
+            return d.names.get_cloned(k) ?? 0
+        }
+        let q = d.branches[s.to_u64()]
+        if q.keyed == keyed && std.bytes.eq(q.key, key) && std.bytes.eq(q.name, name) { return s }
+        s = q.sibling
+        n += 1
     }
-    d.names.insert(move key, seq)
-    let made = Sequence { name: b.root.clone(), parent: b.parent, keyed: b.keyed, key: b.key.clone(), sibling }
-    if seq == d.branches.len() { d.branches.push(move made) }
-    else { d.branches[seq] = move made; d.unused.truncate(d.unused.len() - 1) }
-    d.made.push(seq)
-    seq
+    0
+}
+
+priv fn Doc.branch_key(d: Doc, s: u32) -> BranchKey {
+    let q = d.branches[s.to_u64()]
+    BranchKey { owner: d.items[q.owner.to_u64()].id.raw, name: q.name.clone(), keyed: q.keyed, key: q.key.clone() }
+}
+
+/// The sequence of a type, made if there is none.
+pub fn Doc.open(mut d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u32 fails { Error } {
+    let found = d.find(owner, name, keyed, key)
+    if found != 0 { return found }
+    let sibling = d.items[owner.to_u64()].child
+    let nth = if sibling == 0 { 1 } else { d.branches[sibling.to_u64()].nth + 1 }
+    let made = Sequence { name: text(name)?, key: text(key)?, keyed, owner, sibling, nth }
+    let s = d.branches.len().to_u32()
+    if d.unused.len() != 0 {
+        s = d.unused[d.unused.len() - 1]
+        d.unused.truncate(d.unused.len() - 1)
+        d.branches[s.to_u64()] = move made
+    } else { d.branches.push(move made) }
+    d.items[owner.to_u64()].child = s
+    d.made.push(s)
+    if nth >= MANY { d.names.insert(d.branch_key(s), s) }
+    // The first ones go in with the one that makes them many.
+    let k = if nth == MANY { sibling } else { 0 }
+    while k != 0 { d.names.insert(d.branch_key(k), k); k = d.branches[k.to_u64()].sibling }
+    s
+}
+
+/// Take a sequence, the newest of its owner, out of the names.
+priv fn Doc.unname(mut d: Doc, s: u32) {
+    let k = s
+    while k != 0 && d.branches[s.to_u64()].nth >= MANY {
+        let _ = d.names.remove(d.branch_key(k))
+        k = if d.branches[s.to_u64()].nth == MANY { d.branches[k.to_u64()].sibling } else { 0 }
+    }
+}
+
+priv fn Doc.discard(mut d: Doc, s: u32) {
+    d.drop_chunks(s)
+    d.branches[s.to_u64()] = Sequence {}
+    d.unused.push(s)
+}
+
+// The order in which YATA met the items after an origin.
+priv struct Seen { few: Vec<u32> = [], many: std.BTreeMap<u32, u64> = std.BTreeMap.new<u32, u64>(), count: u64 = 0 }
+
+priv fn Seen.add(mut s: Seen, i: u32) {
+    if s.count < 16 { s.few.push(i) } else {
+        if s.count == 16 { for k in 0..16 { s.many.insert(s.few[k], k) } }
+        s.many.insert(i, s.count)
+    }
+    s.count += 1
+}
+
+priv fn Seen.ordinal(s: Seen, i: u32) -> Option<u64> {
+    if s.count > 16 { return s.many.get_cloned(i) }
+    for k in 0..s.few.len() { if s.few[k] == i { return .Some(k) } }
+    .None
 }
 
 // YATA: order equal origins by client. An intervening descendant follows its
 // origin only when that origin is before the current conflict interval.
-priv fn YrsDocument.integrate(mut d: YrsDocument, move b: Block) fails { Error } {
-    let left = d.lookup(b.origin)
-    if left != 0 && d.items[left].block.kind != 0 {
-        let n = b.origin.clock + 1 - d.items[left].block.id.clock
-        let _ = d.split(left, n)?
+priv fn Doc.neighbor(d: Doc, b: Id, origin: Id, right: Id, from: u32, start: u32, stop: u32) -> u32 {
+    let left = from
+    let cur = start
+    let seen = Seen {}
+    let accepted: u64 = 0
+    while cur != 0 && cur != stop {
+        seen.add(cur)
+        let other = d.items[cur.to_u64()]
+        if other.origin == origin {
+            if other.id.client() < b.client() { left = cur; accepted = seen.count }
+            else if other.right == right { break }
+        } else {
+            let .Some(p) = seen.ordinal(d.lookup(other.origin)) else { break }
+            if p < accepted { left = cur; accepted = seen.count }
+        }
+        cur = other.next
+    }
+    left
+}
+
+/// Add a block, without the first `skip` units.
+priv fn Doc.integrate(mut d: Doc, b: Block, skip: u64) fails { Error } {
+    let id = Id { raw: b.id.raw + skip }
+    let origin = if skip == 0 { b.origin } else { Id { raw: id.raw - 1 } }
+    let left = d.lookup(origin)
+    if left != 0 && d.items[left.to_u64()].kind != 0 {
+        let _ = d.split(left, origin.raw + 1 - d.items[left.to_u64()].id.raw)?
     }
     let right = d.lookup(b.right)
-    if right != 0 && d.items[right].block.kind != 0 {
-        let n = b.right.clock - d.items[right].block.id.clock
-        right = d.split(right, n)?
+    if right != 0 && d.items[right.to_u64()].kind != 0 {
+        right = d.split(right, b.right.raw - d.items[right.to_u64()].id.raw)?
     }
+    let size = b.size - skip
     let owner = d.lookup(b.parent)
     // A block beside collected blocks, or in something that is not a type (any
     // more), has no place. As in Yjs, only its clocks are kept.
-    if b.kind == 0 || (left != 0 && d.items[left].block.kind == 0) || (right != 0 && d.items[right].block.kind == 0) ||
-        (owner != 0 && d.items[owner].block.kind != 7) {
-        let _ = d.link(0, 0, Block { id: b.id, size: b.size, kind: 0 })?
+    if owner == 0 && b.parent.present() { fail .Invalid }
+    if b.kind == 0 || (left != 0 && d.items[left.to_u64()].kind == 0) || (right != 0 && d.items[right.to_u64()].kind == 0) ||
+        (owner != 0 && d.items[owner.to_u64()].kind != 7) {
+        d.index(d.place(0, Item { id, size: size.to_u32() })?)?
         return
     }
     // Damaged input can name neighbors in the wrong order or in two sequences.
-    // The scan below then goes to the end, as in Yjs.
-    let seq = if left != 0 { d.items[left].seq } else if right != 0 { d.items[right].seq } else { d.sequence(b)? }
-    let cur = if left == 0 { d.branches[seq].first } else { d.items[left].next }
-    let seen = std.BTreeMap.new<u64, u64>()
-    let accepted: u64 = 0
-    while cur != 0 && cur != right {
-        let ordinal = seen.len()
-        seen.insert(cur, ordinal)
-        let other = d.items[cur].block
-        if other.origin == b.origin {
-            if other.id.client < b.id.client { left = cur; accepted = seen.len() }
-            else if other.right == b.right { break }
-        } else {
-            let origin = d.lookup(other.origin)
-            let .Some(p) = seen.get_cloned(origin) else { break }
-            if p < accepted { left = cur; accepted = seen.len() }
-        }
-        cur = d.items[cur].next
-    }
+    // The scan then goes to the end, as in Yjs.
+    let seq = if left != 0 { d.items[left.to_u64()].seq } else if right != 0 { d.items[right.to_u64()].seq } else { d.open(owner, b.root, b.keyed, if b.keyed { b.key } else { b.key[0..0] })? }
+    let next = if left == 0 { d.branches[seq.to_u64()].first } else { d.items[left.to_u64()].next }
+    if next != 0 && next != right { left = d.neighbor(id, origin, b.right, left, next, right) }
     // Wait until all origins are linked. The next block may insert
     // between these two, especially when loading a split checkpoint.
-    let joins = left != 0 && b.kind == 4 && d.items[left].block.kind == 4 && d.items[left].block.end() == b.id.clock
-    let i = d.link(seq, left, move b)?
+    let joins = left != 0 && b.kind == 4 && d.items[left.to_u64()].kind == 4 && d.items[left.to_u64()].id.raw + d.items[left.to_u64()].size.to_u64() == id.raw
+    let at = d.heap.len()
+    if at + b.data.len() > 0xffff_ffff { fail .Limit }
+    d.heap.push_bytes(b.data)
+    let item = Item { id: b.id, origin, right: b.right, at: at.to_u32(), len: b.data.len().to_u32(), size: b.size.to_u32(), seq, kind: b.kind }
+    if skip != 0 {
+        let rest = d.part(item, d.cut(item, skip), Cut { at: b.data.len() })?
+        item = piece(item, skip, b.size, rest)
+    }
+    let i = d.place(left, item)?
+    d.index(i)?
     if joins { d.join(i) }
 }
 
-priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion) fails { Error } {
+priv fn Doc.erase(mut d: Doc, range: Deletion) fails { Error } {
     let id = range.id
-    while id.clock < range.end {
+    let end = Id.of(id.client(), range.end)
+    while id < end {
         let i = d.lookup(id)
         if i == 0 { break }
-        if d.items[i].block.kind <= 1 { id.clock = d.items[i].block.end(); continue }
-        i = d.split(i, id.clock - d.items[i].block.id.clock)?
-        let n = std.num.min(range.end - id.clock, d.items[i].block.size)
-        if n < d.items[i].block.size {
+        let it = d.items[i.to_u64()]
+        if it.kind <= 1 { id = Id { raw: it.id.raw + it.size.to_u64() }; continue }
+        i = d.split(i, id.raw - it.id.raw)?
+        let n = std.num.min(end.raw - id.raw, d.items[i.to_u64()].size.to_u64())
+        if n < d.items[i.to_u64()].size.to_u64() {
             // As in yrs, the rest may join the next live block at the commit.
             let suffix = d.split(i, n)?
-            if d.items[suffix].next != 0 { d.join(d.items[suffix].next) }
+            let next = d.items[suffix.to_u64()].next
+            if next != 0 { d.join(next) }
         }
         d.deleted = true
         d.save(i)
-        if d.items[i].child != 0 { d.dirty.push(i) }
-        d.items[i].block.kind = 1
-        d.items[i].block.data = []
-        id.clock += n
+        if d.items[i.to_u64()].child != 0 { d.dirty.push(i) }
+        d.empty(i, 1)
+        id = Id { raw: id.raw + n }
     }
 }
 
-priv fn YrsDocument.ready(d: YrsDocument, id: Id) -> bool {
-    !id.present() || d.clock(id.client) > id.clock
+/// Drop the content of an item.
+priv fn Doc.empty(mut d: Doc, i: u32, kind: u8) {
+    let k = i.to_u64()
+    d.live -= d.items[k].keeps()
+    d.items[k].len = 0
+    d.items[k].room = 0
+    d.items[k].kind = kind
+}
+
+/// A block that was read before.
+priv fn again(data: [u8], id: Id) -> Block from { data } fails { Error } {
+    let pos: u64 = 0
+    read_block(data, mut pos, true, id)?
+}
+
+@inline(always)
+priv fn Doc.has(d: Doc, own: u64, id: Id) -> bool {
+    !id.present() || id.client() == own || d.clock(id.client()) > id.clock()
+}
+
+/// The first thing that a block needs and that is not here. What it needs of its
+/// own client is before it, so `clock` covers that.
+@inline(always)
+priv fn Doc.missing(d: Doc, b: Block, clock: u64) -> Id {
+    let client = b.id.client()
+    if b.id.clock() > clock { Id { raw: b.id.raw - 1 } }
+    else if !d.has(client, b.origin) { b.origin }
+    else if !d.has(client, b.right) { b.right }
+    else if !d.has(client, b.parent) { b.parent }
+    else { Id {} }
+}
+
+/// Add a block, or return what it needs first.
+priv fn Doc.accept(mut d: Doc, b: Block) -> Id fails { Error } {
+    let client = b.id.client()
+    let clock = d.clock(client)
+    if b.end() <= clock { return Id {} }
+    let missing = d.missing(b, clock)
+    if missing.present() { return missing }
+    d.integrate(b, clock - b.id.clock())?
+    if d.waiting.len() != 0 { d.wake(client, clock, b.end()) }
+    missing
 }
 
 // Wait on one missing clock at a time. Advancing a client wakes exactly the
 // blocks whose missing clock it covered. A reversed dependency chain no
 // longer requires a complete rescan per item. Keep woken entries until commit
 // so rollback only has to remove newly queued entries.
-priv fn YrsDocument.receive(mut d: YrsDocument, move b: Block) fails { Error } {
-    let client = b.id.client
-    let clock = d.clock(client)
-    let end = b.end()
-    if end <= clock { return }
-    let missing = if b.id.clock > clock { Id { client, clock: b.id.clock - 1 } }
-        else if !d.ready(b.origin) { b.origin }
-        else if !d.ready(b.right) { b.right }
-        else if !d.ready(b.parent) { b.parent }
-        else { Id {} }
-    if missing.present() {
-        // Of the versions of a block that is growing, only keep the longest.
-        let key = WaitKey { missing, id: b.id }
-        let before = d.waiting.get_cloned(key)
-        if before is .Some(old) && old.end() >= end { return }
-        d.queued.push(Queued { key, before: move before })
-        d.waiting.insert(key, move b)
-        return
-    }
-    if clock == b.id.clock { d.integrate(move b)? }
-    else { d.integrate(b.suffix(clock - b.id.clock))? }
-    if d.waiting.len() != 0 {
-        let lo = WaitKey { missing: Id { client, clock } }
-        let hi = WaitKey { missing: Id { client, clock: end } }
-        let keys: Vec<WaitKey> = []
-        std.BTreeMap.for_each_range<WaitKey, Block>(d.waiting, .Included(lo), .Excluded(hi), { k, _ => keys.push(k) })
-        for key in keys {
-            if d.waiting.get_cloned(key) is .Some(block) {
-                d.pending.blocks.push(move block)
-                d.woken.push(key)
-            }
-        }
-    }
+priv fn Doc.receive(mut d: Doc, b: Block) fails { Error } {
+    let missing = d.accept(b)?
+    if !missing.present() { return }
+    // Of the versions of a block that is growing, only keep the longest.
+    let key = WaitKey { missing, id: b.id }
+    let before = d.waiting.get_cloned(key)
+    if before is .Some(old) && again(old, b.id)?.end() >= b.end() { return }
+    d.queued.push(Queued { key, before: move before })
+    d.waiting.insert(key, b.raw.to_vec())
 }
 
-priv fn YrsDocument.drain(mut d: YrsDocument, data: [u8]) fails { Error } {
-    // Decode directly into the arena in the common causal case. In particular
-    // a checkpoint does not need a second, equally large vector of Blocks.
+/// Take up what waited for these clocks.
+pub fn Doc.wake(mut d: Doc, client: u64, clock: u64, end: u64) {
+    let lo = WaitKey { missing: Id.of(client, clock) }
+    let hi = WaitKey { missing: Id.of(client, end) }
+    std.BTreeMap.for_each_range<WaitKey, Vec<u8>>(d.waiting, .Included(lo), .Excluded(hi), { k, bytes =>
+        d.ready.push((k.id, bytes.clone()))
+        d.woken.push(k)
+    })
+}
+
+priv fn Doc.drain(mut d: Doc, data: [u8]) fails { Error } {
     let r = Reader { data }
-    for _ in 0..r.num()? {
-        let count = r.num()?
-        let id = r.id()?
-        if count > (data.len() - r.pos) / 2 { fail .Invalid }
+    let sections = r.num()?
+    for n in 0..sections {
+        let (left, id) = section(mut r)?
         // Leave space for splits and incremental edits: reserving exactly the
         // checkpoint count moves the entire arena on the very next insert.
-        if d.items.len() == 1 { d.items.reserve(std.num.min(count + count / 8, data.len() / 6)) }
-        for _ in 0..count {
+        if d.items.len() == 1 {
+            d.items.reserve(std.num.min(left + left / 8, data.len() / 6))
+            d.heap.reserve_u8(std.num.min(data.len(), 0xffff_ffff))
+        }
+        let waits = false
+        while left != 0 {
+            let pos = r.pos
             let b = r.block(id)?
-            id.clock = b.end()
-            if b.kind == 10 || b.size == 0 { continue }
-            d.receive(move b)?
+            if b.kind != 10 && b.size != 0 {
+                if n + 1 < sections { waits = d.accept(b)?.present() } else { d.receive(b)? }
+                if waits { r.pos = pos; break }
+            }
+            left -= 1
+            id = Id.of(id.client(), b.end())
         }
+        if waits { d.drain_rest(mut r, id, left, sections - n - 1)?; break }
     }
-    d.pending.read_deletes(mut r)?
-    while d.pending.blocks.len() != 0 {
-        let b = d.pending.blocks.pop() catch { NotFound { .. } => fail .Invalid }
-        d.receive(move b)?
-    }
-    normalize(mut d.pending.deletes)
-    let rest: Vec<Deletion> = []
-    let n: u64 = 0
-    while n < d.pending.deletes.len() {
-        let client = d.pending.deletes[n].id.client
-        let clock = d.clock(client)
-        let cuts: Vec<u64> = []
-        let start = n
-        while n < d.pending.deletes.len() && d.pending.deletes[n].id.client == client {
-            let r = d.pending.deletes[n]
-            // What is not here yet is deleted when it comes, as in Yjs.
-            if r.end > clock { rest.push(Deletion { id: Id { client, clock: std.num.max(r.id.clock, clock) }, end: r.end }) }
-            if r.id.clock < clock { cuts.push(r.id.clock); cuts.push(r.end) }
-            n += 1
-        }
-        if cuts.len() > BULK { d.split_all(d.client_slot(client), cuts)? }
-        for k in start..n { d.erase(d.pending.deletes[k])? }
-    }
-    d.pending.deletes = move rest
+    let deletes: Vec<Deletion> = []
+    read_deletes(mut r, mut deletes)?
+    d.settle(mut deletes)?
 }
 
-// From this number of changes to one client on, one pass over all its blocks
-// is cheaper than to move the slots after each change.
-priv const BULK: u64 = 16
+/// How many blocks a client has in an update, and where they start.
+priv fn section(mut r: Reader) -> (u64, Id) fails { Error } {
+    let count = r.num()?
+    let id = r.place()?
+    if count > (r.data.len() - r.pos) / 2 { fail .Invalid }
+    (count, id)
+}
+
+/// The blocks of one client that are not added yet.
+@derive(Copy)
+priv struct Section { id: Id, pos: u64, left: u64, open: bool = false }
+
+/// Add the rest of an update, in which clients need blocks of clients after them. As in Yjs, go on
+/// with the client that is needed, and then back. What still waits goes to `receive`.
+priv fn Doc.drain_rest(mut d: Doc, mut r: Reader, first: Id, count: u64, more: u64) fails { Error } {
+    let sections: Vec<Section> = []
+    let sorted = true
+    for n in 0..more + 1 {
+        let (left, id) = if n == 0 { (count, first) } else { section(mut r)? }
+        if n != 0 && sections[n - 1].id.client() <= id.client() { sorted = false }
+        sections.push(Section { id, pos: r.pos, left })
+        for _ in 0..left { id = Id.of(id.client(), r.block(id)?.end()) }
+    }
+    let stack: Vec<u64> = []
+    for start in 0..sections.len() {
+        stack.push(start)
+        while stack.len() != 0 {
+            let top = stack[stack.len() - 1]
+            let s = sections[top]
+            let missing = Id {}
+            while s.left != 0 && !missing.present() {
+                let pos = s.pos
+                let b = read_block(r.data, mut pos, true, s.id)?
+                if b.kind != 10 && b.size != 0 { missing = d.accept(b)? }
+                if !missing.present() { s = Section { id: Id.of(s.id.client(), b.end()), pos, left: s.left - 1, open: true } }
+            }
+            s.open = s.left != 0
+            sections[top] = s
+            if s.left == 0 { stack.truncate(stack.len() - 1); continue }
+            let next = if sorted { std.slice.partition_point(sections, { x => x.id.client() > missing.client() }) } else { sections.len() }
+            if next < sections.len() && sections[next].id.client() == missing.client() && sections[next].left != 0 && !sections[next].open {
+                stack.push(next)
+                continue
+            }
+            for _ in 0..s.left {
+                let b = read_block(r.data, mut s.pos, true, s.id)?
+                s.id = Id.of(s.id.client(), b.end())
+                if b.kind != 10 && b.size != 0 { d.receive(b)? }
+            }
+            sections[top].left = 0
+            stack.truncate(stack.len() - 1)
+        }
+    }
+}
+
+/// Add what waited and can go on now, then delete.
+pub fn Doc.settle(mut d: Doc, mut deletes: Vec<Deletion>) fails { Error } {
+    while d.ready.try_pop() is .Some(next) {
+        d.receive(again(next.1, next.0)?)?
+    }
+    if d.early.len() != 0 {
+        deletes.append_copy(d.early)
+        d.early.truncate(0)
+    }
+    normalize(mut deletes)
+    let n: u64 = 0
+    while n < deletes.len() {
+        let client = deletes[n].id.client()
+        let v = d.client_slot(client)
+        let clock = d.end_of(v)
+        let start = n
+        while n < deletes.len() && deletes[n].id.client() == client {
+            let r = deletes[n]
+            // What is not here yet is deleted when it comes, as in Yjs.
+            if r.end > clock { d.early.push(Deletion { id: Id.of(client, std.num.max(r.id.clock(), clock)), end: r.end }) }
+            n += 1
+        }
+        if n - start > BULK / 2 && clock != 0 {
+            let cuts = Vec.with_capacity<u64>(2 * (n - start))
+            for k in start..n { if deletes[k].id.clock() < clock { cuts.push(deletes[k].id.clock()); cuts.push(deletes[k].end) } }
+            d.split_all(v, cuts)?
+        }
+        for k in start..n { d.erase(deletes[k])? }
+    }
+}
 
 // No fallible operations after this point. Visit only new map entries, their
 // predecessors and descendants of removed types, never unrelated branches.
-priv fn YrsDocument.collect(mut d: YrsDocument) {
-    let gone: Vec<u64> = []
+priv fn Doc.collect(mut d: Doc) {
+    let gone: Vec<u32> = []
     let p: u64 = 0
     while p < d.dirty.len() {
         let i = d.dirty[p]
+        let k = i.to_u64()
         p += 1
-        let seq = d.items[i].seq
-        let owner = d.lookup(d.branches[seq].parent)
-        let n = visible(d.items[i].block)
-        if owner != 0 && d.items[owner].block.kind <= 1 {
+        let s = d.items[k].seq.to_u64()
+        let owner = d.branches[s].owner.to_u64()
+        if owner != 0 && d.items[owner].kind <= 1 {
             d.deleted = true
-            let id = d.items[i].block.id
-            let size = d.items[i].block.size
-            d.items[i].block = Block { id, size, kind: 0 }
-        } else if d.branches[seq].keyed {
-            let prev = d.items[i].prev
-            if prev != 0 && d.items[prev].block.kind > 1 { d.dirty.push(prev) }
-            if d.items[i].next != 0 && d.items[i].block.kind > 1 {
+            d.empty(i, 0)
+            d.items[k].origin = Id {}
+            d.items[k].right = Id {}
+        } else if d.branches[s].keyed {
+            let prev = d.items[k].prev
+            if prev != 0 && d.items[prev.to_u64()].kind > 1 { d.dirty.push(prev) }
+            if d.items[k].next != 0 && d.items[k].kind > 1 {
                 d.deleted = true
-                d.branches[seq].units -= n
-                d.items[i].block.kind = 1
-                d.items[i].block.data = []
+                d.empty(i, 1)
             }
         }
-        if d.items[i].block.kind > 1 { continue }
+        if d.items[k].kind > 1 { continue }
         d.joins.push(i)
-        let child = d.items[i].child
-        d.items[i].child = 0
+        let child = d.items[k].child
+        while child != 0 { d.unname(child); child = d.branches[child.to_u64()].sibling }
+        child = d.items[k].child
+        d.items[k].child = 0
         while child != 0 {
-            let seq = child - 1
-            let j = d.branches[seq].first
-            while j != 0 { d.dirty.push(j); j = d.items[j].next }
-            child = d.branches[seq].sibling
-            gone.push(seq)
+            let j = d.branches[child.to_u64()].first
+            while j != 0 { d.dirty.push(j); j = d.items[j.to_u64()].next }
+            gone.push(child)
+            child = d.branches[child.to_u64()].sibling
         }
     }
     d.dirty.truncate(0)
     // What was in a deleted type is collected by now, so its sequences can go.
-    for seq in gone {
-        let i = d.branches[seq].first
+    for s in gone {
+        let i = d.branches[s.to_u64()].first
         while i != 0 {
-            let next = d.items[i].next
-            d.items[i].seq = 0
-            d.items[i].prev = 0
-            d.items[i].next = 0
+            let next = d.items[i.to_u64()].next
+            d.items[i.to_u64()].seq = 0
+            d.items[i.to_u64()].prev = 0
+            d.items[i.to_u64()].next = 0
             i = next
         }
-        let s = std.mem.replace(mut d.branches[seq], Sequence { name: "", parent: Id {}, keyed: false, key: "" })
-        let _ = d.names.remove(BranchKey { parent: s.parent, name: s.name.clone(), keyed: s.keyed, key: s.key.clone() })
-        d.unused.push(seq)
+        d.discard(s)
     }
 }
 
 // Reverse links in append order: later insertions are already gone, so both
 // neighbors are precisely the ones present at the original link operation.
-priv fn YrsDocument.rollback(mut d: YrsDocument, clients: u64) {
+priv fn Doc.rollback(mut d: Doc, clients: u64) {
     d.made.reverse()
-    for seq in d.made {
-        let s = std.mem.replace(mut d.branches[seq], Sequence { name: "", parent: Id {}, keyed: false, key: "" })
-        let owner = d.lookup(s.parent)
-        if owner != 0 { d.items[owner].child = s.sibling }
-        let _ = d.names.remove(BranchKey { parent: s.parent, name: s.name.clone(), keyed: s.keyed, key: s.key.clone() })
-        d.unused.push(seq)
+    for s in d.made { d.unname(s) }
+    // One pass over the slots is cheaper than to move them for each of many.
+    let bulk = d.items.len() - d.base > BULK
+    for v in 0..(if bulk { d.clients.len() } else { 0 }) {
+        let n: u64 = 0
+        for k in 0..d.clients[v].slots.len() {
+            let entry = d.clients[v].slots[k]
+            if (entry & 0xffff_ffff) < d.base { d.clients[v].slots[n] = entry; n += 1 }
+        }
+        d.clients[v].slots.truncate(n)
     }
     while d.items.len() > d.base {
         let i = d.items.len() - 1
-        let id = d.items[i].block.id
-        let v = d.client_slot(id.client)
-        let at = d.upper(v, id.clock) - 1
-        let .Ok(_) = try d.clients[v].slots.remove_copy(at) else { break }
-        let .Ok(item) = try d.items.pop() else { break }
-        if item.prev != 0 { d.items[item.prev].next = item.next }
-        else { d.branches[item.seq].first = item.next }
-        if item.next != 0 { d.items[item.next].prev = item.prev }
+        let item = d.items[i]
+        d.items.truncate(i)
+        if !bulk {
+            let v = d.client_slot(item.id.client())
+            // Not there if it failed between the two.
+            let at = upper(d.clients[v].slots, item.id.clock())
+            if at != 0 && (d.clients[v].slots[at - 1] & 0xffff_ffff) == i { let _ = try d.clients[v].slots.remove_copy(at - 1) }
+        }
+        if item.seq == 0 { continue }
+        let s = item.seq.to_u64()
+        d.branches[s].count -= 1
+        if item.prev != 0 { d.items[item.prev.to_u64()].next = item.next } else { d.branches[s].first = item.next }
+        if item.next != 0 { d.items[item.next.to_u64()].prev = item.prev } else { d.branches[s].last = item.prev }
     }
     while d.clients.len() > clients {
-        let .Ok(c) = try d.clients.pop() else { break }
-        let _ = d.by_id.remove(c.id)
+        let n = d.clients.len() - 1
+        let _ = try d.order.remove_copy(d.client_rank(d.clients[n].id))
+        d.clients.truncate(n)
     }
-    for old in d.undo { d.items[old.slot].block = old.block.clone() }
+    // Links are right by now; what else an item had is in the copy.
+    for old in d.undo {
+        let now = d.items[old.slot.to_u64()]
+        d.items[old.slot.to_u64()] = Item { prev: now.prev, next: now.next, child: now.child, ..old.item }
+    }
+    for s in std.mem.take(mut d.made) {
+        let owner = d.branches[s.to_u64()].owner.to_u64()
+        if owner < d.items.len() { d.items[owner].child = d.branches[s.to_u64()].sibling }
+        d.discard(s)
+    }
     d.dirty.truncate(0)
+}
+
+/// Make room for `add` more bytes after the text of an item. The caller makes the item longer,
+/// and counts the bytes if it had no room before and now.
+pub fn Doc.widen(mut d: Doc, i: u32, add: u64) -> bool {
+    let k = i.to_u64()
+    let it = d.items[k]
+    let (at, len) = (it.at.to_u64(), it.len.to_u64())
+    let want = len + add
+    if it.room != 0 && want <= (1u64 << it.room.to_u64()) { return true }
+    let start = d.heap.len()
+    if it.room == 0 && at + len == start {
+        if at + want > 0xffff_ffff { return false }
+        d.heap.resize_u8(at + want, 0)
+        return true
+    }
+    // A text that grows moves again only after it doubled.
+    let room: u64 = 6
+    while (1u64 << room) < want + want / 4 { room += 1 }
+    if start + (1u64 << room) > 0xffff_ffff { return false }
+    d.heap.resize_u8(start + (1u64 << room), 0)
+    d.heap.copy_within(start, at, len)
+    d.live += (1u64 << room) - it.keeps()
+    d.items[k].at = start.to_u32()
+    d.items[k].room = room.to_u8()
+    true
 }
 
 // Join a block to the one with the clocks before it, and take it out of its
 // sequence. Deleted blocks must also touch in the document and have the same
 // origins, so that every anchor stays; then a later split gives them back.
-priv fn YrsDocument.absorb(mut d: YrsDocument, a: u64, b: u64) -> bool {
-    let kind = d.items[b].block.kind
-    let id = d.items[b].block.id
-    if d.items[a].block.kind != kind { return false }
-    if kind != 0 {
-        if kind != 1 && (kind != 4 || !d.items[b].join) { return false }
-        if d.items[b].prev != a || d.items[b].block.origin != (Id { client: id.client, clock: id.clock - 1 }) ||
-            d.items[b].block.right != d.items[a].block.right { return false }
+priv fn Doc.absorb(mut d: Doc, i: u32, j: u32) -> bool {
+    let a = d.items[i.to_u64()]
+    let b = d.items[j.to_u64()]
+    if a.kind != b.kind { return false }
+    if a.kind != 0 {
+        if a.kind != 1 && (a.kind != 4 || !b.join) { return false }
+        if b.prev != i || b.origin.raw != b.id.raw - 1 || b.right != a.right { return false }
     }
-    let data = std.mem.take(mut d.items[b].block.data)
-    if data.len() != 0 { d.items[a].block.data.append_copy(data) }
-    d.items[a].block.size += d.items[b].block.size
-    let prev = d.items[b].prev
-    let next = d.items[b].next
-    if prev == 0 { d.branches[d.items[b].seq].first = next } else { d.items[prev].next = next }
-    if next != 0 { d.items[next].prev = prev }
+    if b.len != 0 {
+        let (at, len, more) = (a.at.to_u64(), a.len.to_u64(), b.len.to_u64())
+        if a.room != 0 || at + len != b.at.to_u64() {
+            if !d.widen(i, more) { return false }
+            d.heap.copy_within(d.items[i.to_u64()].at.to_u64() + len, b.at.to_u64(), more)
+        }
+        d.items[i.to_u64()].len = (len + more).to_u32()
+        if d.items[i.to_u64()].room != 0 { d.live -= b.keeps() } else { d.live += more; d.live -= b.keeps() }
+    }
+    d.items[i.to_u64()].size = a.size + b.size
+    if b.seq == 0 { return true }
+    let s = b.seq.to_u64()
+    if b.prev == 0 { d.branches[s].first = b.next } else { d.items[b.prev.to_u64()].next = b.next }
+    if b.next == 0 { d.branches[s].last = b.prev } else { d.items[b.next.to_u64()].prev = b.prev }
+    d.branches[s].count -= 1
+    if d.branches[s].chunks != 0 { d.leave_chunk(a.chunk, j, b) }
     true
 }
 
 // Join what this transaction added, deleted or collected to its neighbors.
-priv fn YrsDocument.squash(mut d: YrsDocument) {
-    let ids: Vec<Id> = []
-    for i in d.joins { ids.push(d.items[i].block.id) }
-    ids.sort()
-    let gone: Vec<u64> = []
+priv fn Doc.squash(mut d: Doc) {
+    let ids = Vec.with_capacity<Id>(d.joins.len())
+    for i in d.joins { ids.push(d.items[i.to_u64()].id) }
+    if ids.len() > 1 { ids.sort_unstable() }
+    let gone: Vec<u32> = []
     let from: u64 = 0
     while from < ids.len() {
-        let v = d.client_slot(ids[from].client)
+        let client = ids[from].client()
+        let v = d.client_slot(client)
         let to = from + 1
-        while to < ids.len() && ids[to].client == ids[from].client { to += 1 }
+        while to < ids.len() && ids[to].client() == client { to += 1 }
         if to - from > BULK {
-            let n = std.num.max(d.upper(v, ids[from].clock), 2) - 1
+            let n = std.num.max(upper(d.clients[v].slots, ids[from].clock()), 2) - 1
             for k in n..d.clients[v].slots.len() {
                 let entry = d.clients[v].slots[k]
-                if d.absorb(d.clients[v].slots[n - 1] & 0xffff_ffff, entry & 0xffff_ffff) { gone.push(entry & 0xffff_ffff) }
+                if d.absorb((d.clients[v].slots[n - 1] & 0xffff_ffff).to_u32(), (entry & 0xffff_ffff).to_u32()) { gone.push((entry & 0xffff_ffff).to_u32()) }
                 else { d.clients[v].slots[n] = entry; n += 1 }
             }
             d.clients[v].slots.truncate(std.num.min(n, d.clients[v].slots.len()))
         } else {
             for k in from..to {
-                let at = d.upper(v, ids[k].clock)
+                let at = upper(d.clients[v].slots, ids[k].clock())
                 // First the block after this one, then this one.
                 for n in [at, at - 1] {
                     if n == 0 || n >= d.clients[v].slots.len() { continue }
-                    let i = d.clients[v].slots[n] & 0xffff_ffff
-                    if !d.absorb(d.clients[v].slots[n - 1] & 0xffff_ffff, i) { continue }
-                    let .Ok(_) = try d.clients[v].slots.remove_copy(n) else { break }
+                    let i = (d.clients[v].slots[n] & 0xffff_ffff).to_u32()
+                    if !d.absorb((d.clients[v].slots[n - 1] & 0xffff_ffff).to_u32(), i) { continue }
+                    let _ = try d.clients[v].slots.remove_copy(n)
                     gone.push(i)
                 }
             }
         }
         from = to
     }
-    for i in d.joins { d.items[i].join = false }
+    for i in d.joins { d.items[i.to_u64()].join = false }
     // Fill each hole with the last item. From the end, that one is never a hole.
-    gone.sort()
-    gone.reverse()
-    for i in gone {
-        let .Ok(item) = try d.items.pop() else { break }
-        if i == d.items.len() { continue }
-        if item.prev != 0 { d.items[item.prev].next = i } else { d.branches[item.seq].first = i }
-        if item.next != 0 { d.items[item.next].prev = i }
-        let id = item.block.id
-        let v = d.client_slot(id.client)
-        let at = d.upper(v, id.clock) - 1
-        d.clients[v].slots[at] = (id.clock << 32) | i
-        d.items[i] = move item
+    if gone.len() > 1 { gone.sort_unstable(); gone.reverse() }
+    for hole in gone {
+        let i = hole.to_u64()
+        let last = d.items.len() - 1
+        if i != last { d.move_item(last, i) }
+        d.items.truncate(last)
     }
 }
 
-pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } {
-    let deletes = d.pending.deletes.clone()
-    let deleted = d.deleted
+priv fn Doc.move_item(mut d: Doc, from: u64, to: u64) {
+    let item = d.items[from]
+    d.items[to] = item
+    let i = to.to_u32()
+    if item.seq != 0 {
+        let s = item.seq.to_u64()
+        if item.prev != 0 { d.items[item.prev.to_u64()].next = i } else { d.branches[s].first = i }
+        if item.next != 0 { d.items[item.next.to_u64()].prev = i } else { d.branches[s].last = i }
+        if d.branches[s].chunks != 0 && d.chunks[item.chunk.to_u64()].first.to_u64() == from { d.chunks[item.chunk.to_u64()].first = i }
+    }
+    let child = item.child
+    while child != 0 {
+        d.branches[child.to_u64()].owner = i
+        child = d.branches[child.to_u64()].sibling
+    }
+    let v = d.client_slot(item.id.client())
+    let at = upper(d.clients[v].slots, item.id.clock()) - 1
+    d.clients[v].slots[at] = (item.id.clock() << 32) | to
+}
+
+/// Take the bytes that no item has any more out of the heap.
+priv fn Doc.compact(mut d: Doc) {
+    let heap = Vec.with_capacity_u8(d.live + d.live / 8)
+    for i in 1..d.items.len() {
+        let it = d.items[i]
+        let at = heap.len().to_u32()
+        if it.len != 0 { heap.push_bytes(d.content(it)) }
+        if it.room != 0 { heap.resize_u8(at.to_u64() + it.keeps(), 0) }
+        d.items[i].at = at
+    }
+    d.heap = move heap
+}
+
+/// What a transaction that fails must put back.
+priv struct Before { deleted: bool, live: u64, heap: u64, clients: u64, early: Vec<Deletion> }
+
+pub fn Doc.begin(mut d: Doc) -> Before {
     d.base = d.items.len()
-    let clients = d.clients.len()
-    let result = try d.drain(data)
-    if result.is_err() {
-        while d.queued.len() != 0 {
-            let .Ok(q) = try d.queued.pop() else { break }
+    let early: Vec<Deletion> = if d.early.len() == 0 { [] } else { d.early.clone() }
+    Before { deleted: d.deleted, live: d.live, heap: d.heap.len(), clients: d.clients.len(), early: move early }
+}
+
+pub fn Doc.close(mut d: Doc, move old: Before, good: bool) {
+    if good {
+        for key in d.woken { let _ = d.waiting.remove(key) }
+        d.count()
+        if d.dirty.len() != 0 { d.collect() }
+        if d.joins.len() != 0 { d.squash() }
+        if d.heap.len() > 4096 && d.heap.len() / 2 > d.live { d.compact() }
+    } else {
+        while d.queued.try_pop() is .Some(q) {
             if q.before is .Some(b) { d.waiting.insert(q.key, b.clone()) } else { let _ = d.waiting.remove(q.key) }
         }
-        for i in d.joins { d.items[i].join = false }
-        d.rollback(clients)
-        for saved in d.undo { d.items[saved.slot].saved = false }
-        d.deleted = deleted
-        d.pending = Update { deletes: move deletes }
-    } else {
-        for key in d.woken { let _ = d.waiting.remove(key) }
-        // Account for edits once, after validation. A split contributes its
-        // shortened prefix and new suffix instead of the original block.
-        for saved in d.undo {
-            let i = saved.slot
-            let seq = d.items[i].seq
-            d.branches[seq].units -= visible(saved.block) - visible(d.items[i].block)
-            d.items[i].saved = false
-            if d.items[i].block.kind <= 1 { d.joins.push(i) }
-        }
-        for i in d.base..d.items.len() {
-            let seq = d.items[i].seq
-            d.branches[seq].units += visible(d.items[i].block)
-            if d.items[i].block.kind <= 1 { d.joins.push(i) }
-        }
-        d.collect()
-        d.squash()
+        for i in d.joins { d.items[i.to_u64()].join = false }
+        d.rollback(old.clients)
+        d.heap.truncate(old.heap)
+        d.live = old.live
+        d.deleted = old.deleted
+        d.early = old.early.clone()
+        d.ready.truncate(0)
     }
     d.queued.truncate(0)
     d.woken.truncate(0)
     d.joins.truncate(0)
     d.undo.truncate(0)
     d.made.truncate(0)
+}
+
+pub fn Doc.apply_update(mut d: Doc, data: [u8]) fails { Error } {
+    let old = d.begin()
+    let result = try d.drain(data)
+    d.close(move old, result.is_ok())
     if result is .Err(e) { fail e }
 }
 
-pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> {
-    let w = std.bytes.Bytes.new()
+/// Account for the changes once, after validation. A split contributes its
+/// shortened prefix and new suffix instead of the original block.
+priv fn Doc.count(mut d: Doc) {
+    // Many changes are cheaper to count again, if somebody looks for a place.
+    let bulk = d.items.len() - d.base + d.undo.len() > 4 * CHUNK
+    for n in 0..d.undo.len() {
+        let old = d.undo[n].item
+        let i = d.undo[n].slot
+        let now = d.items[i.to_u64()]
+        let s = now.seq.to_u64()
+        d.items[i.to_u64()].saved = false
+        if now.kind <= 1 { d.joins.push(i) }
+        // Text can also have grown.
+        d.branches[s].units = d.branches[s].units + visible(now) - visible(old)
+        d.branches[s].bytes = d.branches[s].bytes + text_len(now) - text_len(old)
+        if d.branches[s].chunks == 0 { continue }
+        if bulk { d.drop_chunks(now.seq); continue }
+        d.chunks[now.chunk.to_u64()].units = d.chunks[now.chunk.to_u64()].units + visible(now) - visible(old)
+        if old.kind == 6 && now.kind != 6 { d.chunks[now.chunk.to_u64()].marks -= 1 }
+    }
+    for k in d.base..d.items.len() {
+        let it = d.items[k]
+        let s = it.seq.to_u64()
+        d.branches[s].units += visible(it)
+        d.branches[s].bytes += text_len(it)
+        if it.kind <= 1 { d.joins.push(k.to_u32()) }
+        if d.branches[s].chunks == 0 { continue }
+        if bulk { d.drop_chunks(it.seq) } else if it.chunk == 0 { d.enter_chunk(k.to_u32()) }
+    }
+}
+
+pub fn Doc.encode_state_vector(d: Doc) -> Vec<u8> {
+    let w = Out.of(d.clients.len() * 10 + 1)
     put(mut w, d.clients.len())
-    for c in d.clients { put(mut w, c.id); put(mut w, d.clock(c.id)) }
+    for i in 0..d.clients.len() { put(mut w, d.clients[i].id); put(mut w, d.end_of(i)) }
     w.into_vec()
 }
 
-priv fn YrsDocument.encode(d: YrsDocument, remote: std.BTreeMap<u64, u64>) -> Vec<u8> {
-    let ids = d.by_id.keys_cloned()
-    ids.reverse()
-    let w = std.bytes.Bytes.with_capacity(if remote.len() == 0 { d.items.len() * 12 } else { 0 })
-    let u = Update {}
-    let count = ids.len()
-    for id in ids { if (remote.get_cloned(id) ?? 0) >= d.clock(id) { count -= 1 } }
+priv fn Doc.write_item(d: Doc, i: Item, skip: u64, mut w: Out) {
+    if i.kind == 0 { w.byte(0); put(mut w, i.size.to_u64() - skip); return }
+    let q = d.branches[i.seq.to_u64()]
+    let origin = if skip == 0 { i.origin } else { Id { raw: i.id.raw + skip - 1 } }
+    let parent = if origin.present() || i.right.present() { Id {} } else { d.items[q.owner.to_u64()].id }
+    write_head(mut w, i.kind, Head { origin, right: i.right, parent, keyed: q.keyed }, q.name, q.key)
+    let from = if skip == 0 { Cut {} } else { d.cut(i, skip) }
+    write_content(mut w, i.kind, d.content(i), from, i.size.to_u64() - skip)
+}
+
+/// `write_item` for the most common one: text between others.
+@inline(always)
+priv fn Doc.write_text(d: Doc, i: u64, mut w: Out) -> bool {
+    let it = d.items[i]
+    if it.kind != 4 || !it.origin.present() { return false }
+    let len = it.len.to_u64()
+    w.room(len + 40)
+    let info: u8 = if it.right.present() { 196 } else { 132 }
+    w.buf[w.at] = if d.branches[it.seq.to_u64()].keyed { info | 32 } else { info }
+    let at = put_at(mut w.buf, w.at + 1, it.origin.client())
+    at = put_at(mut w.buf, at, it.origin.clock())
+    if it.right.present() {
+        at = put_at(mut w.buf, at, it.right.client())
+        at = put_at(mut w.buf, at, it.right.clock())
+    }
+    at = put_at(mut w.buf, at, len)
+    copy_run(mut w.buf, at, d.heap, it.at.to_u64(), len)
+    w.at = at + len
+    true
+}
+
+/// What is after these clocks, which are in the order of `order`.
+priv fn Doc.encode(d: Doc, remote: [u64]) -> Vec<u8> {
+    let w = Out.of(if remote.len() == 0 { d.items.len() * 12 + d.live } else { 64 })
+    let n = d.order.len()
+    let count: u64 = 0
+    for k in 0..n { if remote.len() == 0 || remote[k] < d.end_of(d.order[k] & 0xffff_ffff) { count += 1 } }
     put(mut w, count)
-    for id in ids {
-        let slots = d.clients[d.client_slot(id)].slots
-        let clock = remote.get_cloned(id) ?? 0
-        if d.deleted {
-            for entry in slots {
-                let b = d.items[entry & 0xffff_ffff].block
-                if b.kind <= 1 { u.deletes.push(Deletion { id: b.id, end: b.end() }) }
+    for back in 0..n {
+        let k = n - 1 - back
+        let v = d.order[k] & 0xffff_ffff
+        let clock = if remote.len() == 0 { 0 } else { remote[k] }
+        if clock >= d.end_of(v) { continue }
+        let slots = d.clients[v].slots
+        let start = upper(slots, clock) - 1
+        put(mut w, slots.len() - start)
+        put(mut w, d.clients[v].id)
+        put(mut w, clock)
+        let first = slots[start]
+        d.write_item(d.items[first & 0xffff_ffff], clock - std.num.min(first >> 32, clock), mut w)
+        for entry in slots[start + 1..] { if !d.write_text(entry & 0xffff_ffff, mut w) { d.write_item(d.items[entry & 0xffff_ffff], 0, mut w) } }
+    }
+    let deletes: Vec<Deletion> = []
+    if d.deleted {
+        for entry in d.order {
+            for slot in d.clients[entry & 0xffff_ffff].slots {
+                let i = d.items[slot & 0xffff_ffff]
+                if i.kind > 1 { continue }
+                let last = deletes.len()
+                if last != 0 && deletes[last - 1].id.client() == i.id.client() && deletes[last - 1].end == i.id.clock() { deletes[last - 1].end = i.end() }
+                else { deletes.push(Deletion { id: i.id, end: i.end() }) }
             }
         }
-        if clock >= d.clock(id) { continue }
-        let start = d.upper(d.client_slot(id), clock) - 1
-        put(mut w, slots.len() - start)
-        put(mut w, id)
-        put(mut w, clock)
-        for entry in slots[start..] {
-            let b = d.items[entry & 0xffff_ffff].block
-            if b.id.clock < clock { b.suffix(clock - b.id.clock).write(mut w) } else { b.write(mut w) }
-        }
     }
-    normalize(mut u.deletes)
-    u.write_deletes(mut w)
+    write_deletes(deletes, mut w)
     w.into_vec()
 }
 
-pub fn YrsDocument.encode_state_as_update(d: YrsDocument) -> Vec<u8> fails { Error } {
-    let data = d.encode(std.BTreeMap.new<u64, u64>())
-    if d.waiting.len() == 0 && d.pending.deletes.len() == 0 { return data }
-    let u = d.pending.clone()
-    std.BTreeMap.for_each<WaitKey, Block>(d.waiting, { _, b =>
+pub fn Doc.encode_state_as_update(d: Doc) -> Vec<u8> fails { Error } {
+    let data = d.encode([])
+    if d.waiting.len() == 0 && d.early.len() == 0 { return data }
+    // Each block that waits is an update of its own.
+    let parts: Vec<Vec<u8>> = [move data]
+    std.BTreeMap.for_each<WaitKey, Vec<u8>>(d.waiting, { k, bytes =>
         // Damaged input can use clocks twice. The blocks that have a place stay.
-        let clock = d.clock(b.id.client)
-        if clock <= b.id.clock { u.blocks.push(b.clone()) } else if clock < b.end() { u.blocks.push(b.suffix(clock - b.id.clock)) }
+        let clock = d.clock(k.id.client())
+        let b = again(bytes, k.id)?
+        if b.end() > clock {
+            let start = std.num.max(clock, k.id.clock())
+            let w = Out.of(bytes.len() + 16)
+            w.byte(1)
+            w.byte(1)
+            Id.of(k.id.client(), start).write(mut w)
+            b.write_from(mut w, start - k.id.clock())
+            w.byte(0)
+            parts.push(w.into_vec())
+        }
     })
-    u.read(data)?
-    u.encode()
+    let w = Out {}
+    w.byte(0)
+    write_deletes(d.early, mut w)
+    parts.push(w.into_vec())
+    merge_updates_v1(parts)?
 }
 
 /// What a peer with this state vector lacks. Bytes after the vector are ignored, as in yrs.
-pub fn YrsDocument.encode_diff(d: YrsDocument, data: [u8]) -> Vec<u8> fails { Error } {
+pub fn Doc.encode_diff(d: Doc, data: [u8]) -> Vec<u8> fails { Error } {
     let r = Reader { data }
     let n = r.num()?
-    let remote = std.BTreeMap.new<u64, u64>()
-    for _ in 0..n { let id = r.id()?; remote.insert(id.client, id.clock) }
+    if n > (data.len() - r.pos) / 2 { fail .Invalid }
+    // One more, as an empty list stands for a peer without anything.
+    let remote = Vec.filled<u64>(d.order.len() + 1, 0)
+    for _ in 0..n {
+        let client = r.client()?
+        let clock = r.num()?
+        let at = d.client_rank(client)
+        if at < d.order.len() && (d.order[at] >> 32) == client { remote[at] = clock }
+    }
     d.encode(remote)
 }
 
-pub fn YrsDocument.first(d: YrsDocument, field: str, parent: Id) -> u64 {
-    let key = BranchKey { name: field.clone(), parent, keyed: false, key: "" }
-    if d.names.get_cloned(key) is .Some(i) { return d.branches[i].first }
-    0
-}
+@inline(always)
+priv fn visible(i: Item) -> u64 { if i.kind <= 1 || i.kind == 6 || i.kind == 11 { 0 } else { i.size.to_u64() } }
 
-/// The runs of the text that `get_text` joins.
-pub fn YrsDocument.each_text(d: YrsDocument, field: str, f: |[u8]|) {
-    let i = d.first(field, Id {})
+@inline(always)
+priv fn text_len(i: Item) -> u64 { if i.kind == 4 { i.len.to_u64() } else { 0 } }
+
+/// The runs of the text that `get_text` joins. All text was found to be UTF-8 when it came in.
+pub fn Doc.each_text(d: Doc, field: str, f: |[u8]|) {
+    let i = d.branches[d.find(0, field, false, "").to_u64()].first
     while i != 0 {
-        if d.items[i].block.kind == 4 { f(d.items[i].block.data) }
-        i = d.items[i].next
+        let it = d.items[i.to_u64()]
+        if it.kind == 4 { f(d.content(it)) }
+        i = it.next
     }
 }
 
-pub fn YrsDocument.get_text(d: YrsDocument, field: str) -> str {
-    let i = d.first(field, Id {})
-    let w = std.bytes.Bytes.new()
+/// Copy the text, of `text_size` bytes, to the start of `out`.
+pub fn Doc.copy_text(d: Doc, field: str, mut out: [u8]) {
+    let i = d.branches[d.find(0, field, false, "").to_u64()].first
+    let at: u64 = 0
     while i != 0 {
-        if d.items[i].block.kind == 4 { w.push_bytes(d.items[i].block.data) }
-        i = d.items[i].next
-    }
-    w.into_str_lossy()
-}
-
-priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, chunk: [u8]) -> Vec<u8> fails { Error } {
-    let u = Update {}
-    let i = d.first(field, Id {})
-    let skip = index.to_u64()
-    let remove = len.to_u64()
-    let left = Id {}
-    let right = Id {}
-    let first = Id {}
-    let before = Id {}
-    while i != 0 {
-        let b = d.items[i].block
-        let count = visible(b)
-        // New text goes before the first mark that stays, as in yrs.
-        if remove > 0 && !first.present() && count == 0 && b.kind > 1 { first = b.id; before = left }
-        skip = local_offset(b, skip)
-        // Text goes before a mark at its place, so at the end of a bold run it is bold, as in yrs.
-        if skip >= count && !(remove == 0 && skip == 0 && b.kind > 1) {
-            skip -= count
-            left = Id { client: b.id.client, clock: b.end() - 1 }
-        } else if remove > 0 {
-            let requested = std.num.min(remove, count - skip)
-            let n = local_offset(b, skip + requested) - skip
-            let id = Id { client: b.id.client, clock: b.id.clock + skip }
-            u.deletes.push(Deletion { id, end: id.clock + n })
-            remove -= requested
-            skip = 0
-            left = Id { client: id.client, clock: id.clock + n - 1 }
-            if id.clock + n < b.end() { right = Id { client: id.client, clock: id.clock + n }; break }
-        } else {
-            right = Id { client: b.id.client, clock: b.id.clock + skip }
-            if skip > 0 { left = Id { client: b.id.client, clock: right.clock - 1 } }
-            break
+        let k = i.to_u64()
+        if d.items[k].kind == 4 {
+            let len = d.items[k].len.to_u64()
+            copy_run(mut out, at, d.heap, d.items[k].at.to_u64(), len)
+            at += len
         }
-        i = d.items[i].next
+        i = d.items[k].next
     }
-    if first.present() { left = before; right = first }
-    if chunk.len() > 0 {
-        let id = Id { client: d.client, clock: d.clock(d.client) }
-        let size = units(chunk)
-        if id.clock + size > 4_294_967_295 { fail .Limit }
-        let b = Block { id, size, kind: 4, origin: left, right, data: chunk.to_vec() }
-        if !left.present() && !right.present() { b.root = field.clone() }
-        u.blocks.push(move b)
-    }
-    let bytes = u.encode()
-    // Consecutive typing at the tail needs neither a rollback snapshot nor a
-    // second decoding pass. All fallible checks precede the in-place append.
-    if u.blocks.len() == 1 && u.deletes.len() == 0 && !right.present() && left.client == d.client &&
-        d.waiting.len() == 0 && d.pending.deletes.len() == 0 && left.clock + 1 == u.blocks[0].id.clock {
-        let tail = d.lookup(left)
-        if tail != 0 && d.items[tail].block.kind == 4 && !d.items[tail].block.right.present() {
-            d.items[tail].block.data.append_copy(u.blocks[0].data)
-            d.items[tail].block.size += u.blocks[0].size
-            let seq = d.items[tail].seq
-            d.branches[seq].units += u.blocks[0].size
-            return bytes
-        }
-    }
-    d.apply_update(bytes)?
-    bytes
 }
 
-pub fn YrsDocument.insert_text(mut d: YrsDocument, field: str, index: u32, chunk: str) -> Vec<u8> fails { Error } {
-    d.edit(field, index, 0, chunk)?
+/// The length of the text in bytes.
+pub fn Doc.text_size(d: Doc, field: str) -> u64 { d.branches[d.find(0, field, false, "").to_u64()].bytes }
+
+// What the edits need of the document.
+@inline(always)
+pub fn Doc.item(d: Doc, i: u32) -> Item { d.items[i.to_u64()] }
+pub fn Doc.first_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].first }
+pub fn Doc.last_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].last }
+pub fn Doc.units_of(d: Doc, seq: u32) -> u64 { d.branches[seq.to_u64()].units }
+pub fn Doc.sibling_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].sibling }
+pub fn Doc.owner_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].owner }
+pub fn Doc.keyed(d: Doc, seq: u32) -> bool { d.branches[seq.to_u64()].keyed }
+pub fn Doc.key_of(d: Doc, seq: u32) -> view str { d.branches[seq.to_u64()].key }
+pub fn Doc.name_of(d: Doc, seq: u32) -> view str { d.branches[seq.to_u64()].name }
+/// 3 for an element, 6 for a text, and 0 for what is no type.
+pub fn Doc.xml_kind(d: Doc, i: u32) -> u8 { let it = d.items[i.to_u64()]; if it.kind == 7 && it.len > 0 { d.heap[it.at.to_u64()] } else { 0 } }
+
+/// Add an item made here, after all others of this client.
+pub fn Doc.add(mut d: Doc, prev: u32, item: Item, data: [u8]) -> u32 fails { Error } {
+    let at = d.heap.len()
+    if at + data.len() > 0xffff_ffff { fail .Limit }
+    d.heap.push_bytes(data)
+    let i = d.place(prev, Item { at: at.to_u32(), len: data.len().to_u32(), ..item })?
+    d.index(i)?
+    i
 }
 
-pub fn YrsDocument.delete_text(mut d: YrsDocument, field: str, index: u32, len: u32) -> Vec<u8> fails { Error } {
-    d.edit(field, index, len, "")?
+/// Add text to an item that ends where the text starts, if they can be one.
+pub fn Doc.grow(mut d: Doc, i: u32, right: Id, data: [u8], size: u64) -> bool {
+    let it = d.item(i)
+    if it.kind != 4 || it.right != right { return false }
+    d.save(i)
+    if !d.widen(i, data.len()) { return false }
+    let k = i.to_u64()
+    let at = d.items[k].at.to_u64() + it.len.to_u64()
+    let _ = std.slice.copy_bytes(mut d.heap[at..at + data.len()], data)
+    if d.items[k].room == 0 { d.live += data.len() }
+    d.items[k].len = it.len + data.len().to_u32()
+    d.items[k].size = it.size + size.to_u32()
+    true
 }
 
-pub fn YrsDocument.set_text(mut d: YrsDocument, field: str, value: str) -> Vec<u8> fails { Error } {
-    d.edit(field, 0, 4_294_967_295, value)?
+/// The marks before the end of item `i`, from there back.
+pub fn Doc.marks_before(d: Doc, i: u32, mut out: Vec<u32>) {
+    let chunked = d.branches[d.item(i).seq.to_u64()].chunks != 0
+    let j = i
+    while j != 0 {
+        let it = d.item(j)
+        // A chunk without marks can be passed as a whole.
+        if chunked && it.chunk != 0 && d.chunks[it.chunk.to_u64()].marks == 0 { j = d.item(d.chunks[it.chunk.to_u64()].first).prev; continue }
+        if it.kind == 6 { out.push(j) }
+        j = it.prev
+    }
 }

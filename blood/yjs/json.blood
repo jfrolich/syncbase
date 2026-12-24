@@ -1,0 +1,131 @@
+namespace syncbase.yjs
+
+@derive(Eq, Ord)
+priv struct Attr { key: str, value: str }
+
+/// The fields of an object by key. Of equal keys, the last one counts.
+priv struct Fields { keys: Vec<str>, values: Vec<std.json.DocNode>, order: Vec<u64> }
+
+priv fn fields(value: std.json.DocNode) -> Fields {
+    let (keys, values): (Vec<str>, Vec<std.json.DocNode>) = ([], [])
+    let sorted = true
+    let it = value.fields()
+    while it.next(value) is .Some(f) {
+        let key = f.key_str()
+        if keys.len() != 0 && key <= keys[keys.len() - 1] { sorted = false }
+        keys.push(move key)
+        values.push(f.value)
+    }
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    if !sorted {
+        order.sort_by { a, b => keys[a].cmp(keys[b]) }
+        let n: u64 = 0
+        for k in 0..order.len() {
+            if k + 1 != order.len() && keys[order[k + 1]] == keys[order[k]] { continue }
+            order[n] = order[k]
+            n += 1
+        }
+        order.truncate(n)
+    }
+    Fields { keys: move keys, values: move values, order: move order }
+}
+
+priv fn parse_json(json: str) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .Invalid }
+}
+
+/// Whether JSON is as `write_canonical` writes it, for simple values. Others are parsed to know.
+priv fn is_canonical(s: [u8]) -> bool {
+    if std.bytes.eq(s, "{}") || std.bytes.eq(s, "true") || std.bytes.eq(s, "null") || std.bytes.eq(s, "false") { return true }
+    if s.len() == 0 { return false }
+    if s[0] == '"' { return s.len() > 1 && is_plain(s, 1) == s.len() - 1 }
+    if s[0] == '{' && s[1] == '"' {
+        // One key with a plain string.
+        let key = is_plain(s, 2)
+        if key + 2 >= s.len() || s[key + 1] != ':' || s[key + 2] != '"' { return false }
+        let end = is_plain(s, key + 3)
+        return end + 2 == s.len() && s[end + 1] == '}'
+    }
+    if s.len() > 15 || (s[0] == '0' && s.len() > 1) { return false }
+    for b in s { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// The end of a string without escapes that starts at `from`, or the end of the data.
+priv fn is_plain(s: [u8], from: u64) -> u64 {
+    for i in from..s.len() {
+        if s[i] == '"' { return i }
+        if s[i] < 32 || s[i] > 126 || s[i] == '\\' { return s.len() }
+    }
+    s.len()
+}
+
+// JSON as serde writes it from the values of yrs: whole numbers without a
+// fraction, sorted keys, and the last one of equal keys. So equal values are
+// equal text. With `exact`, integers beyond the range of a double stay as they are.
+priv fn canonical(json: [u8], exact: bool) -> str fails { Error } {
+    if is_canonical(json) { return text(json)? }
+    let parsed = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
+    let out = std.bytes.Bytes.new()
+    write_canonical(parsed.root(), exact, mut out)?
+    text(out)?
+}
+
+// The parser limits the depth.
+priv fn write_canonical(v: std.json.DocNode, exact: bool, mut out: std.bytes.Bytes) fails { Error } {
+    if v.is_object() {
+        out.push_byte('{')
+        let all = fields(v)
+        let first = true
+        for i in all.order {
+            if !first { out.push_byte(',') }
+            first = false
+            std.json.push_str(mut out, all.keys[i])
+            out.push_byte(':')
+            write_canonical(all.values[i], exact, mut out)?
+        }
+        out.push_byte('}')
+    } else if v.is_array() {
+        out.push_byte('[')
+        let it = v.elems()
+        let first = true
+        while it.next(v) is .Some(el) {
+            if !first { out.push_byte(',') }
+            first = false
+            write_canonical(el, exact, mut out)?
+        }
+        out.push_byte(']')
+    } else if v.as_str_bytes() is .Some(s) { std.json.push_str_bytes(mut out, s) }
+    else if exact && v.as_i64() is .Some(n) { out.push_i64(n) }
+    else if v.as_f64() is .Some(f) {
+        if !f.is_finite() { fail .Invalid }
+        push_number(mut out, f)
+    } else { out.push_bytes(v.raw_bytes()) }
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, n: f64) {
+    if !n.is_finite() { out.push_str("null") }
+    else if n.to_i64().to_f64() == n { out.push_i64(n.to_i64()) }
+    else { out.push_str(std.json.encode(n)) }
+}
+
+priv fn push_bytes_json(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte('[')
+    for k in 0..data.len() { if k > 0 { out.push_byte(',') }; out.push_u64(data[k].to_u64()) }
+    out.push_byte(']')
+}
+
+// The mark that a format block sets, or ends with a null.
+priv fn mark_of(data: [u8]) -> Attr fails { Error } {
+    let r = Reader { data, trusts: true }
+    let key = text(r.string()?)?
+    let value = r.string()?
+    Attr { key, value: canonical(value, false) ?? text(value)? }
+}
+
+priv fn mark(mut attrs: Vec<Attr>, data: [u8]) fails { Error } {
+    let m = mark_of(data)?
+    attrs.retain { a => a.key != m.key }
+    if m.value != "null" { attrs.push(move m) }
+}

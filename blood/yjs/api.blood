@@ -1,0 +1,50 @@
+namespace syncbase.yjs
+
+/// A Yjs document with the calls of the Swift and Kotlin packages. It is one
+/// pointer, because the holder of it moves it out and back at each call.
+pub struct YrsDocument { priv doc: Vec<Doc> }
+
+pub fn YrsDocument.new(client: u32) -> YrsDocument { YrsDocument { doc: [Doc.new(client)] } }
+
+pub fn YrsDocument.from_update(client: u32, data: [u8]) -> YrsDocument fails { Error } {
+    let d = YrsDocument.new(client)
+    d.apply_update(data)?
+    d
+}
+
+pub fn YrsDocument.client_id(d: YrsDocument) -> u64 { d.doc[0].client_id() }
+/// Fails, and leaves the document as it was, if the data is no update.
+pub fn YrsDocument.apply_update(mut d: YrsDocument, data: [u8]) fails { Error } { d.doc[0].apply_update(data)? }
+pub fn YrsDocument.encode_state_as_update(d: YrsDocument) -> Vec<u8> fails { Error } { d.doc[0].encode_state_as_update()? }
+pub fn YrsDocument.encode_state_vector(d: YrsDocument) -> Vec<u8> { d.doc[0].encode_state_vector() }
+/// What a peer with this state vector lacks. Bytes after the vector are ignored, as in yrs.
+pub fn YrsDocument.encode_diff(d: YrsDocument, vector: [u8]) -> Vec<u8> fails { Error } { d.doc[0].encode_diff(vector)? }
+
+/// The length of `get_text` in bytes.
+pub fn YrsDocument.text_size(d: YrsDocument, field: str) -> u64 { d.doc[0].text_size(field) }
+/// The runs of the text that `get_text` joins, which are UTF-8.
+pub fn YrsDocument.each_text(d: YrsDocument, field: str, f: |[u8]|) { d.doc[0].each_text(field, f) }
+pub fn YrsDocument.get_text(d: YrsDocument, field: str) -> str {
+    let bytes = Vec.zeroed_u8(d.text_size(field))
+    d.doc[0].copy_text(field, mut bytes)
+    text(bytes) ?? ""
+}
+
+// Each edit returns the update for the peers.
+pub fn YrsDocument.insert_text(mut d: YrsDocument, field: str, index: u32, chunk: str) -> Vec<u8> fails { Error } { d.doc[0].insert_text(field, index, chunk)? }
+pub fn YrsDocument.delete_text(mut d: YrsDocument, field: str, index: u32, len: u32) -> Vec<u8> fails { Error } { d.doc[0].delete_text(field, index, len)? }
+pub fn YrsDocument.set_text(mut d: YrsDocument, field: str, value: str) -> Vec<u8> fails { Error } { d.doc[0].set_text(field, value)? }
+
+pub fn YrsDocument.get_xml_fragment_json(d: YrsDocument, field: str) -> str fails { Error } { d.doc[0].get_xml_fragment_json(field)? }
+/// The text of each element without elements in it, one a line.
+pub fn YrsDocument.get_xml_fragment_plain_text(d: YrsDocument, field: str) -> str fails { Error } { d.doc[0].get_xml_fragment_plain_text(field)? }
+pub fn YrsDocument.xml_relative_position_json(mut d: YrsDocument, field: str, path: [u32], index: u32, assoc: i8) -> Option<str> fails { Error } { d.doc[0].xml_relative_position_json(field, path, index, assoc)? }
+pub fn YrsDocument.xml_resolve_relative_position_json(mut d: YrsDocument, field: str, json: str) -> Option<str> fails { Error } { d.doc[0].xml_resolve_relative_position_json(field, json)? }
+
+pub fn YrsDocument.xml_insert_nodes_json(mut d: YrsDocument, field: str, path: [u32], index: u32, json: str) -> Vec<u8> fails { Error } { d.doc[0].xml_insert_nodes_json(field, path, index, json)? }
+pub fn YrsDocument.xml_replace_fragment_json(mut d: YrsDocument, field: str, json: str) -> Vec<u8> fails { Error } { d.doc[0].xml_replace_fragment_json(field, json)? }
+pub fn YrsDocument.xml_delete_children(mut d: YrsDocument, field: str, path: [u32], index: u32, len: u32) -> Vec<u8> fails { Error } { d.doc[0].xml_delete_children(field, path, index, len)? }
+pub fn YrsDocument.xml_set_element_attr(mut d: YrsDocument, field: str, path: [u32], key: str, value_json: str) -> Vec<u8> fails { Error } { d.doc[0].xml_set_element_attr(field, path, key, value_json)? }
+pub fn YrsDocument.xml_text_insert(mut d: YrsDocument, field: str, path: [u32], index: u32, chunk: str, marks_json: Option<str>) -> Vec<u8> fails { Error } { d.doc[0].xml_text_insert(field, path, index, chunk, marks_json)? }
+pub fn YrsDocument.xml_text_delete(mut d: YrsDocument, field: str, path: [u32], index: u32, len: u32) -> Vec<u8> fails { Error } { d.doc[0].xml_text_delete(field, path, index, len)? }
+pub fn YrsDocument.xml_text_format(mut d: YrsDocument, field: str, path: [u32], index: u32, len: u32, marks_json: str) -> Vec<u8> fails { Error } { d.doc[0].xml_text_format(field, path, index, len, marks_json)? }
