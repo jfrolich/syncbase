@@ -1663,9 +1663,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// Durably evict every row whose sync groups are non-empty and share no
     /// group with `allowed_sync_groups` (rows without sync groups are public and
-    /// kept), from confirmed state and from every overlay: rows found in the
-    /// default or named overlay layers are evicted too, and pending mutations
-    /// that target an evicted row or assign unauthorized sync groups are dropped.
+    /// kept), from confirmed state and from every overlay: a row only pending
+    /// writes hold is evicted too, and pending mutations that target an evicted
+    /// row or assign unauthorized sync groups are dropped. A confirmed row the
+    /// user may read stays when only a pending write moved it into such a group:
+    /// the server would not send it again.
     /// See `evict_rows` for durability guarantees.
     pub fn purge_unauthorized_rows(
         &mut self,
@@ -1675,15 +1677,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let unauthorized = |groups: &BTreeSet<String>| {
             !groups.is_empty() && !groups.iter().any(|g| allowed_sync_groups.contains(g))
         };
-        let mut keys: BTreeSet<RowKey> = self
-            .export_confirmed_rows(true)?
-            .into_iter()
-            .filter(|(_, r)| unauthorized(&r.sync_groups))
-            .map(|(k, _)| k)
-            .collect();
+        let mut keys = BTreeSet::new();
+        // Rows the user may still read, whatever group a pending write shows them in.
+        let mut kept = BTreeSet::new();
+        for (k, r) in self.export_confirmed_rows(true)? {
+            if unauthorized(&r.sync_groups) {
+                keys.insert(k);
+            } else if !r.is_deleted() {
+                kept.insert(k);
+            }
+        }
         for ov in std::iter::once(&self.overlay).chain(self.named_overlays.values()) {
             for (k, r) in ov.overlay_rows() {
-                if unauthorized(&r.decode().sync_groups) {
+                if !kept.contains(k) && unauthorized(&r.decode().sync_groups) {
                     keys.insert(k.clone());
                 }
             }
@@ -4184,8 +4190,8 @@ mod tests {
             Some(&Value::String("keep".into()))
         );
 
-        // A purely optimistic row in an unauthorized group, and a pending op that
-        // moves an authorized row into an unauthorized group, are both purged.
+        // A purely optimistic row in an unauthorized group goes. A pending op that moves an
+        // authorized row into an unauthorized group is dropped; the row and its other edit stay.
         e.apply_local("p4", put("t9", "secret", &["team:hr"])).unwrap();
         e.apply_local(
             "p5",
@@ -4201,10 +4207,13 @@ mod tests {
         let affected = e.purge_unauthorized_rows(&allowed).unwrap();
         assert!(affected.iter().any(|a| a.key.id == rid("t9") && a.deleted));
         let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
-        assert!(!ids.contains(&"p4") && !ids.contains(&"p5"), "{ids:?}");
-        assert_eq!(dropped(&mut e), ["p3", "p4", "p5"]);
+        assert_eq!(ids, ["p3"]);
+        assert_eq!(dropped(&mut e), ["p4", "p5"]);
         assert!(e.get("Todo", &rid("t9")).unwrap().is_none());
-        assert!(e.get("Todo", &rid("t2")).unwrap().is_none(), "t2 was moved to team:hr optimistically");
+        let t2 = e.get("Todo", &rid("t2")).unwrap().unwrap();
+        assert_eq!(t2.scalar_field("title"), Some(&Value::String("keep".into())));
+        assert_eq!(t2.sync_groups, ["team:eng".to_string()].into());
+        assert!(affected.iter().any(|a| a.key.id == rid("t2") && !a.deleted));
     }
 
     #[test]
