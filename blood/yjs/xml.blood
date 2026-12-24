@@ -167,7 +167,7 @@ priv struct Level { next: u32, first: bool = true }
 pub fn Doc.get_xml_fragment_json(d: Doc, field: str) -> str fails { Error } {
     let out = std.bytes.Bytes.new()
     d.write_xml_json(field, mut out)?
-    text(out)?
+    out.into_str() catch { std.Malformed { .. } => fail .Invalid }
 }
 
 pub fn Doc.write_xml_json(d: Doc, field: str, mut out: std.bytes.Bytes) fails { Error } {
@@ -225,7 +225,7 @@ pub fn Doc.get_xml_fragment_plain_text(d: Doc, field: str) -> str fails { Error 
             stack.push(Line { next: d.first_of(d.find(now.next, "", false, "")), start: out.len() })
         } else if kind == 6 && now.leaf { push_plain(d, now.next, mut out)? }
     }
-    text(out)?
+    out.into_str() catch { std.Malformed { .. } => fail .Invalid }
 }
 
 priv fn push_plain(d: Doc, node: u32, mut out: std.bytes.Bytes) fails { Error } {

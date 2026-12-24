@@ -58,15 +58,9 @@ priv fn document_call(mut d: syncbase.yjs.YrsDocument, op: u32, x: Given) -> Ans
     }
 }
 
-/// `get_text`, copied once.
+/// `get_text`, copied once. The document took its text only as UTF-8.
 priv fn plain_text(d: syncbase.yjs.YrsDocument, field: str) -> Answer needs { C, std.Unsafe } {
-    let (n, good): (u64, bool) = (0, true)
-    d.each_text(field, { run =>
-        n += run.len()
-        good = good && std.bytes.is_valid_utf8(run)
-    })
-    if !good { return .Text(d.get_text(field)) }
-    let b = room(n)
+    let b = room(d.text_size(field))
     d.each_text(field, { run =>
         let _ = C.copy_in(std.ffi.MutPtr.from_raw<u8>(b.data.raw() + b.len), run)
         b.len += run.len()

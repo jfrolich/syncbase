@@ -67,7 +67,7 @@ pub fn Reader.long_client(mut r: Reader) -> u64 fails { Error } {
 /// number needs no call.
 pub struct Out { buf: Vec<u8> = [], at: u64 = 0 }
 
-pub fn Out.of(size: u64) -> Out { Out { buf: Vec.zeroed_u8(size) } }
+pub fn Out.of(size: u64) -> Out { Out { buf: Vec.zeroed_u8(size + 10) } }
 
 @inline(always)
 pub fn Out.room(mut w: Out, n: u64) { if w.buf.len() - w.at < n { w.more(n) } }
@@ -127,8 +127,11 @@ priv fn blob(mut w: Out, data: [u8]) {
 /// Copy `len` bytes of the source, of which a few go faster with those after them.
 @inline(always)
 priv fn copy_run(mut to: [u8], at: u64, from: [u8], start: u64, len: u64) {
-    if len <= 8 && from.len() - start >= 8 && to.len() - at >= 8 { std.bytes.store_u64_le_slice(mut to, at, std.bytes.load_u64_le(from, start)) }
-    else { let _ = std.slice.copy_bytes(mut to[at..at + len], from[start..start + len]) }
+    if len <= 32 && from.len() - start >= 32 && to.len() - at >= 32 {
+        std.bytes.store_u64_le_slice(mut to, at, std.bytes.load_u64_le(from, start))
+        if len <= 8 { return }
+        for k in [8u64, 16, 24] { std.bytes.store_u64_le_slice(mut to, at + k, std.bytes.load_u64_le(from, start + k)) }
+    } else { let _ = std.slice.copy_bytes(mut to[at..at + len], from[start..start + len]) }
 }
 
 pub fn Reader.string(mut r: Reader) -> [u8] fails { Error } {

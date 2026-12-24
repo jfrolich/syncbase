@@ -72,7 +72,7 @@ pub fn Doc.xml_relative_position_json(mut d: Doc, field: str, path: [u32], index
         write_id(mut w, Id { raw: d.item(i).id.raw + n - 1 })
     }
     w.push_str(if before { ",\"assoc\":-1}" } else { ",\"assoc\":0}" })
-    .Some(text(w)?)
+    .Some(w.into_str() catch { std.Malformed { .. } => fail .Invalid })
 }
 
 priv fn read_id(value: std.json.Cursor) -> Id fails { Error, std.json.Bad } {
@@ -104,8 +104,35 @@ priv fn read_position(json: str) -> Position fails { Error, std.json.Bad } {
     p
 }
 
+/// `read_position` for one with an item, written without spaces in this order of keys, as here and in Yjs.
+priv fn read_common(json: [u8]) -> Option<Position> {
+    let at: u64 = 0
+    if !skip(json, mut at, "{\"item\":{\"client\":") { return .None }
+    let client = digits(json, mut at)
+    if !skip(json, mut at, ",\"clock\":") { return .None }
+    let clock = digits(json, mut at)
+    if !skip(json, mut at, "},\"assoc\":") || client > 4_294_967_295 || clock > 4_294_967_295 { return .None }
+    let before = skip(json, mut at, "-1}")
+    if !before && !skip(json, mut at, "0}") || at != json.len() { return .None }
+    .Some(Position { item: .Some(Id.of(client, clock)), before })
+}
+
+priv fn skip(json: [u8], mut at: u64, what: [u8]) -> bool {
+    if json.len() - at < what.len() || !std.bytes.eq(json[at..at + what.len()], what) { return false }
+    at += what.len()
+    true
+}
+
+/// A number as JSON has it, or a large one if there is none.
+priv fn digits(json: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    let start = at
+    while at < json.len() && json[at] >= '0' && json[at] <= '9' && at - start < 11 { n = 10 * n + (json[at] - '0').to_u64(); at += 1 }
+    if at == start || (json[start] == '0' && at != start + 1) { std.u64.MAX } else { n }
+}
+
 pub fn Doc.xml_resolve_relative_position_json(mut d: Doc, field: str, json: str) -> Option<str> fails { Error } {
-    let pos = read_position(json) catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
+    let pos = read_common(json) ?? read_position(json) catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
     let before = pos.before
     let index: u64 = 0
     let node: u32 = 0
@@ -145,5 +172,5 @@ pub fn Doc.xml_resolve_relative_position_json(mut d: Doc, field: str, json: str)
     w.push_str("],\"index\":")
     w.push_u64(index)
     w.push_str(if is_text { ",\"isText\":true}" } else { ",\"isText\":false}" })
-    .Some(text(w)?)
+    .Some(w.into_str() catch { std.Malformed { .. } => fail .Invalid })
 }

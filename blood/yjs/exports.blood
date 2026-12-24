@@ -5,12 +5,16 @@ const KEY: std.hot.BoxKey<YrsDocument> = std.hot.box_key<YrsDocument>()
 /// Zero if no more documents fit.
 @export("yjs_open")
 pub fn open(client: u32) -> u64 {
-    let .Ok(h) = std.hot.try_box_new<YrsDocument>(YrsDocument.new(client)) else { return 0 }
+    let .Ok(h) = std.hot.try_box_new_shared_with_key<YrsDocument>(YrsDocument.new(client), KEY) else { return 0 }
     h
 }
 
 @export("yjs_close")
-pub fn close(h: u64) { std.hot.box_drop<YrsDocument>(h) }
+pub fn close(h: u64) {
+    let .Claimed(pair) = std.hot.try_box_lease<YrsDocument>(h, KEY) else { return }
+    let (lease, _) = move pair
+    std.hot.box_retire(move lease)
+}
 
 priv fn path_input(data: [u8]) -> Vec<u32> fails { Error } {
     std.json.decode_bytes<Vec<u32>>(data) catch { std.json.Bad { .. } => fail .Invalid }

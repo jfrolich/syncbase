@@ -18,6 +18,7 @@ pub fn Doc.drop_chunks(mut d: Doc, seq: u32) {
 priv fn add_chunk(mut d: Doc, prev: u32, first: u32) -> u32 {
     let next = if prev == 0 { 0 } else { d.chunks[prev.to_u64()].next }
     let made = Chunk { first, prev, next }
+    if d.chunks.len() == 0 { d.chunks.push(Chunk {}) }
     let c = d.chunks.len().to_u32()
     if d.unused_chunks.len() != 0 {
         c = d.unused_chunks[d.unused_chunks.len() - 1]

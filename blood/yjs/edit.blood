@@ -142,6 +142,13 @@ priv fn minimize(d: Doc, mut c: Cursor, mut marks: Vec<Attr>, restoring: bool) f
     }
 }
 
+/// Whether a format block has the key of one of these marks.
+priv fn sets_any(data: [u8], marks: [Attr]) -> bool fails { Error } {
+    let r = Reader { data, trusts: true }
+    let key = r.string()?
+    marks.any({ a => std.bytes.eq(a.key, key) })
+}
+
 priv fn styled(mut d: Doc, mut u: Draft, mut c: Cursor, mut marks: Vec<Attr>, chunk: [u8], len: u64) fails { Error } {
     if len == 0 {
         for a in c.attrs {
@@ -165,8 +172,8 @@ priv fn styled(mut d: Doc, mut u: Draft, mut c: Cursor, mut marks: Vec<Attr>, ch
             let size = visible(it)
             if remaining == 0 && (restore.len() == 0 || size > 0) { break }
             if it.kind == 6 {
-                let m = mark_of(d.content(it))?
-                if marks.any({ a => a.key == m.key }) {
+                if sets_any(d.content(it), marks)? {
+                    let m = mark_of(d.content(it))?
                     restore.retain { a => a.key != m.key }
                     if get_attr(marks, m.key) != m.value { restore.push(move m) }
                     delete_item(d, mut u, c.right)
@@ -177,7 +184,7 @@ priv fn styled(mut d: Doc, mut u: Draft, mut c: Cursor, mut marks: Vec<Attr>, ch
                 if remaining < available { c.offset += remaining; break }
                 remaining -= available
             }
-            advance(d, mut c)?
+            step(d, mut c)
         }
     }
     minimize(d, mut c, mut restore, true)?
@@ -305,19 +312,24 @@ priv fn remove_range(d: Doc, mut u: Draft, mut c: Cursor, len: u32) fails { Erro
             i = it.next
         }
     }
-    // All that is in a deleted node is deleted too.
+    // All that is in a deleted node is deleted too. Most clocks then come in order.
+    todo.reverse()
+    let sequences: Vec<u32> = []
     while todo.try_pop() is .Some(node) {
         delete_item(d, mut u, node)
         let s = d.item(node).child
-        while s != 0 {
+        while s != 0 { sequences.push(s); s = d.sibling_of(s) }
+        let from = todo.len()
+        while sequences.try_pop() is .Some(s) {
             let i = if d.keyed(s) { d.last_of(s) } else { d.first_of(s) }
             while i != 0 {
                 let it = d.item(i)
                 if it.kind == 7 { todo.push(i) } else if it.kind > 1 { delete_item(d, mut u, i) }
                 i = it.next
             }
-            s = d.sibling_of(s)
         }
+        let (a, b) = (from, todo.len())
+        while a + 1 < b { b -= 1; todo.swap(a, b); a += 1 }
     }
 }
 

@@ -79,6 +79,8 @@ pub struct Doc {
     priv clients: Vec<Client> = []
     /// Client ids from low to high, with the place in `clients` in the lower half.
     priv order: Vec<u64> = []
+    /// The place in `clients` of most clients, by the low bits of their ids.
+    priv guess: Vec<u32> = []
     /// Blocks that wait for others, as in the update.
     priv waiting: std.BTreeMap<WaitKey, Vec<u8>> = std.BTreeMap.new<WaitKey, Vec<u8>>()
     /// Deletions of what is not here yet.
@@ -93,8 +95,8 @@ pub struct Doc {
     priv joins: Vec<u32> = []
 }
 
-// From this number of changes to one client on, one pass over all its blocks
-// is cheaper than to move the slots after each change.
+// One pass over so many blocks costs less than to look for one of them and to
+// move the slots after it.
 priv const BULK: u64 = 16
 // A type with this many sequences has them in `names`.
 priv const MANY: u32 = 16
@@ -105,7 +107,6 @@ pub fn Doc.new(client: u32) -> Doc {
     let d = Doc { client: client.to_u64() }
     d.items.push(Item {})
     d.branches.push(Sequence {})
-    d.chunks.push(Chunk {})
     d
 }
 
@@ -138,6 +139,8 @@ priv fn Doc.client_slot(d: Doc, client: u64) -> u64 {
         for i in 1..n { if d.clients[i].id == client { return i } }
         return n
     }
+    let likely = d.guess[client & (d.guess.len() - 1)].to_u64()
+    if likely < n && d.clients[likely].id == client { return likely }
     let at = d.client_rank(client)
     if at < n && (d.order[at] >> 32) == client { d.order[at] & 0xffff_ffff } else { n }
 }
@@ -214,6 +217,11 @@ pub fn Doc.index(mut d: Doc, i: u32) fails { Error } {
     if v == d.clients.len() {
         d.order.insert_copy(d.client_rank(id.client()), (id.client() << 32) | v) catch { NotFound { .. } => fail .Invalid }
         d.clients.push(Client { id: id.client() })
+        if d.guess.len() < 2 * d.clients.len() {
+            d.guess = Vec.filled<u32>(std.num.max(8, 2 * d.guess.len()), 0)
+            for k in 0..v { d.guess[d.clients[k].id & (d.guess.len() - 1)] = k.to_u32() }
+        }
+        d.guess[id.client() & (d.guess.len() - 1)] = v.to_u32()
     }
     let entry = (id.clock() << 32) | i.to_u64()
     let at = upper(d.clients[v].slots, id.clock())
@@ -275,12 +283,21 @@ priv fn Doc.shorten(mut d: Doc, i: u32, c: Cut, size: u64) fails { Error } {
 
 // Split the blocks of a client at many sorted clocks in one pass. One split at
 // a time moves the rest of the slots each time.
-priv fn Doc.split_all(mut d: Doc, v: u64, clocks: [u64]) fails { Error } {
-    let old = std.mem.take(mut d.clients[v].slots)
+priv fn Doc.split_all(mut d: Doc, v: u64, clocks: [u64]) -> bool fails { Error } {
+    let first = upper(d.clients[v].slots, clocks[0]) - 1
+    let end = upper(d.clients[v].slots, clocks[clocks.len() - 1])
+    // If the few changes are far apart, that costs less than the pass.
+    if end - first > 4 * BULK * clocks.len() { return false }
+    let old = d.clients[v].slots[first..end].to_vec()
     let slots = Vec.with_capacity<u64>(old.len() + clocks.len())
-    let result = try d.split_slots(old, clocks, mut slots)
-    if result is .Err(e) { d.clients[v].slots = move old; fail e }
-    d.clients[v].slots = move slots
+    d.split_slots(old, clocks, mut slots)?
+    let more = slots.len() - old.len()
+    if more == 0 { return true }
+    let len = d.clients[v].slots.len()
+    for _ in 0..more { d.clients[v].slots.push(0) }
+    d.clients[v].slots.copy_within(end + more, end, len - end)
+    let _ = std.slice.copy_from(mut d.clients[v].slots[first..end + more], slots)
+    true
 }
 
 priv fn Doc.split_slots(mut d: Doc, old: [u64], clocks: [u64], mut slots: Vec<u64>) fails { Error } {
@@ -326,8 +343,9 @@ priv fn Doc.cut_on(d: Doc, i: Item, from: Cut, n: u64, m: u64) -> Cut {
     Cut { at: from.at + c.at, torn: c.torn }
 }
 
-// Ask the commit to join this text to the text before it, if the two still touch.
+// Ask the commit to join this item to the one before it, if the two still touch.
 pub fn Doc.join(mut d: Doc, i: u32) {
+    if d.items[i.to_u64()].join { return }
     d.items[i.to_u64()].join = true
     d.joins.push(i)
 }
@@ -489,11 +507,28 @@ priv fn Doc.erase(mut d: Doc, range: Deletion) fails { Error } {
             let next = d.items[suffix.to_u64()].next
             if next != 0 { d.join(next) }
         }
-        d.deleted = true
-        d.save(i)
-        if d.items[i.to_u64()].child != 0 { d.dirty.push(i) }
-        d.empty(i, 1)
+        d.remove(i)
         id = Id { raw: id.raw + n }
+    }
+}
+
+priv fn Doc.remove(mut d: Doc, i: u32) {
+    d.deleted = true
+    d.save(i)
+    if d.items[i.to_u64()].child != 0 { d.dirty.push(i) }
+    d.empty(i, 1)
+}
+
+/// `erase` for many ranges of one client, at the ends of which its items are cut already.
+priv fn Doc.erase_all(mut d: Doc, v: u64, ranges: [Deletion]) {
+    let at = upper(d.clients[v].slots, ranges[0].id.clock()) - 1
+    let k: u64 = 0
+    while at < d.clients[v].slots.len() {
+        let entry = d.clients[v].slots[at]
+        while k < ranges.len() && ranges[k].end <= (entry >> 32) { k += 1 }
+        if k == ranges.len() { return }
+        if ranges[k].id.clock() <= (entry >> 32) && d.items[entry & 0xffff_ffff].kind > 1 { d.remove((entry & 0xffff_ffff).to_u32()) }
+        at += 1
     }
 }
 
@@ -672,10 +707,10 @@ pub fn Doc.settle(mut d: Doc, mut deletes: Vec<Deletion>) fails { Error } {
             if r.end > clock { d.early.push(Deletion { id: Id.of(client, std.num.max(r.id.clock(), clock)), end: r.end }) }
             n += 1
         }
-        if n - start > BULK / 2 && clock != 0 {
+        if n - start > 4 && deletes[start].id.clock() < clock {
             let cuts = Vec.with_capacity<u64>(2 * (n - start))
             for k in start..n { if deletes[k].id.clock() < clock { cuts.push(deletes[k].id.clock()); cuts.push(deletes[k].end) } }
-            d.split_all(v, cuts)?
+            if d.split_all(v, cuts)? { d.erase_all(v, deletes[start..n]); continue }
         }
         for k in start..n { d.erase(deletes[k])? }
     }
@@ -706,7 +741,7 @@ priv fn Doc.collect(mut d: Doc) {
             }
         }
         if d.items[k].kind > 1 { continue }
-        d.joins.push(i)
+        d.join(i)
         let child = d.items[k].child
         while child != 0 { d.unname(child); child = d.branches[child.to_u64()].sibling }
         child = d.items[k].child
@@ -840,27 +875,36 @@ priv fn Doc.absorb(mut d: Doc, i: u32, j: u32) -> bool {
 
 // Join what this transaction added, deleted or collected to its neighbors.
 priv fn Doc.squash(mut d: Doc) {
-    let ids = Vec.with_capacity<Id>(d.joins.len())
-    for i in d.joins { ids.push(d.items[i.to_u64()].id) }
-    if ids.len() > 1 { ids.sort_unstable() }
+    let ids = Vec.with_capacity<u64>(d.joins.len())
+    let sorted = true
+    for i in d.joins {
+        let id = d.items[i.to_u64()].id.raw
+        if ids.len() != 0 && id < ids[ids.len() - 1] { sorted = false }
+        ids.push(id)
+    }
+    if !sorted { std.slice.sort_u64(mut ids[..]) }
     let gone: Vec<u32> = []
     let from: u64 = 0
     while from < ids.len() {
-        let client = ids[from].client()
+        let client = ids[from] >> 32
         let v = d.client_slot(client)
         let to = from + 1
-        while to < ids.len() && ids[to].client() == client { to += 1 }
-        if to - from > BULK {
-            let n = std.num.max(upper(d.clients[v].slots, ids[from].clock()), 2) - 1
-            for k in n..d.clients[v].slots.len() {
+        while to < ids.len() && (ids[to] >> 32) == client { to += 1 }
+        let len = d.clients[v].slots.len()
+        // Each of these may go in the one before it.
+        let first = std.num.max(upper(d.clients[v].slots, ids[from] & 0xffff_ffff), 2) - 1
+        let end = std.num.min(upper(d.clients[v].slots, ids[to - 1] & 0xffff_ffff) + 1, len)
+        if first < end && end - first <= BULK * (to - from) {
+            let n = first
+            for k in first..end {
                 let entry = d.clients[v].slots[k]
                 if d.absorb((d.clients[v].slots[n - 1] & 0xffff_ffff).to_u32(), (entry & 0xffff_ffff).to_u32()) { gone.push((entry & 0xffff_ffff).to_u32()) }
                 else { d.clients[v].slots[n] = entry; n += 1 }
             }
-            d.clients[v].slots.truncate(std.num.min(n, d.clients[v].slots.len()))
-        } else {
+            if n != end { d.clients[v].slots.copy_within(n, end, len - end); d.clients[v].slots.truncate(len - (end - n)) }
+        } else if first < end {
             for k in from..to {
-                let at = upper(d.clients[v].slots, ids[k].clock())
+                let at = upper(d.clients[v].slots, ids[k] & 0xffff_ffff)
                 // First the block after this one, then this one.
                 for n in [at, at - 1] {
                     if n == 0 || n >= d.clients[v].slots.len() { continue }
@@ -970,7 +1014,7 @@ priv fn Doc.count(mut d: Doc) {
         let now = d.items[i.to_u64()]
         let s = now.seq.to_u64()
         d.items[i.to_u64()].saved = false
-        if now.kind <= 1 { d.joins.push(i) }
+        if now.kind <= 1 { d.join(i) }
         // Text can also have grown.
         d.branches[s].units = d.branches[s].units + visible(now) - visible(old)
         d.branches[s].bytes = d.branches[s].bytes + text_len(now) - text_len(old)
@@ -984,7 +1028,7 @@ priv fn Doc.count(mut d: Doc) {
         let s = it.seq.to_u64()
         d.branches[s].units += visible(it)
         d.branches[s].bytes += text_len(it)
-        if it.kind <= 1 { d.joins.push(k.to_u32()) }
+        if it.kind <= 1 { d.join(k.to_u32()) }
         if d.branches[s].chunks == 0 { continue }
         if bulk { d.drop_chunks(it.seq) } else if it.chunk == 0 { d.enter_chunk(k.to_u32()) }
     }
