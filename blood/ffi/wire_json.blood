@@ -2,7 +2,7 @@
 /// range are integers, and `{"$bytes": [..]}` is a byte string.
 namespace syncbase.ffi
 
-/// Write `j` as the inside of a frame. Without a tree of `WireValue`, which costs as much as the parse.
+/// Write `j` as the inside of a frame.
 fn write_json_wire(mut w: std.bytes.Bytes, j: syncbase.core.Json) fails { Failure } {
     match j {
         .Missing | .Null => syncbase.core.write_wire(mut w, .Null)
@@ -37,11 +37,76 @@ priv fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
     w.push_bytes(b)
 }
 
-fn encode_json_wire(j: syncbase.core.Json) -> Vec<u8> fails { Failure } {
-    let w = std.bytes.Bytes.new()
+fn encode_json_wire(json: [u8]) -> Vec<u8> fails { Failure } {
+    let w = std.bytes.Bytes.with_capacity(json.len())
     w.push_bytes(b"SBW\x01")
-    write_json_wire(mut w, j)?
+    if frame_of(mut w, json) { return w.into_vec() }
+    w.clear()
+    w.push_bytes(b"SBW\x01")
+    write_json_wire(mut w, parse(json)?)?
     w.into_vec()
+}
+
+/// Leave the text to `write_json_wire`: it is not valid, or has something rare.
+priv struct Rare {}
+
+/// Write a JSON text as the inside of a frame, or say that it is not for this.
+priv fn frame_of(mut w: std.bytes.Bytes, json: [u8]) -> bool {
+    let p = std.json.Pull.with_surrogates(json, .Reject)
+    let done: Option<()> = try write_next(mut w, mut p, 0)
+    done.is_some() && p.at_end()
+}
+priv fn write_next(mut w: std.bytes.Bytes, mut p: std.json.Pull, depth: u64) fails { Rare, std.json.Bad } {
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; w.push_byte(0) }
+        .Bool => w.push_byte(if p.read_bool()? { 3 } else { 2 })
+        .Number => {
+            let raw = p.read_raw()?
+            // A sign, a fraction, an exponent or many digits take the long way.
+            if raw.len() > 9 || raw.any({ b => b < '0' || b > '9' }) { write_number(mut w, raw)?; return }
+            let n: u32 = 0
+            for b in raw { n = n * 10 + (b - '0').to_u32() }
+            w.push_byte(4)
+            w.push_u32_le(n)
+        }
+        .Str => { w.push_byte(6); write_blob(mut w, p.read_str()?) }
+        .Array => {
+            if depth >= 127 { fail Rare {} }
+            p.enter_array()?
+            w.push_byte(8)
+            let at = w.len()
+            w.push_byte(0)
+            let n: u64 = 0
+            while p.next_elem_kind()?.is_some() { write_next(mut w, mut p, depth + 1)?; n += 1 }
+            put_count(mut w, at, n)?
+        }
+        .Object => {
+            if depth >= 127 { fail Rare {} }
+            p.enter_object()?
+            w.push_byte(9)
+            let at = w.len()
+            w.push_byte(0)
+            let n: u64 = 0
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                let key = std.json.key_str(raw)?
+                if key == "$$bytes" { fail Rare {} }
+                write_blob(mut w, key)
+                write_next(mut w, mut p, depth + 1)?
+                n += 1
+            }
+            put_count(mut w, at, n)?
+        }
+    }
+}
+/// The length of a list, once it is known, in the byte that waits for it at `at`.
+priv fn put_count(mut w: std.bytes.Bytes, at: u64, n: u64) fails { Rare } {
+    if n > 127 { fail Rare {} }
+    w.set(at, n.to_u8())
+}
+priv fn write_number(mut w: std.bytes.Bytes, raw: [u8]) fails { Rare } {
+    let j = syncbase.core.Json.parse(raw) catch { _ => fail Rare {} }
+    write_json_wire(mut w, j) catch { _ => fail Rare {} }
 }
 
 fn put_wire(mut w: std.json.Writer, v: syncbase.core.WireValue) {

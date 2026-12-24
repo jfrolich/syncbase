@@ -9,7 +9,7 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
             .Blob(syncbase.core.merge_builtin_crdt(codec, updates) catch { _ => fail crdt_refusal(codec, updates) })
         }
         OP_MERGE_YRS_UPDATES => .Blob(syncbase.yjs.merge_updates_v1(blobs_in(x.a)) catch { e => fail yjs_refusal(e) })
-        OP_ENCODE_WIRE_JSON => .Blob(encode_json_wire(parse(x.a)?)?)
+        OP_ENCODE_WIRE_JSON => .Blob(encode_json_wire(x.a)?)
         OP_DECODE_WIRE_JSON => {
             let data = blob_in(x.a)
             let v = syncbase.core.decode_wire(data) catch { _ => fail wire_refusal(data) }

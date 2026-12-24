@@ -333,6 +333,19 @@ fn text_past_the_end_of_bold_text_is_bold() {
     finish();
 }
 
+/// Where the short way to a frame ends: long lists and objects, numbers of more digits, `$bytes`.
+#[test]
+fn frames_of_long_lists_and_numbers_are_the_same() {
+    let list = |n: usize| format!("[{}]", vec!["7"; n].join(","));
+    let object = |n: usize| format!("{{{}}}", (0..n).map(|i| format!("\"k{i}\":{i}")).collect::<Vec<_>>().join(","));
+    let numbers = "[0,-0,7,-7,999999999,1000000000,2147483647,2147483648,4294967296,0.5,1e3,10E-1]";
+    let texts = [list(127), list(128), list(300), object(127), object(128), numbers.into(), format!("[{},{}]", list(3), object(200)),
+        "{\"a\":[{\"$bytes\":[1,2]},{\"$bytes\":[]}],\"$bytes\":3}".into(), "{\"\\u0024bytes\":[9]}".into(), " [ 1 , {} , [] ] ".into(),
+        "[01]".into(), "[1,]".into(), "[1] 2".into(), "[\"\\ud800\"]".into(), "[1".into()];
+    for j in texts { both(&format!("encode {j}"), || result(encode_wire_json(j.clone()))); }
+    finish();
+}
+
 #[test]
 fn functions_answer_the_same_text() {
     for j in ["1", "1.0", "-0.0", "1e300", "123456789012345678901", "18446744073709551615", "-9223372036854775808", "[]", "{}", "{\"b\":1,\"a\":{\"$bytes\":[1,2]}}", "{\"$bytes\":[256]}", "{\"$bytes\":1}", "{\"$bytes\":[1],\"x\":1}", "{\"$bytes\":[-1]}", "{\"a\":1,\"a\":2}", "\"\\u0000\\ud83e\\udd8a\"", "null"] {
