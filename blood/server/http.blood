@@ -15,6 +15,8 @@ pub struct Options {
     delta_retain: u64 = 50000
     /// Sets of caches per workspace: that many reads run at once.
     readers: u64 = 4
+    /// For the hashes of client event ids and row ids, which clients choose: random in a server.
+    id_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])
     /// Groups of threads that write and run jobs, each for a share of the workspaces.
     lanes: u64 = 4
     /// Threads that answer requests.

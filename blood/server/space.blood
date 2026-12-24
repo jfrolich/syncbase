@@ -23,19 +23,6 @@ fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -
     if lo+most >= r.events.len() { head } else { last }
 }
 
-/// Client event ids that were committed, for retries; the oldest go first.
-struct Known {
-    ids: std.Map<str,bool> = std.Map.new<str,bool>()
-    order: std.VecDeque<str> = std.VecDeque.new<str>()
-}
-fn Known.add(mut s: Known, e: syncbase.core.CommittedEvent) { for id in e.confirmed_client_ids() { s.add_id(id) } }
-priv fn Known.add_id(mut s: Known, id: str) {
-    if s.ids.contains(id) { return }
-    s.ids.insert(id.clone(),true)
-    s.order.push_back(id.clone())
-    if s.order.len() > MOST_IDS && s.order.pop_front() is .Some(old) { let _ = s.ids.remove(old) }
-}
-
 /// One workspace, shared by every thread. Each part has a lock of its own. Who needs several
 /// takes them in the order of the fields, and nobody waits for the network or a sync of the log
 /// under any of them.
@@ -85,12 +72,14 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     engine.set_block_cache_bytes(opts.cache_bytes/4)
     let replayed = log.with { mut w => try w.read_history(0) }
     let .Ok(events) = move replayed else { fail .Storage }
-    mark_moves(mut events)
+    mark_moves(mut events,opts.id_key)
     let head = engine.head_seq()
     let recent = Recent { head, covered: if events.is_empty() { head } else { events[0].event.seq-1 } }
-    let known = Known {}
+    let known = Known.new(opts.id_key)
     // Unless the store was put back to a state before that commit.
-    for (seq,id) in log.with({ mut w => std.mem.replace(mut w.old_ids,[]) }) { if seq <= head { known.add_id(id) } }
+    let old = log.with { mut w => std.mem.replace(mut w.old_ids,OldIds {}) }
+    known.reserve(old.count)
+    old.each(head) { id => known.add_id(id) }
     log.with { mut w => for h in events { w.ids.keep(h.event) } }
     for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
     Space { id: id.clone(), objects, caches: Caches.new(opts.readers,opts.cache_bytes/8*5),
@@ -162,23 +151,23 @@ priv fn syncbase.core.SchemaDescriptor.has_crdts(s: syncbase.core.SchemaDescript
 
 /// Take the events between a cursor and the durable head, a few at a time so that commits go on.
 /// `false` if the log no longer has them all.
-priv fn Space.events_after(s: Space, after: u64, head: u64, mut out: Catchup, schema: syncbase.core.SchemaDescriptor) -> bool needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+priv fn Space.events_after(s: Space, after: u64, head: u64, mut out: Catchup, opts: Options) -> bool needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let pos = after
     while pos < head {
         let held = s.recent.read { r =>
             if pos < r.covered { return false }
-            pos = r.each_after(pos,head,64) { h => out.take(h,schema) }
+            pos = r.each_after(pos,head,64) { h => out.take(h,opts.schema) }
             true
         }
         if held { continue }
         let files = s.log.with { mut w => w.files_after(pos) }
         if files.is_empty() || files[0].0 > pos+1 { return false }
         let older = read_files(files,pos)?
-        mark_moves(mut older)
+        mark_moves(mut older,opts.id_key)
         // A trim deletes the oldest files first: what it left must still reach the cursor.
         let first = s.log.with { mut w => w.first_seq() }
         if !(first is .Some(seq) && seq <= pos+1) { return false }
-        for h in older { if h.event.seq <= head { out.take(h,schema) } }
+        for h in older { if h.event.seq <= head { out.take(h,opts.schema) } }
         pos = head
     }
     true
@@ -217,7 +206,7 @@ fn Space.delta(s: Space, after: u64, groups: Vec<str>, limit: u64, binary: bool,
     let out = Catchup { batch: Batch.new(binary,head), groups: groups.clone(), limit }
     out.batch.delta = .Some((false,false))
     if after < head {
-        if !s.events_after(after,head,mut out,opts.schema)? {
+        if !s.events_after(after,head,mut out,opts)? {
             let again = Batch.new(binary,head)
             again.delta = .Some((true,false))
             return again

@@ -30,7 +30,7 @@ pub linear struct ServerWal {
     priv saved: Option<syncbase.core.Manifest> = .None
     ids: SavedIds
     /// The ids that were saved when the log was opened.
-    old_ids: Vec<(u64,str)>
+    old_ids: OldIds
 }
 
 pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.sys.Fs } fails { syncbase.core.ObjectError } {

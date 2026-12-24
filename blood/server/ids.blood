@@ -19,11 +19,30 @@ struct SavedIds {
     priv logged: Vec<(u64,str)> = []
 }
 
+/// The ids that a workspace had saved when it opened: the files, and where their records are.
+struct OldIds { priv files: Vec<Vec<u8>> = [], priv records: Vec<SavedRecord> = [], count: u64 = 0 }
+/// The ids of one record, and the seq of its last event.
+@derive(Copy)
+priv struct SavedRecord { file: u64, at: u64, count: u64, seq: u64 }
+/// Those of events up to `head`, oldest first.
+fn OldIds.each(o: OldIds, head: u64, f: |[u8]|) {
+    for r in o.records {
+        if r.seq > head { continue }
+        let data = o.files[r.file].view_of()
+        let at = r.at
+        for _ in 0..r.count {
+            let n = std.bytes.load_u32_le(data,at).to_u64()
+            f(data[at+4..at+4+n])
+            at += 4+n
+        }
+    }
+}
+
 /// The saved ids of a workspace, each with the seq of the last event of its record. A damaged file
 /// counts up to the damage.
-fn SavedIds.open(root: str) -> (SavedIds,Vec<(u64,str)>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+fn SavedIds.open(root: str) -> (SavedIds,OldIds) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let s = SavedIds { dir: "$root/ids" }
-    let out: Vec<(u64,str)> = []
+    let out = OldIds {}
     if !(std.sys.Fs.exists(s.dir) catch { _ => fail .Storage }) { return (s,out) }
     let names: Vec<(u64,str)> = []
     let entries = std.sys.Fs.list_lossless(s.dir) catch { _ => fail .Storage }
@@ -35,29 +54,33 @@ fn SavedIds.open(root: str) -> (SavedIds,Vec<(u64,str)>) needs { std.sys.Fs } fa
     names.sort_by_key { f => f.0 }
     for (_,path) in names {
         let data = std.sys.Fs.read(path) catch { _ => fail .Storage }
-        let before = out.len()
+        let before = out.count
         let end: u64 = 0
         while data.len()-end >= 8 {
             let len = std.bytes.load_u32_le(data,end).to_u64()
             if len > data.len()-end-8 { break }
             let payload = data.view_of()[end+8..end+8+len]
             if std.hash.crc32(payload) != std.bytes.load_u32_le(data,end+4) { break }
-            let .Ok(ids) = try read_ids(payload) else { break }
-            for pair in ids { out.push(pair.clone()) }
+            let .Ok((seq,count,at)) = try check_ids(payload) else { break }
+            out.records.push(SavedRecord { file: out.files.len(), at: end+8+at, count, seq })
+            out.count += count
             end += len+8
         }
-        s.files.push(IdFile { path: path.clone(), count: out.len()-before, end })
+        s.files.push(IdFile { path: path.clone(), count: out.count-before, end })
+        out.files.push(move data)
     }
     (s,out)
 }
-priv fn read_ids(payload: [u8]) -> Vec<(u64,str)> fails { syncbase.core.Error } {
+/// The seq of a record, how many ids it has and where they begin.
+priv fn check_ids(payload: [u8]) -> (u64,u64,u64) fails { syncbase.core.Error } {
     let r = syncbase.core.Input.new(payload)
     if r.byte()? != IDS_VERSION { fail .Corrupt }
     let seq = r.varint()?
-    let out: Vec<(u64,str)> = []
-    for _ in 0..r.varint()? { out.push((seq,r.text()?)) }
-    let _ = r.byte() catch { syncbase.core.Error.Eof => return out, e => fail e }
-    fail .Corrupt
+    let count = r.varint()?
+    let at = payload.len()-r.remaining()
+    for _ in 0..count { if !std.bytes.is_valid_utf8(r.blob()?) { fail .Corrupt } }
+    if r.remaining() > 0 { fail .Corrupt }
+    (seq,count,at)
 }
 
 /// Keep the ids of an event of the log for when it leaves it.
@@ -105,7 +128,8 @@ fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbas
     }
     s.files[last].end += record.len()
     s.files[last].count += n
-    s.logged = [s.logged[i].clone() for i in n..s.logged.len()]
+    let i: u64 = 0
+    s.logged.retain { _ => i += 1; i > n }
     let count: u64 = 0
     for f in s.files { count += f.count }
     while count-s.files[0].count >= MOST_IDS {

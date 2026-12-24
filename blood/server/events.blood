@@ -25,9 +25,9 @@ fn shares(mine: Vec<str>, list: Vec<str>) -> bool {
 }
 
 /// Find the events of a log, or its end, that may have moved a row to other groups.
-fn mark_moves(mut events: Vec<History>) {
+fn mark_moves(mut events: Vec<History>, id_key: std.crypto.SipKey) {
     // The last event of each row.
-    let last = std.Map.with_capacity<str,u64>(events.len())
+    let last = std.SecureMap.with_key_and_capacity<str,u64>(id_key,events.len())
     for i in 0..events.len() {
         let key = "${events[i].event.op.key.model.len()}:"
         key.push(events[i].event.op.key.model)

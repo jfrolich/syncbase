@@ -20,7 +20,7 @@ test "the engine recovers grouped server events, persists the flush and remember
         {
             let s = Space.open(tmp.path(),"a/b",opts)?
             defer s.close()
-            assert s.head() == 1 && s.known.with({ mut k => k.ids.contains("a") })
+            assert s.head() == 1 && s.known.with({ mut k => k.contains("a") })
             assert s.delta(0,["g"],0,false,opts)?.events.n == 1 && s.delta(0,["b"],0,false,opts)?.events.n == 0
             let force = true
             while s.step(opts,mut force) ?? false {}
@@ -158,7 +158,7 @@ test "a failed write fails its commit, and stops the workspace if the log has it
         defer s.close()
         let last: u64 = 0
         for h in s.log.with({ mut w => try w.read_history(0) })? { assert h.event.seq == last+1; last += 1 }
-        for id in acked { assert s.known.with({ mut k => k.ids.contains(id) }) }
+        for id in acked { assert s.known.with({ mut k => k.contains(id) }) }
         assert put(s,"f",opts)
     } } }
     assert failed > 0 && stopped > 0

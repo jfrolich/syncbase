@@ -147,7 +147,7 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
 
 pub fn main() -> u8 {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live,
-        std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        std.sys.SystemProcess, std.sys.Random.Live, std.sys.Signals.Live, std.sys.Net.Live, std.sys.Poll.Live } {
         let args = std.os.args()
         let .Some(path) = arg(args,"schema") else { return usage("--schema <schema.json | syncbase.lock.json> is required") }
         let .Ok(data) = try std.sys.Fs.read(path) else { return usage("--schema $path: cannot read schema") }
@@ -163,6 +163,8 @@ pub fn main() -> u8 {
             cache_bytes: number(args,"cache-mb",256) << 20, flush_rows: number(args,"flush-rows",8192),
             compact_l0: number(args,"compact-l0",4), job_step_us: number(args,"job-step-us",500),
             max_group_mutations: number(args,"max-group-mutations",20000), delta_retain: number(args,"delta-retain",50000) }
+        let .Ok(id_key) = try std.crypto.SipKey.random() else { return usage("the system has no random numbers") }
+        opts.id_key = id_key
         let host = arg(args,"host") ?? "127.0.0.1"
         let port = number(args,"port",0)
         opts.lanes = number(args,"lanes",4)

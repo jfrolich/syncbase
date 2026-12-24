@@ -96,7 +96,7 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
             let models: Vec<str> = [op.key.model.clone()]
             if op.action is .Batch(children) { for child in children { models.push(child.key.model.clone()) } }
             if models.any({ name => name.starts_with("__sb_") }) { reject(mut answers[i],ids,"forbidden: reserved system model"); continue }
-            if !ids.any({ id => !known.ids.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
+            if !ids.any({ id => !known.contains(id) && !seen.contains(id) }) { answers[i].acked.append_cloned(ids); continue }
             let unknown: Option<str> = .None
             for name in models { if e.schema.get_model(name) is .None { unknown = .Some(name.clone()); break } }
             if unknown is .Some(name) { reject(mut answers[i],ids,"unknown model: $name"); continue }
