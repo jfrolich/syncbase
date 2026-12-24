@@ -74,7 +74,7 @@ fn compaction_leaves_a_field_that_holds_a_large_client_id() {
 /// What a document with nothing in it can do with `update`, while `waiting` waits.
 fn plan(update: &[u8], waiting: &[u8]) -> yjs::Plan {
     let read = |u| yjs::YjsUpdate::read(u).unwrap();
-    yjs::plan(&read(update), &read(waiting), |_| 0, |_| false)
+    yjs::plan(read(update), read(waiting), |_| 0, |_| false)
 }
 
 #[test]
@@ -85,8 +85,10 @@ fn blocks_go_in_when_all_they_need_is_there() {
     let b = [1, 1, 6, 0, 132, 5, 0, 1, 98, 0];
     let c = [1, 1, 5, 1, 132, 6, 0, 1, 99, 0];
     let all = yjs::merge_updates(&[c, b].iter().map(|x| &x[..]).chain([&a[..]]).collect::<Vec<_>>()).unwrap();
-    assert_eq!(plan(&a, none), yjs::Plan { now: None, later: vec![] });
-    assert_eq!(plan(&all, none), yjs::Plan { now: None, later: vec![] });
+    for u in [&a[..], &all] {
+        let p = plan(u, none);
+        assert_eq!((p.now, p.later), (None, vec![]));
+    }
     // Without "a" all wait, in one update that does not grow when they come again.
     let held = plan(&c, &plan(&b, none).later).later;
     assert_eq!(plan(&b, &held).later, held);

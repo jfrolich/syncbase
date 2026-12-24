@@ -28,6 +28,9 @@ impl std::error::Error for YjsError {}
 
 type Result<T> = std::result::Result<T, YjsError>;
 
+/// Values nested deeper than this can overflow the stack of `yrs`.
+pub const MAX_DEPTH: usize = 512;
+
 const GC: u8 = 0;
 const DELETED: u8 = 1;
 const JSON: u8 = 2;
@@ -61,6 +64,8 @@ pub struct Id {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Whether to leave it to `yrs` to check that text is UTF-8.
+    trusts: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -124,6 +129,30 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(self.buf()?).map_err(|_| YjsError::Invalid)
     }
 
+    fn skip_string(&mut self) -> Result<()> {
+        if self.trusts { self.buf().map(drop) } else { self.string().map(drop) }
+    }
+
+    /// Skip a text; its length in UTF-16 units, and whether some characters have two.
+    #[inline]
+    fn text(&mut self) -> Result<(u32, bool)> {
+        let text = if self.trusts { self.buf()? } else { self.string()?.as_bytes() };
+        Ok(units(text))
+    }
+
+    /// Read a delete set: calls `f` with a client, and the start and end of each range.
+    #[inline]
+    fn deletes(&mut self, mut f: impl FnMut(u32, u32, u32)) -> Result<()> {
+        for _ in 0..self.count(2)? {
+            let client = self.client()?;
+            for _ in 0..self.count(2)? {
+                let clock = self.num()?;
+                f(client, clock, clock.checked_add(self.num()?).ok_or(YjsError::Invalid)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Skip a lib0 `any` value, and return how deep it is nested.
     fn any(&mut self) -> Result<usize> {
         let mut open: Vec<(u32, bool)> = Vec::new();
@@ -171,11 +200,6 @@ impl<'a> Reader<'a> {
                 self.string()?;
             }
         }
-    }
-
-    fn json(&mut self) -> Result<()> {
-        serde_json::from_str::<serde::de::IgnoredAny>(self.string()?).map_err(|_| YjsError::Invalid)?;
-        Ok(())
     }
 
     /// A count of things that take `size` bytes or more each.
@@ -232,13 +256,9 @@ impl<'a> Block<'a> {
     }
 
     /// Whether `yrs` must get this block, or give it back, in another form.
+    #[inline]
     fn special(&self) -> bool {
         self.kind == JSON || self.kind == DOC || (self.kind == TYPE && self.content[0] == XML_HOOK)
-    }
-
-    /// Whether text has characters of two UTF-16 units.
-    fn wide(&self) -> bool {
-        self.kind == STRING && self.content.iter().any(|&b| b >= 0xf0)
     }
 
     /// The block from `clock` on, which is inside it.
@@ -261,7 +281,8 @@ impl<'a> Block<'a> {
         Block { kind: GC, origin: None, right: None, parent: Parent::Unnamed, keyed: false, key: None, ..*self }
     }
 
-    fn read(r: &mut Reader<'a>, id: Id, depth: &mut usize) -> Result<Block<'a>> {
+    #[inline]
+    fn read(r: &mut Reader<'a>, id: Id, has: &mut Has) -> Result<Block<'a>> {
         let info = r.byte()?;
         let kind = info & 31;
         let mut b = Block { id, len: 1, kind, origin: None, right: None, parent: Parent::Unnamed, keyed: info & 32 != 0, key: None, content: &[], from: 0 };
@@ -294,33 +315,39 @@ impl<'a> Block<'a> {
                 JSON => {
                     b.len = r.count(1)?;
                     for _ in 0..b.len {
-                        r.string()?;
+                        r.skip_string()?;
                     }
                 }
                 BINARY => {
                     r.buf()?;
                 }
-                STRING => b.len = utf16(r.string()?.as_bytes()),
-                EMBED => r.json()?,
+                STRING => {
+                    let (len, wide) = r.text()?;
+                    b.len = len;
+                    has.wide |= wide;
+                }
+                EMBED => {
+                    r.skip_string()?;
+                }
                 FORMAT => {
-                    r.string()?;
-                    r.json()?;
+                    r.skip_string()?;
+                    r.skip_string()?;
                 }
                 TYPE => match r.byte()? {
                     0 | 1 | 2 | 4 | 6 | 9 | 15 => {}
                     XML_ELEMENT | XML_HOOK => {
-                        r.string()?;
+                        r.skip_string()?;
                     }
                     _ => return Err(YjsError::Invalid),
                 },
                 ANY => {
                     b.len = r.count(1)?;
                     for _ in 0..b.len {
-                        *depth = r.any()?.max(*depth);
+                        has.depth = r.any()?.max(has.depth);
                     }
                 }
                 DOC => {
-                    r.string()?;
+                    r.skip_string()?;
                     r.any()?;
                 }
                 // Only `yrs` makes these. They pass as they are.
@@ -335,6 +362,8 @@ impl<'a> Block<'a> {
             }
             b.content = &r.data[start..r.pos];
         }
+        has.values |= matches!(kind, JSON | BINARY | ANY | DOC);
+        has.special |= b.special();
         // The last clock is never used, so that an end fits as well.
         if b.len > u32::MAX - id.clock {
             return Err(YjsError::Invalid);
@@ -364,7 +393,7 @@ impl<'a> Block<'a> {
         if let Some(key) = self.key {
             put_buf(out, key.as_bytes());
         }
-        let mut r = Reader { data: self.content, pos: 0 };
+        let mut r = Reader { data: self.content, pos: 0, trusts: false };
         match self.kind {
             GC | DELETED | SKIP => put(out, self.len),
             JSON | ANY => {
@@ -378,9 +407,9 @@ impl<'a> Block<'a> {
             }
             STRING if self.from > 0 => {
                 let text = r.string().unwrap_or_default();
-                let (at, torn) = byte_at(text, self.from);
+                let (at, unit) = byte_at(text, self.from);
                 // Yjs replaces both halves of a character that is cut in two.
-                let mark = if torn { "\u{fffd}" } else { "" };
+                let mark = if unit > self.from { "\u{fffd}" } else { "" };
                 put(out, (mark.len() + text.len() - at) as u32);
                 out.extend_from_slice(mark.as_bytes());
                 out.extend_from_slice(&text.as_bytes()[at..]);
@@ -415,10 +444,10 @@ impl<'a> Block<'a> {
 
     /// Whether this is a subdocument in the form for `yrs`.
     fn is_mark(&self) -> bool {
-        let data = Reader { data: self.content, pos: 0 }.buf().unwrap_or_default();
+        let data = Reader { data: self.content, pos: 0, trusts: false }.buf().unwrap_or_default();
         // Only what can be read back, as a peer can write such bytes itself.
         let is_doc = |data| {
-            let mut r = Reader { data, pos: 0 };
+            let mut r = Reader { data, pos: 0, trusts: false };
             r.string().is_ok() && r.any().is_ok() && r.pos == data.len()
         };
         self.kind == BINARY && data.strip_prefix(DOC_MARK).is_some_and(is_doc)
@@ -453,31 +482,38 @@ fn put_buf(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// UTF-16 units of UTF-8 text.
-fn utf16(s: &[u8]) -> u32 {
-    // In chunks, so that the sums fit in bytes and the compiler can use SIMD.
-    s.chunks(64)
-        .map(|c| {
-            let mut n = 0u8;
-            for &b in c {
-                n += u8::from(b & 0xc0 != 0x80) + u8::from(b >= 0xf0);
-            }
-            u32::from(n)
-        })
-        .sum()
+/// UTF-16 units of UTF-8 text, or of a part of it: a character counts where it
+/// starts. And whether a character has two units.
+fn units(s: &[u8]) -> (u32, bool) {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let (words, rest) = s.as_chunks::<8>();
+    let (mut inside, mut pairs) = (0, 0);
+    for word in words {
+        let x = u64::from_le_bytes(*word);
+        if x & HIGH != 0 {
+            // Bytes 10xxxxxx are inside a character, and 1111xxxx start one of two units.
+            inside += (x & !(x << 1) & HIGH).count_ones();
+            pairs += (x & (x << 1) & (x << 2) & (x << 3) & HIGH).count_ones();
+        }
+    }
+    for &b in rest {
+        inside += u32::from(b & 0xc0 == 0x80);
+        pairs += u32::from(b >= 0xf0);
+    }
+    (s.len() as u32 + pairs - inside, pairs > 0)
 }
 
-/// The byte where UTF-16 unit `at` starts, or the end of the character that
-/// it cuts in two and `true`.
-pub fn byte_at(text: &str, at: u32) -> (usize, bool) {
+/// The byte where UTF-16 unit `at` starts, and that unit. If `at` is inside a
+/// character, those after it, and if the text is shorter, those of its end.
+pub fn byte_at(text: &str, at: u32) -> (usize, u32) {
     let bytes = text.as_bytes();
     let (mut pos, mut n) = (0, 0);
     for c in bytes.chunks(64) {
-        let units = utf16(c);
-        if n + units >= at {
+        let (len, _) = units(c);
+        if n + len >= at {
             break;
         }
-        n += units;
+        n += len;
         pos += c.len();
     }
     // A chunk can end inside a character, whose units count where it starts.
@@ -491,7 +527,7 @@ pub fn byte_at(text: &str, at: u32) -> (usize, bool) {
         n += ch.len_utf16() as u32;
         pos += ch.len_utf8();
     }
-    (pos, n > at)
+    (pos, n)
 }
 
 /// The blocks of one client in an update, in the order of their clocks.
@@ -500,27 +536,33 @@ pub struct Section<'a> {
     pub blocks: Vec<Block<'a>>,
 }
 
+/// What the blocks of an update have, for those who treat it apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Has {
+    /// A block that `yrs` must get, or gives back, in another form.
+    pub special: bool,
+    /// Characters of two UTF-16 units.
+    pub wide: bool,
+    /// Values, which belong in arrays and maps but can be in a text.
+    pub values: bool,
+    /// How deep values are nested. `yrs` reads them recursively.
+    pub depth: usize,
+}
+
 pub struct YjsUpdate<'a> {
     pub sections: Vec<Section<'a>>,
     /// The bytes of the delete set.
     deletes: &'a [u8],
-    /// Whether `yrs` must get a block, or gives it back, in another form.
-    pub special: bool,
+    pub has: Has,
     /// Whether it has gaps, empty blocks, or two lists of deletions of one client.
     holes: bool,
-    /// Whether a text has characters of two UTF-16 units.
-    pub wide: bool,
-    /// Whether it has values, which belong in arrays and maps but can be in a text.
-    pub values: bool,
-    /// How deep a value is nested. `yrs` reads values recursively.
-    pub depth: usize,
 }
 
 impl<'a> YjsUpdate<'a> {
     pub fn read(data: &'a [u8]) -> Result<Self> {
-        let mut r = Reader { data, pos: 0 };
+        let mut r = Reader { data, pos: 0, trusts: false };
         let clients = r.count(3)?;
-        let mut u = YjsUpdate { sections: Vec::with_capacity(clients as usize), deletes: &[0], special: false, holes: false, wide: false, values: false, depth: 0 };
+        let mut u = YjsUpdate { sections: Vec::with_capacity(clients as usize), deletes: &[0], has: Has::default(), holes: false };
         for _ in 0..clients {
             let count = r.num()?;
             let mut id = r.id()?;
@@ -529,13 +571,10 @@ impl<'a> YjsUpdate<'a> {
             }
             let mut blocks = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let b = Block::read(&mut r, id, &mut u.depth)?;
+                let b = Block::read(&mut r, id, &mut u.has)?;
                 id.clock = b.end();
                 // `yrs` up to 0.27 wrote empty blocks when it cut a character.
                 if b.kind != SKIP && b.len != 0 {
-                    u.special |= b.special();
-                    u.wide |= b.wide();
-                    u.values |= matches!(b.kind, JSON | BINARY | ANY | DOC);
                     blocks.push(b);
                 } else {
                     u.holes = true;
@@ -545,16 +584,28 @@ impl<'a> YjsUpdate<'a> {
         }
         let start = r.pos;
         let mut clients = Vec::new();
-        for _ in 0..r.count(2)? {
-            clients.push(r.client()?);
-            for _ in 0..r.count(2)? {
-                let clock = r.num()?;
-                clock.checked_add(r.num()?).ok_or(YjsError::Invalid)?;
-            }
-        }
+        r.deletes(|client, _, _| clients.push(client))?;
+        clients.dedup();
         u.deletes = &data[start..r.pos];
         u.holes |= repeats(clients);
         Ok(u)
+    }
+
+    /// Check the JSON of marks and embeds, which reading does not.
+    pub fn check_json(&self) -> Result<()> {
+        for b in self.sections.iter().flat_map(|s| &s.blocks) {
+            let mut r = Reader { data: b.content, pos: 0, trusts: false };
+            match b.kind {
+                EMBED => {}
+                FORMAT => drop(r.string()?),
+                _ => continue,
+            }
+            let json = r.string()?;
+            if json != "null" && json != "{}" && json != "true" {
+                serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| YjsError::Invalid)?;
+            }
+        }
+        Ok(())
     }
 
     /// The same update in another form.
@@ -586,7 +637,7 @@ struct Range {
 
 /// The ranges of a delete set that was read before, without empty ones.
 fn ranges(data: &[u8]) -> impl Iterator<Item = Range> + '_ {
-    let mut r = Reader { data, pos: 0 };
+    let mut r = Reader { data, pos: 0, trusts: false };
     let mut clients = r.num().unwrap_or(0);
     let (mut client, mut left) = (0, 0);
     std::iter::from_fn(move || loop {
@@ -658,6 +709,7 @@ pub fn merge_updates<T: AsRef<[u8]>>(updates: &[T]) -> Result<Vec<u8>> {
     let (mut blocks, mut deletes) = (Vec::new(), Vec::new());
     for data in updates {
         let u = YjsUpdate::read(data.as_ref())?;
+        u.check_json()?;
         blocks.extend(u.sections.into_iter().flat_map(|s| s.blocks));
         deletes.extend(ranges(u.deletes));
     }
@@ -686,6 +738,55 @@ pub struct Plan {
     pub now: Option<Vec<u8>>,
     /// What must wait for other updates, or empty.
     pub later: Vec<u8>,
+    /// The clocks of the clients in the update once `now` is in the document.
+    pub clocks: Vec<Id>,
+}
+
+/// Whether a document with these clocks can take an update as it is, checked in
+/// one pass. `None` if [`plan`] must look at it. `clocks`
+/// gets the clocks of the clients in the update after it. Marks and embeds can
+/// have JSON that is none, which `yrs` refuses.
+pub fn is_ready(update: &[u8], clocks: &mut Vec<Id>, clock: impl Fn(u32) -> u32, is_type: impl Fn(Id) -> bool) -> Result<Option<Has>> {
+    clocks.clear();
+    let mut r = Reader { data: update, pos: 0, trusts: true };
+    let mut has = Has::default();
+    let mut types: Vec<Id> = Vec::new();
+    let order = |a: Id, b: Id| b.client.cmp(&a.client).then(a.clock.cmp(&b.clock));
+    // The clients come from high to low.
+    let known = |clocks: &[Id], client: u32| {
+        let i = clocks.partition_point(|id| id.client > client);
+        clocks.get(i).filter(|id| id.client == client).map_or_else(|| clock(client), |id| id.clock)
+    };
+    for _ in 0..r.count(3)? {
+        let count = r.num()?;
+        let mut id = r.id()?;
+        if count == 0 || clocks.last().is_some_and(|last| last.client <= id.client) || clock(id.client) != id.clock {
+            return Ok(None);
+        }
+        for _ in 0..count {
+            let b = Block::read(&mut r, id, &mut has)?;
+            let here = |n: Id| n.client == id.client || n.clock < known(clocks, n.client);
+            let placed = match b.parent {
+                Parent::Type(parent) => types.binary_search_by(|t| order(*t, parent)).is_ok() || is_type(parent),
+                _ => true,
+            };
+            if b.kind == SKIP || b.len == 0 || has.special || !placed || !b.needs().all(here) {
+                return Ok(None);
+            }
+            if b.is_type() {
+                types.push(id);
+            }
+            id.clock = b.end();
+        }
+        clocks.push(id);
+    }
+    let (mut ready, mut last) = (true, None);
+    r.deletes(|client, _, end| {
+        ready &= last.is_none_or(|l| l >= client) && end <= known(clocks, client);
+        last = Some(client);
+    })?;
+    // A client with two lists is rare enough to be left to `plan`.
+    Ok((ready && has.depth <= MAX_DEPTH).then_some(has))
 }
 
 /// The blocks of one client. Those before `at` can go in. Of these, the first
@@ -706,11 +807,12 @@ struct Group<'a> {
 ///
 /// `is_type` is asked for blocks in the document. As in Yjs, what is in
 /// something that is no type is collected; `yrs` refuses such an update.
-pub fn plan(update: &YjsUpdate<'_>, waiting: &YjsUpdate<'_>, clock: impl Fn(u32) -> u32, is_type: impl Fn(Id) -> bool) -> Plan {
-    let mut same = !update.special && waiting.sections.is_empty() && waiting.deletes == [0];
+pub fn plan(update: YjsUpdate<'_>, waiting: YjsUpdate<'_>, clock: impl Fn(u32) -> u32, is_type: impl Fn(Id) -> bool) -> Plan {
+    let mut same = !update.has.special && waiting.sections.is_empty() && waiting.deletes == [0];
     let group = |client, blocks| Group { client, blocks, at: 0, new: 0, clock: clock(client), waiters: BinaryHeap::new() };
+    let deletes = (waiting.deletes, update.deletes);
     let mut groups: Vec<Group<'_>> = if same && !update.holes && !update.irregular() {
-        update.sections.iter().map(|s| group(s.client, s.blocks.clone())).collect()
+        update.sections.into_iter().map(|s| group(s.client, s.blocks)).collect()
     } else {
         same = false;
         // As in Yjs, new blocks come before those that waited.
@@ -782,7 +884,7 @@ pub fn plan(update: &YjsUpdate<'_>, waiting: &YjsUpdate<'_>, clock: impl Fn(u32)
         }
     }
     let (mut now, mut later) = (Vec::new(), Vec::new());
-    for r in ranges(waiting.deletes).chain(ranges(update.deletes)) {
+    for r in ranges(deletes.0).chain(ranges(deletes.1)) {
         let known = groups.binary_search_by_key(&Reverse(r.client), |g| Reverse(g.client)).map_or_else(|_| clock(r.client), |j| groups[j].clock);
         if r.clock < known {
             now.push(Range { end: r.end.min(known), ..r });
@@ -791,20 +893,22 @@ pub fn plan(update: &YjsUpdate<'_>, waiting: &YjsUpdate<'_>, clock: impl Fn(u32)
             later.push(Range { clock: r.clock.max(known), ..r });
         }
     }
+    let clocks = groups.iter().map(|g| Id { client: g.client, clock: g.clock }).collect();
     let waits = later.len() + groups.iter().map(|g| g.blocks.len() - g.at).sum::<usize>();
     if same && waits == 0 {
-        return Plan { now: None, later: Vec::new() };
+        return Plan { now: None, later: Vec::new(), clocks };
     }
     let part = |f: fn(&Group<'_>) -> std::ops::Range<usize>| groups.iter().flat_map(|g| g.blocks[f(g)].iter().copied()).collect();
     Plan {
         now: Some(write_blocks(part(|g| 0..g.new), now, Form::Yrs)),
         later: if waits == 0 { Vec::new() } else { write_blocks(part(|g| g.at..g.blocks.len()), later, Form::Same) },
+        clocks,
     }
 }
 
 /// The clocks in a state vector. Bytes after it are ignored, as in Yjs.
 pub fn read_state_vector(data: &[u8]) -> Result<Vec<Id>> {
-    let mut r = Reader { data, pos: 0 };
+    let mut r = Reader { data, pos: 0, trusts: false };
     (0..r.count(2)?).map(|_| r.id()).collect()
 }
 

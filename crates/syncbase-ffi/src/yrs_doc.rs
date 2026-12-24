@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use yrs::block::ClientID;
-use syncbase_core::yjs::{self, Form, YjsUpdate};
+use syncbase_core::yjs::{self, Form, Id, YjsUpdate};
 use yrs::types::text::YChange;
 use yrs::types::{Attrs, SharedRef};
 use yrs::updates::decoder::Decode;
@@ -140,26 +140,6 @@ fn json_map_to_attrs(map: &JsonMap<String, JsonValue>) -> Attrs {
 /// Whether text has characters of two UTF-16 units.
 fn is_wide(text: &str) -> bool {
     text.bytes().any(|b| b >= 0xf0)
-}
-
-/// `at`, or the end of the character that it is inside of.
-fn whole<T: ReadTxn>(text: &impl Text, txn: &T, at: u32) -> u32 {
-    let mut left = at;
-    for diff in text.diff(txn, YChange::identity) {
-        let Out::Any(Any::String(s)) = diff.insert else {
-            left = left.saturating_sub(1);
-            continue;
-        };
-        let (byte, torn) = yjs::byte_at(&s, left);
-        if torn {
-            return at + 1;
-        }
-        if byte < s.len() {
-            return at;
-        }
-        left -= s.encode_utf16().count() as u32;
-    }
-    at
 }
 
 fn parse_marks_json(marks_json: &str) -> FfiResult<Attrs> {
@@ -522,9 +502,6 @@ fn path_inside_fragment<T: ReadTxn>(
     Some(rev_path)
 }
 
-/// Values nested deeper than this can overflow the stack, in `yrs` and here.
-const MAX_DEPTH: usize = 512;
-
 struct State {
     doc: Doc,
     /// An update with what waits for other updates, or empty.
@@ -532,6 +509,10 @@ struct State {
     /// Whether `doc` has blocks in another form than that of Yjs.
     special: bool,
     has: Has,
+    /// The clocks of `doc`, since a state vector of `yrs` is a new map each
+    /// time. That of its own client is right unless `edited`.
+    clocks: HashMap<u32, u32>,
+    edited: bool,
 }
 
 /// What a text in the document can have, so that others need no search for it.
@@ -565,6 +546,8 @@ impl YrsDocument {
                 waiting: Vec::new(),
                 special: false,
                 has: Has::default(),
+                clocks: HashMap::new(),
+                edited: false,
             }),
         }
     }
@@ -588,6 +571,7 @@ impl YrsDocument {
         f(&text, &mut txn, state.has);
         let update = txn.encode_update_v1();
         drop(txn);
+        state.edited = true;
         state.has.wide |= is_wide(adds);
         update
     }
@@ -604,6 +588,7 @@ impl YrsDocument {
         f(&fragment, &mut txn, state.has)?;
         let update = txn.encode_update_v1();
         drop(txn);
+        state.edited = true;
         // JSON can also escape such characters.
         state.has.wide |= is_wide(adds) || adds.contains("\\u");
         Ok(update)
@@ -620,22 +605,52 @@ impl State {
     }
 }
 
-/// `index` and the end of `len` units from there, both in the text and at whole characters.
+/// `index` and the end of `len` units from there, both in the text. One inside
+/// a character of two units (`wide`) moves to the end of the character.
 fn clamp<T: ReadTxn>(text: &impl Text, txn: &T, wide: bool, index: u32, len: u32) -> (u32, u32) {
     let total = text.len(txn);
-    let at = |i: u32| if wide && i > 0 && i < total { whole(text, txn, i) } else { i.min(total) };
-    let start = at(index);
-    (start, if len == 0 { start } else { at(start.saturating_add(len)) })
+    let mut at = index.min(total);
+    let mut first = None;
+    if wide && at < total && (at > 0 || len > 0) {
+        let mut start = 0;
+        for diff in text.diff(txn, YChange::identity) {
+            let run = match &diff.insert {
+                Out::Any(Any::String(s)) => s,
+                _ => " ",
+            };
+            // From the place found before, so that each text is read once.
+            let (mut byte, mut unit) = (0, start);
+            loop {
+                let (end, units) = yjs::byte_at(&run[byte..], at - unit);
+                (byte, unit) = (byte + end, unit + units);
+                if unit < at || (unit == at && byte == run.len()) {
+                    break;
+                }
+                at = unit;
+                if let Some(first) = first {
+                    return (first, at);
+                }
+                if len == 0 {
+                    return (at, at);
+                }
+                first = Some(at);
+                at = at.saturating_add(len).min(total);
+            }
+            start = unit;
+        }
+    }
+    let first = first.unwrap_or(at);
+    (first, first.saturating_add(len).min(total))
 }
 
 /// Delete `len` units from `index` on, which are in the text.
 fn remove<T: Text + SharedRef>(text: &T, txn: &mut yrs::TransactionMut, values: bool, index: u32, len: u32) {
     // The text of `yrs` panics when it does not find `len` characters to delete.
-    let foreign = |diff: yrs::types::text::Diff<YChange>| match diff.insert {
-        Out::Any(Any::String(s)) => s.encode_utf16().count() as u32,
+    let units = |diff: yrs::types::text::Diff<YChange>| match diff.insert {
+        Out::Any(Any::String(s)) => yjs::byte_at(&s, u32::MAX).1,
         _ => 1,
     };
-    if values && text.diff(txn, YChange::identity).into_iter().map(foreign).sum::<u32>() < text.len(txn) {
+    if values && text.diff(txn, YChange::identity).into_iter().map(units).sum::<u32>() < text.len(txn) {
         if let Some(all) = Hook::<yrs::ArrayRef>::from(text.hook().id().clone()).get(txn) {
             all.remove_range(txn, index, len);
         }
@@ -668,40 +683,44 @@ impl YrsDocument {
     /// Apply a remote v1 update (idempotent, commutative). What needs updates
     /// that are not here yet waits for them.
     pub fn apply_update(&self, update: Vec<u8>) -> FfiResult<()> {
-        let read = YjsUpdate::read(&update).map_err(yrs_err)?;
-        if read.depth > MAX_DEPTH {
-            return Err(yrs_err("a value is nested too deep"));
-        }
         let mut state = self.lock();
         let state = &mut *state;
-        let waiting = std::mem::take(&mut state.waiting);
         let mut txn = state.doc.transact_mut();
-        let plan = {
-            let held = if waiting.is_empty() { &[0, 0][..] } else { &waiting };
-            let held = YjsUpdate::read(held).map_err(yrs_err)?;
-            let blocks = txn.state_vector();
-            yjs::plan(
-                &read,
-                &held,
-                |client| blocks.get(&ClientID::new(client.into())),
-                |id| {
-                    let id = ID::new(ClientID::new(id.client.into()), id.clock);
-                    BranchID::Nested(id).get_branch(&txn).is_some()
-                },
-            )
-        };
-        let now = plan.now.as_deref().unwrap_or(&update);
-        let done = Update::decode_v1(now)
-            .map_err(yrs_err)
-            .and_then(|u| txn.apply_update(u).map_err(yrs_err));
-        if let Err(e) = done {
-            state.waiting = waiting;
-            return Err(e);
+        if std::mem::take(&mut state.edited) {
+            let own = txn.doc().client_id();
+            state.clocks.insert(own.get() as u32, txn.state_vector().get(&own));
         }
-        state.waiting = plan.later;
-        state.special |= read.special;
-        state.has.wide |= read.wide;
-        state.has.values |= read.values;
+        let clock = |client| state.clocks.get(&client).copied().unwrap_or(0);
+        let is_type = |id: Id| {
+            let id = ID::new(ClientID::new(id.client.into()), id.clock);
+            BranchID::Nested(id).get_branch(&txn).is_some()
+        };
+        let mut clocks = Vec::new();
+        let ready = match state.waiting.is_empty() {
+            true => yjs::is_ready(&update, &mut clocks, clock, is_type).map_err(yrs_err)?,
+            false => None,
+        };
+        let (has, now, later) = if let Some(has) = ready {
+            (has, None, Vec::new())
+        } else {
+            let read = YjsUpdate::read(&update).map_err(yrs_err)?;
+            read.check_json().map_err(yrs_err)?;
+            let has = read.has;
+            if has.depth > yjs::MAX_DEPTH {
+                return Err(yrs_err("a value is nested too deep"));
+            }
+            let held = if state.waiting.is_empty() { &[0, 0][..] } else { &state.waiting };
+            let plan = yjs::plan(read, YjsUpdate::read(held).map_err(yrs_err)?, clock, is_type);
+            clocks = plan.clocks;
+            (has, plan.now, plan.later)
+        };
+        let now = Update::decode_v1(now.as_deref().unwrap_or(&update)).map_err(yrs_err)?;
+        txn.apply_update(now).map_err(yrs_err)?;
+        state.waiting = later;
+        state.clocks.extend(clocks.iter().map(|id| (id.client, id.clock)));
+        state.special |= has.special;
+        state.has.wide |= has.wide;
+        state.has.values |= has.values;
         Ok(())
     }
 
