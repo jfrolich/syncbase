@@ -3582,3 +3582,17 @@ fn cached_authorization_is_kept_apart_per_set_of_groups() {
     assert_eq!(query(&["a", "b"]), ["1", "2"]);
     assert_eq!(query(&["a\x1fb"]), ["3"]);
 }
+
+/// The window size of a plan was added up without a check.
+#[test]
+fn a_plan_of_the_largest_limit_and_offset_is_described() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    commit(&mut engine, &mut 0, put("a", &[("rank", Value::I64(1))], &[]));
+    let limits = QueryLimits { max_limit: usize::MAX, ..QueryLimits::default() };
+    for (limit, offset) in [(u64::MAX, 0), (1, u64::MAX), (u64::MAX, u64::MAX)] {
+        let spec: QuerySpec =
+            serde_json::from_value(serde_json::json!({ "model": MODEL, "limit": limit, "offset": offset })).unwrap();
+        let plan = view_exec::explain(&engine.view(), &spec, None, &limits, true).unwrap();
+        assert!(plan.selection.contains(&format!("k={}", usize::MAX)), "{}", plan.selection);
+    }
+}

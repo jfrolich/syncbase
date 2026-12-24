@@ -2280,7 +2280,7 @@ impl<'t> IndexExecution<'t> {
             Mode::Query => {}
         }
         let window = match self.spec.limit {
-            Some(l) => format!("k={}", self.spec.offset.unwrap_or(0) + l + 1),
+            Some(l) => format!("k={}", self.spec.offset.unwrap_or(0).saturating_add(l).saturating_add(1)),
             None => "all".into(),
         };
         let rest = if self.rest_needs_rows() {
