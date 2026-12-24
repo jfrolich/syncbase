@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use yrs::block::ClientID;
+use yrs::branch::{Branch, BranchPtr};
 use syncbase_core::yjs::{self, Form, Id, YjsUpdate};
 use yrs::types::text::YChange;
 use yrs::types::{Attrs, SharedRef};
 use yrs::updates::decoder::Decode;
 use yrs::{
-    Any, Assoc, BranchID, Doc, GetString, Array, Hook, IndexScope, IndexedSequence, Map, MapRef,
+    Any, ArrayRef, Assoc, BranchID, Doc, GetString, Array, Hook, IndexScope, IndexedSequence, Map, MapRef,
     Number, OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Text, Transact, Update, Xml,
     XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut, XmlTextPrelim,
     XmlTextRef, ID,
@@ -284,6 +285,17 @@ fn read_xml_text_deltas<T: ReadTxn>(text: &XmlTextRef, txn: &T) -> Vec<XmlDeltaJ
     deltas
 }
 
+/// The XML nodes in `parent` with their places. The iterator of `yrs` stops at anything else.
+fn children<'a, P: AsRef<Branch>, T: ReadTxn>(
+    parent: &P,
+    txn: &'a T,
+) -> impl Iterator<Item = (u32, XmlOut)> + use<'a, P, T> {
+    ArrayRef::from(BranchPtr::from(parent.as_ref()))
+        .iter(txn)
+        .zip(0..)
+        .filter_map(|(value, i)| Some((i, XmlOut::try_from(value).ok()?)))
+}
+
 /// Whether this stands for a `Y.XmlHook`, which only the peers that wrote it can show.
 fn is_hook(el: &XmlElementRef) -> bool {
     el.tag().starts_with(yjs::HOOK_TAG)
@@ -295,9 +307,8 @@ fn read_xml_node<T: ReadTxn>(node: XmlOut, txn: &T) -> Option<XmlNodeJson> {
         XmlOut::Element(el) => {
             let tag = el.tag().to_string();
             let attrs = read_element_attrs(&el, txn);
-            let children = el
-                .children(txn)
-                .filter_map(|child| read_xml_node(child, txn))
+            let children = children(&el, txn)
+                .filter_map(|(_, child)| read_xml_node(child, txn))
                 .collect();
             Some(XmlNodeJson::Element {
                 tag,
@@ -363,7 +374,7 @@ fn parse_nodes_json(nodes_json: &str) -> FfiResult<Vec<XmlNodeJson>> {
 
 fn block_plain_text<T: ReadTxn>(el: &XmlElementRef, txn: &T) -> String {
     let mut out = String::new();
-    for child in el.children(txn) {
+    for (_, child) in children(el, txn) {
         match child {
             XmlOut::Text(t) => {
                 for diff in t.diff(txn, YChange::identity) {
@@ -386,9 +397,8 @@ fn collect_plain_text_lines<T: ReadTxn>(el: &XmlElementRef, txn: &T, lines: &mut
     if is_hook(el) {
         return;
     }
-    let has_child_elements = el
-        .children(txn)
-        .any(|c| matches!(c, XmlOut::Element(el) if !is_hook(&el)));
+    let has_child_elements = children(el, txn)
+        .any(|(_, c)| matches!(c, XmlOut::Element(el) if !is_hook(&el)));
     if !has_child_elements {
         let trimmed = block_plain_text(el, txn).trim().to_string();
         if !trimmed.is_empty() {
@@ -396,7 +406,7 @@ fn collect_plain_text_lines<T: ReadTxn>(el: &XmlElementRef, txn: &T, lines: &mut
         }
         return;
     }
-    for child in el.children(txn) {
+    for (_, child) in children(el, txn) {
         if let XmlOut::Element(sub) = child {
             collect_plain_text_lines(&sub, txn, lines);
         }
@@ -460,25 +470,7 @@ fn find_child_index<T: ReadTxn>(
     child_id: &BranchID,
     txn: &T,
 ) -> Option<u32> {
-    match parent {
-        XmlOut::Fragment(f) => {
-            for (i, c) in f.children(txn).enumerate() {
-                if &c.id() == child_id {
-                    return Some(i as u32);
-                }
-            }
-            None
-        }
-        XmlOut::Element(e) => {
-            for (i, c) in e.children(txn).enumerate() {
-                if &c.id() == child_id {
-                    return Some(i as u32);
-                }
-            }
-            None
-        }
-        XmlOut::Text(_) => None,
-    }
+    children(parent, txn).find(|(_, c)| &c.id() == child_id).map(|(i, _)| i)
 }
 
 fn path_inside_fragment<T: ReadTxn>(
@@ -651,7 +643,7 @@ fn remove<T: Text + SharedRef>(text: &T, txn: &mut yrs::TransactionMut, values: 
         _ => 1,
     };
     if values && text.diff(txn, YChange::identity).into_iter().map(units).sum::<u32>() < text.len(txn) {
-        if let Some(all) = Hook::<yrs::ArrayRef>::from(text.hook().id().clone()).get(txn) {
+        if let Some(all) = Hook::<ArrayRef>::from(text.hook().id().clone()).get(txn) {
             all.remove_range(txn, index, len);
         }
     } else {
@@ -811,9 +803,8 @@ impl YrsDocument {
         let state = self.lock();
         let fragment = state.doc.get_or_insert_xml_fragment(field.as_str());
         let txn = state.doc.transact();
-        let nodes: Vec<XmlNodeJson> = fragment
-            .children(&txn)
-            .filter_map(|child| read_xml_node(child, &txn))
+        let nodes: Vec<XmlNodeJson> = children(&fragment, &txn)
+            .filter_map(|(_, child)| read_xml_node(child, &txn))
             .collect();
         Ok(serde_json::to_string(&nodes)?)
     }
@@ -824,7 +815,7 @@ impl YrsDocument {
         let fragment = state.doc.get_or_insert_xml_fragment(field.as_str());
         let txn = state.doc.transact();
         let mut lines = Vec::new();
-        for child in fragment.children(&txn) {
+        for (_, child) in children(&fragment, &txn) {
             if let XmlOut::Element(el) = child {
                 collect_plain_text_lines(&el, &txn, &mut lines);
             }

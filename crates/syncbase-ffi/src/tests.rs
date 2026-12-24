@@ -1589,6 +1589,17 @@ fn yjs_hooks_and_subdocuments_pass_through() {
 }
 
 #[test]
+fn yjs_nodes_after_a_value_that_is_no_node_are_read() {
+    // Elements with a "!" between them, of which the text is only a value.
+    let update = yjs(3, 1, 0, b"\x07\x01\x01f\x03\x01p\x84\x01\x00\x01!\x87\x01\x01\x03\x01q");
+    let doc = YrsDocument::from_update(update).unwrap();
+    let nodes = doc.get_xml_fragment_json("f".into()).unwrap();
+    assert_eq!(nodes, r#"[{"kind":"element","tag":"p","attrs":{},"children":[]},{"kind":"element","tag":"q","attrs":{},"children":[]}]"#);
+    let place = doc.xml_relative_position_json("f".into(), vec![2], 0, -1).unwrap().unwrap();
+    assert_eq!(doc.xml_resolve_relative_position_json("f".into(), place).unwrap().unwrap(), r#"{"path":[2],"index":0,"isText":false}"#);
+}
+
+#[test]
 fn yjs_updates_that_would_crash_are_refused() {
     let large = [1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, b't', 1, b'a', 0];
     let deep = [&[1, 1, 1, 0, 8, 1, 1, b'a', 1][..], &[117, 1].repeat(100_000), &[126, 0]].concat();
