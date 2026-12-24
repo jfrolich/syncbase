@@ -444,6 +444,16 @@ fn file_stores_fail_with_the_same_text() {
     });
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string())) });
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); std::fs::write(d.join("wal"), "").unwrap(); shown(&e.try_set_schema_version(4)) });
+    // The log takes the event, the save of the manifest fails, and so do later writes until a reopen.
+    run(&|d| {
+        let e = open(d).unwrap();
+        filled(&e);
+        std::fs::remove_file(d.join("wal/manifest.json")).unwrap();
+        std::fs::create_dir_all(d.join("wal/manifest.json/x")).unwrap();
+        let write = || shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string()));
+        assert!(write().starts_with("error"));
+        write()
+    });
     finish();
 }
 

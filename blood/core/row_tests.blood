@@ -82,3 +82,17 @@ test "CRDT checkpoint, duplicate deltas and equal-sequence ordering" {
     let r = Input { data: w }
     assert r.row()?.fields[0].crdt.updates.len() == 2
 }
+
+test "a field whose type changed merges alike in any order" {
+    let versions: Vec<RowState> = [
+        RowState { fields: [FieldEntry { name: "x", seq: 3, crdt: CrdtFieldState { updates: [Update { seq: 3, bytes: [3] }] } }] },
+        RowState { fields: [FieldEntry { name: "x", seq: 5, scalar: [0] }] },
+        RowState { fields: [FieldEntry { name: "x", seq: 6, crdt: CrdtFieldState { updates: [Update { seq: 6, bytes: [6] }] } }] }]
+    let orders: [[u64; 3]; 6] = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
+    for order in orders {
+        let row = RowState {}
+        for i in order { row.merge_from(versions[i])? }
+        let f = row.fields[0]
+        assert f.scalar.is_empty() && f.crdt.covered == 5 && f.crdt.updates.len() == 1 && f.crdt.updates[0].seq == 6
+    }
+}

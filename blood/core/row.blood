@@ -19,6 +19,17 @@ pub fn CrdtFieldState.merge_from(mut a: CrdtFieldState, b: CrdtFieldState) fails
     a.updates.retain { x => x.seq > covered }
 }
 
+/// The state of a field written at `seq` that held a scalar of `scalar` before: the scalar
+/// replaced the earlier updates, so this state covers them. The scalar's own sequence is left open
+/// when `seq` is the same event.
+pub fn CrdtFieldState.cover_scalar(mut a: CrdtFieldState, scalar: u64, seq: u64) {
+    let covered = std.num.min(scalar, if seq == 0 { 0 } else { seq-1 })
+    if a.covered >= covered { return }
+    a.checkpoint = []
+    a.covered = covered
+    a.updates.retain { x => x.seq > covered }
+}
+
 pub fn CrdtFieldState.push_update(mut a: CrdtFieldState, item: Update) fails { Error } {
     if item.seq <= a.covered { return }
     // Mirror slice::binary_search, including its right-biased probe order.
@@ -246,8 +257,14 @@ pub fn RowState.merge_from(mut a: RowState, b: RowState) fails { Error } {
         } else if a.fields[i].scalar.is_empty() && f.scalar.is_empty() {
             a.fields[i].crdt.merge_from(f.crdt)?
             a.fields[i].seq = std.num.max(a.fields[i].seq, f.seq)
-        } else if f.seq > a.fields[i].seq || (f.seq == a.fields[i].seq &&
-            (f.scalar.is_empty() || (!a.fields[i].scalar.is_empty() && f.scalar > a.fields[i].scalar))) {
+        } else if a.fields[i].scalar.is_empty() && a.fields[i].seq >= f.seq {
+            let seq = a.fields[i].seq
+            a.fields[i].crdt.cover_scalar(f.seq, seq)
+        } else if f.scalar.is_empty() && f.seq >= a.fields[i].seq {
+            let scalar = a.fields[i].seq
+            a.fields[i] = f.clone()
+            a.fields[i].crdt.cover_scalar(scalar, f.seq)
+        } else if f.seq > a.fields[i].seq || (f.seq == a.fields[i].seq && f.scalar > a.fields[i].scalar) {
             a.fields[i] = f.clone()
         }
         i += 1

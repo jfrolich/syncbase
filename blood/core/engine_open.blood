@@ -9,15 +9,13 @@ pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transform
     sweep_orphans(m)
     let caches = ReadCaches.new()
     for s in m.segments { caches.load_segment(s.id,m,transformer)? }
-    // Replay changes the head and memtable. Its immutable base lookup only
-    // needs the segment directory; move it aside instead of cloning the root.
-    let base = Manifest.new()
-    base.segments = std.mem.take(mut m.segments)
-    let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: ReadCaches.new() }
-    let broken: Option<ObjectError> = .None
-    replay_log(mut e,{ key => flushed_lookup(base,transformer,mut caches,key,mut broken) }) catch { err => { store_failure(broken)?; fail err } }
-    e.manifest.segments = move base.segments
-    e.caches = move caches
+    let events = WalStore.read_events(m.replay_from())?
+    let logged = events.len()
+    let unreplayed = Unreplayed { events: move events, records: m.replay.clone() }
+    let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches,
+        replay_logged: logged, unreplayed: .Some(move unreplayed) }
+    // If it waits for a command, the caller registers that on the opened engine.
+    let _ = replay_ready(mut e)?
     e
 }
 
@@ -34,6 +32,8 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
     e.frozen = .None
     e.bases = FlushedBases {}
     e.replay_logged = 0
+    e.unreplayed = .None
+    e.log_ahead = false
     e.deleted = std.BTreeMap.new<str,DocSet64>()
     e.caches.clear()
     delete_objects(obsolete)
@@ -44,7 +44,6 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
     needs { ObjectStore, BlockHost, WalStore, CommandHost, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_jobs()?
     if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
-    // Rust accepts an id that is taken and overwrites the rows of that object.
     if engine_objects(e.manifest,true).contains(id) { fail Error.Corrupt }
     release_id(mut e,id)
     let num = e.next_segment_num

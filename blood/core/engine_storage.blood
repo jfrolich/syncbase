@@ -81,12 +81,26 @@ priv fn logged_event(ev: CommittedEvent) -> WalRecord {
 
 // Appending to the WAL and saving the head are separate write boundaries.
 // A failed save rolls the in-memory head back but not the durable append.
-priv fn save_head(mut m: Manifest, head: u64, events: Vec<CommittedEvent>, mut logged: u64) needs { WalStore } fails { ObjectError } {
+priv fn save_head(mut e: SyncbaseEngine, head: u64, events: Vec<CommittedEvent>) needs { WalStore } fails { ObjectError } {
     if !events.is_empty() {
-        WalStore.append_events(events)?
-        logged += events.len()
+        WalStore.append_events(events) catch { err => { note_log_ahead(mut e); fail err } }
+        e.replay_logged += events.len()
     }
-    let old = m.head_seq
-    m.head_seq = head
-    WalStore.save_manifest(m) catch { e => { m.head_seq = old; fail e } }
+    let old = e.manifest.head_seq
+    e.manifest.head_seq = head
+    WalStore.save_manifest(e.manifest) catch { err => { e.manifest.head_seq = old; note_log_ahead(mut e); fail err } }
 }
+
+// After a write failed: whether the WAL kept an event of it, or cannot tell.
+priv fn note_log_ahead(mut e: SyncbaseEngine) needs { WalStore } {
+    if e.unlogged { return }
+    let found: Option<Vec<CommittedEvent>> = try WalStore.read_events(e.manifest.head_seq)
+    e.log_ahead = if found is .Some(events) { !events.is_empty() } else { true }
+}
+
+/// An earlier write failed but its events are in the log. Server batches and commits fail until
+/// the store is opened again, which replays them: another event with their sequence number would
+/// be replayed as well. Taking them out again could fail like the write did, and a store of
+/// immutable objects cannot.
+pub fn SyncbaseEngine.must_reopen(e: SyncbaseEngine) -> bool { e.log_ahead }
+priv fn check_log(e: SyncbaseEngine) fails { ObjectError } { if e.log_ahead { fail .Storage } }

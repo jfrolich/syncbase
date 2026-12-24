@@ -274,6 +274,7 @@ impl SyncbaseNativeEngine {
         for (name, command) in commands {
             engine.register_command(name, command);
         }
+        engine.finish_replay()?;
         Ok(Arc::new(Self {
             inner: Mutex::new(engine),
         }))

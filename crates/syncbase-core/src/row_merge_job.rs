@@ -429,6 +429,25 @@ impl Chain {
     }
 }
 
+/// Whether the data blocks of `footer` follow one another and end before it:
+/// the read-ahead takes several with one range and cuts them out of it.
+fn check_block_layout(footer: &SegmentFooter, end: u64, file_key: &str) -> Result<()> {
+    let mut at = 0;
+    for b in &footer.data_blocks {
+        let next = b.offset.checked_add(u64::from(b.len));
+        match next {
+            Some(next) if b.offset >= at && next <= end => at = next,
+            _ => {
+                return Err(Error::CorruptSegment(format!(
+                    "segment '{file_key}': data block {}+{} is out of place",
+                    b.offset, b.len
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 struct ActiveWriter {
     writer: SegmentWriter,
     /// All `sync_groups` seen across rows (including tombstones), matching TS `leveled-compaction.ts`.
@@ -791,6 +810,7 @@ impl RowMergeJob {
                     &file_key,
                     &self.transformer,
                 )?;
+                check_block_layout(&footer, loc.offset, &file_key)?;
                 let start_block = match &self.spec.resume_after_key {
                     Some(rk) => footer.data_blocks.partition_point(|b| b.max_key <= *rk),
                     None => 0,
@@ -961,6 +981,47 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Blocks out of place made the read-ahead window end before it began.
+    #[test]
+    fn a_segment_whose_blocks_are_out_of_place_is_refused() {
+        let store = MemoryObjectStore::new();
+        let rows = (0..40u64)
+            .map(|i| (RowKey::new("Issue", format!("i-{i:04}")), make_row(1, &"x".repeat(200), &[], false), Some(i)))
+            .collect();
+        let mut file = write_seg(&store, "a", 0, rows);
+        let loc = file.footer.unwrap();
+        let bytes = store.get(&file.key).unwrap();
+        let footer = SegmentReader::read_footer(&store, &file.key).unwrap();
+        assert!(footer.data_blocks.len() > 2);
+        type Damage = fn(&mut SegmentFooter);
+        let damages: [Damage; 3] = [
+            |f| f.data_blocks.swap(0, 1),
+            |f| f.data_blocks[1].offset = u64::MAX,
+            |f| f.data_blocks[2].offset = f.data_blocks[1].offset,
+        ];
+        for damage in damages {
+            let mut bad = footer.clone();
+            damage(&mut bad);
+            let encoded = bad.encode();
+            let mut data = bytes[..loc.offset as usize].to_vec();
+            data.extend_from_slice(&encoded);
+            file.footer = Some(FooterLoc { offset: loc.offset, len: encoded.len() as u32, crc32: crc32fast::hash(&encoded) });
+            store.put(&file.key, data).unwrap();
+            let spec = serde_json::json!({
+                "inputs": [[&file]], "targetLevel": 1, "maxSegmentBytes": 8192, "readAheadBytes": 4096, "idPrefix": "out",
+            });
+            let spec: RowMergeSpec = serde_json::from_value(spec).unwrap();
+            let mut job = RowMergeJob::new(spec).unwrap();
+            let RowMergeStep::Need(reqs) = job.step(Vec::new()).unwrap() else { panic!("asks for the footer") };
+            let supplied = reqs.into_iter().map(|r| {
+                let b = store.get_range(&r.key, r.offset, r.len as usize).unwrap();
+                (r, b)
+            });
+            let err = job.step(supplied.collect()).err().expect("damaged");
+            assert!(matches!(err, Error::CorruptSegment(_)), "{err}");
+        }
     }
 
     #[test]

@@ -624,8 +624,7 @@ export class SyncedStore {
     const pageSize = Math.max(1, Math.floor(options?.pageSize ?? DEFAULT_PAGE_SIZE));
     const order = options?.orderBy;
     const sort: SortField | null = order === undefined ? null : typeof order === "string" ? { field: order, direction: "asc" } : { field: order[0], direction: order[1] };
-    const paged = pageSize === DEFAULT_PAGE_SIZE && !sort ? "" : `\x1f${pageSize}\x1f${sort ? `${sort.field} ${sort.direction}` : ""}`;
-    const colKey = `${meta.name}\x1f${indexName}\x1f${keyValue}${paged}`;
+    const colKey = JSON.stringify([meta.name, indexName, keyValue, pageSize, sort]);
     const existing = this._collections.get(colKey);
     if (existing) {
       return existing as ReactiveCollection<T>;

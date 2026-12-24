@@ -609,13 +609,11 @@ impl<'a> AggregateFold<'a> {
                     None | Some(Value::Null) => Vec::new(),
                     Some(v) => expand_json_elements(&v),
                 },
-                GroupForm::Bucket { bucket } => match raw.as_ref().and_then(value_as_timestamp_ms) {
-                    Some(ms) => {
-                        let truncated = date_trunc_utc_ms(ms, *bucket);
-                        vec![Value::String(format_iso8601_utc_ms(truncated))]
-                    }
-                    None => vec![Value::Null],
-                },
+                GroupForm::Bucket { bucket } => {
+                    let ms = raw.as_ref().and_then(value_as_timestamp_ms);
+                    let start = ms.and_then(|ms| date_trunc_utc_ms(ms, *bucket));
+                    vec![start.map_or(Value::Null, |ms| Value::String(format_iso8601_utc_ms(ms)))]
+                }
             };
             per_key_values.push(vals);
         }

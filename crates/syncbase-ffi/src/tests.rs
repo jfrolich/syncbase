@@ -1268,6 +1268,30 @@ fn sheet_engine(handler: Option<Arc<dyn NativeCommandHandler>>) -> Arc<SyncbaseN
         .unwrap()
 }
 
+/// A log an earlier version wrote holds the command itself: it replays with the
+/// handlers given to `open_with_commands`, and opening without them says so.
+#[test]
+fn a_store_with_a_command_in_its_log_opens_with_the_apps_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("wal")).unwrap();
+    let event = json!({
+        "seq": 1, "clientEventId": "me:1",
+        "op": { "op": "command", "name": "adjustQuarter", "model": "BudgetRow", "id": "r1",
+                "payload": { "t": "Json", "v": r#"{"quarter":"q1","delta":50}"# } }
+    });
+    std::fs::write(dir.path().join("wal/wal.jsonl"), format!("{event}\n")).unwrap();
+    let schema = schema_json_from_lockfile(include_str!("../../../examples/spreadsheet/syncbase.lock.json").into()).unwrap();
+    let open = |handled: Vec<String>, handler: Option<Arc<dyn NativeCommandHandler>>| {
+        SyncbaseNativeEngine::open_with_commands(schema.clone(), Some(dir.path().to_str().unwrap().into()), None, handled, handler)
+    };
+    let e = open(vec!["adjustQuarter".into()], Some(Arc::new(AdjustQuarter))).unwrap();
+    assert_eq!(e.head_seq(), 1);
+    assert_eq!(sheet_row(&e, "r1")["fields"]["q1"], json!(50));
+    drop(e);
+    let err = format!("{:?}", open(Vec::new(), None).err().expect("no handler"));
+    assert!(err.contains("unknown command: adjustQuarter"), "{err}");
+}
+
 fn sheet_row(e: &SyncbaseNativeEngine, id: &str) -> Json {
     let rows: Json = serde_json::from_str(&client_rows_from_engine(e.scan_model("BudgetRow".into()).unwrap()).unwrap()).unwrap();
     rows.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or(Json::Null)

@@ -3,8 +3,8 @@
 //! and merging equals replaying their union, the built-in CRDT codecs are
 //! semilattices, and `fractional_key_between` always lands strictly between.
 //!
-//! Field kinds are fixed per field name (as the schema guarantees): `a`/`b` are
-//! scalar, `c`/`d` are CRDT. Mixing kinds under one name is not a reachable state.
+//! `a`/`b` are scalar and `c`/`d` are CRDT. `m` is either: a schema change can
+//! turn a scalar field into a CRDT field and back, and old versions stay stored.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +72,36 @@ fn arb_crdt() -> impl Strategy<Value = CrdtFieldState> {
         })
 }
 
+/// A field whose type changed. One event writes one kind, so scalars get odd
+/// sequences and CRDT writes even ones. The entry is at least as new as what
+/// the state holds.
+fn arb_mixed() -> impl Strategy<Value = FieldEntry> {
+    prop_oneof![
+        (0u64..6, arb_value()).prop_map(|(n, v)| FieldEntry {
+            seq: n * 2 + 1,
+            value: FieldValue::Scalar(v),
+        }),
+        (0u64..6, small_bytes(), prop::collection::vec((1u64..6, small_bytes()), 0..4)).prop_map(
+            |(covered, checkpoint, updates)| {
+                let covered = covered * 2;
+                let mut state = CrdtFieldState {
+                    checkpoint,
+                    checkpoint_covered_seq: covered,
+                    updates: Vec::new(),
+                };
+                for (n, u) in updates {
+                    state.push_update(n * 2, u);
+                }
+                let seq = state.updates.last().map_or(covered, |(s, _)| *s).max(2);
+                FieldEntry {
+                    seq,
+                    value: FieldValue::Crdt(state),
+                }
+            }
+        ),
+    ]
+}
+
 fn arb_groups() -> impl Strategy<Value = BTreeSet<String>> {
     prop::collection::btree_set(prop_oneof![Just("g:1"), Just("g:2"), Just("g:3")], 0..3)
         .prop_map(|s| s.into_iter().map(String::from).collect())
@@ -90,9 +120,9 @@ fn arb_row() -> impl Strategy<Value = RowState> {
         prop::option::of((0u64..8, arb_crdt())),
         prop::option::of((0u64..8, arb_crdt())),
         any::<bool>(),
-        prop::option::of(prop_oneof![Just("p1"), Just("p2")]),
+        (prop::option::of(prop_oneof![Just("p1"), Just("p2")]), prop::option::of(arb_mixed())),
     )
-        .prop_map(|(updated, recreated, deleted, sg_seq, groups, a, b, c, d, incomplete, partition)| {
+        .prop_map(|(updated, recreated, deleted, sg_seq, groups, a, b, c, d, incomplete, (partition, m))| {
             let mut row = RowState {
                 updated_seq: updated,
                 recreated_seq: recreated,
@@ -126,6 +156,9 @@ fn arb_row() -> impl Strategy<Value = RowState> {
                         },
                     );
                 }
+            }
+            if let Some(entry) = m {
+                row.fields.insert("m".into(), entry);
             }
             row
         })
@@ -189,6 +222,56 @@ proptest! {
     }
 }
 
+fn text_field(seq: u64, value: FieldValue) -> RowState {
+    RowState {
+        fields: [("m".to_string(), FieldEntry { seq, value })].into(),
+        ..RowState::default()
+    }
+}
+
+/// Segments are not read in log order after a compaction or an eviction, so a
+/// field that was a CRDT, a scalar and a CRDT again must merge alike in any order.
+#[test]
+fn a_field_whose_type_changed_merges_alike_in_any_order() {
+    let update = |seq: u64| {
+        let mut c = CrdtFieldState::default();
+        c.push_update(seq, vec![seq as u8]);
+        text_field(seq, FieldValue::Crdt(c))
+    };
+    let scalar = text_field(5, FieldValue::Scalar(Value::I64(1)));
+    let v = [update(3), scalar.clone(), update(6)];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let row = join(&join(&v[order[0]], &v[order[1]]), &v[order[2]]);
+        let FieldValue::Crdt(c) = &row.fields["m"].value else {
+            panic!("order {order:?}: the newer CRDT write lost");
+        };
+        assert_eq!(c.updates, [(6, vec![6])], "order {order:?}");
+    }
+
+    // A checkpoint written over the scalar replaces it, even if it says it covers nothing.
+    let op = MutationOp::CrdtCheckpoint {
+        model: "M".into(),
+        id: "1".into(),
+        field: "m".into(),
+        checkpoint: b"text".to_vec(),
+        covered_seq: 0,
+        sync_groups: None,
+    };
+    let mut applied = scalar.clone();
+    apply_primitive_op(&mut applied, 6, &op).unwrap();
+    for row in [&applied, &join(&scalar, &applied), &join(&applied, &v[0])] {
+        let FieldValue::Crdt(c) = &row.fields["m"].value else { panic!("scalar") };
+        assert_eq!((c.checkpoint.as_slice(), c.updates.len()), (&b"text"[..], 0));
+    }
+
+    // An update in the event that wrote the scalar is kept.
+    let mut same = scalar;
+    let op = to_mutation(&LogOp::MixedCrdt(vec![9]), 5);
+    apply_primitive_op(&mut same, 5, &op).unwrap();
+    let FieldValue::Crdt(c) = &same.fields["m"].value else { panic!("scalar") };
+    assert_eq!(c.updates, [(5, vec![9])]);
+}
+
 // ---------------------------------------------------------------------------
 // Homomorphism: replay(L1) ⊔ replay(L2) == replay(L1 ∪ L2)
 // ---------------------------------------------------------------------------
@@ -201,6 +284,9 @@ enum LogOp {
     Crdt(Vec<u8>, Option<Vec<String>>),
     /// Checkpoint covering `seq - back` (always below the op's own seq).
     Checkpoint(Vec<u8>, u64),
+    /// Writes of `m`, a field whose type changes.
+    MixedScalar(Value),
+    MixedCrdt(Vec<u8>),
 }
 
 fn arb_opt_groups() -> impl Strategy<Value = Option<Vec<String>>> {
@@ -218,6 +304,8 @@ fn arb_log_op() -> impl Strategy<Value = LogOp> {
         arb_opt_groups().prop_map(LogOp::Delete),
         (small_bytes(), arb_opt_groups()).prop_map(|(u, g)| LogOp::Crdt(u, g)),
         (small_bytes(), 1u64..4).prop_map(|(c, back)| LogOp::Checkpoint(c, back)),
+        arb_value().prop_map(LogOp::MixedScalar),
+        small_bytes().prop_map(LogOp::MixedCrdt),
     ]
 }
 
@@ -254,6 +342,19 @@ fn to_mutation(op: &LogOp, seq: u64) -> MutationOp {
             field: "c".into(),
             checkpoint: c.clone(),
             covered_seq: seq.saturating_sub(*back),
+            sync_groups: None,
+        },
+        LogOp::MixedScalar(v) => MutationOp::Patch {
+            model,
+            id,
+            fields: [("m".to_string(), v.clone())].into(),
+            sync_groups: None,
+        },
+        LogOp::MixedCrdt(u) => MutationOp::CrdtUpdate {
+            model,
+            id,
+            field: "m".into(),
+            update: u.clone(),
             sync_groups: None,
         },
     }

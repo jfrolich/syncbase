@@ -67,7 +67,7 @@ fn Supply.get(s: Supply, w: Want) -> Option<[u8]> {
 
 const NO_PIN: u64 = std.u64.MAX
 
-struct ExecFile { id: str, min_key: PostingKey, max_key: PostingKey, docs: Option<DocRange> = .None, byte_size: u64, loc: FooterLoc, object: str, name: str, footer_name: str, footer: u64 = NO_PIN, seen: bool = false, counted: bool = false }
+struct ExecFile { id: str, min_key: PostingKey, max_key: PostingKey, docs: Option<DocRange> = .None, byte_size: u64, loc: FooterLoc, object: str, name: str, footer_name: str, footer: u64 = NO_PIN, seen: bool = false }
 
 fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
     let object = index_object_key(f.id)
@@ -175,22 +175,14 @@ fn ExecIo.ask(mut io: ExecIo) -> Vec<BlockRequest> {
 fn ExecIo.index_footers(mut io: ExecIo, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
     let complete = true
     for i in 0..io.files.len() {
-        if io.files[i].footer != NO_PIN {
-            // As Rust does, count a footer that an earlier step read as a hit too.
-            if !io.files[i].counted { io.stats.footer_cache_hits += 1 }
-            io.files[i].counted = true
-            continue
-        }
+        if io.files[i].footer != NO_PIN { continue }
         let loc = io.files[i].loc
         let w = Want { kind: .IndexFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
         let given = s.get(w)
         let pin: Option<u64> = if io.cache.footers { c.footers.index.take_pin(io.files[i].footer_name) } else { .None }
         if pin is .Some(slot) {
-            // Another execution of the same step may have read what this one asked for.
-            if given.is_none() {
-                io.stats.footer_cache_hits += 1
-                io.files[i].counted = true
-            }
+            // One this execution asked for is no hit, also if another one read it first.
+            if !io.files[i].seen { io.stats.footer_cache_hits += 1 }
             io.files[i].footer = slot
         } else if given is .Some(bytes) {
             let f = IndexFooter.read(bytes, loc, io.files[i].object, io.transformer)?
@@ -213,7 +205,7 @@ fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -
     let given = s.get(w)
     let pin: Option<u64> = if io.cache.footers { c.footers.segments.take_pin(io.segments[i].footer_name) } else { .None }
     if pin is .Some(slot) {
-        if given.is_none() { io.stats.footer_cache_hits += 1 }
+        if !io.segments[i].seen { io.stats.footer_cache_hits += 1 }
         io.segments[i].footer = slot
     } else if given is .Some(bytes) {
         let f = SegmentFooter.read(bytes, loc, io.segments[i].id, io.transformer)?

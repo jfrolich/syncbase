@@ -293,7 +293,6 @@ priv fn group_values(form: GroupForm, v: Value) -> Vec<Value> {
         .Value => [v.clone()]
         .Expand => if v is .Null { [] } else { expand(v) }
         .Bucket(b) => {
-            // Rust wraps around for a time whose bucket starts before the first `i64`.
             let start: Option<i64> = if v.as_timestamp_ms() is .Some(ms) { date_trunc_utc_ms(ms, b) } else { .None }
             [if start is .Some(ms) { Value.String(format_iso8601_utc_ms(ms)) } else { Value.Null }]
         }

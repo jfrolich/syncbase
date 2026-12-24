@@ -2,7 +2,7 @@
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
 import { type Engine, files, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, flushCursor, histories, keptFooters, lateSaves, refusedSave, reusedImport };
+export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -95,8 +95,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       e.fault = (op, key) => {
         if (op === 0 || op === 3) {
           writes[i]!.push(`${op}${key}`);
-          // A manifest save that lands and reports a failure: `keptFiles`.
-          if (failing && kind === "faults" && k++ === at) return late && key !== "@manifest" ? "late" : "refuse";
+          if (failing && kind === "faults" && k++ === at) return late ? "late" : "refuse";
         } else if (failing && kind === "reads" && op !== 4 && !key.startsWith("@")) return "refuse";
         return undefined;
       };
@@ -247,9 +246,9 @@ function flushCursor(engines: [Engine, Engine], count: Count, seed: number) {
   count("flushCursor");
 }
 
-/** Files of a manifest that was saved although the save reported a failure: Blood keeps them.
- * Rust deletes them, and refuses to open the store. */
-function lateSaves([, e]: [Engine, Engine], count: Count) {
+/** The files of a manifest that was saved although the save reported a failure are kept. */
+function lateSaves(engines: [Engine, Engine], count: Count) { for (const e of engines) lateSavesOf(e, count); }
+function lateSavesOf(e: Engine, count: Count) {
   const hydrate = (seq: number, ...ids: string[]) => new W().bytes(frame(ids.map((id) => titled(seq, id, `t${seq}`)))).u64(seq).done();
   const jobs: [string, number, W][] = [["flush", 11, new W()], ["checkpoint", 12, new W()], ["evict", 13, new W().str("m").str("a")],
     ["compact", 15, new W().u64(0)], ["merge", 16, new W().u8(3).u8(1)]];
@@ -301,8 +300,66 @@ function refusedSave(engines: [Engine, Engine], count: Count) {
   count("refusedSave");
 }
 
-/** An import under an id that is taken, which Blood refuses, or that waits for its release. */
-function reusedImport([rust, e]: [Engine, Engine], count: Count) {
+/** A commit whose events may be in the log although it failed. If they are, writes fail until the store is
+ * opened again, which replays them once; if not, the commit can be made again. */
+function failedCommits(engines: [Engine, Engine], count: Count) {
+  const put = (id: string) => JSON.stringify({ model: "m", id, op: "put", fields: { title: { t: "String", v: id } } });
+  const commit = (id: string) => ["commit", 4, new W().str(id).str(put(id)).done()] as const;
+  const server = (id: string, seq: number) => ["server", 2, json({ events: [{ seq, op: JSON.parse(put(id)) }], headSeq: seq, rejected: [] }).done()] as const;
+  for (const failing of ["@wal", "@manifest"]) for (const how of ["late", "refuse"] as const) for (const kind of ["commit", "server"]) {
+    const write = (id: string, seq: number) => (kind === "commit" ? commit(id) : server(id, seq)), logged = failing === "@manifest" || how === "late";
+    const states = engines.map((e) => {
+      e.objects.clear();
+      let x = e.instance()!;
+      const fail = (why: string) => { throw Error(`${e.name}: ${kind} with a ${how} ${failing}: ${why}`); };
+      const step = ([, code, data]: readonly [string, number, Uint8Array]) => typeof x.step(code, data) !== "number";
+      if (!step(write("a", 1))) fail("the first write failed");
+      e.fault = (op, key) => (op === 0 && key === failing ? how : undefined);
+      if (step(write("b", 2))) fail("the failure was not reported");
+      delete e.fault;
+      if (step(write("c", 2)) === logged) fail(logged ? "a second event took the number of the logged one" : "the write could not be made again");
+      if (!step(["local", 1, new W().str("l").str(put("d")).done()]) || !step(["reject", 2, json({ events: [], headSeq: 0, rejected: [{ clientEventId: "l", reason: "no" }] }).done()]) !== logged) fail("local writes");
+      x.drop();
+      x = e.instance()!;
+      const rows = rowsOf(x);
+      if (!step(write("e", 3))) fail("no write after a reopen");
+      x.drop();
+      return rows;
+    });
+    same(`${kind} with a ${how} ${failing}`, states[0], states[1]);
+    count("failedCommits");
+  }
+}
+
+/** A log of an earlier version holds commands. Opening replays up to the first without a handler, and the
+ * handler, registered after that, goes on. While one is missing every write fails. */
+function loggedCommands(engines: [Engine, Engine], count: Count) {
+  const op = (id: string, more: object) => ({ model: "m", id, ...more }), title = (v: string) => ({ op: "put", fields: { title: { t: "String", v } } });
+  const command = (name: string) => op("a", { op: "command", name, payload: { t: "String", v: " two" } });
+  for (const name of ["append", "gone"]) for (const nested of [false, true]) {
+    const events = [op("a", title("one")), nested ? op("b", { op: "batch", ops: [op("b", title("three")), command(name)] }) : command(name), op("c", title("four"))];
+    const states = engines.map((e) => {
+      e.objects.clear();
+      e.objects.set("@wal", utf8(events.map((x, i) => `${JSON.stringify({ seq: i + 1, op: x })}\n`).join("")));
+      const x = e.instance();
+      if (!x) throw Error(`${e.name}: a log with the command ${name} does not open`);
+      const rows = rowsOf(x), held = new TextDecoder().decode(rows);
+      if (held.includes("one two") !== (name === "append") || held.includes("four") !== (name === "append")) throw Error(`${e.name}: wrong rows after a log with ${name}`);
+      const wrote = [["commit", 4, new W().str("w").str(JSON.stringify(op("d", title("x"))))], ["local", 1, new W().str("l").str(JSON.stringify(op("d", title("x"))))], ["flush", 11, new W()], ["evict", 13, new W().str("m").str("a")], ["start", 16, new W().u8(1)]] as const;
+      const answers = wrote.map(([, code, data]) => x.step(code, data.done()));
+      if (answers.some((a) => (typeof a === "number") !== (name === "gone"))) throw Error(`${e.name}: writes after a log with ${name} answered ${answers.map((a) => typeof a)}`);
+      if (typeof x.step(14) === "number" || typeof x.step(4, new W().str("w").str(JSON.stringify(op("d", title("x")))).done()) === "number") throw Error(`${e.name}: no write after a reset`);
+      x.drop();
+      return rows;
+    });
+    same(`rows of a log with ${name}`, states[0], states[1]);
+    count("loggedCommands");
+  }
+}
+
+/** An import under an id that is taken, which is refused, or that waits for its release. */
+function reusedImport(engines: [Engine, Engine], count: Count) { for (const e of engines) reusedImportOf(engines[0], e, count); }
+function reusedImportOf(rust: Engine, e: Engine, count: Count) {
   e.objects.clear();
   let x = e.instance()!;
   const segment = (seq: number, ...ids: string[]) => new W().bytes(rust.build(frame(ids.map((id) => titled(seq, id, `t${seq}`))), 512)).str("x").done();

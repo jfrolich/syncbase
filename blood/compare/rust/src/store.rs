@@ -137,20 +137,12 @@ fn put_time(w: &mut BinWriter, ms: Option<i64>) {
     w.write_i64(ms.unwrap_or(0));
 }
 
-/// Rust traps on a character across the end of the day or the second.
-fn time_of(v: &Value) -> Option<i64> {
-    if let Value::String(s) = v {
-        if [10, 19].iter().any(|&i| i < s.len() && !s.is_char_boundary(i)) { return None }
-    }
-    value_as_timestamp_ms(v)
-}
-
 fn canonical(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let values = (0..r.read_u32()?).map(|_| Value::decode(r)).collect::<Result<Vec<_>>>()?;
     for (i, v) in values.iter().enumerate() {
         put_opt(w, encode_canonical_value(v));
         w.write_f64(value_as_f64(v).unwrap_or(-1.5));
-        put_time(w, time_of(v));
+        put_time(w, value_as_timestamp_ms(v));
         match compound_ordered_prefix(&values[..=i].iter().collect::<Vec<_>>()) {
             Some((lo, hi)) => { w.write_str(&lo); w.write_str(&hi) }
             None => w.write_u8(0),
@@ -163,9 +155,7 @@ fn canonical(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let ms = r.read_i64()?;
     w.write_str(&format_iso8601_utc_ms(ms));
     for bucket in [TimeBucket::Hour, TimeBucket::Day, TimeBucket::Week, TimeBucket::Month] {
-        // Near the least time Rust wraps around to a later one.
-        let t = date_trunc_utc_ms(ms, bucket);
-        put_time(w, (t <= ms).then_some(t));
+        put_time(w, date_trunc_utc_ms(ms, bucket));
     }
     Ok(())
 }
@@ -217,8 +207,6 @@ fn object_call<S: ObjectStore>(
     match code {
         0 => s.put(key, data)?,
         1 => w.write_bytes(&s.get(key)?),
-        // `MemoryObjectStore` cuts the offset to 32 bits here, and reads another range.
-        2 if a > u64::from(u32::MAX) && s.len(key).is_ok() => return Err(Error::CorruptSegment("range".into())),
         2 => w.write_bytes(&s.get_range(key, a, b as usize)?),
         3 => w.write_u64(s.len(key)?),
         4 => s.delete(key)?,

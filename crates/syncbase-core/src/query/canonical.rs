@@ -338,9 +338,10 @@ pub fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
+    // The text around the day and the second may be of any characters.
     let year: i64 = s[0..4].parse().ok()?;
     let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
         return None;
     }
@@ -356,7 +357,7 @@ pub fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
         }
         let hour: u32 = s[11..13].parse().ok()?;
         let min: u32 = s[14..16].parse().ok()?;
-        let sec: u32 = s[17..19].parse().ok()?;
+        let sec: u32 = s.get(17..19)?.parse().ok()?;
         if hour > 23 || min > 59 || sec > 59 {
             return None;
         }
@@ -404,25 +405,23 @@ pub fn parse_iso8601_utc_ms(s: &str) -> Option<i64> {
 }
 
 /// Truncate a UTC epoch millisecond timestamp to the start of the requested `TimeBucket`
-/// (UTC; `Week` starts on Monday per ISO-8601).
-pub fn date_trunc_utc_ms(ms: i64, bucket: TimeBucket) -> i64 {
+/// (UTC; `Week` starts on Monday per ISO-8601). `None` when that is before the first
+/// time an `i64` holds.
+pub fn date_trunc_utc_ms(ms: i64, bucket: TimeBucket) -> Option<i64> {
     const HOUR_MS: i64 = 3_600_000;
     const DAY_MS: i64 = 86_400_000;
-    match bucket {
-        TimeBucket::Hour => ms.div_euclid(HOUR_MS) * HOUR_MS,
-        TimeBucket::Day => ms.div_euclid(DAY_MS) * DAY_MS,
-        TimeBucket::Week => {
-            // 1970-01-01 was a Thursday (weekday 3 where Mon = 0).
-            let days = ms.div_euclid(DAY_MS);
-            let weekday_from_mon = (days + 3).rem_euclid(7);
-            (days - weekday_from_mon) * DAY_MS
-        }
+    let days = ms.div_euclid(DAY_MS);
+    let (start, unit) = match bucket {
+        TimeBucket::Hour => (ms.div_euclid(HOUR_MS), HOUR_MS),
+        TimeBucket::Day => (days, DAY_MS),
+        // 1970-01-01 was a Thursday (weekday 3 where Mon = 0).
+        TimeBucket::Week => (days - (days + 3).rem_euclid(7), DAY_MS),
         TimeBucket::Month => {
-            let days = ms.div_euclid(DAY_MS);
             let (year, month, _) = civil_from_days(days);
-            days_from_civil(year, month, 1) * DAY_MS
+            (days_from_civil(year, month, 1), DAY_MS)
         }
-    }
+    };
+    start.checked_mul(unit)
 }
 
 /// Format a UTC epoch millisecond timestamp as canonical ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).

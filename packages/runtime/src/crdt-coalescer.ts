@@ -120,11 +120,8 @@ export class DocumentCrdtCoalescer<TOwner = unknown> {
     if (op.op !== "crdtUpdate") return false;
     if (!this.findMerger(op.model, op.field)) return false;
 
-    const opGroupSig = op.syncGroups ? [...op.syncGroups].sort().join(",") : "";
-    const key =
-      this._scope === "per-user"
-        ? `${op.model}\x1f${op.id}\x1f${op.field}\x1f${params.userId}\x1f${opGroupSig}`
-        : `${op.model}\x1f${op.id}\x1f${op.field}\x1f${opGroupSig}`;
+    const opGroups = op.syncGroups ? [...op.syncGroups].sort() : [];
+    const key = JSON.stringify([op.model, op.id, op.field, opGroups, this._scope === "per-user" ? params.userId : null]);
 
     let bucket = this._buckets.get(key);
     if (!bucket) {

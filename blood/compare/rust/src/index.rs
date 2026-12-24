@@ -157,9 +157,8 @@ fn dump_segment(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     store.put(&id, r.read_bytes()?)?;
     let f = SegmentReader::read_footer_with(&store, &id, &t)?;
     let b = &f.data_blocks;
-    // No writer makes these: key ranges out of order, or (`get_range` casts to a
-    // 32-bit `usize`) an offset that wraps.
-    let refused = b.iter().any(|b| b.max_key < b.min_key || b.offset >> 32 != 0)
+    // No writer makes these: key ranges out of order.
+    let refused = b.iter().any(|b| b.max_key < b.min_key)
         || b.windows(2).any(|w| w[1].min_key <= w[0].max_key);
     if refused {
         return Err(refused_by_blood());
