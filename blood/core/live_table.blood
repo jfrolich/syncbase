@@ -2,7 +2,7 @@ namespace syncbase.core
 
 priv enum Remote { Local, LocalFirst, Waiting, Answered(SubResult), Window(SubResult) }
 priv struct Sub {
-    req: SubscribeRequest, which: LiveView, key: Option<(str,str)>, scored: bool
+    req: SubscribeRequest, which: LiveView, key: Option<(str,str)>, scored: bool, reads: Option<Vec<str>>
     last: Option<SubResult> = .None, members: std.BTreeSet<str> = std.BTreeSet.new<str>()
     dirty: bool = true, remote: Remote = .Local, window_adj: i64 = 0
 }
@@ -55,7 +55,8 @@ pub fn LiveTable.subscribe(mut l: LiveTable, tab: u32, move req: SubscribeReques
     let scored = (req.mode == .Rows || req.mode == .Ids) && scores_full_text(req.spec.filter,schema,req.spec.model)
     let t = l.tabs.remove(tab) ?? Tab {}
     t.subs.retain { s => s.req.sub_id != req.sub_id }
-    t.subs.push(Sub { req, which, key, scored })
+    let reads = fields_read(req,scored)
+    t.subs.push(Sub { req, which, key, scored, reads })
     t.subs.sort_by { a,b => a.req.sub_id.cmp(b.req.sub_id) }
     let _ = l.tabs.insert(tab,move t)
 }

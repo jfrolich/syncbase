@@ -56,6 +56,35 @@ priv fn equality_key(filter: Option<FilterExpr>) -> Option<(str,str)> {
     live_eq(e)
 }
 
+/// Add the fields that decide whether a row matches; false if any field may.
+priv fn filter_fields(e: FilterExpr, mut out: Vec<str>) -> bool {
+    match e {
+        .All => {}
+        .Eq { field, .. } | .Ne { field, .. } | .In { field, .. } | .NotIn { field, .. } | .Range { field, .. } | .Exists { field } | .Prefix { field, .. } => out.push(field.clone())
+        .Text { field, .. } => {
+            let .Some(name) = field else { return false }
+            out.push(name.clone())
+        }
+        .And { clauses } | .Or { clauses } => { for c in clauses { if !filter_fields(c,mut out) { return false } } }
+        .Not { clause } => return filter_fields(clause,mut out)
+    }
+    true
+}
+/// The fields a subscription depends on: a change of others, of a row that stays visible to it,
+/// neither changes its result nor its number of matches. None if any change may.
+priv fn fields_read(req: SubscribeRequest, scored: bool) -> Option<Vec<str>> {
+    let q = req.spec
+    let paged = q.limit.is_some() || q.after.is_some()
+    if scored || req.mode == .Get || req.mode == .Aggregate || (req.mode != .Count && !paged) { return .None }
+    let out: Vec<str> = []
+    if q.filter is .Some(f) && !filter_fields(f,mut out) { return .None }
+    for s in q.sort { out.push(s.field.clone()) }
+    if q.distinct_by is .Some(f) { out.push(f.clone()) }
+    out.sort()
+    out.dedup()
+    .Some(move out)
+}
+
 priv fn live_scoring(e: FilterExpr, model: ModelSchema) -> bool {
     match e {
         .Text { field, .. } => {
