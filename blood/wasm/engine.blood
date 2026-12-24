@@ -41,12 +41,11 @@ priv fn new_engine(move schema: syncbase.core.SchemaDescriptor, store: u32, save
 
 priv fn server_batch(data: [u8]) -> syncbase.core.ServerBatch fails { syncbase.core.Error } {
     let j = syncbase.core.Json.parse(data)?
-    let b = syncbase.core.ServerBatch { head_seq: j.member("headSeq")?.unsigned()? }
-    for e in j.member("events")?.array()? { b.events.push(syncbase.core.CommittedEvent.parse(e)?) }
-    for item in j.member("rejected")?.array(true)? {
-        b.rejected.push(syncbase.core.RejectedEvent { client_event_id: item.string_field("clientEventId")?, reason: item.string_field("reason")? })
+    syncbase.core.ServerBatch {
+        head_seq: j.member("headSeq")?.unsigned()?
+        events: j.each("events", false, { e => syncbase.core.CommittedEvent.parse(e)? })?
+        rejected: j.each("rejected", true, { x => syncbase.core.RejectedEvent { client_event_id: x.string_field("clientEventId")?, reason: x.string_field("reason")? } })?
     }
-    b
 }
 
 priv fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> std.bytes.Bytes {

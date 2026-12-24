@@ -22,9 +22,16 @@ priv fn byte_array(j: Json) -> Vec<u8> fails { Error } {
     bytes
 }
 priv fn untag(j: Json) -> Value fails { Error } {
-    let tag = j.string_field("t")?
-    let val = j.member("v")?
-    if tag == "Null" && (val is .Null || val is .Missing) { return .Null }
+    let .Some(t) = j.lend("t")? else { fail .Corrupt }
+    let .Some(v) = j.lend("v")? else {
+        if !t.is_text("Null") { fail .Corrupt }
+        return .Null
+    }
+    untag_as(t,v)?
+}
+priv fn untag_as(t: Json, val: Json) -> Value fails { Error } {
+    let .String(tag) = t else { fail .Corrupt }
+    if tag == "Null" && val is .Null { return .Null }
     if tag == "String" { return .String(val.text()?) }
     if tag == "Json" { return .Json(val.text()?) }
     if tag == "Bytes" { return .Bytes(byte_array(val)?) }
@@ -68,42 +75,59 @@ pub fn MutationOp.to_json(op: MutationOp) -> str {
     s.push("}")
     s
 }
-priv fn optional_strings(j: Json) -> Option<Vec<str>> fails { Error } {
-    if j is .Missing || j is .Null { return .None }
-    .Some(j.strings()?)
+priv fn optional_strings(j: Json, key: str) -> Option<Vec<str>> fails { Error } {
+    if j.lend(key)? is .Some(x) && !(x is .Null) { .Some(x.strings()?) } else { .None }
 }
-priv fn optional_string(j: Json) -> Option<str> fails { Error } {
-    if j is .Missing || j is .Null { return .None }
-    .Some(j.text()?)
+priv fn optional_string(j: Json, key: str) -> Option<str> fails { Error } {
+    if j.lend(key)? is .Some(x) && !(x is .Null) { .Some(x.text()?) } else { .None }
+}
+/// The member `key`, which must be there.
+priv fn Json.need(j: Json, key: str) -> view Json fails { Error } {
+    let .Some(x) = j.lend(key)? else { fail .Corrupt }
+    x
+}
+/// Ascending by name; of two with one name the last.
+priv fn sorted_fields(j: Json) -> Vec<(str, Value)> fails { Error } {
+    let .Object(entries) = j else { fail .Corrupt }
+    let out = Vec.with_capacity<(str, Value)>(entries.len())
+    let ascends = true
+    for pair in entries {
+        if out.len() > 0 && out[out.len() - 1].0 >= pair.0 { ascends = false }
+        out.push((pair.0.clone(), untag(pair.1)?))
+    }
+    if ascends { return out }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    let one = Vec.with_capacity<(str, Value)>(out.len())
+    for f in move out {
+        if one.len() > 0 && one[one.len() - 1].0 == f.0 { let _ = one.try_pop() }
+        one.push(move f)
+    }
+    one
 }
 priv fn read_action(j: Json, tag: str) -> Action fails { Error } {
     if tag == "delete" { return .Delete }
     if tag == "put" || tag == "patch" {
-        let .Object(entries) = j.member("fields")? else { fail .Corrupt }
-        let map = std.BTreeMap.new<str, Value>()
-        for pair in entries { map.insert(pair.0.clone(), untag(pair.1)?) }
-        let fields: Vec<(str, Value)> = []
-        map.for_each { name, val => fields.push((name.clone(), val.clone())) }
+        let fields = sorted_fields(j.need("fields")?)?
         if tag == "put" { return .Put(move fields) }
         return .Patch(move fields)
     }
-    if tag == "command" { return .Command(j.string_field("name")?, untag(j.member("payload")?)?) }
-    if tag == "crdtUpdate" { return .CrdtUpdate(j.string_field("field")?, byte_array(j.member("update")?)?) }
-    if tag == "crdtCheckpoint" { return .CrdtCheckpoint(j.string_field("field")?, byte_array(j.member("checkpoint")?)?, j.member("covered_seq")?.unsigned()?) }
+    if tag == "command" { return .Command(j.string_field("name")?, untag(j.need("payload")?)?) }
+    if tag == "crdtUpdate" { return .CrdtUpdate(j.string_field("field")?, byte_array(j.need("update")?)?) }
+    if tag == "crdtCheckpoint" { return .CrdtCheckpoint(j.string_field("field")?, byte_array(j.need("checkpoint")?)?, j.member("covered_seq")?.unsigned()?) }
     if tag == "batch" {
-        let items = j.member("ops")?.array()?
-        let ops: Vec<MutationOp> = []
-        for item in items { ops.push(MutationOp.parse(item)?) }
-        return .Batch(move ops)
+        return .Batch(j.each("ops", false, { x => MutationOp.parse(x)? })?)
     }
     fail .Corrupt
 }
 pub fn MutationOp.parse(j: Json) -> MutationOp fails { Error } {
-    let tag = j.string_field("op")?
+    let .Some(kind) = j.lend("op")? else { fail .Corrupt }
+    let .String(tag) = kind else { fail .Corrupt }
     let key = RowKey { model: j.string_field("model")?, id: j.string_field("id")? }
-    let g = j.member("sync_groups")?
-    if tag == "put" && g is .Null { fail .Corrupt }
-    let groups: Option<Vec<str>> = if tag == "put" && g is .Missing { .Some([]) } else { optional_strings(g)? }
+    let groups = optional_strings(j, "sync_groups")?
+    if tag == "put" && groups.is_none() {
+        if j.lend("sync_groups")?.is_some() { fail .Corrupt }
+        groups = .Some([])
+    }
     MutationOp { key, action: read_action(j, tag)?, groups }
 }
 pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
@@ -117,9 +141,9 @@ pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
     s
 }
 pub fn CommittedEvent.parse(j: Json) -> CommittedEvent fails { Error } {
-    CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j.member("clientEventId")?)?,
-        op: MutationOp.parse(j.member("op")?)?, sync_groups: optional_strings(j.member("syncGroups")?)?,
-        coalesced_client_event_ids: optional_strings(j.member("coalescedClientEventIds")?)?, partition_id: optional_string(j.member("partitionId")?)? }
+    CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j, "clientEventId")?,
+        op: MutationOp.parse(j.need("op")?)?, sync_groups: optional_strings(j, "syncGroups")?,
+        coalesced_client_event_ids: optional_strings(j, "coalescedClientEventIds")?, partition_id: optional_string(j, "partitionId")? }
 }
 pub struct EpochWalBatch {
     batch_id: str, epoch: u64, batch_num: u64, first_seq: u64, last_seq: u64, events: Vec<CommittedEvent>
@@ -132,9 +156,7 @@ pub fn EpochWalBatch.to_json(b: EpochWalBatch) -> str {
 }
 pub fn EpochWalBatch.from_json(data: [u8]) -> EpochWalBatch fails { Error } {
     let j = Json.parse(data)?
-    let items = j.member("events")?.array()?
-    let events: Vec<CommittedEvent> = []
-    for item in items { events.push(CommittedEvent.parse(item)?) }
+    let events = j.each("events", false, { x => CommittedEvent.parse(x)? })?
     EpochWalBatch { batch_id: j.string_field("batchId")?, epoch: j.member("epoch")?.unsigned()?,
         batch_num: j.member("batchNum")?.unsigned()?, first_seq: j.member("firstSeq")?.unsigned()?,
         last_seq: j.member("lastSeq")?.unsigned()?, events }
