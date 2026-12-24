@@ -41,10 +41,7 @@ function resealed(segment: Uint8Array, r: Rng): Uint8Array {
   };
   let footer = segment.slice(start, start + len), body = segment.slice(0, start);
   if (r.next() < 0.25) {
-    const y = damage(footer), v = new DataView(y.buffer, y.byteOffset, y.length);
-    // Rust's `MemoryObjectStore::get_range` casts the offset to `usize`, so its 32-bit build
-    // wraps an offset of 2^32 or more and reads another place. Blood rejects it; do not compare those.
-    if (offsetFields(y).every((at) => v.getBigUint64(at, true) < 2n ** 32n)) footer = y;
+    footer = damage(footer);
   } else {
     const f = new DataView(footer.buffer);
     const at = r.pick(offsetFields(footer));

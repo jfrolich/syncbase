@@ -498,7 +498,6 @@ function views(r: Rng) {
         const q = r.next() < 0.3 ? make.totals() : make.query(); lead(3, q).u8(Number(r.next() < 0.7)); putLimits(w, r);
         add((x) => { if (failed(x)) return; const e = JSON.parse(x.text()); tally("explains"); countPlan(e); });
       } else if (kind === 9) {
-        let odd = false;
         const point = r.next() < 0.6, x = r.next() < 0.8 ? r.pick(m.fields) : null, form = r.int(4);
         const index = form === 0 ? "__sg" : x && form === 1 ? `__ord:${x.name}` : x && form === 2 ? `__ft:${x.name}` : x ? x.name : pickOf(r, m.indexes, { name: "pair", fields: ["team", "rank"] }).name;
         const text = (v: Json) => (v.t === "Null" ? "" : v.t === "Bytes" ? Buffer.from(v.v).toString("hex") : v.t === "Bool" ? String(Number(v.v)) : String(v.v));
@@ -507,13 +506,13 @@ function views(r: Rng) {
           if (index.startsWith("__ft")) return r.pick(["fix", "a", "cache", "é", "s"]);
           if (index.startsWith("__ord")) return r.pick(["s:bug", "s:red", "s:", "b:1", "n:", "n:c", "z:", "s:t"]);
           const fields = m.indexes.find((i) => i.name === index && !x)?.fields ?? [x?.name ?? "kind"];
-          if (r.next() < 0.05 && x && !m.indexes.some((i) => i.name === x.name)) { odd = true; return r.pick(["NaN", "inf", "-inf", "infinity"]); }
+          if (r.next() < 0.05 && x && !m.indexes.some((i) => i.name === x.name)) return r.pick(["NaN", "inf", "-inf", "infinity"]);
           return r.next() < 0.05 ? r.pick(["AB", "ab", "1", "0", "-0", "+5", "1e300", ""]) : fields.map((f) => text(make.value(f))).join("\x1f");
         };
         what = () => `scan of ${m.name} ${index} ${k}`;
         const k = key(), side = (p: string | null) => { w.u8(Number(p !== null)); if (p !== null) w.str(p).u8(Number(point || r.next() < 0.5)); };
         w.u8(4).str(m.name).str(index); side(point ? k : r.next() < 0.7 ? key() : null); side(point ? k : r.next() < 0.7 ? key() : null);
-        const limit = !odd && r.next() < 0.3; w.u8(Number(limit)); if (limit) w.u32(r.pick([0, 1, 3]));
+        const limit = r.next() < 0.3; w.u8(Number(limit)); if (limit) w.u32(r.pick([0, 1, 3]));
         w.u8(Number(r.next() < 0.3)); putFilter(w, groups);
         add((a) => { if (!failed(a)) tally(index.startsWith("__") ? `scans of ${index.replace(/:.*/, "")}` : x ? "scans of a field" : "scans of a compound index"); });
       } else if (kind === 10) {
@@ -674,14 +673,13 @@ function partitions(r: Rng) {
 }
 
 /**
- * A query of a host without caches, over whole or damaged files. No key comes twice, as in the maps
- * of the hosts: Rust would then take the flushed version out of the statistics twice.
+ * A query of a host without caches, over whole or damaged files. A key may come twice: the last row counts.
  */
 function cold(r: Rng) {
   const models = richSchema(r), m = models[0]!, f = new Files(r, models, r.pick([0, 0, 1]) && 0, "", 20);
   let seq = 1;
   for (let k = 1 + r.int(3); k > 0; k--) f.flush(1 + r.int(25), () => ++seq);
-  const rows = [...new Set(Array.from({ length: r.int(5) }, () => f.key()))].map((k): [string, Row] => [k, f.change(f.rows.get(k), ++seq)]), all = new Map([...f.rows, ...rows]);
+  const rows = Array.from({ length: r.int(5) }, () => f.key()).map((k): [string, Row] => [k, f.change(f.rows.get(k), ++seq)]), all = new Map([...f.rows, ...rows]);
   const make = specs(r, m, all), hurt = r.next() < 0.6, manifest = f.manifest(), tail = tailJson(f, rows);
   if (hurt) {
     const key = r.pick([...f.objects.keys()]), x = f.objects.get(key)!.slice(), at = r.int(x.length);

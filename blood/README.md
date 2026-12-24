@@ -63,13 +63,7 @@ differs is a bug.
 
 **Queries and live queries**
 
-- A time bucket that starts before the first 64-bit integer is null. Rust wraps around.
-- Scans of a derived index accept the keys `NaN` and `inf`. Rust refuses them in some calls.
-- `scan_frame` obeys `descending` for a single derived key. Rust ignores it.
-- `limit` and `offset` may be larger than 32 bits. Rust refuses that in WebAssembly.
-- The size of a search window stops at the largest number. Rust does not check for overflow.
 - A partitioned execution must be closed, also after an error, or its cache entries stay in use.
-- A live result that holds `NaN` is not sent again when nothing changed. Rust sends it every time.
 
 **Input**
 
@@ -77,9 +71,6 @@ differs is a bug.
   of a variant. No client of ours writes these.
 - Some damaged segments that Rust still reads are refused: those that contradict themselves.
 - Integers at the end of the 64-bit range are checked more strictly.
-- An import under the id of a live import is refused.
-- A date text in which a character lies across the end of the day or the second is not a date. Rust
-  traps on it.
 
 **Storage**
 
@@ -87,7 +78,6 @@ differs is a bug.
   the files of the other.
 - When a compaction starts with its own CRDT mergers, a compaction that is already running ends
   with the mergers registered on the engine. Rust uses the built-in ones.
-- When saving a manifest fails late, the files it names are kept.
 - A failed read of the store is reported as one. After it, jobs may read blocks again that Rust has
   in its cache, and counters in file names may differ.
 
@@ -119,7 +109,8 @@ follow `yrs`.
 **Swift and Kotlin**
 
 - A command handler that throws, or an internal failure, gives an error. A release build of the
-  Rust library ends the app.
+  Rust library ends the app. The handlers of our Swift and Kotlin packages turn what the app throws
+  into an error themselves, so only an app that uses the generated bindings directly sees this.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
 - A process can hold about 65,500 objects.
 - There are no libraries for Intel Macs, the iOS simulator on them, or 32-bit and x86-64 Android.

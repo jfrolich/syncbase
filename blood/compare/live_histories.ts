@@ -56,15 +56,8 @@ function spec(r: Rng, ids: string[], mode: string, cursor: unknown): Record<stri
   return q;
 }
 
-/** Rust sends a result with a NaN again on every rerun; `repeatedResult` has that. */
-function withoutNaN(bytes: Uint8Array) {
-  const nan = [0, 0, 0, 0, 0, 0, 0xf8, 0x7f];
-  for (let i = 0; i + 8 <= bytes.length; i++) if (nan.every((b, k) => bytes[i + k] === b)) bytes[i + 6] = 0xe8;
-  return bytes;
-}
-
-/** `q` without what only one engine reads: Rust takes an array for a struct, and on wasm32 no limit or offset above 32 bits. */
-const readAlike = (q: string) => q.replace('"sort":[["a"]]', '"sort":[]').replace(/"(limit|offset)":(4294967296|18446744073709551615)/, '"$1":4294967295');
+/** `q` without what only one engine reads: Rust takes an array for a struct. */
+const readAlike = (q: string) => q.replace('"sort":[["a"]]', '"sort":[]');
 
 type Live = NonNullable<ReturnType<Engine["instance"]>>;
 const put = (id: string, fields: object) => ({ op: "put", model: "m", id, fields });
@@ -100,7 +93,7 @@ function unknownInBatch(engines: [Engine, Engine], count: Count) {
   count("unknownInBatch");
 }
 
-/** A rerun that finds the same result does not send it, also if -0 took the place of 0 or, in Blood, if it has a NaN. */
+/** A rerun that finds the same result does not send it, also if -0 took the place of 0 or if it has a NaN. */
 function repeatedResult(engines: [Engine, Engine], count: Count) {
   for (const e of engines) {
     const x = connected(e), f64 = (v: number) => ({ n: { t: "F64", v } });
@@ -111,15 +104,18 @@ function repeatedResult(engines: [Engine, Engine], count: Count) {
     write(x, 3, { op: "patch", model: "m", id: "a", fields: { n: { t: "F64", v: "NEG" } } } as object);
     if (update(x)?.results?.length) throw Error(`${e.name}: a result was sent again for -0`);
     x.drop();
+    repeatedNaN(e);
   }
-  const blood = engines[1], x = connected(blood), nan = new W().u64(1).u8(0).u64(1).u64(1).u32(0).u32(1).str("n").u64(1).u8(0).u8(3).num(8, (d, a) => d.setFloat64(a, NaN, true)).done();
+  count("repeatedResult");
+}
+function repeatedNaN(e: Engine) {
+  const x = connected(e), nan = new W().u64(1).u8(0).u64(1).u64(1).u32(0).u32(1).str("n").u64(1).u8(0).u8(3).num(8, (d, a) => d.setFloat64(a, NaN, true)).done();
   const hydrated = x.step(38, new W().u32(1).bytes(frame(["a", "b"].map((id) => keyed("m", id, nan)))).done());
   subscribe(x, json({ subId: 1, mode: "ids", spec: { model: "m", sort: [{ field: "n" }], limit: 1 } }));
-  if (typeof hydrated === "number" || !update(x)?.results?.[0]?.nextCursor) throw Error("no cursor with a NaN");
+  if (typeof hydrated === "number" || !update(x)?.results?.[0]?.nextCursor) throw Error(`${e.name}: no cursor with a NaN`);
   x.step(48, new W().u32(1).done());
-  if (update(x)?.results?.length) throw Error("a result with a NaN was sent again");
+  if (update(x)?.results?.length) throw Error(`${e.name}: a result with a NaN was sent again`);
   x.drop();
-  count("repeatedResult");
 }
 
 /** Answers of the server for many queries in one tab take time in proportion to their rows. */
@@ -155,7 +151,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
     const got = pair.map((x, i) => {
       const e = engines[i]!;
       let k = 0;
-      e.fault = (op, key) => ((op === 0 || op === 3) && k++ === fault ? (late && key !== "@manifest" ? "late" : "refuse") : undefined);
+      e.fault = (op, key) => ((op === 0 || op === 3) && k++ === fault ? (late ? "late" : "refuse") : undefined);
       try { return plain(x.step(code, data), at < 0 ? Infinity : at); } finally { delete e.fault; }
     });
     same(`live history ${seed} ${name} after ${log.slice(-14).join(" ")}\n  ${new TextDecoder().decode(data).slice(0, 700)}`, got[0], got[1]);
@@ -184,7 +180,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       ...(r.int(4) === 0 ? { scores: [null, 0.1, 1] } : {}), ...(cursors.length && r.int(2) ? { nextCursor: r.pick(cursors) } : {}),
       ...(r.int(4) === 0 ? { aggregate: { groups: [{ columns: { sum: number(r) } }], totalGroups: 1, hasNext: false } } : {}) };
   }
-  const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, withoutNaN(row(r)))));
+  const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, row(r))));
   function server() {
     const many = r.int(150) === 0 ? 4097 : 0; // more keys than are probed
     const events = many ? [{ seq: ++head, clientEventId: null, op: { op: "batch", model: "m", id: "a", ops: Array.from({ length: many }, (_, i) => ({ op: "put", model: "m", id: `k${i}`, fields: {} })) } }]

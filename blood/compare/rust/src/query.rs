@@ -103,8 +103,6 @@ fn layers(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
             9 => {
                 let model = r.read_str()?;
                 let (start, end) = (opt(r, |r| r.read_str())?, opt(r, |r| r.read_str())?);
-                // `BTreeMap::range` panics on a range that ends before it starts; Blood's is empty.
-                if matches!((&start, &end), (s, Some(e)) if s.as_deref().unwrap_or("") > e.as_str()) { put_state(w, &ls[i], version); continue }
                 for (k, row) in ls[i].scan_range(&model, start.as_deref(), end.as_deref()) {
                     w.write_str(&k.id);
                     w.write_raw(row.as_bytes());
