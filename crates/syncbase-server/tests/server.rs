@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{request, schema, TempDir};
 use syncbase_core::{decode_wire, encode_wire, SyncFilter, WireValue};
@@ -709,5 +710,34 @@ async fn http_contract_in_json_and_sbw1() {
     assert!(String::from_utf8(res)
         .unwrap()
         .contains("0 unflushed rows (head 2, flushed 2) and row segments L0: 1"));
+    server.close();
+}
+
+/// The status that answers a request whose head says it has a body of `len`
+/// bytes, of which only a few come.
+async fn answer_to_head(addr: std::net::SocketAddr, user: &str, len: usize) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let head =
+        format!("POST /sync/mutate HTTP/1.1\r\nhost: x\r\n{user}content-length: {len}\r\n\r\n{{");
+    conn.write_all(head.as_bytes()).await.unwrap();
+    let mut status = [0; 12];
+    tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut status))
+        .await
+        .expect("an answer before the body")
+        .unwrap();
+    String::from_utf8_lossy(&status[9..]).into()
+}
+
+#[tokio::test]
+async fn a_body_is_not_awaited_without_a_token_or_past_the_limit() {
+    let dir = TempDir::new("bodies");
+    let server = Server::new(dir.0.clone(), schema(), Options::default());
+    let (addr, _task) = syncbase_server::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(answer_to_head(addr, "", 60 << 20).await, "401");
+    let user = "x-user: u\r\n";
+    assert_eq!(answer_to_head(addr, user, (64 << 20) + 1).await, "413");
     server.close();
 }

@@ -27,10 +27,11 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body, Incoming};
 use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -154,6 +155,59 @@ impl Server {
             ws.close();
         }
     }
+}
+
+/// The longest request body; longer ones get 413.
+const MAX_BODY: usize = 64 << 20;
+/// A body that sends nothing for this long is given up.
+const BODY_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The body of a request, or the answer that refuses it.
+async fn read_body(body: Incoming) -> Result<Bytes, (StatusCode, String)> {
+    let too_long = || {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the body is longer than {MAX_BODY} bytes"),
+        )
+    };
+    if body.size_hint().lower() > MAX_BODY as u64 {
+        return Err(too_long());
+    }
+    let mut body = Limited::new(body, MAX_BODY);
+    let mut first = Bytes::new();
+    let mut all: Option<BytesMut> = None;
+    loop {
+        let frame = match tokio::time::timeout(BODY_PATIENCE, body.frame()).await {
+            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "body: too slow".into())),
+            Ok(None) => return Ok(all.map_or(first, BytesMut::freeze)),
+            Ok(Some(Err(e))) if e.is::<LengthLimitError>() => return Err(too_long()),
+            Ok(Some(Err(e))) => return Err((StatusCode::BAD_REQUEST, format!("body: {e}"))),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        match &mut all {
+            // Most bodies are one piece, used as it came.
+            None if first.is_empty() => first = data,
+            None => all = Some(BytesMut::from_iter(first.iter().chain(&data))),
+            Some(all) => all.extend_from_slice(&data),
+        }
+    }
+}
+
+/// Take what is left of a refused request, a piece at a time, while its answer
+/// goes out: closing the connection under a client that still sends could cost
+/// it the answer, and a body left unread ends the connection.
+fn discard(req: Request<Incoming>) {
+    let body = req.body();
+    if body.is_end_stream() || req.headers().contains_key("expect") {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut body = Limited::new(req.into_body(), MAX_BODY);
+        while let Ok(Some(Ok(_))) = tokio::time::timeout(BODY_PATIENCE, body.frame()).await {}
+    });
 }
 
 /// A directory name for a workspace id (bytes outside `[A-Za-z0-9_-]` as `%xx`).
@@ -372,8 +426,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     let query = query_pairs(req.uri().query());
     let user = server.auth().authenticate(|n| header(&req, n), &query);
     let Some(user) = user else {
-        // Read the body even to refuse the request: an unread body ends a keep-alive connection.
-        let _ = req.into_body().collect().await;
+        discard(req);
         return respond(
             StatusCode::UNAUTHORIZED,
             b"Unauthorized".to_vec(),
@@ -382,7 +435,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     };
     let version = header(&req, "x-syncbase-schema-version").or(param(&query, "schemaVersion"));
     if let Some(body) = upgrade_required(server.options(), version) {
-        let _ = req.into_body().collect().await;
+        discard(req);
         return reply(&body, binary, StatusCode::UPGRADE_REQUIRED);
     }
     let (ws, hub) = match server.open(&user.workspace_id) {
@@ -394,9 +447,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     }
 
     let body_binary = header(&req, "content-type").is_some_and(|c| c.contains(BINARY_MIME));
-    let bytes = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => return error(&format!("body: {e}"), binary, StatusCode::BAD_REQUEST),
+    let bytes = match read_body(req.into_body()).await {
+        Ok(b) => b,
+        Err((status, e)) => return error(&e, binary, status),
     };
     let body = if bytes.is_empty() {
         Ok(WireValue::Object(Vec::new()))

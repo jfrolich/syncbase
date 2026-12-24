@@ -1381,6 +1381,7 @@ mod tests {
         ws.commit(put("1")).await.unwrap();
         ws.wal.faults().sync.store(true, Ordering::SeqCst);
         ws.commit(put("2")).await.unwrap_err();
+        rows(&ws).unwrap_err();
         // The next sync would succeed, and prove nothing about the second commit.
         ws.commit(put("3")).await.unwrap_err();
         rows(&ws).unwrap_err();
