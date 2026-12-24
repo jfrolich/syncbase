@@ -23,6 +23,9 @@ struct Runtime {
     opts: Options
     spaces: Registry
     lanes: Vec<Lane>
+    /// Lanes that get their threads now, with their first workspace: a server that starts has
+    /// better to do.
+    first: std.sync.Channel<u64> = std.sync.Channel.new<u64>(0)
     post: Post = Post {}
     calls: Calls
     stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -33,7 +36,8 @@ fn Runtime.new(root: str, opts: Options) -> Runtime {
     Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new(std.num.max(opts.workers,1),std.num.max(opts.reactors,1)) }
 }
 fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
-    match rt { Runtime { spaces, lanes, post, calls, .. } => {
+    match rt { Runtime { spaces, lanes, first, post, calls, .. } => {
+        let _ = first.into_vec()
         for l in move lanes { l.close(post) }
         calls.drop()
         post.close()
@@ -44,7 +48,9 @@ fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
     } }
 }
 /// The threads that share a workspace's commits, syncs and jobs.
-fn Runtime.lane(rt: Runtime, id: str) -> view Lane { rt.lanes[std.hash.crc32(id).to_u64() % rt.lanes.len()] }
+fn Runtime.lane(rt: Runtime, id: str) -> view Lane { rt.lanes[rt.lane_of(id)] }
+priv fn Runtime.lane_of(rt: Runtime, id: str) -> u64 { std.hash.crc32(id).to_u64() % rt.lanes.len() }
+fn Runtime.start_lane(rt: Runtime, i: u64) { if rt.lanes[i].begins() { let _ = rt.first.send(i) } }
 
 /// The workspace `id`, opened if it is not yet.
 fn Runtime.space(rt: Runtime, id: str) -> Option<std.sync.Shared<Space>> needs { std.sys.Fs } {
@@ -58,6 +64,7 @@ fn Runtime.space(rt: Runtime, id: str) -> Option<std.sync.Shared<Space>> needs {
                 rt.spaces.list.with { mut v => v.push(s.share()) }
                 // The log may hold more than a flush takes, and a job may have been cut off.
                 rt.lane(id).nudge(s)
+                rt.start_lane(rt.lane_of(id))
                 .Some(move s)
             }
         }

@@ -24,9 +24,12 @@ struct Lane {
     writes: std.sync.Channel<Ticket> = std.sync.Channel.new<Ticket>(0)
     syncs: std.sync.Channel<Group> = std.sync.Channel.new<Group>(64)
     jobs: std.sync.Channel<std.sync.Shared<Space>> = std.sync.Channel.new<std.sync.Shared<Space>>(0)
+    started: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 }
+/// Whether this is the first workspace of the lane, which has no threads yet.
+fn Lane.begins(l: Lane) -> bool { !l.started.swap(true,.AcqRel) }
 fn Lane.close(move l: Lane, post: Post) needs { std.sys.Fs } {
-    match l { Lane { writes, syncs, jobs } => {
+    match l { Lane { writes, syncs, jobs, .. } => {
         for t in move writes.into_vec() { t.refuse(post) }
         for g in move syncs.into_vec() { match g { Group { space, replies, .. } => { let_go(move space); for r in move replies { r.refuse(post) } } } }
         for s in move jobs.into_vec() { let_go(move s) }
