@@ -20,11 +20,11 @@ SCHEMA = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', Path('../crates/syncbase
 
 
 class Server:
-    def __init__(self, exe, directory, *args, descriptor=SCHEMA, env=None):
+    def __init__(self, exe, directory, *args, descriptor=SCHEMA, env=None, auth=('--dev-auth',)):
         self.exe, self.directory = exe, Path(directory)
         path = self.directory.parent/(self.directory.name+'.schema.json')
         path.write_text(descriptor)
-        self.p = subprocess.Popen([exe, '--schema', path, '--dev-auth', '--data-dir', directory, *args],
+        self.p = subprocess.Popen([exe, '--schema', path, *auth, '--data-dir', directory, *args],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         line = self.p.stdout.readline()
         assert line.startswith(b'listening '), (line, self.p.stderr.read())
@@ -139,9 +139,8 @@ def wait(check, seconds=10):
 CASES = {}
 
 
-def blood_only(exe, ok, what):
-    """Rust's server fails here; `review.md` lists it."""
-    assert ok or exe != sys.argv[1], what
+def expect(ok, what):
+    assert ok, what
     return what
 
 
@@ -304,7 +303,7 @@ def a_connection_misses_nothing_while_it_joins(exe, d, probe):
             stop.set()
             for t in tasks:
                 t.result()
-    return blood_only(exe, lost == 0, f'{lost} of 150 lost')
+    return expect(lost == 0, f'{lost} of 150 lost')
 
 
 @case
@@ -321,7 +320,7 @@ def a_row_that_moves_to_a_client_comes_whole(exe, d, probe):
         r = s.call('delta', dict(lastSeq=1), groups='a')
         fields = r['events'][0]['op']['fields']
         assert not s.call('delta', dict(lastSeq=1), groups='b')['events']
-    return blood_only(exe, fields == dict(title='one', priority=2), fields)
+    return expect(fields == dict(title='one', priority=2), fields)
 
 
 @case
@@ -339,7 +338,7 @@ def a_row_that_comes_back_is_not_evicted(exe, d, probe):
             batch = p.recv()['batch']
             assert [e['seq'] for e in batch['events']] == [4]
             keys = [k['id'] for k in batch.get('evictedKeys') or [dict(id='in another frame'), *p.until('evict')['keys']]]
-    return blood_only(exe, keys == ['y'], keys)
+    return expect(keys == ['y'], keys)
 
 
 @case
@@ -362,7 +361,7 @@ def reads_show_no_commit_that_can_be_lost(exe, d, probe):
             stop.set()
             for t in tasks:
                 t.result()
-    return blood_only(exe, early == 0, f'{early} of 300 too early')
+    return expect(early == 0, f'{early} of 300 too early')
 
 
 @case
@@ -386,7 +385,7 @@ def a_slow_disk_does_not_stop_the_sockets(exe, d, probe):
                 if m['type'] == 'result':
                     got.add(m['id'])
     p90 = round(sorted(waits)[45]*1000, 1)
-    return blood_only(exe, p90 < 50, p90)
+    return expect(p90 < 50, p90)
 
 
 @case
@@ -400,7 +399,51 @@ def bodies_without_a_token_are_not_read(exe, d, probe):
                 got = c.recv(100).split(b'\r\n')[0].decode()
             except TimeoutError:
                 got = 'waits for the body'
-            return blood_only(exe, '401' in got, got)
+            return expect('401' in got, got)
+
+
+@case
+def a_handshake_needs_a_key_of_16_bytes(exe, d, probe):
+    answers = []
+    with Server(exe, d) as s:
+        for key in ['dGhlIHNhbXBsZSBub25jZQ==', '', 'x', 'dGhlIHNhbXBsZSBub25jZQ', 'dGhlIHNhbXBsZSBub25j', 'dGhlIHNhbXBsZSBub25jZSE=']:
+            with socket.create_connection(('127.0.0.1', s.port), timeout=5) as c:
+                c.sendall(b'GET /sync/ws?user=u HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n'
+                          b'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: '+key.encode()+b'\r\n\r\n')
+                answers.append(int(c.recv(100).split()[1]))
+    return expect(answers == [101, 400, 400, 400, 400, 400], answers)
+
+
+@case
+def the_drivers_commands_need_dev_auth(exe, d, probe):
+    """They ask for no token. On standard input they are always there."""
+    with Server(exe, d, auth=('--jwt-secret', 's')) as s:
+        answers = [s.raw(f'/_admin/{name}', None, method=method)[0] for method, name in [('POST', 'flush'), ('POST', 'settle'), ('GET', 'describe')]]
+        s.p.stdin.write(b'describe\nflush\n')
+        s.p.stdin.flush()
+        said = [s.p.stdout.readline() for _ in range(2)]
+    return expect(answers == [404]*3 and said == [b'describe workspace not loaded\n', b'flush ok\n'], (answers, said))
+
+
+@case
+def a_commit_repeated_after_a_flush_and_a_restart_is_known(exe, d, probe):
+    """Whichever version wrote the ids: the log that had them is gone."""
+    def send(s, key):
+        op = dict(op='put', model='Team', id=key, fields=dict(name=key), syncGroups=['a'])
+        r = s.call('mutate', dict(mutations=[dict(clientEventId='e'+key, coalescedClientEventIds=['f'+key], op=op)]))
+        return r['headSeq'], len(r['events']), r.get('ackedClientEventIds')
+    others = [x for x in sys.argv[1:3] if x != exe]
+    for n, x in enumerate([exe, *others, exe], 1):
+        with Server(x, d) as s:
+            for old in range(1, n):
+                got = send(s, str(old))
+                assert got == (n-1, 0, [f'e{old}', f'f{old}']), (Path(x).name, n, old, got)
+            assert send(s, str(n)) == (n, 1, None)
+            assert s.call('/_admin/flush')['result'] == 'ok'
+            assert not list((d/'ws-default'/'wal').iterdir())
+            if n % 2:
+                s.kill()
+    return 'ok'
 
 
 @case
@@ -531,7 +574,7 @@ def workspaces_do_not_wait_for_each_other(exe, d, probe):
             for t in tasks:
                 t.result()
     p90 = round(sorted(waits)[54]*1000, 1)
-    return blood_only(exe, p90 < 50, p90)
+    return expect(p90 < 50, p90)
 
 
 if __name__ == '__main__':
@@ -546,7 +589,7 @@ if __name__ == '__main__':
                 try:
                     out = f(exe, Path(tmp)/f'{label}-{name}', probe)
                 except Exception as e:
-                    failed += label == 'blood'
+                    failed += 1
                     out = f'FAILED {type(e).__name__}: {str(e)[:300]}'
                 print(f'{name}: {label}: {out} ({time.time()-t:.1f} s)', flush=True)
     print('PASS' if not failed else f'{failed} FAILED')

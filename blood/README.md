@@ -127,9 +127,9 @@ follow `yrs`.
 
 **Server**
 
-- After a failed sync or commit, the workspace stops until the server starts again. Rust goes on
-  from memory.
-- A WebSocket client that does not read is told of a gap and then closed.
-- A body over 64 KB is refused before it is read if the token is bad.
-- The directories of a new workspace are synced, so a power loss cannot take them away.
-- Reads, commits and jobs of a workspace do not wait for one another.
+- A WebSocket client that does not read is told of a gap once 1 MB waits for it. Rust tells it once
+  it is 1,024 groups of commits behind.
+- `limit` and `offset` of 2^32 and more are taken. Rust answers 400.
+- The texts of errors have no details, such as `storage error` for a 500.
+- `--host` takes an IPv4 address only.
+- `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
