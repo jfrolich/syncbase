@@ -110,7 +110,7 @@ async function data(request: Request, env: Env, c: EngineConfig, identity: Ident
     const all = await timed(io, "sequencer", Promise.all(ids.map(pid => sequencer(env, c, pid).groups())));
     groups = [...new Set(all.flat())];
   }
-  const auth = { workspaceId: root(c), userId: identity.userId, syncGroups: groups };
+  const auth = { workspaceId: root(c), userId: identity.userId, syncGroups: groups, allSyncGroups: identity.trusted };
   const upgrade = async () => {
     check(request.headers.get("upgrade")?.toLowerCase() === "websocket", 426, "WebSocket upgrade required");
     await shard.configure(c);

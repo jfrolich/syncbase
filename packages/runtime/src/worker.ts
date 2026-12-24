@@ -69,6 +69,8 @@ export interface AuthenticatedUser {
   workspaceId: string;
   userId: string;
   syncGroups: string[];
+  /** `createSyncbaseWorker`: may read every group. `syncGroups` names those in use, and a request may name others. */
+  allSyncGroups?: boolean;
 }
 
 export interface SequencerWorkerClient {
@@ -244,7 +246,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         return new Response("Invalid syncGroups", { status: 400 });
       }
       const auth = request.method === "GET"
-        ? { ...identity, syncGroups: resolveEffectiveGroups(identity.syncGroups, requested) }
+        ? { ...identity, syncGroups: resolveEffectiveGroups(identity.syncGroups, requested, identity.allSyncGroups) }
         : identity;
       const rawR2 = config.getR2(env);
       const r2 = createEdgeCachedR2(rawR2, { maxCacheCalls: config.edgeCacheCallsPerRequest });
@@ -432,7 +434,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           for (const item of result.rows) item.row.syncGroups = scopeGroups!;
           return result;
         });
-        const syncGroups = resolveEffectiveGroups(auth.syncGroups, r.syncGroups);
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, r.syncGroups, auth.allSyncGroups);
         const partitions = config.resolvePartitions?.({ ...auth, syncGroups });
         const base = { ...r, schema: config.schema, syncGroups, tail };
         return partitions && partitions.length > 0
@@ -510,7 +512,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         }
         for (const r of reqs) {
           if (r.syncGroups !== undefined && !validSyncGroups(r.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
-          if (!allowedRead(resolveEffectiveGroups(auth.syncGroups, r.syncGroups))) return new Response("Forbidden", { status: 403 });
+          if (!allowedRead(resolveEffectiveGroups(auth.syncGroups, r.syncGroups, auth.allSyncGroups))) return new Response("Forbidden", { status: 403 });
           if (!validModel(r.model)) {
             return wireOrJsonResponse({ error: `unknown model: ${r.model}` }, wantsBinary, 400);
           }
@@ -533,7 +535,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return wireOrJsonResponse({ error: errorMessage(err) }, wantsBinary, 400);
         }
         const { spec, analyze } = parsed;
-        const syncGroups = resolveEffectiveGroups(auth.syncGroups, parsed.syncGroups);
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, parsed.syncGroups, auth.allSyncGroups);
         if (!allowedRead(syncGroups)) return new Response("Forbidden", { status: 403 });
         if (!validModel(spec.model, true)) {
           return wireOrJsonResponse({ error: `unknown model: ${spec.model}` }, wantsBinary, 400);

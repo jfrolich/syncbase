@@ -120,6 +120,29 @@ test("same-origin sockets see new groups only as admin and reject preview writes
   } finally { for (const socket of sockets) socket.close(); }
 });
 
+test("the socket and the bootstrap give an admin the same groups: every one, or those it names", async () => {
+  const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+  for (const [asked, given, rows] of [[[], undefined, ["blue", "public", "red"]], [["blue", "unused"], ["blue", "unused"], ["blue", "public"]]] as const) {
+    const socket = new Socket(origin.replace("http", "ws") + admin + "/ws", { headers: { ...owner, origin } });
+    const next = () => new Promise<any>(resolve => { socket.onmessage = e => resolve(JSON.parse(e.data)); });
+    try {
+      await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+      const answer = next();
+      socket.send(JSON.stringify({ type: "hello", syncGroups: asked, subscriptions: [] }));
+      socket.send(JSON.stringify({ type: "subscribe", ackId: 1, subscriptions: [] }));
+      const { syncGroups } = await answer;
+      const boot = await call(`${admin}/bootstrap?syncGroups=${asked.join(",")}`);
+      const shown = boot.rows.map((r: { key: { id: string } }) => r.key.id);
+      expect(["blue", "public", "red"].filter(id => shown.includes(rid(id)))).toEqual([...rows]);
+      expect([...boot.syncGroups].sort()).toEqual([...syncGroups].sort());
+      if (given) expect(syncGroups).toEqual([...given]);
+      const live = next(), id = `live-${asked.length}`;
+      await call(`${admin}/mutate`, mutations(put(id, asked[1] ?? "never-used")));
+      expect((await live).batch.events[0].op.id).toBe(rid(id));
+    } finally { socket.close(); }
+  }
+});
+
 test("a socket's write outside its subscriptions is acknowledged, and a large set of them fits a catch-up", async () => {
   const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
   const socket = new Socket(origin.replace("http", "ws") + admin + "/ws", { headers: { ...owner, origin } });
