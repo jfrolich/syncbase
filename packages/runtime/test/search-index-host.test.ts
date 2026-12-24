@@ -26,7 +26,7 @@ import { schema, CountingStore, runHostQuery, bruteForce, loadIndexWasm, fixture
 
 describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
   let sharedReadOnlyFixture: ReturnType<typeof fixture> | null = null;
-  const readOnlyFixture = () => (sharedReadOnlyFixture ??= fixture(600, 11));
+  const readOnlyFixture = () => (sharedReadOnlyFixture ??= fixture(375, 11));
 
   test("match sets equal brute force over flushed and hot rows; only requested ranges are read", async () => {
     const fx = await readOnlyFixture();

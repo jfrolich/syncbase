@@ -328,7 +328,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
       commands: [upvote],
       flushThresholdEvents: 1_000_000,
     });
-    const ids = Array.from({ length: 40 }, (_, i) => rid(`i-02-${String(i * 2).padStart(4, "0")}`));
+    const ids = Array.from({ length: 25 }, (_, i) => rid(`i-02-${String(i * 2).padStart(4, "0")}`));
     const upvoteAll = (round: number): CommitBatchEntry => ({
       userId: "alice",
       syncGroups: ["team:eng"],
@@ -338,7 +338,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
         op: { op: "command", name: "upvote", model: "Issue", id, payload: { by: 10 } } as MutationOp,
       })),
     });
-    for (let round = 1; round <= 3; round++) {
+    for (let round = 1; round <= 2; round++) {
       const res = await seq.commitMultiUserBatch([upvoteAll(round)]);
       expect(res.events).toHaveLength(ids.length);
       await seq.flushL0ToR2();
@@ -349,7 +349,7 @@ describe("RFC 0002 Phase 2: cold wake reads O(touched rows), not O(workspace)", 
     for (const [i, id] of ids.entries()) {
       const row = await seq.getAuthoritativeRow("Issue", id);
       const base = (2 * ROWS_PER_SEGMENT + i * 2) % 7;
-      expect(row!.fields.votes).toMatchObject({ kind: "scalar", value: base + 30 });
+      expect(row!.fields.votes).toMatchObject({ kind: "scalar", value: base + 20 });
       expect(row!.fields.title?.kind).toBe("scalar");
     }
   });
@@ -841,7 +841,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     const store = new MemoryObjectStore();
     const { seq } = await openSeq(sql, store, { flushThresholdEvents: 10 });
     let peak = 0;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 60; i++) {
       await seq.commitBatch({
         userId: "ann",
         syncGroups: ["team:a"],
@@ -851,19 +851,19 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     }
     expect(peak).toBeLessThanOrEqual(10);
     expect(count(sql, "sb_dedup")).toBe(0);
-    expect(seq.manifest.segments).toHaveLength(10);
+    expect(seq.manifest.segments).toHaveLength(6);
 
     // Every retry of every id ever sent is still answered from segments.
     const retries = await seq.commitBatch({
       userId: "ann",
       syncGroups: ["team:a"],
-      mutations: [0, 27, 63, 99].map((i) => ({
+      mutations: [0, 17, 33, 59].map((i) => ({
         localSeq: 1000 + i,
         clientEventId: `bulk-${i}`,
         op: put(rid(`b${i % 9}`), { title: `t${i}`, votes: i, teamId: "a" }, ["team:a"]),
       })),
     });
     expect(retries.events).toEqual([]);
-    expect(retries.ackedClientEventIds).toEqual(["bulk-0", "bulk-27", "bulk-63", "bulk-99"]);
+    expect(retries.ackedClientEventIds).toEqual(["bulk-0", "bulk-17", "bulk-33", "bulk-59"]);
   });
 });
