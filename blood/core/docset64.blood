@@ -86,11 +86,34 @@ pub fn DocSet64.union_all(mut a: DocSet64, sets: Vec<view DocSet64>) {
     for high in highs.to_vec_cloned() {
         let found: Vec<view DocSet> = []
         for s in sets { if s.part(high) is .Some(d) { found.push(move d) } }
-        let i = a.lower(high)
-        if i == a.parts.len() || a.parts[i].high != high { assert (try a.parts.insert(i, DocPart { high, set: DocSet {} })).is_ok() }
-        a.parts[i].set.union_all(found)
+        a.add_parts(high, found)
     }
 }
+
+/// Add `high << 32 | low` for every `low` in a set of `sets`.
+fn DocSet64.add_parts(mut a: DocSet64, high: u32, sets: Vec<view DocSet>) {
+    if sets.is_empty() { return }
+    let i = a.lower(high)
+    if i == a.parts.len() || a.parts[i].high != high { assert (try a.parts.insert(i, DocPart { high, set: DocSet {} })).is_ok() }
+    a.parts[i].set.union_all(sets)
+    if a.parts[i].set.is_empty() { assert (try a.parts.remove(i)).is_ok() }
+}
+
+/// Add ids in any order. Many of one chunk go through a bitmap, not one by one into their places.
+fn DocSet64.insert_all(mut s: DocSet64, move ids: Vec<u64>) {
+    while ids.len() >= MANY_IDS {
+        let chunk = ids[0] >> 16
+        let words: Vec<u64> = Vec.filled(BITMAP_WORDS, 0)
+        let rest: Vec<u64> = []
+        for id in ids { if id >> 16 == chunk { words[(id & 0xffff) >> 6] |= 1 << (id & 63) } else { rest.push(id) } }
+        let few = ids.len() - rest.len() < MANY_IDS
+        s.add_part((chunk >> 16).to_u32(), DocSet.of_words((chunk & 0xffff).to_u16(), words))
+        ids = move rest
+        if few { break }
+    }
+    for id in ids { let _ = s.insert(id) }
+}
+priv const MANY_IDS: u64 = 32
 
 /// Add `high << 32 | low` for every `low` in `set`.
 pub fn DocSet64.add_part(mut a: DocSet64, high: u32, set: DocSet) {

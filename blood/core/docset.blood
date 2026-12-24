@@ -516,6 +516,9 @@ pub fn DocSet.optimize_runs(mut s: DocSet) {
     }
 }
 
+/// The ids `key << 16 | low` for the bits of `words`, which are not all zero.
+fn DocSet.of_words(key: u16, move words: Vec<u64>) -> DocSet { DocSet { chunks: [DocChunk { key, set: DocContainer.from_words(words) }] } }
+
 pub fn DocSet.union_with(mut a: DocSet, b: DocSet) { for c in b.chunks { a.add_chunk(c.key, c.set) } }
 
 priv fn DocSet.add_chunk(mut a: DocSet, key: u16, set: DocContainer) {
@@ -538,8 +541,8 @@ pub fn DocSet.union_all(mut a: DocSet, sets: Vec<view DocSet>) {
             n += c.len()
             found.push(move c)
         }
-        // A bitmap is for many values: it takes a walk over all its words.
-        if found.len() > 2 && n >= BITMAP_WORDS / 2 {
+        // One by one takes about half this many steps; a bitmap a walk over all its words.
+        if found.len() > 2 && found.len() * n >= 2 * BITMAP_WORDS {
             a.add_chunk(key, DocContainer.union_all(found))
         } else { for c in found { a.add_chunk(key, c) } }
     }

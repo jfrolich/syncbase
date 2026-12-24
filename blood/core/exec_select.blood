@@ -68,12 +68,15 @@ fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: Rea
                 for x in e.lists[i] {
                     let .Some(l) = c.lists.at(x.slot) else { continue }
                     let n = l.entries.len()
+                    let (sure, maybe) = (KeyDocs {}, KeyDocs {})
                     for k in 0..n {
                         // Only the ends of a range can equal its bounds.
                         let place: InRange = if k == 0 || k + 1 == n { classify(l.key(k), lo, hi) } else { .Yes }
                         if place == .No { continue }
-                        if place == .Maybe || all_maybe { l.add_to(k, mut out.maybe) } else { l.add_to(k, mut out.sure) }
+                        if place == .Maybe || all_maybe { maybe.take(l, k) } else { sure.take(l, k) }
                     }
+                    sure.add_to(l, mut out.sure)
+                    maybe.add_to(l, mut out.maybe)
                 }
             }
             for i in 0..t.models.len() {
@@ -111,12 +114,13 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
     let may: Option<DocSet64> = .None
     if e.filter is .Some(f) {
         let set: DocSet64 = auth.authorized.clone() ?? DocSet64 {}
-        t.add_list(SYNC_GROUP_INDEX, "", mut set)
-        for g in f.sync_groups { t.add_list(SYNC_GROUP_INDEX, g, mut set) }
+        let groups: Vec<str> = [""]
+        for g in f.sync_groups { groups.push(g.clone()) }
+        t.add_lists(SYNC_GROUP_INDEX, groups, mut set)
         may = .Some(set)
     }
     let universe = DocSet64 {}
-    if may is .Some(set) { universe = set.clone() } else if e.lowered.root.needs_universe() {
+    if may.is_none() && e.lowered.root.needs_universe() {
         t.add_all(mut universe)
         let q = ListReq.whole(e.spec.model, SYNC_GROUP_INDEX)
         if e.reqs.find_index({ x => x == q }) is .Some(i) {
@@ -124,7 +128,8 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         }
     }
     let leaves: Vec<DocAnswer> = [e.leaf_answer(l, t, c)? for l in e.lowered.leaves]
-    let out = if e.lowered.root is .Leaf(i) { std.mem.take(mut leaves[i]) } else { eval_node(e.lowered.root, leaves, universe) }
+    let out = if e.lowered.root is .Leaf(i) { std.mem.take(mut leaves[i]) }
+        else if may is .Some(set) { eval_node(e.lowered.root, leaves, set) } else { eval_node(e.lowered.root, leaves, universe) }
     if !gone.is_empty() {
         out.sure = out.sure.difference(gone)
         out.maybe = out.maybe.difference(gone)
