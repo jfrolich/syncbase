@@ -36,8 +36,10 @@ fn buffers_are_freed() {
     let list = format!("[\"{big}\"]");
     let (e, d) = (with_handler(Arc::new(Echoes)), YrsDocument::new());
     d.set_text("t".into(), big.clone());
-    let steps: [(&str, &dyn Fn()); 6] = [
+    let steps: [(&str, &dyn Fn()); 7] = [
         ("an argument and an error", &|| assert!(e.query_json(list.clone(), None).is_err())),
+        // It has a way of its own through the C part.
+        ("the arguments of `get`", &|| assert!(e.get("Issue".into(), big.clone()).unwrap().is_none())),
         ("an answer", &|| assert_eq!(d.get_text("t".into()).len(), big.len())),
         ("a list and bytes", &|| { let _ = merge_yrs_updates(vec![vec![255; 1 << 20]]).is_err(); }),
         ("an optional argument", &|| assert!(e.query_json("{}".into(), Some(list.clone())).is_err())),
