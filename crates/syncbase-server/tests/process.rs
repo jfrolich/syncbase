@@ -1,6 +1,6 @@
 //! The server as a process: what it does when it runs out of something.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
 use common::{request, TempDir};
@@ -57,6 +57,42 @@ async fn a_server_without_a_free_file_goes_on_once_connections_close() {
     let mut conn = TcpStream::connect(&addr).await.unwrap();
     let (status, _) = request(&mut conn, "GET", "/health", &[], b"").await;
     assert_eq!(status, 200);
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+/// The head of the answer to `GET path` with these header lines.
+fn head_of(addr: &str, path: &str, headers: &str) -> String {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\n{headers}\r\n").unwrap();
+    let mut head = String::new();
+    let mut lines = BufReader::new(s);
+    while !head.ends_with("\r\n\r\n") {
+        assert!(lines.read_line(&mut head).unwrap() > 0, "{head}");
+    }
+    head
+}
+
+#[test]
+fn a_handshake_of_another_version_is_told_the_version_there_is() {
+    let dir = TempDir::new("version");
+    let (mut server, addr) = start(&dir, ":");
+    let upgrade = "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for version in [
+        "sec-websocket-version: 8\r\n",
+        "sec-websocket-version: 14\r\n",
+        "",
+    ] {
+        let head = head_of(&addr, "/sync/ws?user=u", &format!("{upgrade}{version}"));
+        assert!(head.starts_with("HTTP/1.1 426 "), "{head}");
+        assert!(head.contains("\r\nsec-websocket-version: 13\r\n"), "{head}");
+    }
+    let head = head_of(
+        &addr,
+        "/sync/ws?user=u",
+        &format!("{upgrade}sec-websocket-version: 13\r\n"),
+    );
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
     server.kill().unwrap();
     server.wait().unwrap();
 }
