@@ -672,8 +672,9 @@ impl YrsDocument {
         self.lock().doc.client_id().get()
     }
 
-    /// Apply a remote v1 update (idempotent, commutative). What needs updates
-    /// that are not here yet waits for them.
+    // UniFFI counts the `///` text in the checksum that the generated Swift and Kotlin check:
+    // change it only together with them. What needs updates that are not here yet waits for them.
+    /// Apply a remote v1 update (idempotent, commutative).
     pub fn apply_update(&self, update: Vec<u8>) -> FfiResult<()> {
         let mut state = self.lock();
         let state = &mut *state;
