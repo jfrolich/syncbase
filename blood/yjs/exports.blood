@@ -1,7 +1,11 @@
 namespace syncbase.yjs
 
+/// Zero if no more documents fit.
 @export("yjs_open")
-pub fn open(client: u32) -> u64 { std.hot.box_new<YrsDocument>(YrsDocument.new(client)) }
+pub fn open(client: u32) -> u64 {
+    let .Ok(h) = std.hot.try_box_new<YrsDocument>(YrsDocument.new(client)) else { return 0 }
+    h
+}
 
 @export("yjs_close")
 pub fn close(h: u64) { std.hot.box_drop<YrsDocument>(h) }

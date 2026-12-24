@@ -33,24 +33,61 @@ pub fn SchemaDescriptor.codec_for(s: SchemaDescriptor, model: str, field: str) -
 
 // Only hosts providing the Yjs layer reach the Yjs decoder and merger.
 pub service CrdtHost {
+    /// Whether an update may be stored: one of Yjs with a client id over 32 bits may not.
+    fn accepts(update: [u8]) -> bool;
+    /// `accepts` for all that an operation writes. What a command writes is not known yet.
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool;
+    /// `accepts` for a row from elsewhere.
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool;
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error>;
 }
 pub layer CrdtHost.Yjs: CrdtHost {
+    fn accepts(update: [u8]) -> bool {
+        let read = try syncbase.yjs.validate_yrs_v1_update(update)
+        !(read is .Err(.Client))
+    }
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { schema.reads_op(op) }
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { schema.reads_row(model, row) }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> {
         if id != 1 { return .Err(.Corrupt) }
-        for data in inputs {
-            if (try syncbase.yjs.validate_yrs_v1_update(data)).is_err() { return .Err(.Corrupt) }
-        }
         let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(inputs) else { return .Err(.Corrupt) }
         .Ok(move checkpoint)
     }
 }
 pub layer CrdtHost.None: CrdtHost {
+    fn accepts(update: [u8]) -> bool { true }
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { true }
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { true }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> { .Err(.Corrupt) }
 }
 pub struct CrdtRegistry { codecs: std.BTreeMap<str, u32> }
 pub fn CrdtRegistry.new() -> CrdtRegistry { CrdtRegistry { codecs: std.BTreeMap.new<str, u32>() } }
 pub fn CrdtRegistry.register(mut r: CrdtRegistry, name: str, id: u32) { r.codecs.insert(normalize_crdt_codec(name), id) }
+priv fn SchemaDescriptor.is_yjs(s: SchemaDescriptor, model: str, field: str) -> bool { s.codec_for(model, field) is .Some(c) && c == "yrs" }
+
+priv fn reads(update: [u8]) -> bool { provide { CrdtHost.Yjs } { CrdtHost.accepts(update) } }
+
+priv fn SchemaDescriptor.reads_op(s: SchemaDescriptor, op: MutationOp) -> bool {
+    match op.action {
+        .CrdtUpdate(field, bytes) => !s.is_yjs(op.key.model, field) || reads(bytes)
+        .CrdtCheckpoint(field, bytes, _) => bytes.is_empty() || !s.is_yjs(op.key.model, field) || reads(bytes)
+        .Batch(ops) => {
+            for x in ops { if !s.reads_op(x) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn SchemaDescriptor.reads_row(s: SchemaDescriptor, model: str, row: RowState) -> bool {
+    for f in row.fields {
+        if !f.scalar.is_empty() || !s.is_yjs(model, f.name) { continue }
+        if !f.crdt.checkpoint.is_empty() && !reads(f.crdt.checkpoint) { return false }
+        for u in f.crdt.updates { if !reads(u.bytes) { return false } }
+    }
+    true
+}
+
 pub fn CrdtFieldState.append_only(mut state: CrdtFieldState) {
     state.updates.sort()
     state.updates.dedup()
@@ -65,6 +102,8 @@ pub fn CrdtRegistry.compact(r: CrdtRegistry, schema: SchemaDescriptor, model: st
     if !state.checkpoint.is_empty() { inputs.push(state.checkpoint.clone()) }
     for update in state.updates { inputs.push(update.bytes.clone()) }
     if handler is .Some(id) {
+        // A store of the Rust version can hold such an update. The field keeps its updates then.
+        for data in inputs { if !CrdtHost.accepts(data) { return } }
         let .Ok(bytes) = CrdtHost.merge(id, inputs) else { fail .Corrupt }
         state.checkpoint = move bytes
     } else { state.checkpoint = merge_builtin_crdt(codec, inputs)? }

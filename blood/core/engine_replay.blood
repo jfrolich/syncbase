@@ -40,13 +40,14 @@ priv fn replay_log(mut e: SyncbaseEngine, lookup: |RowKey| -> Result<ResolvedRow
             at += 1
         }
         let staged = StagedRows {}
-        stage_event(mut staged,event,e.commands,e.manifest.replica,{ key =>
+        // What is stored is stored: a store of the Rust version opens with all it holds.
+        provide { CrdtHost.None } { stage_event(mut staged,event,e.schema,e.commands,e.manifest.replica,{ key =>
             let found = try e.memtable.row(key)
             match move found {
                 .Ok(row) => if row.is_some() { .Ok(ResolvedRow { row }) } else { lookup(key) }
                 .Err(err) => .Err(err)
             }
-        })?
+        })? }
         let _ = commit_staged(mut e,move staged)?
         e.manifest.head_seq = std.num.max(e.manifest.head_seq,event.seq)
     }

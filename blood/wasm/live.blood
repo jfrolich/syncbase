@@ -4,7 +4,7 @@ namespace syncbase.wasm
 /// Rust puts the reason of a failed query and of a rejected write into the update. The engine
 /// here knows only that they failed, so the binding words the reasons.
 priv fn live_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
-    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.StepClock }
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost, syncbase.core.StepClock }
     fails { Refused, syncbase.core.Error } {
     if op == 188 {
         put_text(fresh_result(mut s, arg(mut r)?)?)
@@ -78,7 +78,7 @@ priv fn live_view(name: Option<str>) -> syncbase.core.LiveView {
 }
 
 priv fn live_mutate(mut s: Engine, tab: u32, mut r: syncbase.core.Input)
-    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost } fails { Refused, syncbase.core.Error } {
+    needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost } fails { Refused, syncbase.core.Error } {
     let seq = r.long()?
     let id = arg_text(mut r)?
     let change = op_arg(arg(mut r)?)?

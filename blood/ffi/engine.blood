@@ -185,29 +185,34 @@ priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x:
     match move request {
         .Plain => change_engine(mut e, note, op, x)?
         .Op(m) => apply_op(mut e, note, op, x, m)?
-        .Batch(b) => affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e.commands)) })
-        .Rows(rows) => affected_json(e.hydrate_rows(move rows, maybe_u64(x.b)) catch { _ => fail left(note) })
+        .Batch(b) => affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e)) })
+        .Rows(rows) => affected_json(e.hydrate_rows(move rows, maybe_u64(x.b)) catch { _ => fail left(note, rows_refusal(x.a, e)) })
         .Keys(keys) => affected_json(e.evict_rows(move keys) catch { _ => fail left(note) })
     }
 }
 
-priv fn batch_refusal(b: syncbase.core.ServerBatch, known: syncbase.core.CommandRegistry) -> Option<Failure> {
-    for ev in b.events { if write_refusal(ev.op, known) is .Some(why) { return .Some(why) } }
+priv fn batch_refusal(b: syncbase.core.ServerBatch, e: syncbase.core.SyncbaseEngine) -> Option<Failure> needs { syncbase.core.CrdtHost } {
+    for ev in b.events { if write_refusal(ev.op, e) is .Some(why) { return .Some(why) } }
     .None
+}
+
+priv fn rows_refusal(data: [u8], e: syncbase.core.SyncbaseEngine) -> Option<Failure> needs { syncbase.core.CrdtHost } {
+    let rows = rows_in(data) catch { f => return .Some(f) }
+    if rows.any({ r => !syncbase.core.CrdtHost.accepts_row(e.schema, r.0.model, r.1) }) { .Some(yjs_refusal(.Client)) } else { .None }
 }
 
 priv fn no_overlay(name: str) -> Failure { .Engine("overlay not found: $name") }
 
 priv fn apply_op(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given, m: syncbase.core.MutationOp) -> Answer
-    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost } fails { Failure } {
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_APPLY_LOCAL {
         let id = text(x.a)?
-        let done = e.apply_local(move id, m.clone()) catch { _ => fail left(note, write_refusal(m, e.commands)) }
+        let done = e.apply_local(move id, m.clone()) catch { _ => fail left(note, write_refusal(m, e)) }
         return written_json([move done.0], done.1, true)?
     }
     let (name, id) = (text(x.a)?, text(x.b)?)
     if !e.named.contains(name) { fail no_overlay(name) }
-    let done = e.apply_local_to_overlay(name, move id, m.clone()) catch { _ => fail left(note, write_refusal(m, e.commands)) }
+    let done = e.apply_local_to_overlay(name, move id, m.clone()) catch { _ => fail left(note, write_refusal(m, e)) }
     written_json([move done.0], done.1, true)?
 }
 

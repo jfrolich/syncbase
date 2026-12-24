@@ -27,7 +27,7 @@ pub fn LiveTable.observe(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, aff
     observe_keys(mut l,e,move p,affected,.Local,mut c,live_affected)
 }
 pub fn LiveTable.apply_local(mut l: LiveTable, mut e: SyncbaseEngine, move cid: str, move op: MutationOp, mut c: ReadCaches, overlay: Option<str> = .None)
-    -> (PendingMutation,Vec<AffectedRow>) needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
+    -> (PendingMutation,Vec<AffectedRow>) needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
     let probe = Probe { keys: .All }
     if !l.tabs.is_empty() {
         let which: LiveView = if overlay is .Some(n) { .Overlay(n.clone()) } else { .Optimistic }
@@ -51,7 +51,7 @@ priv fn unknown_command(r: CommandRegistry, op: MutationOp) -> Option<str> {
     }
 }
 pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: u64, cid: str, move op: MutationOp, overlay: Option<str>, mut c: ReadCaches)
-    -> Option<PendingMutation> needs { ObjectStore, BlockHost, CommandHost } {
+    -> Option<PendingMutation> needs { ObjectStore, BlockHost, CommandHost, CrdtHost } {
     let dup = l.applied_ids.contains(cid) || e.pending_mutations().any({ p => p.client_event_id == cid })
     if !dup && overlay is .Some(name) && (try e.overlay_pending_mutations(name)) is .Ok(pending) {
         dup = pending.any { p => p.client_event_id == cid }
@@ -81,7 +81,7 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
     out
 }
 pub fn LiveTable.apply_server_batch(mut l: LiveTable, mut e: SyncbaseEngine, batch: ServerBatch, mut c: ReadCaches) -> Vec<AffectedRow>
-    needs { ObjectStore, BlockHost, CommandHost, WalStore } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
     if l.tabs.is_empty() { return e.apply_server_batch(batch)? }
     let predicted = std.BTreeSet.new<RowKey>()
     let unknown = false
@@ -129,7 +129,7 @@ pub fn LiveTable.evict_rows(mut l: LiveTable, mut e: SyncbaseEngine, move keys: 
     out
 }
 pub fn LiveTable.promote_overlay(mut l: LiveTable, mut e: SyncbaseEngine, name: str, mut c: ReadCaches) -> (Vec<PendingMutation>,Vec<AffectedRow>)
-    needs { ObjectStore, BlockHost, CommandHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
     if l.tabs.is_empty() { return e.promote_overlay(name)? }
     let set = std.BTreeSet.new<RowKey>()
     let known = predict_pending(e,e.overlay_pending_mutations(name)?,.Overlay(name.clone()),mut set,mut c)

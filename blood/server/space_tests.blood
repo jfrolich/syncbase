@@ -34,6 +34,30 @@ test "the engine recovers grouped server events, persists the flush and remember
     }
 }
 
+test "a commit with a Yjs client id over 32 bits is rejected with the reason, and the others go in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let opts = Options { auth: .Dev, wal_fsync: false }
+        opts.schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema { name: "doc", field_type: .Crdt, crdt_codec: .Some("yrs") }] })
+        let s = Space.open(tmp.path(),"w",opts)?
+        defer s.close()
+        let good: Vec<u8> = [1,1,5,0,4,1,1,116,1,97,0]
+        let bad: Vec<u8> = [1,1,128,128,128,128,16,0,4,1,1,116,1,97,0]
+        let list: Vec<Mutation> = []
+        for (id,bytes) in [("a",good.clone()),("b",bad),("c",good)] {
+            let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .CrdtUpdate("doc",bytes.clone()) }
+            list.push(Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) })
+        }
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let done = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply([Commit { user, mutations: list }],opts) }
+        let .Some((done,_)) = done else { assert false; return }
+        assert done.answers[0].events.len() == 2 && done.answers[0].rejected.len() == 1
+        assert done.answers[0].rejected[0].0 == "b" && done.answers[0].rejected[0].1.contains("32 bits")
+        assert s.log.with({ mut w => w.last_seq() }) == 2
+    }
+}
+
 /// The thread that would tell the peers: ends once both commits are answered.
 priv fn answers(rt: Runtime) -> (Vec<str>,u64) {
     let frames: Vec<str> = []

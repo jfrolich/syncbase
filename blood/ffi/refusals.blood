@@ -122,14 +122,14 @@ priv fn aggregate_refusal(a: syncbase.core.AggregateSpec) -> Option<str> {
 }
 
 /// Why `op` cannot be expanded, if its commands all went well.
-fn write_refusal(op: syncbase.core.MutationOp, known: syncbase.core.CommandRegistry, depth: u64 = 0) -> Option<Failure> {
+fn write_refusal(op: syncbase.core.MutationOp, e: syncbase.core.SyncbaseEngine, depth: u64 = 0) -> Option<Failure> needs { syncbase.core.CrdtHost } {
     if depth > 32 { return .Some(.Engine("validation error: mutation nesting too deep")) }
     match op.action {
-        .Command(name, _) => if known.handlers.contains(name) { .None } else { .Some(.Engine("unknown command: $name")) }
+        .Command(name, _) => if e.commands.handlers.contains(name) { .None } else { .Some(.Engine("unknown command: $name")) }
         .Batch(ops) => {
-            for x in ops { if write_refusal(x, known, depth + 1) is .Some(why) { return .Some(why) } }
+            for x in ops { if write_refusal(x, e, depth + 1) is .Some(why) { return .Some(why) } }
             .None
         }
-        _ => .None
+        _ => if syncbase.core.CrdtHost.accepts_op(e.schema, op) { .None } else { .Some(yjs_refusal(.Client)) }
     }
 }
