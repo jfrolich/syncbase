@@ -192,6 +192,7 @@ priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x:
 }
 
 priv fn batch_refusal(b: syncbase.core.ServerBatch, e: syncbase.core.SyncbaseEngine) -> Option<Failure> needs { syncbase.core.CrdtHost } {
+    if e.must_reopen() { return .Some(.Engine("storage error: an earlier write failed, but the log kept it: open the store again")) }
     for ev in b.events { if write_refusal(ev.op, e) is .Some(why) { return .Some(why) } }
     .None
 }

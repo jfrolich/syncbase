@@ -34,6 +34,7 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
     e.frozen = .None
     e.bases = FlushedBases {}
     e.replay_logged = 0
+    e.log_ahead = false
     e.deleted = std.BTreeMap.new<str,DocSet64>()
     e.caches.clear()
     delete_objects(obsolete)

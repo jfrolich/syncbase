@@ -21,6 +21,8 @@ pub struct SyncbaseEngine {
     priv job: Option<EngineJob> = .None
     priv garbage: Vec<Garbage> = []
     replay_logged: u64 = 0
+    /// The log holds an event past the head, of a write that failed after (or in) its append.
+    priv log_ahead: bool = false
     unlogged: bool = false
     followup: Option<JobRequest> = .None
     defer_jobs: bool = false

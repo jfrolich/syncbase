@@ -152,13 +152,14 @@ pub fn SyncbaseEngine.promote_overlay(mut e: SyncbaseEngine, name: str) -> (Vec<
 
 pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBatch) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
+    check_log(e)?
     let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let mem = mem_stack(e.frozen,e.memtable)
     let broken: Option<ObjectError> = .None
     let result = try stage_batch(batch,e.manifest,e.unlogged,e.schema,e.commands,{ key => resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken) })
     e.caches = move cache
     let .Ok(staged) = move result else { store_failure(broken)?; fail Error.Corrupt }
-    save_head(mut e.manifest,staged.head,staged.log,mut e.replay_logged)?
+    save_head(mut e,staged.head,staged.log)?
     let touched = commit_staged(mut e,move staged.changes)?
     rebase_overlays(mut e,mut touched,staged.settled)?
     affected_rows(mut e,.None,move touched)?
@@ -166,6 +167,7 @@ pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBat
 
 pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Option<str>, move op: MutationOp) -> CommittedEvent
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
+    check_log(e)?
     if e.head_seq() == std.u64.MAX { fail Error.Corrupt }
     let ev = CommittedEvent.new(e.head_seq()+1,move id,move op)
     let staged = StagedRows {}
@@ -177,7 +179,7 @@ pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Optio
     if result.is_err() { store_failure(broken)?; fail Error.Corrupt }
     let log: Vec<CommittedEvent> = []
     if !e.unlogged { log.push(ev.clone()) }
-    save_head(mut e.manifest,ev.seq,log,mut e.replay_logged)?
+    save_head(mut e,ev.seq,log)?
     let _ = commit_staged(mut e,move staged)?
     ev
 }
