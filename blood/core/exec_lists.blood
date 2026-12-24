@@ -102,8 +102,11 @@ fn KeyDocs.take(mut d: KeyDocs, l: FileList, i: u64) {
 }
 /// Add the documents to `out`; all keys were of `l`.
 fn KeyDocs.add_to(move d: KeyDocs, l: FileList, mut out: DocSet64) {
-    let sets: Vec<view DocSet64> = [l.set(i) for i in d.sets]
-    out.union_all(sets)
+    // To sort many sets by their parts takes longer than to join two.
+    if d.sets.len() <= 2 { for i in d.sets { out.union_with(l.set(i)) } } else {
+        let sets: Vec<view DocSet64> = [l.set(i) for i in d.sets]
+        out.union_all(sets)
+    }
     out.insert_all(d.docs)
 }
 
