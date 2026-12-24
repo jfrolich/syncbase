@@ -13,6 +13,7 @@ import {
   buildSchemaDescriptor,
   createInProcessHost,
   decodeRows,
+  encodeRows,
   field,
   isRowDeleted,
   model,
@@ -121,8 +122,26 @@ class Message extends Model {
   @field({ indexed: true }) accessor sessionId = "";
   @field() accessor title = "";
 }
-const models = [Team, Session, Issue, Message];
-const schema = buildSchemaDescriptor(models);
+/** What an update of the app brings: a new instant model, and a partial one made instant. */
+@model({ name: "Note", loadStrategy: "instant" })
+class Note extends Model {
+  @field() accessor title = "";
+}
+@model({ name: "Tag", loadStrategy: "partial" })
+class PartialTag extends Model {
+  @field({ indexed: true }) accessor teamId = "";
+  @field() accessor title = "";
+}
+@model({ name: "Tag", loadStrategy: "instant" })
+class InstantTag extends Model {
+  @field({ indexed: true }) accessor teamId = "";
+  @field() accessor title = "";
+}
+const models = [Team, Session, Issue, Message, PartialTag];
+const updated = [Team, Session, Issue, Message, Note, InstantTag];
+const schema = buildSchemaDescriptor(updated);
+/** The app's build that runs: `updated` from the update of `new models` on. */
+const build = (scenario: string, schemaVersion: number) => (scenario === "new models" && schemaVersion === 2 ? updated : models);
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
 const DB = "kill";
@@ -133,7 +152,8 @@ const LIST = { model: "Issue", indexName: "teamId", keyValue: "eng" };
 const migrations = [{ fromVersion: 1, toVersion: 2, up: (row: any) => row,
   upOp: (op: MutationOp) => op.op === "put" ? { ...op, fields: { ...op.fields, title: `${op.fields.title}+` } } : op }];
 
-export const SCENARIOS = ["first load", "rebootstrap", "group lost", "group gained", "group lost and gained", "migration"] as const;
+export const SCENARIOS = ["first load", "rebootstrap", "group lost", "group gained", "group lost and gained", "migration", "new models",
+  "clear", "clear in a first load", "clear in a rebootstrap"] as const;
 export interface KillCase {
   scenario: (typeof SCENARIOS)[number];
   partitions?: boolean;
@@ -174,11 +194,12 @@ function difference(got: Map<string, string>, want: Map<string, string>): string
 
 const only = (rows: Map<string, string>, keep: (model: string) => boolean) => new Map([...rows].filter(([k]) => keep(k.split(" ")[0]!)));
 
-function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number) {
+function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number, models: ReturnType<typeof build>) {
+  const schema = buildSchemaDescriptor(models);
   const offline = new ScriptedServer(wasm, schema);
   offline.down = true;
   const host = createInProcessHost({
-    schema, wasm, dbName: DB, transport: world.workspace.transport(), schemaVersion, migrations,
+    schema, wasm, dbName: DB, transport: world.workspace.transport(schema), schemaVersion, migrations,
     retryBaseDelayMs: 1, bootstrapChunkRows: 3, scopeDetachMs: 0,
     createScopeTransport: () => {
       const scope = world.scope;
@@ -216,13 +237,18 @@ function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number
   return { host, store, settle, start, process, close, opfs: () => host.host.opfsHost! };
 }
 
+const isInstant = (m: string) => m === "Team" || m === "Session";
+/** Models an update made instant: here whole only after the next load. */
+const isNew = (m: string) => m === "Note" || m === "Tag";
+
 /** Why the replica of an open session is not what the server has for the user. */
 function wrongOnline({ workspace, scope }: World, host: OpfsWorkerHost): string[] {
   const got = shown(decodeRows(host.engine!.exportConfirmedRows!(false)));
   const all = shown(workspace.rows([...workspace.access!]));
   const eng = shown(workspace.partial({ ...LIST, syncGroups: [...workspace.access!], schemaVersion: 1 }).rows);
+  const instant = (m: string) => isInstant(m) || (isNew(m) && host.schemaJson!.includes('"Note"'));
   return [
-    ...difference(only(got, (m) => m === "Team" || m === "Session"), only(all, (m) => m === "Team" || m === "Session")),
+    ...difference(only(got, instant), only(all, instant)),
     ...difference(only(got, (m) => m === "Issue"), eng).filter((d) => !(d.startsWith("shows") && all.has(d.slice(6)))),
     ...(scope ? difference(only(got, (m) => m === "Message"), shown(scope.rows([]))) : []),
   ];
@@ -237,7 +263,8 @@ function wrongOffline({ workspace, scope }: World, host: OpfsWorkerHost): string
   const list = (JSON.parse(host.slicesJson) as Array<typeof LIST & { rows?: string }>).some((s) => s.keyValue === LIST.keyValue && s.rows === undefined);
   const eng = shown(then.partial({ ...LIST, syncGroups: host.syncGroups!, schemaVersion: 1 }).rows);
   return [
-    ...difference(only(got, (m) => m === "Team" || m === "Session"), only(all, (m) => m === "Team" || m === "Session")),
+    ...difference(only(got, isInstant), only(all, isInstant)),
+    ...difference(only(got, isNew), only(all, isNew)).filter((d) => d.startsWith("shows")),
     // Rows of a list whose load had not ended are there without it.
     ...difference(only(got, (m) => m === "Issue"), list ? eng : new Map()).filter((d) => list || !eng.has(d.slice(6))),
     ...difference(only(got, (m) => m === "Message"), scope && host.scopeSeqs[SCOPE] ? shown(fork(scope, (ev) => ev.seq <= host.scopeSeqs[SCOPE]!).rows([])) : new Map()),
@@ -247,6 +274,8 @@ function wrongOffline({ workspace, scope }: World, host: OpfsWorkerHost): string
 interface Kill {
   after: string;
   files: Map<string, Uint8Array>;
+  /** The app was told its data is cleared. */
+  cleared?: boolean;
   /** How much of each server's log there was. */
   logs: [number, number];
 }
@@ -257,6 +286,7 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
   workspace.commit([put("Session", "session", ["g:1"])]);
   workspace.commit([put("Team", "all", []), ...["g:1", "g:2", "g:3"].flatMap((g) => [0, 1, 2, 3].map((i) => put("Team", `${g}-${i}`, [g])))]);
   workspace.commit(["g:1", "g:2", "g:3"].flatMap((g) => [0, 1, 2].map((i) => put("Issue", `${g}-i${i}`, [g], { teamId: i === 2 ? "des" : "eng" }))));
+  workspace.commit([put("Note", "note", []), put("Note", "g:3-note", ["g:3"]), put("Tag", "tag", ["g:1"], { teamId: "eng" })]);
   let scope: ScriptedServer | null = null;
   if (scoped) {
     scope = new ScriptedServer(wasm, schema);
@@ -264,14 +294,14 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
   }
   const world = { workspace, scope };
   const disk = createSyncAccessOpfs();
-  const before = open(world, disk.root, 1);
-  if (scenario !== "first load") {
+  const before = open(world, disk.root, 1, models);
+  if (!scenario.endsWith("first load")) {
     await before.start();
     await before.opfs().flushL0();
   }
   workspace.down = true;
   for (const t of workspace.transports) t.drop();
-  if (scenario === "first load") await before.store.connect().catch(() => {});
+  if (scenario.endsWith("first load")) await before.store.connect().catch(() => {});
   await before.store.create(Team, { title: "mine" }, { id: rid("mine"), syncGroups: ["g:1"] }).save();
   await before.opfs().liveDurable();
   before.close();
@@ -281,7 +311,7 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
   // While the app was closed.
   workspace.commit([patch("Team", "g:1-0", "changed"), del("Team", "g:1-1"), put("Team", "new", ["g:1"]), patch("Issue", "g:1-i0", "changed"), del("Issue", "g:1-i1")]);
   scope?.commit([patch("Message", "m0", "changed"), del("Message", "m1")]);
-  if (scenario === "rebootstrap") workspace.trimmedBelow = partitions ? Math.max(...Object.values(workspace.partitionSeqs)) : workspace.seq;
+  if (scenario.endsWith("rebootstrap")) workspace.trimmedBelow = partitions ? Math.max(...Object.values(workspace.partitionSeqs)) : workspace.seq;
   if (scenario.startsWith("group lost")) workspace.access!.delete("g:2");
   if (scenario.startsWith("group") && scenario.endsWith("gained")) workspace.access!.add("g:3");
   return { world, files: disk.files };
@@ -289,11 +319,15 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
 
 const clone = ({ workspace, scope }: World): World => ({ workspace: fork(workspace), scope: scope && fork(scope) });
 
-/** The session under test on a copy of `files`: it opens, syncs, sends the edit, sees a live change, and saves over and over meanwhile. */
-async function session(world: World, files: Map<string, Uint8Array>, schemaVersion: number, onOp: (key: string, op: StorageOp, files: Map<string, Uint8Array>) => void) {
+/**
+ * The session under test on a copy of `files`: it opens, syncs, sends the edit, sees a live change,
+ * and saves over and over meanwhile. A `clear` scenario clears its data once: with an unsent edit
+ * after the sync, or while it loads, `rows` rows in. `cleared` runs once the app was told so.
+ */
+async function session(world: World, files: Map<string, Uint8Array>, { scenario }: KillCase, onOp: (key: string, op: StorageOp, files: Map<string, Uint8Array>) => void, cleared = () => {}, rows = 6) {
   const disk = createSyncAccessOpfs(new Map(files));
   disk.setFault((key, op) => onOp(key, op, disk.files));
-  const app = open(world, disk.root, schemaVersion);
+  const app = open(world, disk.root, versionOf(scenario), build(scenario, versionOf(scenario)));
   let ended = false;
   const saving = (async () => {
     while (!ended) {
@@ -301,8 +335,27 @@ async function session(world: World, files: Map<string, Uint8Array>, schemaVersi
       await new Promise((r) => setTimeout(r, 0));
     }
   })();
+  const clear = async () => {
+    await app.store.clearPersistence();
+    cleared();
+    await app.store.connect();
+  };
+  if (scenario.startsWith("clear in")) {
+    void app.store.connect().catch(() => {});
+    const loaded = () => decodeRows(app.host.host.opfsHost?.engine?.exportConfirmedRows!(false) ?? encodeRows([])).filter(({ key }) => key.model === "Team").length;
+    for (let i = 0; i < 1_000 && loaded() < rows; i++) await new Promise((r) => setImmediate(r));
+    await clear();
+  }
   await app.start();
   await app.process();
+  if (scenario === "clear") {
+    app.store.disconnect();
+    await app.settle();
+    await app.store.create(Team, { title: "secret" }, { id: rid("secret"), syncGroups: ["g:1"] }).save();
+    await clear();
+    await app.start();
+    await app.process();
+  }
   world.workspace.commit([patch("Team", "g:1-2", "live"), patch("Issue", "g:1-i0", "live")]);
   await app.settle();
   ended = true;
@@ -315,9 +368,12 @@ async function session(world: World, files: Map<string, Uint8Array>, schemaVersi
   return { disk, wrong, error };
 }
 
+const versionOf = (scenario: KillCase["scenario"]) => (scenario === "migration" || scenario === "new models" ? 2 : 1);
+
 /** Open a killed session's storage: offline first, then as the app does, twice. */
 async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]): Promise<string[]> {
-  const schemaVersion = scenario === "migration" ? 2 : 1;
+  const schemaVersion = versionOf(scenario);
+  const models = build(scenario, schemaVersion);
   const cut = (srv: ScriptedServer, n: number) => {
     const log = new Set<CommittedEvent>(srv.log.slice(0, n));
     return fork(srv, (ev) => log.has(ev));
@@ -326,14 +382,16 @@ async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]):
   const problems: string[] = [];
   const offline = async (when: string, files: Map<string, Uint8Array>) => {
     const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(new Map(files)).root, idleFlushMs: 0, schemaVersion, migrations });
-    await host.init(JSON.stringify(schema), DB);
+    await host.init(JSON.stringify(buildSchemaDescriptor(models)), DB);
     problems.push(...wrongOffline(then, host).map((d) => `${when}: ${d}`));
-    // Only a first load has no replica yet.
-    if (!host.complete && (when !== "offline" || scenario !== "first load")) problems.push(`${when}: no replica`);
+    // Only a first load has no replica yet, or one after a clear.
+    const clears = scenario.startsWith("clear");
+    if (!host.complete && (when !== "offline" || !(clears || scenario === "first load"))) problems.push(`${when}: no replica`);
+    if (kill.cleared && [...host.liveWrites(), ...then.workspace.log].some(({ op }) => op.id === rid("secret"))) problems.push(`${when}: an edit came back after the clear`);
     const mine = host.liveWrites().map((p) => p.op.op === "put" ? p.op.fields.title : p.op.op);
     const settled = then.workspace.log.some((ev) => ev.op.id === rid("mine"));
     const want = schemaVersion === 2 ? "mine+" : "mine";
-    if (mine.length > 1 || (mine.length === 0 ? !settled : mine[0] !== want)) problems.push(`${when}: waiting edits ${JSON.stringify(mine)}`);
+    if (!clears) if (mine.length > 1 || (mine.length === 0 ? !settled : mine[0] !== want)) problems.push(`${when}: waiting edits ${JSON.stringify(mine)}`);
     await host.idle();
   };
   await offline("offline", kill.files);
@@ -342,12 +400,12 @@ async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]):
   then.workspace.commit([patch("Team", "g:1-3", "later"), del("Team", "all"), put("Issue", "later", ["g:1"], { teamId: "eng" })]);
   then.scope?.commit([patch("Message", "m2", "later")]);
   const disk = createSyncAccessOpfs(new Map(kill.files));
-  const app = open(then, disk.root, schemaVersion);
+  const app = open(then, disk.root, schemaVersion, models);
   await app.start();
   await app.process();
   problems.push(...wrongOnline(then, app.opfs()).map((d) => `online: ${d}`));
   const arrived = then.workspace.log.filter((ev) => ev.op.id === rid("mine")).length;
-  if (arrived !== 1) problems.push(`online: the edit arrived ${arrived} times`);
+  if (arrived !== 1 && !(scenario.startsWith("clear") && arrived === 0)) problems.push(`online: the edit arrived ${arrived} times`);
   await app.opfs().flushL0();
   await app.opfs().orphansSwept();
   const named = Object.keys(JSON.parse(new TextDecoder().decode(disk.files.get(`syncbase-${DB}/manifest.json`))).files).length;
@@ -364,7 +422,6 @@ async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]):
  * write fails, for every n. Returns how many sessions were reopened and what was wrong.
  */
 export async function killSweep(kase: KillCase, { every = 1, full = false } = {}): Promise<{ kills: number; problems: string[] }> {
-  const version = kase.scenario === "migration" ? 2 : 1;
   const { world, files } = await prepare(kase);
   const problems: string[] = [];
   const note = (where: string, found: string[]) => {
@@ -375,10 +432,11 @@ export async function killSweep(kase: KillCase, { every = 1, full = false } = {}
   const kills: Kill[] = [{ after: "nothing", files, logs: logs(world) }];
   let writes = 0;
   const first = clone(world);
-  const ended = await session(first, files, version, (key, op, now) => {
+  let cleared = false;
+  const ended = await session(first, files, kase, (key, op, now) => {
     if (op === "write") writes++;
-    else kills.push({ after: `${op} ${key}`, files: new Map(now), logs: logs(first) });
-  });
+    else kills.push({ after: `${op} ${key}`, files: new Map(now), cleared, logs: logs(first) });
+  }, () => void (cleared = true));
   note("the session itself", ended.wrong);
   let reopened = 0;
   for (let i = 0; i < kills.length; i += every) {
@@ -389,7 +447,7 @@ export async function killSweep(kase: KillCase, { every = 1, full = false } = {}
     for (let n = 1; n <= writes; n++) {
       let at = 0;
       const w = clone(world);
-      const { disk, wrong, error } = await session(w, files, version, (_key, op) => {
+      const { disk, wrong, error } = await session(w, files, kase, (_key, op) => {
         if (op === "write" && (++at === n || (at > n && !once))) throw new DOMException("Quota exceeded", "QuotaExceededError");
       });
       const where = `storage ${once ? "failing at" : "full from"} write ${n} of ${writes}`;

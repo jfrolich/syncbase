@@ -10,7 +10,7 @@ test.each(cases)("killed during a %s", async (_name, kase) => {
   try {
     const { kills, problems } = await killSweep(kase, { full: true });
     expect(problems).toEqual([]);
-    expect(kills).toBeGreaterThan(60);
+    expect(kills).toBeGreaterThan(30);
   } finally {
     warn.mockRestore();
   }

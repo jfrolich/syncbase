@@ -113,13 +113,35 @@ export class ScriptedServer {
     for (const p of this.partitions ?? []) this.partitionSeqs[p] = 0;
   }
 
+  /** What happens before the server authorizes one of its next HTTP answers, `answers` answers from now. */
+  readonly between: Array<{ answers: number; run: () => void }> = [];
+  /** A group the next HTTP answer is given without, though the user has it. */
+  lapse: string | null = null;
+
+  /** The groups one HTTP answer covers. */
+  private authorize(groups: readonly string[]): string[] {
+    for (const b of this.between.splice(0)) {
+      if (b.answers-- > 0) this.between.push(b);
+      else b.run();
+    }
+    const given = this.given(groups).filter((g) => g !== this.lapse);
+    this.lapse = null;
+    return given;
+  }
+
+  /** Every answer says which groups it covers. */
+  private covers(given: string[]): { syncGroups?: string[] } {
+    return this.access ? { syncGroups: given } : {};
+  }
+
   /** Those of `groups` the user has. */
   given(groups: readonly string[]): string[] {
     return groups.filter((g) => !this.access || this.access.has(g));
   }
 
-  transport(): ScriptedTransport {
-    const t = new ScriptedTransport(this);
+  /** `schema`: of the app's build that connects (it may lack a model, or hold one partially that the server's schema has whole). */
+  transport(schema = this.schema): ScriptedTransport {
+    const t = new ScriptedTransport(this, schema);
     this.transports.add(t);
     return t;
   }
@@ -275,12 +297,14 @@ export class ScriptedServer {
 
   /** Catch-up after `lastSeq` (or the partition cursors) for `groups`. */
   delta(lastSeq: number, groups: readonly string[], opts: { limit?: number; partitionSeqs?: PartitionCursorMap }): ServerBatch {
-    const allowed = new Set(this.given(groups));
+    const given = this.authorize(groups);
+    const covers = this.covers(given);
+    const allowed = new Set(given);
     const limit = opts.limit ?? 250;
     if (this.partitions) {
       const cursors = opts.partitionSeqs ?? {};
       const behind = this.partitions.filter((p) => (cursors[p] ?? 0) < this.trimmedBelow && (cursors[p] ?? 0) < this.partitionSeqs[p]!);
-      if (behind.length > 0) return { events: [], rejected: [], headSeq: 0, rebootstrapRequired: true, rebootstrapPartitions: behind };
+      if (behind.length > 0) return { events: [], rejected: [], headSeq: 0, rebootstrapRequired: true, rebootstrapPartitions: behind, ...covers };
       const events: CommittedEvent[] = [];
       const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
       const next: PartitionCursorMap = { ...cursors };
@@ -295,9 +319,9 @@ export class ScriptedServer {
       }
       const more = this.log.some((ev) => ev.partitionId && ev.seq > (next[ev.partitionId] ?? 0));
       for (const p of this.partitions) if (!more) next[p] = this.partitionSeqs[p]!;
-      return { events, rejected: [], headSeq: 0, partitionSeqs: next, hasMore: more, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
+      return { events, rejected: [], headSeq: 0, partitionSeqs: next, hasMore: more, ...covers, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
     }
-    if (lastSeq < this.trimmedBelow) return { events: [], rejected: [], headSeq: this.seq, rebootstrapRequired: true };
+    if (lastSeq < this.trimmedBelow) return { events: [], rejected: [], headSeq: this.seq, rebootstrapRequired: true, ...covers };
     const after = this.log.filter((ev) => ev.seq > lastSeq);
     const page = after.slice(0, limit);
     const events = page.map((ev) => shownTo(ev, allowed)).filter((ev): ev is CommittedEvent => ev !== null);
@@ -308,26 +332,39 @@ export class ScriptedServer {
     }
     const hasMore = after.length > page.length;
     const head = hasMore ? page[page.length - 1]!.seq : this.seq;
-    return { events, rejected: [], headSeq: head, hasMore, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
+    return { events, rejected: [], headSeq: head, hasMore, ...covers, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
   }
 
-  bootstrap(groups: readonly string[]): BootstrapResult {
-    const given = this.given(groups);
-    const rows = this.rows(given).filter((r) => this.schema.models[r.key.model]?.loadStrategy === "instant");
-    const syncGroups = this.access ? { syncGroups: given } : {};
+  bootstrap(groups: readonly string[], schema = this.schema): BootstrapResult {
+    const given = this.authorize(groups);
+    const rows = this.rows(given).filter((r) => schema.models[r.key.model]?.loadStrategy === "instant");
+    const syncGroups = this.covers(given);
     if (this.partitions) return { rows, headSeq: 0, partitionSeqs: { ...this.partitionSeqs }, ...syncGroups };
     return { rows, headSeq: this.seq, ...syncGroups };
   }
 
-  partial(req: PartialLoadRequest): PartialLoadResult {
-    const rows = this.rows(this.given(req.syncGroups)).filter((r) => {
+  /** One answer to several requests, as `POST /sync/partial/batch` gives it. */
+  partials(reqs: PartialLoadRequest[]): PartialLoadResult[] {
+    const given = this.authorize(reqs[0]?.syncGroups ?? []);
+    return reqs.map((r) => this.partial(r, given));
+  }
+
+  partial(req: PartialLoadRequest, given = this.authorize(req.syncGroups)): PartialLoadResult {
+    const covers = this.covers(given);
+    const rows = this.rows(given).filter((r) => {
       if (r.key.model !== req.model) return false;
       if (req.indexName === "id") return r.key.id === req.keyValue;
       const f = r.row.fields[req.indexName];
       return f?.kind === "scalar" && String(f.value) === req.keyValue;
     });
-    if (this.partitions) return { rows, firstSeq: 0, partitionSeqs: { ...this.partitionSeqs } };
-    return { rows, firstSeq: this.seq };
+    if (this.partitions) return { rows, firstSeq: 0, partitionSeqs: { ...this.partitionSeqs }, ...covers };
+    return { rows, firstSeq: this.seq, ...covers };
+  }
+
+  /** The groups `POST /sync/query` and `/sync/aggregate` answer for, as the engine's filter and as the answer names them. */
+  queryGroups(groups: readonly string[]): { filter: string; covers: { syncGroups?: string[] } } {
+    const given = this.authorize(groups);
+    return { filter: JSON.stringify({ syncGroups: given, subscriptions: [] }), covers: this.covers(given) };
   }
 }
 
@@ -435,7 +472,7 @@ export class ScriptedTransport implements SyncTransport {
   /** The hello was answered and the repair runs: what the server sends waits here. */
   private greeted: { socket: AbortController; buffer: ServerBatch[] } | null = null;
 
-  constructor(readonly server: ScriptedServer) {
+  constructor(readonly server: ScriptedServer, readonly schema = server.schema) {
     this.repairsOnConnect = server.access !== null;
   }
 
@@ -539,7 +576,7 @@ export class ScriptedTransport implements SyncTransport {
     this.gapOpen = false;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    return structuredClone(this.server.bootstrap(groups));
+    return structuredClone(this.server.bootstrap(groups, this.schema));
   }
 
   async fetchDelta(lastSeq: number, groups: string[], opts?: { limit?: number; partitionSeqs?: PartitionCursorMap }): Promise<ServerBatch> {
@@ -547,7 +584,8 @@ export class ScriptedTransport implements SyncTransport {
     this.gapOpen = false;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    return structuredClone(this.server.delta(lastSeq, groups, opts ?? {}));
+    const page = this.server.delta(lastSeq, groups, opts ?? {});
+    return structuredClone({ ...page, events: page.events.filter((ev) => this.knows(ev.op)), ...(page.evictedKeys && { evictedKeys: page.evictedKeys.filter((k) => this.knows(k)) }) });
   }
 
   async fetchPartial(req: PartialLoadRequest): Promise<PartialLoadResult> {
@@ -561,7 +599,7 @@ export class ScriptedTransport implements SyncTransport {
     this.calls.partial++;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    return reqs.map((r) => structuredClone(this.server.partial(r)));
+    return structuredClone(this.server.partials(reqs));
   }
 
   /** `POST /sync/query`: the server's rows of `opts.syncGroups` (the connection's groups without). */
@@ -570,9 +608,9 @@ export class ScriptedTransport implements SyncTransport {
     await Promise.resolve();
     if (this.holdQueries) await new Promise<void>((r) => this.heldQueries.push(r));
     if (this.server.down) throw new Error("server unreachable");
-    const filter = JSON.stringify({ syncGroups: this.server.given(opts?.syncGroups ?? this.groups), subscriptions: [] });
+    const { filter, covers } = this.server.queryGroups(opts?.syncGroups ?? this.groups);
     const frame = this.server.engine.query!(JSON.stringify(toWireQuerySpec(spec)), filter);
-    return { ...structuredClone(queryResultFromFrame(frame)), headSeq: this.server.seq };
+    return { ...structuredClone(queryResultFromFrame(frame)), headSeq: this.server.seq, ...covers };
   }
 
   /** `POST /sync/aggregate`, as `remoteQuery`. */
@@ -580,9 +618,9 @@ export class ScriptedTransport implements SyncTransport {
     this.calls.query++;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    const filter = JSON.stringify({ syncGroups: this.server.given(opts?.syncGroups ?? this.groups), subscriptions: [] });
+    const { filter, covers } = this.server.queryGroups(opts?.syncGroups ?? this.groups);
     const json = this.server.engine.aggregateJson!(JSON.stringify(toWireQuerySpec(spec)), filter);
-    return { ...fromWireAggregateResult(JSON.parse(json) as WireAggregateResult), headSeq: this.server.seq };
+    return { ...fromWireAggregateResult(JSON.parse(json) as WireAggregateResult), headSeq: this.server.seq, ...covers };
   }
 
   /** Answer the held `remoteQuery` calls (as the server is now). */
@@ -612,6 +650,11 @@ export class ScriptedTransport implements SyncTransport {
     return () => this.revokes.delete(l);
   }
 
+  /** The build that connected has the row's model: it subscribes to no other. */
+  private knows({ model }: { model: string }): boolean {
+    return model in this.schema.models;
+  }
+
   revoke(groups: string[]): void {
     for (const g of groups) this.server.access?.delete(g);
     // A closed socket cannot deliver a live revoke frame.
@@ -637,6 +680,7 @@ export class ScriptedTransport implements SyncTransport {
     for (const ev of evs) {
       const visible = visibleTo(ev.groups, allowed);
       const wasVisible = visibleTo(ev.before, allowed);
+      if (!this.knows(ev.key)) continue;
       const shown = shownTo(ev, allowed);
       // Not this client's: nothing is sent (`prevSeq` names the last batch this connection got).
       if (!shown && !wasVisible) continue;
