@@ -41,9 +41,12 @@ priv fn Body.name(mut b: Body, k: [u8]) {
     b.quote(k)
     b.w.push_byte(':')
 }
+priv fn may_hold_surrogate(s: [u8]) -> bool { std.bytes.find_byte_opt(s, 0xed).is_some() }
+
 /// Bytes with their length; each surrogate becomes U+FFFD, which is as long.
 priv fn Body.wire_blob(mut b: Body, s: [u8]) {
     syncbase.core.write_varint(mut b.w, s.len())
+    if !may_hold_surrogate(s) { b.w.push_bytes(s); return }
     let from: u64 = 0
     for i in 0..s.len() {
         if s[i] != 0xed || i + 1 >= s.len() || s[i + 1] < 0xa0 { continue }
@@ -59,6 +62,11 @@ priv const HEX: str = "0123456789abcdef"
 /// `QuoteJSONString`. `s` is UTF-8 that may hold surrogates that are not a pair.
 priv fn Body.quote(mut b: Body, s: [u8]) {
     b.w.push_byte('"')
+    if std.json.find_escape(s, 0) == s.len() && !may_hold_surrogate(s) {
+        b.w.push_bytes(s)
+        b.w.push_byte('"')
+        return
+    }
     let from: u64 = 0
     for i in 0..s.len() {
         let c = s[i]
@@ -383,6 +391,8 @@ priv fn Body.columns(mut b: Body, m: std.BTreeMap<str, syncbase.core.Value>) {
 
 /// Stored rows were checked when they were read, so their values decode.
 priv fn Body.scalar(mut b: Body, data: [u8]) {
+    // A text comes from its bytes: the tag, the length and the UTF-8.
+    if data[0] == 4 { b.text(data[5..]); return }
     let r = syncbase.core.Input.new(data)
     let v: Option<syncbase.core.Value> = try r.value()
     b.value(v ?? .Null)
@@ -509,6 +519,10 @@ priv fn new_body(wire: bool) -> Body {
 
 pub fn query_body(q: syncbase.core.QueryResult, head_seq: f64, wire: bool) -> std.bytes.Bytes {
     let b = new_body(wire)
+    // Each scalar of a row is written twice.
+    let size: u64 = 256
+    for h in q.hits { size += 256 + (if h.row is .Some(p) { p.bytes.len() * 3 } else { 0 }) }
+    b.w.reserve(size)
     b.object(3 + (if q.total.is_some() { 1u64 } else { 0 }) + (if q.next_cursor.is_some() { 1u64 } else { 0 }))
     b.name("hits")
     b.array(q.hits.len())
