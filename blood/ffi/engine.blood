@@ -282,7 +282,7 @@ priv fn send_row(row: syncbase.core.Packed, mut out: [u64]) needs { C, std.Unsaf
 }
 
 @inline(always)
-priv fn find_row(mut e: NativeEngine, key: syncbase.core.RowKey, mut out: [u64]) needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+priv fn find_row(mut e: NativeEngine, key: syncbase.core.RowKey, mut out: [u64]) needs { C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     if !e.core.overlay.materialized.is_empty() && e.core.overlay.materialized.get(key) is .Some(row) { send_row(row, mut out); return }
     if e.core.only_active(key) {
         if e.core.get_active(key) is .Some(row) { send_row(row, mut out) }

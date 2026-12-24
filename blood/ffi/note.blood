@@ -6,7 +6,7 @@ struct Note {
     command: Option<Failure> = .None
     /// Why a command that a command answered cannot be run.
     stray: Option<Failure> = .None
-    /// The last file that could not be used, and why.
+    /// The first file that could not be used, and why.
     io: Option<std.sys.IoKind> = .None
     at: str = ""
     /// The last object that was not there. That may be as it should.
@@ -71,7 +71,8 @@ priv fn leave(note: u64, e: std.sys.IoError, path: str) -> std.sys.IoError {
     std.hot.with_box_mut<Note, ()>(note, { mut n =>
         let at = path.clone()
         if (try at.rfind("%t")) is .Ok(i) { at = at[..i].clone() }
-        if e.kind is .NotFound { n.missing = .Some(at) } else {
+        // What fails while the first failure is undone does not hide it.
+        if e.kind is .NotFound { n.missing = .Some(at) } else if n.io is .None {
             n.at = at
             n.io = .Some(e.kind)
         }

@@ -475,6 +475,18 @@ fn file_stores_fail_with_the_same_text() {
     });
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string())) });
     run(&|d| { let e = open(d).unwrap(); filled(&e); std::fs::remove_dir_all(d.join("wal")).unwrap(); std::fs::write(d.join("wal"), "").unwrap(); shown(&e.try_set_schema_version(4)) });
+    // A write that fails knows only the descriptor, but the error names the file.
+    #[cfg(target_os = "linux")]
+    run(&|d| {
+        let e = open(d).unwrap();
+        filled(&e);
+        let log = d.join("wal/wal.jsonl");
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+        let said = shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string()));
+        assert!(said.contains("wal.jsonl: "), "{said}");
+        said
+    });
     finish();
 }
 
