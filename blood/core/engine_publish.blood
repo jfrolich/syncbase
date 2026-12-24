@@ -15,7 +15,9 @@ priv fn warm_frozen(f: Frozen, j: FlushJob, i: u64, footer: SegmentFooter, mut c
         let row = f.mem.row_at(at)
         block.weight += row.bytes.len()+key.id.len()+key.model.len()+16
         let doc = j.ids.get_cloned(key)
-        block.rows.push(Record { model: block.models.len()-1, suffix: move key.id, shared: 0, parent: 0, at: size.to_u32(), len: row.bytes.len().to_u32(), visible: row.visible, crdts: row.crdts, doc })
+        let id = block.ids.len().to_u32()
+        block.ids.push_str(key.id)
+        block.rows.push(Record { model: (block.models.len()-1).to_u32(), id, id_end: block.ids.len().to_u32(), shared: 0, parent: 0, at: size.to_u32(), len: row.bytes.len().to_u32(), visible: row.visible, crdts: row.crdts, doc })
         size += row.bytes.len()
         at = f.mem.next(at)
     }

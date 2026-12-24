@@ -292,8 +292,8 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
             continue
         }
         let block = c.blocks.data.slots[slot].block
-        let pos = block.lower(key)?
-        if pos == block.rows.len() || block.compare(pos, key)? != .Equal { continue }
+        let pos = block.lower(key)
+        if pos == block.rows.len() || block.compare(pos, key) != .Equal { continue }
         if out is .Missing {
             out = .Block { slot, pos }
             continue

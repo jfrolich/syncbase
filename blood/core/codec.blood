@@ -59,9 +59,14 @@ pub fn Input.count(mut r: Input, min_size: u64) -> u64 fails { Error } {
 }
 
 pub fn Input.blob(mut r: Input) -> [u8] fails { Error } {
-    let n = r.word()?.to_u64()
+    // `word` and `take` in one: rows are read through this.
+    let start = r.pos + 4
+    if start > r.data.len() { fail .Eof }
+    let n = std.bytes.load_u32_le(r.data, r.pos).to_u64()
     if n > 67_108_864 { fail .Corrupt }
-    r.take(n)?
+    if n > r.data.len() - start { fail .Eof }
+    r.pos = start + n
+    r.data[start..r.pos]
 }
 
 pub fn utf8(data: [u8]) -> str fails { Error } {
@@ -203,10 +208,11 @@ pub fn Input.skip_scalar(mut r: Input) fails { Error } {
     }
 }
 
-// Unlike generic slice.to_vec(), push_bytes performs a bulk copy.
+/// Unlike `to_vec` this copies in bulk, and to a list of exactly that size: `with_capacity` makes it
+/// up to half as large again, and a memtable holds thousands of rows.
 pub fn copy_bytes(data: [u8]) -> Vec<u8> {
-    let w = std.bytes.Bytes.with_capacity(data.len())
-    w.push_bytes(data)
+    let w = std.bytes.Bytes.zeroed(data.len())
+    w.copy_from_slice(0, data, 0, data.len())
     w.into_vec()
 }
 

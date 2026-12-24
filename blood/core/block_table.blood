@@ -71,7 +71,7 @@ pub fn BlockTable.len(t: BlockTable) -> u64 { t.starts.len() }
 pub fn BlockTable.is_empty(t: BlockTable) -> bool { t.starts.is_empty() }
 
 /// The key at `at`, which `Input.block_table` has checked, and where it ends.
-@inline
+@inline(always)
 priv fn key_at(raw: [u8], at: u64) -> (KeyRef, u64) from { raw } {
     let mid = at + 4 + std.bytes.load_u32_le(raw, at).to_u64()
     let end = mid + 4 + std.bytes.load_u32_le(raw, mid).to_u64()

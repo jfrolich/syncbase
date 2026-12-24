@@ -19,14 +19,16 @@ pub struct ReadView {
 
 /// Positions of the segments in read order: the deepest level first, then the oldest.
 pub fn ordered_segments(m: Manifest) -> Vec<u64> {
-    let out: Vec<u64> = [i for i in 0..m.segments.len()]
-    // Every query asks, and most manifests have one level of segments, whose flushes were in order.
-    for i in 1..out.len() {
-        if segment_order(m, i - 1, i) == .Greater {
-            out.sort_by { a, b => segment_order(m, a, b) }
-            break
-        }
+    let n = m.segments.len()
+    let out = Vec.with_capacity<u64>(n)
+    // Every query asks, and most manifests have few segments, of one level or of two in turn.
+    let steps: u64 = 0
+    for i in 0..n {
+        let at = i
+        while at > 0 && steps < 4 * n && segment_order(m, out[at - 1], i) == .Greater { at -= 1; steps += 1 }
+        out.insert_copy(at, i) ?? ()
     }
+    if steps >= 4 * n { out.sort_by { a, b => segment_order(m, a, b) } }
     out
 }
 priv fn segment_order(m: Manifest, a: u64, b: u64) -> Ordering {
@@ -65,8 +67,8 @@ pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut cache
         let .Some(index) = f.block_for(key) else { continue }
         let slot = caches.blocks.slot(s.id, f, index, t)?
         let b = caches.blocks.data.slots[slot].block
-        let pos = b.lower(key)?
-        if pos == b.rows.len() || b.compare(pos, key)? != .Equal { continue }
+        let pos = b.lower(key)
+        if pos == b.rows.len() || b.compare(pos, key) != .Equal { continue }
         if std.mem.take(mut out) is .Some(row) {
             row.merge_from(b.row(pos), b.rows[pos].doc)?
             out = .Some(move row)
@@ -153,7 +155,7 @@ priv fn SegmentWalk.fill(mut w: SegmentWalk, id: str, f: SegmentFooter, start: R
 }
 
 priv fn SegmentWalk.peek(mut w: SegmentWalk, b: Block, start: RowKey) fails { Error } {
-    if !w.entered { w.pos = b.lower(start)?; w.entered = true }
+    if !w.entered { w.pos = b.lower(start); w.entered = true }
     if w.pos == b.rows.len() { return }
     if b.models[b.rows[w.pos].model] != start.model { w.done = true; return }
     w.id = b.id(w.pos)?

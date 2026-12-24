@@ -216,7 +216,13 @@ priv fn SortedMap.join<K, V>(mut m: SortedMap<K, V>, c: u64) {
     m.chunks[c - 1].values.append_move(move values)
 }
 
-priv fn put_at<T>(mut xs: Vec<T>, i: u64, move x: T) { assert (try xs.insert(i, move x)).is_ok() }
+/// `Vec.insert` calls a function for every item it moves up; a rotation moves them in two loops.
+priv fn put_at<T>(mut xs: Vec<T>, i: u64, move x: T) {
+    let n = xs.len()
+    assert i <= n
+    xs.push(move x)
+    if i < n { std.slice.rotate(mut xs[..], i, n, n + 1) }
+}
 
 priv fn split_off<T>(mut xs: Vec<T>, at: u64) -> Vec<T> {
     let out = Vec.with_capacity<T>(CHUNK_ENTRIES)

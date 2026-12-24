@@ -1,9 +1,10 @@
 namespace syncbase.core
 
-// Short ids fit inline in str. For long shared prefixes, retain only a
-// UTF-8-aligned suffix and a link to the row supplying its prefix.
-// The row lies at `at` in the text of the block.
-pub struct Record { model: u64, suffix: str, shared: u64, parent: u64, at: u32, len: u32, visible: bool, crdts: bool, doc: Option<u64> }
+// For long shared prefixes, retain only a UTF-8-aligned suffix of the id and a link to the row
+// supplying its prefix. The suffix lies from `id` to `id_end` in the ids of the block, and the row
+// at `at` in its text.
+@derive(Copy)
+pub struct Record { model: u32, id: u32, id_end: u32, shared: u32, parent: u32, at: u32, len: u32, visible: bool, crdts: bool, doc: Option<u64> }
 
 pub const TRAILER_BYTES: u64 = 32
 const SEGMENT_MAGIC: str = "SBSEG001"
@@ -101,7 +102,7 @@ pub fn SegmentFooter.read_block(f: SegmentFooter, index: u64, stored: [u8], id: 
     let n = block.rows.len()
     // Keys ascend within a block, so its ends bound every row. A row outside
     // the footer's range would be lost or returned out of order.
-    if n != 0 && (block.compare_ref(0, e.first)? == .Less || block.compare_ref(n - 1, e.last)? == .Greater) { fail .Corrupt }
+    if n != 0 && (block.compare_ref(0, e.first) == .Less || block.compare_ref(n - 1, e.last) == .Greater) { fail .Corrupt }
     block
 }
 
@@ -130,7 +131,7 @@ pub struct SegmentCursor { priv next: u64 = 0, pos: u64 = 0, priv current: Block
 /// A cursor at the first row at or above `key`.
 pub fn SegmentCursor.seek(s: Segment, key: RowKey) -> SegmentCursor needs { BlockHost } fails { Error, StoreError } {
     let c = SegmentCursor { next: s.footer.seek(key) }
-    if c.fill(s)? { c.pos = c.current.lower(key)? }
+    if c.fill(s)? { c.pos = c.current.lower(key) }
     c
 }
 
@@ -147,8 +148,8 @@ pub fn SegmentCursor.fill(mut c: SegmentCursor, s: Segment) -> bool needs { Bloc
 
 pub fn SegmentCursor.block(c: SegmentCursor) -> view Block { c.current }
 
-/// Its rows lie in one buffer: an allocation for each would take a quarter more memory.
-pub struct Block { models: Vec<str> = [], rows: Vec<Record> = [], weight: u64 = 0, text: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// Its rows lie in one buffer and its ids in another: an allocation for each would take more memory.
+pub struct Block { models: Vec<str> = [], rows: Vec<Record> = [], weight: u64 = 0, text: std.bytes.Bytes = std.bytes.Bytes.new(), ids: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 @inline
 pub fn Block.row(b: Block, pos: u64) -> RowView from { b } {
@@ -156,40 +157,48 @@ pub fn Block.row(b: Block, pos: u64) -> RowView from { b } {
     RowView { bytes: b.text.view_range(rec.at.to_u64(), rec.at.to_u64() + rec.len.to_u64()), visible: rec.visible, crdts: rec.crdts }
 }
 
+@inline(always)
+priv fn Block.suffix(b: Block, rec: Record) -> [u8] from { b } { b.ids.view_range(rec.id.to_u64(), rec.id_end.to_u64()) }
+
 pub fn Block.id(b: Block, pos: u64) -> str fails { Error } {
-    if b.rows[pos].shared == 0 { return b.rows[pos].suffix.clone() }
-    let end = b.rows[pos].shared + b.rows[pos].suffix.len()
+    let rec = b.rows[pos]
+    if rec.shared == 0 { utf8(b.suffix(rec))? } else { utf8(b.long_id(pos))? }
+}
+priv fn Block.long_id(b: Block, pos: u64) -> std.bytes.Bytes {
+    let rec = b.rows[pos]
+    let end = (rec.shared + rec.id_end - rec.id).to_u64()
     let bytes = std.bytes.Bytes.zeroed(end)
     let at = pos
     while end > 0 {
         let rec = b.rows[at]
-        bytes.copy_from_slice(rec.shared, rec.suffix, 0, end - rec.shared)
-        end = rec.shared
-        at = rec.parent
+        let from = rec.shared.to_u64()
+        bytes.copy_from_slice(from, b.suffix(rec), 0, end - from)
+        end = from
+        at = rec.parent.to_u64()
     }
-    utf8(bytes)?
+    bytes
 }
 
-pub fn Block.compare(b: Block, pos: u64, key: RowKey) -> Ordering fails { Error } { b.compare_ref(pos, KeyRef.of(key))? }
+pub fn Block.compare(b: Block, pos: u64, key: RowKey) -> Ordering { b.compare_ref(pos, KeyRef.of(key)) }
 
-fn Block.compare_ref(b: Block, pos: u64, key: KeyRef) -> Ordering fails { Error } {
+fn Block.compare_ref(b: Block, pos: u64, key: KeyRef) -> Ordering {
     let rec = b.rows[pos]
-    if rec.shared == 0 { return KeyRef { model: b.models[rec.model], id: rec.suffix }.compare(key) }
-    let id = b.id(pos)?
-    KeyRef { model: b.models[rec.model], id }.compare(key)
+    if rec.shared == 0 { return KeyRef { model: b.models[rec.model.to_u64()], id: b.suffix(rec) }.compare(key) }
+    let id = b.long_id(pos)
+    KeyRef { model: b.models[rec.model.to_u64()], id }.compare(key)
 }
 
 pub fn Block.key(b: Block, pos: u64) -> RowKey fails { Error } {
-    RowKey { model: b.models[b.rows[pos].model].clone(), id: b.id(pos)? }
+    RowKey { model: b.models[b.rows[pos].model.to_u64()].clone(), id: b.id(pos)? }
 }
 
 /// First row at or above `key`.
-pub fn Block.lower(b: Block, key: RowKey) -> u64 fails { Error } {
+pub fn Block.lower(b: Block, key: RowKey) -> u64 {
     let lo: u64 = 0
     let hi = b.rows.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if b.compare(mid, key)? == .Less { lo = mid + 1 } else { hi = mid }
+        if b.compare(mid, key) == .Less { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
@@ -204,14 +213,15 @@ fn exact_copy(data: [u8]) -> std.bytes.Bytes {
 /// Take an uncompressed block apart.
 pub fn decode_block(move text: std.bytes.Bytes) -> Block fails { Error } {
     let extra = std.bytes.Bytes.new()
-    let (models, rows) = block_rows(text, mut extra)?
+    let ids = std.bytes.Bytes.new()
+    let (models, rows) = block_rows(text, mut extra, mut ids)?
     let weight = text.len()
-    text.push_bytes(extra)
-    Block { models, rows, weight, text }
+    if !extra.is_empty() { text.push_bytes(extra) }
+    Block { models, rows, weight, text, ids: exact_copy(ids) }
 }
 
 /// Rows that are not canonical go to `extra`, which follows `data`.
-priv fn block_rows(data: [u8], mut extra: std.bytes.Bytes) -> (Vec<str>, Vec<Record>) fails { Error } {
+priv fn block_rows(data: [u8], mut extra: std.bytes.Bytes, mut ids: std.bytes.Bytes) -> (Vec<str>, Vec<Record>) fails { Error } {
     let r = Input { data }
     let count = r.count(20)?
     let rows = Vec.with_capacity<Record>(count)
@@ -240,11 +250,13 @@ priv fn block_rows(data: [u8], mut extra: std.bytes.Bytes) -> (Vec<str>, Vec<Rec
         while shared > 0 && shared < id.len() && (id.view_of()[shared] & 192) == 128 { shared -= 1 }
         id.resize(split, 0)
         id.push_bytes(suffix)
-        let tail = utf8(id.view_of()[shared..])?
+        let from_id = ids.len()
+        if !std.bytes.is_valid_utf8(id.view_of()[shared..]) { fail .Corrupt }
+        ids.push_bytes(id.view_of()[shared..])
         let parent: u64 = 0
         if shared > 0 {
             parent = i - 1
-            while rows[parent].shared >= shared { parent = rows[parent].parent }
+            while rows[parent].shared.to_u64() >= shared { parent = rows[parent].parent.to_u64() }
         }
         let from = r.pos
         let (visible, crdts, canonical) = r.pass_row()?
@@ -257,7 +269,7 @@ priv fn block_rows(data: [u8], mut extra: std.bytes.Bytes) -> (Vec<str>, Vec<Rec
             extra.push_bytes(row.bytes)
         }
         let doc: Option<u64> = if r.flag()? { .Some(r.varint()?) } else { .None }
-        rows.push(Record { model: models.len() - 1, suffix: tail, shared, parent, at: at.to_u32(), len: len.to_u32(), visible, crdts, doc })
+        rows.push(Record { model: (models.len() - 1).to_u32(), id: from_id.to_u32(), id_end: ids.len().to_u32(), shared: shared.to_u32(), parent: parent.to_u32(), at: at.to_u32(), len: len.to_u32(), visible, crdts, doc })
     }
     (models, rows)
 }

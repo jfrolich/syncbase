@@ -409,8 +409,8 @@ priv fn RowChain.decode_next(mut c: RowChain, spec: RowMergeSpec) needs { BlockH
     let b = f.read_block(c.ahead, c.window.view_range(from, from + e.size.to_u64()), c.files[c.at].object, spec.options.transformer)?
     c.pos = 0
     if spec.resume_after is .Some(done) {
-        c.pos = b.lower(done)?
-        if c.pos < b.rows.len() && b.compare(c.pos, done)? == .Equal { c.pos += 1 }
+        c.pos = b.lower(done)
+        if c.pos < b.rows.len() && b.compare(c.pos, done) == .Equal { c.pos += 1 }
     }
     c.current = b
     c.ahead += 1

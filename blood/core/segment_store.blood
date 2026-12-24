@@ -54,8 +54,8 @@ pub fn StoredSegment.get(s: StoredSegment, key: RowKey, mut cache: BlockCache, r
     let .Some(i) = s.footer.block_for(key) else { return .None }
     let slot = s.slot(i, mut cache, role)?
     let b = cache.slots[slot].block
-    let pos = b.lower(key)?
-    if pos == b.rows.len() || b.compare(pos, key)? != .Equal { return .None }
+    let pos = b.lower(key)
+    if pos == b.rows.len() || b.compare(pos, key) != .Equal { return .None }
     .Some(StoredRow { row: b.row(pos).to_packed(), doc: b.rows[pos].doc })
 }
 
@@ -69,7 +69,7 @@ pub fn StoredSegment.scan(s: StoredSegment, model: str, start: Option<str>, end:
         if std.bytes.cmp(first.model, model) != .Equal || (if end is .Some(e) { std.bytes.cmp(first.id, e) != .Less } else { false }) { if first.compare(KeyRef.of(from)) == .Greater { break } }
         let slot = s.slot(i, mut cache, role)?
         let b = cache.slots[slot].block
-        for pos in b.lower(from)?..b.rows.len() {
+        for pos in b.lower(from)..b.rows.len() {
             let key = b.key(pos)?
             if key.model != model || (if end is .Some(e) { key.id >= e } else { false }) { return out }
             out.push((key, b.row(pos).to_packed()))
