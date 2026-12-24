@@ -1,22 +1,5 @@
 namespace syncbase.core
 
-// Rust's write base walks the manifest itself, unlike confirmed reads,
-// which order by level/sequence. Mixing scalar and CRDT versions makes
-// the join non-associative. Give ReadView equal sort keys when necessary.
-priv fn write_base(m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey) -> Option<StoredRow>
-    needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
-    for i in 1..m.segments.len() {
-        let a = m.segments[i-1]
-        let b = m.segments[i]
-        if a.level > b.level || (a.level == b.level && a.max_seq <= b.max_seq) { continue }
-        let ordered = Manifest.new()
-        ordered.segments = m.segments.clone()
-        for s in mut ordered.segments { s.level = 0; s.max_seq = 0 }
-        return get_flushed_row_with_doc_id(ordered,t,mut c,key)?
-    }
-    get_flushed_row_with_doc_id(m,t,mut c,key)?
-}
-
 // A lookup answers commands and merges, which know only `Error`. It leaves a failure of the
 // store in `broken`, for its caller to fail with: that call may succeed later, while damaged
 // data never does.
@@ -27,7 +10,7 @@ priv fn flushed_lookup(m: Manifest, t: Transformer, mut c: ReadCaches, key: RowK
     // No need to allocate a negative base per key before the first flush.
     // Imports and publication of a frozen layer refresh overlapping bases.
     if m.segments.is_empty() { return .Ok(ResolvedRow { row: .None }) }
-    let found = write_base(m,t,mut c,key) catch {
+    let found = get_flushed_row_with_doc_id(m,t,mut c,key) catch {
         ObjectError.Storage => return .Err(note_failure(mut broken,.Storage))
         ObjectError.NotFound => return .Err(note_failure(mut broken,.NotFound))
         _ => return .Err(.Corrupt)
