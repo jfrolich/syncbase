@@ -9,7 +9,10 @@ priv const PATIENCE_NS: u64 = 60000000000
 priv const MOST_SOCKETS: u64 = 8192
 
 fn handshake(req: http.Request, id: u64) -> http.Outcome {
+    // 16 bytes in base64, as RFC 6455 (section 4.2.1) demands.
     let .Some(key) = req.header("sec-websocket-key") else { return plain(400,"Upgrade failed") }
+    let .Ok(nonce) = try std.enc.base64_decode_vec(key,.Standard) else { return plain(400,"Upgrade failed") }
+    if nonce.len() != 16 { return plain(400,"Upgrade failed") }
     if std.text.ascii_lower_str(req.header("upgrade") ?? "") != "websocket" { return plain(400,"Upgrade failed") }
     let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),.Standard)
     let head = http.ResponseHead.new(101)
