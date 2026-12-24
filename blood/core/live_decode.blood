@@ -84,13 +84,13 @@ pub fn UpdateHeader.from_json(data: [u8]) -> UpdateHeader fails { Error } {
     }
     h
 }
-pub fn decode_update(data: [u8]) -> (UpdateHeader, Vec<(RowKey,RowState)>) fails { Error } {
+pub fn decode_update(data: [u8]) -> (UpdateHeader, Vec<(RowKey,Packed)>) fails { Error } {
     let r = Input.new(data)
     let header = UpdateHeader.from_json(r.blob()?)?
     let n = r.count(4)?
     // The Rust decoder reads rows in order and ignores the random-access offsets.
     let _ = r.take(n*4)?
-    let rows: Vec<(RowKey,RowState)> = []
-    for _ in 0..n { rows.push((r.key()?,r.row()?)) }
+    let rows: Vec<(RowKey,Packed)> = []
+    for _ in 0..n { rows.push((r.key()?,r.packed()?)) }
     (move header,move rows)
 }

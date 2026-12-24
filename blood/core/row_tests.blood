@@ -82,3 +82,31 @@ test "CRDT checkpoint, duplicate deltas and equal-sequence ordering" {
     let r = Input { data: w }
     assert r.row()?.fields[0].crdt.updates.len() == 2
 }
+
+test "packed rows join like decoded ones" {
+    let rows: Vec<RowState> = []
+    for bits in 0..64 {
+        for seq in 1..4 {
+            let row = RowState { updated: seq, recreated: bits & 3, groups_seq: seq / 2, groups: ["g"], incomplete: bits & 4 != 0 }
+            if bits & 8 != 0 { row.deleted = true; row.deleted_at = seq }
+            if bits & 16 != 0 { row.partitioned = true; row.partition = if seq == 2 { "q" } else { "pp" } }
+            if bits & 32 != 0 { row.groups = ["a", "g"] }
+            for name in ["a", "ab", "b", "c"] {
+                let n = name.len() + bits + seq
+                if n % 3 != 0 { row.fields.push(FieldEntry { name: name.clone(), seq: n % 4, scalar: [2, (bits % 5).to_u8(), 0, 0, 0, 0, 0, 0, 0] }) }
+            }
+            if bits == 63 { row.fields.push(FieldEntry { name: "d", seq, crdt: CrdtFieldState { covered: seq, checkpoint: [1], updates: [] } }) }
+            rows.push(move row)
+        }
+    }
+    for a in rows {
+        let left = Packed.encode(a)
+        for b in rows {
+            let both = a.clone()
+            both.merge_from(b)?
+            let want = Packed.encode(both)
+            let got = left.joined(Packed.encode(b))?
+            assert got.bytes == want.bytes && got.visible == want.visible && got.crdts == want.crdts
+        }
+    }
+}

@@ -17,15 +17,13 @@ priv fn row_version(bytes: [u8]) -> u64 {
 
 priv struct Delivery {
     header: UpdateHeader
-    rows: std.BTreeMap<(LiveView,RowKey),RowState> = std.BTreeMap.new<(LiveView,RowKey),RowState>()
+    rows: std.BTreeMap<(LiveView,RowKey),Packed> = std.BTreeMap.new<(LiveView,RowKey),Packed>()
     fresh: std.BTreeSet<(LiveView,RowKey)> = std.BTreeSet.new<(LiveView,RowKey)>()
     reruns: u64 = 0, changed: u64 = 0, partial: bool = false
 }
-priv fn deliver_row(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey), move row: RowState) {
-    let w = std.bytes.Bytes.new()
-    row.encode(mut w)
-    let version = row_version(w)
-    if t.held.get_cloned(hk) is .Some(v) {
+priv fn deliver_row(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey), move row: Packed) {
+    let version = row_version(row.bytes)
+    if t.held.replace(hk.clone(),version) is .Some(v) {
         if v == version { return }
     } else {
         let n = t.held_counts.get_cloned(hk.0) ?? 0
@@ -33,7 +31,6 @@ priv fn deliver_row(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey), mov
         t.held_order.push_back(hk.clone())
         let _ = d.fresh.insert(hk.clone())
     }
-    t.held.insert(hk.clone(),version)
     d.rows.insert(move hk,move row)
 }
 priv fn remove_held(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey)) {
@@ -52,17 +49,18 @@ priv fn prune_held(mut t: Tab, mut d: Delivery, max: u64) {
     }
     t.held_order = move keep
 }
-priv fn current_live(e: SyncbaseEngine, which: LiveView, key: RowKey, mut caches: ReadCaches) -> Option<RowState>
+priv fn current_live(e: SyncbaseEngine, which: LiveView, key: RowKey, mut caches: ReadCaches) -> Option<Packed>
     needs { ObjectStore, BlockHost } {
     let .Ok(v) = try e.tail_view(which) else { return .None }
-    let .Ok(row) = raw_lookup(v,mut caches,key) else { return .None }
-    if move row is .Some(r) && r.visible() { return .Some(move r) }
+    let found: Option<Option<Packed>> = try v.get_raw(key,mut caches)
+    if move found is .Some(row) && move row is .Some(r) && r.visible { return .Some(move r) }
     .None
 }
-priv fn remote_live(e: SyncbaseEngine, hk: (LiveView,RowKey), base: RowState, mut caches: ReadCaches) -> Option<RowState>
+priv fn remote_live(e: SyncbaseEngine, hk: (LiveView,RowKey), base: RowState, mut caches: ReadCaches) -> Option<Packed>
     needs { ObjectStore, BlockHost, CommandHost } {
     let result: Option<Option<RowState>> = try e.row_over_base(hk.1,base,hk.0,mut caches)
-    result ?? .None
+    if move result is .Some(found) && move found is .Some(row) { return .Some(Packed.encode(row)) }
+    .None
 }
 priv fn expired(clock: Option<u64>) -> bool needs { StepClock } {
     if clock is .Some(id) { return StepClock.expired(id) }
@@ -107,15 +105,17 @@ priv fn touched_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches:
 priv fn finish_delivery(mut t: Tab, move d: Delivery) -> Option<Vec<u8>> fails { Error } {
     let moved = d.header.applied_local_seq != t.sent
     t.sent = d.header.applied_local_seq
-    let rows: Vec<(RowKey,RowState)> = []
+    let rows: Vec<(RowKey,Packed)> = []
     while d.rows.pop_first() is .Some(pair) {
         let hk = move pair.0
-        let fp = crdt_fingerprint(pair.1)
         let old = t.crdt_held.remove(hk)
-        if !fp.is_empty() {
+        if pair.1.crdts {
+            let row = pair.1.decode()?
+            let fp = crdt_fingerprint(row)
             if !d.fresh.contains(hk) && old is .Some(prev) {
-                let fields = crdt_delta(prev,fp,mut pair.1)
+                let fields = crdt_delta(prev,fp,mut row)
                 if !fields.is_empty() {
+                    pair.1 = Packed.encode(row)
                     d.header.crdt_deltas.push(CrdtDelta { view: hk.0.name(), model: hk.1.model.clone(), id: hk.1.id.clone(), fields })
                 }
             }

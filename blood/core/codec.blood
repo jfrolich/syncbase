@@ -97,6 +97,13 @@ pub fn Input.value(mut r: Input) -> Value fails { Error } {
     }
 }
 
+/// The scalar of a field, in a buffer of its size.
+pub fn Value.encoded(v: Value) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(match v { .Null => 1, .Bool(_) => 2, .I64(_) | .F64(_) => 9, .String(x) | .Json(x) => 5 + x.len(), .Bytes(x) => 5 + x.len() })
+    v.encode(mut w)
+    w.into_vec()
+}
+
 pub fn Value.encode(v: Value, mut w: std.bytes.Bytes) {
     match v {
         .Null => w.push_byte(0)

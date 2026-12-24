@@ -5,7 +5,7 @@ priv fn adjusted(n: u64, delta: i64) -> u64 {
     let signed = if n <= std.i64.MAX.to_u64() { n.to_i64() } else { -1-(std.u64.MAX-n).to_i64() }
     std.num.max(signed.saturating_add(delta),0).to_u64()
 }
-priv fn window_values(q: QuerySpec, result: SubResult, rows: Vec<(RowKey,RowState)>, i: u64) -> Option<Vec<Value>> {
+priv fn window_values(q: QuerySpec, result: SubResult, rows: Vec<(RowKey,Packed)>, i: u64) -> Option<Vec<Value>> {
     let score: Option<f64> = .None
     if result.scores is .Some(scores) && i < scores.len() { score = scores[i] }
     let id = result.ids[i]
@@ -15,7 +15,7 @@ priv fn window_values(q: QuerySpec, result: SubResult, rows: Vec<(RowKey,RowStat
     .None
 }
 priv fn window_result(e: SyncbaseEngine, req: SubscribeRequest, facts: SubResult, delta: i64, mut c: ReadCaches)
-    -> (SubResult,Vec<(RowKey,RowState)>) needs { ObjectStore, BlockHost } {
+    -> (SubResult,Vec<(RowKey,Packed)>) needs { ObjectStore, BlockHost } {
     if req.mode == .Count || req.mode == .Aggregate {
         let result = facts.clone()
         if facts.count is .Some(n) { result.count = .Some(adjusted(n,delta)) }

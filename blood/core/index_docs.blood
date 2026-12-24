@@ -27,7 +27,9 @@ pub fn plain_entries(schema: SchemaDescriptor, model: str, row: RowState, other:
     let out: Vec<EntryKey> = []
     if row.is_deleted() { return out }
     let same_groups = if other is .Some(o) { o.groups == row.groups } else { false }
-    for k in move schema.extract_plain_index_keys(model, row, other)? { out.push(EntryKey { index: move k.0, key: move k.1 }) }
+    let keys = schema.extract_plain_index_keys(model, row, other)?
+    out.reserve(keys.len() + if same_groups { 0 } else { std.num.max(row.groups.len(), 1) })
+    for k in move keys { out.push(EntryKey { index: move k.0, key: move k.1 }) }
     if !same_groups {
         if row.groups.is_empty() { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: "" }) }
         for g in row.groups { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: g.clone() }) }

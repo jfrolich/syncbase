@@ -63,9 +63,9 @@ pub fn LiveTable.go_local(mut l: LiveTable, tab: u32, sub: u32) {
     }
     let _ = l.tabs.insert(tab,move t)
 }
-priv fn remote_rows(t: Tab, e: SyncbaseEngine, s: Sub, r: SubResult, mut c: ReadCaches) -> Vec<(RowKey,RowState)>
+priv fn remote_rows(t: Tab, e: SyncbaseEngine, s: Sub, r: SubResult, mut c: ReadCaches) -> Vec<(RowKey,Packed)>
     needs { ObjectStore, BlockHost, CommandHost } {
-    let out: Vec<(RowKey,RowState)> = []
+    let out: Vec<(RowKey,Packed)> = []
     if s.req.mode == .Rows {
         for id in r.ids {
             let hk = (s.which.clone(),RowKey { model: s.req.spec.model.clone(), id: id.clone() })
