@@ -371,6 +371,11 @@ impl WasmEngine {
     }
 
     /// The instant models of this schema (JSON) whose rows the replica does not hold whole.
+    #[wasm_bindgen(js_name = instantModels)]
+    pub fn instant_models(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.instant_models().collect::<Vec<_>>()).map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = missingModels)]
     pub fn missing_models(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.inner.missing_models()).map_err(to_js_err)
@@ -428,6 +433,22 @@ impl WasmEngine {
         let asked = serde_json::from_str(asked_json).map_err(to_js_err)?;
         let given = serde_json::from_str(given_json).map_err(to_js_err)?;
         self.live.confirm_groups(&mut self.inner, &asked, &given).map_err(to_js_err)
+    }
+
+    /// Whether the host must load, to hold the groups `askedJson` of those it is `givenJson`
+    /// (`SyncbaseEngine::lacks_groups`).
+    #[wasm_bindgen(js_name = lacksGroups)]
+    pub fn lacks_groups(&self, asked_json: &str, given_json: &str) -> Result<bool, JsValue> {
+        let asked = serde_json::from_str(asked_json).map_err(to_js_err)?;
+        let given = serde_json::from_str(given_json).map_err(to_js_err)?;
+        Ok(self.inner.lacks_groups(&asked, &given))
+    }
+
+    /// Whether an answer for the groups `givenJson` covers all that the replica holds. One that
+    /// covers fewer must not go in (`SyncbaseEngine::covers_groups`).
+    #[wasm_bindgen(js_name = coversGroups)]
+    pub fn covers_groups(&self, given_json: &str) -> Result<bool, JsValue> {
+        Ok(self.inner.covers_groups(&serde_json::from_str(given_json).map_err(to_js_err)?))
     }
 
     /// Changes with `pendingMutations`.
@@ -534,8 +555,8 @@ impl WasmEngine {
         serde_json::to_string(&clashes).map(Some).map_err(to_js_err)
     }
 
-    /// Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
-    /// JSON), or `undefined`.
+    /// Unconfirmed writes the engine gave up since the last call, each with its reason
+    /// (`DroppedWrite[]` JSON), or `undefined`.
     #[wasm_bindgen(js_name = takeDroppedWrites)]
     pub fn take_dropped_writes(&mut self) -> Result<Option<String>, JsValue> {
         let dropped = self.inner.take_dropped_writes();
@@ -1445,6 +1466,12 @@ impl WasmEngine {
             Some(p) => Ok(Some(serde_json::to_string(&p).map_err(to_js_err)?)),
             None => Ok(None),
         }
+    }
+
+    /// Refuse a write of a tab, as `liveMutate` does one the engine cannot apply.
+    #[wasm_bindgen(js_name = liveReject)]
+    pub fn live_reject(&mut self, tab: u32, local_seq: u64, client_event_id: &str, error: String) {
+        self.live.reject(tab, local_seq, client_event_id, error);
     }
 
     /// The update frame of `tab` (re-runs its marked subscriptions), or

@@ -185,6 +185,14 @@ pub struct PendingMutation {
     pub rows: Vec<RowKey>,
 }
 
+/// An unconfirmed write the engine gave up, and why.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DroppedWrite {
+    #[serde(flatten)]
+    pub write: PendingMutation,
+    pub error: String,
+}
+
 /// How to find the partition of a write to a model whose writes must name one: the partition
 /// the app named, else that of the row the write's view shows, else what the row's data gives (a
 /// new row, or one stored without a partition). A write that has none is refused.

@@ -1605,10 +1605,10 @@ impl LiveTable {
                     .map(|(p, _)| Some(p)),
             }
         };
-        let t = self.tabs.entry(tab).or_default();
-        t.applied_local_seq = t.applied_local_seq.max(local_seq);
         match res {
             Ok(p) => {
+                let t = self.tabs.entry(tab).or_default();
+                t.applied_local_seq = t.applied_local_seq.max(local_seq);
                 if p.is_some() {
                     if overlay.is_none() {
                         self.origin
@@ -1619,14 +1619,17 @@ impl LiveTable {
                 p
             }
             Err(err) => {
-                t.rejects.push(LiveReject {
-                    local_seq,
-                    client_event_id: client_event_id.to_string(),
-                    error: err.to_string(),
-                });
+                self.reject(tab, local_seq, client_event_id, err.to_string());
                 None
             }
         }
+    }
+
+    /// Refuse a write of a tab.
+    pub fn reject(&mut self, tab: TabId, local_seq: u64, client_event_id: &str, error: String) {
+        let t = self.tabs.entry(tab).or_default();
+        t.applied_local_seq = t.applied_local_seq.max(local_seq);
+        t.rejects.push(LiveReject { local_seq, client_event_id: client_event_id.to_string(), error });
     }
 
     pub fn apply_local<O: ObjectStore, W: WalStore>(

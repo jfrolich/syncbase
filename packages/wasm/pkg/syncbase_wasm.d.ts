@@ -88,6 +88,11 @@ export class WasmEngine {
      * What the replica holds (`Coverage` JSON).
      */
     coverage(): string;
+    /**
+     * Whether an answer for the groups `givenJson` covers all that the replica holds. One that
+     * covers fewer must not go in (`SyncbaseEngine::covers_groups`).
+     */
+    coversGroups(given_json: string): boolean;
     createOverlay(name: string, from_optimistic: boolean): void;
     /**
      * `Coverage::cursors` (JSON).
@@ -168,6 +173,10 @@ export class WasmEngine {
      */
     ingestStep(budget_ms: number, max_slice: number): number | undefined;
     /**
+     * The instant models of this schema (JSON) whose rows the replica does not hold whole.
+     */
+    instantModels(): string;
+    /**
      * Whether the replica is a whole bootstrap with every instant model of this schema.
      */
     isComplete(): boolean;
@@ -175,6 +184,11 @@ export class WasmEngine {
      * Kind of the running job, if any.
      */
     jobKind(): string | undefined;
+    /**
+     * Whether the host must load, to hold the groups `askedJson` of those it is `givenJson`
+     * (`SyncbaseEngine::lacks_groups`).
+     */
+    lacksGroups(asked_json: string, given_json: string): boolean;
     listOverlays(): string;
     /**
      * The host asks the server for the subscription again: its page gets no
@@ -230,6 +244,10 @@ export class WasmEngine {
      */
     liveRead(tab: number, req_id: number, view: string | null | undefined, keys_json: string): void;
     /**
+     * Refuse a write of a tab, as `liveMutate` does one the engine cannot apply.
+     */
+    liveReject(tab: number, local_seq: bigint, client_event_id: string, error: string): void;
+    /**
      * `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).
      */
     liveRelease(tab: number, view: string | null | undefined, keys_json: string): void;
@@ -282,9 +300,6 @@ export class WasmEngine {
      * Rows in the active memtable (back-pressure of a host).
      */
     memtableRows(): number;
-    /**
-     * The instant models of this schema (JSON) whose rows the replica does not hold whole.
-     */
     missingModels(): string;
     constructor(schema_json: string);
     /**
@@ -423,8 +438,8 @@ export class WasmEngine {
      */
     storedObjectKeys(): string;
     /**
-     * Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
-     * JSON), or `undefined`.
+     * Unconfirmed writes the engine gave up since the last call, each with its reason
+     * (`DroppedWrite[]` JSON), or `undefined`.
      */
     takeDroppedWrites(): string | undefined;
     /**
@@ -899,6 +914,7 @@ export interface InitOutput {
     readonly wasmengine_countQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmengine_coverSlice: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly wasmengine_coverage: (a: number) => [number, number, number, number];
+    readonly wasmengine_coversGroups: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_createOverlay: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmengine_cursors: (a: number) => [number, number, number, number];
     readonly wasmengine_discardLoad: (a: number) => void;
@@ -923,8 +939,10 @@ export interface InitOutput {
     readonly wasmengine_hydrateRows: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
     readonly wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wasmengine_ingestStep: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmengine_instantModels: (a: number) => [number, number, number, number];
     readonly wasmengine_isComplete: (a: number) => number;
     readonly wasmengine_jobKind: (a: number) => [number, number];
+    readonly wasmengine_lacksGroups: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
     readonly wasmengine_liveAsked: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveConnect: (a: number, b: number) => void;
@@ -937,6 +955,7 @@ export interface InitOutput {
     readonly wasmengine_liveLocalFirst: (a: number, b: number, c: number) => number;
     readonly wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly wasmengine_liveReject: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => void;
     readonly wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly wasmengine_liveRemoteAnswer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_liveRunFresh: (a: number, b: number, c: number) => [number, number, number, number];

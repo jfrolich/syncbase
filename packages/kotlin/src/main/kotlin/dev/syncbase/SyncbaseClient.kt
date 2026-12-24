@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
@@ -226,11 +227,7 @@ class SyncbaseClient(
      * out once the set is non-empty (RFC 0004 section 8.9).
      */
     private val instantModelHashes: Set<UInt> by lazy {
-        val models = JSONObject(config.schemaJson).optJSONObject("models") ?: return@lazy emptySet()
-        models.keys().asSequence()
-            .filter { models.getJSONObject(it).optString("loadStrategy", "instant") == "instant" }
-            .map { subscriptionHash(it, "*", "") }
-            .toSet()
+        engine.instantModels().map { subscriptionHash(it, "*", "") }.toSet()
     }
 
     /**
@@ -294,6 +291,10 @@ class SyncbaseClient(
     @Volatile
     private var opening: CompletableDeferred<Unit>? = null
 
+    /** [clear] ran and no [connect] since: nothing loads. */
+    @Volatile
+    private var cleared = false
+
     /** The sync groups the open connection's hello named. */
     @Volatile
     private var granted: List<String>? = null
@@ -326,11 +327,11 @@ class SyncbaseClient(
     /** Local writes the server has not confirmed yet. */
     val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
 
-    private val _rejections = MutableStateFlow(emptyList<SyncbaseRejection>())
+    private val _rejections = MutableStateFlow(dropped())
 
     /**
-     * Writes the server rejected, and unconfirmed ones that went with a row this client lost
-     * access to, oldest first.
+     * Writes the server rejected, and unconfirmed ones this client dropped: with a row it lost
+     * access to, in [clear], or as an older version of the app's schema made them. Oldest first.
      */
     val rejections: StateFlow<List<SyncbaseRejection>> = _rejections.asStateFlow()
 
@@ -359,6 +360,7 @@ class SyncbaseClient(
         }
         try {
             previous?.cancelAndJoin()
+            cleared = false
             next.start()
             next.invokeOnCompletion { opened.completeExceptionally(IOException("disconnected")) }
             opened.await()
@@ -376,6 +378,19 @@ class SyncbaseClient(
             connection = null
             _connectionState.value = SyncbaseConnectionState.DISCONNECTED
         }
+    }
+
+    /**
+     * Forget everything saved, for example when the user signs out: the rows and the unsent writes,
+     * which [rejections] reports. The client is offline after it, and nothing loads until [connect].
+     */
+    suspend fun clear() {
+        val open = synchronized(this) { connection.also { disconnect() } }
+        open?.join()
+        cleared = true
+        withContext(Dispatchers.IO) { engine.clear() }
+        synchronized(followed) { followed.clear() }
+        changed()
     }
 
     /** Disconnect for good and free the engine. */
@@ -594,6 +609,8 @@ class SyncbaseClient(
     private suspend fun fetchSlices(slices: List<ReplicaSlice>, target: SyncbaseNativeEngine) =
         slices.chunked(SLICES_PER_REQUEST).forEach { part ->
             val token = target.readToken()
+            // After the token, which a clear from here on makes stale.
+            if (cleared) throw IOException("the replica was cleared: connect before loading rows")
             val requests = part.map {
                 JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.key)
                     .put("syncGroups", JSONArray(config.syncGroups))
@@ -684,14 +701,17 @@ class SyncbaseClient(
 
     private fun heldPartitions(of: SyncbaseNativeEngine = engine): Map<String, Long> = JSONObject(of.partitionSeqs()).seqs()
 
+    /** Writes the engine gave up since the last call. */
+    private fun dropped() = JSONArray(engine.takeDroppedWrites()).objects()
+        .map { SyncbaseRejection(it.getString("clientEventId"), it.getString("error")) }
+
     /** The replica changed: update what the app observes. */
     @Synchronized
     private fun changed(refused: List<SyncbaseRejection> = emptyList()) {
         _headSeq.value = engine.headSeq()
         _partitionSeqs.value = heldPartitions()
         _pendingCount.value = engine.pendingCount().toInt()
-        val dropped = JSONArray(engine.takeDroppedWrites()).objects()
-            .map { SyncbaseRejection(it.getString("clientEventId"), "access to its row ended before the server confirmed it") }
+        val dropped = dropped()
         if (refused.isNotEmpty() || dropped.isNotEmpty()) _rejections.value += refused + dropped
         for (clash in JSONArray(engine.takeIdClashes()).objects()) {
             val key = clash.getJSONObject("key")

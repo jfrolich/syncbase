@@ -262,7 +262,8 @@ impl SyncbaseNativeEngine {
         self.lock().map(|e| e.schema_version()).unwrap_or(1)
     }
 
-    /// Persist a new schema version in the manifest.
+    /// Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
+    /// of the old one (`take_dropped_writes`).
     pub fn set_schema_version(&self, version: u32) -> FfiResult<()> {
         Ok(self.lock()?.set_schema_version(version)?)
     }
@@ -324,7 +325,15 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.take_id_clashes())
     }
 
-    /// Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+    /// Forget everything saved: the rows, what they cover and the pending writes, which
+    /// `take_dropped_writes` reports. A load that runs ends as `Stale`.
+    pub fn clear(&self) -> FfiResult<()> {
+        self.lock()?.clear()?;
+        Ok(())
+    }
+
+    /// Unconfirmed writes dropped since the last call (with a row the user lost, by a clear, or by a
+    /// new schema version): `PendingMutation[]`, each with the reason in `error`.
     pub fn take_dropped_writes(&self) -> FfiResult<String> {
         to_json(&self.lock()?.take_dropped_writes())
     }
@@ -372,6 +381,11 @@ impl SyncbaseNativeEngine {
     /// the client fetches one, whatever `head_seq` says.
     pub fn is_complete(&self) -> FfiResult<bool> {
         Ok(self.lock()?.is_complete())
+    }
+
+    /// The models a bootstrap brings whole.
+    pub fn instant_models(&self) -> FfiResult<Vec<String>> {
+        Ok(self.lock()?.instant_models().cloned().collect())
     }
 
     /// Whether an answer of the server for the sync groups `given` covers every group the replica

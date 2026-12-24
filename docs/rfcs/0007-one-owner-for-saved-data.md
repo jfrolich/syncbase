@@ -50,9 +50,11 @@ A client takes a token before it fetches a list and passes it back with the rows
 
 ## The engine holds the only list of unsent edits
 
-The engine writes its pending edits through its storage, on every platform. The browser's `livePending` map goes, and `pending.sbw1` becomes a copy of the engine's list. The file is still saved before the manifest, so a restart does not send an edit again that the saved rows already contain.
+The engine writes its pending edits through its storage, on every platform. The browser's `livePending` map goes, and `pending.sbw1` becomes a copy of the engine's list. The file is still saved before the manifest, so a restart does not send an edit again that the saved rows already contain. The file stays because the browser's storage is asynchronous and the engine's calls are not.
 
-`clear` drops the edits in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app.
+`clear` drops the edits in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too: an app calls it when the user signs out, or the next user of the same folder would send the edits.
+
+An edit belongs to the schema version it was made under. The browser migrates saved edits, or drops them when it cannot. The native clients have no migrations, so the engine drops them when the version changes. It gives a reason with every edit it drops, which all clients report.
 
 ## Every answer says which groups it covers
 

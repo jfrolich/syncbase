@@ -1913,8 +1913,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                         let _ = self.wal.remove_pending(p.local_seq);
                     }
                     // A draft forked from the default view holds copies of its writes.
-                    if self.dropped.iter().all(|d| d.client_event_id != p.client_event_id) {
-                        self.dropped.push(p);
+                    if self.dropped.iter().all(|d| d.write.client_event_id != p.client_event_id) {
+                        let error = "its row left this client before the server confirmed the write: access to it ended, or the app evicted it";
+                        self.dropped.push(DroppedWrite { write: p, error: error.into() });
                     }
                 }
             }

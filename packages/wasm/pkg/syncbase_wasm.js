@@ -505,6 +505,21 @@ export class WasmEngine {
         }
     }
     /**
+     * Whether an answer for the groups `givenJson` covers all that the replica holds. One that
+     * covers fewer must not go in (`SyncbaseEngine::covers_groups`).
+     * @param {string} given_json
+     * @returns {boolean}
+     */
+    coversGroups(given_json) {
+        const ptr0 = passStringToWasm0(given_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_coversGroups(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
      * @param {string} name
      * @param {boolean} from_optimistic
      */
@@ -1002,6 +1017,28 @@ export class WasmEngine {
         return ret[0] === Number.MAX_SAFE_INTEGER ? undefined : ret[0];
     }
     /**
+     * The instant models of this schema (JSON) whose rows the replica does not hold whole.
+     * @returns {string}
+     */
+    instantModels() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_instantModels(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Whether the replica is a whole bootstrap with every instant model of this schema.
      * @returns {boolean}
      */
@@ -1021,6 +1058,31 @@ export class WasmEngine {
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
         return v1;
+    }
+    /**
+     * Whether the host must load, to hold the groups `askedJson` of those it is `givenJson`
+     * (`SyncbaseEngine::lacks_groups`).
+     * @param {string} asked_json
+     * @param {string} given_json
+     * @returns {boolean}
+     */
+    lacksGroups(asked_json, given_json) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(asked_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(given_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.wasmengine_lacksGroups(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
     }
     /**
      * @returns {string}
@@ -1208,6 +1270,29 @@ export class WasmEngine {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * Refuse a write of a tab, as `liveMutate` does one the engine cannot apply.
+     * @param {number} tab
+     * @param {bigint} local_seq
+     * @param {string} client_event_id
+     * @param {string} error
+     */
+    liveReject(tab, local_seq, client_event_id, error) {
+        const val3 = +tab;
+        const val4 = BigInt.asIntN(64, local_seq);
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passStringToWasm0(client_event_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(error, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.wasmengine_liveReject(this.__wbg_ptr, val3, val4, ptr0, len0, ptr1, len1);
     }
     /**
      * `release` (`keysJson`: `RowKey[]`) of rows in `view` (none: default).
@@ -1422,7 +1507,6 @@ export class WasmEngine {
         return ret >>> 0;
     }
     /**
-     * The instant models of this schema (JSON) whose rows the replica does not hold whole.
      * @returns {string}
      */
     missingModels() {
@@ -2254,8 +2338,8 @@ export class WasmEngine {
         }
     }
     /**
-     * Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
-     * JSON), or `undefined`.
+     * Unconfirmed writes the engine gave up since the last call, each with its reason
+     * (`DroppedWrite[]` JSON), or `undefined`.
      * @returns {string | undefined}
      */
     takeDroppedWrites() {

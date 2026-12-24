@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.syncbase_ffi.FfiException
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.file.Files
@@ -239,6 +240,41 @@ class SyncbaseSyncTest {
             again.connect()
             until("ann has both") { ann.value("Task", task, "title") == "by bob" && ann.value("Task", task, "votes") == 2 }
             until("confirmed") { again.pendingCount.value == 0 }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `clear and a new schema version drop unsent edits and report them`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-cleared-").toFile()
+        try {
+            val bob = client("bob", storageDir = dir.path)
+            val task = bob.task("saved")
+            val card = bob.card("saved", "todo")
+            bob.connect()
+            until("confirmed") { bob.pendingCount.value == 0 }
+            bob.loadSlice("Card", "list", "todo")
+            bob.disconnect()
+            val unsent = bob.update("Task", task, mapOf("title" to "unsent"))
+            bob.clear()
+            assertFailsWith<IOException> { bob.loadSlice("Card", "list", "todo") }
+            assertEquals(listOf(unsent), bob.rejections.value.map { it.clientEventId })
+            assertNull(bob.row("Task", task))
+
+            // The next user of the device, on the same directory.
+            val carol = client("carol", storageDir = dir.path)
+            assertEquals(0, carol.pendingCount.value)
+            assertNull(carol.row("Task", task))
+            carol.connect()
+            assertEquals("saved", carol.value("Task", task, "title"))
+            assertNull(carol.row("Card", card), "the list of the last user")
+            carol.disconnect()
+            val old = carol.update("Task", task, mapOf("title" to "of version 2"))
+            val updated = client("carol", storageDir = dir.path, version = 3u)
+            assertEquals(0, updated.pendingCount.value)
+            assertEquals(listOf(old), updated.rejections.value.map { it.clientEventId })
+            assertEquals("saved", updated.value("Task", task, "title"))
         } finally {
             dir.deleteRecursively()
         }

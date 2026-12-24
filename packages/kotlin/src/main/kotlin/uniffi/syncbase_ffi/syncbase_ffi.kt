@@ -904,6 +904,10 @@ internal open class UniffiVTableCallbackInterfaceNativeCommandHandler(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -952,6 +956,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_begin_load(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_clear(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_compact_all(`ptr`: Pointer,`tombstoneWatermark`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(`ptr`: Pointer,`asked`: RustBuffer.ByValue,`given`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -985,6 +991,8 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows(`ptr`: Pointer,`rowsJson`: RustBuffer.ByValue,`headSeq`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`rowsJson`: RustBuffer.ByValue,`token`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_instant_models(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
@@ -1260,6 +1268,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_begin_load(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups(
@@ -1293,6 +1303,8 @@ internal interface UniffiLib : Library {
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete(
     ): Short
@@ -1465,6 +1477,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_begin_load() != 59270.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear() != 21931.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1514,6 +1529,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 17199.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models() != 48694.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete() != 58829.toShort()) {
@@ -1567,10 +1585,10 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text() != 34632.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 47670.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 48762.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes() != 31583.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes() != 4861.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes() != 758.toShort()) {
@@ -2398,6 +2416,12 @@ public interface SyncbaseNativeEngineInterface {
     fun `beginLoad`(): SyncbaseNativeEngine
     
     /**
+     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * `take_dropped_writes` reports. A load that runs ends as `Stale`.
+     */
+    fun `clear`()
+    
+    /**
      * Compact all segments (folding built-in CRDT fields). Returns `SegmentMeta`.
      */
     fun `compactAll`(`tombstoneWatermark`: kotlin.ULong): kotlin.String?
@@ -2495,6 +2519,11 @@ public interface SyncbaseNativeEngineInterface {
     fun `hydrateSlice`(`slice`: ReplicaSlice?, `rowsJson`: kotlin.String, `token`: kotlin.ULong): kotlin.String
     
     /**
+     * The models a bootstrap brings whole.
+     */
+    fun `instantModels`(): List<kotlin.String>
+    
+    /**
      * Whether the replica is a whole bootstrap with every instant model of this schema. Until then
      * the client fetches one, whatever `head_seq` says.
      */
@@ -2583,12 +2612,14 @@ public interface SyncbaseNativeEngineInterface {
     fun `searchFullText`(`model`: kotlin.String, `fieldName`: kotlin.String, `query`: kotlin.String, `limit`: kotlin.UInt?): kotlin.String
     
     /**
-     * Persist a new schema version in the manifest.
+     * Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
+     * of the old one (`take_dropped_writes`).
      */
     fun `setSchemaVersion`(`version`: kotlin.UInt)
     
     /**
-     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     * Unconfirmed writes dropped since the last call (with a row the user lost, by a clear, or by a
+     * new schema version): `PendingMutation[]`, each with the reason in `error`.
      */
     fun `takeDroppedWrites`(): kotlin.String
     
@@ -2788,6 +2819,22 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     }
     )
     }
+    
+
+    
+    /**
+     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * `take_dropped_writes` reports. A load that runs ends as `Stale`.
+     */
+    @Throws(FfiException::class)override fun `clear`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_clear(
+        it, _status)
+}
+    }
+    
     
 
     
@@ -3073,6 +3120,22 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
+     * The models a bootstrap brings whole.
+     */
+    @Throws(FfiException::class)override fun `instantModels`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_instant_models(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Whether the replica is a whole bootstrap with every instant model of this schema. Until then
      * the client fetches one, whatever `head_seq` says.
      */
@@ -3346,7 +3409,8 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
-     * Persist a new schema version in the manifest.
+     * Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
+     * of the old one (`take_dropped_writes`).
      */
     @Throws(FfiException::class)override fun `setSchemaVersion`(`version`: kotlin.UInt)
         = 
@@ -3361,7 +3425,8 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
-     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     * Unconfirmed writes dropped since the last call (with a row the user lost, by a clear, or by a
+     * new schema version): `PendingMutation[]`, each with the reason in `error`.
      */
     @Throws(FfiException::class)override fun `takeDroppedWrites`(): kotlin.String {
             return FfiConverterString.lift(

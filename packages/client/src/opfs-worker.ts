@@ -751,7 +751,7 @@ export class OpfsWorkerHost {
     this.provisional = false;
     this.heldWrites = [];
     this.idClashes.clear();
-    this.takeDropped(ready, "the app cleared its saved data before the server confirmed the write");
+    this.takeDropped(ready);
     // Behind a save or a flush that runs, which would bring its files back.
     await Promise.all([this.savePending(true), this.serialized(async () => {
       if (!ready.dirs) return;
@@ -1060,10 +1060,10 @@ export class OpfsWorkerHost {
   }
 
   /** Writes the engine gave up: reported once `pending.sbw1` no longer lists them. */
-  private takeDropped(ready: ReadyHost, error = "its row left this client before the server confirmed the write: access to it ended, or the app evicted it"): boolean {
+  private takeDropped(ready: ReadyHost): boolean {
     const dropped = ready.engine.takeDroppedWrites?.();
     if (!dropped) return false;
-    this._unsavedDrops.push(...(JSON.parse(dropped) as Array<Parameters<typeof writeOf>[0]>).map(writeOf).map(({ clientEventId, op }) => ({ clientEventId, op, error })));
+    this._unsavedDrops.push(...(JSON.parse(dropped) as Array<Parameters<typeof writeOf>[0] & { error: string }>).map((d) => ({ clientEventId: d.clientEventId, op: writeOf(d).op, error: d.error })));
     return true;
   }
 

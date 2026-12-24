@@ -20,7 +20,7 @@ use crate::layer::{
 use crate::manifest::{Coverage, IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta, SliceKey};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
-    CommandRegistry, CommittedEvent, CrdtMerger, LocalWrite, MutationOp, PendingMutation,
+    CommandRegistry, CommittedEvent, CrdtMerger, DroppedWrite, LocalWrite, MutationOp, PendingMutation,
 };
 use crate::overlay::OptimisticOverlay;
 use crate::protocol::{AffectedRow, IdClash, RejectedEvent, ServerBatch, SyncFilter};
@@ -132,7 +132,7 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     /// Clashing rows met since [`Self::take_id_clashes`].
     clashes: Clashes,
     /// Pending writes that went with their row since [`Self::take_dropped_writes`].
-    dropped: Vec<PendingMutation>,
+    dropped: Vec<DroppedWrite>,
     /// Grows each time rows leave the replica ([`Self::read_token`]).
     removals: u64,
     /// `removals` at the last clear, purge or reload: what a load started before it fetched may be
@@ -392,10 +392,16 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.manifest.schema_version
     }
 
+    /// Save the version of the app's schema. A new one asks for a bootstrap, and drops the pending
+    /// writes of the old one ([`Self::take_dropped_writes`]).
     pub fn set_schema_version(&mut self, version: u32) -> Result<()> {
         if self.manifest.schema_version != version.max(1) {
             // The rows are of the old schema: the server sends them again.
             self.manifest.coverage.groups = None;
+            // So are the pending writes, which nothing here can migrate.
+            let old = self.manifest.schema_version;
+            self.drop_pending(&format!("it was saved by version {old} of the app's schema, which version {version} cannot read"))?;
+            self.rebase_default_overlay(&BTreeSet::new())?;
         }
         self.manifest.schema_version = version.max(1);
         self.save_manifest(&self.manifest)
@@ -713,10 +719,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .collect()
     }
 
-    /// Unconfirmed writes of any view that `evict_rows` or a purge dropped with their row, each
-    /// reported once. No server will see one that was not sent before. A row the server takes away
+    /// Unconfirmed writes that `evict_rows` or a purge dropped with their row (of any view), or that
+    /// a clear or a new schema version dropped, each reported once. No server will see one that was not sent before. A row the server takes away
     /// (`ServerBatch::evicted_keys`) keeps its pending writes: the server answers them.
-    pub fn take_dropped_writes(&mut self) -> Vec<PendingMutation> {
+    pub fn take_dropped_writes(&mut self) -> Vec<DroppedWrite> {
         std::mem::take(&mut self.dropped)
     }
 
@@ -1843,15 +1849,16 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     fn fit_coverage(&mut self) {
         let models = &self.schema.models;
         let Coverage { instant, slices, .. } = &mut self.manifest.coverage;
-        instant.retain(|m| models.get(m).is_some_and(|m| m.load_strategy != LoadStrategy::Partial));
+        instant.retain(|m| models.get(m).is_some_and(|m| m.load_strategy == LoadStrategy::Instant));
         slices.retain(|(model, index, _)| models.get(model).is_some_and(|m| {
             m.load_strategy == LoadStrategy::Partial
                 && (index == "id" || m.fields.iter().any(|f| &f.name == index) || m.indexes.iter().any(|i| &i.name == index))
         }));
     }
 
-    fn instant_models(&self) -> impl Iterator<Item = &String> {
-        self.schema.models.values().filter(|m| m.load_strategy != LoadStrategy::Partial).map(|m| &m.name)
+    /// The models a bootstrap brings whole.
+    pub fn instant_models(&self) -> impl Iterator<Item = &String> {
+        self.schema.models.values().filter(|m| m.load_strategy == LoadStrategy::Instant).map(|m| &m.name)
     }
 
     /// Whether the replica is a whole bootstrap, with every instant model of this schema. Until then
@@ -1882,11 +1889,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     /// Whether the client must bootstrap: the replica is not complete, or lacks a group it asked for
-    /// and may read. One that asks for none may read them all, and the server sends it the rows of
-    /// a new group as events.
+    /// and may read. One that asks for none asks for all it may read.
     pub fn lacks_groups(&self, asked: &BTreeSet<String>, given: &BTreeSet<String>) -> bool {
         let held = &self.manifest.coverage.groups;
-        !self.is_complete() || asked.intersection(given).any(|g| !held.iter().any(|h| h.contains(g)))
+        !self.is_complete() || given.iter().any(|g| (asked.is_empty() || asked.contains(g)) && !held.iter().any(|h| h.contains(g)))
     }
 
     /// Whether the replica holds what a user with the groups `given` may not read. Also with no
@@ -2052,11 +2058,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Forget everything saved: the rows, what they cover and the pending writes, which
     /// [`Self::take_dropped_writes`] reports. Drafts keep theirs.
     pub fn clear(&mut self) -> Result<Vec<AffectedRow>> {
+        self.drop_pending("the app cleared its saved data before the server confirmed the write")?;
+        self.reset_confirmed_state()
+    }
+
+    /// Forget the pending writes; the caller rebuilds the overlay.
+    fn drop_pending(&mut self, error: &str) -> Result<()> {
         for p in self.overlay.pending() {
             self.wal.remove_pending(p.local_seq)?;
         }
-        self.dropped.extend(self.overlay.drop_pending_where(|_| true));
-        self.reset_confirmed_state()
+        let gone = self.overlay.drop_pending_where(|_| true).into_iter();
+        self.dropped.extend(gone.map(|write| DroppedWrite { write, error: error.into() }));
+        Ok(())
     }
 
     /// Start a load beside the rows this engine shows: an empty engine over the same objects, which
@@ -4228,7 +4241,8 @@ mod tests {
         assert!(!lacks);
         let mut e = reopen(e);
         assert!(e.confirm_groups(&asked, &groups(&["a", "b"])).unwrap().1, "the rows of b are gone");
-        assert!(!e.confirm_groups(&groups(&[]), &groups(&["a", "b"])).unwrap().1, "no group was asked for");
+        assert!(e.confirm_groups(&groups(&[]), &groups(&["a", "b"])).unwrap().1, "none asked for is all");
+        assert!(!e.confirm_groups(&groups(&[]), &groups(&["a"])).unwrap().1);
 
         e.trim_replica(1, 1).unwrap();
         // `t1` was loaded first, so it goes; of the rows left in no list `w` changed last.
@@ -4238,7 +4252,12 @@ mod tests {
         assert_eq!(e.held_slices().unwrap(), held[1..]);
         e.set_schema_version(e.schema_version()).unwrap();
         assert!(!e.confirm_groups(&asked, &groups(&["a"])).unwrap().1);
+        e.apply_local("p1", put("t1", "of the old schema", &["a"])).unwrap();
+        e.set_schema_version(e.schema_version()).unwrap();
+        assert_eq!(e.pending_mutations().len(), 1);
         e.set_schema_version(7).unwrap();
+        assert!(e.pending_mutations().is_empty() && e.get("Todo", &rid("t1")).unwrap().is_none());
+        assert_eq!(e.take_dropped_writes()[0].write.client_event_id, "p1");
         assert!(reopen(e).confirm_groups(&asked, &groups(&["a"])).unwrap().1, "the rows are of another schema");
     }
 
@@ -4825,7 +4844,7 @@ mod tests {
         assert!(affected.iter().any(|a| a.key.id == rid("t1") && a.deleted));
         let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
         assert_eq!(ids, vec!["p3"]);
-        let dropped = |e: &mut SyncbaseEngine<_, _>| e.take_dropped_writes().into_iter().map(|p| p.client_event_id).collect::<Vec<_>>();
+        let dropped = |e: &mut SyncbaseEngine<_, _>| e.take_dropped_writes().into_iter().map(|p| p.write.client_event_id).collect::<Vec<_>>();
         assert_eq!(dropped(&mut e), ["p1", "p2"]);
         assert_eq!(e.overlay_pending_mutations("draft").unwrap().len(), 1);
         assert!(e.get("Todo", &rid("t1")).unwrap().is_none());

@@ -20,9 +20,9 @@ final class LiveServerTests: XCTestCase {
         try JSONDecoder().decode(Workspace.self, from: try await Self.post("/new/standalone"))
     }
 
-    private func client(_ made: Workspace, _ user: String, storage: URL? = nil) throws -> SyncbaseClient {
+    private func client(_ made: Workspace, _ user: String, storage: URL? = nil, version: UInt32 = 2) throws -> SyncbaseClient {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: ["team:a", "team:b"], storageDirectory: storage, schemaVersion: 2,
+            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: ["team:a", "team:b"], storageDirectory: storage, schemaVersion: version,
             commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}}]"#
         ))
         addTeardownBlock { await client.disconnect() }
@@ -128,6 +128,40 @@ final class LiveServerTests: XCTestCase {
         try await again.connect()
         try await until("ann has both") { ann.row("Task", task)?["title"]?.stringValue == "by bob" && ann.row("Task", task)?["votes"]?.intValue == 2 }
         try await until("confirmed") { again.pendingCount == 0 }
+    }
+
+    func testClearAndANewSchemaVersionDropUnsentEditsAndReportThem() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace()
+        let bob = try client(made, "bob", storage: dir), task = id(), card = id()
+        try bob.create("Task", id: task, fields: ["title": "saved"], syncGroups: ["team:a"])
+        try bob.create("Card", id: card, fields: ["title": "saved", "list": "todo"], syncGroups: ["team:a"])
+        try await bob.connect()
+        try await until("confirmed") { bob.pendingCount == 0 }
+        let todo = SyncbaseSlice(model: "Card", field: "list", value: "todo")
+        try await bob.loadSlice(todo)
+        bob.disconnect()
+        let unsent = try bob.update("Task", id: task, fields: ["title": "unsent"])
+        let load = Task { try await bob.loadSlice(SyncbaseSlice(model: "Card", field: "list", value: "other")) }
+        try await bob.clear()
+        if case .success = await load.result { XCTFail("rows loaded into a cleared replica") }
+        XCTAssertEqual(bob.rejections.map(\.clientEventId), [unsent])
+        XCTAssertNil(bob.row("Task", task))
+
+        // The next user of the device, on the same directory.
+        let carol = try client(made, "carol", storage: dir)
+        XCTAssertEqual(carol.pendingCount, 0)
+        XCTAssertNil(carol.row("Task", task))
+        try await carol.connect()
+        XCTAssertEqual(carol.row("Task", task)?["title"]?.stringValue, "saved")
+        XCTAssertNil(carol.row("Card", card), "the list of the last user")
+        carol.disconnect()
+        let old = try carol.update("Task", id: task, fields: ["title": "of version 2"])
+        let updated = try client(made, "carol", storage: dir, version: 3)
+        XCTAssertEqual(updated.pendingCount, 0)
+        XCTAssertEqual(updated.rejections.map(\.clientEventId), [old])
+        XCTAssertEqual(updated.row("Task", task)?["title"]?.stringValue, "saved")
     }
 
     func testAnAnswerThatCoversFewerGroupsThanTheConnectionIsNotUsed() async throws {

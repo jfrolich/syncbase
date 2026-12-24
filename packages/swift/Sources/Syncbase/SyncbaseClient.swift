@@ -261,8 +261,8 @@ public final class SyncbaseClient {
     public private(set) var revision: UInt64 = 0
     /// Local writes the server has not confirmed yet.
     public private(set) var pendingCount = 0
-    /// Writes the server rejected, and unconfirmed ones that went with a row this client lost
-    /// access to, oldest first.
+    /// Writes the server rejected, and unconfirmed ones this client dropped: with a row it lost
+    /// access to, in `clear()`, or as an older version of the app's schema made them. Oldest first.
     public private(set) var rejections: [SyncbaseRejection] = []
     /// IDs two partitions share, as met since this client opened (up to 100).
     public private(set) var idClashes: [SyncbaseIdClash] = []
@@ -276,6 +276,8 @@ public final class SyncbaseClient {
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private var socket: (any SyncSocket)?
     @ObservationIgnored private var generation = 0
+    /// `clear()` ran and no `connect()` since: nothing loads.
+    @ObservationIgnored private var cleared = false
     @ObservationIgnored private var initialLoad: Task<Void, Error>?
     @ObservationIgnored private var handshake: Task<Void, Error>?
     /// The sync groups the open connection's hello named.
@@ -326,7 +328,7 @@ public final class SyncbaseClient {
             commandLog.warning("command \(c["name"] as? String ?? "?", privacy: .public) has no Swift handler: its writes apply when the server commits them")
         }
         let models = (try? parseJSON(config.schemaJSON) as? [String: Any])?["models"] as? [String: [String: Any]] ?? [:]
-        instantModels = models.filter { ($0.value["loadStrategy"] as? String ?? "instant") == "instant" }.keys.sorted()
+        instantModels = try engineBox.engine.instantModels()
         partialModels = Set(models.filter { $0.value["loadStrategy"] as? String == "partial" }.keys)
         indexedFields = models.mapValues { m in
             Set((m["fields"] as? [[String: Any]] ?? []).filter { $0["indexed"] as? Bool == true }.compactMap { $0["name"] as? String })
@@ -338,6 +340,7 @@ public final class SyncbaseClient {
         headSeq = engine.headSeq()
         partitionSeqs = Self.partitionSeqs(engine)
         pendingCount = Int(try engine.pendingCount())
+        rejections = Self.dropped(engine)
     }
 
     // MARK: - Connection
@@ -346,6 +349,7 @@ public final class SyncbaseClient {
     /// replica's head), then stay connected over the WebSocket.
     public func connect() async throws {
         disconnect()
+        cleared = false
         let attempt = generation
         isDisposed = false
         connectionState = .connecting
@@ -382,6 +386,21 @@ public final class SyncbaseClient {
         isDisposed = true
         closeSocket()
         connectionState = .disconnected
+    }
+
+    /// Forget everything saved, for example when the user signs out: the rows and the unsent
+    /// writes, which `rejections` reports. The client is offline after it, and nothing loads
+    /// until `connect()`.
+    public func clear() async throws {
+        disconnect()
+        cleared = true
+        let box = engineBox
+        try await Task.detached { try box.engine.clear() }.value
+        slices = []
+        followed = []
+        windows = []
+        for live in liveQueries { live.query?.forget() }
+        changed(partialModels.union(instantModels), loaded: true)
     }
 
     /// Run sync work that changes the replica in order (bootstraps, catch-ups, batches, loads).
@@ -501,10 +520,7 @@ public final class SyncbaseClient {
         partitionSeqs = Self.partitionSeqs(engine)
         pendingCount = (try? Int(engine.pendingCount())) ?? pendingCount
         revision &+= 1
-        let dropped = (try? parseJSON(engine.takeDroppedWrites()) as? [[String: Any]]) ?? []
-        for case let cid as String in dropped.map({ $0["clientEventId"] }) {
-            rejections.append(SyncbaseRejection(clientEventId: cid, reason: "access to its row ended before the server confirmed it"))
-        }
+        rejections += Self.dropped(engine)
         takeIdClashes()
         liveQueries.removeAll { $0.query == nil }
         for live in liveQueries {
@@ -514,6 +530,12 @@ public final class SyncbaseClient {
 
     private static func partitionSeqs(_ engine: SyncbaseNativeEngine) -> [String: UInt64] {
         (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
+    }
+
+    private static func dropped(_ engine: SyncbaseNativeEngine) -> [SyncbaseRejection] {
+        ((try? parseJSON(engine.takeDroppedWrites()) as? [[String: Any]]) ?? []).map {
+            SyncbaseRejection(clientEventId: $0["clientEventId"] as? String ?? "", reason: $0["error"] as? String ?? "")
+        }
     }
 
     private func takeIdClashes() {
@@ -897,9 +919,10 @@ public final class SyncbaseClient {
     /// Fetch rows and take them in, again when rows left the replica meanwhile: an answer from before
     /// could bring one back.
     private func fresh<T: Sendable>(_ load: (UInt64) async throws -> T) async throws -> T {
-        while true {
+        while !cleared {
             do { return try await load(try engine.readToken()) } catch FfiError.Stale {}
         }
+        throw SyncbaseError.invalidArgument("the replica was cleared: connect before loading rows")
     }
 
     /// Load a partial model's slice (`/sync/partial-batch`): every row of `model`

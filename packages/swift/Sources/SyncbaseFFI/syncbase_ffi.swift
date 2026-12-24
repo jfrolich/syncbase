@@ -785,6 +785,12 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func beginLoad() throws  -> SyncbaseNativeEngine
     
     /**
+     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * `take_dropped_writes` reports. A load that runs ends as `Stale`.
+     */
+    func clear() throws 
+    
+    /**
      * Compact all segments (folding built-in CRDT fields). Returns `SegmentMeta`.
      */
     func compactAll(tombstoneWatermark: UInt64) throws  -> String?
@@ -882,6 +888,11 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func hydrateSlice(slice: ReplicaSlice?, rowsJson: String, token: UInt64) throws  -> String
     
     /**
+     * The models a bootstrap brings whole.
+     */
+    func instantModels() throws  -> [String]
+    
+    /**
      * Whether the replica is a whole bootstrap with every instant model of this schema. Until then
      * the client fetches one, whatever `head_seq` says.
      */
@@ -970,12 +981,14 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func searchFullText(model: String, fieldName: String, query: String, limit: UInt32?) throws  -> String
     
     /**
-     * Persist a new schema version in the manifest.
+     * Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
+     * of the old one (`take_dropped_writes`).
      */
     func setSchemaVersion(version: UInt32) throws 
     
     /**
-     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     * Unconfirmed writes dropped since the last call (with a row the user lost, by a clear, or by a
+     * new schema version): `PendingMutation[]`, each with the reason in `error`.
      */
     func takeDroppedWrites() throws  -> String
     
@@ -1148,6 +1161,16 @@ open func beginLoad()throws  -> SyncbaseNativeEngine {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_begin_load(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * `take_dropped_writes` reports. A load that runs ends as `Stale`.
+     */
+open func clear()throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_clear(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -1359,6 +1382,16 @@ open func hydrateSlice(slice: ReplicaSlice?, rowsJson: String, token: UInt64)thr
 }
     
     /**
+     * The models a bootstrap brings whole.
+     */
+open func instantModels()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_instant_models(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Whether the replica is a whole bootstrap with every instant model of this schema. Until then
      * the client fetches one, whatever `head_seq` says.
      */
@@ -1559,7 +1592,8 @@ open func searchFullText(model: String, fieldName: String, query: String, limit:
 }
     
     /**
-     * Persist a new schema version in the manifest.
+     * Save the app's schema version. A new one asks for a bootstrap, and drops the pending writes
+     * of the old one (`take_dropped_writes`).
      */
 open func setSchemaVersion(version: UInt32)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version(self.uniffiClonePointer(),
@@ -1569,7 +1603,8 @@ open func setSchemaVersion(version: UInt32)throws  {try rustCallWithError(FfiCon
 }
     
     /**
-     * Unconfirmed writes that went with their row since the last call, as `PendingMutation[]`.
+     * Unconfirmed writes dropped since the last call (with a row the user lost, by a clear, or by a
+     * new schema version): `PendingMutation[]`, each with the reason in `error`.
      */
 open func takeDroppedWrites()throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
@@ -2810,6 +2845,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_begin_load() != 59270) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear() != 21931) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2859,6 +2897,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 17199) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models() != 48694) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete() != 58829) {
@@ -2912,10 +2953,10 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_search_full_text() != 34632) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 47670) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_set_schema_version() != 48762) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes() != 31583) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_dropped_writes() != 4861) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_take_id_clashes() != 758) {

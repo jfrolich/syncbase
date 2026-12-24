@@ -63,6 +63,7 @@ export const wasmengine_countQueryInOverlayJson: (a: number, b: number, c: numbe
 export const wasmengine_countQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmengine_coverSlice: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
 export const wasmengine_coverage: (a: number) => [number, number, number, number];
+export const wasmengine_coversGroups: (a: number, b: number, c: number) => [number, number, number];
 export const wasmengine_createOverlay: (a: number, b: number, c: number, d: number) => [number, number];
 export const wasmengine_cursors: (a: number) => [number, number, number, number];
 export const wasmengine_discardLoad: (a: number) => void;
@@ -87,8 +88,10 @@ export const wasmengine_holdsSlice: (a: number, b: number, c: number, d: number,
 export const wasmengine_hydrateRows: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
 export const wasmengine_importSegment: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const wasmengine_ingestStep: (a: number, b: number, c: number) => [number, number, number];
+export const wasmengine_instantModels: (a: number) => [number, number, number, number];
 export const wasmengine_isComplete: (a: number) => number;
 export const wasmengine_jobKind: (a: number) => [number, number];
+export const wasmengine_lacksGroups: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const wasmengine_listOverlays: (a: number) => [number, number, number, number];
 export const wasmengine_liveAsked: (a: number, b: number, c: number) => void;
 export const wasmengine_liveConnect: (a: number, b: number) => void;
@@ -101,6 +104,7 @@ export const wasmengine_liveKeep: (a: number, b: number, c: number) => number;
 export const wasmengine_liveLocalFirst: (a: number, b: number, c: number) => number;
 export const wasmengine_liveMutate: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const wasmengine_liveRead: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+export const wasmengine_liveReject: (a: number, b: number, c: bigint, d: number, e: number, f: number, g: number) => void;
 export const wasmengine_liveRelease: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const wasmengine_liveRemoteAnswer: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
 export const wasmengine_liveRunFresh: (a: number, b: number, c: number) => [number, number, number, number];
