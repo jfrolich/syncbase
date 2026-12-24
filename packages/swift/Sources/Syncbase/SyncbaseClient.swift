@@ -896,7 +896,7 @@ public final class SyncbaseClient {
 
     /// Fetch rows and take them in, again when rows left the replica meanwhile: an answer from before
     /// could bring one back.
-    private func fresh<T>(_ load: (UInt64) async throws -> T) async throws -> T {
+    private func fresh<T: Sendable>(_ load: (UInt64) async throws -> T) async throws -> T {
         while true {
             do { return try await load(try engine.readToken()) } catch FfiError.Stale {}
         }

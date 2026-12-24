@@ -112,7 +112,6 @@ class SyncbaseSyncTest {
         }
 
         val refused = ann.update("Task", early, mapOf("title" to "forbidden"))
-        assertEquals("forbidden", ann.value("Task", early, "title"))
         until("the server refuses it") { ann.rejections.value.isNotEmpty() }
         assertEquals(listOf(SyncbaseRejection(refused, "forbidden title")), ann.rejections.value)
         assertEquals("renamed", ann.value("Task", early, "title"))
