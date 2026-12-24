@@ -15,8 +15,9 @@
 //!   indexName, keyValue, limit?, cursor? }`) -> `{ rows, firstSeq, schemaVersion,
 //!   nextCursor? }`; `POST /sync/partial-batch { requests }` -> `{ results }`
 //! - `GET /sync/ws` -> the live WebSocket (`ws.rs`)
-//! - `POST /_admin/flush` | `/_admin/settle`, `GET /_admin/describe` (the
-//!   benchmark driver's commands; also on stdin, see `main.rs`)
+//! - with `--dev-auth` only, since they ask for no token: `POST /_admin/flush` |
+//!   `/_admin/settle`, `GET /_admin/describe` (the commands of a benchmark
+//!   driver or a test; always on stdin, see `main.rs`)
 //!
 //! The caller comes from [`Auth`] (`--jwt-secret` or `--dev-auth`). Bodies
 //! are JSON or `SBW1` (`content-type`), answers JSON or `SBW1` (`accept`).
@@ -26,27 +27,30 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Body, Incoming};
 use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use syncbase_core::{
     decode_wire, AggregateResult, Error, LoadStrategy, QueryResult, SchemaDescriptor, SyncFilter,
     WireValue,
 };
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::auth::{Auth, User};
 use crate::emit::{self, Emit, Json, Sbw1};
+use crate::net::Door;
 use crate::value;
-use crate::workspace::{CommitRequest, Delta, Mutation, Options, Workspace};
+use crate::workspace::{apart, CommitRequest, Delta, Mutation, Options, Workspace};
 use crate::ws::{self, Hub};
 
 pub const BINARY_MIME: &str = "application/x-syncbase-bin";
@@ -60,6 +64,8 @@ pub struct Server {
     schema: SchemaDescriptor,
     opts: Options,
     workspaces: RwLock<HashMap<String, Open>>,
+    /// Held while a workspace opens, which can read much of its log.
+    opening: Mutex<()>,
 }
 
 impl Server {
@@ -69,6 +75,7 @@ impl Server {
             schema,
             opts,
             workspaces: RwLock::new(HashMap::new()),
+            opening: Mutex::new(()),
         })
     }
 
@@ -87,22 +94,27 @@ impl Server {
 
     /// The workspace `id` and its live connections.
     pub fn open(&self, id: &str) -> Result<Open, String> {
-        if let Some(ws) = self.workspaces.read().get(id) {
-            return Ok(ws.clone());
+        let find = || self.workspaces.read().get(id).cloned();
+        if let Some(open) = find() {
+            return Ok(open);
         }
-        let mut all = self.workspaces.write();
-        if let Some(ws) = all.get(id) {
-            return Ok(ws.clone());
-        }
-        let ws = Workspace::open(
-            &self.data_dir.join(dir_name(id)),
-            self.schema.clone(),
-            self.opts.clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        let entry = (ws, Arc::new(Hub::default()));
-        all.insert(id.to_string(), entry.clone());
-        Ok(entry)
+        apart(|| {
+            let _one = self.opening.lock();
+            if let Some(open) = find() {
+                return Ok(open);
+            }
+            let ws = Workspace::open(
+                &self.data_dir.join(dir_name(id)),
+                self.schema.clone(),
+                self.opts.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            let entry = (ws, Arc::new(Hub::default()));
+            self.workspaces
+                .write()
+                .insert(id.to_string(), entry.clone());
+            Ok(entry)
+        })
     }
 
     /// Workspaces open now.
@@ -156,6 +168,59 @@ impl Server {
     }
 }
 
+/// The longest request body; longer ones get 413.
+const MAX_BODY: usize = 64 << 20;
+/// A body that sends nothing for this long is given up.
+const BODY_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The body of a request, or the answer that refuses it.
+async fn read_body(body: Incoming) -> Result<Bytes, (StatusCode, String)> {
+    let too_long = || {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the body is longer than {MAX_BODY} bytes"),
+        )
+    };
+    if body.size_hint().lower() > MAX_BODY as u64 {
+        return Err(too_long());
+    }
+    let mut body = Limited::new(body, MAX_BODY);
+    let mut first = Bytes::new();
+    let mut all: Option<BytesMut> = None;
+    loop {
+        let frame = match tokio::time::timeout(BODY_PATIENCE, body.frame()).await {
+            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "body: too slow".into())),
+            Ok(None) => return Ok(all.map_or(first, BytesMut::freeze)),
+            Ok(Some(Err(e))) if e.is::<LengthLimitError>() => return Err(too_long()),
+            Ok(Some(Err(e))) => return Err((StatusCode::BAD_REQUEST, format!("body: {e}"))),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        match &mut all {
+            // Most bodies are one piece, used as it came.
+            None if first.is_empty() => first = data,
+            None => all = Some(BytesMut::from_iter(first.iter().chain(&data))),
+            Some(all) => all.extend_from_slice(&data),
+        }
+    }
+}
+
+/// Take what is left of a refused request, a piece at a time, while its answer
+/// goes out: closing the connection under a client that still sends could cost
+/// it the answer, and a body left unread ends the connection.
+fn discard(req: Request<Incoming>) {
+    let body = req.body();
+    if body.is_end_stream() || req.headers().contains_key("expect") {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut body = Limited::new(req.into_body(), MAX_BODY);
+        while let Ok(Some(Ok(_))) = tokio::time::timeout(BODY_PATIENCE, body.frame()).await {}
+    });
+}
+
 /// A directory name for a workspace id (bytes outside `[A-Za-z0-9_-]` as `%xx`).
 fn dir_name(id: &str) -> String {
     let mut out = String::from("ws-");
@@ -169,22 +234,31 @@ fn dir_name(id: &str) -> String {
     out
 }
 
+/// A connection whose next request has not come this long after the last answer
+/// is closed.
+const HEAD_PATIENCE: Duration = Duration::from_secs(60);
+
 /// Serve `server` on `listener` until the task is dropped.
 pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
+    let door = Door::new(listener);
     loop {
-        let (stream, _) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
+        let stream = door.next().await;
         let server = server.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| {
-                let server = server.clone();
-                async move { Ok::<_, Infallible>(handle(server, req).await) }
+            let idle = stream.idle();
+            let svc = service_fn(|req| {
+                let (server, idle) = (server.clone(), idle.clone());
+                async move { Ok::<_, Infallible>(idle.answering(handle(server, req)).await) }
             });
-            let _ = http1::Builder::new()
+            let serving = http1::Builder::new()
                 .keep_alive(true)
                 .serve_connection(TokioIo::new(stream), svc)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            tokio::select! {
+                biased;
+                _ = serving => {}
+                _ = idle.passed(HEAD_PATIENCE) => {}
+            }
         });
     }
 }
@@ -352,7 +426,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             )
         }
         (&Method::POST, "/_admin/flush" | "/_admin/settle")
-        | (&Method::GET, "/_admin/describe") => {
+        | (&Method::GET, "/_admin/describe")
+            if *server.auth() == Auth::Dev =>
+        {
             let name = path.trim_start_matches("/_admin/").to_string();
             let id = header(&req, "x-workspace").map(str::to_string);
             let server = server.clone();
@@ -372,8 +448,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     let query = query_pairs(req.uri().query());
     let user = server.auth().authenticate(|n| header(&req, n), &query);
     let Some(user) = user else {
-        // Read the body even to refuse the request: an unread body ends a keep-alive connection.
-        let _ = req.into_body().collect().await;
+        discard(req);
         return respond(
             StatusCode::UNAUTHORIZED,
             b"Unauthorized".to_vec(),
@@ -382,7 +457,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     };
     let version = header(&req, "x-syncbase-schema-version").or(param(&query, "schemaVersion"));
     if let Some(body) = upgrade_required(server.options(), version) {
-        let _ = req.into_body().collect().await;
+        discard(req);
         return reply(&body, binary, StatusCode::UPGRADE_REQUIRED);
     }
     let (ws, hub) = match server.open(&user.workspace_id) {
@@ -394,9 +469,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     }
 
     let body_binary = header(&req, "content-type").is_some_and(|c| c.contains(BINARY_MIME));
-    let bytes = match req.into_body().collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => return error(&format!("body: {e}"), binary, StatusCode::BAD_REQUEST),
+    let bytes = match read_body(req.into_body()).await {
+        Ok(b) => b,
+        Err((status, e)) => return error(&e, binary, status),
     };
     let body = if bytes.is_empty() {
         Ok(WireValue::Object(Vec::new()))
@@ -424,7 +499,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
         }
         "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
             let kind = &path["/sync/".len()..];
-            read(&ws, kind, &body, &user.sync_groups).map(|out| {
+            read(&ws, kind, &body, &user.sync_groups).await.map(|out| {
                 let (bytes, mime) = out.encode(binary);
                 respond(StatusCode::OK, bytes, mime)
             })
@@ -438,6 +513,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
             let limit = num("limit").unwrap_or(0.0);
             delta(&ws, after, limit, &user.sync_groups)
+                .await
                 .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
         }
         "/sync/bootstrap" if get || post => {
@@ -458,11 +534,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     _ => None,
                 },
             };
-            bootstrap(&ws, models, &user.sync_groups).map(|(rows, head)| {
-                write(binary, StatusCode::OK, |e| {
-                    value::bootstrap(e, &rows, head, server.options().schema_version)
-                })
-            })
+            let version = server.options().schema_version;
+            bootstrap(&ws, models, &user.sync_groups, binary, version)
+                .await
+                .map(|(bytes, mime)| respond(StatusCode::OK, bytes, mime))
         }
         "/sync/partial" if get || post => {
             let field = |q: &str, b: &str| {
@@ -497,11 +572,13 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 },
                 None => body.get("cursor").cloned(),
             };
-            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups).map(|(r, head)| {
-                write(binary, StatusCode::OK, |e| {
-                    value::partial(e, &model, &r, head, server.options().schema_version)
+            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups)
+                .await
+                .map(|(r, head)| {
+                    write(binary, StatusCode::OK, |e| {
+                        value::partial(e, &model, &r, head, server.options().schema_version)
+                    })
                 })
-            })
         }
         "/sync/partial-batch" if post => {
             let items = match body.get("requests") {
@@ -520,7 +597,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     None,
                     None,
                     &user.sync_groups,
-                ) {
+                )
+                .await
+                {
                     Ok(out) => results.push((s("model").to_string(), out)),
                     Err(e) => {
                         failed = Some(e);
@@ -614,7 +693,7 @@ impl ReadOut {
 /// `query`, `aggregate` or `explain` of a `{ spec, syncGroups?, analyze? }`
 /// body (or a bare spec) over the caller's groups, narrowed to the ones the
 /// body names.
-pub fn read(
+pub async fn read(
     ws: &Workspace,
     kind: &str,
     body: &WireValue,
@@ -639,32 +718,51 @@ pub fn read(
         None => groups.to_vec(),
     };
     let f = filter(allowed);
-    match kind {
+    let out = match kind {
         "aggregate" => ws
             .aggregate(&read.spec, &f)
-            .map(|(r, h)| ReadOut::Aggregate(r, h)),
+            .map(|(r, h)| (ReadOut::Aggregate(r, h), h)),
         "explain" => ws
             .explain(&read.spec, &f, analyze)
-            .map(|(x, h)| ReadOut::Explain(value::explain(&x, h))),
-        _ => ws.query(&read.spec, &f).map(|(r, h)| ReadOut::Query(r, h)),
-    }
-    .map_err(failure)
+            .map(|(x, h)| (ReadOut::Explain(value::explain(&x, h)), h)),
+        _ => ws
+            .query(&read.spec, &f)
+            .map(|(r, h)| (ReadOut::Query(r, h), h)),
+    };
+    let (out, head) = out.map_err(failure)?;
+    ws.durable(head).await.map_err(failure)?;
+    Ok(out)
 }
 
-pub fn delta(ws: &Workspace, after: f64, limit: f64, groups: &[String]) -> Result<Delta, Failure> {
+pub async fn delta(
+    ws: &Workspace,
+    after: f64,
+    limit: f64,
+    groups: &[String],
+) -> Result<Delta, Failure> {
     if !after.is_finite() || after < 0.0 {
         return Err(bad("lastSeq must be a non-negative number"));
     }
-    ws.delta(after as u64, groups, limit.max(0.0) as usize)
-        .map_err(failure)
+    let d = ws
+        .delta(after as u64, groups, limit.max(0.0) as usize)
+        .map_err(failure)?;
+    ws.durable(d.read_head).await.map_err(failure)?;
+    Ok(d)
 }
 
-/// The rows of `models` (else of the instant models) the caller sees.
-fn bootstrap(
+/// Bootstraps at work: as many as there are cores, so that the rows of all
+/// that wait are not in memory at once.
+static SCANS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(4, |n| n.get())));
+
+/// The rows of `models` (else of the instant models) the caller sees, encoded.
+pub(crate) async fn bootstrap(
     ws: &Workspace,
     models: Option<Vec<String>>,
     groups: &[String],
-) -> Result<(Vec<(syncbase_core::RowKey, syncbase_core::RowState)>, u64), Failure> {
+    binary: bool,
+    schema_version: u32,
+) -> Result<(Vec<u8>, &'static str), Failure> {
     let models = match models {
         Some(m) => {
             if let Some(unknown) = m.iter().find(|m| ws.schema().get_model(m).is_none()) {
@@ -680,12 +778,19 @@ fn bootstrap(
             .map(|m| m.name.clone())
             .collect(),
     };
-    ws.bootstrap(&models, &filter(groups.to_vec()))
-        .map_err(failure)
+    let _turn = SCANS.acquire().await;
+    let (body, head) = apart(|| {
+        let (rows, head) = ws.bootstrap(&models, &filter(groups.to_vec()))?;
+        let body = encode(binary, |e| value::bootstrap(e, &rows, head, schema_version));
+        Ok((body, head))
+    })
+    .map_err(failure)?;
+    ws.durable(head).await.map_err(failure)?;
+    Ok(body)
 }
 
-/// The rows of one index key (`partialQuerySpec`).
-fn partial(
+/// The rows of one index key (`partialQuerySpec`) and a head they are at.
+pub(crate) async fn partial(
     ws: &Workspace,
     model: &str,
     index: &str,
@@ -698,7 +803,16 @@ fn partial(
         return Err(bad(format!("unknown model: {model}")));
     }
     let spec = value::partial_spec(ws.schema(), model, index, key, limit, cursor).map_err(bad)?;
-    ws.query(&spec, &filter(groups.to_vec())).map_err(failure)
+    let (r, head) = ws.query(&spec, &filter(groups.to_vec())).map_err(failure)?;
+    let row = r.hits.first().and_then(|h| h.row.as_ref());
+    if let Some(row) = row.filter(|_| index == "id" || index == "_id") {
+        // The row was the same at every head since its last change.
+        let seq = row.updated_seq;
+        ws.durable(seq).await.map_err(failure)?;
+        return Ok((r, head.min(ws.durable_head()).max(seq)));
+    }
+    ws.durable(head).await.map_err(failure)?;
+    Ok((r, head))
 }
 
 /// `{ mutations: PendingMutation[] }` of the caller.

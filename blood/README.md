@@ -54,8 +54,10 @@ message until `scripts/build-wasm-blood.sh` has run. Nothing else needs a Blood 
   `SYNCBASE_ENGINE` exists only in our test scripts and benchmarks; published packages do not read it.
 - **Swift and Kotlin**: link the library of `scripts/build-ffi-blood.sh` in place of the Rust one.
 - **Server**: `cd blood && blood build server --release --lto full -o syncbase-server`. It takes
-  the options of the Rust server and reads its files. Without `--lto full` it is about a tenth slower. It needs a processor
-  with AVX2, unlike the Rust server; `BLOOD_CPU=generic` builds one for any 64-bit x86.
+  the options of the Rust server and reads its files. Both take the commands `flush`, `settle` and
+  `describe` on standard input, and over HTTP (`/_admin/flush` and so on) only with `--dev-auth`.
+  Without `--lto full` it is about a tenth slower. It needs a processor with AVX2, unlike the Rust
+  server; `BLOOD_CPU=generic` builds one for any 64-bit x86.
 
 ## Differences from Rust
 
@@ -64,13 +66,7 @@ differs is a bug.
 
 **Queries and live queries**
 
-- A time bucket that starts before the first 64-bit integer is null. Rust wraps around.
-- Scans of a derived index accept the keys `NaN` and `inf`. Rust refuses them in some calls.
-- `scan_frame` obeys `descending` for a single derived key. Rust ignores it.
-- `limit` and `offset` may be larger than 32 bits. Rust refuses that in WebAssembly.
-- The size of a search window stops at the largest number. Rust does not check for overflow.
 - A partitioned execution must be closed, also after an error, or its cache entries stay in use.
-- A live result that holds `NaN` is not sent again when nothing changed. Rust sends it every time.
 
 **Input**
 
@@ -78,9 +74,6 @@ differs is a bug.
   of a variant. No client of ours writes these.
 - Some damaged segments that Rust still reads are refused: those that contradict themselves.
 - Integers at the end of the 64-bit range are checked more strictly.
-- An import under the id of a live import is refused.
-- A date text in which a character lies across the end of the day or the second is not a date. Rust
-  traps on it.
 
 **Storage**
 
@@ -88,7 +81,6 @@ differs is a bug.
   the files of the other.
 - When a compaction starts with its own CRDT mergers, a compaction that is already running ends
   with the mergers registered on the engine. Rust uses the built-in ones.
-- When saving a manifest fails late, the files it names are kept.
 - A failed read of the store is reported as one. After it, jobs may read blocks again that Rust has
   in its cache, and counters in file names may differ.
 - A store of files writes the new manifest beside the old one before it syncs the log, and puts it
@@ -103,27 +95,21 @@ differs is a bug.
 
 **Yjs documents**
 
-Where Yjs and `yrs` differ about what an update does, Blood follows Yjs. Calls that edit a document
-follow `yrs`.
+Both follow Yjs in what an update does, and `yrs` in where an edit made here goes.
 
-- A deletion that arrives before its text waits for it. `yrs` loses it, or part of it. `yrs` also
-  skips a deletion that starts in text it has already collected.
-- An edit inside an emoji that another peer made turns each half into U+FFFD, as in Yjs. `yrs`
-  loses text or stops. An edit made here goes to the next whole character.
-- An update that names a parent that is not a type does not fail: its text is dropped, as in Yjs.
-- `Y.XmlHook` can be read. `yrs` reads what comes after it wrong.
-- A new node at the start of a fragment goes to the start, as in Yjs. `yrs` can put it second.
-- A client id over 32 bits is refused; Yjs never makes one. `yrs` cuts it off when it merges. The
-  server rejects such a mutation, and the engine refuses it in a local mutation, a batch of the
-  server and hydrated rows, before it stores anything. The browser module does not look, because it
-  never merges Yjs updates. A store written by Rust that holds such an update opens, and compaction
-  leaves the updates of that field as they are.
-- JSON objects in marks and attributes have sorted keys. The order in `yrs` is random.
+- Rust refuses an update with a value nested over 512 deep.
+- `yrs` writes the keys of an object in a mark in random order. Blood sorts them. Both read them
+  sorted.
+- A damaged block can name a text and an attribute as its two neighbors. `yrs` then deletes that
+  text. Blood keeps it, as Yjs does.
+- A block can wait for one of this very client, if an app used a client id twice. Blood adds it with
+  the edit that makes the missing one, Rust with the next update.
 
 **Swift and Kotlin**
 
 - A command handler that throws, or an internal failure, gives an error. A release build of the
-  Rust library ends the app.
+  Rust library ends the app. Our Swift package turns what an app's command throws into an error
+  itself, so only an app that uses the generated bindings directly sees this.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
 - `headSeq` and `schemaVersion` do not wait for a call on another thread: they answer what the last
   call that ended left. Rust waits for the call under way.
@@ -132,11 +118,11 @@ follow `yrs`.
 
 **Server**
 
-- After a failed sync or commit, the workspace stops until the server starts again. Rust goes on
-  from memory.
-- A WebSocket client that does not read is told of a gap and then closed.
-- A body over 64 KB is refused before it is read if the token is bad.
-- The directories of a new workspace are synced, so a power loss cannot take them away.
-- Reads, commits and jobs of a workspace do not wait for one another.
+- A WebSocket client that does not read is told of a gap once 1 MB waits for it. Rust tells it once
+  it is 1,024 groups of commits behind.
+- `limit` and `offset` of 2^32 and more are taken. Rust answers 400.
+- The texts of errors have no details, such as `storage error` for a 500.
+- `--host` takes an IPv4 address only.
+- `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
 - As many threads as there are cores, at most 8, read the requests and answer the short ones.
   `--threads` is the most that do the rest; they start when they are needed.

@@ -73,12 +73,25 @@ priv fn apply_fields(mut row: RowState, seq: u64, fields: Vec<(str, Value)>, tra
         }
     }
 }
-priv fn RowState.crdt_slot(mut row: RowState, field: str, seq: u64) -> u64 fails { Error } {
+/// Joins what a write at `seq` brings to a CRDT field, unless a newer scalar replaced it already.
+priv fn RowState.join_crdt(mut row: RowState, field: str, seq: u64, move state: CrdtFieldState) -> bool fails { Error } {
     let i = row.field_slot(field)
-    if i < row.fields.len() && row.fields[i].name == field && row.fields[i].scalar.is_empty() {
+    if i == row.fields.len() || row.fields[i].name != field {
+        row.set_entry(i, FieldEntry { name: field.clone(), seq, crdt: move state })?
+    } else if row.fields[i].scalar.is_empty() {
         row.fields[i].seq = std.num.max(seq, row.fields[i].seq)
-    } else { row.set_entry(i, FieldEntry { name: field.clone(), seq })? }
-    i
+        // An update alone needs no pass over the held ones.
+        if state.covered == 0 && state.checkpoint.is_empty() {
+            for u in state.updates { row.fields[i].crdt.push_update(u)? }
+        } else { row.fields[i].crdt.merge_from(state)? }
+    } else {
+        let scalar = row.fields[i].seq
+        if scalar > seq { return false }
+        // A checkpoint written after the scalar replaces it, whatever it says it covers.
+        state.covered = std.num.max(state.covered, std.num.min(scalar, if seq == 0 { 0 } else { seq-1 }))
+        row.fields[i] = FieldEntry { name: field.clone(), seq, crdt: move state }
+    }
+    true
 }
 priv fn apply_into(mut row: RowState, seq: u64, op: MutationOp, track: bool, mut changed: Vec<str>) fails { Error } {
     row.updated = std.num.max(row.updated, seq)
@@ -104,14 +117,12 @@ priv fn apply_into(mut row: RowState, seq: u64, op: MutationOp, track: bool, mut
         }
         .CrdtUpdate(name, bytes) => {
             if op.groups is .Some(g) { assign_sync_groups(mut row, seq, g) }
-            let i = row.crdt_slot(name, seq)?
-            row.fields[i].crdt.push_update(Update { seq, bytes: bytes.clone() })?
-            changed.push(name.clone())
+            let state = CrdtFieldState {}
+            state.push_update(Update { seq, bytes: bytes.clone() })?
+            if row.join_crdt(name, seq, move state)? { changed.push(name.clone()) }
         }
         .CrdtCheckpoint(name, bytes, covered) => {
-            let i = row.crdt_slot(name, seq)?
-            row.fields[i].crdt.merge_from(CrdtFieldState { covered, checkpoint: bytes.clone() })?
-            changed.push(name.clone())
+            if row.join_crdt(name, seq, CrdtFieldState { covered, checkpoint: bytes.clone() })? { changed.push(name.clone()) }
         }
         .Batch(ops) => {
             for inner in ops {

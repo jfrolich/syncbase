@@ -493,7 +493,8 @@ fn select_migration_chain(
     while cur < to_version {
         let next_ver = migrations
             .iter()
-            .filter(|m| m.from_version == cur && m.to_version <= to_version)
+            // A step to the same or an older version makes no progress.
+            .filter(|m| m.from_version == cur && m.to_version > cur && m.to_version <= to_version)
             .map(|m| m.to_version)
             .max()
             .ok_or_else(|| {
@@ -1050,6 +1051,18 @@ mod tests {
             }
             other => panic!("expected Patch, got {other:?}"),
         }
+    }
+
+    /// A migration to its own or an older version was followed forever.
+    #[test]
+    fn a_migration_that_makes_no_progress_is_no_path() {
+        let step = |from_version, to_version| MigrationIR { from_version, to_version, steps: Vec::new() };
+        let op = || MutationOp::Delete { model: "Task".into(), id: "1".into(), sync_groups: None };
+        for chain in [vec![step(1, 1)], vec![step(1, 2), step(2, 1)], vec![step(1, 0), step(0, 1)]] {
+            let err = migrate_mutation_op(op(), 1, 3, &chain).expect_err("no path");
+            assert!(matches!(err, Error::Validation(_)), "{err}");
+        }
+        assert!(migrate_mutation_op(op(), 1, 3, &[step(1, 1), step(1, 3)]).unwrap().is_some());
     }
 
     #[test]

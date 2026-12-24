@@ -183,7 +183,7 @@ def peer(port, name, groups, after=0, token='', status=101, binary=False, versio
         while name == 'watch' and frame['type'] == 'awareness':
             assert frame['frame']['kind'] == 'gone' and frame['frame']['userId'] in ('a','b')
             frame = recv()
-        # Blood says at once that the cursor is behind the head; Rust only with the next commit.
+        # At once if the cursor is behind the head.
         if says_gap(frame, after):
             frame = recv()
         assert frame['type'] == 'pong', frame
@@ -518,8 +518,8 @@ def live(exe, directory):
                 heard = []
                 while len(heard) < 32:
                     batch = recv()['batch']
-                    # Blood announced the head when the peer said hello.
-                    assert batch['prevSeq'] == pushed or not heard and batch['prevSeq'] == pushed+1, batch
+                    # The server announced the head when the peer said hello.
+                    assert batch['prevSeq'] == (pushed if heard else pushed+1), batch
                     for e in batch['events']:
                         cursor += 1
                         assert e['seq'] == cursor == written[e['op']['id']]

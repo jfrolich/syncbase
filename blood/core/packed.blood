@@ -89,7 +89,7 @@ priv fn Input.pass_scalar(mut r: Input) fails { Error } {
 }
 
 /// Go past a CRDT field.
-priv fn Input.pass_crdt(mut r: Input) fails { Error } {
+fn Input.pass_crdt(mut r: Input) fails { Error } {
     let _ = r.take(8)?
     let _ = r.blob()?
     let n = r.count(12)?
@@ -100,7 +100,7 @@ priv fn Input.pass_crdt(mut r: Input) fails { Error } {
 }
 
 /// A reader at the first field, and the number of fields.
-priv fn Packed.fields_reader(p: Packed) -> (Input, u64) fails { Error } {
+fn Packed.fields_reader(p: Packed) -> (Input, u64) fails { Error } {
     let r = Input { data: p.bytes }
     let _ = r.take(8)?
     let flags = r.byte()?
@@ -151,6 +151,35 @@ priv fn Input.field_span(mut r: Input) -> FieldSpan fails { Error } {
     let value = r.pos
     r.pass_scalar()?
     FieldSpan { from, name_end, seq, value, end: r.pos }
+}
+
+/// Where a field of a row lies in the bytes: its name, and the scalar with its tag.
+@derive(Copy)
+pub struct PackedField { name: (u64, u64), seq: u64, crdt: bool, value: (u64, u64) }
+
+/// A row's head, with the places of its groups and fields.
+pub struct PackedParts {
+    updated: u64, deleted: bool, deleted_at: u64, recreated: u64, groups_seq: u64
+    groups: Vec<(u64, u64)>, fields: Vec<PackedField>
+}
+
+pub fn Packed.parts(p: Packed) -> PackedParts fails { Error } {
+    let h = p.head()?
+    let g = Input { data: p.bytes, pos: h.groups.0 }
+    let count = g.count(4)?
+    let groups: Vec<(u64, u64)> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let from = g.pos + 4
+        let _ = g.blob()?
+        groups.push((from, g.pos))
+    }
+    let r = h.r
+    let fields: Vec<PackedField> = Vec.with_capacity(h.fields)
+    for _ in 0..h.fields {
+        let (s, crdt) = r.any_span()?
+        fields.push(PackedField { name: (s.from + 4, s.name_end), seq: s.seq, crdt, value: (s.value, s.end) })
+    }
+    PackedParts { updated: h.updated, deleted: (h.flags & 1) != 0, deleted_at: h.deleted_at, recreated: h.recreated, groups_seq: h.groups_seq, groups, fields }
 }
 
 /// `RowState.merge_from` for packed rows. Rows of scalars are joined without decoding them.
@@ -211,6 +240,48 @@ pub fn Packed.joined(a: Packed, b: Packed) -> Packed fails { Error } {
     }
     w.put_u32_le(count_at, count.to_u32())
     Packed { bytes: w.into_vec(), visible: !incomplete && !deleted, crdts: false }
+}
+
+/// The next field and whether it is a CRDT; of a CRDT only the name counts.
+priv fn Input.any_span(mut r: Input) -> (FieldSpan, bool) fails { Error } {
+    let from = r.pos
+    let _ = r.blob()?
+    let name_end = r.pos
+    let seq = r.long()?
+    let crdt = r.flag()?
+    let value = r.pos
+    if crdt { r.pass_crdt()? } else { r.pass_scalar()? }
+    (FieldSpan { from, name_end, seq, value, end: r.pos }, crdt)
+}
+
+/// The names of the fields whose scalars differ, also if only one row has it; none if the sync groups do.
+pub fn Packed.changed_scalars(a: Packed, b: Packed) -> Option<Vec<str>> fails { Error } {
+    let x = a.head()?
+    let y = b.head()?
+    if a.bytes[x.groups.0..x.groups.1] != b.bytes[y.groups.0..y.groups.1] { return .None }
+    let out: Vec<str> = []
+    let left = x.fields
+    let right = y.fields
+    let f: Option<(FieldSpan, bool)> = .None
+    let g: Option<(FieldSpan, bool)> = .None
+    while true {
+        if f.is_none() && left > 0 { f = .Some(x.r.any_span()?); left -= 1 }
+        if g.is_none() && right > 0 { g = .Some(y.r.any_span()?); right -= 1 }
+        let order: Ordering = .Equal
+        if f is .Some(p) {
+            if g is .Some(q) { order = std.bytes.cmp(a.bytes[p.0.from + 4..p.0.name_end], b.bytes[q.0.from + 4..q.0.name_end]) }
+            else { order = .Less }
+        } else if g.is_some() { order = .Greater } else { break }
+        if order == .Equal && f is .Some(p) && g is .Some(q) {
+            let same = if p.1 || q.1 { p.1 && q.1 } else { a.bytes[p.0.value..p.0.end] == b.bytes[q.0.value..q.0.end] }
+            if !same { out.push(utf8(a.bytes[p.0.from + 4..p.0.name_end])?) }
+        } else if order == .Less {
+            if f is .Some(p) && !p.1 { out.push(utf8(a.bytes[p.0.from + 4..p.0.name_end])?) }
+        } else if g is .Some(q) && !q.1 { out.push(utf8(b.bytes[q.0.from + 4..q.0.name_end])?) }
+        if order != .Greater { f = .None }
+        if order != .Less { g = .None }
+    }
+    .Some(move out)
 }
 
 /// The value of a scalar field. Fields ascend by name.

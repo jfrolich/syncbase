@@ -41,6 +41,13 @@ impl Default for QueryLimits {
     }
 }
 
+/// A `limit` or `offset`: one past `usize` (32 bits in WebAssembly) asks for
+/// more rows than fit in memory, so the largest number means the same.
+fn row_count<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
+    let n = Option::<u64>::deserialize(d)?;
+    Ok(n.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 /// Declarative query request against a single model in `ReadView`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,9 +59,9 @@ pub struct QuerySpec {
     pub filter: Option<FilterExpr>,
     #[serde(default)]
     pub sort: Vec<SortField>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "row_count")]
     pub limit: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "row_count")]
     pub offset: Option<usize>,
     #[serde(default)]
     pub after: Option<QueryCursor>,
@@ -418,7 +425,7 @@ pub struct AggregateSpec {
     pub having: Option<FilterExpr>,
     #[serde(default)]
     pub order_by: Vec<SortField>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "row_count")]
     pub limit: Option<usize>,
 }
 

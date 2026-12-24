@@ -115,7 +115,12 @@ fn main() {
         Box::new(move |_| { let _ = &d; assert_eq!(SyncbaseNativeEngine::open(schema(), Some(at.clone())).unwrap().head_seq(), ROWS as u64); })
     });
 
+    bench("new document", 2000, &|| Box::new(|_| { YrsDocument::new(); }));
+    bench("encodeStateVector, empty", 2000, &|| { let d = YrsDocument::new(); Box::new(move |_| { d.encode_state_vector(); }) });
+    bench("encodeDiff, all known", 2000, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(2000)); let v = d.encode_state_vector(); Box::new(move |_| { d.encode_diff(v.clone()).unwrap(); }) });
     bench("insertText, 1 letter", 500, &|| { let d = YrsDocument::new(); Box::new(move |i| { d.insert_text("t".into(), i as u32, "x".into()); }) });
+    bench("deleteText, 1 letter", 500, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(20_000)); Box::new(move |i| { d.delete_text("t".into(), i as u32 * 2 % 9000, 1); }) });
+    bench("setText", 500, &|| { let d = YrsDocument::new(); Box::new(move |i| { d.set_text("t".into(), format!("text {i}")); }) });
     bench("getText, 10,000 letters", 200, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(2000)); Box::new(move |_| { d.get_text("t".into()); }) });
     bench("applyUpdate, 1 letter", 200, &|| {
         let (a, b) = (YrsDocument::new(), YrsDocument::new());
@@ -127,6 +132,9 @@ fn main() {
     bench("getXmlFragmentJson, 50 blocks", 100, &rich(|d, _| { d.get_xml_fragment_json("x".into()).unwrap(); }));
     bench("xmlTextInsert, 1 letter", 100, &rich(|d, i| { d.xml_text_insert("x".into(), vec![(i % 50) as u32, 0], 3, "x".into(), None).unwrap(); }));
     bench("xmlTextFormat", 50, &rich(|d, i| { d.xml_text_format("x".into(), vec![(i % 50) as u32, 0], 1, 4, if i / 50 % 2 == 0 { "{\"i\":true}" } else { "{\"i\":null}" }.into()).unwrap(); }));
+    bench("getXmlFragmentPlainText, 50 blocks", 100, &rich(|d, _| { d.get_xml_fragment_plain_text("x".into()); }));
+    bench("xmlSetElementAttr", 200, &rich(|d, i| { d.xml_set_element_attr("x".into(), vec![(i % 50) as u32], "level".into(), i.to_string()).unwrap(); }));
+    bench("xmlRelativePositionJson", 500, &rich(|d, i| { d.xml_relative_position_json("x".into(), vec![(i % 50) as u32, 0], 3, 0).unwrap(); }));
     bench("xmlInsertNodesJson, 50 blocks", 10, &|| { let nodes = nodes.clone(); Box::new(move |_| { YrsDocument::new().xml_insert_nodes_json("x".into(), vec![], 0, nodes.clone()).unwrap(); }) });
     bench("encodeStateAsUpdate, 50 blocks", 100, &rich(|d, _| { d.encode_state_as_update(); }));
 

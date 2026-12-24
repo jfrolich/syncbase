@@ -44,12 +44,17 @@ export interface SchemaMigration {
   upOp?(op: MutationOp): MutationOp | null;
 }
 
-export function defineMigration(migration: SchemaMigration): SchemaMigration {
+/** A migration that does not raise the version would be followed forever. */
+function checkProgress(migration: SchemaMigration): void {
   if (migration.toVersion <= migration.fromVersion) {
     throw new Error(
       `SchemaMigration toVersion (${migration.toVersion}) must be > fromVersion (${migration.fromVersion})`,
     );
   }
+}
+
+export function defineMigration(migration: SchemaMigration): SchemaMigration {
+  checkProgress(migration);
   if (!migration.declarative && !migration.up) {
     throw new Error(`SchemaMigration ${migration.fromVersion} -> ${migration.toVersion} needs \`up\` or \`declarative\``);
   }
@@ -124,6 +129,7 @@ export class MigrationRegistry {
   }
 
   register(migration: SchemaMigration): void {
+    checkProgress(migration);
     this._migrations.push(migration);
     this._migrations.sort((a, b) => a.fromVersion - b.fromVersion || a.toVersion - b.toVersion);
   }

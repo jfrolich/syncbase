@@ -58,6 +58,7 @@ pub fn SyncbaseEngine.run_job(mut e: SyncbaseEngine, move request: JobRequest) -
 }
 pub fn SyncbaseEngine.finish_jobs(mut e: SyncbaseEngine)
     needs { ObjectStore, WalStore, BlockHost, CrdtHost, CommandHost } fails { Error, StoreError, ObjectError } {
+    e.finish_replay()?
     if e.job_kind().is_some() { let _ = complete_job(mut e)? }
     if e.frozen.is_some() { let _ = e.run_job(.Flush)? }
 }
@@ -70,6 +71,7 @@ priv fn run_due_jobs(mut e: SyncbaseEngine)
 
 pub fn SyncbaseEngine.flush_l0(mut e: SyncbaseEngine) -> Option<SegmentMeta>
     needs { ObjectStore, WalStore, BlockHost, CrdtHost, CommandHost } fails { Error, StoreError, ObjectError } {
+    e.finish_replay()?
     if e.job_kind().is_some() { let _ = complete_job(mut e)? }
     let last: Option<SegmentMeta> = .None
     while e.frozen.is_some() || !e.memtable.is_empty() {

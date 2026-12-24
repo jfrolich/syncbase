@@ -303,7 +303,7 @@ priv fn begin(
     for i in ordered_segments(manifest) {
         let s = manifest.segments[i]
         if s.min_key is .Some(lo) && s.max_key is .Some(hi) && (lo.model > name || name > hi.model) { continue }
-        io.segments.push(ExecSegment { id: s.id.clone(), min_key: s.min_key.clone(), max_key: s.max_key.clone(), byte_size: s.byte_size, loc: s.footer, name: io.cache.name(s.id), footer_name: io.cache.footer_name(s.id) })
+        io.segments.push(ExecSegment { id: s.id.clone(), min_key: s.min_key.clone(), max_key: s.max_key.clone(), byte_size: s.byte_size, loc: s.footer })
     }
     let lowered = if scan is .Some(s) { lower_scan(s) } else { lower(m, spec.filter) }
     let e = IndexExecution {

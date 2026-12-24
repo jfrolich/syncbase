@@ -791,7 +791,7 @@ export class HostSync {
 
   private _replicaRestored: boolean | null = null;
   /** The groups the upstream connection was last opened with. */
-  private _connectedGroups = "";
+  private _connectedGroups = "[]";
   /** The groups a restored replica was saved with. */
   private _replicaGroups: string[] | null = null;
 
@@ -967,7 +967,7 @@ export class HostSync {
     const p = this.defaultParams();
     const pSeqs = host.partitionSeqs;
     const groups = this.groups(host);
-    this._connectedGroups = groups.join(",");
+    this._connectedGroups = JSON.stringify(groups);
     await transport.connect({
       clientId: p.clientId,
       userId: p.userId,
@@ -1436,7 +1436,7 @@ export class HostSync {
     // they grew since (a rebootstrap for them failed, the server being down), the connection is
     // opened again with the current ones, or the server evicts rows of the new groups from this
     // host as it commits them (`sync loop, regression seed 835431251`).
-    if (this.groups(host).join(",") !== this._connectedGroups) await this.reconnectUpstream();
+    if (JSON.stringify(this.groups(host)) !== this._connectedGroups) await this.reconnectUpstream();
     // The pending writes again, on the new connection (the server acknowledges committed ones).
     await this._deps.sendLiveWrites();
   }

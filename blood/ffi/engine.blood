@@ -109,7 +109,7 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
     let stores: Stores = if dir is .Some(root) { .Files(root) } else {
         .Memory(std.hot.box_new_shared<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new()), std.hot.box_new_shared<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new()))
     }
-    let result = try open_core(move schema, stores, note)
+    let result = try open_core(move schema, stores, named, note)
     let core = match move result {
         .Ok(e) => move e
         .Err(f) => {
@@ -119,18 +119,16 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
         }
     }
     let _ = core.crdts.register("yrs", 1)
-    for i in 0..named.len() { core.register_command(named[i].0, i.to_u32()) }
     let caches = std.mem.replace(mut core.caches, syncbase.core.ReadCaches.new(0))
     NativeEngine { core, stores, commands: named, handler, note, caches }
 }
 
-priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, note: u64) -> syncbase.core.SyncbaseEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
-    let none: Vec<(str, AppCommand)> = []
-    provide { AppCommands(none, note) } {
+priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, commands: Vec<(str, AppCommand)>, note: u64) -> syncbase.core.SyncbaseEngine needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+    provide { AppCommands(commands, note) } {
         match stores {
             .Memory(objects, wal) => {
                 provide { syncbase.core.ObjectStore.Memory(objects), syncbase.core.WalStore.Memory(wal) } {
-                    syncbase.core.SyncbaseEngine.open(move schema) catch { _ => fail left(note) }
+                    open_with(move schema, commands, note)?
                 }
             }
             .Files(root) => {
@@ -138,12 +136,24 @@ priv fn open_core(move schema: syncbase.core.SchemaDescriptor, stores: Stores, n
                     let objects = syncbase.native_store.open(Stores.dir(root, "objects")) catch { _ => fail left(note) }
                     let wal = syncbase.native_store.open(Stores.dir(root, "wal")) catch { _ => fail left(note) }
                     provide { syncbase.native_store.FsObjectStore(objects), syncbase.native_store.FsWalStore(wal) } { provide { NotedObjects(note) } {
-                        syncbase.core.SyncbaseEngine.open(move schema) catch { _ => fail left(note) }
+                        open_with(move schema, commands, note)?
                     } }
                 }
             }
         }
     }
+}
+
+/// A log of an earlier version can hold a command: it is replayed once its handler is registered.
+priv fn open_with(move schema: syncbase.core.SchemaDescriptor, commands: Vec<(str, AppCommand)>, note: u64) -> syncbase.core.SyncbaseEngine
+    needs { syncbase.core.ObjectStore, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.BlockHost } fails { Failure } {
+    let e = syncbase.core.SyncbaseEngine.open(move schema) catch { _ => fail left(note) }
+    for i in 0..commands.len() { e.register_command(commands[i].0, i.to_u32()) }
+    e.finish_replay() catch { _ => {
+        let missing: Option<Failure> = if e.missing_command() is .Some(name) { .Some(.Engine("unknown command: $name")) } else { .None }
+        fail left(note, missing)
+    } }
+    e
 }
 
 /// Why a call failed, from the note.
@@ -185,7 +195,11 @@ priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x:
     match move request {
         .Plain => change_engine(mut e, note, op, x)?
         .Op(m) => apply_op(mut e, note, op, x, m)?
-        .Batch(b) => affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e)) })
+        .Batch(b) => {
+            // The write that failed says why itself; the ones after it say this.
+            if e.must_reopen() { fail .Engine("storage error: an earlier write failed, but the log kept it: open the store again") }
+            affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e)) })
+        }
         .Rows(rows) => affected_json(e.hydrate_rows(move rows, maybe_u64(x.b)) catch { _ => fail left(note, rows_refusal(x.a, e)) })
         .Keys(keys) => affected_json(e.evict_rows(move keys) catch { _ => fail left(note) })
     }

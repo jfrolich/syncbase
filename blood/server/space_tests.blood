@@ -194,6 +194,35 @@ test "after a sync that failed a workspace answers nothing" {
         assert !good && again && frames.len() == 1 && frames[0].contains("storage error") && status == 500
     } }
 }
+test "a commit that waits for its sync fails if the writer's sync of that file did" {
+    let opts = Options { auth: .Dev }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let found: u64 = 0
+    for at in 1..60 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        let space = std.sync.Shared.new(Space.open("/d","w",opts)?)
+        let post = Post {}
+        space.with { s => s.log.with { mut w => w.rotate = 1 } }
+        let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "1" }, action: .Put([]) }
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        let (applied,file,_) = space.with { s => write_one(s,[Commit { user: user.clone(), mutations: [Mutation { client_event_id: "1", coalesced: [], op: .Ok(op.clone()) }] }],opts) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+        let next = space.with { s => put(s,"2",opts) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        // The writer still has the first file: it could not sync it.
+        let lost = !next && space.with({ s => s.log.with { mut w => w.current.is_some() && w.files.len() == 1 } })
+        let replies = Vec.new_linear<Reply>()
+        replies.push(.Peer(1,Ask { id: .Some(.Int(1)), binary: false }))
+        let good = if file is .Some(f) { space.with { s => s.barrier(f) } } else { false }
+        let group = Group { space: space.share(), replies, applied, file }
+        group.finish(post,opts,good)
+        let refused = false
+        for _ in 0..post.notes.len() { match post.notes.try_recv() { .Ok(.Committed(_,data)) => { if std.text.from_utf8_lossy(data).contains("storage error") { refused = true } }, _ => {} } }
+        let_go(move space)
+        provide { std.sys.Net.Live } { post.close() }
+        if lost { found += 1; assert good && refused }
+    } } }
+    assert found > 0
+}
 priv fn text_of(o: Option<Out>) -> str { if o is .Some(x) { std.text.from_utf8_lossy(x.bytes.view_of()) } else { "none" } }
 test "a read that must not wait finds rows in memory, and leaves those on the disk to others" {
     let opts = Options { auth: .Dev, wal_fsync: false }
@@ -235,4 +264,43 @@ test "a read that must not wait finds rows in memory, and leaves those on the di
         s.failed.store(true,.Release)
         assert s.nothing_after(1,false).is_none() && s.read_now("query",all,[],1,false).is_none()
     } }
+}
+
+priv fn repeat(s: Space, id: str, opts: Options) -> Vec<str> needs { std.sys.Fs } {
+    let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: id.clone() }, action: .Put([]) }
+    let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+    let done = write_one(s,[Commit { user, mutations: [Mutation { client_event_id: id.clone(), coalesced: [], op: .Ok(op) }] }],opts).0
+    if done is .Some(a) { a.answers[0].acked.clone() } else { ["failed"] }
+}
+test "a commit repeated after a flush and a restart is acknowledged, whichever write of the flush fails" {
+    let opts = Options { auth: .Dev, wal_fsync: false }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (failed,emptied): (u64,u64) = (0,0)
+    for at in 0..40 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        for round in 0..2 {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            let ids: Vec<str> = if round == 0 { ["a","b"] } else { ["c","d"] }
+            for id in ids { assert repeat(s,id,opts).is_empty() }
+            // Counted from the first write of the disk: some of these come after the flush.
+            if round == 1 && at > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at*2, space: 0 }) }
+            let force = true
+            let more: Option<bool> = .Some(true)
+            while more ?? false { more = s.step(opts,mut force) }
+            if more.is_none() { failed += 1 }
+            if s.log.with({ mut w => w.first_seq().is_none() }) { emptied += 1 }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        }
+        // What the log had when it was opened goes the same way.
+        for last in [false,true] {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            for id in ["a","b","c","d"] { assert repeat(s,id,opts) == [id.clone()] }
+            assert repeat(s,"new $last",opts).is_empty()
+            let force = true
+            while s.step(opts,mut force) ?? false {}
+            assert s.log.with({ mut w => w.first_seq().is_none() })
+        }
+    } } }
+    assert failed > 5 && emptied > 40
 }

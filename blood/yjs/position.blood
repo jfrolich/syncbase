@@ -1,177 +1,179 @@
 namespace syncbase.yjs
 
-priv fn visible(b: Block) -> u64 {
-    if b.kind <= 1 || b.kind == 6 || b.kind == 11 { 0 } else { b.size }
-}
-
-priv fn xml_kind(b: Block) -> u8 {
-    if b.kind == 7 && b.data.len() > 0 { b.data[0] } else { 0 }
-}
-
-priv fn target(d: YrsDocument, field: str, path: [u32]) -> u64 fails { Error } {
-    let i: u64 = 0
-    let child = d.first(field, Id {})
+/// The item of a node, or 0 for the fragment itself.
+priv fn target(mut d: Doc, field: str, path: [u32]) -> u32 fails { Error } {
+    let i: u32 = 0
+    let kind: u8 = 3
     for index in path {
-        if i != 0 && xml_kind(d.items[i].block) != 3 { fail .Invalid }
-        let n = index.to_u64()
-        while child != 0 {
-            let len = visible(d.items[child].block)
-            if n < len { break }
-            n -= len
-            child = d.items[child].next
-        }
-        if child == 0 { fail .Invalid }
-        let kind = xml_kind(d.items[child].block)
+        if kind != 3 { fail .Invalid }
+        i = unit_at(mut d, children(d, field, i), index.to_u64() + 1).item
+        if i == 0 { fail .Invalid }
+        kind = d.xml_kind(i)
         if kind != 3 && kind != 4 && kind != 6 { fail .Invalid }
-        i = child
-        child = d.first("", d.items[i].block.id)
     }
     i
 }
 
-priv fn children(d: YrsDocument, field: str, node: u64) -> u64 {
-    if node == 0 { d.first(field, Id {}) } else { d.first("", d.items[node].block.id) }
+/// The item with unit `n` of a sequence, counted from one, and which of its units that is.
+@inline(always)
+priv fn unit_at(mut d: Doc, seq: u32, n: u64) -> Spot {
+    let spot = near(mut d, seq, n)
+    while spot.item != 0 {
+        let size = d.shown(spot.item)
+        if spot.rest <= size { break }
+        spot = Spot { item: d.after(spot.item), rest: spot.rest - size }
+    }
+    spot
 }
 
-priv fn length(d: YrsDocument, first: u64) -> u64 {
-    if first == 0 { 0 } else { d.branches[d.items[first].seq].units }
+/// The sequence of what is in a node.
+priv fn children(d: Doc, field: str, node: u32) -> u32 {
+    if node == 0 { d.find(0, field, false, "") } else { d.inside(node) }
 }
 
-pub fn YrsDocument.xml_relative_position_json(d: YrsDocument, field: str, path: [u32], index: u32, assoc: i8) -> Option<str> fails { Error } {
-    let node = target(d, field, path)?
-    let i = children(d, field, node)
-    let total = length(d, i)
+/// The marks in force at a place.
+priv fn attrs_before(d: Doc, c: Cursor) -> Vec<Attr> fails { Error } {
+    let set: Vec<u32> = []
+    d.marks_before(c.left, mut set)
+    let attrs: Vec<Attr> = []
+    // From the place back, the first one with a key counts.
+    for i in set {
+        let r = Reader { data: d.content(d.item(i)), trusts: true }
+        let key = r.string()?
+        if !attrs.any({ a => std.bytes.eq(a.key, key) }) { attrs.push(mark_of(d.content(d.item(i)))?) }
+    }
+    attrs.retain { a => a.value != "null" }
+    attrs.reverse()
+    attrs
+}
+
+priv fn write_id(mut w: std.bytes.Bytes, id: Id) {
+    w.push_str("{\"client\":")
+    w.push_u64(id.client())
+    w.push_str(",\"clock\":")
+    w.push_u64(id.clock())
+    w.push_byte('}')
+}
+
+pub fn Doc.xml_relative_position_json(mut d: Doc, field: str, path: [u32], index: u32, assoc: i8) -> Option<str> fails { Error } {
+    let node = target(mut d, field, path)?
+    let seq = children(d, field, node)
+    let total = d.units_of(seq)
     let n = std.num.min(index.to_u64(), total)
     // The binding retries Before when yrs can't anchor After at the end.
     let before = assoc < 0 || n == total
+    let w = std.bytes.Bytes.with_capacity(80)
     if before && n == 0 {
-        if node == 0 { return .Some("{\"tname\":${std.json.encode(field)},\"assoc\":-1}") }
-        return .Some("{\"type\":${std.json.encode(d.items[node].block.id)},\"assoc\":-1}")
+        if node == 0 { w.push_str("{\"tname\":"); std.json.push_str(mut w, field) }
+        else { w.push_str("{\"type\":"); write_id(mut w, d.item(node).id) }
+    } else {
+        if !before { n += 1 }
+        let spot = unit_at(mut d, seq, n)
+        let i = spot.item
+        if i == 0 { return .None }
+        w.push_str("{\"item\":")
+        write_id(mut w, Id { raw: d.item(i).id.raw + spot.rest - 1 })
     }
-    if before { n -= 1 }
-    while i != 0 {
-        let b = d.items[i].block
-        if n < visible(b) {
-            let id = Id { client: b.id.client, clock: b.id.clock + n }
-            let suffix = if before { ",\"assoc\":-1}" } else { ",\"assoc\":0}" }
-            return .Some("{\"item\":${std.json.encode(id)}${suffix}")
-        }
-        n -= visible(b)
-        i = d.items[i].next
+    w.push_str(if before { ",\"assoc\":-1}" } else { ",\"assoc\":0}" })
+    .Some(w.into_str() catch { std.Malformed { .. } => fail .Invalid })
+}
+
+priv fn read_id(value: std.json.Cursor) -> Id fails { Error, std.json.Bad } {
+    let client = value.field("client")?.as_u64()?
+    let clock = value.field("clock")?.as_u64()?
+    if clock > 4_294_967_295 { fail Error.Invalid }
+    // No document has an item of such a client.
+    if client > 4_294_967_295 { return Id {} }
+    Id.of(client, clock)
+}
+
+/// A relative position as Yjs writes it, of which one of the first three is there.
+priv struct Position { item: Option<Id> = .None, node: Option<Id> = .None, name: Option<str> = .None, before: bool = false }
+
+priv fn read_position(json: str) -> Position fails { Error, std.json.Bad } {
+    let pos = std.json.Cursor.new(json)
+    let end = pos
+    end.skip_value()?
+    if !end.at_end() || !(pos.kind()? is .Object) { fail Error.Invalid }
+    let p = Position {}
+    if pos.get_field("assoc")? is .Some(a) {
+        let n = a.as_i64()?
+        if n < -128 || n > 127 { fail Error.Invalid }
+        p.before = n < 0
     }
-    .None
+    if pos.opt_field("item")? is .Some(item) { p.item = .Some(read_id(item)?) }
+    else if pos.opt_field("type")? is .Some(node) { p.node = .Some(read_id(node)?) }
+    else { p.name = pos.opt_str("tname")? }
+    p
 }
 
-priv fn parse_json(json: str) -> std.json.Doc fails { Error } {
-    std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .Invalid }
+/// `read_position` for one with an item, written without spaces in this order of keys, as here and in Yjs.
+priv fn read_common(json: [u8]) -> Option<Position> {
+    let at: u64 = 0
+    if !skip(json, mut at, "{\"item\":{\"client\":") { return .None }
+    let client = digits(json, mut at)
+    if !skip(json, mut at, ",\"clock\":") { return .None }
+    let clock = digits(json, mut at)
+    if !skip(json, mut at, "},\"assoc\":") || client > 4_294_967_295 || clock > 4_294_967_295 { return .None }
+    let before = skip(json, mut at, "-1}")
+    if !before && !skip(json, mut at, "0}") || at != json.len() { return .None }
+    .Some(Position { item: .Some(Id.of(client, clock)), before })
 }
 
-// JSON as serde writes it from the values of yrs: whole numbers without a
-// fraction, sorted keys, and the last one of equal keys. So equal values are
-// equal text. With `exact`, integers beyond the range of a double stay as they are.
-priv fn canonical(json: str, exact: bool) -> str fails { Error } {
-    if json == "{}" || json == "true" || json == "null" { return json.clone() }
-    let parsed = parse_json(json)?
-    let out = ""
-    write_canonical(parsed.root(), exact, mut out)?
-    out
+priv fn skip(json: [u8], mut at: u64, what: [u8]) -> bool {
+    if json.len() - at < what.len() || !std.bytes.eq(json[at..at + what.len()], what) { return false }
+    at += what.len()
+    true
 }
 
-// The parser limits the depth.
-priv fn write_canonical(v: std.json.DocNode, exact: bool, mut out: str) fails { Error } {
-    if v.is_object() {
-        let fields = std.BTreeMap.new<str, str>()
-        let it = v.fields()
-        while it.next(v) is .Some(f) {
-            let value = ""
-            write_canonical(f.value, exact, mut value)?
-            fields.insert(f.key_str(), move value)
-        }
-        out.push("{")
-        let first = true
-        fields.for_each { key, value =>
-            if !first { out.push(",") }
-            first = false
-            out.push(std.json.encode(key))
-            out.push(":")
-            out.push(value)
-        }
-        out.push("}")
-    } else if v.is_array() {
-        out.push("[")
-        let it = v.elems()
-        let first = true
-        while it.next(v) is .Some(el) {
-            if !first { out.push(",") }
-            first = false
-            write_canonical(el, exact, mut out)?
-        }
-        out.push("]")
-    } else if v.as_str() is .Some(s) { out.push(std.json.encode(s)) }
-    else if exact && v.as_i64() is .Some(n) { out.push(std.json.encode(n)) }
-    else if v.as_f64() is .Some(f) {
-        if !f.is_finite() { fail .Invalid }
-        out.push(number_json(f))
-    } else { out.push(text(v.raw_bytes())?) }
+/// A number as JSON has it, or a large one if there is none.
+priv fn digits(json: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    let start = at
+    while at < json.len() && json[at] >= '0' && json[at] <= '9' && at - start < 11 { n = 10 * n + (json[at] - '0').to_u64(); at += 1 }
+    if at == start || (json[start] == '0' && at != start + 1) { std.u64.MAX } else { n }
 }
 
-priv fn parse_id(value: std.json.DocNode) -> Id fails { Error } {
-    let .Some(c) = value.get("client") else { fail .Invalid }
-    let .Some(k) = value.get("clock") else { fail .Invalid }
-    let .Some(client) = c.as_u64() else { fail .Invalid }
-    let .Some(clock) = k.as_u64() else { fail .Invalid }
-    if clock > 4_294_967_295 { fail .Invalid }
-    Id { client, clock }
-}
-
-pub fn YrsDocument.xml_resolve_relative_position_json(d: YrsDocument, field: str, json: str) -> Option<str> fails { Error } {
-    let parsed = parse_json(json)?
-    let pos = parsed.root()
-    if !pos.is_object() { fail .Invalid }
-    let before = false
-    if pos.get("assoc") is .Some(a) {
-        let .Some(n) = a.as_i64() else { fail .Invalid }
-        if n < -128 || n > 127 { fail .Invalid }
-        before = n < 0
-    }
+pub fn Doc.xml_resolve_relative_position_json(mut d: Doc, field: str, json: str) -> Option<str> fails { Error } {
+    let pos = read_common(json) ?? read_position(json) catch { std.json.Bad { .. } => fail .Invalid, _ => ? }
+    let before = pos.before
     let index: u64 = 0
-    let node: u64 = 0
-    if pos.get("item") is .Some(item) && !item.is_null() {
-        let id = parse_id(item)?
+    let node: u32 = 0
+    if pos.item is .Some(id) {
         let i = d.lookup(id)
-        if i == 0 || d.items[i].seq == 0 { return .None }
-        let s = d.branches[d.items[i].seq]
-        if s.parent.present() { node = d.lookup(s.parent); if node == 0 { return .None } }
-        else if s.name != field { return .None }
-        if visible(d.items[i].block) > 0 {
-            index = id.clock - d.items[i].block.id.clock
+        if i == 0 || d.item(i).seq == 0 { return .None }
+        let s = d.item(i).seq
+        node = d.owner_of(s)
+        if node == 0 && d.name_of(s) != field { return .None }
+        if visible(d.item(i)) > 0 {
+            index = id.raw - d.item(i).id.raw
             if before { index += 1 }
         }
-        i = d.items[i].prev
-        while i != 0 { index += visible(d.items[i].block); i = d.items[i].prev }
-    } else if pos.get("type") is .Some(ty) && !ty.is_null() {
-        node = d.lookup(parse_id(ty)?)
+        index += units_before(mut d, i)
+    } else if pos.node is .Some(id) {
+        node = d.lookup(id)
         if node == 0 { return .None }
     } else {
-        let .Some(t) = pos.get("tname") else { return .None }
-        let .Some(name) = t.as_str() else { fail .Invalid }
+        let .Some(name) = pos.name else { return .None }
         if name != field { return .None }
-        if !before { index = length(d, d.first(field, Id {})) }
+        if !before { index = d.units_of(d.find(0, field, false, "")) }
     }
-    let is_text = node != 0 && xml_kind(d.items[node].block) == 6
+    let is_text = node != 0 && d.xml_kind(node) == 6
     let path: Vec<u64> = []
     while node != 0 {
-        if path.len() >= d.items.len() || xml_kind(d.items[node].block) == 0 { return .None }
-        let s = d.branches[d.items[node].seq]
-        if s.keyed { return .None }
-        let i = d.items[node].prev
-        let n: u64 = 0
-        while i != 0 { n += visible(d.items[i].block); i = d.items[i].prev }
-        path.push(n)
-        if !s.parent.present() { if s.name != field { return .None }; break }
-        node = d.lookup(s.parent)
-        if node == 0 { return .None }
+        if d.xml_kind(node) == 0 { return .None }
+        let s = d.item(node).seq
+        if s == 0 || d.keyed(s) { return .None }
+        path.push(units_before(mut d, node))
+        node = d.owner_of(s)
+        if node == 0 && d.name_of(s) != field { return .None }
     }
+    let w = std.bytes.Bytes.with_capacity(64)
+    w.push_str("{\"path\":[")
     path.reverse()
-    .Some("{\"path\":${std.json.encode(path)},\"index\":${index},\"isText\":${is_text}}")
+    for n in 0..path.len() { if n != 0 { w.push_byte(',') }; w.push_u64(path[n]) }
+    w.push_str("],\"index\":")
+    w.push_u64(index)
+    w.push_str(if is_text { ",\"isText\":true}" } else { ",\"isText\":false}" })
+    .Some(w.into_str() catch { std.Malformed { .. } => fail .Invalid })
 }

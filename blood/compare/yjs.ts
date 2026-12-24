@@ -46,6 +46,7 @@ class Wasm {
 
 const blood = new Wasm(arg("blood", "/tmp/yjs-blood.wasm"));
 const rust = new Wasm(arg("rust", "/tmp/yjs-rust/wasm32-unknown-unknown/release/yjs_rust.wasm"));
+const engines = [["Blood", blood], ["Rust", rust]] as const;
 function frame(log: Uint8Array[]) {
   const data = new Uint8Array(log.reduce((n, b) => n + b.length + 4, 0));
   let p = 0;
@@ -107,12 +108,12 @@ class Replica {
     this.js.clientID = id;
   }
   close() { blood.close(this.b); rust.close(this.r); this.js.destroy(); }
-  check(yrs = true) {
+  check() {
     const value = this.js.getText("body").toString();
-    if (yrs) same("Rust text", dec.decode(rust.call(this.r, Op.Text)), value);
+    same("Rust text", dec.decode(rust.call(this.r, Op.Text)), value);
     same("Blood text", dec.decode(blood.call(this.b, Op.Text)), value);
     const sv = vector(Y.encodeStateVector(this.js));
-    if (yrs) same("Rust vector", vector(rust.call(this.r, Op.Vector)), sv);
+    same("Rust vector", vector(rust.call(this.r, Op.Vector)), sv);
     same("Blood vector", vector(blood.call(this.b, Op.Vector)), sv);
   }
   apply(data: Uint8Array) {
@@ -145,7 +146,7 @@ class Replica {
 }
 
 const json = (x: unknown) => enc.encode(JSON.stringify(x));
-let xml = 0, positions = 0, pendingDifferences = 0, brokenSplits = 0, exactFull = 0, splitDifferences = 0;
+let xml = 0, positions = 0, exactFull = 0, splitDifferences = 0;
 function rich(random: (n: number) => number) {
   const author = new Y.Doc();
   author.clientID = 81;
@@ -261,50 +262,67 @@ function rich(random: (n: number) => number) {
   editor.close(); doc.destroy();
 }
 
-// yrs walks over the whole scalar but keeps the requested half-clock in its
-// store. Compare the local result and check Blood's update on a fresh replica;
-// replaying yrs's empty insert update would lose the inserted character.
+// A place inside an emoji is the end of it for the edits made here, so no edit cuts one.
 function surrogateEdits() {
-  for (const [op, index, len] of [[Op.Insert,2,0], [Op.XmlInsert,2,0], [Op.Format,1,1], [Op.Format,2,1],
-    [Op.Delete,1,1], [Op.Delete,2,1], [Op.XmlDelete,1,1], [Op.XmlDelete,2,1]] as const) {
-    const b = blood.open(11), r = rust.open(11), replica = rust.open(12);
-    const xml = op >= Op.XmlDelete;
+  for (const [op, index, len, text] of [[Op.Insert,2,0,"a😀xbc"], [Op.XmlInsert,2,0,"a😀xbc"], [Op.Format,1,1,"a😀bc"], [Op.Format,2,1,"a😀bc"],
+    [Op.Delete,1,1,"abc"], [Op.Delete,2,1,"a😀c"], [Op.XmlDelete,1,1,"abc"], [Op.XmlDelete,2,1,"a😀c"]] as const) {
+    const xml = op >= Op.XmlDelete, read = xml ? Op.Xml : Op.Text;
     const initial = xml ? json([{kind:"text",deltas:[{insert:"a😀bc"}]}]) : enc.encode("a😀bc");
-    const base = blood.call(b, xml ? Op.Replace : Op.Set, initial);
-    rust.call(replica, Op.Apply, base);
     const args = op === Op.Format ? json(["[0]",'{"bold":{}}']) : op === Op.XmlInsert ? json(["[0]","x"]) : op === Op.XmlDelete ? json([0]) : enc.encode("x");
-    const u = blood.call(b, op, args, index, len);
-    const rounded = rust.open(11);
-    rust.call(rounded, xml ? Op.Replace : Op.Set, initial);
-    // Check the wire clocks against a scalar-aligned yrs operation before
-    // giving that update to a peer (yrs can panic on a half-clock).
-    same("rounded update", u, rust.call(rounded, op, args, index === 2 ? 3 : index, index === 1 ? 2 : len));
-    rust.close(rounded);
-    rust.call(replica, Op.Apply, u);
-    const read = xml ? Op.Xml : Op.Text;
-    same("surrogate replay", blood.call(b, read), rust.call(replica, read));
-    if (op === Op.Delete || op === Op.XmlDelete) {
-      // yrs 0.21.3 traps on the half-surrogate delete, even on its own text.
-      const value = dec.decode(blood.call(b, read));
-      same("rounded delete", xml ? JSON.parse(value)[0].deltas[0].insert : value, index === 1 ? "abc" : "a😀c");
-    } else {
-      rust.call(r, xml ? Op.Replace : Op.Set, initial);
-      rust.call(r, op, args, index, len);
-      same("surrogate visible result", blood.call(b, read), rust.call(r, read));
-    }
-    blood.close(b); rust.close(r); rust.close(replica);
+    const [b, r] = [blood, rust].map(e => {
+      const h = e.open(11), replica = e.open(12);
+      e.call(replica, Op.Apply, e.call(h, xml ? Op.Replace : Op.Set, initial));
+      const u = e.call(h, op, args, index, len), value = dec.decode(e.call(h, read));
+      e.call(replica, Op.Apply, u);
+      same("surrogate replay", dec.decode(e.call(replica, read)), value);
+      same("whole characters", xml ? JSON.parse(value)[0].deltas.map((d: any) => d.insert).join("") : value, text);
+      e.close(h); e.close(replica);
+      return [u, value];
+    });
+    same("surrogate edit", b, r);
   }
 }
 
-function rejectUnchanged(h: bigint, data: Uint8Array) {
-  const before = [Op.Full, Op.Vector, Op.Text].map(op => blood.call(h, op));
-  blood.call(h, Op.Apply, data, 0, 0, true);
-  for (const [i, op] of [Op.Full, Op.Vector, Op.Text].entries()) same(`rollback ${Op[op]}`, blood.call(h, op), before[i]);
+/** Hundreds of edits near one place, so that long rows of deleted blocks lie between the others. */
+function longEdits(random: (n: number) => number) {
+  const peer = new Replica(1);
+  const compare = (op: Op, data: Uint8Array, index = 0, n = 0) => {
+    const b = blood.call(peer.b, op, data, index, n), r = rust.call(peer.r, op, data, index, n);
+    if (op === Op.Relative) same("long position", dec.decode(b), dec.decode(r));
+  };
+  compare(Op.Replace, json([{ kind: "text", deltas: [{ insert: "hello wide world of text" }] }]));
+  for (let k = 0; k < 600; k++) {
+    const at = random(random(3) ? 8 : 40), w = random(10);
+    if (w < 6) compare(Op.Format, json(["[0]", random(2) ? '{"bold":{}}' : '{"bold":null}']), at, 1 + random(4));
+    else if (w < 7) compare(Op.XmlInsert, json(random(2) ? ["[0]", "xy"] : ["[0]", "z", '{"bold":{}}']), at);
+    else if (w < 8) compare(Op.XmlDelete, json([0]), at, 1 + random(2));
+    else if (w < 9) compare(Op.Insert, enc.encode("ab"), at);
+    else if (random(2)) compare(Op.Delete, empty, at, 2);
+    else compare(Op.Relative, json([0]), at);
+    if (k % 50 !== 49) continue;
+    const tree = dec.decode(blood.call(peer.b, Op.Xml)), text = dec.decode(blood.call(peer.b, Op.Text));
+    same("long XML", tree, dec.decode(rust.call(peer.r, Op.Xml)));
+    same("long text", text, dec.decode(rust.call(peer.r, Op.Text)));
+    // A new document each time: JavaScript deletes marks without use, and the peer here would not know.
+    const js = new Y.Doc();
+    Y.applyUpdate(js, blood.call(peer.b, Op.Full));
+    same("long text in JS", text, js.getText("body").toString());
+    const deltas = (js.getXmlFragment("xml").get(0) as Yjs.XmlText).toDelta().map((d: any) => ({ insert: d.insert, attrs: d.attributes }));
+    same("long marks in JS", JSON.stringify(JSON.parse(tree)[0].deltas), JSON.stringify(deltas));
+    js.destroy();
+  }
+  peer.close();
+}
+
+function rejectUnchanged(e: Wasm, h: bigint, data: Uint8Array) {
+  const before = [Op.Full, Op.Vector, Op.Text].map(op => e.call(h, op));
+  e.call(h, Op.Apply, data, 0, 0, true);
+  for (const [i, op] of [Op.Full, Op.Vector, Op.Text].entries()) same(`rollback ${Op[op]}`, e.call(h, op), before[i]);
   damaged++;
 }
-function hostile() {
-  const h = blood.open(91);
-  blood.call(h, Op.Set, enc.encode("abcd"));
+function hostile(e: Wasm) {
+  const h = e.open(91);
+  e.call(h, Op.Set, enc.encode("abcd"));
   const max = [255,255,255,255,15];
   const prefix = [1,2,93,0,196,91,0,91,1,1,33]; // split and insert before the bad parent
   for (const data of [
@@ -317,30 +335,30 @@ function hostile() {
     [1,1,93,...max,4,1,0,1,33,0], // impossible next clock
     [0,1,91,1,...max,1], [1,...max,93,0], [0,1,91,...max],
     [1,1,93,0,8,1,0,1,117,...max,0], [1,1,93,0,8,1,0,1,118,...max,0],
-  ]) rejectUnchanged(h, Uint8Array.from(data));
-  blood.call(h, Op.Apply, Uint8Array.from([1,1,93,0,...prefix.slice(4),0]));
-  same("edit after rollback", dec.decode(blood.call(h, Op.Text)), "a!bcd");
+  ]) rejectUnchanged(e, h, Uint8Array.from(data));
+  e.call(h, Op.Apply, Uint8Array.from([1,1,93,0,...prefix.slice(4),0]));
+  same("edit after rollback", dec.decode(e.call(h, Op.Text)), "a!bcd");
   // Wake a preexisting dependency then reject its transaction. Neither the
   // newly integrated blocks nor removals from the wait index can survive.
   const future = Uint8Array.of(1,1,94,1,132,94,0,1,121,0);
-  blood.call(h, Op.Apply, future);
+  e.call(h, Op.Apply, future);
   const first = [1,1,94,0,132,91,3,1,120];
-  rejectUnchanged(h, Uint8Array.from([...first,1,91,1,0]));
-  blood.call(h, Op.Apply, Uint8Array.from([...first,0]));
-  same("pending after rollback", dec.decode(blood.call(h, Op.Text)), "a!bcdxy");
+  rejectUnchanged(e, h, Uint8Array.from([...first,1,91,1,0]));
+  e.call(h, Op.Apply, Uint8Array.from([...first,0]));
+  same("pending after rollback", dec.decode(e.call(h, Op.Text)), "a!bcdxy");
   // Growing versions of a block that waits: a refused one leaves the last good one.
   const grown = (text: string) => [1,1,95,0,132,96,0,text.length,...enc.encode(text)];
-  blood.call(h, Op.Apply, Uint8Array.from([...grown("p"),0]));
-  rejectUnchanged(h, Uint8Array.from([...grown("pq"),1,91]));
-  blood.call(h, Op.Apply, Uint8Array.from([...grown("pqr"),0]));
-  blood.call(h, Op.Apply, Uint8Array.of(1,1,96,0,132,94,1,1,45,0));
-  same("grown pending block", dec.decode(blood.call(h, Op.Text)), "a!bcdxy-pqr");
+  e.call(h, Op.Apply, Uint8Array.from([...grown("p"),0]));
+  rejectUnchanged(e, h, Uint8Array.from([...grown("pq"),1,91]));
+  e.call(h, Op.Apply, Uint8Array.from([...grown("pqr"),0]));
+  e.call(h, Op.Apply, Uint8Array.of(1,1,96,0,132,94,1,1,45,0));
+  same("grown pending block", dec.decode(e.call(h, Op.Text)), "a!bcdxy-pqr");
   for (const big of [[0,1,128,128,128,128,16,1,0,1], [1,1,128,128,128,128,16,0,4,1,1,97,1,33,0], [1,1,93,1,132,128,128,128,128,128,1,0,1,33,0]]) {
     const data = Uint8Array.from(big); // client ids over 32 bits
-    rejectUnchanged(h, data);
-    blood.call(h, Op.Merge, frame([data]), 0, 0, true);
+    rejectUnchanged(e, h, data);
+    e.call(h, Op.Merge, frame([data]), 0, 0, true);
   }
-  blood.close(h);
+  e.close(h);
 }
 
 function reversedChain() {
@@ -360,8 +378,7 @@ function reversedChain() {
   same("reversed chain", peer.js.getText("body").length, count);
   peer.close();
 }
-// States that need more than three polite peers. JS decides what is right; yrs only counts
-// where it has none of the defects named in `Yrs`.
+// States that need more than three polite peers. JS decides what is right.
 type Edit = [Op, string | Uint8Array, number?, number?];
 const made = (id: number, f: (d: Yjs.Doc) => void) => { const d = new Y.Doc(); d.clientID = id; f(d); return d; };
 const after = (d: Yjs.Doc, f: () => void) => { const sv = Y.encodeStateVector(d); f(); return Y.encodeStateAsUpdate(d, sv); };
@@ -392,20 +409,35 @@ function anchors(u: Uint8Array) {
   return JSON.stringify(out);
 }
 
-/** Blood beside a JS document that gets the same updates. */
+/** No peer writes such a block. yrs takes it for a new value of the attribute, and deletes the text on its left. */
+function betweenTextAndAttribute(d: Yjs.Doc, x: Yjs.Item | Yjs.GC) {
+  if (!(x instanceof Y.Item) || !x.origin || !x.rightOrigin) return false;
+  const [l, r] = [x.origin, x.rightOrigin].map(id => Y.getItem(d.store, id));
+  return l instanceof Y.Item && l.parentSub === null && r instanceof Y.Item && r.parentSub !== null;
+}
+
+/** Both engines beside a JS document that gets the same updates. */
 class Judge {
   js = made(50, () => {});
-  b = blood.open(60);
+  engines = engines.map(([name, e]) => ({ name, e, h: e.open(60) }));
   own: Uint8Array[] = [];
   constructor() { this.js.on("update", (u: Uint8Array, origin: unknown) => { if (origin !== "remote") this.own.push(u); }); }
-  apply(u: Uint8Array, yrs: Yrs | null = null) {
+  apply(u: Uint8Array) {
     Y.applyUpdate(this.js, u, "remote");
     // JS deletes marks that lost their text, and tells its peers.
-    for (const x of [u, ...this.own.splice(0)]) { blood.call(this.b, Op.Apply, x); yrs?.apply(x); }
+    for (const x of [u, ...this.own.splice(0)]) for (const { e, h } of this.engines) e.call(h, Op.Apply, x);
   }
-  edit([op, data, i, n]: Edit) { this.apply(blood.call(this.b, op, typeof data === "string" ? enc.encode(data) : data, i, n)); }
+  edit([op, data, i, n]: Edit) {
+    const [b, r] = this.engines.map(({ e, h }) => e.call(h, op, typeof data === "string" ? enc.encode(data) : data, i, n)) as [Uint8Array, Uint8Array];
+    same("edit in both", ordered(b), ordered(r));
+    this.apply(b);
+  }
+  judged() {
+    const lost = [...this.js.store.clients.values()].some(l => l.some(x => betweenTextAndAttribute(this.js, x)));
+    return this.engines.filter(({ e }) => e === blood || !lost);
+  }
   check(damaged = false) {
-    const { js, b } = this, clocks = vector(Y.encodeStateVector(js)), full = blood.call(b, Op.Full), again = blood.open(61);
+    const { js } = this, clocks = vector(Y.encodeStateVector(js));
     // A damaged block can name neighbors that contradict each other. Where the text around it goes
     // then depends on the order of delivery in JS too: ask for all of the text, not for its place.
     const own = damaged ? load(Y.encodeStateAsUpdate(js)) : js;
@@ -413,57 +445,22 @@ class Judge {
       if (damaged && letters(got) === letters(f(js))) return;
       same(label, damaged ? letters(got) : got, damaged ? letters(f(own)) : f(own));
     };
-    blood.call(again, Op.Apply, full);
-    for (const [label, h] of [["", b], ["reloaded ", again]] as const) {
-      reads(`${label}text`, dec.decode(blood.call(h, Op.Text)), d => d.getText("body").toString());
-      reads(`${label}xml`, JSON.stringify(sorted(JSON.parse(dec.decode(blood.call(h, Op.Xml))))), tree);
-      same(`${label}clocks`, vector(blood.call(h, Op.Vector)), clocks);
-    }
-    reads("full in JS", view(load(full)), view);
-    if (!damaged) same("neighbors", anchors(full), anchors(Y.encodeStateAsUpdate(js)));
-    blood.close(again);
-  }
-  close() { blood.close(this.b); this.js.destroy(); }
-}
-
-const ids = (updates: Uint8Array) => {
-  const out = new Set<string>();
-  for (const [client, ranges] of Y.decodeUpdate(updates).ds.clients) for (const r of ranges) for (let k = 0; k < r.len; k++) out.add(`${client}:${r.clock + k}`);
-  return out;
-};
-/**
- * yrs with the updates that `Judge` gets. It may lack a deletion for two reasons only:
- * `early`: the deleted text was not there yet. `collected`: the range starts at a block that yrs
- * has collected, and yrs skips all of it. It must have everything else, and delete nothing more.
- */
-class Yrs {
-  h = rust.open(62);
-  may = new Set<string>();
-  apply(u: Uint8Array) {
-    const gone = new Set<string>();
-    for (const x of Y.decodeUpdate(rust.call(this.h, Op.Full)).structs) if (x instanceof Y.GC) for (let k = 0; k < x.length; k++) gone.add(`${x.id.client}:${x.id.clock + k}`);
-    rust.call(this.h, Op.Apply, u);
-    const clocks = Y.decodeStateVector(rust.call(this.h, Op.Vector));
-    for (const [client, ranges] of Y.decodeUpdate(u).ds.clients) for (const r of ranges) {
-      if (r.clock + r.len > (clocks.get(client) ?? 0) || gone.has(`${client}:${r.clock}`)) for (let k = 0; k < r.len; k++) this.may.add(`${client}:${r.clock + k}`);
+    for (const { name, e, h } of this.judged()) {
+      const full = e.call(h, Op.Full), again = e.open(61);
+      e.call(again, Op.Apply, full);
+      for (const [label, x] of [[name, h], [`${name} reloaded`, again]] as const) {
+        reads(`${label} text`, dec.decode(e.call(x, Op.Text)), d => d.getText("body").toString());
+        reads(`${label} xml`, JSON.stringify(sorted(JSON.parse(dec.decode(e.call(x, Op.Xml))))), tree);
+        same(`${label} clocks`, vector(e.call(x, Op.Vector)), clocks);
+      }
+      reads(`full of ${name} in JS`, view(load(full)), view);
+      if (!damaged) same(`neighbors in ${name}`, anchors(full), anchors(Y.encodeStateAsUpdate(js)));
+      e.close(again);
     }
   }
-  check(js: Yjs.Doc) {
-    same("yrs clocks", vector(rust.call(this.h, Op.Vector)), vector(Y.encodeStateVector(js)));
-    const has = ids(rust.call(this.h, Op.Full)), want = ids(Y.encodeStateAsUpdate(js));
-    for (const id of has) same(`yrs deleted ${id}`, want.has(id), true);
-    const lost = [...want].filter(id => !has.has(id));
-    // Without its deletion a type keeps its content, which JS has collected.
-    const kept = lost.filter(id => { const [c, k] = id.split(":").map(Number); return !(Y.getItem(js.store, Y.createID(c!, k!)) instanceof Y.GC); });
-    for (const id of kept) same(`yrs lost the deletion of ${id} for no known reason`, this.may.has(id), true);
-    if (lost.length && !kept.length) same("yrs lost only what was collected", lost.some(id => this.may.has(id)), true);
-    if (lost.length) return yrsLost++;
-    same("yrs text", dec.decode(rust.call(this.h, Op.Text)), js.getText("body"));
-    yrsSame++;
-  }
-  close() { rust.close(this.h); }
+  close() { for (const { e, h } of this.engines) e.close(h); this.js.destroy(); }
 }
-let yrsSame = 0, yrsLost = 0, wildEdits = 0;
+let wildEdits = 0;
 
 function change(d: Yjs.Doc, r: (n: number) => number, emoji: boolean) {
   const s = () => (emoji ? ["a", "bc", "😀", "xyz", "é"] : ["a", "bc", "é", "xyz", "Q"])[r(5)]!;
@@ -519,33 +516,34 @@ function wild(r: (n: number) => number, { order = false, emoji = false, damage =
   if (order) shuffle(log, r);
   if (damage) for (const x of bad) if (r(2)) log.splice(r(log.length + 1), 0, x);
   if (!r(4)) log.splice(r(log.length + 1), 0, hollow);
-  const j = new Judge(), y = emoji || damage || edits ? null : new Yrs();
+  const j = new Judge();
   for (const u of log) {
-    j.apply(u, y);
+    j.apply(u);
     if (edits && !r(3)) {
       const n = j.js.getText("body").length;
       j.edit(r(3) ? [Op.Insert, ["x", "yz", "😀"][r(3)]!, r(n + 1)] : r(4) ? [Op.Delete, "", r(n + 1), r(4)] : [Op.Set, "new"]);
       wildEdits++;
     }
   }
-  j.check(damage); y?.check(j.js);
-  // An older JS peer catches up: Blood must give it what JS would.
+  j.check(damage);
+  // An older JS peer catches up: both must give it what JS would.
   const old = Y.encodeStateAsUpdate(peers[0]!), sv = Y.encodeStateVector(load(old));
   const place = damage ? letters : (v: string) => v;
-  same("diff", place(view(load(old, blood.call(j.b, Op.Diff, sv)))), place(view(load(old, Y.encodeStateAsUpdate(j.js, sv)))));
-  j.close(); y?.close();
+  for (const { name, e, h } of j.judged()) same(`diff of ${name}`, place(view(load(old, e.call(h, Op.Diff, sv)))), place(view(load(old, Y.encodeStateAsUpdate(j.js, sv)))));
+  j.close();
   // A JS peer that sets a mark that is set already, from inside an emoji, cuts the emoji in its
   // own copy and tells no one. With its checkpoint in the log there are two versions of the text,
   // and in JS too the order decides which one stays.
   const rough = (v: string) => place(emoji ? v.replaceAll("😀", "\ufffd\ufffd") : v);
-  const h = blood.open(63), all = rough(view(load(Y.mergeUpdates(log))));
-  for (const inputs of [log, [...log].reverse()]) {
-    same("merge", rough(view(load(blood.call(h, Op.Merge, frame(inputs))))), all);
+  const all = rough(view(load(Y.mergeUpdates(log))));
+  for (const [name, e] of engines) {
+    const h = e.open(63);
+    for (const inputs of [log, [...log].reverse()]) same(`merge of ${name}`, rough(view(load(e.call(h, Op.Merge, frame(inputs))))), all);
+    e.close(h);
   }
-  blood.close(h);
 }
 
-/** One JS document, or updates in this order: the same text, tree and clocks in Blood and JS. */
+/** One JS document, or updates in this order: the same text, tree and clocks in both and JS. */
 function agree(updates: Uint8Array[], text: string) {
   const j = new Judge();
   for (const u of updates) j.apply(u);
@@ -578,9 +576,9 @@ const states: Record<string, () => void> = {
     // Three parts of one block: deleted, kept, deleted, with cuts in two emoji.
     const b = made(1, d => d.getText("body").insert(0, "😀1😀2😀"));
     agree([Y.encodeStateAsUpdate(b), Uint8Array.of(0,1,1,2,1,2,4,3)], "\ufffd\ufffd\ufffd");
-    const h = blood.open(1);
-    for (const l of [[base, Y.encodeStateAsUpdate(a)], [Y.encodeStateAsUpdate(a), base]]) same("merge of a cut", load(blood.call(h, Op.Merge, frame(l))).getText("body"), load(...l).getText("body"));
-    blood.close(h);
+    for (const [name, e] of engines) { const h = e.open(1);
+    for (const l of [[base, Y.encodeStateAsUpdate(a)], [Y.encodeStateAsUpdate(a), base]]) same(`merge of a cut in ${name}`, load(e.call(h, Op.Merge, frame(l))).getText("body"), load(...l).getText("body"));
+    e.close(h); }
   },
   "good updates after a bad one"() {
     const log: Uint8Array[] = [], a = new Y.Doc(); a.clientID = 3; a.on("update", (u: Uint8Array) => log.push(u));
@@ -613,7 +611,7 @@ const states: Record<string, () => void> = {
     agree([hollow], "_");
     const h = blood.open(1), r = rust.open(5);
     same("merge of an empty block", load(blood.call(h, Op.Merge, frame([hollow, hollow]))).getText("body"), "_");
-    // yrs writes one when it inserts inside an emoji.
+    // One beside an emoji.
     rust.call(r, Op.Set, enc.encode("a😀b")); rust.call(r, Op.Insert, enc.encode("x"), 2);
     const full = rust.call(r, Op.Full);
     agree([full], load(full).getText("body").toString());
@@ -665,7 +663,7 @@ function attempt(name: string, f: () => void) {
   try { f(); } catch (e) { failures.push(`${name}: ${String(e).slice(0, 400)}`); }
 }
 surrogateEdits();
-attempt("damaged updates", hostile);
+for (const [name, e] of engines) attempt(`damaged updates in ${name}`, () => hostile(e));
 reversedChain();
 for (const [name, f] of Object.entries(states)) attempt(name, f);
 const seeds = Number(arg("seeds", "100"));
@@ -716,21 +714,8 @@ for (seed = 1; seed <= seeds; seed++) {
   for (let i = 0; i < peers.length; i++) {
     const peer = peers[i]!;
     const j = 2 + 2 * ((i + 1) % peers.length);
-    const prior = Y.decodeStateVector(Y.encodeStateVector(peer.js));
-    const earlyDelete = [...Y.decodeUpdate(log[j]!).ds.clients].some(([client, ranges]) =>
-      ranges.some(r => r.clock + r.len > (prior.get(client) ?? 0)));
     peer.apply(log[j]!); peer.apply(log[j]!); peer.apply(log[j - 1]!);
-    const intermediate = dec.decode(rust.call(peer.r, Op.Text));
-    const clocks = vector(Y.encodeStateVector(peer.js));
-    peer.check(!earlyDelete);
-    if (earlyDelete && Y.decodeUpdate(rust.call(peer.r, Op.Full)).structs.some(s => s.length === 0)) {
-      // yrs 0.21.3 shortens partial pending deletes from the wrong side.
-      // A split inside an emoji leaves an empty string and loses one clock.
-      brokenSplits++;
-    } else if (earlyDelete && intermediate !== peer.js.getText("body").toString()) {
-      same("pending clocks", vector(rust.call(peer.r, Op.Vector)), clocks);
-      pendingDifferences++;
-    }
+    peer.check();
     peer.apply(all[i]!);
     peer.check();
     same("convergence", peer.js.getText("body"), a.js.getText("body"));
@@ -778,7 +763,7 @@ for (seed = 1; seed <= seeds; seed++) {
   else if (mutation === 3) changed[12] = 255;
   else if (mutation === 4) changed[0] = 2;
   else changed[12] = 65 + (seed % 26);
-  if (mutation !== 5) rejectUnchanged(fresh.b, changed);
+  if (mutation !== 5) for (const [e, h] of [[blood, fresh.b], [rust, fresh.r]] as const) rejectUnchanged(e, h, changed);
   else {
     const mutated = new Replica(99);
     mutated.apply(changed); mutated.check(); mutated.close(); damaged++;
@@ -786,8 +771,9 @@ for (seed = 1; seed <= seeds; seed++) {
   fresh.close();
   for (const peer of peers) peer.close();
   if (seed % 10 === 1) rich(random);
+  if (seed % 25 === 1) longEdits(random);
 }
-console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} exactFull=${exactFull} splitDifferences=${splitDifferences} splits=${JSON.stringify(splits)} damaged=${damaged} xml=${xml} positions=${positions} yrsPendingDifferences=${pendingDifferences} yrsZeroLengthSplits=${brokenSplits} histories=${5 * Math.ceil(seeds / 5)} historiesEdits=${wildEdits} yrsSame=${yrsSame} yrsLostDeletions=${yrsLost}`);
+console.log(`passed seeds=${seeds} edits=${edits} deliveries=${deliveries} merges=${merges} exactMerges=${exact} exactFull=${exactFull} splitDifferences=${splitDifferences} splits=${JSON.stringify(splits)} damaged=${damaged} xml=${xml} positions=${positions} histories=${5 * Math.ceil(seeds / 5)} historiesEdits=${wildEdits}`);
 
 if (process.argv.includes("--bench")) {
   const big = enc.encode("x".repeat((16 << 20) + 1));

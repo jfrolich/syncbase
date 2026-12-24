@@ -7,7 +7,7 @@
 //! Prints `listening <url>` once it serves. Reads driver commands on stdin,
 //! one per line (`flush`, `settle`, `describe`), and answers each with one
 //! line `<command> <text>`, as `benchmarks/compare/src/syncbase-server.ts`
-//! does. Every flag also reads `SYNCBASE_<FLAG>` (`SYNCBASE_JWT_SECRET`,
+//! does; with `--dev-auth` also over HTTP (`/_admin/<command>`). Every flag also reads `SYNCBASE_<FLAG>` (`SYNCBASE_JWT_SECRET`,
 //! `SYNCBASE_DEV_AUTH=1`).
 //!
 //! `--wal-fsync false` (or `--no-fsync`) answers a commit once its WAL record
@@ -110,6 +110,9 @@ fn main() {
 async fn run(data_dir: PathBuf, schema: SchemaDescriptor, opts: Options, addr: SocketAddr) {
     let server = Server::new(data_dir, schema, opts);
     let (local, serving) = start(server.clone(), addr).await.expect("bind");
+    // Before it says so: who hears that it serves may stop it at once.
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
     println!("listening http://{local}");
 
     let commands = {
@@ -131,8 +134,6 @@ async fn run(data_dir: PathBuf, schema: SchemaDescriptor, opts: Options, addr: S
         })
     };
 
-    let mut term =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}

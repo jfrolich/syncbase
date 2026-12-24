@@ -82,10 +82,25 @@ pub fn logged_event(ev: CommittedEvent) -> WalRecord {
 
 // Appending to the WAL and saving the head are separate write boundaries.
 // A failed save rolls the in-memory head back but not the durable append.
-priv fn save_head(mut m: Manifest, head: u64, events: Vec<CommittedEvent>, mut logged: u64) needs { WalStore } fails { ObjectError } {
-    let (old, appended) = (m.head_seq, false)
-    m.head_seq = head
-    let saved = if events.is_empty() { try WalStore.save_manifest(m) } else { try WalStore.append_and_save(events, m, mut appended) }
-    if appended { logged += events.len() }
-    if saved is .Err(e) { m.head_seq = old; fail e }
+priv fn save_head(mut e: SyncbaseEngine, head: u64, events: Vec<CommittedEvent>) needs { WalStore } fails { ObjectError } {
+    let (old, appended) = (e.manifest.head_seq, false)
+    e.manifest.head_seq = head
+    let saved = if events.is_empty() { try WalStore.save_manifest(e.manifest) } else { try WalStore.append_and_save(events, e.manifest, mut appended) }
+    if appended { e.replay_logged += events.len() }
+    // The log can hold events of an append that failed too, if it could not take them back.
+    if saved is .Err(err) { e.manifest.head_seq = old; note_log_ahead(mut e); fail err }
 }
+
+// After a write failed: whether the WAL kept an event of it, or cannot tell.
+priv fn note_log_ahead(mut e: SyncbaseEngine) needs { WalStore } {
+    if e.unlogged { return }
+    let found: Option<Vec<CommittedEvent>> = try WalStore.read_events(e.manifest.head_seq)
+    e.log_ahead = if found is .Some(events) { !events.is_empty() } else { true }
+}
+
+/// An earlier write failed but its events are in the log. Server batches and commits fail until
+/// the store is opened again, which replays them: another event with their sequence number would
+/// be replayed as well. Taking them out again could fail like the write did, and a store of
+/// immutable objects cannot.
+pub fn SyncbaseEngine.must_reopen(e: SyncbaseEngine) -> bool { e.log_ahead }
+priv fn check_log(e: SyncbaseEngine) fails { ObjectError } { if e.log_ahead { fail .Storage } }

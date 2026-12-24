@@ -9,6 +9,8 @@ priv struct Server {
     /// what it reads, so a footer has to stay where it is while its cache lets go of it.
     footers: syncbase.core.FooterCache = syncbase.core.FooterCache {}
     known: Slab<KnownFooters> = Slab {}
+    /// The JSON of the last query's schema and what it says, or nothing: a host has one schema.
+    schema: Vec<(Vec<u8>, syncbase.core.SchemaDescriptor)> = []
     caches: Slab<SharedCaches> = Slab {}
     manifests: Slab<syncbase.core.Manifest> = Slab {}
     tails: Slab<Tail> = Slab {}
@@ -656,9 +658,14 @@ priv fn tail_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) nee
     s.tails.put(id, move t)
 }
 
-priv fn new_execution(mut r: syncbase.core.Input) -> Execution fails { Refused, syncbase.core.Error } {
+priv fn new_execution(mut s: Server, mut r: syncbase.core.Input) -> Execution fails { Refused, syncbase.core.Error } {
     let name = arg_text(mut r)?
-    let schema = schema_arg(arg(mut r)?, "schema")?
+    let text = arg(mut r)?
+    if s.schema.is_empty() || s.schema[0].0 != text {
+        let read = schema_arg(text, "schema")?
+        s.schema = [(text.to_vec(), read)]
+    }
+    let schema: view syncbase.core.SchemaDescriptor = s.schema[0].1
     let spec = spec_arg(arg(mut r)?, "spec")?
     let filter = filter_arg(arg_opt(mut r)?, "syncFilter")?
     let limits = limits_arg(arg_opt(mut r)?)?
@@ -846,7 +853,7 @@ priv fn refused_step(mut s: Server, id: u32, move x: Execution, e: syncbase.core
 
 priv fn execution_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
     if op == 270 {
-        put_count(s.executions.add(new_execution(mut r)?).to_u64())
+        put_count(s.executions.add(new_execution(mut s, mut r)?).to_u64())
         return
     }
     let x = s.executions.take(id)?

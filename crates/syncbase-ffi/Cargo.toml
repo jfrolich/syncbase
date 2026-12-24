@@ -17,7 +17,7 @@ path = "src/bin/uniffi-bindgen.rs"
 [dependencies]
 syncbase-core = { path = "../syncbase-core", features = ["yrs"] }
 uniffi = { version = "0.28", features = ["cli"] }
-yrs = "0.21"
+yrs = { version = "0.28.2", features = ["small-client"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

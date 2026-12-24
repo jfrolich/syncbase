@@ -33,7 +33,7 @@ priv fn Known.add_id(mut s: Known, id: str) {
     if s.ids.contains(id) { return }
     s.ids.insert(id.clone(),true)
     s.order.push_back(id.clone())
-    if s.order.len() > 1048576 && s.order.pop_front() is .Some(old) { let _ = s.ids.remove(old) }
+    if s.order.len() > MOST_IDS && s.order.pop_front() is .Some(old) { let _ = s.ids.remove(old) }
 }
 
 /// One workspace, shared by every thread. Each part has a lock of its own. Who needs several
@@ -89,6 +89,9 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     let head = engine.head_seq()
     let recent = Recent { head, covered: if events.is_empty() { head } else { events[0].event.seq-1 } }
     let known = Known {}
+    // Unless the store was put back to a state before that commit.
+    for (seq,id) in log.with({ mut w => std.mem.replace(mut w.old_ids,[]) }) { if seq <= head { known.add_id(id) } }
+    log.with { mut w => for h in events { w.ids.keep(h.event) } }
     for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
     Space { id: id.clone(), objects, caches: Caches.new(opts.readers,opts.cache_bytes/8*5),
         known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/8)),

@@ -57,7 +57,10 @@ pub enum FfiError {
 
 impl From<syncbase_core::Error> for FfiError {
     fn from(e: syncbase_core::Error) -> Self {
-        FfiError::Engine { msg: e.to_string() }
+        match e {
+            syncbase_core::Error::Yjs(e) => FfiError::Yrs { msg: e.to_string() },
+            e => FfiError::Engine { msg: e.to_string() },
+        }
     }
 }
 
@@ -274,6 +277,7 @@ impl SyncbaseNativeEngine {
         for (name, command) in commands {
             engine.register_command(name, command);
         }
+        engine.finish_replay()?;
         Ok(Arc::new(Self {
             inner: Mutex::new(engine),
         }))
@@ -579,7 +583,7 @@ pub fn merge_builtin_crdt(codec_name: String, updates: Vec<Vec<u8>>) -> FfiResul
 /// Merge `yrs` / Yjs v1 updates into one update.
 #[uniffi::export]
 pub fn merge_yrs_updates(updates: Vec<Vec<u8>>) -> FfiResult<Vec<u8>> {
-    yrs::merge_updates_v1(&updates).map_err(|e| FfiError::Yrs { msg: e.to_string() })
+    syncbase_core::yjs::merge_updates(&updates).map_err(|e| FfiError::Yrs { msg: e.to_string() })
 }
 
 /// Encode a JSON value as an `SBW1` binary frame (object key order kept;

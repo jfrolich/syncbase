@@ -75,7 +75,9 @@ priv fn filter_fields(e: FilterExpr, mut out: Vec<str>) -> bool {
 priv fn fields_read(req: SubscribeRequest, scored: bool) -> Option<Vec<str>> {
     let q = req.spec
     let paged = q.limit.is_some() || q.after.is_some()
-    if scored || req.mode == .Get || req.mode == .Aggregate || (req.mode != .Count && !paged) { return .None }
+    // Its rows are named; the tab gets their new versions without a rerun.
+    if req.mode == .Get { return .Some(if q.distinct_by is .Some(f) { [f.clone()] } else { [] }) }
+    if scored || req.mode == .Aggregate || (req.mode != .Count && !paged) { return .None }
     let out: Vec<str> = []
     if q.filter is .Some(f) && !filter_fields(f,mut out) { return .None }
     for s in q.sort { out.push(s.field.clone()) }

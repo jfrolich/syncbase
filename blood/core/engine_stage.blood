@@ -41,9 +41,10 @@ priv fn stage_primitive(mut staged: StagedRows, ev: CommittedEvent, schema: Sche
     if tied is .Some(base) { row.merge_from(base)? }
     staged.rows.insert(ev.op.key.clone(),move row)
 }
+/// Returns the primitive ops the event came down to, or none if it is one itself.
 priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, commands: CommandRegistry, replica: bool,
-    lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CommandHost, CrdtHost } fails { Error } {
-    if ev.op.action is .Put(_) | .Patch(_) | .Delete { return stage_primitive(mut staged,ev,schema,replica,lookup)? }
+    lookup: |RowKey| -> Result<ResolvedRow,Error>) -> Vec<MutationOp> needs { CommandHost, CrdtHost } fails { Error } {
+    if ev.op.action is .Put(_) | .Patch(_) | .Delete { stage_primitive(mut staged,ev,schema,replica,lookup)?; return [] }
     let expanded = commands.expand_with(ev.op,ev.seq,{ key =>
         if staged.rows.get_cloned(key) is .Some(row) { .Ok(.Some(move row)) }
         else { match move lookup(key) { .Ok(x) => .Ok(move x.row), .Err(e) => .Err(e) } }
@@ -75,13 +76,14 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDe
         staged.rows.insert(move pair.0,move pair.1)
     }
     while local.bases.pop_first() is .Some(pair) { staged.bases.insert(move pair.0,move pair.1) }
+    expanded
 }
 
 pub struct StagedBatch {
     changes: StagedRows = StagedRows {}
     head: u64
     settled: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    // What to log, if that is not all events of the batch.
+    // What to log, if that is not all events of the batch as they are.
     log: Option<Vec<CommittedEvent>> = .None
 }
 
@@ -90,6 +92,7 @@ pub struct StagedBatch {
 pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schema: SchemaDescriptor, commands: CommandRegistry,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost, CrdtHost } fails { Error } {
     let out = StagedBatch { head: manifest.head_seq }
+    let bare = CommandRegistry.new()
     for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
     for i in 0..batch.events.len() {
         let event = batch.events[i]
@@ -98,10 +101,12 @@ pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schem
             if !unlogged && out.log.is_none() { out.log = .Some(batch.events.slice(0,i)) }
             continue
         }
-        stage_event(mut out.changes,event,schema,commands,manifest.replica,lookup)?
+        let expanded = stage_event(mut out.changes,event,schema,commands,manifest.replica,lookup)?
         out.head = event.seq
+        if unlogged { continue }
+        if out.log.is_none() && unknown_command(bare,event.op).is_some() { out.log = .Some(batch.events.slice(0,i)) }
         if out.log.take() is .Some(log) {
-            log.push(event.clone())
+            log.push(expanded_event(event,move expanded))
             out.log = .Some(move log)
         }
     }

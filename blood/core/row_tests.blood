@@ -83,6 +83,20 @@ test "CRDT checkpoint, duplicate deltas and equal-sequence ordering" {
     assert r.row()?.fields[0].crdt.updates.len() == 2
 }
 
+test "a field whose type changed merges alike in any order" {
+    let versions: Vec<RowState> = [
+        RowState { fields: [FieldEntry { name: "x", seq: 3, crdt: CrdtFieldState { updates: [Update { seq: 3, bytes: [3] }] } }] },
+        RowState { fields: [FieldEntry { name: "x", seq: 5, scalar: [0] }] },
+        RowState { fields: [FieldEntry { name: "x", seq: 6, crdt: CrdtFieldState { updates: [Update { seq: 6, bytes: [6] }] } }] }]
+    let orders: [[u64; 3]; 6] = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
+    for order in orders {
+        let row = RowState {}
+        for i in order { row.merge_from(versions[i])? }
+        let f = row.fields[0]
+        assert f.scalar.is_empty() && f.crdt.covered == 5 && f.crdt.updates.len() == 1 && f.crdt.updates[0].seq == 6
+    }
+}
+
 test "packed rows join like decoded ones" {
     let rows: Vec<RowState> = []
     for bits in 0..64 {
@@ -107,6 +121,23 @@ test "packed rows join like decoded ones" {
             let want = Packed.encode(both)
             let got = left.joined(Packed.encode(b))?
             assert got.bytes == want.bytes && got.visible == want.visible && got.crdts == want.crdts
+            let changed = left.changed_scalars(Packed.encode(b))?
+            assert changed.is_some() == (a.groups == b.groups)
+            if changed is .Some(names) { for name in ["a", "ab", "b", "c", "d"] { assert names.contains(name) != a.same_scalar(b, name) } }
         }
     }
+}
+
+test "the parts of a packed row are those of the decoded one" {
+    let row = RowState { updated: 9, deleted: true, deleted_at: 7, partitioned: true, partition: "p", recreated: 3, groups_seq: 4, groups: ["a", "gé"], fields: [
+        FieldEntry { name: "c", seq: 8, scalar: [], crdt: CrdtFieldState { checkpoint: [1, 2], covered: 2, updates: [Update { seq: 5, bytes: [3] }] } },
+        FieldEntry { name: "x", seq: 5, scalar: [1, 1] }
+    ] }
+    let p = Packed.encode(row)
+    let x = p.parts()?
+    assert x.updated == 9 && x.deleted && x.deleted_at == 7 && x.recreated == 3 && x.groups_seq == 4
+    assert [utf8(p.bytes[g.0..g.1])? for g in x.groups] == row.groups
+    assert [utf8(p.bytes[f.name.0..f.name.1])? for f in x.fields] == ["c", "x"]
+    assert x.fields[0].crdt && x.fields[0].seq == 8 && !x.fields[1].crdt && x.fields[1].seq == 5
+    assert p.bytes[x.fields[1].value.0..x.fields[1].value.1] == [1, 1]
 }

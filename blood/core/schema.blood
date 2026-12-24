@@ -72,6 +72,20 @@ pub fn encode_ordered_index_key(v: Value) -> Option<str> {
     }
 }
 
+/// The ordered key of a scalar field. That of a short text comes from its bytes, without a `Value` between.
+priv fn RowState.ordered_key(a: RowState, name: str) -> Option<str> fails { Error } {
+    let .Some(i) = a.scalar_slot(name) else { return .None }
+    let data = a.fields[i].scalar
+    let r = Input { data }
+    if data[0] != 4 || data.len() > 1028 { return encode_ordered_index_key(r.value()?) }
+    let _ = r.byte()?
+    let text = r.blob()?
+    let key = std.text.with_capacity(2 + text.len)
+    key.push("s:")
+    std.text.push_utf8(mut key, text) catch { std.Malformed { .. } => fail .Corrupt }
+    .Some(move key)
+}
+
 /// `index == prefix + name`, without making that.
 priv fn is_named(index: str, prefix: str, name: str) -> bool { index.len() == prefix.len() + name.len() && index.starts_with(prefix) && index.ends_with(name) }
 
@@ -87,8 +101,7 @@ priv fn compound_key(idx: IndexSchema, row: RowState, keys: Vec<(str, str)>, mad
         let i: u64 = 0
         while i < made && !is_named(keys[i].0, ORDERED_INDEX_PREFIX, name) { i += 1 }
         if i < made { push_key_part(mut out, keys[i].1); continue }
-        let .Some(v) = row.scalar_field(name)? else { return .None }
-        let .Some(key) = encode_ordered_index_key(v) else { return .None }
+        let .Some(key) = row.ordered_key(name)? else { return .None }
         push_key_part(mut out, key)
     }
     .Some(move out)
@@ -155,8 +168,7 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
         if !f.indexed { continue }
         if skips && other is .Some(o) && row.same_scalar(o, f.name) { continue }
         if only is .Some(o) { if !is_named(o, ORDERED_INDEX_PREFIX, f.name) { continue } }
-        let .Some(v) = row.scalar_field(f.name)? else { continue }
-        if encode_ordered_index_key(v) is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
+        if row.ordered_key(f.name)? is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
     }
     let made = keys.len()
     for idx in m.indexes {

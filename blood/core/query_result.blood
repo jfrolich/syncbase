@@ -227,25 +227,59 @@ impl ToJson for QueryResult {
     }
 }
 
+/// The scalars of a row as `Value.write_json` writes them, from their bytes.
+priv fn Packed.put_scalars(p: Packed, mut w: std.bytes.Bytes) fails { Error } {
+    let (r, n) = p.fields_reader()?
+    let first = true
+    for _ in 0..n {
+        let from = r.pos + 4
+        let _ = r.blob()?
+        let end = r.pos
+        let _ = r.take(8)?
+        if r.flag()? { r.pass_crdt()?; continue }
+        if !first { w.push_byte(',') }
+        first = false
+        std.json.push_str_bytes(mut w, p.bytes[from..end])
+        w.push_byte(':')
+        if p.bytes[r.pos] == 4 {
+            let _ = r.byte()?
+            w.push_str("{\"t\":\"String\",\"v\":")
+            std.json.push_str_bytes(mut w, r.blob()?)
+            w.push_byte('}')
+        } else { w.push_bytes(to_json(r.value()?)) }
+    }
+}
+
 /// The result as the Wasm engine hands it over: `u32` length and the JSON without the rows,
 /// then `u32` hits, each a byte that tells whether its row follows.
 pub fn QueryResult.to_frame(x: QueryResult) -> std.bytes.Bytes {
-    let j = std.json.Writer.new()
-    j.begin_object()
-    j.key("hits")
-    j.begin_array()
-    for h in x.hits {
-        j.begin_object()
-        h.put_head(mut j)
-        j.end_object()
+    let size: u64 = 256
+    for h in x.hits { size += 64 + (if h.row is .Some(row) { row.bytes.len() * 5 / 2 } else { 0 }) }
+    let w = std.bytes.Bytes.with_capacity(size)
+    w.push_u32_le(0)
+    w.push_str("{\"hits\":[")
+    for i in 0..x.hits.len() {
+        let h = x.hits[i]
+        w.push_str(if i == 0 { "{\"id\":" } else { ",{\"id\":" })
+        std.json.push_str(mut w, h.id)
+        if h.score is .Some(s) { w.push_str(",\"score\":"); w.push_str(float_text(s, true)) }
+        w.push_str(",\"fields\":")
+        if h.row is .Some(row) {
+            w.push_byte('{')
+            let _ = (try row.put_scalars(mut w)).is_ok()
+            w.push_byte('}')
+        } else { w.push_bytes(to_json(h.fields)) }
+        w.push_byte('}')
     }
-    j.end_array()
-    x.put_tail(mut j)
-    j.end_object()
-    let w = std.bytes.Bytes.new()
-    let head = j.finish_bytes()
-    w.push_u32_le(head.len().to_u32())
-    w.push_bytes(head)
+    w.push_str("],")
+    // Never empty: `hasNext` is always there.
+    let tail = std.json.Writer.new()
+    tail.begin_object()
+    x.put_tail(mut tail)
+    tail.end_object()
+    let rest = tail.finish_bytes()
+    w.push_bytes(rest.view_of()[1..])
+    w.put_u32_le(0, (w.len() - 4).to_u32())
     w.push_u32_le(x.hits.len().to_u32())
     for h in x.hits {
         w.push_byte(if h.row.is_some() { 1 } else { 0 })

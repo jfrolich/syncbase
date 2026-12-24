@@ -297,7 +297,8 @@ fn documents_answer_the_same_text() {
         let [a, b] = l.map(|l| with_lib(l, script));
         for (i, (x, y)) in a.lines().zip(b.lines()).enumerate() { same(&format!("document, line {i}"), x.into(), y.into()) }
     }
-    for data in [vec![], vec![0], vec![0, 0], vec![1], vec![255; 3], vec![255; 12], vec![1, 1, 1, 0, 4], vec![0, 5], vec![2, 0]] {
+    for data in [vec![], vec![0], vec![0, 0], vec![1], vec![255; 3], vec![255; 12], vec![1, 1, 1, 0, 4], vec![0, 5], vec![2, 0],
+        vec![0, 1, 128, 128, 128, 128, 16, 1, 0, 1], vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, 97, 1, 33, 0]] {
         both(&format!("apply {data:?}"), || shown(&YrsDocument::new().try_apply_update(data.clone())));
         both(&format!("from {data:?}"), || result(YrsDocument::from_update(data.clone()).map(|_| ())));
         both(&format!("diff {data:?}"), || shown(&YrsDocument::new().try_encode_diff(data.clone())));
@@ -482,10 +483,21 @@ fn file_stores_fail_with_the_same_text() {
         filled(&e);
         let log = d.join("wal/wal.jsonl");
         std::fs::remove_file(&log).unwrap();
-        std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+        // It takes nothing but a number, and unlike `/dev/full` it can be read afterwards.
+        std::os::unix::fs::symlink("/proc/self/oom_score_adj", &log).unwrap();
         let said = shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string()));
         assert!(said.contains("wal.jsonl: "), "{said}");
         said
+    });
+    // The log takes the event, the save of the manifest fails, and so do later writes until a reopen.
+    run(&|d| {
+        let e = open(d).unwrap();
+        filled(&e);
+        std::fs::remove_file(d.join("wal/manifest.json")).unwrap();
+        std::fs::create_dir_all(d.join("wal/manifest.json/x")).unwrap();
+        let write = || shown(&e.try_apply_server_batch(json!({ "events": [{ "seq": 41, "clientEventId": null, "op": put("z", "z", 1, "eng") }], "headSeq": 41 }).to_string()));
+        assert!(write().starts_with("error"));
+        write()
     });
     finish();
 }

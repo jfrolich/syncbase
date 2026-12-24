@@ -579,14 +579,12 @@ function damage(r: Rng, t: number, stores: Store[], input: (s: Store) => W, agai
   share();
   const store = stores[0]!, files = rust.objects;
   if (!files.size) return;
-  /** Jobs that read the damaged segment `key`: both fail, or neither does. Blood may fail where Rust reads on or traps. */
+  /** Jobs that read the damaged segment `key`: both fail, or neither does. Blood may fail where Rust reads on. */
   const work = (s: Store, key: string, refused: boolean) => {
     const all = input(s).done().slice(0, -1), merge = one(key).done();
     for (const [what, op, data] of [["compaction", 9, new W().raw(all).u64(0).u8(0).u8(0).str("again").u8(1).u8(r.int(2)).done()], ["row merge", 10, merge], ["rebuild", 13, new W().raw(all).u64(3000).u64(1).str("again").u8(0).done()]] as const) {
-      let a: Answer | "trap" = "trap";
-      try { a = rust.store(op, data); } catch { tally(`traps of Rust in a damaged ${what}`); }
-      const b = blood.store(op, data);
-      if (typeof b === "number" && (a === "trap" || (refused && typeof a !== "number"))) { tally(`damaged ${what}s that only Blood refuses`); continue; }
+      const a = rust.store(op, data), b = blood.store(op, data);
+      if (typeof b === "number" && refused && typeof a !== "number") { tally(`damaged ${what}s that only Blood refuses`); continue; }
       if (typeof a === "number" || typeof b === "number") { same(`seed ${seed}: ${what} over damage fails`, typeof a, typeof b); tally(`damaged ${what}s that fail`); } else tally(`damaged ${what}s that succeed`);
     }
   };

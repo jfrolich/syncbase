@@ -228,10 +228,7 @@ fn call(v: &ReadView<'_, S>, t: &BlockTransformerRef, r: &mut BinReader<'_>, w: 
         6 => {
             let (model, start, end) = (r.read_str()?, opt(r, |r| r.read_str())?, opt(r, |r| r.read_str())?);
             let (limit, f) = (opt(r, |r| Ok(r.read_u32()? as usize))?, filter(r)?);
-            // Rust's maps panic on a range that ends before it starts.
-            let empty = matches!(&end, Some(e) if start.as_deref().unwrap_or("") > e.as_str());
-            let rows = if empty { Ok(vec![]) } else { v.scan_range(&model, start.as_deref(), end.as_deref(), limit, f.as_ref()) };
-            put(w, rows, put_rows);
+            put(w, v.scan_range(&model, start.as_deref(), end.as_deref(), limit, f.as_ref()), put_rows);
         }
         7 => {
             let (group, model) = (r.read_str()?, opt(r, |r| r.read_str())?);

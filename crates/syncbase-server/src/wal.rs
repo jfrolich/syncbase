@@ -16,12 +16,15 @@
 //! requests in it) before it answers them. A torn or corrupt last record is
 //! cut off when the WAL is read back.
 //!
+//! Before a WAL file is deleted, the client event ids of its events are saved in
+//! `ids/` (`src/ids.rs`).
+//!
 //! The manifest is saved to disk only when something other than `head_seq`
 //! changed (a flush, a compaction, an index merge): reopen replays the WAL
 //! from `flushed_seq` and recovers the head from the events, so saving every
 //! commit's new head would only cost an fsync and a rename per group.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
@@ -30,7 +33,11 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use syncbase_core::codec::{BinReader, BinWriter};
-use syncbase_core::{CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore};
+use syncbase_core::{
+    create_dir_durable, CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore,
+};
+
+use crate::ids::SavedIds;
 
 /// A WAL file is closed and a new one started once it holds this many bytes.
 const ROTATE_BYTES: u64 = 16 << 20;
@@ -49,6 +56,9 @@ pub struct EventGroups {
     pub removed: Vec<String>,
 }
 
+/// Events of the log, in order.
+pub type Logged = Vec<(CommittedEvent, Option<EventGroups>)>;
+
 #[derive(Clone)]
 pub struct ServerWal {
     inner: Arc<Inner>,
@@ -59,11 +69,86 @@ struct Inner {
     manifest_path: PathBuf,
     /// `fdatasync` in [`ServerWal::sync`] (`--wal-fsync`).
     fsync: bool,
+    /// [`ROTATE_BYTES`].
+    rotate: u64,
     files: Mutex<Files>,
+    ids: Mutex<Ids>,
     /// Groups of events about to be appended, by seq ([`ServerWal::stage_groups`]).
     pending: Mutex<HashMap<u64, EventGroups>>,
     /// The manifest as last written to disk (`head_seq` aside).
     saved: Mutex<Option<Manifest>>,
+    #[cfg(test)]
+    faults: Faults,
+}
+
+fn broken() -> Error {
+    Error::Storage("the log could not be synced; restart the server".into())
+}
+
+/// What a test makes go wrong on the disk.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Faults {
+    /// Bytes the log can still write; the write past them stops short and fails.
+    pub room: Mutex<Option<usize>>,
+    /// The next sync fails.
+    pub sync: std::sync::atomic::AtomicBool,
+    /// A sync waits while a test holds this.
+    pub hold: Mutex<()>,
+}
+
+impl Inner {
+    fn write_at(&self, f: &File, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(room) = self.faults.room.lock().as_mut() {
+            if bytes.len() > *room {
+                f.write_all_at(&bytes[..*room], at)?;
+                *room = 0;
+                return Err(ErrorKind::StorageFull.into());
+            }
+            *room -= bytes.len();
+        }
+        f.write_all_at(bytes, at)
+    }
+
+    /// `fdatasync` a file of the log.
+    fn sync_data(&self, f: &File) -> Result<()> {
+        #[cfg(test)]
+        {
+            let _held = self.faults.hold.lock();
+            if self
+                .faults
+                .sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(io(&self.dir, ErrorKind::Other.into()));
+            }
+        }
+        f.sync_data().map_err(|e| io(&self.dir, e))
+    }
+
+    /// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
+    /// past `end`; returns the new end (the next `fdatasync` makes its size durable).
+    fn zero_fill(&self, f: &File, from: u64, end: u64) -> std::io::Result<u64> {
+        let to = end.div_ceil(PREALLOC_BYTES).max(1) * PREALLOC_BYTES;
+        let zeros = vec![0u8; 1 << 20];
+        let mut at = from;
+        while at < to {
+            let n = (to - at).min(zeros.len() as u64) as usize;
+            self.write_at(f, &zeros[..n], at)?;
+            at += n as u64;
+        }
+        Ok(to)
+    }
+}
+
+/// The client event ids of the workspace's commits.
+struct Ids {
+    saved: SavedIds,
+    /// What was saved when the log was opened ([`ServerWal::saved_ids`]).
+    old: Vec<(u64, String)>,
+    /// Those of the events in the WAL, by seq.
+    logged: VecDeque<(u64, String)>,
 }
 
 #[derive(Default)]
@@ -74,15 +159,23 @@ struct Files {
     current_len: u64,
     /// How far the open file is zero-filled.
     allocated: u64,
+    /// A write to the open file failed: what follows `current_len` is not zero.
+    torn: bool,
     /// Highest seq appended.
     last_seq: u64,
+    /// A sync failed. The kernel may have dropped what it could not write, so a
+    /// later sync that succeeds proves nothing: the log takes no more until it
+    /// is opened again and read back from the disk.
+    broken: bool,
 }
 
-fn io(ctx: &Path, e: std::io::Error) -> Error {
+pub(crate) fn io(ctx: &Path, e: std::io::Error) -> Error {
     Error::Storage(format!("{}: {e}", ctx.display()))
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
     File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|e| io(dir, e))
@@ -93,7 +186,7 @@ impl ServerWal {
     /// `fsync: false` makes [`Self::sync`] a no-op (relaxed durability).
     pub fn open(root: &Path, fsync: bool) -> Result<Self> {
         let dir = root.join("wal");
-        fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        create_dir_durable(&dir)?;
         let mut list = Vec::new();
         for entry in fs::read_dir(&dir).map_err(|e| io(&dir, e))? {
             let path = entry.map_err(|e| io(&dir, e))?.path();
@@ -107,17 +200,26 @@ impl ServerWal {
             }
         }
         list.sort();
+        let (saved, old) = SavedIds::open(root)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 dir,
                 manifest_path: root.join("manifest.json"),
                 fsync,
+                rotate: ROTATE_BYTES,
                 files: Mutex::new(Files {
                     list,
                     ..Files::default()
                 }),
+                ids: Mutex::new(Ids {
+                    saved,
+                    old,
+                    logged: VecDeque::new(),
+                }),
                 pending: Mutex::new(HashMap::new()),
                 saved: Mutex::new(None),
+                #[cfg(test)]
+                faults: Faults::default(),
             }),
         })
     }
@@ -129,10 +231,43 @@ impl ServerWal {
             return Ok(());
         }
         let file = self.inner.files.lock().current.clone();
-        match file {
-            Some(f) => f.sync_data().map_err(|e| io(&self.inner.dir, e)),
-            None => Ok(()),
+        let synced = file.map_or(Ok(()), |f| self.inner.sync_data(&f));
+        let mut files = self.inner.files.lock();
+        files.broken |= synced.is_err();
+        synced?;
+        // An append that closed the file may have failed to sync it, and heard
+        // of the error in place of this call.
+        if files.broken {
+            return Err(broken());
         }
+        Ok(())
+    }
+
+    /// The newest event the log holds.
+    pub fn last_seq(&self) -> u64 {
+        self.inner.files.lock().last_seq
+    }
+
+    /// Whether a sync failed since the log was opened.
+    pub fn is_broken(&self) -> bool {
+        self.inner.files.lock().broken
+    }
+
+    #[cfg(test)]
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.inner.faults
+    }
+
+    /// The client event ids of commits that had left the WAL when it was opened,
+    /// oldest first, each with the seq of a commit no older than its own.
+    pub fn saved_ids(&self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.inner.ids.lock().old)
+    }
+
+    /// Keep the client event ids of an event of the WAL for when it leaves it.
+    /// Called for each event that was there on opening; appends do it themselves.
+    pub fn keep_ids(&self, ev: &CommittedEvent) {
+        self.inner.ids.lock().keep(ev);
     }
 
     /// Record the groups of events the next appends write, by seq.
@@ -151,61 +286,101 @@ impl ServerWal {
     }
 
     /// Every event after `after_seq` with its groups (`None` for events of
-    /// a JSON record).
-    pub fn read_history(
-        &self,
-        after_seq: u64,
-    ) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+    /// a JSON record). Cuts off the torn end of a log that was just opened.
+    pub fn read_history(&self, after_seq: u64) -> Result<Logged> {
         let mut files = self.inner.files.lock();
-        let n = files.list.len();
-        let mut out = Vec::new();
-        for (i, (_, path)) in files.list.iter().enumerate() {
-            // A file whose successor starts at or below `after_seq + 1` holds nothing newer.
-            if files
-                .list
-                .get(i + 1)
-                .is_some_and(|(next, _)| *next <= after_seq + 1)
-            {
-                continue;
-            }
-            // The open file is never cut: its zeros are its end, not a torn record.
-            let cut = i + 1 == n && files.current.is_none();
-            out.extend(
-                read_file(path, i + 1 == n, cut)?
-                    .into_iter()
-                    .filter(|(e, _)| e.seq > after_seq),
-            );
-        }
+        // The open file is never cut: its zeros are its end, not a torn record.
+        let out = read_files(&files.after(after_seq), after_seq, files.current.is_none())?;
         if let Some((last, _)) = out.last() {
             files.last_seq = files.last_seq.max(last.seq);
         }
         Ok(out)
     }
+
+    /// Every event after `after_seq`, or `None` if the log does not reach back
+    /// to it. Appends and syncs go on meanwhile, so the end may be newer or
+    /// older than an event that is under way.
+    pub fn read_since(&self, after_seq: u64) -> Result<Option<Logged>> {
+        let reaches = || self.first_seq().is_some_and(|first| first <= after_seq + 1);
+        let files = self.inner.files.lock().after(after_seq);
+        if !reaches() {
+            return Ok(None);
+        }
+        let events = read_files(&files, after_seq, false);
+        // A trim deletes the oldest files first: what it left must still reach the cursor.
+        if !reaches() {
+            return Ok(None);
+        }
+        events.map(Some)
+    }
 }
 
-/// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
-/// past `end`; returns the new end (the next `fdatasync` makes its size durable).
-fn zero_fill(f: &File, from: u64, end: u64) -> std::io::Result<u64> {
-    let to = end.div_ceil(PREALLOC_BYTES).max(1) * PREALLOC_BYTES;
-    let zeros = vec![0u8; 1 << 20];
-    let mut at = from;
-    while at < to {
-        let n = (to - at).min(zeros.len() as u64) as usize;
-        f.write_all_at(&zeros[..n], at)?;
-        at += n as u64;
+impl Ids {
+    fn keep(&mut self, ev: &CommittedEvent) {
+        for (i, id) in ev.confirmed_client_ids().enumerate() {
+            // The coalesced ids name the event's own again.
+            if i == 0 || ev.client_event_id.as_ref() != Some(id) {
+                self.logged.push_back((ev.seq, id.clone()));
+            }
+        }
     }
-    Ok(to)
+
+    /// Save the ids of events up to `seq`, which are about to leave the WAL.
+    fn save(&mut self, seq: u64) -> Result<()> {
+        let n = self.logged.partition_point(|(s, _)| *s <= seq);
+        self.saved.save(&self.logged.make_contiguous()[..n])?;
+        self.logged.drain(..n);
+        Ok(())
+    }
+}
+
+impl Files {
+    /// How many of the oldest files hold only events up to `seq`, and the last
+    /// event of those.
+    fn covered(&self, seq: u64) -> (usize, u64) {
+        if self.last_seq > 0 && self.last_seq <= seq {
+            return (self.list.len(), self.last_seq);
+        }
+        // Every event of a closed file is below the next file's first seq.
+        let next = self.list.iter().skip(1).map(|(first, _)| *first);
+        let n = next.take_while(|n| *n <= seq.saturating_add(1)).count();
+        (
+            n,
+            self.list
+                .get(n)
+                .map_or(0, |(first, _)| first.saturating_sub(1)),
+        )
+    }
+
+    /// The files that may hold events after `after_seq`.
+    fn after(&self, after_seq: u64) -> Vec<PathBuf> {
+        let next = self.list.iter().skip(1).map(|(first, _)| Some(*first));
+        self.list
+            .iter()
+            .zip(next.chain([None]))
+            .filter(|(_, next)| next.is_none_or(|n| n > after_seq + 1))
+            .map(|((_, path), _)| path.clone())
+            .collect()
+    }
+}
+
+/// The events after `after_seq` of `files`, the last of which is the newest of
+/// the log (and is cut after its last valid record when `cut`).
+fn read_files(files: &[PathBuf], after_seq: u64, cut: bool) -> Result<Logged> {
+    let mut out = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        let last = i + 1 == files.len();
+        let events = read_file(path, last, cut && last)?;
+        out.extend(events.into_iter().filter(|(e, _)| e.seq > after_seq));
+    }
+    Ok(out)
 }
 
 /// Every valid record of `path` with its groups. A zero length ends the
 /// records (the zeros a file was filled with). A torn or corrupt record of
 /// the newest file (`last`) ends them too, and is cut off when `cut`; in an
 /// older file it is an error.
-fn read_file(
-    path: &Path,
-    last: bool,
-    cut: bool,
-) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+fn read_file(path: &Path, last: bool, cut: bool) -> Result<Logged> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -249,7 +424,7 @@ fn read_file(
 }
 
 /// One record's events: binary, or a JSON array of a WAL written before it.
-pub fn decode_payload(payload: &[u8]) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+pub fn decode_payload(payload: &[u8]) -> Result<Logged> {
     if payload.starts_with(EVENTS_MAGIC) {
         return decode_events(&payload[EVENTS_MAGIC.len()..])
             .map(|evs| evs.into_iter().map(|(e, g)| (e, Some(g))).collect());
@@ -572,10 +747,25 @@ impl WalStore for ServerWal {
         record[4..HEADER].copy_from_slice(&crc.to_le_bytes());
 
         let mut files = self.inner.files.lock();
-        if files.current.is_some() && files.current_len >= ROTATE_BYTES {
+        if files.broken {
+            return Err(broken());
+        }
+        if files.torn {
+            // Cut off what a failed write left: once the log goes on in another
+            // file, it would be a corrupt record of an older one.
+            if let Some(f) = &files.current {
+                f.set_len(files.current_len)
+                    .map_err(|e| io(&self.inner.dir, e))?;
+            }
+            files.allocated = files.current_len;
+            files.torn = false;
+        }
+        if files.current.is_some() && files.current_len >= self.inner.rotate {
             // The closed file must be durable before the next sync covers only the new one.
             if let Some(f) = files.current.take() {
-                f.sync_data().map_err(|e| io(&self.inner.dir, e))?;
+                let synced = self.inner.sync_data(&f);
+                files.broken = synced.is_err();
+                synced?;
             }
         }
         if files.current.is_none() {
@@ -600,14 +790,22 @@ impl WalStore for ServerWal {
         let at = files.current_len;
         let end = at + record.len() as u64;
         let f = files.current.clone().expect("open WAL file");
+        files.torn = true;
         if self.inner.fsync && end > files.allocated {
-            files.allocated =
-                zero_fill(&f, files.allocated, end).map_err(|e| io(&self.inner.dir, e))?;
+            files.allocated = self
+                .inner
+                .zero_fill(&f, files.allocated, end)
+                .map_err(|e| io(&self.inner.dir, e))?;
         }
-        f.write_all_at(&record, at)
+        self.inner
+            .write_at(&f, &record, at)
             .map_err(|e| io(&self.inner.dir, e))?;
+        files.torn = false;
         files.current_len += record.len() as u64;
         files.last_seq = files.last_seq.max(events.last().map_or(0, |e| e.seq));
+        drop(files);
+        let mut ids = self.inner.ids.lock();
+        events.iter().for_each(|ev| ids.keep(ev));
         Ok(())
     }
 
@@ -620,34 +818,28 @@ impl WalStore for ServerWal {
     }
 
     fn trim_up_to(&self, seq: u64) -> Result<()> {
+        let (n, last) = self.inner.files.lock().covered(seq);
+        if n == 0 {
+            return Ok(());
+        }
+        // Nothing appends meanwhile (the engine does either), and syncs go on.
+        self.inner.ids.lock().save(last)?;
         let mut files = self.inner.files.lock();
-        let mut keep = Vec::with_capacity(files.list.len());
-        let list = std::mem::take(&mut files.list);
-        let n = list.len();
-        let everything = seq >= files.last_seq;
-        for (i, (first, path)) in list.iter().enumerate() {
-            let is_last = i + 1 == n;
-            // Every event of a closed file is below the next file's first seq.
-            let covered = match list.get(i + 1) {
-                Some((next, _)) => *next <= seq + 1,
-                None => everything && files.last_seq > 0,
-            };
-            if covered {
-                if is_last {
-                    files.current = None;
-                    files.current_len = 0;
-                    files.allocated = 0;
-                }
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(io(path, e)),
-                }
-            } else {
-                keep.push((*first, path.clone()));
+        for _ in 0..n {
+            let path = &files.list[0].1;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io(path, e)),
+            }
+            files.list.remove(0);
+            if files.list.is_empty() {
+                files.current = None;
+                files.current_len = 0;
+                files.allocated = 0;
+                files.torn = false;
             }
         }
-        files.list = keep;
         Ok(())
     }
 
@@ -689,5 +881,117 @@ impl WalStore for ServerWal {
         }
         *saved = Some(manifest.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Every directory this thread synced.
+        pub static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("sb-wal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    fn event(seq: u64, id: &str) -> CommittedEvent {
+        let op = MutationOp::Delete {
+            model: "M".into(),
+            id: id.into(),
+            sync_groups: None,
+        };
+        CommittedEvent::new(seq, Some(format!("c{seq}")), op)
+    }
+
+    /// Bytes after the last record must not outlive the next append: in a file
+    /// that is not the newest one they are corruption, and the log stays shut.
+    #[test]
+    fn what_a_failed_write_left_is_gone_when_the_log_goes_on_in_another_file() {
+        let dir = temp("torn");
+        let long = "x".repeat(400);
+        // The failed write stops in its header, in its payload, or in the zeros before it.
+        for (fsync, room) in [
+            (false, 5),
+            (false, 300),
+            (true, 3_000_000),
+            (true, (4 << 20) + 300),
+        ] {
+            let _ = fs::remove_dir_all(&dir);
+            {
+                let mut wal = ServerWal::open(&dir, fsync).unwrap();
+                Arc::get_mut(&mut wal.inner).unwrap().rotate = 1;
+                *wal.inner.faults.room.lock() = Some(room);
+                assert!(wal.append(&[event(1, &long)]).is_err());
+                *wal.inner.faults.room.lock() = None;
+                for seq in 1..6 {
+                    wal.append(&[event(seq, "b")]).unwrap();
+                }
+                assert_eq!(wal.inner.files.lock().list.len(), 5);
+            }
+            let wal = ServerWal::open(&dir, fsync).unwrap();
+            let seqs: Vec<u64> = wal.read_from(0).unwrap().iter().map(|e| e.seq).collect();
+            assert_eq!(seqs, [1, 2, 3, 4, 5], "{fsync} {room}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_a_failed_sync_the_log_takes_nothing_until_it_is_opened_again() {
+        let dir = temp("broken");
+        // The sync of a group, or that of a file that is full.
+        for rotate in [ROTATE_BYTES, 1] {
+            let _ = fs::remove_dir_all(&dir);
+            let mut wal = ServerWal::open(&dir, true).unwrap();
+            Arc::get_mut(&mut wal.inner).unwrap().rotate = rotate;
+            wal.append(&[event(1, "a")]).unwrap();
+            wal.faults()
+                .sync
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if rotate == 1 {
+                assert!(wal.append(&[event(2, "b")]).is_err());
+            } else {
+                assert!(wal.sync().is_err());
+            }
+            assert!(wal.is_broken() && wal.sync().is_err());
+            assert!(wal.append(&[event(2, "b")]).is_err());
+            let wal = ServerWal::open(&dir, true).unwrap();
+            assert_eq!(wal.read_from(0).unwrap().len(), 1);
+            wal.append(&[event(2, "b")]).unwrap();
+            wal.sync().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_trim_that_fails_keeps_what_it_did_not_delete() {
+        let dir = temp("trim");
+        let mut wal = ServerWal::open(&dir, false).unwrap();
+        Arc::get_mut(&mut wal.inner).unwrap().rotate = 1;
+        for seq in 1..5 {
+            wal.append(&[event(seq, "a")]).unwrap();
+        }
+        // The third file cannot be deleted.
+        let third = dir.join(format!("wal/{:020}.wal", 3));
+        let held = fs::read(&third).unwrap();
+        fs::remove_file(&third).unwrap();
+        fs::create_dir(&third).unwrap();
+        wal.trim_up_to(4).unwrap_err();
+        fs::remove_dir(&third).unwrap();
+        fs::write(&third, held).unwrap();
+        // The log says what it still has, and no more.
+        assert_eq!(wal.first_seq(), Some(3));
+        assert!(wal.read_since(1).unwrap().is_none());
+        assert_eq!(wal.read_since(2).unwrap().unwrap().len(), 2);
+        wal.trim_up_to(4).unwrap();
+        assert_eq!(wal.first_seq(), None);
+        wal.append(&[event(5, "a")]).unwrap();
+        assert_eq!(wal.read_from(0).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

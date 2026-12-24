@@ -202,7 +202,7 @@ fn Space.apply(s: Space, mut requests: Vec<Commit>, opts: Options) -> Option<(Ap
     let done = s.engine.write { mut e => { let d = change(s.log,mut e,plans,mut batch,opts); head = e.head_seq(); d } }
     if done.broken {
         // Clients would miss what the log has of this group, and its numbers are taken.
-        if s.log.with({ mut w => w.last_seq() }) != before { s.failed.store(true,.Release) }
+        if s.log.with({ mut w => w.broken || w.last_seq() != before }) { s.failed.store(true,.Release) }
         return .None
     }
     for (i,ev) in done.refused {

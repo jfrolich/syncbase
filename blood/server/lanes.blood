@@ -153,8 +153,9 @@ fn Group.finish(move g: Group, post: Post, opts: Options, good: bool) needs { st
     match g { Group { space, replies, applied, data, .. } => {
         let ok = space.with { s =>
             // After a failed sync the kernel may have dropped the pages: a later sync that
-            // succeeds would say nothing about them.
-            if !good { s.failed.store(true,.Release) }
+            // succeeds would say nothing about them. The writer syncs too when it begins
+            // a file, and may not have said yet that it failed.
+            if !good || s.log.with({ mut w => w.broken }) { s.failed.store(true,.Release) }
             !s.failed.load(.Acquire)
         }
         let .Some(a) = move applied else {

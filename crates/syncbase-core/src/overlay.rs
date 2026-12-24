@@ -93,7 +93,7 @@ impl OptimisticOverlay {
             op,
         };
         let eff_seq = confirmed_head_seq.saturating_add(local_seq);
-        let staged = stage_one(&self.layer, &pending.op, eff_seq, commands, &base_lookup)??;
+        let staged = stage_one(&self.layer, &pending.op, eff_seq, commands, Some(schema), &base_lookup)??;
         let touched = commit_staged(&mut self.layer, staged, schema);
         self.next_local_seq += 1;
         self.pending.push(pending.clone());
@@ -134,7 +134,7 @@ impl OptimisticOverlay {
         for p in &remaining {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
             // Inner `Err`: stale against the new confirmed state, skip it.
-            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
+            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, None, &base_lookup)? {
                 touched.extend(commit_staged(&mut layer, staged, schema));
             }
         }
@@ -162,7 +162,7 @@ impl OptimisticOverlay {
         let mut layer = MemLayer::new();
         for p in &self.pending {
             let eff_seq = confirmed_head_seq.saturating_add(p.local_seq);
-            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, &base_lookup)? {
+            if let Ok(staged) = stage_one(&layer, &p.op, eff_seq, commands, None, &base_lookup)? {
                 commit_staged(&mut layer, staged, schema);
             }
         }
@@ -173,17 +173,28 @@ impl OptimisticOverlay {
     }
 }
 
+/// Refuse an op that would store a Yjs update nothing can merge. Only builds
+/// that merge Yjs updates look at them.
+pub(crate) fn check_incoming(schema: Option<&SchemaDescriptor>, op: &MutationOp) -> Result<()> {
+    match schema {
+        Some(schema) if cfg!(feature = "yrs") => crate::mutation::check_yjs_op(schema, op),
+        _ => Ok(()),
+    }
+}
+
 /// Rows produced by applying one pending mutation.
 type Staged = BTreeMap<RowKey, RowState>;
 
 /// Expand and apply `op` against copies of the affected rows (resolved from
 /// `layer`, else `base_lookup`) without mutating `layer`. The outer `Result`
 /// carries read failures; the inner one carries command/validation failures.
+/// `incoming` is the schema when `op` is new, and so may still be refused.
 fn stage_one<F>(
     layer: &MemLayer,
     op: &MutationOp,
     eff_seq: u64,
     commands: &CommandRegistry,
+    incoming: Option<&SchemaDescriptor>,
     base_lookup: &F,
 ) -> Result<Result<Staged>>
 where
@@ -217,6 +228,9 @@ where
 
     let mut staged: Staged = BTreeMap::new();
     for prim in &expanded {
+        if let Err(e) = check_incoming(incoming, prim) {
+            return Ok(Err(e));
+        }
         let key = prim.row_key();
         if !staged.contains_key(&key) {
             let base = resolve(&key)?.unwrap_or_default();

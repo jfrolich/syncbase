@@ -19,16 +19,20 @@
 //!
 //! Server to client: `delta { batch }` for every commit group with events
 //! the connection sees (its sync groups, and its subscription hashes when it
-//! has any), `evict { keys, seq, headSeq }` for rows that left its groups,
+//! has any) with the rows that left its groups as `evictedKeys`, or
+//! `evict { keys, seq, headSeq }` when it sees no event of the group,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
 //! closes), `upgrade_required` (then close 4426). A connection that falls
-//! behind the live stream gets an empty batch whose `prevSeq` is the head:
-//! the client catches up through `/sync/delta`.
+//! behind the live stream, or whose `lastSeq` was behind when it joined, gets
+//! an empty batch whose `prevSeq` is the head: the client catches up through
+//! `/sync/delta`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
@@ -50,6 +54,10 @@ use crate::emit::{self, Emit};
 use crate::http::{self, respond};
 use crate::value::{self, Batch};
 use crate::workspace::{has, sees, Published, Workspace};
+
+/// Mutations of one connection that may be without an answer: with that many it
+/// is not read, so that a client cannot queue work without end.
+const MOST_ASKED: usize = 64;
 
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
@@ -128,6 +136,12 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_millis() as f64)
 }
 
+/// Whether `key` is 16 bytes in base64, as RFC 6455 (section 4.2.1) demands of
+/// a handshake that a server accepts.
+fn is_key(key: &[u8]) -> bool {
+    STANDARD.decode(key).is_ok_and(|k| k.len() == 16)
+}
+
 /// Answer the upgrade of `req` and serve the connection once it is upgraded.
 pub fn upgrade(
     ws: Arc<Workspace>,
@@ -139,6 +153,7 @@ pub fn upgrade(
     let key = req
         .headers()
         .get("sec-websocket-key")
+        .filter(|k| is_key(k.as_bytes()))
         .map(|k| derive_accept_key(k.as_bytes()));
     let is_upgrade = req
         .headers()
@@ -170,6 +185,8 @@ pub fn upgrade(
             binary: false,
             subscriptions: HashSet::new(),
             last_sent: last_seq.max(0.0) as u64,
+            joined: 0,
+            asked: 0,
             lagged: false,
         };
         run(stream, ws, hub, conn).await;
@@ -201,6 +218,10 @@ struct Conn {
     subscriptions: HashSet<u32>,
     /// The head of the last batch sent (`prevSeq` of the next).
     last_sent: u64,
+    /// Commits up to here are not sent live: the client catches up with them.
+    joined: u64,
+    /// Mutations without their answer.
+    asked: usize,
     /// Commit groups were missed: the next one is replaced by a catch-up nudge.
     lagged: bool,
 }
@@ -271,12 +292,14 @@ async fn run(
 ) {
     let (mut sink, mut source) = stream.split();
     let mut live = ws.subscribe();
+    // Read after subscribing: a commit is in this head, in the stream, or in both.
+    c.joined = ws.durable_head();
     let mut aware = hub.awareness.subscribe();
     // Answers of work done off the loop (commits).
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<Message>>();
     loop {
         let outgoing: Vec<Message> = tokio::select! {
-            msg = source.next() => {
+            msg = source.next(), if c.asked < MOST_ASKED => {
                 let parsed = match msg {
                     Some(Ok(Message::Text(t))) => value::parse_json(t.as_bytes()).ok(),
                     Some(Ok(Message::Binary(b))) => {
@@ -291,7 +314,7 @@ async fn run(
                     Some(Ok(_)) => None,
                 };
                 match parsed {
-                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx) {
+                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx).await {
                         Step::Send(out) => out,
                         Step::Close(out, code, reason) => {
                             for m in out {
@@ -310,7 +333,7 @@ async fn run(
                 }
             }
             p = live.recv() => match p {
-                Ok(p) => c.publish(&p),
+                Ok(p) => c.publish(&p).into_iter().collect(),
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     c.lagged = true;
                     Vec::new()
@@ -325,7 +348,10 @@ async fn run(
                 }
                 _ => Vec::new(),
             },
-            Some(m) = out_rx.recv() => vec![m],
+            Some(frames) = out_rx.recv() => {
+                c.asked -= 1;
+                frames
+            }
         };
         for m in outgoing {
             if sink.send(m).await.is_err() {
@@ -357,12 +383,12 @@ fn hashes(v: Option<&WireValue>) -> Option<Vec<u32>> {
     }
 }
 
-fn on_message(
+async fn on_message(
     ws: &Arc<Workspace>,
     hub: &Hub,
     c: &mut Conn,
     msg: WireValue,
-    out: &mpsc::UnboundedSender<Message>,
+    out: &mpsc::UnboundedSender<Vec<Message>>,
 ) -> Step {
     let kind = msg.get("type").and_then(WireValue::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
@@ -401,7 +427,13 @@ fn on_message(
                     );
                 }
             }
-            Step::Send(ack(c))
+            let mut out = ack(c);
+            if kind == "hello" && c.joined > c.last_sent {
+                // Commits between the client's cursor and its joining went to
+                // nobody: say so, or it would only learn of them with the next.
+                out.push(c.gap(c.joined));
+            }
+            Step::Send(out)
         }
         "unsubscribe" => {
             for h in hashes(msg.get("subscriptions")).unwrap_or_default() {
@@ -460,6 +492,7 @@ fn on_message(
                     )
                 }
             };
+            c.asked += 1;
             let ws = ws.clone();
             let out = out.clone();
             tokio::spawn(async move {
@@ -502,16 +535,14 @@ fn on_message(
                     }
                     (Err(_), None) => Vec::new(),
                 };
-                for f in frames {
-                    let _ = out.send(f);
-                }
+                let _ = out.send(frames);
             });
             Step::Send(Vec::new())
         }
         "delta" => {
             let num = |k: &str| msg.get(k).and_then(WireValue::as_f64);
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
-            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups);
+            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups).await;
             sent(match (result, id) {
                 (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
                 (Ok(d), None) => frame(binary, |e| {
@@ -528,7 +559,7 @@ fn on_message(
         }
         "query" | "aggregate" | "explain" => {
             let id = id.unwrap_or(WireValue::Null);
-            sent(match http::read(ws, kind, &msg, groups) {
+            sent(match http::read(ws, kind, &msg, groups).await {
                 Ok(r) => result_frame(binary, &id, |e| r.emit(e)),
                 Err((status, e)) => error_frame(binary, &id, status, &e),
             })
@@ -538,73 +569,81 @@ fn on_message(
 }
 
 impl Conn {
-    /// The frames a commit group makes for this connection (`broadcastDelta`).
-    fn publish(&mut self, p: &Published) -> Vec<Message> {
+    /// Tell the client that commits up to `head` did not reach it.
+    fn gap(&mut self, head: u64) -> Message {
+        self.last_sent = self.last_sent.max(head);
+        batch_frame(
+            self.binary,
+            &Batch {
+                prev_seq: Some(head),
+                ..Batch::new(&[], 0)
+            },
+        )
+    }
+
+    /// The frame a commit group makes for this connection (`broadcastDelta`).
+    fn publish(&mut self, p: &Published) -> Option<Message> {
+        if p.head_seq <= self.joined {
+            return None;
+        }
         if std::mem::take(&mut self.lagged) {
             // Some groups never reached this connection: send it to `/sync/delta`.
-            self.last_sent = self.last_sent.max(p.head_seq);
-            return vec![batch_frame(
-                self.binary,
-                &Batch {
-                    prev_seq: Some(p.head_seq),
-                    ..Batch::new(&[], 0)
-                },
-            )];
+            return Some(self.gap(p.head_seq));
         }
         let groups = &self.user.sync_groups;
-        let matching: Vec<_> = p
-            .records
-            .iter()
-            .filter(|r| {
-                sees(groups, r.visible_groups())
-                    && (self.subscriptions.is_empty()
-                        || r.sub_hashes.is_empty()
-                        || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h)))
-            })
-            .cloned()
-            .collect();
-        let mut out = Vec::new();
-        if !matching.is_empty() {
-            let prev = self.last_sent;
+        let mut events = Vec::new();
+        // Rows that moved out of this connection's groups, unless a later event
+        // here brings them back: the client takes the events first, and would
+        // then drop them.
+        let mut gone: BTreeMap<RowKey, u64> = BTreeMap::new();
+        for r in &p.records {
+            if !sees(groups, r.visible_groups()) {
+                if r.groups.removed.iter().any(|g| has(groups, g)) {
+                    gone.insert(r.event.op.row_key(), r.event.seq);
+                }
+            } else if self.subscriptions.is_empty()
+                || r.sub_hashes.is_empty()
+                || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h))
+            {
+                if !gone.is_empty() {
+                    gone.remove(&r.event.op.row_key());
+                }
+                events.push(r.clone());
+            }
+        }
+        if !events.is_empty() {
+            let prev = self.last_sent.max(self.joined);
             self.last_sent = prev.max(p.head_seq);
-            out.push(batch_frame(
+            // In one frame: after the events alone the client would not ask for
+            // this group again.
+            let evicted: Vec<RowKey> = gone.into_keys().collect();
+            return Some(batch_frame(
                 self.binary,
                 &Batch {
                     prev_seq: Some(prev),
-                    ..Batch::new(&matching, p.head_seq)
+                    evicted: &evicted,
+                    ..Batch::new(&events, p.head_seq)
                 },
             ));
         }
-        // Rows that moved out of this connection's groups.
-        let mut evicted: Vec<RowKey> = Vec::new();
-        let mut seq = 0;
-        for r in &p.records {
-            let had = r.groups.removed.iter().any(|g| has(groups, g));
-            if had && !sees(groups, &r.groups.after) {
-                evicted.push(r.event.op.row_key());
-                seq = seq.max(r.event.seq);
-            }
-        }
-        if !evicted.is_empty() {
-            let keys = evicted
-                .into_iter()
-                .map(|k| {
-                    WireValue::Object(vec![
-                        ("model".into(), WireValue::String(k.model)),
-                        ("id".into(), WireValue::String(k.id)),
-                    ])
-                })
-                .collect();
-            out.push(message(
-                self.binary,
-                "evict",
-                vec![
-                    ("keys".into(), WireValue::Array(keys)),
-                    ("seq".into(), WireValue::number(seq as f64)),
-                    ("headSeq".into(), WireValue::number(p.head_seq as f64)),
-                ],
-            ));
-        }
-        out
+        let seq = *gone.values().max()?;
+        let keys = gone
+            .into_keys()
+            .map(|k| {
+                WireValue::Object(vec![
+                    ("model".into(), WireValue::String(k.model)),
+                    ("id".into(), WireValue::String(k.id)),
+                ])
+            })
+            .collect();
+        Some(message(
+            self.binary,
+            "evict",
+            vec![
+                ("keys".into(), WireValue::Array(keys)),
+                ("seq".into(), WireValue::number(seq as f64)),
+                ("headSeq".into(), WireValue::number(p.head_seq as f64)),
+            ],
+        ))
     }
 }
