@@ -3,7 +3,9 @@
 //!
 //! - **Reads** take the engine's read lock and run on the calling thread:
 //!   any number run at once, on every core, through the engine's one
-//!   `ReadCaches` (footers, decoded index and data blocks).
+//!   `ReadCaches` (footers, decoded index and data blocks). They may see a
+//!   commit that the disk does not have yet, so whoever sends their result to
+//!   a client first waits in [`Workspace::durable`].
 //! - **Writes** go to one writer thread over a channel. It takes every
 //!   request waiting, checks them (idempotency, sync groups) under the read
 //!   lock, applies them to the engine as one batch under a short write lock
@@ -39,7 +41,7 @@ use syncbase_core::{
     RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter,
     SyncbaseEngine, Value,
 };
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::auth::Auth;
 use crate::wal::{sync_dir, EventGroups, ServerWal};
@@ -233,6 +235,8 @@ pub struct Workspace {
     /// Groups handed to the syncer and not yet answered.
     syncing: AtomicUsize,
     history: RwLock<History>,
+    /// The head up to which the log is on the disk.
+    durable: watch::Sender<u64>,
     live: broadcast::Sender<Arc<Published>>,
     jobs: Mutex<JobState>,
     jobs_cv: Condvar,
@@ -283,6 +287,7 @@ impl Workspace {
             writer_wants_engine: AtomicBool::new(false),
             syncing: AtomicUsize::new(0),
             history: RwLock::new(history),
+            durable: watch::channel(head).0,
             live: broadcast::channel(LIVE_BACKLOG).0,
             jobs: Mutex::new(JobState {
                 wake: true,
@@ -323,6 +328,29 @@ impl Workspace {
 
     pub fn options(&self) -> &Options {
         &self.opts
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+        // Wake those who wait for a sync that will not be.
+        self.durable.send_modify(|_| ());
+    }
+
+    /// Wait until the log has on the disk everything up to `head`, which a read
+    /// saw: a client that keeps rows and a head that a power loss takes back
+    /// would take other commits with those numbers for known.
+    pub async fn durable(&self, head: u64) -> Result<()> {
+        self.check()?;
+        if self.durable_head() < head {
+            let failed = || self.failed.load(Ordering::Acquire);
+            let mut rx = self.durable.subscribe();
+            let _ = rx.wait_for(|h| *h >= head || failed()).await;
+        }
+        self.check()
+    }
+
+    pub fn durable_head(&self) -> u64 {
+        *self.durable.borrow()
     }
 
     /// An error once the workspace has failed.
@@ -539,7 +567,7 @@ impl Workspace {
             if result.is_err() && (self.wal.last_seq() != before || self.wal.is_broken()) {
                 // The log has events of a commit that its client takes for failed,
                 // and whose numbers no other may get.
-                self.failed.store(true, Ordering::Release);
+                self.fail();
             }
             self.writer_wants_engine.store(false, Ordering::Release);
             let group = Applied {
@@ -592,7 +620,7 @@ impl Workspace {
     /// events in the history and publishing them to live connections.
     fn finish(&self, g: Applied, synced: &std::result::Result<(), String>) {
         if synced.is_err() {
-            self.failed.store(true, Ordering::Release);
+            self.fail();
         }
         let synced = synced
             .clone()
@@ -614,6 +642,8 @@ impl Workspace {
                 }
                 h.head = h.head.max(committed.head);
             }
+            // After the history: a client that catches up from the head of a read finds it there.
+            self.durable.send_replace(committed.head);
             // Nobody listening is not an error.
             let _ = self.live.send(Arc::new(Published {
                 records,
@@ -1391,6 +1421,80 @@ mod tests {
         let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
         assert!(rows(&ws).unwrap() >= 1);
         ws.commit(put("3")).await.unwrap();
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reads_wait_for_the_sync_of_what_they_saw() {
+        use crate::http;
+        let root = temp("reads");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        let held = ws.wal.faults().hold.lock();
+        let commit = {
+            let ws = ws.clone();
+            tokio::spawn(async move { ws.commit(put("2")).await })
+        };
+        while ws.head_seq() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let spec = |text: &str| crate::value::parse_json(text.as_bytes()).unwrap();
+        let query = spec(r#"{"model":"M"}"#);
+        let count = spec(
+            r#"{"spec":{"model":"M","aggregate":{"measures":[{"name":"n","kind":"countAll"}]}}}"#,
+        );
+        let read = |kind: &'static str| {
+            let body = if kind == "aggregate" { &count } else { &query };
+            let ws = &ws;
+            async move { http::read(ws, kind, body, &[]).await.map(|_| ()) }
+        };
+        let point = |id: &'static str| http::partial(&ws, "M", "id", id, None, None, &[]);
+        let soon = Duration::from_millis(20);
+        // A row that has not changed since is the same at the durable head.
+        let (_, head) = tokio::time::timeout(soon, point("1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, 1);
+        let all = http::bootstrap(&ws, Some(vec!["M".into()]), &[]);
+        tokio::time::timeout(soon, all).await.unwrap_err();
+        for id in ["2", "3"] {
+            assert!(tokio::time::timeout(soon, point(id)).await.is_err(), "{id}");
+        }
+        for kind in ["query", "aggregate", "explain"] {
+            assert!(
+                tokio::time::timeout(soon, read(kind)).await.is_err(),
+                "{kind}"
+            );
+        }
+        assert_eq!(ws.delta(0, &[], 0).unwrap().head_seq, 1);
+        drop(held);
+        for kind in ["query", "aggregate", "explain"] {
+            read(kind).await.unwrap();
+        }
+        assert_eq!(point("2").await.unwrap().1, 2);
+        commit.await.unwrap().unwrap();
+
+        // One that will not be synced is told so.
+        let held = ws.wal.faults().hold.lock();
+        ws.wal.faults().sync.store(true, Ordering::SeqCst);
+        let commit = {
+            let ws = ws.clone();
+            tokio::spawn(async move { ws.commit(put("4")).await })
+        };
+        while ws.head_seq() < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let waiting = read("query");
+        tokio::pin!(waiting);
+        tokio::time::timeout(soon, &mut waiting).await.unwrap_err();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap_err();
+        commit.await.unwrap().unwrap_err();
         ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }

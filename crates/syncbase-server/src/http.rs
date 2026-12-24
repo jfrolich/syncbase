@@ -477,7 +477,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
         }
         "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
             let kind = &path["/sync/".len()..];
-            read(&ws, kind, &body, &user.sync_groups).map(|out| {
+            read(&ws, kind, &body, &user.sync_groups).await.map(|out| {
                 let (bytes, mime) = out.encode(binary);
                 respond(StatusCode::OK, bytes, mime)
             })
@@ -491,6 +491,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
             let limit = num("limit").unwrap_or(0.0);
             delta(&ws, after, limit, &user.sync_groups)
+                .await
                 .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
         }
         "/sync/bootstrap" if get || post => {
@@ -511,11 +512,13 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     _ => None,
                 },
             };
-            bootstrap(&ws, models, &user.sync_groups).map(|(rows, head)| {
-                write(binary, StatusCode::OK, |e| {
-                    value::bootstrap(e, &rows, head, server.options().schema_version)
+            bootstrap(&ws, models, &user.sync_groups)
+                .await
+                .map(|(rows, head)| {
+                    write(binary, StatusCode::OK, |e| {
+                        value::bootstrap(e, &rows, head, server.options().schema_version)
+                    })
                 })
-            })
         }
         "/sync/partial" if get || post => {
             let field = |q: &str, b: &str| {
@@ -550,11 +553,13 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 },
                 None => body.get("cursor").cloned(),
             };
-            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups).map(|(r, head)| {
-                write(binary, StatusCode::OK, |e| {
-                    value::partial(e, &model, &r, head, server.options().schema_version)
+            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups)
+                .await
+                .map(|(r, head)| {
+                    write(binary, StatusCode::OK, |e| {
+                        value::partial(e, &model, &r, head, server.options().schema_version)
+                    })
                 })
-            })
         }
         "/sync/partial-batch" if post => {
             let items = match body.get("requests") {
@@ -573,7 +578,9 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     None,
                     None,
                     &user.sync_groups,
-                ) {
+                )
+                .await
+                {
                     Ok(out) => results.push((s("model").to_string(), out)),
                     Err(e) => {
                         failed = Some(e);
@@ -667,7 +674,7 @@ impl ReadOut {
 /// `query`, `aggregate` or `explain` of a `{ spec, syncGroups?, analyze? }`
 /// body (or a bare spec) over the caller's groups, narrowed to the ones the
 /// body names.
-pub fn read(
+pub async fn read(
     ws: &Workspace,
     kind: &str,
     body: &WireValue,
@@ -692,19 +699,28 @@ pub fn read(
         None => groups.to_vec(),
     };
     let f = filter(allowed);
-    match kind {
+    let out = match kind {
         "aggregate" => ws
             .aggregate(&read.spec, &f)
-            .map(|(r, h)| ReadOut::Aggregate(r, h)),
+            .map(|(r, h)| (ReadOut::Aggregate(r, h), h)),
         "explain" => ws
             .explain(&read.spec, &f, analyze)
-            .map(|(x, h)| ReadOut::Explain(value::explain(&x, h))),
-        _ => ws.query(&read.spec, &f).map(|(r, h)| ReadOut::Query(r, h)),
-    }
-    .map_err(failure)
+            .map(|(x, h)| (ReadOut::Explain(value::explain(&x, h)), h)),
+        _ => ws
+            .query(&read.spec, &f)
+            .map(|(r, h)| (ReadOut::Query(r, h), h)),
+    };
+    let (out, head) = out.map_err(failure)?;
+    ws.durable(head).await.map_err(failure)?;
+    Ok(out)
 }
 
-pub fn delta(ws: &Workspace, after: f64, limit: f64, groups: &[String]) -> Result<Delta, Failure> {
+pub async fn delta(
+    ws: &Workspace,
+    after: f64,
+    limit: f64,
+    groups: &[String],
+) -> Result<Delta, Failure> {
     if !after.is_finite() || after < 0.0 {
         return Err(bad("lastSeq must be a non-negative number"));
     }
@@ -713,7 +729,7 @@ pub fn delta(ws: &Workspace, after: f64, limit: f64, groups: &[String]) -> Resul
 }
 
 /// The rows of `models` (else of the instant models) the caller sees.
-fn bootstrap(
+pub(crate) async fn bootstrap(
     ws: &Workspace,
     models: Option<Vec<String>>,
     groups: &[String],
@@ -733,12 +749,15 @@ fn bootstrap(
             .map(|m| m.name.clone())
             .collect(),
     };
-    ws.bootstrap(&models, &filter(groups.to_vec()))
-        .map_err(failure)
+    let (rows, head) = ws
+        .bootstrap(&models, &filter(groups.to_vec()))
+        .map_err(failure)?;
+    ws.durable(head).await.map_err(failure)?;
+    Ok((rows, head))
 }
 
-/// The rows of one index key (`partialQuerySpec`).
-fn partial(
+/// The rows of one index key (`partialQuerySpec`) and a head they are at.
+pub(crate) async fn partial(
     ws: &Workspace,
     model: &str,
     index: &str,
@@ -751,7 +770,16 @@ fn partial(
         return Err(bad(format!("unknown model: {model}")));
     }
     let spec = value::partial_spec(ws.schema(), model, index, key, limit, cursor).map_err(bad)?;
-    ws.query(&spec, &filter(groups.to_vec())).map_err(failure)
+    let (r, head) = ws.query(&spec, &filter(groups.to_vec())).map_err(failure)?;
+    let row = r.hits.first().and_then(|h| h.row.as_ref());
+    if let Some(row) = row.filter(|_| index == "id" || index == "_id") {
+        // The row was the same at every head since its last change.
+        let seq = row.updated_seq;
+        ws.durable(seq).await.map_err(failure)?;
+        return Ok((r, head.min(ws.durable_head()).max(seq)));
+    }
+    ws.durable(head).await.map_err(failure)?;
+    Ok((r, head))
 }
 
 /// `{ mutations: PendingMutation[] }` of the caller.

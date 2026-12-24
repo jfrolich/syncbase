@@ -291,7 +291,7 @@ async fn run(
                     Some(Ok(_)) => None,
                 };
                 match parsed {
-                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx) {
+                    Some(msg) => match on_message(&ws, &hub, &mut c, msg, &out_tx).await {
                         Step::Send(out) => out,
                         Step::Close(out, code, reason) => {
                             for m in out {
@@ -357,7 +357,7 @@ fn hashes(v: Option<&WireValue>) -> Option<Vec<u32>> {
     }
 }
 
-fn on_message(
+async fn on_message(
     ws: &Arc<Workspace>,
     hub: &Hub,
     c: &mut Conn,
@@ -511,7 +511,7 @@ fn on_message(
         "delta" => {
             let num = |k: &str| msg.get(k).and_then(WireValue::as_f64);
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
-            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups);
+            let result = http::delta(ws, after, num("limit").unwrap_or(0.0), groups).await;
             sent(match (result, id) {
                 (Ok(d), Some(id)) => result_frame(binary, &id, |e| value::delta(e, &d)),
                 (Ok(d), None) => frame(binary, |e| {
@@ -528,7 +528,7 @@ fn on_message(
         }
         "query" | "aggregate" | "explain" => {
             let id = id.unwrap_or(WireValue::Null);
-            sent(match http::read(ws, kind, &msg, groups) {
+            sent(match http::read(ws, kind, &msg, groups).await {
                 Ok(r) => result_frame(binary, &id, |e| r.emit(e)),
                 Err((status, e)) => error_frame(binary, &id, status, &e),
             })
