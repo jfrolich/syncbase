@@ -85,7 +85,7 @@ const parts: Record<string, () => Promise<void>> = {
     // The Rust probe has to lie next to the Rust server.
     await build(["cargo", "build", "--release", "-p", "syncbase-server"], ROOT, cargoEnv);
     await build(["cargo", "build", "--release"], path.join(BLOOD_DIR, "compare/server-rust"), cargoEnv);
-    await build([blood, "build", "server", "--release", "-o", server], BLOOD_DIR);
+    await build([blood, "build", "server", "--release", "--lto", "full", "-o", server], BLOOD_DIR);
     await build([blood, "build", "compare/server-probe", "--release", "-o", probe], BLOOD_DIR);
     const [rustServer, rustProbe] = [path.join(CARGO, "release/syncbase-server"), path.join(CARGO, "release/syncbase-server-probe")];
     const temp = { TMPDIR: OUT };
