@@ -1650,8 +1650,12 @@ class SyncWorld extends CacheWorld {
     }
     this.transport!.restore();
     await this.settleAll();
-    // The rows of a group lost since the last connect left, and others came: a count may go 1, 0, 1.
-    if (held.some((g) => !this.srv.access!.has(g))) for (const m of this.mounts) if (m.label.startsWith("comments-count")) m.checked = m.values.length - 1;
+    // The rows of a group lost since the last connect left. Others may have come (a count goes
+    // 1, 0, 1), and the lost ones come back when this step grants the group again.
+    if (held.some((g) => !this.srv.access!.has(g))) {
+      for (const m of this.mounts) if (m.label.startsWith("comments-count")) m.checked = m.values.length - 1;
+      this.checkSliceViews("after a lost group");
+    }
   }
 
   /** The connection closes and opens again, behind by a few commits, maybe past the server's log. */
