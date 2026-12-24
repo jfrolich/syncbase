@@ -70,3 +70,30 @@ fn compaction_leaves_a_field_that_holds_a_large_client_id() {
     BuiltInCrdtMerger::new(&schema).compact("m", "doc", &mut state).unwrap();
     assert_eq!((state.updates, state.checkpoint), (before, vec![]));
 }
+
+/// What a document with nothing in it can do with `update`, while `waiting` waits.
+fn plan(update: &[u8], waiting: &[u8]) -> yjs::Plan {
+    let read = |u| yjs::YjsUpdate::read(u).unwrap();
+    yjs::plan(&read(update), &read(waiting), |_| 0, |_| false)
+}
+
+#[test]
+fn blocks_go_in_when_all_they_need_is_there() {
+    let (now, none) = (|p: yjs::Plan| p.now, &[0, 0][..]);
+    // "a" of client 5, "b" of 6 after it, and one more of 5 after that.
+    let a = [1, 1, 5, 0, 4, 1, 1, 116, 1, 97, 0];
+    let b = [1, 1, 6, 0, 132, 5, 0, 1, 98, 0];
+    let c = [1, 1, 5, 1, 132, 6, 0, 1, 99, 0];
+    let all = yjs::merge_updates(&[c, b].iter().map(|x| &x[..]).chain([&a[..]]).collect::<Vec<_>>()).unwrap();
+    assert_eq!(plan(&a, none), yjs::Plan { now: None, later: vec![] });
+    assert_eq!(plan(&all, none), yjs::Plan { now: None, later: vec![] });
+    // Without "a" all wait, in one update that does not grow when they come again.
+    let held = plan(&c, &plan(&b, none).later).later;
+    assert_eq!(plan(&b, &held).later, held);
+    assert_eq!(now(plan(&a, &held)), Some(all));
+    // Of two blocks with one clock, the one that waits for client 9 stops nothing.
+    let bad = [1, 1, 5, 0, 132, 9, 0, 1, 33, 0];
+    assert_eq!(plan(&a, &bad).now, Some(a.to_vec()));
+    // Deletions wait for their text.
+    assert_eq!(plan(&[0, 1, 5, 1, 0, 1], none).later, [0, 1, 5, 1, 0, 1]);
+}

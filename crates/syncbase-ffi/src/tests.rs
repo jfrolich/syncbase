@@ -1529,20 +1529,73 @@ fn yjs_deletions_wait_for_their_text() {
 }
 
 #[test]
+fn yjs_edits_inside_an_emoji_keep_all_other_text() {
+    let base = yjs(1, 1, 0, &[&[4], &BODY[..], "\u{6}a😀b".as_bytes()].concat());
+    let inside = yjs(1, 2, 0, b"\xc4\x01\x01\x01\x02\x01X");
+    assert_eq!(yjs_text(&[&base, &inside]), "a\u{fffd}X\u{fffd}b");
+    assert_eq!(yjs_text(&[&base, &[0, 1, 1, 1, 2, 1]]), "a\u{fffd}b");
+}
+
+#[test]
+fn yjs_blocks_without_a_place_do_not_stop_the_others() {
+    let hello = yjs(1, 5, 0, &[&[4], &BODY[..], b"\x05hello"].concat());
+    let world = yjs(1, 5, 5, b"\x84\x05\x04\x06 world");
+    for bad in [
+        &[1, 1, 7, 0, 4, 0, 5, 1, 1, b'!', 0][..],                     // the parent is a letter
+        &[2, 1, 8, 0, 132, 7, 0, 1, b'!', 1, 7, 0, 132, 8, 0, 1, b'!', 0], // each waits for the other
+        &[1, 1, 7, 0, 132, 5, 99, 1, b'!', 0],                          // waits forever
+    ] {
+        for order in [[bad, &hello, &world], [&hello, bad, &world], [&world, &hello, bad]] {
+            assert_eq!(yjs_text(&order), "hello world");
+        }
+        let doc = YrsDocument::new();
+        for _ in 0..3 {
+            doc.apply_update(bad.to_vec()).unwrap();
+        }
+        assert!(doc.encode_state_as_update().len() <= bad.len() + 2, "what waits piles up");
+    }
+}
+
+#[test]
+fn yjs_hooks_and_subdocuments_pass_through() {
+    // map.h = new Y.XmlHook("hook"), map.d = a subdocument, then text.
+    let update = yjs(3, 1, 0, &[&b"\x27\x01\x03map\x01h\x05\x04hook\x29\x01\x03map\x01d\x04guid\x76\x00\x04"[..], &BODY, b"\x02hi"].concat());
+    assert_eq!(yjs_text(&[&update]), "hi");
+    let doc = YrsDocument::from_update(update.clone()).unwrap();
+    assert_eq!(doc.encode_state_as_update(), update);
+    assert_eq!(doc.encode_diff(vec![0]).unwrap(), update);
+
+    let hook = yjs(1, 1, 0, b"\x07\x01\x01f\x05\x04hook");
+    let doc = YrsDocument::from_update(hook).unwrap();
+    assert_eq!(doc.get_xml_fragment_json("f".into()).unwrap(), "[]");
+    assert!(doc.xml_set_element_attr("f".into(), vec![0], "a".into(), "1".into()).is_err());
+}
+
+#[test]
+fn yjs_updates_that_would_crash_are_refused() {
+    let large = [1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, b't', 1, b'a', 0];
+    let deep = [&[1, 1, 1, 0, 8, 1, 1, b'a', 1][..], &[117, 1].repeat(100_000), &[126, 0]].concat();
+    let counts = [1, 1, 1, 0, 8, 1, 1, b'a', 255, 255, 255, 255, 15, 126, 0];
+    let doc = YrsDocument::new();
+    doc.set_text("body".into(), "kept".into());
+    let before = doc.encode_state_as_update();
+    for bad in [&large[..], &deep, &counts] {
+        assert!(doc.apply_update(bad.to_vec()).is_err());
+    }
+    assert_eq!(doc.encode_state_as_update(), before);
+    let message = merge_yrs_updates(vec![large.to_vec()]).unwrap_err().to_string();
+    assert_eq!(message, "yrs error: a client id has more than 32 bits");
+    // A value where a text has its characters.
+    let doc = YrsDocument::from_update(yjs(2, 1, 0, &[&[4], &BODY[..], b"\x01a\x88\x01\x00\x01\x7e"].concat())).unwrap();
+    doc.set_text("body".into(), "new".into());
+    assert_eq!(doc.get_text("body".into()), "new");
+}
+
+#[test]
 fn a_new_yjs_node_at_the_start_goes_first() {
     // A fragment that holds <old/> of client 1, below any id made here.
     let doc = YrsDocument::from_update(yjs(1, 1, 0, b"\x07\x01\x01f\x03\x03old")).unwrap();
     doc.xml_insert_nodes_json("f".into(), vec![], 0, r#"{"kind":"element","tag":"new"}"#.into()).unwrap();
     let nodes: serde_json::Value = serde_json::from_str(&doc.get_xml_fragment_json("f".into()).unwrap()).unwrap();
     assert_eq!((nodes[0]["tag"].as_str(), nodes[1]["tag"].as_str()), (Some("new"), Some("old")));
-}
-
-#[test]
-fn a_yjs_client_id_over_32_bits_is_refused() {
-    let large = vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, b't', 1, b'a', 0];
-    let doc = YrsDocument::new();
-    let messages = [doc.apply_update(large.clone()).unwrap_err(), merge_yrs_updates(vec![large]).unwrap_err()];
-    for m in messages {
-        assert_eq!(m.to_string(), "yrs error: a client id has more than 32 bits");
-    }
 }
