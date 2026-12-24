@@ -30,7 +30,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use syncbase_core::codec::{BinReader, BinWriter};
-use syncbase_core::{CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore};
+use syncbase_core::{
+    create_dir_durable, CommittedEvent, Error, Manifest, MutationOp, Result, Value, WalStore,
+};
 
 /// A WAL file is closed and a new one started once it holds this many bytes.
 const ROTATE_BYTES: u64 = 16 << 20;
@@ -125,7 +127,9 @@ fn io(ctx: &Path, e: std::io::Error) -> Error {
     Error::Storage(format!("{}: {e}", ctx.display()))
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
     File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|e| io(dir, e))
@@ -136,7 +140,7 @@ impl ServerWal {
     /// `fsync: false` makes [`Self::sync`] a no-op (relaxed durability).
     pub fn open(root: &Path, fsync: bool) -> Result<Self> {
         let dir = root.join("wal");
-        fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        create_dir_durable(&dir)?;
         let mut list = Vec::new();
         for entry in fs::read_dir(&dir).map_err(|e| io(&dir, e))? {
             let path = entry.map_err(|e| io(&dir, e))?.path();
@@ -740,8 +744,14 @@ impl WalStore for ServerWal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Every directory this thread synced.
+        pub static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
 
     pub fn temp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("sb-wal-{name}-{}", std::process::id()));

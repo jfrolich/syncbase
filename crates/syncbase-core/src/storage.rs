@@ -701,7 +701,7 @@ impl WalStore for MemoryWalStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use fs::{FsObjectStore, FsWalStore};
+pub use fs::{create_dir_durable, FsObjectStore, FsWalStore};
 
 /// Durable file-system stores for native hosts (iOS/Android/desktop/server).
 #[cfg(not(target_arch = "wasm32"))]
@@ -729,6 +729,10 @@ mod fs {
 
     /// Fsync a directory on POSIX so renames, creates, and unlinks survive power loss.
     fn sync_dir(dir: &Path) -> Result<()> {
+        // The parent of a relative path of one part.
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        #[cfg(test)]
+        tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
         #[cfg(unix)]
         {
             let f = File::open(dir).map_err(|e| io_err(&dir.display().to_string(), e))?;
@@ -738,6 +742,21 @@ mod fs {
         #[cfg(not(unix))]
         let _ = dir;
         Ok(())
+    }
+
+    /// Create `dir` and the directories it lies in, and sync each into the one
+    /// that holds it: a power loss would otherwise take a new directory away
+    /// with every synced file in it.
+    pub fn create_dir_durable(dir: &Path) -> Result<()> {
+        let mut holders = Vec::new();
+        let mut at = dir;
+        while !at.as_os_str().is_empty() && !at.exists() {
+            let Some(up) = at.parent() else { break };
+            holders.push(up);
+            at = up;
+        }
+        fs::create_dir_all(dir).map_err(|e| io_err(&dir.display().to_string(), e))?;
+        holders.into_iter().try_for_each(sync_dir)
     }
 
     /// Write `data` to `path` atomically (unique temp file + fsync + rename + parent dir fsync).
@@ -815,7 +834,7 @@ mod fs {
     impl FsObjectStore {
         pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
             let root = root.into();
-            fs::create_dir_all(&root).map_err(|e| io_err(&root.display().to_string(), e))?;
+            create_dir_durable(&root)?;
             Ok(Self {
                 root,
                 cas_lock: Mutex::new(()),
@@ -960,7 +979,7 @@ mod fs {
     impl FsWalStore {
         pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
             let root = root.into();
-            fs::create_dir_all(&root).map_err(|e| io_err(&root.display().to_string(), e))?;
+            create_dir_durable(&root)?;
             Ok(Self {
                 wal_path: root.join("wal.jsonl"),
                 manifest_path: root.join("manifest.json"),
@@ -1106,7 +1125,36 @@ mod fs {
         use super::*;
         use crate::mutation::MutationOp;
         use crate::value::Value;
+        use std::cell::RefCell;
         use std::collections::BTreeMap;
+
+        thread_local! {
+            /// Every directory this thread synced.
+            pub(super) static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn temp(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "syncbase-{name}-{}-{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            dir
+        }
+
+        #[test]
+        fn a_new_directory_is_synced_into_the_one_that_holds_it() {
+            let dir = temp("dirs");
+            let synced = || SYNCED.with(|s| s.take());
+            FsObjectStore::open(dir.join("a/objects")).unwrap();
+            assert_eq!(synced(), [dir.join("a"), dir.clone(), dir.parent().unwrap().into()]);
+            FsWalStore::open(dir.join("a/log")).unwrap();
+            assert_eq!(synced(), [dir.join("a")]);
+            FsObjectStore::open(dir.join("a/objects")).unwrap();
+            assert!(synced().is_empty());
+            let _ = fs::remove_dir_all(&dir);
+        }
 
         fn sample_event(seq: u64, title: &str) -> CommittedEvent {
             let mut fields = BTreeMap::new();

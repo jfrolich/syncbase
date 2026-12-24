@@ -41,7 +41,7 @@ use syncbase_core::{
 use tokio::sync::{broadcast, oneshot};
 
 use crate::auth::Auth;
-use crate::wal::{EventGroups, ServerWal};
+use crate::wal::{sync_dir, EventGroups, ServerWal};
 
 pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
 
@@ -239,10 +239,13 @@ impl Workspace {
     /// Open (or create) the workspace stored in `dir` and start its writer
     /// and job threads.
     pub fn open(dir: &Path, schema: SchemaDescriptor, opts: Options) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| syncbase_core::Error::Storage(format!("{}: {e}", dir.display())))?;
         let wal = ServerWal::open(dir, opts.wal_fsync)?;
         let objects = FsObjectStore::open(dir.join("objects"))?;
+        // Whoever made these may have died before it synced them.
+        sync_dir(dir)?;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
         let mut engine = SyncbaseEngine::open(schema.clone(), objects, wal.clone())?;
         engine.set_defer_jobs(true);
         engine.set_block_cache_bytes(opts.cache_bytes);
@@ -1250,5 +1253,31 @@ impl Dedup {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::tests::{temp, SYNCED};
+
+    fn schema() -> SchemaDescriptor {
+        serde_json::from_str(r#"{"models":{"M":{"name":"M","fields":[{"name":"x","fieldType":"number"},{"name":"y","fieldType":"number"}]}}}"#).unwrap()
+    }
+
+    #[test]
+    fn opening_a_workspace_syncs_its_directory_even_if_another_process_made_it() {
+        let root = temp("dirs");
+        let dir = root.join("ws-w");
+        std::fs::create_dir_all(dir.join("wal")).unwrap();
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        let ws = Workspace::open(&dir, schema(), Options::default()).unwrap();
+        ws.close();
+        let synced = SYNCED.with(|s| s.take());
+        assert!(
+            synced.contains(&dir) && synced.contains(&root),
+            "{synced:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
