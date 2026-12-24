@@ -23,7 +23,7 @@
 //! `evict { keys, seq, headSeq }` when it sees no event of the group,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
 //! closes), `upgrade_required` (then close 4426). A connection that falls
-//! behind the live stream gets
+//! behind the live stream, or whose `lastSeq` was behind when it joined, gets
 //! an empty batch whose `prevSeq` is the head: the client catches up through
 //! `/sync/delta`.
 
@@ -172,6 +172,7 @@ pub fn upgrade(
             binary: false,
             subscriptions: HashSet::new(),
             last_sent: last_seq.max(0.0) as u64,
+            joined: 0,
             lagged: false,
         };
         run(stream, ws, hub, conn).await;
@@ -203,6 +204,8 @@ struct Conn {
     subscriptions: HashSet<u32>,
     /// The head of the last batch sent (`prevSeq` of the next).
     last_sent: u64,
+    /// Commits up to here are not sent live: the client catches up with them.
+    joined: u64,
     /// Commit groups were missed: the next one is replaced by a catch-up nudge.
     lagged: bool,
 }
@@ -273,6 +276,8 @@ async fn run(
 ) {
     let (mut sink, mut source) = stream.split();
     let mut live = ws.subscribe();
+    // Read after subscribing: a commit is in this head, in the stream, or in both.
+    c.joined = ws.durable_head();
     let mut aware = hub.awareness.subscribe();
     // Answers of work done off the loop (commits).
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -403,7 +408,13 @@ async fn on_message(
                     );
                 }
             }
-            Step::Send(ack(c))
+            let mut out = ack(c);
+            if kind == "hello" && c.joined > c.last_sent {
+                // Commits between the client's cursor and its joining went to
+                // nobody: say so, or it would only learn of them with the next.
+                out.push(c.gap(c.joined));
+            }
+            Step::Send(out)
         }
         "unsubscribe" => {
             for h in hashes(msg.get("subscriptions")).unwrap_or_default() {
@@ -554,6 +565,9 @@ impl Conn {
 
     /// The frame a commit group makes for this connection (`broadcastDelta`).
     fn publish(&mut self, p: &Published) -> Option<Message> {
+        if p.head_seq <= self.joined {
+            return None;
+        }
         if std::mem::take(&mut self.lagged) {
             // Some groups never reached this connection: send it to `/sync/delta`.
             return Some(self.gap(p.head_seq));
@@ -580,7 +594,7 @@ impl Conn {
             }
         }
         if !events.is_empty() {
-            let prev = self.last_sent;
+            let prev = self.last_sent.max(self.joined);
             self.last_sent = prev.max(p.head_seq);
             // In one frame: after the events alone the client would not ask for
             // this group again.

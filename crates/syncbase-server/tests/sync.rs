@@ -873,6 +873,42 @@ async fn rows_that_leave_come_with_the_events_of_their_commit() {
     server.close();
 }
 
+/// Commits after a client's cursor and before its socket joined reach it
+/// through a catch-up, of which the server tells it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_joins_behind_the_head_is_told_to_catch_up() {
+    let dir = TempDir::new("join");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    for id in ["x", "y"] {
+        let body = json!({"mutations": [put(id, "Team", id, json!({"name": id}), &["a"])]});
+        call(&mut conn, "POST", "/sync/mutate", "u", "a", body).await;
+    }
+    let mut ws = connect(addr, "u1", "a").await;
+    send_json(
+        &mut ws,
+        json!({"type": "hello", "subscriptions": [], "lastSeq": 1}),
+    )
+    .await;
+    let frame = next(&mut ws).await;
+    let batch = frame.get("batch").unwrap();
+    assert!(event_ids(batch).is_empty());
+    assert_eq!(
+        (num(batch.get("prevSeq")), num(batch.get("headSeq"))),
+        (2.0, 0.0)
+    );
+    // One that knows the head hears nothing.
+    let mut ws = connect(addr, "u2", "a").await;
+    send_json(
+        &mut ws,
+        json!({"type": "hello", "subscriptions": [], "lastSeq": 2}),
+    )
+    .await;
+    send_json(&mut ws, json!({"type": "ping"})).await;
+    assert_eq!(s(next(&mut ws).await.get("type")), "pong");
+    server.close();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn awareness_is_relayed_stamped_and_gone_on_disconnect() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
