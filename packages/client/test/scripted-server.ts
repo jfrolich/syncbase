@@ -408,7 +408,6 @@ export class ScriptedTransport implements SyncTransport {
   readonly conn = new Set<Listener<ConnectionState>>();
   readonly reconnects = new Set<() => void>();
   readonly revokes = new Set<Listener<string[]>>();
-  readonly evicts = new Set<(keys: RowKey[], seq?: number) => void>();
   /** Calls made, for "no row crosses the main thread" accounting. */
   readonly calls = { bootstrap: 0, delta: 0, partial: 0, connect: 0, sent: 0, query: 0 };
   /** Hold `remoteQuery` answers until `releaseQueries` (a slow server). */
@@ -545,10 +544,6 @@ export class ScriptedTransport implements SyncTransport {
   onRevoke(l: Listener<string[]>) {
     this.revokes.add(l);
     return () => this.revokes.delete(l);
-  }
-  onEvict(l: (keys: RowKey[], seq?: number) => void) {
-    this.evicts.add(l);
-    return () => this.evicts.delete(l);
   }
 
   revoke(groups: string[]): void {

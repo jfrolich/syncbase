@@ -184,10 +184,9 @@ function watchRemote<T>(transport: Transport, model: string, load: () => Promise
   const batch = transport.onServerBatch(b => {
     if (b.events.some(({ op }) => matches(op) || (op.op === "batch" && op.ops.some(matches))) || b.evictedKeys?.some(matches)) schedule();
   });
-  const evict = transport.onEvict?.(keys => { if (keys.some(matches)) schedule(); });
   const reconnect = transport.onReconnect?.(refresh);
   refresh();
-  return () => { version++; clearTimeout(timer); batch(); evict?.(); reconnect?.(); };
+  return () => { version++; clearTimeout(timer); batch(); reconnect?.(); };
 }
 
 function localPage(client: LiveHostClient, model: string, sub: number): QueryResult | undefined {

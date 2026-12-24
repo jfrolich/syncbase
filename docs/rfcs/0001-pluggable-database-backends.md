@@ -47,7 +47,7 @@ As of `main` (`4aacc69`), almost all client and edge machinery is **already deco
   2. `GET /sync/partial?model&index&value` → `{ rows, firstSeq, partitionSeqs? }`
   3. `GET /sync/delta?lastSeq&partitionSeqs` → `ServerBatch` (`events`, `headSeq`, `prevSeq`, `partitionSeqs`, `rebootstrapRequired`, `hasMore`)
   4. `WS mutate` / `POST /sync/mutate` → `ServerBatch`
-  5. Live push via `FanoutTarget.broadcastDelta(batch, eventSubHashes, evictionsBySeq)` + `revokeSyncGroups`
+  5. Live push via `FanoutTarget.broadcastDelta(batch)` + `revokeSyncGroups`
 - **Multi-partition client sync:** `MemoryLocalEngine`, `WasmLocalEngine`, `SyncedStore`, and `WebSocketSyncTransport` already track per-partition cursors (`PartitionCursorMap`) and apply independent per-partition `seq` streams without `seq` collisions.
 - **Server-side routing (`PartitionedWorkspaceSequencer`):** Already routes writes, deltas, and hot reads by model (`modelPartitionResolver`) or sync group (`syncGroupPartitionResolver`) to pluggable `PartitionSequencerTarget`s.
 

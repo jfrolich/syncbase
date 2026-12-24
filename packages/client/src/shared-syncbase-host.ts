@@ -637,13 +637,6 @@ export class SharedSyncbaseHost {
         }),
       );
     }
-    if (transport.onEvict) {
-      this._unsubTransport.push(
-        transport.onEvict((keys, seq) => {
-          if (this._sync.active) this._sync.onEvict(keys, seq);
-        }),
-      );
-    }
     if (transport.onUpgradeRequired) {
       this._unsubTransport.push(
         transport.onUpgradeRequired((info) => {

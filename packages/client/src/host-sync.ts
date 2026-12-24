@@ -769,17 +769,6 @@ export class HostSync {
     void this.revoke(groups).catch((err: unknown) => this.fail(err));
   }
 
-  onEvict(keys: RowKey[], seq?: number): void {
-    const epoch = this.authEpoch;
-    const signal = this._socketSignal;
-    void this.enqueue(async () => {
-      const host = await this._deps.ready();
-      if (epoch !== this.authEpoch || signal?.aborted) return;
-      await this.evict(host, keys, seq);
-      this.scopes.parentsChanged(host, keys);
-    }).catch((err: unknown) => this.fail(err));
-  }
-
   onUpgradeRequired(info: UpgradeRequiredInfo): void {
     this._upgradeRequired = info;
     this.pushStatus();

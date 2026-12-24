@@ -169,7 +169,6 @@ interface SimClientNode {
   tab: ReturnType<typeof hostStore>;
   ws: HibernatableWebSocket;
   batchListeners: Set<(b: ServerBatch) => void>;
-  evictListeners: Set<(keys: RowKey[], seq?: number) => void>;
   revokeListeners: Set<(groups: string[]) => void>;
   reconnectListeners: Set<() => void>;
   /** Monotonicity tracker (reset only on explicit rebootstrap). */
@@ -265,7 +264,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   for (let i = 0; i < clientConfigs.length; i++) {
     const cfg = clientConfigs[i]!;
     const batchListeners = new Set<(b: ServerBatch) => void>();
-    const evictListeners = new Set<(keys: RowKey[], seq?: number) => void>();
     const revokeListeners = new Set<(groups: string[]) => void>();
     const reconnectListeners = new Set<() => void>();
 
@@ -343,10 +341,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         return () => batchListeners.delete(l);
       },
       onAwareness: () => () => {},
-      onEvict: (l) => {
-        evictListeners.add(l);
-        return () => evictListeners.delete(l);
-      },
       onRevoke: (l) => {
         revokeListeners.add(l);
         return () => revokeListeners.delete(l);
@@ -377,7 +371,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       tab,
       ws,
       batchListeners,
-      evictListeners,
       revokeListeners,
       reconnectListeners,
       maxObservedHeadSeq: 0,
@@ -424,9 +417,6 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
           }
         }
         for (const l of node.batchListeners) l(f.msg.batch);
-      } else if (f.msg.type === "evict") {
-        const msg = f.msg as { type: "evict"; keys: RowKey[]; seq?: number; headSeq?: number };
-        for (const l of node.evictListeners) l(msg.keys, msg.seq ?? msg.headSeq);
       } else if (f.msg.type === "revoke") {
         node.syncGroups = node.syncGroups.filter((g) => !f.msg.removedGroups.includes(g));
         for (const l of node.revokeListeners) l(f.msg.removedGroups);
