@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use syncbase_core::{
-    schema::LoadStrategy, CommandOpIR, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
+    schema::LoadStrategy, CommandOpIR, Coverage, CommittedEvent, ConditionalGetResult, Manifest, MemoryObjectStore, MemoryWalStore,
     LocalWrite, MutationOp, ObjectEntry, ObjectStore, PutCondition, QuerySpec, ReadView, RowKey, RowState,
     SchemaDescriptor, ServerBatch, SyncFilter, SyncbaseEngine, WalStore,
 };
@@ -223,6 +223,25 @@ pub struct SyncbaseNativeEngine {
     inner: Mutex<Engine>,
 }
 
+/// One list of a partial model: its rows whose index `index` is `key`. Index `id` names one row.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReplicaSlice {
+    pub model: String,
+    pub index: String,
+    pub key: String,
+}
+
+impl ReplicaSlice {
+    fn key(self) -> (String, String, String) {
+        (self.model, self.index, self.key)
+    }
+}
+
+/// Lists, and rows in none of them, that stay in the replica when the app starts
+/// (`LISTS_KEPT` and `ROWS_KEPT` of the browser host).
+const LISTS_KEPT: usize = 200;
+const ROWS_KEPT: usize = 1_000;
+
 /// A server refuses the writes of a message after this many.
 const MAX_MESSAGE_WRITES: usize = 500;
 
@@ -286,6 +305,7 @@ impl SyncbaseNativeEngine {
         let mut engine = SyncbaseEngine::open(schema, AnyObjectStore(objects), AnyWalStore(wal))?;
         // The clients hold part of the server's rows.
         engine.set_replica(true)?;
+        engine.trim_replica(LISTS_KEPT, ROWS_KEPT)?;
         for (name, command) in commands {
             engine.register_command(name, command);
         }
@@ -374,10 +394,46 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.manifest().partition_seqs)
     }
 
-    pub fn replace_replica(&self, rows_json: String, head_seq: u64, partitions_json: String) -> FfiResult<String> {
+    /// Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
+    /// those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
+    pub fn replace_replica(
+        &self,
+        rows_json: String,
+        head_seq: u64,
+        partitions_json: String,
+        groups: Vec<String>,
+        slices: Vec<ReplicaSlice>,
+    ) -> FfiResult<String> {
         let rows = serde_json::from_str(&rows_json)?;
         let partitions = serde_json::from_str(&partitions_json)?;
-        to_json(&self.lock()?.replace_replica(rows, head_seq, partitions)?)
+        let coverage = Coverage { groups: Some(groups.into_iter().collect()), slices: slices.into_iter().map(ReplicaSlice::key).collect() };
+        to_json(&self.lock()?.replace_replica(rows, head_seq, partitions, coverage)?)
+    }
+
+    /// Whether the replica is a whole bootstrap of this schema version. Until then the client
+    /// fetches one, whatever `head_seq` says.
+    pub fn is_complete(&self) -> FfiResult<bool> {
+        Ok(self.lock()?.manifest().coverage.groups.is_some())
+    }
+
+    /// The lists the replica holds whole and, by `id`, its other rows of partial models: what the
+    /// server must be asked to follow.
+    pub fn held_slices(&self) -> FfiResult<Vec<ReplicaSlice>> {
+        Ok(self.lock()?.held_slices()?.into_iter().map(|(model, index, key)| ReplicaSlice { model, index, key }).collect())
+    }
+
+    /// Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
+    pub fn hydrate_slice(&self, slice: ReplicaSlice, rows_json: String) -> FfiResult<String> {
+        let rows = serde_json::from_str(&rows_json)?;
+        to_json(&self.lock()?.hydrate_slice(slice.key(), rows)?)
+    }
+
+    /// The server said which of the sync groups asked for the user has: the rows of the others go.
+    /// Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
+    /// no rows of one of them yet.
+    pub fn confirm_groups(&self, groups: Vec<String>) -> FfiResult<String> {
+        let (affected, lacks) = self.lock()?.confirm_groups(&groups.into_iter().collect())?;
+        to_json(&serde_json::json!({ "affected": affected, "lacks": lacks }))
     }
 
     /// Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.

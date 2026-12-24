@@ -1,6 +1,8 @@
 package dev.syncbase
 
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -215,6 +217,83 @@ class SyncbaseSyncTest {
             assertTrue("/sync/bootstrap" !in paths, "$paths")
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    private fun reopened(kind: String) = sync(kind) {
+        val dir = Files.createTempDirectory("syncbase-kotlin-groups-").toFile()
+        try {
+            val ann = client("ann")
+            ann.connect()
+            val task = ann.task("a")
+            val secret = ann.task("b", group = "team:b", home = "p2")
+            val (changed, deleted, moved) = List(3) { ann.card("card $it", "todo") }
+            until("confirmed") { ann.pendingCount.value == 0 }
+            fun bob(paths: MutableList<String> = mutableListOf()) = client("bob", storageDir = dir.path, paths = paths)
+            val written = bob().run {
+                connect()
+                loadSlice("Card", "list", "todo")
+                val written = card("by bob", "done")
+                until("confirmed") { pendingCount.value == 0 }
+                assertNotNull(row("Task", secret))
+                close()
+                clients.remove(this)
+                written
+            }
+            ann.update("Card", changed, mapOf("title" to "changed"))
+            ann.update("Card", written, mapOf("title" to "changed"), partition = if (split) "p1" else null)
+            ann.delete("Card", deleted)
+            ann.write(JSONObject().put("op", "patch").put("model", "Card").put("id", moved).put("fields", JSONObject()).put("syncGroups", JSONArray(listOf("team:b"))))
+            until("confirmed") { ann.pendingCount.value == 0 }
+            control("groups?user=bob&groups=team:a")
+
+            bob().run {
+                assertNotNull(row("Task", secret), "offline it shows what it saved")
+                connect()
+                assertNull(row("Task", secret))
+                assertNotNull(row("Task", task))
+                assertNull(row("Card", deleted))
+                assertNull(row("Card", moved))
+                assertEquals(listOf("changed", "changed"), listOf(changed, written).map { value("Card", it, "title") })
+                // The list is still followed.
+                val entered = ann.card("entered", "todo")
+                until("a row that enters it arrives") { row("Card", entered) != null }
+                close()
+                clients.remove(this)
+            }
+            control("groups?user=bob&groups=team:a,team:b")
+            bob().run {
+                connect()
+                assertNotNull(row("Task", secret))
+                assertNotNull(row("Card", moved), "the lists come with the rows of the new group")
+                assertNull(row("Card", deleted))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a reopened client shows what the user may see now`() = reopened("standalone")
+
+    @Test
+    fun `a reopened client shows what the user may see now, with partitions`() = reopened("partitioned")
+
+    @Test
+    fun `loading a list twice waits for its rows both times`() = sync {
+        val ann = client("ann")
+        ann.connect()
+        val card = ann.card("card", "todo")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        val bob = client("bob")
+        bob.connect()
+        coroutineScope {
+            repeat(2) {
+                launch {
+                    bob.loadSlice("Card", "list", "todo")
+                    assertNotNull(bob.row("Card", card))
+                }
+            }
         }
     }
 

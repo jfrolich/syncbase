@@ -783,6 +783,13 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func compactAll(tombstoneWatermark: UInt64) throws  -> String?
     
     /**
+     * The server said which of the sync groups asked for the user has: the rows of the others go.
+     * Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
+     * no rows of one of them yet.
+     */
+    func confirmGroups(groups: [String]) throws  -> String
+    
+    /**
      * Number of rows matching `spec.filter` in the named fork overlay.
      */
     func countQueryInOverlayJson(overlay: String, specJson: String, filterJson: String?) throws  -> UInt64
@@ -836,10 +843,27 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func headSeq()  -> UInt64
     
     /**
+     * The lists the replica holds whole and, by `id`, its other rows of partial models: what the
+     * server must be asked to follow.
+     */
+    func heldSlices() throws  -> [ReplicaSlice]
+    
+    /**
      * Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
      * Returns `AffectedRow[]`.
      */
     func hydrateRows(rowsJson: String, headSeq: UInt64?) throws  -> String
+    
+    /**
+     * Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
+     */
+    func hydrateSlice(slice: ReplicaSlice, rowsJson: String) throws  -> String
+    
+    /**
+     * Whether the replica is a whole bootstrap of this schema version. Until then the client
+     * fetches one, whatever `head_seq` says.
+     */
+    func isComplete() throws  -> Bool
     
     /**
      * Names of the named overlays, sorted.
@@ -890,7 +914,11 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
      */
     func queryJson(specJson: String, filterJson: String?) throws  -> String
     
-    func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String) throws  -> String
+    /**
+     * Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
+     * those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
+     */
+    func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String, groups: [String], slices: [ReplicaSlice]) throws  -> String
     
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
@@ -1096,6 +1124,19 @@ open func compactAll(tombstoneWatermark: UInt64)throws  -> String? {
 }
     
     /**
+     * The server said which of the sync groups asked for the user has: the rows of the others go.
+     * Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
+     * no rows of one of them yet.
+     */
+open func confirmGroups(groups: [String])throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(groups),$0
+    )
+})
+}
+    
+    /**
      * Number of rows matching `spec.filter` in the named fork overlay.
      */
 open func countQueryInOverlayJson(overlay: String, specJson: String, filterJson: String?)throws  -> UInt64 {
@@ -1216,6 +1257,17 @@ open func headSeq() -> UInt64 {
 }
     
     /**
+     * The lists the replica holds whole and, by `id`, its other rows of partial models: what the
+     * server must be asked to follow.
+     */
+open func heldSlices()throws  -> [ReplicaSlice] {
+    return try  FfiConverterSequenceTypeReplicaSlice.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_held_slices(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
      * Returns `AffectedRow[]`.
      */
@@ -1224,6 +1276,29 @@ open func hydrateRows(rowsJson: String, headSeq: UInt64?)throws  -> String {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows(self.uniffiClonePointer(),
         FfiConverterString.lower(rowsJson),
         FfiConverterOptionUInt64.lower(headSeq),$0
+    )
+})
+}
+    
+    /**
+     * Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
+     */
+open func hydrateSlice(slice: ReplicaSlice, rowsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice(self.uniffiClonePointer(),
+        FfiConverterTypeReplicaSlice.lower(slice),
+        FfiConverterString.lower(rowsJson),$0
+    )
+})
+}
+    
+    /**
+     * Whether the replica is a whole bootstrap of this schema version. Until then the client
+     * fetches one, whatever `head_seq` says.
+     */
+open func isComplete()throws  -> Bool {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
+    uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1330,12 +1405,18 @@ open func queryJson(specJson: String, filterJson: String?)throws  -> String {
 })
 }
     
-open func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String)throws  -> String {
+    /**
+     * Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
+     * those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
+     */
+open func replaceReplica(rowsJson: String, headSeq: UInt64, partitionsJson: String, groups: [String], slices: [ReplicaSlice])throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(self.uniffiClonePointer(),
         FfiConverterString.lower(rowsJson),
         FfiConverterUInt64.lower(headSeq),
-        FfiConverterString.lower(partitionsJson),$0
+        FfiConverterString.lower(partitionsJson),
+        FfiConverterSequenceString.lower(groups),
+        FfiConverterSequenceTypeReplicaSlice.lower(slices),$0
     )
 })
 }
@@ -2012,6 +2093,83 @@ public func FfiConverterTypeYrsDocument_lower(_ value: YrsDocument) -> UnsafeMut
 
 
 /**
+ * One list of a partial model: its rows whose index `index` is `key`. Index `id` names one row.
+ */
+public struct ReplicaSlice {
+    public var model: String
+    public var index: String
+    public var key: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(model: String, index: String, key: String) {
+        self.model = model
+        self.index = index
+        self.key = key
+    }
+}
+
+
+
+extension ReplicaSlice: Equatable, Hashable {
+    public static func ==(lhs: ReplicaSlice, rhs: ReplicaSlice) -> Bool {
+        if lhs.model != rhs.model {
+            return false
+        }
+        if lhs.index != rhs.index {
+            return false
+        }
+        if lhs.key != rhs.key {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(model)
+        hasher.combine(index)
+        hasher.combine(key)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReplicaSlice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReplicaSlice {
+        return
+            try ReplicaSlice(
+                model: FfiConverterString.read(from: &buf), 
+                index: FfiConverterString.read(from: &buf), 
+                key: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReplicaSlice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.model, into: &buf)
+        FfiConverterString.write(value.index, into: &buf)
+        FfiConverterString.write(value.key, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReplicaSlice_lift(_ buf: RustBuffer) throws -> ReplicaSlice {
+    return try FfiConverterTypeReplicaSlice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReplicaSlice_lower(_ value: ReplicaSlice) -> RustBuffer {
+    return FfiConverterTypeReplicaSlice.lower(value)
+}
+
+
+/**
  * Error surfaced to Swift (`throws`) and Kotlin (exceptions).
  */
 public enum FfiError {
@@ -2276,6 +2434,31 @@ fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeReplicaSlice: FfiConverterRustBuffer {
+    typealias SwiftType = [ReplicaSlice]
+
+    public static func write(_ value: [ReplicaSlice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeReplicaSlice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ReplicaSlice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ReplicaSlice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeReplicaSlice.read(from: &buf))
+        }
+        return seq
+    }
+}
 /**
  * `pending_mutations_json` output as the server's `mutations` (bytes as `$bytes`).
  */
@@ -2521,6 +2704,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups() != 2267) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json() != 15391) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2551,7 +2737,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_head_seq() != 15234) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_held_slices() != 32777) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 17567) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete() != 51382) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750) {
@@ -2581,7 +2776,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json() != 33095) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica() != 18756) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica() != 4347) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index() != 29904) {

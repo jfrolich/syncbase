@@ -727,6 +727,16 @@ impl WasmEngine {
         }
     }
 
+    /// Rows of `models` (a JSON array) that no slice of `slices` (`[model, index, key]`) holds, as
+    /// JSON row keys, the ones that changed last first.
+    #[wasm_bindgen(js_name = uncoveredRows)]
+    pub fn uncovered_rows(&self, models_json: &str, slices_json: &str) -> Result<String, JsValue> {
+        let models: Vec<String> = serde_json::from_str(models_json).map_err(to_js_err)?;
+        let slices: Vec<(String, String, String)> = serde_json::from_str(slices_json).map_err(to_js_err)?;
+        let rows = self.inner.uncovered_rows(&models, &slices).map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = scanModel)]
     pub fn scan_model(&self, model: &str, filter_json: Option<String>) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {

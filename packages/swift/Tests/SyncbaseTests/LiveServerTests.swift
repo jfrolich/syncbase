@@ -20,9 +20,9 @@ final class LiveServerTests: XCTestCase {
         try JSONDecoder().decode(Workspace.self, from: try await Self.post("/new/standalone"))
     }
 
-    private func client(_ made: Workspace, _ user: String) throws -> SyncbaseClient {
+    private func client(_ made: Workspace, _ user: String, storage: URL? = nil) throws -> SyncbaseClient {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: ["team:a", "team:b"], schemaVersion: 2,
+            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: ["team:a", "team:b"], storageDirectory: storage, schemaVersion: 2,
             commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}}]"#
         ))
         addTeardownBlock { await client.disconnect() }
@@ -60,6 +60,69 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(ann.rejections.count, 1)
         try bob.update("Card", id: cards[0], fields: ["title": "by bob"])
         try await until("bob's change") { ann.row("Card", cards[0])?["title"]?.stringValue == "by bob" }
+    }
+
+    func testAReopenedClientShowsWhatTheUserMaySeeNow() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace()
+        let ann = try client(made, "ann")
+        let secret = id(), changed = id(), deleted = id(), moved = id(), written = id(), paged = id()
+        try ann.create("Task", id: secret, fields: ["title": "b"], syncGroups: ["team:b"])
+        for card in [changed, deleted, moved] { try ann.create("Card", id: card, fields: ["title": "old", "list": "todo"], syncGroups: ["team:a"]) }
+        try ann.create("Card", id: paged, fields: ["title": "old", "list": "page"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await until("confirmed") { ann.pendingCount == 0 }
+        let todo = SyncbaseSlice(model: "Card", field: "list", value: "todo")
+        do {
+            let bob = try client(made, "bob", storage: dir)
+            try await bob.connect()
+            try await bob.loadSlice(todo)
+            try await bob.loadQuery(SyncbaseQuery("Card").where("list", "page").limit(5))
+            try bob.create("Card", id: written, fields: ["title": "by bob", "list": "done"], syncGroups: ["team:a"])
+            try await until("confirmed") { bob.pendingCount == 0 }
+            XCTAssertNotNil(bob.row("Task", secret))
+            bob.disconnect()
+        }
+        for card in [changed, written, paged] { try ann.update("Card", id: card, fields: ["title": "changed"]) }
+        try ann.delete("Card", id: deleted)
+        try ann.write(["op": "patch", "model": "Card", "id": moved, "fields": [String: Any](), "syncGroups": ["team:b"]])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        _ = try await Self.post("/\(made.id)/groups?user=bob&groups=team:a")
+        do {
+            let bob = try client(made, "bob", storage: dir)
+            XCTAssertNotNil(bob.row("Task", secret), "offline it shows what it saved")
+            try await bob.connect()
+            for gone in [bob.row("Task", secret), bob.row("Card", deleted), bob.row("Card", moved)] { XCTAssertNil(gone) }
+            for card in [changed, written, paged] { XCTAssertEqual(bob.row("Card", card)?["title"]?.stringValue, "changed") }
+            let entered = id()
+            try ann.create("Card", id: entered, fields: ["title": "new", "list": "todo"], syncGroups: ["team:a"])
+            try await until("a row that enters the list") { bob.row("Card", entered) != nil }
+            bob.disconnect()
+        }
+        _ = try await Self.post("/\(made.id)/groups?user=bob&groups=team:a,team:b")
+        let bob = try client(made, "bob", storage: dir)
+        try await bob.connect()
+        XCTAssertNotNil(bob.row("Task", secret))
+        XCTAssertNotNil(bob.row("Card", moved), "the lists come with the rows of the new group")
+        XCTAssertNil(bob.row("Card", deleted))
+    }
+
+    func testLoadingAListTwiceWaitsForItsRowsBothTimes() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        let card = id()
+        try ann.create("Card", id: card, fields: ["title": "c", "list": "todo"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await until("confirmed") { ann.pendingCount == 0 }
+        try await bob.connect()
+        let loads = (0 ..< 2).map { _ in
+            Task {
+                try await bob.loadSlice(SyncbaseSlice(model: "Card", field: "list", value: "todo"))
+                return bob.row("Card", card) != nil
+            }
+        }
+        for load in loads { let there = try await load.value; XCTAssertTrue(there) }
     }
 
     func testANewSnapshotKeepsTheRowsOfPartialModels() async throws {

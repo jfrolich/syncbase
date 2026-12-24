@@ -5,7 +5,8 @@
  * `POST /new/standalone` and `POST /new/partitioned` (a row is in the partition its field
  * `home` names, `p1` or `p2`) start an empty workspace: `{ id, url, schemaJson }`. `POST /:id/cut`
  * closes its sockets, `/:id/flush` moves the log to segments (a client behind it must bootstrap
- * again), `/:id/revoke?user=&group=` takes a group away.
+ * again), `/:id/revoke?user=&group=` takes a group away, `/:id/groups?user=&groups=` sets the
+ * groups a user has from the next request on, without telling the ones connected.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -47,24 +48,29 @@ const resolver: PartitionResolver = {
   },
   partitionsForUser: () => PARTITIONS,
 };
-/** `outsider` is unknown; anyone else is in both teams. */
-const authenticate = (req: Request): AuthenticatedUser | null => {
+/** The groups of each user, when not both teams. */
+type Members = Map<string, string[]>;
+/** `outsider` is unknown. */
+const authenticator = (members: Members) => (req: Request): AuthenticatedUser | null => {
   const userId = new URL(req.url).searchParams.get("user") ?? req.headers.get("x-user");
-  return userId && userId !== "outsider" ? { workspaceId: "ws", userId, syncGroups: GROUPS } : null;
+  return userId && userId !== "outsider" ? { workspaceId: "ws", userId, syncGroups: members.get(userId) ?? GROUPS } : null;
 };
 
-interface Workspace { url: string; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void }
+interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void }
 
 async function standalone(): Promise<Workspace> {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-native-"));
+  const members: Members = new Map();
   const server = await createStandaloneSyncbaseServer({ workspaceId: "ws", models: [Task, Card], commands, beforeWrite, dataDir,
-    authenticate, schemaVersion: 2, minClientSchemaVersion: 2, flushThresholdEvents: 1_000_000 });
-  return { url: server.url, fanout: () => server.fanout, flush: () => server.sequencer.flushL0ToR2(),
+    authenticate: authenticator(members), schemaVersion: 2, minClientSchemaVersion: 2, flushThresholdEvents: 1_000_000 });
+  return { url: server.url, members, fanout: () => server.fanout, flush: () => server.sequencer.flushL0ToR2(),
     close() { server.close(); rmSync(dataDir, { recursive: true, force: true }); } };
 }
 
 async function partitioned(): Promise<Workspace> {
   const objectStore = new MemoryObjectStore();
+  const members: Members = new Map();
+  const authenticate = authenticator(members);
   const parts: Map<string, WorkspaceSequencer> = new Map(PARTITIONS.map(partitionId => [partitionId, new WorkspaceSequencer({ workspaceId: "ws", partitionId, schema,
     sql: openDiskSqlite(":memory:").sql, objectStore, commands, beforeWrite, flushThresholdEvents: 1_000_000,
     fanoutTargets: [{ broadcastDelta: batch => fanout.broadcastDelta(batch) }] })]));
@@ -96,7 +102,7 @@ async function partitioned(): Promise<Workspace> {
       close: ws => fanout.onWebSocketClose(ws.data.adapter!),
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, fanout: () => fanout,
+  return { url: `http://127.0.0.1:${server.port}`, members, fanout: () => fanout,
     flush: () => Promise.all([...parts.values()].map(p => p.flushL0ToR2())),
     close() { fanout.dispose(); void server.stop(true); } };
 }
@@ -115,6 +121,7 @@ const control = Bun.serve({
     if (action === "cut") workspace.fanout().closeAllSockets();
     else if (action === "flush") await workspace.flush();
     else if (action === "revoke") await workspace.fanout().revokeSyncGroups(url.searchParams.get("user")!, [url.searchParams.get("group")!]);
+    else if (action === "groups") workspace.members.set(url.searchParams.get("user")!, url.searchParams.get("groups")!.split(",").filter(Boolean));
     else return new Response(null, { status: 404 });
     return Response.json({});
   },

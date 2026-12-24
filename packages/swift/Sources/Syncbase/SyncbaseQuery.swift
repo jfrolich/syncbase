@@ -151,6 +151,12 @@ public struct SyncbaseSlice: Hashable, Sendable {
         self.value = value
     }
 
+    init(_ slice: ReplicaSlice) {
+        self.init(model: slice.model, field: slice.index, value: slice.key)
+    }
+
+    var engineSlice: ReplicaSlice { ReplicaSlice(model: model, index: field, key: value) }
+
     /// The hash the server tags this slice's events with.
     var subscription: UInt32 { subscriptionHash(model: model, indexName: field, keyValue: value) }
 }

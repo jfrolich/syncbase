@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,31 @@ pub struct Manifest {
     /// reopen replays the WAL by the same rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replica: bool,
+    /// What a native client's replica is complete for
+    /// (`SyncbaseEngine::replace_replica`).
+    #[serde(default, skip_serializing_if = "Coverage::is_none")]
+    pub coverage: Coverage,
+}
+
+/// One list of a partial model: `(model, index, key)`. Index `id` names one row.
+pub type SliceKey = (String, String, String);
+
+/// The server's rows a replica holds, saved in the manifest that holds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coverage {
+    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap of
+    /// this schema version was saved, so the client must fetch one, whatever `head_seq` says.
+    pub groups: Option<BTreeSet<String>>,
+    /// The lists of partial models it holds whole, the one loaded longest ago first. Rows held by
+    /// their id are not named: `SyncbaseEngine::held_slices` finds them.
+    pub slices: Vec<SliceKey>,
+}
+
+impl Coverage {
+    fn is_none(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// What a [`ReplayRecord`] does to the memtable.
@@ -158,6 +183,7 @@ impl Default for Manifest {
             index: IndexManifest::default(),
             replay: Vec::new(),
             replica: false,
+            coverage: Coverage::default(),
         }
     }
 }

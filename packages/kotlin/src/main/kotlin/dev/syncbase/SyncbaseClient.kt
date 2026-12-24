@@ -3,10 +3,12 @@ package dev.syncbase
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -22,7 +24,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
@@ -40,6 +41,7 @@ import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.syncbase_ffi.ReplicaSlice
 import uniffi.syncbase_ffi.SyncbaseNativeEngine
 import uniffi.syncbase_ffi.YrsDocument
 import uniffi.syncbase_ffi.clientQueryResultFromEngine
@@ -218,10 +220,6 @@ class SyncbaseClient(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private data class Slice(val model: String, val index: String, val value: String) {
-        val hash: UInt get() = subscriptionHash(model, index, value)
-    }
-
     /**
      * The model hash (`subscriptionHash(model, "*", "")`) of each instant model: the bootstrap
      * carries them whole, so a subscription set names them, or the server filters their events
@@ -235,9 +233,14 @@ class SyncbaseClient(
             .toSet()
     }
 
-    /** The slices the app loaded, and the rows its writes changed (by `id`). Guarded by itself. */
-    private val loaded = LinkedHashSet<Slice>()
-    private val written = LinkedHashSet<Slice>()
+    /**
+     * What the server is asked to follow of partial models: the lists the app loaded, and single
+     * rows (index `id`) that writes changed or a saved replica holds. Guarded by itself.
+     */
+    private val followed = LinkedHashSet(engine.heldSlices())
+
+    /** The lists being loaded. Guarded by `followed`. */
+    private val loading = HashMap<ReplicaSlice, Deferred<Unit>>()
 
     /** Held by work that changes the confirmed rows (bootstraps, catch-ups, batches, loads), one at a time. */
     private val replica = Mutex()
@@ -410,7 +413,7 @@ class SyncbaseClient(
 
     /** One connection, from the hello to its loss, which throws. `opened` runs once the replica caught up. */
     private suspend fun runConnection(opened: () -> Unit) = coroutineScope {
-        replica.withLock { if (engine.headSeq() == 0uL) bootstrap() }
+        replica.withLock { if (!engine.isComplete()) bootstrap() }
         val ready = CompletableDeferred<Unit>()
         opening = ready
         val link = openSocket()
@@ -435,9 +438,13 @@ class SyncbaseClient(
                 throw IOException("the server did not answer the hello")
             }
             replica.withLock {
-                val vector = ack?.optJSONObject("partitionSeqs")?.seqs()
-                if (vector != null && !vector.keys.containsAll(heldPartitions().keys)) bootstrap()
-                catchUp(ack?.getLong("headSeq"), vector)
+                val vector = ack.optJSONObject("partitionSeqs")?.seqs()
+                val lost = vector != null && !vector.keys.containsAll(heldPartitions().keys)
+                // The user may have lost or gained groups since the replica was saved.
+                val lacks = JSONObject(engine.confirmGroups(ack.givenGroups())).getBoolean("lacks")
+                changed()
+                if (lost || lacks) bootstrap()
+                catchUp(if (ack.has("headSeq")) ack.getLong("headSeq") else null, vector)
             }
             early.forEach { receive(it) }
             this@SyncbaseClient.link = link
@@ -459,13 +466,13 @@ class SyncbaseClient(
         }
     }
 
-    private suspend fun awaitHelloAck(link: Link, early: MutableList<JSONObject>): JSONObject? {
+    private suspend fun awaitHelloAck(link: Link, early: MutableList<JSONObject>): JSONObject {
         while (true) {
             val frame = link.next()
             when (frame.optString("type")) {
                 "hello_ack" -> return frame
                 "upgrade_required" -> throw SyncbaseUpgradeRequiredException(frame.optString("reason"))
-                "subscribed" -> if (frame.optJSONArray("capabilities")?.strings()?.contains("hello_ack") != true) return null
+                "subscribed" -> if (frame.optJSONArray("capabilities")?.strings()?.contains("hello_ack") != true) return frame
                 else -> early.add(frame)
             }
         }
@@ -531,36 +538,41 @@ class SyncbaseClient(
         return JSONObject(if (binary) decodeWireJson(bytes) else bytes.toString(Charsets.UTF_8))
     }
 
+    /** Which of the groups asked for the user has, as the server says in an answer. */
+    private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups
+
     private val groupsParam get() = mapOf("syncGroups" to config.syncGroups.joinToString(","))
 
     // --- Sync (every function below runs with `replica` held) ---
 
-    /** Replace the confirmed rows with the server's: the instant models, and the rows of partial ones held here. */
+    /**
+     * Replace the confirmed rows with the server's: the instant models, and the rows of partial ones
+     * held here. In one step once all are read, so a failed read or a killed app leaves the old ones.
+     */
     private suspend fun bootstrap() {
         val instant = fetch("sync/bootstrap", groupsParam)
-        // Fetched before the replica is cleared, so a failed read leaves it as it was.
-        val partial = fetchSlices(synchronized(loaded) { (loaded + written).toList() })
+        val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
+        val rows = instant.getJSONArray("rows").objects() + fetchSlices(slices)
         engine.replaceReplica(
-            engineRowsFromServer(instant.getJSONArray("rows").toString()),
+            engineRowsFromServer(JSONArray(rows).toString()),
             instant.getLong("headSeq").toULong(),
             (instant.optJSONObject("partitionSeqs") ?: JSONObject()).toString(),
+            instant.givenGroups(),
+            slices,
         )
-        hydrate(partial)
-    }
-
-    private suspend fun fetchSlices(slices: List<Slice>): List<JSONObject> =
-        slices.chunked(SLICES_PER_REQUEST).flatMap { part ->
-            val requests = part.map {
-                JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.value)
-                    .put("syncGroups", JSONArray(config.syncGroups))
-            }
-            fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests))).getJSONArray("results").objects()
-        }
-
-    private fun hydrate(results: List<JSONObject>) {
-        for (result in results) engine.hydrateRows(engineRowsFromServer(result.getJSONArray("rows").toString()), null)
         changed()
     }
+
+    /** The rows of `slices`, as the server sends them. */
+    private suspend fun fetchSlices(slices: List<ReplicaSlice>): List<JSONObject> =
+        slices.chunked(SLICES_PER_REQUEST).flatMap { part ->
+            val requests = part.map {
+                JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.key)
+                    .put("syncGroups", JSONArray(config.syncGroups))
+            }
+            fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests)))
+                .getJSONArray("results").objects().flatMap { it.getJSONArray("rows").objects() }
+        }
 
     /** Read the server's changes in pages until the replica covers `vector`, or `head` without partitions, or all of them. */
     private suspend fun catchUp(head: Long?, vector: Map<String, Long>? = null) {
@@ -626,10 +638,6 @@ class SyncbaseClient(
         when (frame.optString("type")) {
             "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
             "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
-            "evict" -> frame.optJSONArray("keys")?.let {
-                replica.withLock { engine.evictRows(it.toString()) }
-                changed()
-            }
             "revoke" -> frame.optJSONArray("removedGroups")?.let {
                 replica.withLock { engine.purgeUnauthorizedRows(config.syncGroups - it.strings().toSet()) }
                 changed()
@@ -665,7 +673,7 @@ class SyncbaseClient(
      * client the events of these and filters out the rest.
      */
     private fun subscriptions(): JSONArray {
-        val hashes = instantModelHashes + synchronized(loaded) { (loaded + written).map { it.hash } }
+        val hashes = instantModelHashes + synchronized(followed) { followed.map { subscriptionHash(it.model, it.index, it.key) } }
         return JSONArray(hashes.map { it.toLong() }.sorted())
     }
 
@@ -686,17 +694,28 @@ class SyncbaseClient(
      * Load a partial model's slice (`/sync/partial`): every row of `model` whose index `index` is
      * `value`, kept current from then on.
      */
-    suspend fun loadSlice(model: String, index: String, value: String) = withContext(Dispatchers.IO) {
-        val slice = Slice(model, index, value)
-        if (!synchronized(loaded) { loaded.add(slice) }) return@withContext
+    suspend fun loadSlice(model: String, index: String, value: String) {
+        val slice = ReplicaSlice(model, index, value)
+        synchronized(followed) {
+            loading[slice] ?: if (followed.add(slice)) scope.async { load(slice) }.also { loading[slice] = it } else null
+        }?.await()
+    }
+
+    private suspend fun load(slice: ReplicaSlice) {
         try {
             // Subscribed first: an event committed after the rows were read arrives live, and waits
             // for them (`replica`).
             syncSubscriptions()
-            replica.withLock { hydrate(fetchSlices(listOf(slice))) }
+            replica.withLock {
+                engine.hydrateSlice(slice, engineRowsFromServer(JSONArray(fetchSlices(listOf(slice))).toString()))
+                changed()
+            }
         } catch (e: Throwable) {
-            synchronized(loaded) { loaded.remove(slice) }
+            // Unless a bootstrap brought it meanwhile.
+            synchronized(followed) { if (slice !in engine.heldSlices()) followed.remove(slice) }
             throw e
+        } finally {
+            synchronized(followed) { loading.remove(slice) }
         }
     }
 
@@ -772,8 +791,8 @@ class SyncbaseClient(
             // The server sends a connection only the events it subscribes to, its own included: a
             // row of a partial model is subscribed by id, so the write's confirmation comes back.
             // Nothing is taken from the queue before the wait, so a later write cannot overtake it.
-            val rows = next.getJSONArray("rows").objects().map { Slice(it.getString("model"), "id", it.getString("id")) }
-            if (synchronized(loaded) { written.addAll(rows) }) {
+            val rows = next.getJSONArray("rows").objects().map { ReplicaSlice(it.getString("model"), "id", it.getString("id")) }
+            if (synchronized(followed) { followed.addAll(rows) }) {
                 syncSubscriptions()
                 continue
             }

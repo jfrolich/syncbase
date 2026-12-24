@@ -17,7 +17,7 @@ use crate::index::{index_object_key, DeleteSets};
 use crate::layer::{
     get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, MemStack, ReadView, SegmentFooters,
 };
-use crate::manifest::{IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta};
+use crate::manifest::{Coverage, IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta, SliceKey};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
     CommandRegistry, CommittedEvent, CrdtMerger, LocalWrite, MutationOp, PendingMutation,
@@ -26,7 +26,7 @@ use crate::overlay::OptimisticOverlay;
 use crate::protocol::{subscription_hash, AffectedRow, IdClash, ServerBatch, SyncFilter};
 use crate::query::index_exec::view_exec::{full_text_lens, TailMasks};
 use crate::query::index_exec::ReadCaches;
-use crate::schema::SchemaDescriptor;
+use crate::schema::{LoadStrategy, SchemaDescriptor};
 use crate::schema_ir::MigrationIR;
 use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
 use crate::storage::{MemoryObjectStore, ObjectStore, WalStore};
@@ -351,6 +351,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     pub fn set_schema_version(&mut self, version: u32) -> Result<()> {
+        if self.manifest.schema_version != version.max(1) {
+            // The rows are of the old schema: the server sends them again.
+            self.manifest.coverage.groups = None;
+        }
         self.manifest.schema_version = version.max(1);
         self.wal.save_manifest(&self.manifest)
     }
@@ -796,7 +800,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 keys.insert(key.clone());
                 staged.remove(key);
             }
-            let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)))?;
+            let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)), None)?;
             self.clashes.report(clashes);
             touched.extend(affected.into_iter().map(|r| r.key));
         } else {
@@ -896,7 +900,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if !replacing.is_empty() {
             self.finish_jobs()?;
             let keys = replacing.iter().map(|(k, _)| k.clone()).collect();
-            touched.extend(self.publish_rows(keys, replacing, None)?.into_iter().map(|r| r.key));
+            touched.extend(self.publish_rows(keys, replacing, None, None)?.into_iter().map(|r| r.key));
         }
         self.clashes.report(clashes);
         let bases = self.read_hydration_bases(&rows)?;
@@ -1659,6 +1663,80 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .into_iter()
             .filter(|(_, r)| include_tombstones || !r.is_deleted())
             .collect())
+    }
+
+    /// The confirmed rows of `models` that none of `slices` (`(model, index, key)`; index `id`: one
+    /// row) holds, the ones that changed last first. A host cleans them up, or follows them by ID,
+    /// when it opens a replica.
+    pub fn uncovered_rows(&self, models: &[String], slices: &[(String, String, String)]) -> Result<Vec<RowKey>> {
+        let view = self.confirmed_view();
+        let mut covered: BTreeSet<RowKey> = BTreeSet::new();
+        for (model, index, key) in slices {
+            if index == "id" {
+                covered.insert(RowKey::new(model, key));
+            } else {
+                covered.extend(view.scan_index(model, index, key, None)?.into_iter().map(|(k, _)| k));
+            }
+        }
+        let mut out = Vec::new();
+        for model in models {
+            out.extend(view.scan_model(model, None)?.into_iter().filter(|(k, _)| !covered.contains(k)));
+        }
+        out.sort_by_key(|(_, row)| std::cmp::Reverse(row.updated_seq));
+        Ok(out.into_iter().map(|(k, _)| k).collect())
+    }
+
+    /// The lists the replica holds whole and, by `id`, its other rows of partial models: what a
+    /// client asks the server to follow, and to send again with a new bootstrap.
+    pub fn held_slices(&self) -> Result<Vec<SliceKey>> {
+        let mut slices = self.manifest.coverage.slices.clone();
+        // The app's schema may have changed since they were saved.
+        slices.retain(|(model, index, _)| self.schema.models.get(model).is_some_and(|m| {
+            m.load_strategy == LoadStrategy::Partial
+                && (m.fields.iter().any(|f| &f.name == index) || m.indexes.iter().any(|i| &i.name == index))
+        }));
+        let partial: Vec<String> = self.schema.models.values()
+            .filter(|m| m.load_strategy == LoadStrategy::Partial).map(|m| m.name.clone()).collect();
+        let rows = self.uncovered_rows(&partial, &slices)?;
+        slices.extend(rows.into_iter().map(|k| (k.model, "id".into(), k.id)));
+        Ok(slices)
+    }
+
+    /// The only cleanup of a native client's replica, as the app starts: the `lists` loaded last
+    /// and, of the rows in none of them, the `rows` changed last stay.
+    pub fn trim_replica(&mut self, lists: usize, rows: usize) -> Result<()> {
+        // Saved with the next manifest: until then a restart just drops them again.
+        let slices = &mut self.manifest.coverage.slices;
+        slices.drain(..slices.len().saturating_sub(lists));
+        let gone: Vec<RowKey> = self.held_slices()?.into_iter().filter(|(_, index, _)| index == "id")
+            .skip(rows).map(|(model, _, id)| RowKey { model, id }).collect();
+        if !gone.is_empty() {
+            self.evict_rows(&gone)?;
+        }
+        Ok(())
+    }
+
+    /// Merge the rows of the list `slice`, which the replica holds whole from here on.
+    pub fn hydrate_slice(&mut self, slice: SliceKey, rows: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
+        let affected = self.hydrate_partial_rows(rows)?;
+        if slice.1 != "id" {
+            let mut next = self.manifest.clone();
+            next.coverage.slices.retain(|s| s != &slice);
+            next.coverage.slices.push(slice);
+            self.wal.save_manifest(&next)?;
+            self.manifest = next;
+        }
+        Ok(affected)
+    }
+
+    /// The server said which sync groups the user has: the rows of the others go. Returns whether
+    /// the replica lacks the rows of one (or was never complete), so the client must bootstrap.
+    pub fn confirm_groups(&mut self, given: &BTreeSet<String>) -> Result<(Vec<AffectedRow>, bool)> {
+        let Some(held) = self.manifest.coverage.groups.clone() else {
+            return Ok((Vec::new(), true));
+        };
+        let affected = if held.is_subset(given) { Vec::new() } else { self.purge_unauthorized_rows(given)? };
+        Ok((affected, !given.is_subset(&held)))
     }
 
     /// Durably evict every row whose sync groups are non-empty and share no
@@ -3571,7 +3649,7 @@ mod tests {
     #[test]
     fn partition_fields_follow_source_order_across_hydration_and_reopen() {
         let mut e = new_engine();
-        e.replace_replica(vec![], 1000, BTreeMap::from([("A".into(), 5), ("B".into(), 1000)])).unwrap();
+        e.replace_replica(vec![], 1000, BTreeMap::from([("A".into(), 5), ("B".into(), 1000)]), Coverage::default()).unwrap();
         let mut row = RowState::default();
         apply_primitive_op(&mut row, 70, &put("slice", "partial", &[])).unwrap();
         row.partition = Some("A".into());
@@ -3595,6 +3673,49 @@ mod tests {
         let row = reopen(e).get("Todo", &rid("slice")).unwrap().unwrap();
         assert_eq!(row.fields["title"].seq, 71);
         assert_eq!(row.scalar_field("title"), Some(&Value::String("newer".into())));
+    }
+
+    #[test]
+    fn a_replica_knows_after_a_restart_which_groups_and_lists_it_holds() {
+        let row = |id: &str, seq: u64, team: &str, group: &str| {
+            let mut row = RowState::default();
+            let MutationOp::Put { model, id, mut fields, sync_groups } = put(id, id, &[group]) else { unreachable!() };
+            fields.insert("teamId".into(), Value::String(team.into()));
+            apply_primitive_op(&mut row, seq, &MutationOp::Put { model, id: id.clone(), fields, sync_groups }).unwrap();
+            (RowKey { model: "Todo".into(), id }, row)
+        };
+        let slice = |index: &str, key: &str| ("Todo".to_string(), index.to_string(), key.to_string());
+        let groups = |names: &[&str]| names.iter().map(|g| g.to_string()).collect::<BTreeSet<_>>();
+        let mut e = replica_engine();
+        assert!(e.confirm_groups(&groups(&[])).unwrap().1, "nothing was loaded yet");
+        // `id` names a row, not a list.
+        let coverage = Coverage { groups: Some(groups(&["a", "b"])), slices: vec![slice("teamId", "t1"), slice("id", &rid("w"))] };
+        let rows = vec![row("x", 1, "t1", "a"), row("y", 2, "t1", "b"), row("w", 3, "t3", "a")];
+        e.replace_replica(rows, 5, BTreeMap::from([("p".into(), 5)]), coverage).unwrap();
+        e.hydrate_slice(slice("teamId", "t2"), vec![row("z", 9, "t2", "a")]).unwrap();
+        assert_eq!(e.head_seq(), 5, "events up to the list's newest row are still to come");
+        let mut e = reopen(e);
+        let held = [slice("teamId", "t1"), slice("teamId", "t2"), slice("id", &rid("w"))];
+        assert_eq!(e.held_slices().unwrap(), held);
+
+        let (gone, lacks) = e.confirm_groups(&groups(&["a", "b"])).unwrap();
+        assert!(gone.is_empty() && !lacks && e.manifest().partition_seqs["p"] == 5);
+        let (gone, lacks) = e.confirm_groups(&groups(&["a"])).unwrap();
+        assert_eq!(gone.iter().map(|r| r.key.id.clone()).collect::<Vec<_>>(), [rid("y")]);
+        assert!(!lacks);
+        let mut e = reopen(e);
+        assert!(e.confirm_groups(&groups(&["a", "b"])).unwrap().1, "the rows of b are gone");
+
+        e.trim_replica(1, 1).unwrap();
+        // `t1` was loaded first, so it goes; of the rows left in no list `w` changed last.
+        assert_eq!(e.held_slices().unwrap(), held[1..]);
+        assert!(e.get("Todo", &rid("x")).unwrap().is_none());
+        let mut e = reopen(e);
+        assert_eq!(e.held_slices().unwrap(), held[1..]);
+        e.set_schema_version(e.schema_version()).unwrap();
+        assert!(!e.confirm_groups(&groups(&["a"])).unwrap().1);
+        e.set_schema_version(7).unwrap();
+        assert!(reopen(e).confirm_groups(&groups(&["a"])).unwrap().1, "the rows are of another schema");
     }
 
     fn from_partition(pid: &str, seq: u64, ops: Vec<MutationOp>) -> ServerBatch {
@@ -3736,7 +3857,7 @@ mod tests {
             assert_eq!(e.take_id_clashes(), vec![x_clash()]);
             assert_eq!(reopen(e).get("Todo", &rid("x")).unwrap().as_ref(), Some(&a));
             let mut e = replica_engine();
-            e.replace_replica(rows, 901, BTreeMap::from([("A".into(), 3), ("B".into(), 901)])).unwrap();
+            e.replace_replica(rows, 901, BTreeMap::from([("A".into(), 3), ("B".into(), 901)]), Coverage::default()).unwrap();
             assert_eq!(e.take_id_clashes(), vec![x_clash()]);
             assert_eq!(reopen(e).get("Todo", &rid("x")).unwrap().as_ref(), Some(&a));
         }

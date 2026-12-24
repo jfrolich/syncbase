@@ -95,6 +95,7 @@ final class SyncbaseTests: XCTestCase {
         session.timeoutIntervalForRequest = 2
         let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
             schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
         let ack = #"{"type":"hello_ack","headSeq":0}"#
         let gap = #"{"type":"delta","batch":{"prevSeq":2,"headSeq":3,"events":[]}}"#
         for messages in [[#"{"type":"hello_ack","headSeq":1}"#], [gap, ack]] {
@@ -147,6 +148,7 @@ final class SyncbaseTests: XCTestCase {
             .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
         let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
             lockfile: try Data(contentsOf: lockfile), userId: "me", syncGroups: ["team:eng"]), session: URLSession(configuration: session))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
         var written: [String] = []
         for i in 0 ..< 501 {
             written.append(try client.write(["op": "patch", "model": "Issue", "id": rid("w\(i)"), "fields": ["title": "t"]]))

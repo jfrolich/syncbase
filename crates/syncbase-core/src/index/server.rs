@@ -389,6 +389,7 @@ pub fn executor_manifest(
 ) -> Result<Manifest> {
     let runs = resolve_runs(index, levels)?;
     Ok(Manifest {
+        coverage: Default::default(),
         generation: 0,
         partition_seqs: Default::default(),
         head_seq: flushed_seq,

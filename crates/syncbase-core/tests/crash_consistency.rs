@@ -28,7 +28,7 @@ use std::sync::Arc;
 use syncbase_core::codec::BinWriter;
 use syncbase_core::mutation::apply_primitive_op;
 use syncbase_core::{
-    CommittedEvent, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
+    CommittedEvent, Coverage, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
     MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp, ObjectStore, Result,
     RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch,
     SyncbaseEngine, Value, WalStore,
@@ -477,6 +477,49 @@ fn acknowledged_commits_survive_any_following_crash() {
             assert!(e.get("Todo", &format!("r{i}")).unwrap().is_some(), "crash {k}: lost ack'd seq {seq}");
         }
         assert!(e.head_seq() >= acked.last().copied().unwrap_or(0));
+    }
+}
+
+/// A bootstrap interrupted at any write leaves the old replica or the new one, each with what it
+/// covers: never a mix, or rows without the groups and lists that say what they are.
+#[test]
+fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
+    let slice = |key: &str| ("Todo".to_string(), "teamId".to_string(), key.to_string());
+    let covers = |groups: &[&str], slices: &[&str]| Coverage {
+        groups: Some(groups.iter().map(|g| g.to_string()).collect()),
+        slices: slices.iter().map(|s| slice(s)).collect(),
+    };
+    let prepare = |disk: &Disk| {
+        let (mut e, _) = disk.open(None);
+        e.set_replica(true).unwrap();
+        e.replace_replica(vec![seed("h1", 3, "g:hr"), seed("t1", 4, "g:eng")], 5, BTreeMap::new(), covers(&["g:hr", "g:eng"], &["g:hr"])).unwrap();
+        e.flush_l0().unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put("t2", "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+    };
+    // `s1` is of the list, read after the bootstrap: the head must stay 9, or event 10 is skipped.
+    let replace = |e: &mut Engine| {
+        e.replace_replica(vec![seed("t1", 8, "g:eng"), seed("s1", 12, "g:ops")], 9, BTreeMap::new(), covers(&["g:eng", "g:ops"], &["g:ops"]))
+    };
+    let seen = |e: &Engine| (state(e), e.manifest().coverage.clone());
+    let probe = Disk::default();
+    prepare(&probe);
+    let (mut e, faults) = probe.open(None);
+    let before = seen(&e);
+    replace(&mut e).unwrap();
+    let after = seen(&e);
+    assert_eq!(after.0.head, 9);
+    assert_eq!(after.0.rows.iter().map(|(k, _)| k.id.as_str()).collect::<Vec<_>>(), ["s1", "t1"]);
+    for k in 0..=faults.writes.load(Ordering::SeqCst) {
+        let disk = Disk::default();
+        prepare(&disk);
+        let (mut e, _) = disk.open(Some(k));
+        let done = replace(&mut e).is_ok();
+        drop(e);
+        let (e, _) = disk.open(None);
+        let got = seen(&e);
+        assert!(got == after || (!done && got == before), "crash at write {k} (done: {done}): {got:?}");
+        assert_segments_decode(&e, "replace");
+        assert_index_invariants(&e, "replace");
     }
 }
 

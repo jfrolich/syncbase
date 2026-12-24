@@ -888,6 +888,14 @@ internal open class UniffiVTableCallbackInterfaceNativeCommandHandler(
 
 
 
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -936,6 +944,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_compact_all(`ptr`: Pointer,`tombstoneWatermark`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(`ptr`: Pointer,`groups`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -956,8 +966,14 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_head_seq(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_held_slices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows(`ptr`: Pointer,`rowsJson`: RustBuffer.ByValue,`headSeq`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`rowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_list_overlays(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes(`ptr`: Pointer,`after`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -976,7 +992,7 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_query_json(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(`ptr`: Pointer,`rowsJson`: RustBuffer.ByValue,`headSeq`: Long,`partitionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(`ptr`: Pointer,`rowsJson`: RustBuffer.ByValue,`headSeq`: Long,`partitionsJson`: RustBuffer.ByValue,`groups`: RustBuffer.ByValue,`slices`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_index(`ptr`: Pointer,`model`: RustBuffer.ByValue,`indexName`: RustBuffer.ByValue,`keyValue`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1228,6 +1244,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_json(
@@ -1248,7 +1266,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_head_seq(
     ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_held_slices(
+    ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice(
+    ): Short
+    fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete(
     ): Short
     fun uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays(
     ): Short
@@ -1417,6 +1441,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups() != 2267.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json() != 15391.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1447,7 +1474,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_head_seq() != 15234.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_held_slices() != 32777.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 17567.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_is_complete() != 51382.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_list_overlays() != 4750.toShort()) {
@@ -1477,7 +1513,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_query_json() != 33095.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica() != 18756.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_replace_replica() != 4347.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_scan_index() != 29904.toShort()) {
@@ -2324,6 +2360,13 @@ public interface SyncbaseNativeEngineInterface {
     fun `compactAll`(`tombstoneWatermark`: kotlin.ULong): kotlin.String?
     
     /**
+     * The server said which of the sync groups asked for the user has: the rows of the others go.
+     * Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
+     * no rows of one of them yet.
+     */
+    fun `confirmGroups`(`groups`: List<kotlin.String>): kotlin.String
+    
+    /**
      * Number of rows matching `spec.filter` in the named fork overlay.
      */
     fun `countQueryInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.ULong
@@ -2377,10 +2420,27 @@ public interface SyncbaseNativeEngineInterface {
     fun `headSeq`(): kotlin.ULong
     
     /**
+     * The lists the replica holds whole and, by `id`, its other rows of partial models: what the
+     * server must be asked to follow.
+     */
+    fun `heldSlices`(): List<ReplicaSlice>
+    
+    /**
      * Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
      * Returns `AffectedRow[]`.
      */
     fun `hydrateRows`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong?): kotlin.String
+    
+    /**
+     * Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
+     */
+    fun `hydrateSlice`(`slice`: ReplicaSlice, `rowsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Whether the replica is a whole bootstrap of this schema version. Until then the client
+     * fetches one, whatever `head_seq` says.
+     */
+    fun `isComplete`(): kotlin.Boolean
     
     /**
      * Names of the named overlays, sorted.
@@ -2431,7 +2491,11 @@ public interface SyncbaseNativeEngineInterface {
      */
     fun `queryJson`(`specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.String
     
-    fun `replaceReplica`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong, `partitionsJson`: kotlin.String): kotlin.String
+    /**
+     * Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
+     * those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
+     */
+    fun `replaceReplica`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong, `partitionsJson`: kotlin.String, `groups`: List<kotlin.String>, `slices`: List<ReplicaSlice>): kotlin.String
     
     /**
      * Equality index lookup as `[RowKey, RowState][]`.
@@ -2664,6 +2728,24 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
+     * The server said which of the sync groups asked for the user has: the rows of the others go.
+     * Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica has
+     * no rows of one of them yet.
+     */
+    @Throws(FfiException::class)override fun `confirmGroups`(`groups`: List<kotlin.String>): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(
+        it, FfiConverterSequenceString.lower(`groups`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Number of rows matching `spec.filter` in the named fork overlay.
      */
     @Throws(FfiException::class)override fun `countQueryInOverlayJson`(`overlay`: kotlin.String, `specJson`: kotlin.String, `filterJson`: kotlin.String?): kotlin.ULong {
@@ -2825,6 +2907,23 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
+     * The lists the replica holds whole and, by `id`, its other rows of partial models: what the
+     * server must be asked to follow.
+     */
+    @Throws(FfiException::class)override fun `heldSlices`(): List<ReplicaSlice> {
+            return FfiConverterSequenceTypeReplicaSlice.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_held_slices(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Merge bootstrap / partial-load `[RowKey, RowState][]` rows durably.
      * Returns `AffectedRow[]`.
      */
@@ -2834,6 +2933,39 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_rows(
         it, FfiConverterString.lower(`rowsJson`),FfiConverterOptionalULong.lower(`headSeq`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Merge the rows of `slice`, which the replica holds whole from here on. Returns `AffectedRow[]`.
+     */
+    @Throws(FfiException::class)override fun `hydrateSlice`(`slice`: ReplicaSlice, `rowsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice(
+        it, FfiConverterTypeReplicaSlice.lower(`slice`),FfiConverterString.lower(`rowsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Whether the replica is a whole bootstrap of this schema version. Until then the client
+     * fetches one, whatever `head_seq` says.
+     */
+    @Throws(FfiException::class)override fun `isComplete`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete(
+        it, _status)
 }
     }
     )
@@ -2989,12 +3121,16 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
 
     
-    @Throws(FfiException::class)override fun `replaceReplica`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong, `partitionsJson`: kotlin.String): kotlin.String {
+    /**
+     * Replace every confirmed row with a bootstrap's, in one step: `rows_json` holds its rows and
+     * those of `slices`, `groups` are the sync groups it covers. Returns `AffectedRow[]`.
+     */
+    @Throws(FfiException::class)override fun `replaceReplica`(`rowsJson`: kotlin.String, `headSeq`: kotlin.ULong, `partitionsJson`: kotlin.String, `groups`: List<kotlin.String>, `slices`: List<ReplicaSlice>): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica(
-        it, FfiConverterString.lower(`rowsJson`),FfiConverterULong.lower(`headSeq`),FfiConverterString.lower(`partitionsJson`),_status)
+        it, FfiConverterString.lower(`rowsJson`),FfiConverterULong.lower(`headSeq`),FfiConverterString.lower(`partitionsJson`),FfiConverterSequenceString.lower(`groups`),FfiConverterSequenceTypeReplicaSlice.lower(`slices`),_status)
 }
     }
     )
@@ -3896,6 +4032,45 @@ public object FfiConverterTypeYrsDocument: FfiConverter<YrsDocument, Pointer> {
 
 
 
+/**
+ * One list of a partial model: its rows whose index `index` is `key`. Index `id` names one row.
+ */
+data class ReplicaSlice (
+    var `model`: kotlin.String, 
+    var `index`: kotlin.String, 
+    var `key`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeReplicaSlice: FfiConverterRustBuffer<ReplicaSlice> {
+    override fun read(buf: ByteBuffer): ReplicaSlice {
+        return ReplicaSlice(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ReplicaSlice) = (
+            FfiConverterString.allocationSize(value.`model`) +
+            FfiConverterString.allocationSize(value.`index`) +
+            FfiConverterString.allocationSize(value.`key`)
+    )
+
+    override fun write(value: ReplicaSlice, buf: ByteBuffer) {
+            FfiConverterString.write(value.`model`, buf)
+            FfiConverterString.write(value.`index`, buf)
+            FfiConverterString.write(value.`key`, buf)
+    }
+}
+
+
+
 
 
 /**
@@ -4233,6 +4408,34 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterByteArray.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeReplicaSlice: FfiConverterRustBuffer<List<ReplicaSlice>> {
+    override fun read(buf: ByteBuffer): List<ReplicaSlice> {
+        val len = buf.getInt()
+        return List<ReplicaSlice>(len) {
+            FfiConverterTypeReplicaSlice.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ReplicaSlice>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeReplicaSlice.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ReplicaSlice>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeReplicaSlice.write(it, buf)
         }
     }
 }
