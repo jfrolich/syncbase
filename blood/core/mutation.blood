@@ -56,8 +56,14 @@ priv fn apply_fields(mut row: RowState, seq: u64, fields: Vec<(str, Value)>, tra
     if row.fields.is_empty() { row.fields.reserve(fields.len()) }
     for pair in fields {
         let i = row.field_slot(pair.0)
-        if i < row.fields.len() && row.fields[i].name == pair.0 && row.fields[i].seq > seq { continue }
-        row.set_entry(i, FieldEntry { name: pair.0.clone(), seq, scalar: pair.1.encoded() })?
+        if i < row.fields.len() && row.fields[i].name == pair.0 {
+            if row.fields[i].seq > seq { continue }
+            if row.fields[i].scalar.is_empty() { row.fields[i].crdt = CrdtFieldState {} }
+            row.fields[i].seq = seq
+            row.fields[i].scalar = pair.1.encoded()
+        } else {
+            row.set_entry(i, FieldEntry { name: pair.0.clone(), seq, scalar: pair.1.encoded() })?
+        }
         if !track { continue }
         // Match BTreeMap order even for unsorted host input.
         let j = changed.len()
