@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
-use crate::mutation::CommittedEvent;
+use crate::mutation::{CommittedEvent, PendingMutation};
 
 /// Precondition of a conditional write (`ObjectStore::put_if`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +253,47 @@ pub trait WalStore: Send + Sync {
     fn trim_up_to(&self, seq: u64) -> Result<()>;
     fn load_manifest(&self) -> Result<Manifest>;
     fn save_manifest(&self, manifest: &Manifest) -> Result<()>;
+
+    /// The writes of [`Self::save_pending`] that no [`Self::remove_pending`] removed. A store that
+    /// keeps none (a server's, or a browser's, whose host saves them) leaves these three alone.
+    fn load_pending(&self) -> Result<Vec<PendingMutation>> {
+        Ok(Vec::new())
+    }
+    /// Keep a write the server has not confirmed, so a killed app still sends it.
+    fn save_pending(&self, _write: &PendingMutation) -> Result<()> {
+        Ok(())
+    }
+    /// Forget the write with the number `local_seq`.
+    fn remove_pending(&self, _local_seq: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<T: WalStore + ?Sized> WalStore for Box<T> {
+    fn append(&self, events: &[CommittedEvent]) -> Result<()> {
+        (**self).append(events)
+    }
+    fn read_from(&self, after_seq: u64) -> Result<Vec<CommittedEvent>> {
+        (**self).read_from(after_seq)
+    }
+    fn trim_up_to(&self, seq: u64) -> Result<()> {
+        (**self).trim_up_to(seq)
+    }
+    fn load_manifest(&self) -> Result<Manifest> {
+        (**self).load_manifest()
+    }
+    fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
+        (**self).save_manifest(manifest)
+    }
+    fn load_pending(&self) -> Result<Vec<PendingMutation>> {
+        (**self).load_pending()
+    }
+    fn save_pending(&self, write: &PendingMutation) -> Result<()> {
+        (**self).save_pending(write)
+    }
+    fn remove_pending(&self, local_seq: u64) -> Result<()> {
+        (**self).remove_pending(local_seq)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -278,10 +319,11 @@ fn memory_etag(version: u64) -> String {
 
 /// Thread-safe in-memory `ObjectStore` for tests, WASM single-process usage, and
 /// client/server verification. Conditional writes are atomic (checked and
-/// applied under the write lock); etags are a monotonic store-wide version.
-#[derive(Debug, Default)]
+/// applied under the write lock); etags are a monotonic store-wide version. A
+/// clone is the same store.
+#[derive(Debug, Default, Clone)]
 pub struct MemoryObjectStore {
-    objects: RwLock<MemoryObjects>,
+    objects: Arc<RwLock<MemoryObjects>>,
 }
 
 impl MemoryObjectStore {
@@ -715,7 +757,7 @@ mod fs {
     use super::{content_etag, ObjectStore, PutCondition, WalStore};
     use crate::error::{Error, Result};
     use crate::manifest::Manifest;
-    use crate::mutation::CommittedEvent;
+    use crate::mutation::{CommittedEvent, PendingMutation};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -954,14 +996,18 @@ mod fs {
     pub struct FsWalStore {
         wal_path: PathBuf,
         manifest_path: PathBuf,
+        /// One file per unconfirmed write, named by its number.
+        pending_dir: PathBuf,
         lock: Mutex<()>,
     }
 
     impl FsWalStore {
         pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
             let root = root.into();
-            fs::create_dir_all(&root).map_err(|e| io_err(&root.display().to_string(), e))?;
+            let pending_dir = root.join("pending");
+            fs::create_dir_all(&pending_dir).map_err(|e| io_err(&pending_dir.display().to_string(), e))?;
             Ok(Self {
+                pending_dir,
                 wal_path: root.join("wal.jsonl"),
                 manifest_path: root.join("manifest.json"),
                 lock: Mutex::new(()),
@@ -1035,6 +1081,10 @@ mod fs {
             Ok(events)
         }
 
+        fn pending_path(&self, local_seq: u64) -> PathBuf {
+            self.pending_dir.join(format!("{local_seq}.json"))
+        }
+
         fn guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
             self.lock.lock().map_err(|e| Error::Storage(e.to_string()))
         }
@@ -1098,6 +1148,39 @@ mod fs {
             let bytes =
                 serde_json::to_vec(manifest).map_err(|e| Error::Serialization(e.to_string()))?;
             write_atomic(&self.manifest_path, &bytes)
+        }
+
+        fn load_pending(&self) -> Result<Vec<PendingMutation>> {
+            let ctx = self.pending_dir.display().to_string();
+            let mut out = Vec::new();
+            for entry in fs::read_dir(&self.pending_dir).map_err(|e| io_err(&ctx, e))? {
+                let path = entry.map_err(|e| io_err(&ctx, e))?.path();
+                let bytes = fs::read(&path).map_err(|e| io_err(&ctx, e))?;
+                match serde_json::from_slice(&bytes) {
+                    Ok(write) if path.extension().is_some_and(|e| e == "json") => out.push(write),
+                    // Half written when the app or the machine stopped.
+                    _ => drop(fs::remove_file(&path)),
+                }
+            }
+            Ok(out)
+        }
+
+        fn save_pending(&self, write: &PendingMutation) -> Result<()> {
+            let bytes = serde_json::to_vec(write).map_err(|e| Error::Serialization(e.to_string()))?;
+            // Whole after a killed app. Not synced to the disk: on every edit, that would block
+            // the app for milliseconds to survive a power cut too.
+            let path = self.pending_path(write.local_seq);
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, &bytes).and_then(|()| fs::rename(&tmp, &path))
+                .map_err(|e| io_err(&path.display().to_string(), e))
+        }
+
+        fn remove_pending(&self, local_seq: u64) -> Result<()> {
+            let path = self.pending_path(local_seq);
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(io_err(&path.display().to_string(), e)),
+                _ => Ok(()),
+            }
         }
     }
 

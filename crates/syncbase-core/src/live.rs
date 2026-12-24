@@ -58,7 +58,7 @@ use crate::codec::BinWriter;
 use crate::engine::{JobStep, StepBudget, SyncbaseEngine, TailView};
 use crate::error::{Error, Result};
 use crate::mutation::{LocalWrite, PendingMutation};
-use crate::protocol::{AffectedRow, ServerBatch, SyncFilter};
+use crate::protocol::{AffectedRow, RejectedEvent, ServerBatch, SyncFilter};
 use crate::query::ast::{FilterExpr, QueryCursor, QuerySpec};
 use crate::query::exec::{
     allows_sync_filter, compare_sort_tuples, eval_filter_in, extract_sort_values,
@@ -1721,14 +1721,20 @@ impl LiveTable {
             }
         }
         self.observe_change(e, probe, &affected, Change::Server);
-        for ev in &batch.events {
-            if let Some((tab, local_seq)) = ev.client_event_id.as_ref().and_then(|cid| self.origin.remove(cid)) {
+        self.settle(batch.events.iter().filter_map(|ev| ev.client_event_id.as_ref()), &batch.rejected);
+        Ok(affected)
+    }
+
+    /// Tell the tabs which of their writes the server answered.
+    fn settle<'a>(&mut self, confirmed: impl Iterator<Item = &'a String>, rejected: &[RejectedEvent]) {
+        for cid in confirmed {
+            if let Some((tab, local_seq)) = self.origin.remove(cid) {
                 if let Some(t) = self.tabs.get_mut(&tab) {
                     t.confirmed.push(local_seq);
                 }
             }
         }
-        for rej in &batch.rejected {
+        for rej in rejected {
             if let Some((tab, local_seq)) = self.origin.remove(&rej.client_event_id) {
                 if let Some(t) = self.tabs.get_mut(&tab) {
                     t.rejects.push(LiveReject {
@@ -1739,7 +1745,24 @@ impl LiveTable {
                 }
             }
         }
-        Ok(affected)
+    }
+
+    /// Show the rows of a load's `copy` ([`SyncbaseEngine::finish_load`]).
+    pub fn finish_load<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        copy: SyncbaseEngine<O, W>,
+    ) -> Result<()> {
+        let settled = self.apply_unpredicted(e, |e| e.finish_load(copy))?;
+        self.settle(settled.confirmed.iter(), &settled.rejected);
+        Ok(())
+    }
+
+    /// Forget everything saved ([`SyncbaseEngine::clear`]); every result empties with the next
+    /// update.
+    pub fn clear<O: ObjectStore, W: WalStore>(&mut self, e: &mut SyncbaseEngine<O, W>) -> Result<Vec<AffectedRow>> {
+        self.lose_rows(|_| true);
+        self.apply_unpredicted(e, |e| e.clear())
     }
 
     pub fn hydrate_rows<O: ObjectStore, W: WalStore>(
@@ -1866,8 +1889,29 @@ impl LiveTable {
         e: &mut SyncbaseEngine<O, W>,
         allowed: &BTreeSet<String>,
     ) -> Result<Vec<AffectedRow>> {
+        self.lose_rows(|r| !r.sync_groups.is_empty() && r.sync_groups.is_disjoint(allowed));
+        self.apply_unpredicted(e, |e| e.purge_unauthorized_rows(allowed))
+    }
+
+    /// [`SyncbaseEngine::confirm_groups`]; only one that takes rows out runs every query again.
+    pub fn confirm_groups<O: ObjectStore, W: WalStore>(
+        &mut self,
+        e: &mut SyncbaseEngine<O, W>,
+        asked: &BTreeSet<String>,
+        given: &BTreeSet<String>,
+    ) -> Result<bool> {
+        let lacks = e.lacks_groups(asked, given);
+        if e.outlives(given)? {
+            self.purge_unauthorized_rows(e, given)?;
+        }
+        Ok(lacks)
+    }
+
+    /// The engine is about to take rows out that no view may keep; `gone` tells which rows of the
+    /// server's answers go with them.
+    fn lose_rows(&mut self, gone: impl Fn(&RowState) -> bool) {
         for t in self.tabs.values_mut() {
-            let lost = t.remote_rows.values().any(|r| !r.sync_groups.is_empty() && r.sync_groups.is_disjoint(allowed));
+            let lost = t.remote_rows.values().any(&gone);
             for s in t.subs.values_mut() {
                 s.lost = true;
                 // The rows of a server's answer are not the engine's to take out.
@@ -1877,7 +1921,6 @@ impl LiveTable {
             }
             t.prune_remote();
         }
-        self.apply_unpredicted(e, |e| e.purge_unauthorized_rows(allowed))
     }
 
     /// A write whose rows are not predicted (purge, reset, import,

@@ -1217,6 +1217,11 @@ impl SegmentFooters {
         self.footers.remove(seg_id)
     }
 
+    /// Take over the footers `other` keeps, which are of the same store.
+    pub fn absorb(&mut self, other: SegmentFooters) {
+        self.footers.extend(other.footers);
+    }
+
     pub fn clear(&mut self) {
         self.footers.clear();
     }

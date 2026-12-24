@@ -257,13 +257,11 @@ impl WasmEngine {
         let schema: SchemaDescriptor = serde_json::from_str(schema_json).map_err(to_js_err)?;
         let inner = SyncbaseEngine::open(schema, JsObjectStore::default(), MemoryWalStore::new())
             .map_err(to_js_err)?;
-        Ok(Self {
-            inner,
-            live: LiveTable::new(),
-            job_affected: Vec::new(),
-            ingest: None,
-            ingest_affected: 0,
-        })
+        Ok(Self::over(inner))
+    }
+
+    fn over(inner: SyncbaseEngine<JsObjectStore, MemoryWalStore>) -> Self {
+        Self { inner, live: LiveTable::new(), job_affected: Vec::new(), ingest: None, ingest_affected: 0 }
     }
 
     /// Open a store saved with `storedManifestJson` and the objects of
@@ -290,19 +288,126 @@ impl WasmEngine {
         let wal = MemoryWalStore::new();
         syncbase_core::storage::WalStore::save_manifest(&wal, &manifest).map_err(to_js_err)?;
         let inner = SyncbaseEngine::open(schema, objects, wal).map_err(to_js_err)?;
-        Ok(Self {
-            inner,
-            live: LiveTable::new(),
-            job_affected: Vec::new(),
-            ingest: None,
-            ingest_affected: 0,
-        })
+        Ok(Self::over(inner))
     }
 
-    /// The manifest a saved store reopens with (`openStored`): the flushed state.
+    /// Start a load (`SyncbaseEngine::begin_load`): an empty engine to fill beside this one, and
+    /// then to give to `finishLoad`, or to `discardLoad`. Begin it before fetching.
+    #[wasm_bindgen(js_name = beginLoad)]
+    pub fn begin_load(&mut self) -> WasmEngine {
+        Self::over(self.inner.begin_load(MemoryWalStore::new()))
+    }
+
+    /// Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when a
+    /// clear, a purge or another load came in between.
+    #[wasm_bindgen(js_name = finishLoad)]
+    pub fn finish_load(&mut self, load: WasmEngine) -> Result<(), JsValue> {
+        self.ingest = None;
+        self.live.finish_load(&mut self.inner, load.inner).map_err(to_js_err)
+    }
+
+    #[wasm_bindgen(js_name = discardLoad)]
+    pub fn discard_load(self) {
+        self.inner.discard_load();
+    }
+
+    /// Forget everything saved: the rows, what they cover and the pending writes, which
+    /// `takeDroppedWrites` reports. Drafts keep theirs.
+    #[wasm_bindgen]
+    pub fn clear(&mut self) -> Result<(), JsValue> {
+        self.ingest = None;
+        self.live.clear(&mut self.inner).map_err(to_js_err)?;
+        Ok(())
+    }
+
+    /// Take before fetching rows, and ask `checkRead` before they go in.
+    #[wasm_bindgen(js_name = readToken)]
+    pub fn read_token(&self) -> u64 {
+        self.inner.read_token()
+    }
+
+    /// Whether rows fetched since `token` may go in: `false` when rows left meanwhile, one of
+    /// which they could bring back.
+    #[wasm_bindgen(js_name = checkRead)]
+    pub fn check_read(&self, token: u64) -> bool {
+        self.inner.check_read(token).is_ok()
+    }
+
+    /// Whether a load begun at `token` may go on: `false` after a clear, a purge or another load.
+    #[wasm_bindgen(js_name = checkLoad)]
+    pub fn check_load(&self, token: u64) -> bool {
+        self.inner.check_load(token).is_ok()
+    }
+
+    /// What the replica holds (`Coverage` JSON).
+    #[wasm_bindgen]
+    pub fn coverage(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.manifest().coverage).map_err(to_js_err)
+    }
+
+    /// Whether the replica is a whole bootstrap with every instant model of this schema.
+    #[wasm_bindgen(js_name = isComplete)]
+    pub fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    /// Every row of a bootstrap of the groups `groupsJson` is in.
+    #[wasm_bindgen]
+    pub fn complete(&mut self, groups_json: &str) -> Result<(), JsValue> {
+        self.inner.complete(serde_json::from_str(groups_json).map_err(to_js_err)?).map_err(to_js_err)
+    }
+
+    /// How far the rows follow the server (`Cursors` JSON).
+    #[wasm_bindgen(js_name = setCursors)]
+    pub fn set_cursors(&mut self, cursors_json: &str) -> Result<(), JsValue> {
+        let cursors = serde_json::from_str(cursors_json).map_err(to_js_err)?;
+        self.inner.update_coverage(|c| c.cursors = cursors).map_err(to_js_err)
+    }
+
+    /// What the host keeps beside its rows, saved with them.
+    #[wasm_bindgen(js_name = setNote)]
+    pub fn set_note(&mut self, note: String) -> Result<(), JsValue> {
+        self.inner.update_coverage(|c| c.note = note).map_err(to_js_err)
+    }
+
+    /// The rows of this list are all in; it is the one used last.
+    #[wasm_bindgen(js_name = coverSlice)]
+    pub fn cover_slice(&mut self, model: String, index: String, key: String) -> Result<(), JsValue> {
+        self.inner.cover_slice((model, index, key)).map_err(to_js_err)
+    }
+
+    /// The lists held whole and, by `id`, the other rows of partial models: `[model, index, key][]`.
+    #[wasm_bindgen(js_name = heldSlices)]
+    pub fn held_slices(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.held_slices().map_err(to_js_err)?).map_err(to_js_err)
+    }
+
+    /// `SyncbaseEngine::trim_replica`.
+    #[wasm_bindgen(js_name = trimReplica)]
+    pub fn trim_replica(&mut self, lists: u32, rows: u32) -> Result<(), JsValue> {
+        self.inner.trim_replica(lists as usize, rows as usize).map_err(to_js_err)
+    }
+
+    /// The hello named the groups `givenJson` of those asked for: the rows of others go. Returns
+    /// whether the host must load again (`SyncbaseEngine::lacks_groups`).
+    #[wasm_bindgen(js_name = confirmGroups)]
+    pub fn confirm_groups(&mut self, asked_json: &str, given_json: &str) -> Result<bool, JsValue> {
+        let asked = serde_json::from_str(asked_json).map_err(to_js_err)?;
+        let given = serde_json::from_str(given_json).map_err(to_js_err)?;
+        self.live.confirm_groups(&mut self.inner, &asked, &given).map_err(to_js_err)
+    }
+
+    /// Changes with `pendingMutations`.
+    #[wasm_bindgen(js_name = pendingVersion)]
+    pub fn pending_version(&self) -> f64 {
+        self.inner.pending_version() as f64
+    }
+
+    /// The manifest a saved store reopens with (`openStored`): the flushed state, or `undefined`
+    /// when that is not a whole replica (flush first).
     #[wasm_bindgen(js_name = storedManifestJson)]
-    pub fn stored_manifest_json(&self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.inner.stored_manifest()).map_err(to_js_err)
+    pub fn stored_manifest_json(&self) -> Result<Option<String>, JsValue> {
+        self.inner.stored_manifest().map(|m| serde_json::to_string(&m).map_err(to_js_err)).transpose()
     }
 
     /// The objects that manifest names (JSON array of keys).

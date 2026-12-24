@@ -23,13 +23,13 @@ mod inv;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use syncbase_core::codec::BinWriter;
 use syncbase_core::mutation::apply_primitive_op;
 use syncbase_core::{
-    CommittedEvent, Coverage, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
-    MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp, ObjectStore, Result,
+    CommittedEvent, Error, FieldSchema, FieldType, LoadStrategy, Manifest, MemoryObjectStore,
+    MemoryWalStore, MigrationIR, MigrationStepIR, ModelSchema, MutationOp, ObjectStore, PendingMutation, Result,
     RowKey, RowState, SchemaDescriptor, SegmentBuilder, SegmentReader, ServerBatch,
     SyncbaseEngine, Value, WalStore,
 };
@@ -63,6 +63,7 @@ impl Faults {
     }
 }
 
+#[derive(Clone)]
 struct FaultyObjectStore {
     inner: Arc<MemoryObjectStore>,
     faults: Arc<Faults>,
@@ -93,6 +94,7 @@ impl ObjectStore for FaultyObjectStore {
 
 struct FaultyWalStore {
     inner: Arc<MemoryWalStore>,
+    pending: Pending,
     faults: Arc<Faults>,
 }
 
@@ -115,14 +117,29 @@ impl WalStore for FaultyWalStore {
         self.faults.write()?;
         self.inner.save_manifest(manifest)
     }
+    fn load_pending(&self) -> Result<Vec<PendingMutation>> {
+        Ok(self.pending.lock().unwrap().values().cloned().collect())
+    }
+    fn save_pending(&self, write: &PendingMutation) -> Result<()> {
+        self.faults.write()?;
+        self.pending.lock().unwrap().insert(write.local_seq, write.clone());
+        Ok(())
+    }
+    fn remove_pending(&self, local_seq: u64) -> Result<()> {
+        self.faults.write()?;
+        self.pending.lock().unwrap().remove(&local_seq);
+        Ok(())
+    }
 }
 
 type Engine = SyncbaseEngine<FaultyObjectStore, FaultyWalStore>;
+type Pending = Arc<Mutex<BTreeMap<u64, PendingMutation>>>;
 
 #[derive(Clone, Default)]
 struct Disk {
     objects: Arc<MemoryObjectStore>,
     wal: Arc<MemoryWalStore>,
+    pending: Pending,
 }
 
 impl Disk {
@@ -136,6 +153,7 @@ impl Disk {
             },
             FaultyWalStore {
                 inner: self.wal.clone(),
+                pending: self.pending.clone(),
                 faults: faults.clone(),
             },
         )
@@ -484,21 +502,28 @@ fn acknowledged_commits_survive_any_following_crash() {
 /// covers: never a mix, or rows without the groups and lists that say what they are.
 #[test]
 fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
-    let slice = |key: &str| ("Todo".to_string(), "teamId".to_string(), key.to_string());
-    let covers = |groups: &[&str], slices: &[&str]| Coverage {
-        groups: Some(groups.iter().map(|g| g.to_string()).collect()),
-        slices: slices.iter().map(|s| slice(s)).collect(),
+    let load = |e: &mut Engine, rows, head, groups: &[&str], list: &str| {
+        let wal = FaultyWalStore { inner: Default::default(), pending: Default::default(), faults: Default::default() };
+        let mut copy = e.begin_load(wal);
+        let slice = ("Todo".to_string(), "teamId".to_string(), list.to_string());
+        let filled = copy.load_snapshot(rows, head, BTreeMap::new(), groups.iter().map(|g| g.to_string()).collect());
+        if let Err(err) = filled.and_then(|()| copy.hydrate_slice(slice, Vec::new())) {
+            copy.discard_load();
+            return Err(err);
+        }
+        e.finish_load(copy)
     };
     let prepare = |disk: &Disk| {
         let (mut e, _) = disk.open(None);
         e.set_replica(true).unwrap();
-        e.replace_replica(vec![seed("h1", 3, "g:hr"), seed("t1", 4, "g:eng")], 5, BTreeMap::new(), covers(&["g:hr", "g:eng"], &["g:hr"])).unwrap();
+        load(&mut e, vec![seed("h1", 3, "g:hr"), seed("t1", 4, "g:eng")], 5, &["g:hr", "g:eng"], "g:hr").unwrap();
         e.flush_l0().unwrap();
-        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(6, None, put("t2", "wal", "g:eng"))], head_seq: 6, ..Default::default() }).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(10, None, put("t2", "wal", "g:eng"))], head_seq: 10, ..Default::default() }).unwrap();
     };
     // `s1` is of the list, read after the bootstrap: the head must stay 9, or event 10 is skipped.
+    // The WAL is ahead of the snapshot: event 10 must not come back over it.
     let replace = |e: &mut Engine| {
-        e.replace_replica(vec![seed("t1", 8, "g:eng"), seed("s1", 12, "g:ops")], 9, BTreeMap::new(), covers(&["g:eng", "g:ops"], &["g:ops"]))
+        load(e, vec![seed("t1", 8, "g:eng"), seed("s1", 12, "g:ops")], 9, &["g:eng", "g:ops"], "g:ops")
     };
     let seen = |e: &Engine| (state(e), e.manifest().coverage.clone());
     let probe = Disk::default();
@@ -520,6 +545,69 @@ fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
         assert!(got == after || (!done && got == before), "crash at write {k} (done: {done}): {got:?}");
         assert_segments_decode(&e, "replace");
         assert_index_invariants(&e, "replace");
+    }
+}
+
+/// An edit is saved with the call that makes it, and forgotten before the rows that contain it are
+/// saved: killed at any write, a client sends each edit until the server's answer is in, and one the
+/// replica already has never again. A clear that did not finish drops some of them, and no row comes
+/// back without its replica being incomplete.
+#[test]
+fn an_unsent_edit_survives_a_crash_until_the_server_answers_it() {
+    const T1: &str = "00000000-0000-4000-8000-000000000001";
+    const N1: &str = "00000000-0000-4000-8000-000000000002";
+    let ids = |e: &Engine| e.pending_mutations().iter().map(|p| (p.local_seq, p.client_event_id.clone())).collect::<Vec<_>>();
+    let edits = [(1, "a".to_string()), (2, "b".to_string()), (3, "c".to_string())];
+    let prepare = |disk: &Disk| {
+        let (mut e, _) = disk.open(None);
+        e.set_replica(true).unwrap();
+        e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put(T1, "one", "g:eng"))], head_seq: 1, ..Default::default() }).unwrap();
+        e.complete(["g:eng".to_string()].into()).unwrap();
+        e.apply_local("a", patch(T1, "a")).unwrap();
+        e.apply_local("b", patch(T1, "b")).unwrap();
+        e.create_overlay("draft", false).unwrap();
+        e.apply_local_to_overlay("draft", "c", put(N1, "c", "g:eng")).unwrap();
+        e.promote_overlay("draft").unwrap();
+    };
+    let answer = |e: &mut Engine| {
+        let events = vec![CommittedEvent::new(2, Some("a".into()), patch(T1, "a"))];
+        let rejected = vec![syncbase_core::RejectedEvent { client_event_id: "c".into(), reason: "no".into() }];
+        e.apply_server_batch(&ServerBatch { events, rejected, head_seq: 2, ..Default::default() }).map(drop)
+    };
+    type Step<'a> = &'a dyn Fn(&mut Engine) -> Result<()>;
+    let steps: [Step; 3] =
+        [&answer, &|e| e.clear().map(drop), &|e| e.apply_local("d", patch(T1, "d")).map(drop)];
+    for (i, step) in steps.into_iter().enumerate() {
+        for k in 0..40 {
+            let disk = Disk::default();
+            prepare(&disk);
+            let (mut e, faults) = disk.open(Some(k));
+            assert_eq!(ids(&e), edits);
+            let done = step(&mut e).is_ok();
+            let writes = faults.writes.load(Ordering::SeqCst);
+            if i == 2 && !done {
+                assert_eq!(ids(&e), edits, "an edit that was not saved is not made");
+            }
+            drop(e);
+            let (e, _) = disk.open(None);
+            let (left, title) = (ids(&e), e.get("Todo", T1).unwrap().map(|r| r.scalar_field("title").cloned()));
+            let ctx = format!("step {i}, crash at write {k} (done: {done}): {left:?}");
+            match (i, done) {
+                (0, true) => assert_eq!(left, edits[1..2], "{ctx}"),
+                (0, false) => assert!(left.contains(&edits[1]) && (e.head_seq() < 2 || left == edits[1..2]), "{ctx}"),
+                (1, true) => assert!(left.is_empty() && title.is_none() && !e.is_complete(), "{ctx}"),
+                (1, false) => assert!(left.iter().all(|w| edits.contains(w)) && (title.is_some() || !e.is_complete()), "{ctx}"),
+                (_, true) => assert_eq!(left.last(), Some(&(4, "d".to_string())), "{ctx}"),
+                _ => assert_eq!(left, edits, "{ctx}"),
+            }
+            if i != 1 {
+                let shown = left.iter().rev().find(|(_, id)| id != "c").unwrap();
+                assert_eq!(title, Some(Some(Value::String(shown.1.clone()))), "{ctx}");
+            }
+            if done && k > writes {
+                break;
+            }
+        }
     }
 }
 

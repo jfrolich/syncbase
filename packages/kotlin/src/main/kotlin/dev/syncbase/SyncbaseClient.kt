@@ -294,6 +294,10 @@ class SyncbaseClient(
     @Volatile
     private var opening: CompletableDeferred<Unit>? = null
 
+    /** The sync groups the open connection's hello named. */
+    @Volatile
+    private var granted: List<String>? = null
+
     /** Keeps the client connected; `null` when disconnected. Guarded by `this`. */
     private var connection: Job? = null
 
@@ -441,7 +445,9 @@ class SyncbaseClient(
                 val vector = ack.optJSONObject("partitionSeqs")?.seqs()
                 val lost = vector != null && !vector.keys.containsAll(heldPartitions().keys)
                 // The user may have lost or gained groups since the replica was saved.
-                val lacks = JSONObject(engine.confirmGroups(ack.givenGroups())).getBoolean("lacks")
+                val given = ack.givenGroups()
+                granted = given
+                val lacks = JSONObject(engine.confirmGroups(config.syncGroups, given)).getBoolean("lacks")
                 changed()
                 if (lost || lacks) bootstrap()
                 catchUp(if (ack.has("headSeq")) ack.getLong("headSeq") else null, vector)
@@ -459,6 +465,7 @@ class SyncbaseClient(
             while (true) receive(link.next())
         } finally {
             this@SyncbaseClient.link = null
+            granted = null
             link.socket.cancel()
             // The next hello carries the whole set: nobody waits for an answer of this connection.
             ready.complete(Unit)
@@ -541,6 +548,18 @@ class SyncbaseClient(
     /** Which of the groups asked for the user has, as the server says in an answer. */
     private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups
 
+    /**
+     * Refuse an answer that covers fewer sync groups than `target` holds, and connect again: the
+     * hello tells whether the user lost one.
+     */
+    private fun JSONObject.checked(path: String, target: SyncbaseNativeEngine): JSONObject {
+        if (target.coversGroups(givenGroups())) return this
+        link?.socket?.cancel()
+        throw coversLess(path)
+    }
+
+    private fun coversLess(path: String) = SyncbaseHttpException(403, path, "the answer covers fewer sync groups than the connection")
+
     private val groupsParam get() = mapOf("syncGroups" to config.syncGroups.joinToString(","))
 
     // --- Sync (every function below runs with `replica` held) ---
@@ -549,41 +568,56 @@ class SyncbaseClient(
      * Replace the confirmed rows with the server's: the instant models, and the rows of partial ones
      * held here. In one step once all are read, so a failed read or a killed app leaves the old ones.
      */
-    private suspend fun bootstrap() {
+    private suspend fun bootstrap() = engine.beginLoad().use { load ->
         val instant = fetch("sync/bootstrap", groupsParam)
-        val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
-        val rows = instant.getJSONArray("rows").objects() + fetchSlices(slices)
-        engine.replaceReplica(
-            engineRowsFromServer(JSONArray(rows).toString()),
+        load.loadSnapshot(
+            engineRowsFromServer(instant.getJSONArray("rows").toString()),
             instant.getLong("headSeq").toULong(),
             (instant.optJSONObject("partitionSeqs") ?: JSONObject()).toString(),
             instant.givenGroups(),
-            slices,
         )
+        // The connection sends no event of a group its hello did not name, so its rows stay out too.
+        // A client that asks for no group gets the events of all it may read.
+        val granted = granted
+        if (granted != null && config.syncGroups.isNotEmpty() && JSONObject(load.confirmGroups(granted, granted)).getBoolean("lacks")) {
+            throw coversLess("sync/bootstrap")
+        }
+        val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
+        fetchSlices(slices, load)
+        // The lists were read after the bootstrap: with the changes between, no commit shows in part.
+        if (slices.isNotEmpty()) catchUp(null, target = load)
+        engine.finishLoad(load)
         changed()
     }
 
-    /** The rows of `slices`, as the server sends them. */
-    private suspend fun fetchSlices(slices: List<ReplicaSlice>): List<JSONObject> =
-        slices.chunked(SLICES_PER_REQUEST).flatMap { part ->
+    /** Fetch the rows of `slices` into the replica, or the engine of a load. */
+    private suspend fun fetchSlices(slices: List<ReplicaSlice>, target: SyncbaseNativeEngine) =
+        slices.chunked(SLICES_PER_REQUEST).forEach { part ->
+            val token = target.readToken()
             val requests = part.map {
                 JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.key)
                     .put("syncGroups", JSONArray(config.syncGroups))
             }
-            fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests)))
-                .getJSONArray("results").objects().flatMap { it.getJSONArray("rows").objects() }
+            val results = fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests))).getJSONArray("results").objects()
+            part.zip(results) { slice, answer ->
+                val rows = answer.checked("sync/partial-batch", target).getJSONArray("rows")
+                target.hydrateSlice(slice, engineRowsFromServer(rows.toString()), token)
+            }
         }
 
-    /** Read the server's changes in pages until the replica covers `vector`, or `head` without partitions, or all of them. */
-    private suspend fun catchUp(head: Long?, vector: Map<String, Long>? = null) {
+    /**
+     * Read the server's changes in pages until `target` (the replica, or the engine of a load) covers
+     * `vector`, or `head` without partitions, or all of them.
+     */
+    private suspend fun catchUp(head: Long?, vector: Map<String, Long>? = null, target: SyncbaseNativeEngine = engine) {
         fun covered() = when {
-            vector != null -> heldPartitions().let { held -> vector.all { (pid, seq) -> (held[pid] ?: 0) >= seq } }
-            else -> head != null && engine.headSeq().toLong() >= head
+            vector != null -> heldPartitions(target).let { held -> vector.all { (pid, seq) -> (held[pid] ?: 0) >= seq } }
+            else -> head != null && target.headSeq().toLong() >= head
         }
         var replaced = false
         while (!covered()) {
-            val before = heldPartitions()
-            val from = engine.headSeq().toLong()
+            val before = heldPartitions(target)
+            val from = target.headSeq().toLong()
             val query = groupsParam.toMutableMap()
             query["lastSeq"] = from.toString()
             query["limit"] = DELTA_PAGE.toString()
@@ -597,24 +631,24 @@ class SyncbaseClient(
             if (body == null) query["subscriptions"] = hashes.join(",")
             val page = fetch("sync/delta", query, body, wholeMs = ANSWER_MS)
             if (page.optBoolean("rebootstrapRequired") || (page.optJSONArray("rebootstrapPartitions")?.length() ?: 0) > 0) {
-                if (replaced) throw IOException("the server asked for a second bootstrap")
+                if (replaced || target !== engine) throw IOException("the server asked for a second bootstrap")
                 replaced = true
                 bootstrap()
                 if (head == null && vector == null) return
             } else {
-                applyBatch(page)
+                applyBatch(page.checked("sync/delta", target), target)
                 if (!page.optBoolean("hasMore") && head == null && vector == null) return
             }
             if (covered()) return
-            val held = heldPartitions()
-            val progress = if (held.isEmpty()) engine.headSeq().toLong() > from else held.any { (pid, seq) -> seq > (before[pid] ?: 0) }
+            val held = heldPartitions(target)
+            val progress = if (held.isEmpty()) target.headSeq().toLong() > from else held.any { (pid, seq) -> seq > (before[pid] ?: 0) }
             if (!progress) throw IOException("sync/delta made no progress after $from $before")
         }
     }
 
     /** Apply a server batch (a `delta` frame or a `/sync/delta` page). */
-    private fun applyBatch(batch: JSONObject) {
-        engineBatchFromServer(batch.toString(), engine.headSeq())?.let { engine.applyServerBatch(it) }
+    private fun applyBatch(batch: JSONObject, target: SyncbaseNativeEngine = engine) {
+        engineBatchFromServer(batch.toString(), target.headSeq())?.let { target.applyServerBatch(it) }
         val refused = batch.optJSONArray("rejected")?.objects().orEmpty()
             .map { SyncbaseRejection(it.getString("clientEventId"), it.optString("reason")) }
         changed(refused)
@@ -639,14 +673,16 @@ class SyncbaseClient(
             "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
             "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
             "revoke" -> frame.optJSONArray("removedGroups")?.let {
-                replica.withLock { engine.purgeUnauthorizedRows(config.syncGroups - it.strings().toSet()) }
+                val allowed = (granted ?: config.syncGroups) - it.strings().toSet()
+                granted = allowed
+                replica.withLock { engine.purgeUnauthorizedRows(allowed) }
                 changed()
             }
             "upgrade_required" -> throw SyncbaseUpgradeRequiredException(frame.optString("reason"))
         }
     }
 
-    private fun heldPartitions(): Map<String, Long> = JSONObject(engine.partitionSeqs()).seqs()
+    private fun heldPartitions(of: SyncbaseNativeEngine = engine): Map<String, Long> = JSONObject(of.partitionSeqs()).seqs()
 
     /** The replica changed: update what the app observes. */
     @Synchronized
@@ -707,7 +743,7 @@ class SyncbaseClient(
             // for them (`replica`).
             syncSubscriptions()
             replica.withLock {
-                engine.hydrateSlice(slice, engineRowsFromServer(JSONArray(fetchSlices(listOf(slice))).toString()))
+                fetchSlices(listOf(slice), engine)
                 changed()
             }
         } catch (e: Throwable) {

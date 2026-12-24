@@ -58,6 +58,11 @@ pub enum Error {
     #[error("conditional write conflict: {0}")]
     Conflict(String),
 
+    /// The rows were fetched before a clear, a purge, an eviction or a reload took rows away
+    /// ([`crate::SyncbaseEngine::read_token`]): they may bring one back, so fetch them again.
+    #[error("stale: the saved data changed while the rows were fetched")]
+    Stale,
+
     /// The caller's ownership epoch was fenced by a newer owner (sealed epoch
     /// WAL, lost ownership record, or a manifest carrying a higher epoch). The
     /// caller must stop serving and never acknowledge the write that hit this.

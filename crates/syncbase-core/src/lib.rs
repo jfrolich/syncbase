@@ -48,7 +48,7 @@ pub use epoch_wal::{
 };
 pub use error::{Error, Result};
 pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
-pub use manifest::{Coverage, FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord, SliceKey};
+pub use manifest::{Coverage, Cursors, FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord, SliceKey};
 pub use mutation::{
     normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     write_error, LocalWrite, PendingMutation, Route,

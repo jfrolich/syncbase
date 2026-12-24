@@ -107,8 +107,7 @@ pub struct Manifest {
     /// reopen replays the WAL by the same rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replica: bool,
-    /// What a native client's replica is complete for
-    /// (`SyncbaseEngine::replace_replica`).
+    /// What a client's replica is complete for (`SyncbaseEngine::cover`).
     #[serde(default, skip_serializing_if = "Coverage::is_none")]
     pub coverage: Coverage,
 }
@@ -120,12 +119,39 @@ pub type SliceKey = (String, String, String);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
-    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap of
-    /// this schema version was saved, so the client must fetch one, whatever `head_seq` says.
+    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap was
+    /// saved whole, so the client must fetch one, whatever `head_seq` says.
     pub groups: Option<BTreeSet<String>>,
-    /// The lists of partial models it holds whole, the one loaded longest ago first. Rows held by
+    /// The instant models it holds whole. One that the app's schema adds is not among them, so the
+    /// client fetches a bootstrap (`SyncbaseEngine::is_complete`).
+    #[serde(default)]
+    pub instant: BTreeSet<String>,
+    /// The lists of partial models it holds whole, the one used longest ago first. Rows held by
     /// their id are not named: `SyncbaseEngine::held_slices` finds them.
+    #[serde(default)]
     pub slices: Vec<SliceKey>,
+    /// How far the rows follow the server, for a client that filters events by their source itself
+    /// (`ServerBatch::source_filtered`); others use `Manifest::head_seq` and `partition_seqs`.
+    #[serde(default, skip_serializing_if = "Cursors::is_none")]
+    pub cursors: Cursors,
+    /// What the client keeps beside its rows, in its own format.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// The last event of each source that a replica contains.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Cursors {
+    pub workspace: u64,
+    pub partitions: BTreeMap<String, u64>,
+    pub scopes: BTreeMap<String, u64>,
+}
+
+impl Cursors {
+    fn is_none(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl Coverage {

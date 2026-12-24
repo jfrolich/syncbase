@@ -220,6 +220,59 @@ class SyncbaseSyncTest {
         }
     }
 
+    @Test
+    fun `an edit made before the app was killed is sent when it runs again`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-killed-").toFile()
+        try {
+            val ann = client("ann")
+            ann.connect()
+            val task = ann.task("old")
+            until("confirmed") { ann.pendingCount.value == 0 }
+            val bob = client("bob", storageDir = dir.path)
+            bob.connect()
+            bob.disconnect()
+            bob.update("Task", task, mapOf("title" to "by bob"))
+            bob.runCommand("vote", "Task", task, 2)
+            // `bob` is not closed: a killed app closes nothing.
+            val again = client("bob", storageDir = dir.path)
+            assertEquals(2, again.pendingCount.value)
+            assertEquals("by bob", again.value("Task", task, "title"))
+            again.connect()
+            until("ann has both") { ann.value("Task", task, "title") == "by bob" && ann.value("Task", task, "votes") == 2 }
+            until("confirmed") { again.pendingCount.value == 0 }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun answered(kind: String) = sync(kind) {
+        val ann = client("ann")
+        ann.connect()
+        val bob = client("bob")
+        bob.connect()
+        val hidden = id().also { ann.create("Card", it, mapOf("title" to "hidden", "list" to "todo", "home" to "p2"), listOf("team:b")) }
+        until("confirmed") { ann.pendingCount.value == 0 }
+        control("groups?user=bob&groups=team:a&once=partial-batch")
+        assertFailsWith<SyncbaseHttpException> { bob.loadSlice("Card", "list", "todo") }
+        until("reconnected") { bob.connectionState.value == SyncbaseConnectionState.CONNECTED && bob.lastError.value == null }
+        bob.loadSlice("Card", "list", "todo")
+        assertNotNull(bob.row("Card", hidden))
+
+        bob.disconnect()
+        val missed = ann.task("missed", group = "team:b", home = "p2")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        control("groups?user=bob&groups=team:a&once=delta")
+        assertFailsWith<SyncbaseHttpException> { bob.connect() }
+        bob.connect()
+        assertNotNull(bob.row("Task", missed))
+    }
+
+    @Test
+    fun `an answer that covers fewer groups than the connection is not used`() = answered("standalone")
+
+    @Test
+    fun `an answer that covers fewer groups than the connection is not used, with partitions`() = answered("partitioned")
+
     private fun reopened(kind: String) = sync(kind) {
         val dir = Files.createTempDirectory("syncbase-kotlin-groups-").toFile()
         try {

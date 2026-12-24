@@ -108,6 +108,58 @@ final class LiveServerTests: XCTestCase {
         XCTAssertNil(bob.row("Card", deleted))
     }
 
+    func testAnEditMadeBeforeTheAppWasKilledIsSentWhenItRunsAgain() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace()
+        let ann = try client(made, "ann"), task = id()
+        try await ann.connect()
+        try ann.create("Task", id: task, fields: ["title": "old", "votes": 0], syncGroups: ["team:a"])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        let bob = try client(made, "bob", storage: dir)
+        try await bob.connect()
+        bob.disconnect()
+        try bob.update("Task", id: task, fields: ["title": "by bob"])
+        try bob.runCommand("vote", model: "Task", id: task, payload: 2)
+        // `bob` still runs: a killed app closes nothing.
+        let again = try client(made, "bob", storage: dir)
+        XCTAssertEqual(again.pendingCount, 2)
+        XCTAssertEqual(again.row("Task", task)?["title"]?.stringValue, "by bob")
+        try await again.connect()
+        try await until("ann has both") { ann.row("Task", task)?["title"]?.stringValue == "by bob" && ann.row("Task", task)?["votes"]?.intValue == 2 }
+        try await until("confirmed") { again.pendingCount == 0 }
+    }
+
+    func testAnAnswerThatCoversFewerGroupsThanTheConnectionIsNotUsed() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        let hidden = id(), missed = id()
+        try ann.create("Card", id: hidden, fields: ["title": "c", "list": "todo"], syncGroups: ["team:b"])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        func answerLess(_ path: String) async throws {
+            _ = try await Self.post("/\(made.id)/groups?user=bob&groups=team:a&once=\(path)")
+        }
+        let todo = SyncbaseSlice(model: "Card", field: "list", value: "todo")
+        try await answerLess("partial-batch")
+        do {
+            try await bob.loadSlice(todo)
+            XCTFail("the short answer was used")
+        } catch SyncbaseError.http(status: 403, _, _) {}
+        try await until("reconnected") { bob.connectionState == .connected && bob.lastError == nil }
+        try await bob.loadSlice(todo)
+        XCTAssertNotNil(bob.row("Card", hidden))
+
+        bob.disconnect()
+        try ann.create("Task", id: missed, fields: ["title": "t"], syncGroups: ["team:b"])
+        try await until("confirmed") { ann.pendingCount == 0 }
+        try await answerLess("delta")
+        try? await bob.connect()
+        try await until("it connects again by itself") { bob.connectionState == .connected && bob.lastError == nil }
+        XCTAssertNotNil(bob.row("Task", missed))
+    }
+
     func testLoadingAListTwiceWaitsForItsRowsBothTimes() async throws {
         let made = try await workspace()
         let ann = try client(made, "ann"), bob = try client(made, "bob")

@@ -6,7 +6,8 @@
  * `home` names, `p1` or `p2`) start an empty workspace: `{ id, url, schemaJson }`. `POST /:id/cut`
  * closes its sockets, `/:id/flush` moves the log to segments (a client behind it must bootstrap
  * again), `/:id/revoke?user=&group=` takes a group away, `/:id/groups?user=&groups=` sets the
- * groups a user has from the next request on, without telling the ones connected.
+ * groups a user has from the next request on, without telling the ones connected; with `&once=`
+ * only for the next request whose path ends so.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -49,11 +50,14 @@ const resolver: PartitionResolver = {
   partitionsForUser: () => PARTITIONS,
 };
 /** The groups of each user, when not both teams. */
-type Members = Map<string, string[]>;
+type Members = Map<string, string[]> & { once?: { user: string; path: string; groups: string[] } };
 /** `outsider` is unknown. */
 const authenticator = (members: Members) => (req: Request): AuthenticatedUser | null => {
   const userId = new URL(req.url).searchParams.get("user") ?? req.headers.get("x-user");
-  return userId && userId !== "outsider" ? { workspaceId: "ws", userId, syncGroups: members.get(userId) ?? GROUPS } : null;
+  if (!userId || userId === "outsider") return null;
+  const once = members.once?.user === userId && new URL(req.url).pathname.endsWith(members.once.path) ? members.once.groups : undefined;
+  if (once) members.once = undefined;
+  return { workspaceId: "ws", userId, syncGroups: once ?? members.get(userId) ?? GROUPS };
 };
 
 interface Workspace { url: string; members: Members; fanout(): WorkspaceFanout; flush(): Promise<unknown>; close(): void }
@@ -85,8 +89,8 @@ async function partitioned(): Promise<Workspace> {
     hostname: "127.0.0.1", port: 0,
     fetch(req, srv) {
       const url = new URL(req.url);
-      const auth = authenticate(req);
-      if (url.pathname !== "/sync/ws" || !auth) return worker.fetch(req, null);
+      const auth = url.pathname === "/sync/ws" && authenticate(req);
+      if (!auth) return worker.fetch(req, null);
       const syncGroups = auth.syncGroups.filter(g => url.searchParams.get("syncGroups")?.split(",").includes(g));
       if (srv.upgrade(req, { data: { auth: { ...auth, syncGroups }, clientId: url.searchParams.get("clientId")! } })) return;
       return new Response(null, { status: 400 });
@@ -121,7 +125,11 @@ const control = Bun.serve({
     if (action === "cut") workspace.fanout().closeAllSockets();
     else if (action === "flush") await workspace.flush();
     else if (action === "revoke") await workspace.fanout().revokeSyncGroups(url.searchParams.get("user")!, [url.searchParams.get("group")!]);
-    else if (action === "groups") workspace.members.set(url.searchParams.get("user")!, url.searchParams.get("groups")!.split(",").filter(Boolean));
+    else if (action === "groups") {
+      const user = url.searchParams.get("user")!, groups = url.searchParams.get("groups")!.split(",").filter(Boolean), path = url.searchParams.get("once");
+      if (path) workspace.members.once = { user, path, groups };
+      else workspace.members.set(user, groups);
+    }
     else return new Response(null, { status: 404 });
     return Response.json({});
   },

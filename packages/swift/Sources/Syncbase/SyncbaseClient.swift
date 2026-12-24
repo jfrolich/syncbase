@@ -278,6 +278,8 @@ public final class SyncbaseClient {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var initialLoad: Task<Void, Error>?
     @ObservationIgnored private var handshake: Task<Void, Error>?
+    /// The sync groups the open connection's hello named.
+    @ObservationIgnored private var granted: [String]?
     /// Covers connecting, the acknowledgement and repair, except while a snapshot loads.
     @ObservationIgnored private var handshakeDeadline: Deadline?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
@@ -334,7 +336,7 @@ public final class SyncbaseClient {
         followed = Set(held.filter { $0.field == "id" })
         try engine.setSchemaVersion(version: config.schemaVersion)
         headSeq = engine.headSeq()
-        partitionSeqs = try parseJSON(engine.partitionSeqs()) as? [String: UInt64] ?? [:]
+        partitionSeqs = Self.partitionSeqs(engine)
         pendingCount = Int(try engine.pendingCount())
     }
 
@@ -430,33 +432,61 @@ public final class SyncbaseClient {
 
     // MARK: - Ingest
 
-    /// Rows a response carries (`rows: [{key, row}]`), hydrated off the main thread.
-    /// `setHead`: they replace the replica in one step, with the rows of `slices`, which `more` bodies
-    /// carry. Otherwise they are the rows of `slice`, or of a query (`nil`).
-    /// Returns the models that changed and the response's `headSeq`.
-    @discardableResult
-    func hydrate(body: Data, rowsKey: String = "rows", setHead: Bool, more: [Data] = [], slices: [SyncbaseSlice] = [], slice: SyncbaseSlice? = nil) async throws -> (Set<String>, UInt64?) {
-        let box = engineBox, asked = config.syncGroups
-        let (models, head) = try await Task.detached { () throws -> (Set<String>, UInt64?) in
-            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
-            let head = (obj["headSeq"] as? NSNumber)?.uint64Value
-            var rows = obj[rowsKey] as? [Any] ?? []
-            for body in more {
-                rows += (try JSONSerialization.jsonObject(with: body) as? [String: Any])?["rows"] as? [Any] ?? []
-            }
-            let engineRows = try engineRowsFromServer(rowsJson: try jsonString(rows))
-            let affected = if setHead {
-                try box.engine.replaceReplica(rowsJson: engineRows, headSeq: head ?? 0, partitionsJson: jsonString(obj["partitionSeqs"] ?? [:]),
-                                              groups: obj["syncGroups"] as? [String] ?? asked, slices: slices.map(\.engineSlice))
-            } else if let slice {
-                try box.engine.hydrateSlice(slice: slice.engineSlice, rowsJson: engineRows)
-            } else {
-                try box.engine.hydrateRows(rowsJson: engineRows, headSeq: nil)
-            }
-            return (Self.affectedModels(affected), head)
+    /// Rows a response carries (`rows: [{key, row}]`), taken in off the main thread. `setHead`: they
+    /// replace the replica. Otherwise they are the rows of `slice`, or of a query (`nil`), fetched
+    /// since the engine gave `token`: without one, since now.
+    func hydrate(body: Data, setHead: Bool, slice: SyncbaseSlice? = nil, token: UInt64? = nil) async throws {
+        if setHead {
+            let load = try engine.beginLoad()
+            try await fill(load, body: body)
+            return try await finish(load)
+        }
+        let box = engineBox, token = try token ?? engine.readToken()
+        let models = try await Task.detached {
+            Self.affectedModels(try box.engine.hydrateSlice(slice: slice?.engineSlice, rowsJson: try Self.engineRows(body), token: token))
         }.value
         changed(models, loaded: true)
-        return (models, head)
+    }
+
+    private nonisolated static func engineRows(_ body: Data) throws -> String {
+        let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        return try engineRowsFromServer(rowsJson: try jsonString(obj?["rows"] ?? []))
+    }
+
+    /// Put a bootstrap in the engine of a load.
+    private func fill(_ load: SyncbaseNativeEngine, body: Data) async throws {
+        let box = EngineBox(load), asked = config.syncGroups
+        try await Task.detached {
+            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+            try box.engine.loadSnapshot(rowsJson: try Self.engineRows(body), headSeq: (obj["headSeq"] as? NSNumber)?.uint64Value ?? 0,
+                                        partitionsJson: jsonString(obj["partitionSeqs"] ?? [:]), groups: obj["syncGroups"] as? [String] ?? asked)
+        }.value
+    }
+
+    /// Show the rows of `load` instead of the replica's, in one step.
+    private func finish(_ load: SyncbaseNativeEngine) async throws {
+        let box = engineBox, copy = EngineBox(load)
+        try await Task.detached { try box.engine.finishLoad(load: copy.engine) }.value
+        changed(partialModels.union(instantModels), loaded: true)
+    }
+
+    /// `SyncbaseNativeEngine.confirmGroups`, with the models whose rows went.
+    private static func confirm(_ engine: SyncbaseNativeEngine, asked: [String], given: [String]) throws -> (models: Set<String>, lacks: Bool) {
+        let confirmed = try parseJSON(try engine.confirmGroups(asked: asked, given: given)) as? [String: Any] ?? [:]
+        return (affectedModels(try jsonString(confirmed["affected"] ?? [])), confirmed["lacks"] as? Bool == true)
+    }
+
+    private static func coversLess(_ path: String) -> SyncbaseError {
+        .http(status: 403, path: path, body: "the answer covers fewer sync groups than the connection")
+    }
+
+    /// Refuse an answer that covers fewer sync groups than `target` holds, and connect again: the
+    /// hello tells whether the user lost one.
+    private func check(_ answer: [String: Any], path: String, for target: SyncbaseNativeEngine) throws {
+        guard let given = answer["syncGroups"] as? [String], try !target.coversGroups(given: given) else { return }
+        let error = Self.coversLess(path)
+        if let task = socket, handshake == nil { Task { await socketClosed(task, error: error) } }
+        throw error
     }
 
     private nonisolated static func affectedModels(_ affectedJSON: String) -> Set<String> {
@@ -468,7 +498,7 @@ public final class SyncbaseClient {
     /// replica loaded or dropped copies of server rows, which writes did not change.
     private func changed(_ models: Set<String>, loaded: Bool = false) {
         headSeq = engine.headSeq()
-        partitionSeqs = (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
+        partitionSeqs = Self.partitionSeqs(engine)
         pendingCount = (try? Int(engine.pendingCount())) ?? pendingCount
         revision &+= 1
         let dropped = (try? parseJSON(engine.takeDroppedWrites()) as? [[String: Any]]) ?? []
@@ -482,6 +512,10 @@ public final class SyncbaseClient {
         }
     }
 
+    private static func partitionSeqs(_ engine: SyncbaseNativeEngine) -> [String: UInt64] {
+        (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
+    }
+
     private func takeIdClashes() {
         let found = (try? parseJSON(engine.takeIdClashes()) as? [[String: Any]]) ?? []
         for clash in found where idClashes.count < 100 {
@@ -493,15 +527,29 @@ public final class SyncbaseClient {
         }
     }
 
+    /// Replace the replica with the server's rows, once all are read: a failed read leaves the old ones.
     private func bootstrap() async throws {
         let deadline = handshakeDeadline
         deadline?.pause()
         defer { deadline?.resume() }
-        let body = try await fetch("sync/bootstrap", query: [groupsParam], idleTimeout: 10)
-        // Bootstrap carries instant models only. Fetch the rows of partial ones held here
-        // before replacing the replica so a failed read leaves the old one intact.
+        let load = try engine.beginLoad()
+        try await fill(load, body: try await fetch("sync/bootstrap", query: [groupsParam], idleTimeout: 10))
+        // The connection sends no event of a group its hello did not name, so its rows stay out too.
+        // A client that asks for no group gets the events of all it may read.
+        if let granted, !config.syncGroups.isEmpty, try Self.confirm(load, asked: granted, given: granted).lacks {
+            throw Self.coversLess("sync/bootstrap")
+        }
+        // Bootstrap carries instant models only: fetch the rows of partial ones held here too.
         let held = Array(slices.union(followed).union(try engine.heldSlices().map(SyncbaseSlice.init)))
-        try await hydrate(body: body, setHead: true, more: try await fetchSlices(held), slices: held)
+        let lists = try await fetchSlices(held, for: load), box = EngineBox(load)
+        try await Task.detached {
+            for (slice, body) in zip(held, lists) {
+                _ = try box.engine.hydrateSlice(slice: slice.engineSlice, rowsJson: try Self.engineRows(body), token: try box.engine.readToken())
+            }
+        }.value
+        // The lists were read after the bootstrap: with the changes between, no commit shows in part.
+        if !held.isEmpty { try await catchUp(on: load) }
+        try await finish(load)
         // The server's pages and totals may have changed meanwhile.
         for live in liveQueries { live.query?.askAgain() }
     }
@@ -518,14 +566,17 @@ public final class SyncbaseClient {
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
-    private func catchUp(head: UInt64? = nil, vector: [String: UInt64]? = nil) async throws {
+    /// `load`: the engine of a bootstrap that is still loading; otherwise the replica catches up.
+    private func catchUp(head: UInt64? = nil, vector: [String: UInt64]? = nil, on load: SyncbaseNativeEngine? = nil) async throws {
+        let engine = load ?? self.engine
         func covered() -> Bool {
-            if let vector { return vector.allSatisfy { partitionSeqs[$0.key, default: 0] >= $0.value } }
+            let held = Self.partitionSeqs(engine)
+            if let vector { return vector.allSatisfy { held[$0.key, default: 0] >= $0.value } }
             return head.map { engine.headSeq() >= $0 } ?? false
         }
         var replaced = false
         while !covered() {
-            let old = partitionSeqs
+            let old = Self.partitionSeqs(engine)
             let from = engine.headSeq()
             var items = [groupsParam, URLQueryItem(name: "lastSeq", value: String(from)),
                          URLQueryItem(name: "limit", value: "250")]
@@ -540,22 +591,25 @@ public final class SyncbaseClient {
             let body = try await fetchDelta(items)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
             if obj["rebootstrapRequired"] as? Bool == true || !(obj["rebootstrapPartitions"] as? [String] ?? []).isEmpty {
-                guard !replaced else { throw URLError(.badServerResponse) }
+                guard !replaced, load == nil else { throw URLError(.badServerResponse) }
                 replaced = true
                 try await bootstrap()
                 if head == nil && vector == nil { return }
             } else {
-                try applyBatch(obj)
+                try check(obj, path: "sync/delta", for: engine)
+                try applyBatch(obj, on: engine)
                 if obj["hasMore"] as? Bool != true && head == nil && vector == nil { return }
             }
             if covered() { return }
-            let progress = partitionSeqs.isEmpty ? engine.headSeq() > from : partitionSeqs.contains { $0.value > old[$0.key, default: 0] }
+            let now = Self.partitionSeqs(engine)
+            let progress = now.isEmpty ? engine.headSeq() > from : now.contains { $0.value > old[$0.key, default: 0] }
             guard progress else { throw SyncbaseError.invalidArgument("delta made no cursor progress") }
         }
     }
 
     /// Apply a server batch (a `delta` frame or a `/sync/delta` page).
-    func applyBatch(_ batch: [String: Any]) throws {
+    func applyBatch(_ batch: [String: Any], on load: SyncbaseNativeEngine? = nil) throws {
+        let engine = load ?? self.engine
         var models: Set<String> = []
         if let json = try engineBatchFromServer(batchJson: try jsonString(batch), headSeq: engine.headSeq()) {
             models = Self.affectedModels(try engine.applyServerBatch(batchJson: json))
@@ -565,7 +619,7 @@ public final class SyncbaseClient {
                 rejections.append(SyncbaseRejection(clientEventId: cid, reason: r["reason"] as? String ?? ""))
             }
         }
-        changed(models)
+        if load == nil { changed(models) }
     }
 
     // MARK: - WebSocket
@@ -676,9 +730,10 @@ public final class SyncbaseClient {
         try await serial { [self, target, partitions, groups] in
             let lost = partitions.map { !Set(partitionSeqs.keys).isSubset(of: $0.keys) } ?? false
             // The user may have lost or gained groups since the replica was saved.
-            let confirmed = try parseJSON(try engine.confirmGroups(groups: groups)) as? [String: Any] ?? [:]
-            changed(Self.affectedModels(try jsonString(confirmed["affected"] ?? [])))
-            if lost || confirmed["lacks"] as? Bool == true { try await bootstrap() }
+            granted = groups
+            let confirmed = try Self.confirm(engine, asked: config.syncGroups, given: groups)
+            changed(confirmed.models)
+            if lost || confirmed.lacks { try await bootstrap() }
             try await catchUp(head: target, vector: partitions)
         }
         while !pending.isEmpty, socket === task {
@@ -703,6 +758,7 @@ public final class SyncbaseClient {
         receiveTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
+        granted = nil
         // Peers that leave while we are away send no `gone` frame to us: drop
         // them now; the next connection asks the ones still here to announce.
         awarenessPeers = [:]
@@ -785,7 +841,8 @@ public final class SyncbaseClient {
                 if let frame = msg["frame"] as? [String: Any] { receiveAwareness(frame) }
             case "revoke":
                 if let removed = msg["removedGroups"] as? [String] {
-                    let allowed = config.syncGroups.filter { !removed.contains($0) }
+                    let allowed = (granted ?? config.syncGroups).filter { !removed.contains($0) }
+                    granted = allowed
                     changed(Self.affectedModels(try engine.purgeUnauthorizedRows(allowedGroups: allowed)))
                 }
             case "upgrade_required":
@@ -819,8 +876,8 @@ public final class SyncbaseClient {
         }
     }
 
-    /// The rows of each slice, as `hydrate` takes them.
-    private func fetchSlices(_ slices: [SyncbaseSlice]) async throws -> [Data] {
+    /// The rows of each slice, as `hydrate` takes them, for the replica or the engine of a load.
+    private func fetchSlices(_ slices: [SyncbaseSlice], for target: SyncbaseNativeEngine) async throws -> [Data] {
         var results: [Data] = []
         for start in stride(from: 0, to: slices.count, by: 100) {
             let requests = slices[start ..< min(start + 100, slices.count)].map {
@@ -829,9 +886,20 @@ public final class SyncbaseClient {
             let body = try await fetch("sync/partial-batch", body: Data(try jsonString(["requests": requests]).utf8), idleTimeout: 10)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
             guard let part = obj?["results"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
-            for result in part { results.append(try JSONSerialization.data(withJSONObject: result)) }
+            for result in part {
+                try check(result, path: "sync/partial-batch", for: target)
+                results.append(try JSONSerialization.data(withJSONObject: result))
+            }
         }
         return results
+    }
+
+    /// Fetch rows and take them in, again when rows left the replica meanwhile: an answer from before
+    /// could bring one back.
+    private func fresh<T>(_ load: (UInt64) async throws -> T) async throws -> T {
+        while true {
+            do { return try await load(try engine.readToken()) } catch FfiError.Stale {}
+        }
     }
 
     /// Load a partial model's slice (`/sync/partial-batch`): every row of `model`
@@ -844,8 +912,10 @@ public final class SyncbaseClient {
             do {
                 // Subscribed first: an event committed after the rows were read arrives live.
                 await syncSubscriptions()
-                for body in try await fetchSlices([slice]) {
-                    _ = try await serial { [self] in try await hydrate(body: body, setHead: false, slice: slice) }
+                try await fresh { [self] token in
+                    for body in try await fetchSlices([slice], for: engine) {
+                        try await serial { [self] in try await hydrate(body: body, setHead: false, slice: slice, token: token) }
+                    }
                 }
             } catch {
                 // A bootstrap may have brought it meanwhile.
@@ -882,7 +952,10 @@ public final class SyncbaseClient {
             .flatMap { f, v in indexKey(v).map { subscriptionHash(model: query.model, indexName: f, keyValue: $0) } }
             ?? subscriptionHash(model: query.model, indexName: "*", keyValue: "")
         if windows.insert(hash).inserted { await syncSubscriptions() }
+        return try await fresh { try await loadPage(query, token: $0) }
+    }
 
+    private func loadPage(_ query: SyncbaseQuery, token: UInt64) async throws -> (total: Int?, cursor: String?) {
         let groupsJSON = try jsonString(config.syncGroups)
         // The server answers an unsorted count (`limit: 1, includeTotal: true`) straight from
         // its index posting lists in milliseconds, whereas combining `sort` + `includeTotal: true`
@@ -893,6 +966,7 @@ public final class SyncbaseClient {
             countSpec.select = nil
             let body = try await fetch("sync/query", body: Data("{\"spec\":\(countSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8))
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+            try check(obj, path: "sync/query", for: engine)
             return ((obj["total"] as? NSNumber)?.intValue, nil)
         }
 
@@ -916,6 +990,7 @@ public final class SyncbaseClient {
             let (pageData, countData) = try await (pageFetch, countFetch)
             body = pageData
             let countObj = try JSONSerialization.jsonObject(with: countData) as? [String: Any] ?? [:]
+            try check(countObj, path: "sync/query", for: engine)
             countTotal = (countObj["total"] as? NSNumber)?.intValue
         } else {
             body = try await fetch("sync/query", body: pageReqBody)
@@ -923,12 +998,13 @@ public final class SyncbaseClient {
         }
 
         let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
+        try check(obj, path: "sync/query", for: engine)
         let rows: [[String: Any]] = (obj["hits"] as? [[String: Any]] ?? []).compactMap { hit in
             guard let id = hit["id"] as? String, let row = hit["row"] else { return nil }
             return ["key": ["model": query.model, "id": id], "row": row]
         }
         let rowsBody = try JSONSerialization.data(withJSONObject: ["rows": rows])
-        _ = try await serial { [self] in try await hydrate(body: rowsBody, setHead: false) }
+        try await serial { [self] in try await hydrate(body: rowsBody, setHead: false, token: token) }
         let cursor = obj["nextCursor"].flatMap { $0 is NSNull ? nil : try? jsonString($0) }
         return (countTotal ?? (obj["total"] as? NSNumber)?.intValue, cursor)
     }

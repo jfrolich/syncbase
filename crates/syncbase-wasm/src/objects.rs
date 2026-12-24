@@ -13,6 +13,8 @@ use js_sys::{Map, Uint8Array};
 use syncbase_core::{Error, ObjectStore, Result};
 use wasm_bindgen::JsValue;
 
+/// A clone is the same store.
+#[derive(Clone)]
 pub struct JsObjectStore {
     map: Map,
 }
