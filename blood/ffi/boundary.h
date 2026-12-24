@@ -22,6 +22,8 @@ struct reply { uint64_t n; RustBuffer buffer; };
 
 struct reply sbffi_call(uint32_t op, void *object, const struct args *x, RustCallStatus *status);
 RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCallStatus *status);
+RustBuffer sbffi_call_state_vector(void *object, RustCallStatus *status);
+void *sbffi_new_document(RustCallStatus *status);
 void *sbffi_clone(void *object);
 void sbffi_free(void *object, uint32_t drop_op);
 uint64_t sbffi_number(void *object, int head);

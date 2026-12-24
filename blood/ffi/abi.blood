@@ -21,12 +21,15 @@ pub extern service C {
 }
 
 pub extern service State {
+    fn random() -> u32 = "sbffi_random";
     fn handlers() -> u64 = "sbffi_handlers";
     fn copy_out(mut to: [u8], from: std.ffi.MutPtr<u8>) = "sbffi_copy_out";
     fn handler_scope(inside: i32) = "sbffi_handler_scope";
     fn object_new(value: u64) -> u64 = "sbffi_object_new";
     fn object_lock(p: u64, outside: i32) -> i32 = "sbffi_object_lock";
     fn object_value(p: u64) -> u64 = "sbffi_object_value";
+    fn object_client(p: u64) -> u32 = "sbffi_object_client";
+    fn object_made(p: u64, value: u64) = "sbffi_object_made";
     fn object_unlock(p: u64, poison: i32) = "sbffi_object_unlock";
     fn object_note(p: u64, head_seq: u64, schema_version: u64) = "sbffi_object_note";
 }

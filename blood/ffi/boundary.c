@@ -2,15 +2,22 @@
 // thread-local, and the shared header of an object that host threads hold by address. Nothing here
 // touches what Blood owns.
 #include "boundary.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__APPLE__) && !defined(__ANDROID__)
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <unistd.h>
+#endif
 
 struct object {
     _Atomic uint64_t refs;
     pthread_mutex_t lock;
-    uint64_t value;       // the std.hot box with the Blood value
+    uint64_t value;       // the std.hot box with the Blood value, or 0 for a document without a call yet
+    uint32_t client;      // the client id of such a document
     int poisoned;         // guarded by `lock`
     struct object *below; // the same
     // The engine's, as the last call left them: 0 and 1 once it is poisoned.
@@ -33,19 +40,74 @@ void sbffi_handler_scope(int32_t inside) {
     atomic_fetch_add_explicit(&running, inside ? 1 : -1, memory_order_relaxed);
 }
 
+// A random number for a client id of Yjs, and 0 if the system has none. Two documents may not get
+// the same, also not after a `fork`.
+#if defined(__APPLE__) || defined(__ANDROID__)
+uint32_t sbffi_random(void) {
+    uint32_t n = arc4random();
+    return n ? n : 1;
+}
+#else
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static _Atomic(uint64_t) *process; // a random number for this process: the kernel clears it in a child
+
+static int ask(void *to, size_t bytes) {
+    ssize_t n;
+    while ((n = getrandom(to, bytes, 0)) < 0 && errno == EINTR) {}
+    return n == (ssize_t)bytes;
+}
+
+static void watch_forks(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    void *p = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return;
+    if (madvise(p, page, MADV_WIPEONFORK)) munmap(p, page);
+    else process = p;
+}
+
+// Each thread asks for some numbers at once, for a system call costs more than the rest of a new
+// document. A child does not use those that it has from its parent.
+uint32_t sbffi_random(void) {
+    static _Thread_local struct {
+        uint64_t process;
+        uint32_t left, numbers[31];
+    } pool;
+    uint32_t n;
+    pthread_once(&once, watch_forks);
+    if (!process) return ask(&n, sizeof n) ? n ? n : 1 : 0;
+    uint64_t now = atomic_load_explicit(process, memory_order_relaxed);
+    if (!now) {
+        uint64_t own;
+        if (!ask(&own, sizeof own)) return 0;
+        own |= 1;
+        if (atomic_compare_exchange_strong(process, &now, own)) now = own;
+    }
+    if (!pool.left || pool.process != now) {
+        pool.left = 0;
+        if (!ask(pool.numbers, sizeof pool.numbers)) return 0;
+        pool.left = sizeof pool.numbers / sizeof *pool.numbers;
+        pool.process = now;
+    }
+    n = pool.numbers[--pool.left];
+    return n ? n : 1;
+}
+#endif
+
 void sbffi_copy_out(uint8_t *to, uint64_t n, const uint8_t *from) { memcpy(to, from, n); }
 
-uint64_t sbffi_object_new(uint64_t value) {
+static struct object *object_new(uint64_t value, uint32_t client) {
     struct object *o = malloc(sizeof *o);
-    if (!o) return 0;
+    if (!o) return NULL;
     atomic_init(&o->refs, 1);
     pthread_mutex_init(&o->lock, NULL);
     o->value = value;
+    o->client = client;
     o->poisoned = 0;
     atomic_init(&o->head_seq, 0);
     atomic_init(&o->schema_version, 1);
-    return (uint64_t)(uintptr_t)o;
+    return o;
 }
+uint64_t sbffi_object_new(uint64_t value) { return (uint64_t)(uintptr_t)object_new(value, 0); }
 
 // 0 with the lock held, 1 if a call broke off while it held it, 2 in a command handler of this
 // thread if `outside` is set: the engine that called it is locked.
@@ -64,6 +126,8 @@ int32_t sbffi_object_lock(uint64_t p, int32_t outside) {
 
 // The value of a locked object.
 uint64_t sbffi_object_value(uint64_t p) { return ((struct object *)(uintptr_t)p)->value; }
+uint32_t sbffi_object_client(uint64_t p) { return ((struct object *)(uintptr_t)p)->client; }
+void sbffi_object_made(uint64_t p, uint64_t value) { ((struct object *)(uintptr_t)p)->value = value; }
 
 // What an engine's calls tell of it, for `sbffi_number`. The object is locked, or new.
 void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version) {
@@ -125,7 +189,7 @@ void sbffi_free(void *object, uint32_t drop_op) {
     uint64_t value = o->value, out[5];
     pthread_mutex_destroy(&o->lock);
     free(o);
-    sbffi_run(drop_op, value, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, out, 5);
+    if (value) sbffi_run(drop_op, value, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, out, 5);
 }
 
 // The engine's head sequence, or else its schema version, as the last call that ended left it.
@@ -189,6 +253,28 @@ RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCal
     sbffi_free(object, OP_DROP_ENGINE);
     status->code = 0;
     return out[4] ? (RustBuffer){out[2], out[3], (uint8_t *)(uintptr_t)out[4]} : copied("", 1);
+}
+
+// A new document. Its first call makes the Blood value, so that both enter Blood once.
+void *sbffi_new_document(RustCallStatus *status) {
+    uint32_t client = sbffi_random();
+    void *o = client ? object_new(0, client) : NULL;
+    if (!o) {
+        const char *why = client ? "no memory for another object" : "the system has no random numbers";
+        *status = (RustCallStatus){2, copied(why, strlen(why))};
+    }
+    return o;
+}
+
+RustBuffer sbffi_call_state_vector(void *object, RustCallStatus *status) {
+    struct object *o = object;
+    pthread_mutex_lock(&o->lock);
+    int empty = !o->value && !o->poisoned;
+    pthread_mutex_unlock(&o->lock);
+    if (!empty) return sbffi_call(OP_DOC_ENCODE_STATE_VECTOR, object, &(struct args){0}, status).buffer;
+    sbffi_free(object, OP_DROP_DOC);
+    // One byte, which says that there are no clients.
+    return copied("\0\0\0\1\0", 5);
 }
 
 EXPORT uint32_t ffi_syncbase_ffi_uniffi_contract_version(void) { return 26; }

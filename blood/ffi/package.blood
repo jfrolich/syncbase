@@ -1,6 +1,6 @@
 Package {
     name: "syncbase.ffi"
-    caps: [.Fs, .Random]
+    caps: [.Fs]
     deps: [
         Dep { name: "syncbase.core", caps: [] }
         Dep { name: "syncbase.native_store", caps: [.Fs] }

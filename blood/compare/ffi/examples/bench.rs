@@ -116,6 +116,8 @@ fn main() {
     });
 
     bench("new document", 2000, &|| Box::new(|_| { YrsDocument::new(); }));
+    bench("new document and its first letter", 1000, &|| Box::new(|_| { YrsDocument::new().insert_text("t".into(), 0, "x".into()); }));
+    bench("encodeStateVector, one client", 2000, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "x".into()); Box::new(move |_| { d.encode_state_vector(); }) });
     bench("encodeStateVector, empty", 2000, &|| { let d = YrsDocument::new(); Box::new(move |_| { d.encode_state_vector(); }) });
     bench("encodeDiff, all known", 2000, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(2000)); let v = d.encode_state_vector(); Box::new(move |_| { d.encode_diff(v.clone()).unwrap(); }) });
     bench("insertText, 1 letter", 500, &|| { let d = YrsDocument::new(); Box::new(move |i| { d.insert_text("t".into(), i as u32, "x".into()); }) });

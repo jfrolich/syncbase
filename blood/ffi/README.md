@@ -41,7 +41,8 @@ need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB
    writes the status.
 
 What needs no Blood stays in C, since entering Blood takes tens of nanoseconds: buffers, copies of
-a pointer, and `headSeq` and `schemaVersion`. Each call to an engine leaves these two numbers in the
+a pointer, new documents, and `headSeq` and `schemaVersion`. A new document has only a client id: its
+first call makes the Blood value. Each call to an engine leaves these two numbers in the
 object's header. They are read there without the lock, so while another thread's call is under way
 they answer what the last call left, where Rust waits for that call to end.
 
