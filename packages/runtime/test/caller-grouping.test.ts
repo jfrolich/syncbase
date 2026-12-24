@@ -30,7 +30,7 @@ test("a partitioned commit keeps the writes of a caller in group 'a,b' apart fro
   const seq = new PartitionedWorkspaceSequencer({
     workspaceId: "ws",
     resolver: { resolveOp: () => "p" } as never,
-    getPartition: () => ({ commitBatch: async (e) => record([e]), commitMultiUserBatch: async (e) => record(e) }) as never,
+    getPartition: () => ({ commitBatch: async (e: CommitBatchEntry) => record([e]), commitMultiUserBatch: async (e: CommitBatchEntry[]) => record(e) }) as never,
   });
   await seq.commitMultiUserBatch([entry("1", ["a", "b"]), entry("2", ["a,b"])]);
   expect(seen).toEqual([["1", ["a", "b"]], ["2", ["a,b"]]]);
