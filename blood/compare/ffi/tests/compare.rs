@@ -59,6 +59,24 @@ fn both(what: &str, f: impl Fn() -> String) {
     same(what, a, b);
 }
 
+/// The generated Swift and Kotlin refuse a library whose checksums are not those they were made with.
+#[test]
+fn the_checksums_are_those_of_the_packages() {
+    let Some(libs) = libs() else { return };
+    let kotlin = include_str!("../../../../packages/kotlin/src/main/kotlin/uniffi/syncbase_ffi/syncbase_ffi.kt");
+    let mut found = 0;
+    for line in kotlin.lines() {
+        let Some((name, want)) = line.trim().strip_prefix("if (lib.").and_then(|l| l.split_once("() != ")) else { continue };
+        let Some(want) = want.split('.').next().and_then(|n| n.parse::<u16>().ok()) else { continue };
+        for (which, lib) in ["rust", "other"].iter().zip(libs) {
+            let f: unsafe extern "C" fn() -> u16 = unsafe { std::mem::transmute(lib.symbol(name.to_string().leak())) };
+            assert_eq!(unsafe { f() }, want, "{which}: {name}");
+        }
+        found += 1;
+    }
+    assert_eq!(found, 47);
+}
+
 fn result<T: std::fmt::Debug>(r: Result<T, FfiError>) -> String { shown(&r.map_err(Broken::Error)) }
 
 const BAD_JSON: [&str; 40] = [
