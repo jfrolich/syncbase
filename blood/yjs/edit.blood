@@ -60,7 +60,7 @@ priv fn emit(d: YrsDocument, field: str, mut u: Update, mut c: Cursor, kind: u8,
 }
 
 priv fn finish(mut d: YrsDocument, mut u: Update) -> Vec<u8> fails { Error } {
-    let data = u.encode_transaction()
+    let data = u.encode()
     d.apply_update(data)?
     data
 }

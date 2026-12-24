@@ -267,8 +267,7 @@ priv fn YrsDocument.erase(mut d: YrsDocument, range: Deletion) fails { Error } {
         i = d.split(i, id.clock - d.items[i].block.id.clock)?
         let n = std.num.min(range.end - id.clock, d.items[i].block.size)
         if n < d.items[i].block.size {
-            // yrs queues the right-hand split in merge_blocks. Commit may
-            // rejoin it to the next live block (not just squash tombstones).
+            // As in yrs, the rest may join the next live block at the commit.
             let suffix = d.split(i, n)?
             if d.items[suffix].next != 0 { d.join(d.items[suffix].next) }
         }
@@ -357,7 +356,7 @@ priv fn YrsDocument.drain(mut d: YrsDocument, data: [u8]) fails { Error } {
         let start = n
         while n < d.pending.deletes.len() && d.pending.deletes[n].id.client == client {
             let r = d.pending.deletes[n]
-            // What is not here yet is deleted when it comes, as in Yjs. yrs loses it.
+            // What is not here yet is deleted when it comes, as in Yjs.
             if r.end > clock { rest.push(Deletion { id: Id { client, clock: std.num.max(r.id.clock, clock) }, end: r.end }) }
             if r.id.clock < clock { cuts.push(r.id.clock); cuts.push(r.end) }
             n += 1
@@ -666,9 +665,13 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
     let remove = len.to_u64()
     let left = Id {}
     let right = Id {}
+    let first = Id {}
+    let before = Id {}
     while i != 0 {
         let b = d.items[i].block
         let count = visible(b)
+        // New text goes before the first mark that stays, as in yrs.
+        if remove > 0 && !first.present() && count == 0 && b.kind > 1 { first = b.id; before = left }
         skip = local_offset(b, skip)
         // Text goes before a mark at its place, so at the end of a bold run it is bold, as in yrs.
         if skip >= count && !(remove == 0 && skip == 0 && b.kind > 1) {
@@ -690,6 +693,7 @@ priv fn YrsDocument.edit(mut d: YrsDocument, field: str, index: u32, len: u32, c
         }
         i = d.items[i].next
     }
+    if first.present() { left = before; right = first }
     if chunk.len() > 0 {
         let id = Id { client: d.client, clock: d.clock(d.client) }
         let size = units(chunk)

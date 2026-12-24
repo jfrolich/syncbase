@@ -2,7 +2,7 @@ namespace syncbase.yjs
 
 priv fn write_number(mut w: std.bytes.Bytes, f: f64) fails { Error } {
     if !f.is_finite() { fail .Invalid }
-    if f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 && f.to_i64().to_f64() == f {
+    if f >= -2_147_483_647.0 && f <= 2_147_483_647.0 && f.to_i64().to_f64() == f {
         w.push_byte(125)
         let sign: u8 = if f < 0.0 { 64 } else { 0 }
         let n = if f < 0.0 { (-f).to_u64() } else { f.to_u64() }
@@ -112,7 +112,6 @@ priv fn insert_nodes(mut d: YrsDocument, field: str, path: [u32], index: u32, js
     if replace {
         let old = c.clone()
         remove_range(d, mut u, mut old, 4_294_967_295)?
-        c = Cursor { parent: Id {} }
     }
     let parsed = parse_json(json)?
     let stack: Vec<Siblings> = [siblings(move c, parsed.root())?]

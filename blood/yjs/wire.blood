@@ -3,7 +3,7 @@ namespace syncbase.yjs
 @derive(Copy)
 pub enum Error {
     Invalid, Limit,
-    /// A client id over 32 bits, which Yjs never makes. yrs cuts it off when it merges.
+    /// A client id over 32 bits, which Yjs never makes.
     Client,
 }
 
@@ -157,7 +157,7 @@ priv fn text(s: [u8]) -> str fails { Error } {
     std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail .Invalid }
 }
 
-/// The next block of a client. It can be empty: yrs writes such blocks, and callers skip them.
+/// The next block of a client. It can be empty: old versions of yrs wrote such blocks, and callers skip them.
 pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
     let info = r.byte()?
     let b = Block { id, kind: info & 31, keyed: (info & 32) != 0 }
