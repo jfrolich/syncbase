@@ -67,10 +67,12 @@ priv fn finish(mut d: YrsDocument, mut u: Update) -> Vec<u8> fails { Error } {
 
 priv fn attributes(value: std.json.DocNode) -> Vec<Attr> fails { Error } {
     if !value.is_object() { fail .Invalid }
-    let attrs: Vec<Attr> = []
+    // Of equal keys, the last one counts.
+    let fields = std.BTreeMap.new<str, str>()
     let it = value.fields()
-    while it.next(value) is .Some(f) { attrs.push(Attr { key: f.key_str(), value: text(f.value.raw_bytes())? }) }
-    attrs.sort()
+    while it.next(value) is .Some(f) { fields.insert(f.key_str(), canonical(text(f.value.raw_bytes())?, false)?) }
+    let attrs: Vec<Attr> = []
+    fields.for_each { key, value => attrs.push(Attr { key: key.clone(), value: value.clone() }) }
     attrs
 }
 
@@ -94,11 +96,9 @@ priv fn minimize(d: YrsDocument, mut c: Cursor, mut marks: Vec<Attr>, restoring:
     while c.item != 0 {
         let b = d.items[c.item].block
         if b.kind == 6 {
-            let r = Reader { data: b.data }
-            let key = text(r.string()?)?
-            let value = text(r.string()?)?
-            if !marks.any({ a => a.key == key && a.value == value }) { break }
-            if restoring { marks.retain { a => a.key != key } }
+            let m = mark_of(b)?
+            if !marks.contains(m) { break }
+            if restoring { marks.retain { a => a.key != m.key } }
         } else if b.kind > 1 { break }
         advance(d, mut c)?
     }
@@ -126,12 +126,10 @@ priv fn styled(d: YrsDocument, mut u: Update, mut c: Cursor, mut marks: Vec<Attr
             let b = d.items[c.item].block
             if remaining == 0 && (restore.len() == 0 || visible(b) > 0) { break }
             if b.kind == 6 {
-                let r = Reader { data: b.data }
-                let key = text(r.string()?)?
-                let value = text(r.string()?)?
-                if marks.any({ a => a.key == key }) {
-                    restore.retain { a => a.key != key }
-                    if get_attr(marks, key) != value { restore.push(Attr { key, value }) }
+                let m = mark_of(b)?
+                if marks.any({ a => a.key == m.key }) {
+                    restore.retain { a => a.key != m.key }
+                    if get_attr(marks, m.key) != m.value { restore.push(move m) }
                     u.deletes.push(Deletion { id: b.id, end: b.end() })
                 }
             } else if visible(b) > 0 {
@@ -207,10 +205,8 @@ priv fn remove_range(d: YrsDocument, mut u: Update, mut c: Cursor, len: u32) fai
         while i != 0 && i != c.item {
             let b = d.items[i].block
             if b.kind == 6 {
-                let r = Reader { data: b.data }
-                let key = text(r.string()?)?
-                let value = text(r.string()?)?
-                if get_attr(c.attrs, key) != value || get_attr(initial, key) == value {
+                let m = mark_of(b)?
+                if get_attr(c.attrs, m.key) != m.value || get_attr(initial, m.key) == m.value {
                     u.deletes.push(Deletion { id: b.id, end: b.end() })
                 }
             }

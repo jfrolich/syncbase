@@ -4,12 +4,26 @@ namespace syncbase.yjs
 priv struct Container { remaining: u64, object: bool, first: bool = true }
 
 priv fn number_json(n: f64) -> str {
-    if n.is_finite() { std.json.encode(n) } else { "null" }
+    if !n.is_finite() { return "null" }
+    if n.to_i64().to_f64() == n { std.json.encode(n.to_i64()) } else { std.json.encode(n) }
 }
 
-// Render the last value of a lib0 Any block (the active map assignment).
+priv fn push_bytes_json(mut out: str, data: [u8]) {
+    out.push("[")
+    for k in 0..data.len() { if k > 0 { out.push(",") }; out.push(std.json.encode(data[k])) }
+    out.push("]")
+}
+
+// Render the last value of a binary or lib0 Any block (the active map assignment).
 priv fn attr_json(b: Block) -> str fails { Error } {
     let r = Reader { data: b.data }
+    let objects = false
+    if b.kind == 3 {
+        let out = ""
+        let n = r.num()?
+        push_bytes_json(mut out, r.take(n)?)
+        return out
+    }
     let stack: Vec<Container> = [Container { remaining: b.size, object: false }]
     let out = ""
     while stack.len() != 0 {
@@ -28,7 +42,7 @@ priv fn attr_json(b: Block) -> str fails { Error } {
             125 => {
                 let byte = r.byte()?
                 let n = (byte & 63).to_u64()
-                if (byte & 64) != 0 { out.push("-") }
+                let negative = (byte & 64) != 0
                 let shift: u64 = 6
                 while byte >= 128 {
                     byte = r.byte()?
@@ -36,6 +50,7 @@ priv fn attr_json(b: Block) -> str fails { Error } {
                     n |= (byte & 127).to_u64() << shift
                     shift += 7
                 }
+                if negative && n != 0 { out.push("-") }
                 out.push(std.json.encode(n))
             }
             124 => { out.push(number_json(std.f32.from_bits(std.bytes.load_u32_be(r.take(4)?, 0)).to_f64())) }
@@ -45,19 +60,19 @@ priv fn attr_json(b: Block) -> str fails { Error } {
             120 => { out.push("true") }
             119 => { out.push(std.json.encode(text(r.string()?)?)) }
             kind if kind == 117 || kind == 118 => {
+                objects = objects || kind == 118
                 out.push(if kind == 118 { "{" } else { "[" })
                 stack.push(Container { remaining: r.num()?, object: kind == 118 })
             }
             116 => {
                 let n = r.num()?
-                out.push("[")
-                for k in 0..n { if k > 0 { out.push(",") }; out.push(std.json.encode(r.byte()?)) }
-                out.push("]")
+                push_bytes_json(mut out, r.take(n)?)
             }
             _ => fail .Invalid
         }
     }
-    out
+    // Objects too deep for the parser keep the order of their writer.
+    if objects { canonical(out, true) ?? out } else { out }
 }
 
 @derive(Eq, Ord)
@@ -85,19 +100,41 @@ priv fn element_attrs(d: YrsDocument, parent: Id) -> str fails { Error } {
         if !s.keyed { continue }
         let i = s.first
         while i != 0 && d.items[i].next != 0 { i = d.items[i].next }
-        if i != 0 && d.items[i].block.kind == 8 {
+        if i != 0 && d.items[i].block.kind == 8 || d.items[i].block.kind == 3 {
             attrs.push(Attr { key: s.key.clone(), value: attr_json(d.items[i].block)? })
         }
     }
     attrs_json(mut attrs)
 }
 
-priv fn mark(mut attrs: Vec<Attr>, b: Block) fails { Error } {
+// The mark that a format block sets, or ends with a null.
+priv fn mark_of(b: Block) -> Attr fails { Error } {
     let r = Reader { data: b.data }
     let key = text(r.string()?)?
     let value = text(r.string()?)?
-    attrs.retain { a => a.key != key }
-    if value != "null" { attrs.push(Attr { key, value }) }
+    Attr { key, value: canonical(value, false) ?? value }
+}
+
+priv fn mark(mut attrs: Vec<Attr>, b: Block) fails { Error } {
+    let m = mark_of(b)?
+    attrs.retain { a => a.key != m.key }
+    if m.value != "null" { attrs.push(move m) }
+}
+
+// Rust trims all Unicode spaces, `str.trim` only those of ASCII.
+priv fn trimmed(s: str) -> view str {
+    let start = s.len()
+    let end = s.len()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(c.c) {
+            if start == s.len() { start = i }
+            end = i + c.len
+        }
+        i += c.len
+    }
+    s[start..end]
 }
 
 priv fn deltas(d: YrsDocument, parent: Id, mut out: str, mut plain: str) fails { Error } {
@@ -149,7 +186,7 @@ priv fn render(d: YrsDocument, field: str, plain: bool) -> str fails { Error } {
         let i = stack[depth].next
         if i == 0 {
             if stack[depth].leaf {
-                let line = stack[depth].line.trim()
+                let line = trimmed(stack[depth].line)
                 if line.len() > 0 { if lines.len() > 0 { lines.push("\n") }; lines.push(line) }
             }
             stack.truncate(depth)

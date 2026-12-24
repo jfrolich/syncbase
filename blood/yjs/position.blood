@@ -66,6 +66,55 @@ priv fn parse_json(json: str) -> std.json.Doc fails { Error } {
     std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail .Invalid }
 }
 
+// JSON as serde writes it from the values of yrs: whole numbers without a
+// fraction, sorted keys, and the last one of equal keys. So equal values are
+// equal text. With `exact`, integers beyond the range of a double stay as they are.
+priv fn canonical(json: str, exact: bool) -> str fails { Error } {
+    if json == "{}" || json == "true" || json == "null" { return json.clone() }
+    let parsed = parse_json(json)?
+    let out = ""
+    write_canonical(parsed.root(), exact, mut out)?
+    out
+}
+
+// The parser limits the depth.
+priv fn write_canonical(v: std.json.DocNode, exact: bool, mut out: str) fails { Error } {
+    if v.is_object() {
+        let fields = std.BTreeMap.new<str, str>()
+        let it = v.fields()
+        while it.next(v) is .Some(f) {
+            let value = ""
+            write_canonical(f.value, exact, mut value)?
+            fields.insert(f.key_str(), move value)
+        }
+        out.push("{")
+        let first = true
+        fields.for_each { key, value =>
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(key))
+            out.push(":")
+            out.push(value)
+        }
+        out.push("}")
+    } else if v.is_array() {
+        out.push("[")
+        let it = v.elems()
+        let first = true
+        while it.next(v) is .Some(el) {
+            if !first { out.push(",") }
+            first = false
+            write_canonical(el, exact, mut out)?
+        }
+        out.push("]")
+    } else if v.as_str() is .Some(s) { out.push(std.json.encode(s)) }
+    else if exact && v.as_i64() is .Some(n) { out.push(std.json.encode(n)) }
+    else if v.as_f64() is .Some(f) {
+        if !f.is_finite() { fail .Invalid }
+        out.push(number_json(f))
+    } else { out.push(text(v.raw_bytes())?) }
+}
+
 priv fn parse_id(value: std.json.DocNode) -> Id fails { Error } {
     let .Some(c) = value.get("client") else { fail .Invalid }
     let .Some(k) = value.get("clock") else { fail .Invalid }
