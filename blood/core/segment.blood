@@ -218,7 +218,7 @@ pub fn Block.lower(b: Block, key: RowKey) -> u64 fails { Error } {
 pub fn decode_block(data: [u8]) -> Block fails { Error } {
     let r = Input { data }
     let count = r.count(20)?
-    let rows: Vec<Record> = []
+    let rows = Vec.with_capacity<Record>(count)
     let models: Vec<str> = []
     let id = std.bytes.Bytes.new()
     for i in 0..count {

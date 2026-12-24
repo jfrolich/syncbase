@@ -137,11 +137,17 @@ priv fn concat_lists(key: PostingKey, inputs: Vec<BlockQueue>, gone: DocSet64, m
                 }
                 frame.decode(kind, h, b.body(i))?
                 stats.frames_decoded += 1
-                // Both ascend, so walk the delete set along.
+                // Both ascend, so walk the delete set along, and skip where many deleted
+                // documents lie between two of the list: most lists are short.
                 let at = gone.seek(h.first_doc)
                 let dead = gone.next(mut at) ?? std.u64.MAX
                 for k in 0..frame.docs.len() {
-                    while dead < frame.docs[k] { dead = gone.next(mut at) ?? std.u64.MAX }
+                    let walked = 0u32
+                    while dead < frame.docs[k] {
+                        if walked == 8 { at = gone.seek(frame.docs[k]) }
+                        walked += 1
+                        dead = gone.next(mut at) ?? std.u64.MAX
+                    }
                     if dead == frame.docs[k] && (dead != std.u64.MAX || gone.contains(dead)) { stats.postings_dropped += 1 } else { w.push_from(frame, k)? }
                 }
             }

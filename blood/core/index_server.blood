@@ -316,7 +316,7 @@ pub fn Reindex.add(mut x: Reindex, schema: SchemaDescriptor, key: RowKey, row: R
     if !x.seen[i].1.insert(id) { fail StoreError.Invalid }
     let m = x.counts.model(key.model)
     x.counts.models[m].next = .Some(std.num.max(x.counts.models[m].next ?? 0, id + 1))
-    count_doc(mut x.counts.models[m].stats, e, true)
+    count_doc(mut x.counts.models[m].stats, e.field_lens, true)
     x.pool.add_doc(key.model, key.id, id, e)?
     x.buffered += 24 * (1 + e.plain.len() + e.text.len()) + key.id.len()
     x.docs += 1
