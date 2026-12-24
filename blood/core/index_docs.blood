@@ -273,8 +273,8 @@ fn DocChanges.model(mut c: DocChanges, name: str) -> u64 {
 }
 
 /// Count a document in or out of its fields' statistics. Never goes below zero.
-fn count_doc(mut stats: Vec<(str, FieldStats)>, e: DocEntries, added: bool) {
-    for f in e.field_lens {
+fn count_doc(mut stats: Vec<(str, FieldStats)>, field_lens: Vec<(str, u32)>, added: bool) {
+    for f in field_lens {
         let i = stats.find_index({ s => s.0 == f.0 }) ?? stats.len()
         if i == stats.len() { stats.push((f.0.clone(), FieldStats {})) }
         let (docs, tokens) = (stats[i].1.docs, stats[i].1.tokens)
@@ -292,27 +292,28 @@ pub fn DocChanges.apply(mut c: DocChanges, schema: SchemaDescriptor, key: RowKey
     if old is .Some(o) {
         let before = DocEntries.of(schema, key.model, o.0)?
         if before.is_some() && before == entries { return .Some(o.1) }
-        c.delete(m, before, o.1)
+        c.delete(m, o.1)
+        if before is .Some(b) { count_doc(mut c.models[m].stats, b.field_lens, false) }
     }
     let .Some(e) = entries else { return .None }
     let doc = c.models[m].next ?? 0
     if doc == std.u64.MAX { fail StoreError.Invalid }
     c.models[m].next = .Some(doc + 1)
     c.pool.add_doc(key.model, key.id, doc, e)?
-    count_doc(mut c.models[m].stats, e, true)
+    count_doc(mut c.models[m].stats, e.field_lens, true)
     .Some(doc)
 }
 
 /// Take a live row that leaves the store out of the index.
 pub fn DocChanges.remove(mut c: DocChanges, schema: SchemaDescriptor, key: RowKey, row: RowState, doc: u64) fails { Error } {
+    // Its postings go with its document, so only the lengths of its texts are asked for.
+    let field_lens = full_text_lens(schema, key.model, row)?
     let m = c.model(key.model)
-    c.delete(m, DocEntries.of(schema, key.model, row)?, doc)
+    c.delete(m, doc)
+    count_doc(mut c.models[m].stats, field_lens, false)
 }
 
-priv fn DocChanges.delete(mut c: DocChanges, m: u64, e: Option<DocEntries>, doc: u64) {
-    let _ = c.models[m].deleted.insert(doc)
-    if e is .Some(x) { count_doc(mut c.models[m].stats, x, false) }
-}
+priv fn DocChanges.delete(mut c: DocChanges, m: u64, doc: u64) { let _ = c.models[m].deleted.insert(doc) }
 
 /// The documents this write supersedes, by model.
 pub fn DocChanges.deleted(c: DocChanges) -> std.BTreeMap<str, DocSet64> {
@@ -365,7 +366,7 @@ pub fn recount_stats(schema: SchemaDescriptor, rows: Vec<(RowKey, RowState)>) ->
     for r in rows {
         let .Some(e) = DocEntries.of(schema, r.0.model, r.1)? else { continue }
         let m = c.model(r.0.model)
-        count_doc(mut c.models[m].stats, e, true)
+        count_doc(mut c.models[m].stats, e.field_lens, true)
     }
     c.stats()
 }
