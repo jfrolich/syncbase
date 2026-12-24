@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let libs = [Lib::load(&args[1]), Lib::load(&args[2])];
     let only = args.get(3).cloned().unwrap_or_default();
-    println!("| Call | Rust µs | Blood µs | Blood / Rust |\n| --- | ---: | ---: | ---: |");
+    println!("| Call | Rust µs | Blood µs | Blood / Rust | Of most rounds |\n| --- | ---: | ---: | ---: | --- |");
     // The middle time of a call over rounds that change from one library to the other.
     let rounds = std::env::var("ROUNDS").map_or(15, |n| n.parse().unwrap());
     let bench = |name: &str, calls: usize, setup: &dyn Fn() -> Box<dyn FnMut(usize)>| {
@@ -53,9 +53,12 @@ fn main() {
                 });
             }
         }
-        for t in &mut times { t.sort_by(f64::total_cmp) }
+        // The ratios of the rounds without the outer eighths.
+        let mut each: Vec<f64> = times[0].iter().zip(&times[1]).map(|(a, b)| b / a).collect();
+        for t in times.iter_mut().chain([&mut each]) { t.sort_by(f64::total_cmp) }
+        let (low, high) = (each[each.len() / 8], each[each.len() - 1 - each.len() / 8]);
         let [a, b] = times.map(|t| t[t.len() / 2]);
-        println!("| {name} | {a:.2} | {b:.2} | {:.2} |", b / a);
+        println!("| {name} | {a:.2} | {b:.2} | {:.2} | {low:.2} to {high:.2} |", b / a);
     };
     let engines = libs.map(|_| std::cell::OnceCell::new());
     let engine = || engines[(!std::ptr::eq(lib(), libs[0])) as usize].get_or_init(|| filled(None)).clone();
@@ -116,7 +119,7 @@ fn main() {
     bench("getText, 10,000 letters", 200, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "word ".repeat(2000)); Box::new(move |_| { d.get_text("t".into()); }) });
     bench("applyUpdate, 1 letter", 200, &|| {
         let (a, b) = (YrsDocument::new(), YrsDocument::new());
-        let us: Vec<_> = (0..3000).map(|i| a.insert_text("t".into(), i, "x".into())).collect();
+        let us: Vec<_> = (0..200 * rounds as u32).map(|i| a.insert_text("t".into(), i, "x".into())).collect();
         Box::new(move |i| b.apply_update(us[i].clone()).unwrap())
     });
     let nodes = json!((0..50).map(|i| json!({ "kind": "element", "tag": "p", "attrs": { "level": i }, "children": [{ "kind": "text", "deltas": [{ "insert": "Hello " }, { "insert": "world", "attrs": { "bold": {} } }] }] })).collect::<Vec<_>>()).to_string();
