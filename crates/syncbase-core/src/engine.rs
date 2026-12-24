@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use crate::mutation::{
     CommandRegistry, CommittedEvent, CrdtMerger, LocalWrite, MutationOp, PendingMutation,
 };
 use crate::overlay::OptimisticOverlay;
-use crate::protocol::{subscription_hash, AffectedRow, IdClash, RejectedEvent, ServerBatch, SyncFilter};
+use crate::protocol::{AffectedRow, IdClash, RejectedEvent, ServerBatch, SyncFilter};
 use crate::query::index_exec::view_exec::{full_text_lens, TailMasks};
 use crate::query::ast::QuerySpec;
 use crate::query::index_exec::ReadCaches;
@@ -95,8 +95,6 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     named_overlays: BTreeMap<String, OptimisticOverlay>,
     /// Registered semantic command handlers.
     commands: CommandRegistry,
-    /// Loaded partial-index subscription hashes (FNV-1a 30-bit).
-    loaded_partials: HashSet<u32>,
     /// Counter for deterministic segment and index file ids.
     next_segment_num: u64,
     /// Search index delete set per model: the union of the `__del` lists of
@@ -255,7 +253,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             overlay: OptimisticOverlay::new(),
             named_overlays: BTreeMap::new(),
             commands: CommandRegistry::new(),
-            loaded_partials: HashSet::new(),
             next_segment_num,
             deleted,
             flushed_bases: FlushedBases::default(),
@@ -507,25 +504,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         if self.overlay.pending_len() > 0 {
             let _ = self.rebase_default_overlay(&BTreeSet::new());
         }
-    }
-
-    /// Record that a `(model, index_name, key_value)` partial slice has been
-    /// loaded into local storage, returning its 30-bit FNV-1a subscription hash.
-    pub fn mark_partial_loaded(&mut self, model: &str, index_name: &str, key_value: &str) -> u32 {
-        let h = subscription_hash(model, index_name, key_value);
-        self.loaded_partials.insert(h);
-        h
-    }
-
-    pub fn is_partial_loaded(&self, model: &str, index_name: &str, key_value: &str) -> bool {
-        let h = subscription_hash(model, index_name, key_value);
-        self.loaded_partials.contains(&h)
-    }
-
-    pub fn loaded_subscription_hashes(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = self.loaded_partials.iter().copied().collect();
-        out.sort_unstable();
-        out
     }
 
     // -------------------------------------------------------------------------
@@ -1791,15 +1769,21 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(slices)
     }
 
-    /// The only cleanup of a client's replica, as the app starts: the `lists` used last stay, and of
+    /// Forget that the replica holds these lists whole; their rows stay. Saved with the next
+    /// manifest: until then a restart just forgets them again.
+    pub fn drop_slices(&mut self, gone: &[SliceKey]) {
+        self.manifest.coverage.slices.retain(|s| !gone.contains(s));
+        if let Some(stored) = &mut self.stored {
+            stored.coverage.slices.retain(|s| !gone.contains(s));
+        }
+    }
+
+    /// The only cleanup of a native client's replica, as the app starts: the `lists` used last stay, and of
     /// the rows in none of them the `rows` changed last and those with a pending write.
     pub fn trim_replica(&mut self, lists: usize, rows: usize) -> Result<()> {
-        // Saved with the next manifest: until then a restart just drops them again.
-        let slices = &mut self.manifest.coverage.slices;
-        slices.drain(..slices.len().saturating_sub(lists));
-        if let Some(stored) = &mut self.stored {
-            stored.coverage.slices.retain(|s| slices.contains(s));
-        }
+        let held = &self.manifest.coverage.slices;
+        let old = held[..held.len().saturating_sub(lists)].to_vec();
+        self.drop_slices(&old);
         let mut edited: BTreeSet<RowKey> = BTreeSet::new();
         for p in self.overlay.pending() {
             edited.extend(p.rows.iter().cloned());
@@ -1819,15 +1803,15 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Merge the rows of the list `slice`, which the replica holds whole from here on.
     pub fn hydrate_slice(&mut self, slice: SliceKey, rows: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
         let affected = self.hydrate_partial_rows(rows)?;
-        self.cover_slice(slice)?;
+        // `id` names a row, no list.
+        if slice.1 != "id" {
+            self.cover_slice(slice)?;
+        }
         Ok(affected)
     }
 
-    /// The replica holds the list `slice` whole; it is the one used last. `id` names a row, no list.
+    /// The replica holds the list `slice` whole; it is the one used last.
     pub fn cover_slice(&mut self, slice: SliceKey) -> Result<()> {
-        if slice.1 == "id" {
-            return Ok(());
-        }
         self.update_coverage(|c| {
             c.slices.retain(|s| s != &slice);
             c.slices.push(slice);
@@ -1837,11 +1821,21 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Change what the replica covers. `Coverage::groups` changes with [`Self::complete`] and
     /// [`Self::confirm_groups`] only.
     pub fn update_coverage(&mut self, change: impl FnOnce(&mut Coverage)) -> Result<()> {
+        if self.unlogged {
+            change(&mut self.manifest.coverage);
+            return Ok(());
+        }
         let mut next = self.manifest.clone();
         change(&mut next.coverage);
         self.save_manifest(&next)?;
         self.manifest = next;
         Ok(())
+    }
+
+    /// What the replica `saved` was filled from covers, for this schema (a host copied its rows).
+    pub fn restore_coverage(&mut self, saved: Coverage) {
+        self.manifest.coverage = saved;
+        self.fit_coverage();
     }
 
     /// Drop what this schema no longer loads the way it was saved: a client stops following it, so
@@ -1852,7 +1846,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         instant.retain(|m| models.get(m).is_some_and(|m| m.load_strategy != LoadStrategy::Partial));
         slices.retain(|(model, index, _)| models.get(model).is_some_and(|m| {
             m.load_strategy == LoadStrategy::Partial
-                && (m.fields.iter().any(|f| &f.name == index) || m.indexes.iter().any(|i| &i.name == index))
+                && (index == "id" || m.fields.iter().any(|f| &f.name == index) || m.indexes.iter().any(|i| &i.name == index))
         }));
     }
 
@@ -1863,8 +1857,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Whether the replica is a whole bootstrap, with every instant model of this schema. Until then
     /// the client fetches one, whatever the cursors say.
     pub fn is_complete(&self) -> bool {
-        let Coverage { groups, instant, .. } = &self.manifest.coverage;
-        groups.is_some() && self.instant_models().all(|m| instant.contains(m))
+        self.manifest.coverage.groups.is_some() && self.missing_models().is_empty()
+    }
+
+    /// The instant models of this schema that the replica does not hold whole.
+    pub fn missing_models(&self) -> Vec<&String> {
+        self.instant_models().filter(|m| !self.manifest.coverage.instant.contains(*m)).collect()
     }
 
     /// Every row of a bootstrap of `groups` is in: the only way a replica becomes complete.
@@ -1904,14 +1902,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.manifest.coverage.groups.as_ref().is_none_or(|held| held.is_subset(given))
     }
 
-    /// Whether some view shows a row of none of the groups `allowed`. The index tells: reading the
-    /// rows would take a large replica's connect too long.
+    /// Whether the replica holds a row of none of the groups `allowed`. The index tells: reading the
+    /// rows would take a large replica's connect too long. A pending write into such a group is the
+    /// server's to refuse.
     fn has_unauthorized(&self, allowed: &BTreeSet<String>) -> Result<bool> {
-        for ov in std::iter::once(&self.overlay).chain(self.named_overlays.values()) {
-            if ov.overlay_rows().values().any(|r| unauthorized(&r.decode().sync_groups, allowed)) {
-                return Ok(true);
-            }
-        }
         let filter = SyncFilter { sync_groups: allowed.clone(), ..Default::default() };
         let view = self.confirmed_view();
         for model in self.schema.models.keys() {
@@ -2090,7 +2084,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             overlay: OptimisticOverlay::new(),
             named_overlays: BTreeMap::new(),
             commands: self.commands.clone(),
-            loaded_partials: HashSet::new(),
             // Its objects lie beside this engine's: it numbers them from a block of its own.
             next_segment_num: self.reserve_numbers(LOAD_NUMBERS),
             deleted: DeleteSets::new(),
@@ -3681,6 +3674,7 @@ mod tests {
 
     #[test]
     fn subscription_hash_is_30_bits_and_deterministic() {
+        use crate::protocol::subscription_hash;
         let h1 = subscription_hash("Todo", "teamId", "team-1");
         let h2 = subscription_hash("Todo", "teamId", "team-1");
         let h3 = subscription_hash("Todo", "teamId", "team-2");

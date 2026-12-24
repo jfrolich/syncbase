@@ -103,7 +103,7 @@ test("optimistic delete survives migration and a snapshot that omits the hidden 
   await next.wait("live");
   expect(next.workspace.inbox).toBeEmpty();
   expect(next.scope.inbox[0]?.scopeKey).toBe(key);
-  await next.host.host.withEngine(h => h.replaceScopeConfirmed(key, encodeRows([])), { stepped: true });
+  await next.host.host.withEngine(h => h.replaceScopeConfirmed(key, encodeRows([]), 2), { stepped: true });
   next.scope.process(() => "reject");
   await next.settle();
   expect(await next.store.load(Message, rid("m"))).toBeUndefined();

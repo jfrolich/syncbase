@@ -1,6 +1,6 @@
 # RFC 0007: One Owner for Saved Data
 
-- **Status:** In progress.
+- **Status:** Implemented.
 - **Date:** 2026-12-24
 - **Packages:** `syncbase-core`, `@syncbase/wasm`, `syncbase-ffi`, `@syncbase/client`, `@syncbase/runtime`, `@syncbase/node`, `@syncbase/cloud`, the Rust sync server, Swift, Kotlin.
 - **Related:** [RFC 0004](./0004-main-thread-cache.md), [RFC 0006](./0006-server-commands-and-outbox.md).
@@ -11,32 +11,38 @@ Those bugs share a cause. In the browser, the engine holds the rows, `opfs-worke
 
 ## The engine records what the copy covers
 
-`Coverage` in the engine's manifest already holds `groups` and `slices`. It gains two fields, and the browser starts using it:
+`Coverage` in the engine's manifest already held `groups` and `slices`. It gains three fields, and the browser starts using it:
 
 ```rust
 struct Coverage {
     groups: Option<BTreeSet<String>>, // as the server confirmed them
     instant: BTreeSet<String>,        // instant models loaded whole (new)
     slices: Vec<SliceKey>,            // lists of partial models loaded whole
-    scopes: BTreeMap<String, u64>,    // cursors of scoped rooms (new)
+    cursors: Cursors,                 // of the workspace, partitions and rooms (new)
+    note: String,                     // what the client keeps beside its rows (new)
 }
 ```
+
+A saved manifest says only what the saved segments cover. The engine records it when a flush freezes the rows, so a list that finishes loading during the flush is not claimed yet. The browser keeps in `note` what only it uses: the rows and lists it follows without holding them whole, and when each room was last open.
 
 An app update that adds an instant model leaves that model out of `instant`. The client sees it on the next connect and loads again. Until then the saved rows stay usable, also offline.
 
 ## A load finishes only if nothing interrupted it
 
 ```rust
-let load = engine.begin_load();
-engine.load_rows(load, rows)?;       // many small steps
-engine.finish_load(load, snapshot)?; // cursors and coverage, in one manifest
+let mut copy = engine.begin_load(wal);
+copy.hydrate_rows(&rows, None)?; // many small steps, with the calls of any engine
+copy.complete(groups)?;          // the only call that marks a copy complete
+engine.finish_load(copy)?;       // one step, one manifest
 ```
 
-`clear` cancels the running load, so a later `load_rows` or `finish_load` returns `Cancelled` and the client starts over. Only `finish_load` can mark a copy complete.
+The copy is an engine of its own, so loading needs no second set of calls. When a clear, a lost group or another load came in between, `finish_load` returns `Stale`, and the client starts over. In the browser, a clear also takes every tab offline. Nothing loads until the app connects, so rows of the old session cannot come back.
 
 A first load fills the empty copy directly, so small models still show while large ones load. A reload fills a second copy, catches it up to the newest list it fetched, and then swaps. Views go from one consistent state to the next and never show half a commit.
 
-The swap must be a separate copy, because one replacing call is too slow. With 50,000 rows of about 330 bytes, `replace_replica` blocked for 0.9 to 1.0 seconds in a native build. Loading the same rows in chunks of 500 took at most 11 ms per chunk. **The cost is memory: a reload holds both copies until the swap.**
+The swap must be a separate copy, because one replacing call is too slow. With 50,000 rows of about 330 bytes, `replace_replica` blocked for 0.9 to 1.0 seconds in a native build. Loading the same rows in chunks of 500 took at most 11 ms per chunk. **The swap takes at most 1.3 ms in the browser build.** The browser used to clear its rows in one step first, which blocked for 229 to 314 ms. Measured through the whole browser host in Bun, with 50,000 rows, the longest block of a reload went from 254 to 301 ms down to 43 to 47 ms, and the reload itself from about 2.0 to 1.5 seconds.
+
+A reload holds both copies until the swap. It did not cost more memory in the measured case, because the old clear grew the WebAssembly memory too: 65 MB for the copy, against 95 to 103 MB.
 
 ## A late answer cannot bring rows back
 
@@ -46,7 +52,7 @@ A client takes a token before it fetches a list and passes it back with the rows
 
 The engine writes its pending edits through its storage, on every platform. The browser's `livePending` map goes, and `pending.sbw1` becomes a copy of the engine's list. The file is still saved before the manifest, so a restart does not send an edit again that the saved rows already contain.
 
-`clear` drops the edits in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits then survive a killed app.
+`clear` drops the edits in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app.
 
 ## Every answer says which groups it covers
 
@@ -63,13 +69,14 @@ So one wrong answer costs a reconnect and removes nothing, and access that reall
 
 This changes the TypeScript, Bun cluster, Cloud and Rust servers together. Nothing is live, so old clients and saved copies get no upgrade path.
 
-## The random tests come first
+## The random tests came first
 
-The simulations before this missed these bugs because they never made the combinations that cause them. They gained four actions (`host-live.fuzz.ts`, "saved data"), and each failed before the redesign:
+The simulations before this missed these bugs because they never made the combinations that cause them. They gained five actions (`host-live.fuzz.ts`, "saved data"), and each failed before the redesign:
 
 1. Clear the saved data at any point of a load, a reload or a save.
 2. Update the app with a new instant model, or make a partial model instant.
 3. Change access between any two answers, including for a single answer.
-4. Commit an instant row and a partial row together, and check that no view shows only one.
+4. Give the user a group later that the app asked for before.
+5. Commit an instant row and a partial row together, and check that no view shows only one.
 
 The kill test (`opfs-kill.fuzz.ts`) also stops the client at every storage write during a clear and an app update.

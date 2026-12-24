@@ -463,7 +463,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
       },
     } as unknown as { key: RowKey; row: RowState };
     await v1.host.opfsHost!.hydrateRows(encodeRows([confirmed]), 10);
-    v1.host.opfsHost!.setSyncGroups([]);
+    v1.host.opfsHost!.engine!.complete("[]");
     tabV1.mutate(
       { op: "patch", model: "Todo", id: rid("t1"), fields: { label: "Offline v1 edit", priority: "4", legacy: "drop" } } as MutationOp,
       { clientEventId: "offline-v1-1" },

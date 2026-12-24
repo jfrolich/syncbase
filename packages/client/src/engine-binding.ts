@@ -57,8 +57,11 @@ export interface RustWasmEngineInstance {
   exportConfirmedRows?(includeTombstones?: boolean | null): Uint8Array;
   purgeUnauthorizedRows?(allowedGroupsJson: string): string;
   evictRows?(keysJson: string): string;
-  resetConfirmedState?(): string;
   pendingMutations?(): string;
+  /** Changes with `pendingMutations`. */
+  pendingVersion(): number;
+  /** The writes of a named overlay, as `pendingMutations`. */
+  overlayPending(name: string): string;
   /** JSON `string[]`: `clientEventId`s of the default view's pending writes. */
   pendingClientEventIds?(): string;
   scanModel(model: string, filterJson?: string | null): Uint8Array;
@@ -108,14 +111,49 @@ export interface RustWasmEngineInstance {
   scanSyncGroupInOverlay?(name: string, syncGroup: string, model?: string | null): Uint8Array;
   /** Query frame (`decodeQueryFrame`). */
   query?(specJson: string, filterJson?: string | null): Uint8Array;
+  /**
+   * Fill the engine `beginLoad` returns beside this one, then show its rows instead of this one's
+   * in one step with `finishLoad` (throws when a clear, a lost group or another load came in
+   * between), or drop it (RFC 0007). Both take the copy.
+   */
+  beginLoad(): RustWasmEngineInstance;
+  finishLoad(copy: RustWasmEngineInstance): void;
+  discardLoad(): void;
+  /** Forget the rows, what they cover and the pending writes (`takeDroppedWrites`). */
+  clear(): void;
+  /** Taken before rows are fetched. `checkRead`: none left since, one of which they could bring back. `checkLoad`: no clear, lost group or load since. */
+  readToken(): bigint;
+  checkRead(token: bigint): boolean;
+  checkLoad(token: bigint): boolean;
+  /** What the rows cover, saved with them (JSON `Coverage` of the engine): all of it, or a part. */
+  coverage(): string;
+  restoreCoverage(coverageJson: string): void;
+  /** The sync groups (`undefined` before a bootstrap is whole). */
+  groups(): string | undefined;
+  /** A bootstrap of these groups is in. */
+  complete(groupsJson: string): void;
+  isComplete(): boolean;
+  /** The instant models of the schema that are not held whole. */
+  missingModels(): string;
+  /** The hello named the groups `given` of those `asked` for: the rows of others go. Whether the host must bootstrap. */
+  confirmGroups(askedJson: string, givenJson: string): boolean;
+  cursors(): string;
+  setCursors(cursorsJson: string): void;
+  /** The lists of partial models held whole (`SavedSlice[]`). */
+  slices(): string;
+  holdsSlice(model: string, index: string, key: string): boolean;
+  coverSlice(model: string, index: string, key: string): void;
+  dropSlices(slicesJson: string): void;
+  /** What the host keeps beside the rows. */
+  setNote(note: string): void;
   /** Live queries (RFC 0004 section 6, `host-protocol.ts`). */
   liveConnect?(tab: number): void;
   liveDisconnect?(tab: number): void;
   /** Keep no WAL and no replay log: the store is reopened from its flushed state only. */
   setUnlogged?(unlogged: boolean): void;
   setReplica?(replica: boolean): void;
-  /** The flushed state a saved store reopens with, the objects it names, and their bytes. */
-  storedManifestJson?(): string;
+  /** The flushed state a saved store reopens with (`undefined`: it is not a whole replica, flush first), the objects it names, and their bytes. */
+  storedManifestJson?(): string | undefined;
   storedObjectKeys?(): string;
   exportObject?(key: string): Uint8Array;
   liveSubscribe?(tab: number, requestJson: string): void;
@@ -171,8 +209,6 @@ export interface RustWasmEngineInstance {
     filterJson: string | null | undefined,
     analyze: boolean,
   ): string;
-  markPartialLoaded(model: string, indexName: string, keyValue: string): number;
-  isPartialLoaded(model: string, indexName: string, keyValue: string): boolean;
   free?(): void;
 }
 

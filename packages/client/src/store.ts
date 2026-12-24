@@ -2,6 +2,7 @@ import { Signal, batch, isCapturingRender, runInTransition, signal, suspendOn } 
 import { HostCache, type LiveEntry, type LiveEntryStatus, type LiveQueryKey } from "./cache.ts";
 import { type LiveHostStatus, LiveHostClient } from "./host.ts";
 import { type HostSyncStatus, type SliceKey, modelSlice } from "./host-sync.ts";
+import type { SavedSlice } from "./opfs-worker.ts";
 import { SharedPortClient } from "./shared-syncbase-client.ts";
 import type { HostEngineRequest, HostSyncRequest, SharedPortLike } from "./shared-syncbase-host.ts";
 import type { HostAddress } from "./opfs-worker.ts";
@@ -432,10 +433,12 @@ export class SyncedStore {
     return n;
   }
 
-  /** Clear the host's replica, its pending writes included (e.g. on sign-out or a DevTools reset). */
+  /**
+   * Clear the host's replica, its unsent writes included, and close its connection: no tab shows
+   * or saves anything until one calls `connect()` (e.g. on sign-out or a DevTools reset).
+   */
   async clearPersistence(): Promise<void> {
     await this.hostRequest({ type: "clearOpfs" });
-    this._hostSlices.clear();
     await this._cache.client.sync();
   }
 
@@ -978,13 +981,10 @@ export class SyncedStore {
 
   /** The host's cursor, pending writes and slice markers. */
   private async refreshHostState(): Promise<void> {
-    const st = (await this._port.request({ type: "syncState" })) as { headSeq: number; pending: number; slicesJson: string };
+    const st = (await this._port.request({ type: "syncState" })) as { headSeq: number; pending: number; slices: SavedSlice[] };
     this.applyHostStatus(st);
     // Slices the host has (restored, or another tab's): this tab reads them without a fetch.
-    // (Not the ones it holds only in part, `rows`: a query of those is the server's to answer.)
-    for (const sl of JSON.parse(st.slicesJson || "[]") as Array<SliceKey & { rows?: string }>) {
-      if (!sl.rows) this._hostSlices.set(this.sliceKey(sl.model, sl.indexName, sl.keyValue), { model: sl.model, indexName: sl.indexName, keyValue: sl.keyValue });
-    }
+    for (const [model, indexName, keyValue] of st.slices) this.markSlice(model, indexName, keyValue);
   }
 
   private applyHostStatus(st: LiveHostStatus): void {
@@ -998,6 +998,11 @@ export class SyncedStore {
 
   /** The host's sync loop status: cursors, durable watermark, upgrade notice. */
   private applySyncStatus(st: HostSyncStatus): void {
+    if (this._hostSync && st.clears > this._hostSync.clears) {
+      // The host loads nothing before this tab connects again.
+      this._hostSlices.clear();
+      this._hostOnline = false;
+    }
     if (st.databaseHandedOver && !this._hostSync?.databaseHandedOver) this._onDatabaseHandedOver?.(st.databaseHandedOver.to);
     this._hostSync = st;
     for (const check of this.scopeWaiters) check();
@@ -1067,6 +1072,7 @@ export class SyncedStore {
         params: { clientId: this.clientId, userId: this.userId, syncGroups: this._syncGroups, schemaVersion: this.schemaVersion },
       })) as HostSyncStatus;
       this.applySyncStatus(st);
+      this._hostOnline = true;
       await this._cache.client.sync();
     } catch (err) {
       if (err instanceof UpgradeRequiredError) {

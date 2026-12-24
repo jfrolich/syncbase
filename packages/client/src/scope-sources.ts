@@ -23,7 +23,7 @@ class Slot implements ScopeSyncStatus {
   retry?: ReturnType<typeof setTimeout>;
   constructor(readonly key: string, readonly host: OpfsWorkerHost) {}
   pending() { return this.host.liveWrites().filter(p => p.scopeKey === this.key); }
-  drafts() { return [...this.host.drafts.values()].flatMap(m => [...m.values()]).filter(p => p.scopeKey === this.key); }
+  drafts() { return this.host.draftWrites().filter(p => p.scopeKey === this.key); }
 }
 
 function affected(op: MutationOp): RowKey[] {
@@ -33,6 +33,8 @@ function affected(op: MutationOp): RowKey[] {
 /** A socket owns its own inbox. Only publishing an answer waits on other sources. */
 export class ScopeSources {
   private slots = new Map<string, Slot>();
+  /** When the last tab left each room, saved with the replica: past `limit`, the one left first goes. */
+  left: Record<string, number> = {};
   constructor(private deps: {
     ready(): Promise<OpfsWorkerHost>;
     transport(key: string): SyncTransport;
@@ -79,11 +81,16 @@ export class ScopeSources {
     const close = () => {
       if (s.state === "revoked" || s.state === "evicting" || s.pending().length) return;
       this.close(s);
-      s.host.markDetached(key);
-      this.trim(s.host);
+      this.leave(s);
     };
     if (this.deps.grace() && s.state === "live") s.timer = setTimeout(close, this.deps.grace());
     else close();
+  }
+
+  private leave({ key, host }: Slot) {
+    this.left[key] = Date.now();
+    host.noteChanged();
+    this.trim(host);
   }
 
   releaseTab(tab: string) { for (const key of this.slots.keys()) this.detach(tab, key, true); }
@@ -109,8 +116,7 @@ export class ScopeSources {
     const todo = pending.filter(p => !s.sent.has(p.clientEventId));
     if (!pending.length && !s.tabs.size && !s.timer) {
       this.close(s);
-      s.host.markDetached(s.key);
-      this.trim(s.host);
+      this.leave(s);
     }
     if (!todo.length) return;
     for (const p of todo) s.sent.add(p.clientEventId);
@@ -170,8 +176,7 @@ export class ScopeSources {
       if (!current()) return;
       await this.deps.publish(async () => {
         if (!current()) return;
-        await host.replaceScopeConfirmed(key, encodeRows(boot.rows));
-        host.advanceSource(boot.headSeq, key);
+        await host.replaceScopeConfirmed(key, encodeRows(boot.rows), boot.headSeq);
         this.deps.clear(key);
         this.deps.flush();
       });
@@ -294,7 +299,7 @@ export class ScopeSources {
   private trim(host: OpfsWorkerHost) {
     const keys = Object.keys(host.scopeSeqs);
     if (keys.length <= this.deps.limit()) return;
-    const age = (key: string) => host.scopeMeta[key]?.lastDetachedAtMs ?? 0;
+    const age = (key: string) => this.left[key] ?? 0;
     for (const key of keys.sort((a, b) => age(a) - age(b))) {
       const s = this.slot(host, key);
       if (s.state === "evicting") return;
@@ -310,6 +315,7 @@ export class ScopeSources {
     this.set(s, "evicting");
     const { host, key, generation } = s;
     void this.deps.publish(async () => {
+      delete this.left[key];
       await host.forgetScope(key);
       if (generation !== s.generation) return;
       const writes = [...s.pending(), ...s.drafts()];
@@ -322,7 +328,6 @@ export class ScopeSources {
           if (fk && r.row.fields[fk]?.value === id) keys.push(r.key);
         }
         if (keys.length) await host.evictRows(keys);
-        if (revoke) for (const draft of host.drafts.values()) for (const [cid, w] of draft) if (w.scopeKey === key) draft.delete(cid);
         this.deps.flush();
       }
       this.set(s, revoke ? "revoked" : "detached");

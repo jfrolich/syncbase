@@ -48,7 +48,7 @@ client.revision.collect {
 
 **Partial models.** `loadSlice(model, index, value)` loads every row whose index has that value and keeps them current. Nothing else of a partial model is loaded, except the rows this client writes, which it follows by ID. A reopened client keeps the slices it had loaded, at most the 200 used last.
 
-**Write.** `create`, `update`, `delete`, `runCommand` and `write(op)` apply at once, also offline, and return the write's `clientEventId`. The server confirms the write (`pendingCount` drops) or refuses it (`rejections`, and the replica shows the server's value again). Every row ID is a UUID in lowercase, as `UUID.randomUUID().toString()` gives.
+**Write.** `create`, `update`, `delete`, `runCommand` and `write(op)` apply at once, also offline, and return the write's `clientEventId`. With `storageDir`, an unsent write survives a killed app and is sent when the client runs again. The server confirms the write (`pendingCount` drops) or refuses it (`rejections`, and the replica shows the server's value again). Every row ID is a UUID in lowercase, as `UUID.randomUUID().toString()` gives.
 
 **Commands.** The server runs the app's command and its result is the one that commits. A command the lockfile declares with ops shows at once. A `serverOnly` one shows when the server's result arrives.
 

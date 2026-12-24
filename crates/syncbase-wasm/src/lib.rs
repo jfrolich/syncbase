@@ -345,10 +345,35 @@ impl WasmEngine {
         serde_json::to_string(&self.inner.manifest().coverage).map_err(to_js_err)
     }
 
+    /// This engine was filled with the rows of a replica that covered this (`Coverage` JSON).
+    #[wasm_bindgen(js_name = restoreCoverage)]
+    pub fn restore_coverage(&mut self, coverage_json: &str) -> Result<(), JsValue> {
+        self.inner.restore_coverage(serde_json::from_str(coverage_json).map_err(to_js_err)?);
+        Ok(())
+    }
+
+    /// `Coverage::groups` (JSON), or `undefined` before the first bootstrap is whole.
+    #[wasm_bindgen]
+    pub fn groups(&self) -> Result<Option<String>, JsValue> {
+        self.inner.manifest().coverage.groups.as_ref().map(|g| serde_json::to_string(g).map_err(to_js_err)).transpose()
+    }
+
+    /// `Coverage::cursors` (JSON).
+    #[wasm_bindgen]
+    pub fn cursors(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.manifest().coverage.cursors).map_err(to_js_err)
+    }
+
     /// Whether the replica is a whole bootstrap with every instant model of this schema.
     #[wasm_bindgen(js_name = isComplete)]
     pub fn is_complete(&self) -> bool {
         self.inner.is_complete()
+    }
+
+    /// The instant models of this schema (JSON) whose rows the replica does not hold whole.
+    #[wasm_bindgen(js_name = missingModels)]
+    pub fn missing_models(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.missing_models()).map_err(to_js_err)
     }
 
     /// Every row of a bootstrap of the groups `groupsJson` is in.
@@ -376,16 +401,24 @@ impl WasmEngine {
         self.inner.cover_slice((model, index, key)).map_err(to_js_err)
     }
 
-    /// The lists held whole and, by `id`, the other rows of partial models: `[model, index, key][]`.
-    #[wasm_bindgen(js_name = heldSlices)]
-    pub fn held_slices(&self) -> Result<String, JsValue> {
-        serde_json::to_string(&self.inner.held_slices().map_err(to_js_err)?).map_err(to_js_err)
+    /// Whether the rows of this list are all in.
+    #[wasm_bindgen(js_name = holdsSlice)]
+    pub fn holds_slice(&self, model: &str, index: &str, key: &str) -> bool {
+        self.inner.manifest().coverage.slices.iter().any(|(m, i, k)| m == model && i == index && k == key)
     }
 
-    /// `SyncbaseEngine::trim_replica`.
-    #[wasm_bindgen(js_name = trimReplica)]
-    pub fn trim_replica(&mut self, lists: u32, rows: u32) -> Result<(), JsValue> {
-        self.inner.trim_replica(lists as usize, rows as usize).map_err(to_js_err)
+    /// Forget that the lists `slicesJson` (`[model, index, key][]`) are whole; their rows stay.
+    #[wasm_bindgen(js_name = dropSlices)]
+    pub fn drop_slices(&mut self, slices_json: &str) -> Result<(), JsValue> {
+        let gone: Vec<syncbase_core::SliceKey> = serde_json::from_str(slices_json).map_err(to_js_err)?;
+        self.inner.drop_slices(&gone);
+        Ok(())
+    }
+
+    /// `Coverage::slices` (JSON): the lists held whole.
+    #[wasm_bindgen]
+    pub fn slices(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.inner.manifest().coverage.slices).map_err(to_js_err)
     }
 
     /// The hello named the groups `givenJson` of those asked for: the rows of others go. Returns
@@ -1018,20 +1051,16 @@ impl WasmEngine {
         serde_json::to_string(&affected).map_err(to_js_err)
     }
 
-    /// Clear all confirmed state and reset `headSeq` to 0; returns affected rows JSON.
-    #[wasm_bindgen(js_name = resetConfirmedState)]
-    pub fn reset_confirmed_state(&mut self) -> Result<String, JsValue> {
-        let affected = self
-            .live
-            .apply_unpredicted(&mut self.inner, |e| e.reset_confirmed_state())
-            .map_err(to_js_err)?;
-        serde_json::to_string(&affected).map_err(to_js_err)
-    }
-
     /// Pending optimistic mutations of the default overlay as JSON.
     #[wasm_bindgen(js_name = pendingMutations)]
     pub fn pending_mutations(&self) -> Result<String, JsValue> {
         serde_json::to_string(self.inner.pending_mutations()).map_err(to_js_err)
+    }
+
+    /// The writes of the draft `name` (JSON array).
+    #[wasm_bindgen(js_name = overlayPending)]
+    pub fn overlay_pending(&self, name: &str) -> Result<String, JsValue> {
+        serde_json::to_string(self.inner.overlay_pending_mutations(name).map_err(to_js_err)?).map_err(to_js_err)
     }
 
     /// `clientEventId`s of the default view's pending writes (JSON array).
@@ -1472,16 +1501,6 @@ impl WasmEngine {
         let rows: Vec<(Option<String>, RowKey)> =
             self.live.held_rows(tab).into_iter().map(|(v, k, _)| (v, k)).collect();
         serde_json::to_string(&rows).map_err(to_js_err)
-    }
-
-    #[wasm_bindgen(js_name = markPartialLoaded)]
-    pub fn mark_partial_loaded(&mut self, model: &str, index_name: &str, key_value: &str) -> u32 {
-        self.inner.mark_partial_loaded(model, index_name, key_value)
-    }
-
-    #[wasm_bindgen(js_name = isPartialLoaded)]
-    pub fn is_partial_loaded(&self, model: &str, index_name: &str, key_value: &str) -> bool {
-        self.inner.is_partial_loaded(model, index_name, key_value)
     }
 }
 

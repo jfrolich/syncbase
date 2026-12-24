@@ -257,10 +257,10 @@ function wrongOnline({ workspace, scope }: World, host: OpfsWorkerHost): string[
 /** Why a replica nothing has reached yet is not a state the server had, for the groups and cursors it was saved with. */
 function wrongOffline({ workspace, scope }: World, host: OpfsWorkerHost): string[] {
   const got = shown(decodeRows(host.engine!.exportConfirmedRows!(false)));
-  if (!host.complete) return difference(got, new Map());
+  if (!host.syncGroups) return difference(got, new Map());
   const then = fork(workspace, (ev) => ev.seq <= (ev.partitionId ? host.partitionSeqs[ev.partitionId] ?? 0 : host.workspaceCursor), host.syncGroups!);
   const all = shown(then.rows(host.syncGroups!));
-  const list = (JSON.parse(host.slicesJson) as Array<typeof LIST & { rows?: string }>).some((s) => s.keyValue === LIST.keyValue && s.rows === undefined);
+  const list = host.engine!.holdsSlice(LIST.model, LIST.indexName, LIST.keyValue);
   const eng = shown(then.partial({ ...LIST, syncGroups: host.syncGroups!, schemaVersion: 1 }).rows);
   return [
     ...difference(only(got, isInstant), only(all, isInstant)),
@@ -303,7 +303,7 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
   for (const t of workspace.transports) t.drop();
   if (scenario.endsWith("first load")) await before.store.connect().catch(() => {});
   await before.store.create(Team, { title: "mine" }, { id: rid("mine"), syncGroups: ["g:1"] }).save();
-  await before.opfs().liveDurable();
+  await before.opfs().savePending();
   before.close();
   workspace.transports.clear();
   scope?.transports.clear();
@@ -384,9 +384,10 @@ async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]):
     const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(new Map(files)).root, idleFlushMs: 0, schemaVersion, migrations });
     await host.init(JSON.stringify(buildSchemaDescriptor(models)), DB);
     problems.push(...wrongOffline(then, host).map((d) => `${when}: ${d}`));
-    // Only a first load has no replica yet, or one after a clear.
+    // Only a first load has no replica yet, or one after a clear. Before it is online, one saved by the
+    // app without a new model is not complete.
     const clears = scenario.startsWith("clear");
-    if (!host.complete && (when !== "offline" || !(clears || scenario === "first load"))) problems.push(`${when}: no replica`);
+    if (when !== "offline" ? !host.complete : !host.syncGroups && !clears && scenario !== "first load") problems.push(`${when}: no replica`);
     if (kill.cleared && [...host.liveWrites(), ...then.workspace.log].some(({ op }) => op.id === rid("secret"))) problems.push(`${when}: an edit came back after the clear`);
     const mine = host.liveWrites().map((p) => p.op.op === "put" ? p.op.fields.title : p.op.op);
     const settled = then.workspace.log.some((ev) => ev.op.id === rid("mine"));

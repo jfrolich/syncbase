@@ -1033,3 +1033,40 @@ fn rows_the_user_lost_leave_a_view_that_waits_at_once() {
         assert_eq!(ids(&w), if slice { page(&[0, 2, 3, 4, 5]) } else { page(&[0, 2, 3, 4]) }, "slice {slice}");
     }
 }
+
+#[test]
+fn a_waiting_write_into_a_group_the_user_lacks_does_not_make_a_connect_run_the_views() {
+    let mut w = World::new(&[(true, 1); IDS], SubMode::Rows);
+    w.go_local();
+    let mut op = put(IDS, "ops", 0, "mine");
+    if let MutationOp::Put { sync_groups, .. } = &mut op {
+        *sync_groups = vec!["g:2".into()];
+    }
+    w.live.apply_local(&mut w.host, "mine", op).unwrap();
+    w.live.apply_unpredicted(&mut w.host, |e| e.complete(["g:1".to_string()].into())).unwrap();
+    w.take();
+    assert!(w.live.hold_remote(0, 1));
+    w.live.confirm_groups(&mut w.host, &["g:1".to_string()].into(), &["g:1".to_string()].into()).unwrap();
+    assert!(w.live.is_waiting(0, 1));
+    assert_eq!(w.host.pending_mutations().len(), 1);
+}
+
+#[test]
+fn a_cleared_view_stays_empty_until_its_rows_are_all_back() {
+    let mut w = World::new(&[(true, 1); IDS], SubMode::Rows);
+    w.go_local();
+    w.take();
+    assert!(w.live.hold_remote(0, 1));
+    w.live.clear(&mut w.host).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[]));
+    // Another query's answer brings one of them.
+    let key = RowKey::new("Issue", id(0));
+    let row = w.server.confirmed_view().get_raw(&key).unwrap().unwrap();
+    w.live.hydrate_rows(&mut w.host, &[(key, row)], None).unwrap();
+    w.take();
+    assert_eq!(ids(&w), page(&[]));
+    w.go_local();
+    w.take();
+    assert_eq!(ids(&w), page(&[0, 1, 2, 3, 4]));
+}

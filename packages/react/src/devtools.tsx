@@ -231,6 +231,7 @@ export function SyncbaseDevTools({ defaultOpen = false }: SyncbaseDevToolsProps)
             type="button"
             onClick={async () => {
               await store.clearPersistence();
+              void store.connect().catch(() => {});
               setFlash("Cleared local cache");
               setTimeout(() => setFlash(""), 1500);
             }}

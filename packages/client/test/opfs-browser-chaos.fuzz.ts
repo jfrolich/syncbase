@@ -107,7 +107,7 @@ self.onmessage = async (ev) => {
         },
       });
       const opened = await host.init(SCHEMA_JSON, dbName);
-      host.setSyncGroups([]);
+      host.engine!.complete("[]");
       const rows = decodeRows(host.engine.exportConfirmedRows(false)).map((r) => ({
         id: r.key.id,
         title: r.row.fields.title?.value,
@@ -135,7 +135,7 @@ self.onmessage = async (ev) => {
         },
       };
       host.engine.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
-      await host.trackLiveWrite(p);
+      await host.savePending();
       await host.idle();
       self.postMessage({ id, ok: true });
       return;

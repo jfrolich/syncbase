@@ -237,7 +237,7 @@ type EngineReq =
   | { type: "hydrateRows"; rows: Uint8Array; headSeq?: number }
   | { type: "flushL0" }
   | { type: "compactAll"; tombstoneWatermark: number }
-  | { type: "clearOpfs"; keepPending?: boolean };
+  | { type: "replace"; rows: Array<{ key: RowKey; row: RowState }>; headSeq: number };
 
 /** A message hop of an in-process port (a microtask), so the host interleaves as with a request. */
 const hop = () => new Promise<void>((r) => queueMicrotask(r));
@@ -259,8 +259,11 @@ async function engineRequest(host: ReturnType<typeof createInProcessHost>, req: 
     case "compactAll":
       await h.withEngine((o) => o.compactAll(req.tombstoneWatermark), { stepped: true });
       break;
-    case "clearOpfs":
-      await h.withEngine((o) => o.clearOpfs(req.keepPending ?? false));
+    case "replace":
+      await h.withEngine((o) => o.load(async (copy) => {
+        if (req.rows.length > 0) await o.hydrateRows(encodeRows(req.rows), req.headSeq, copy);
+        copy.complete("[]");
+      }, () => {}), { stepped: true });
       break;
   }
   await hop();
@@ -491,7 +494,7 @@ class World {
         await this.rpc({ type: "compactAll", tombstoneWatermark: 0 });
         break;
       case "rebootstrap": {
-        await this.rpc({ type: "clearOpfs", keepPending: true });
+        await this.rpc({ type: "replace", rows: [], headSeq: 0 });
         this.seq = 0;
         this.serverLog = [];
         await this.server(Array.from({ length: 2 + r.int(3) }, () => randomWrite(r)));
@@ -947,8 +950,8 @@ class CacheWorld extends World {
     const e = this.wasmEngine;
     const host = this.host.host;
     const note = (first: boolean) => {
-      // Inside a replace, tabs are not to see the states in between.
-      if (!this.noting || host.opfsHost?.replacing) return;
+      // Inside a change of several steps, tabs are not to see the states in between.
+      if (!this.noting || host.opfsHost?.updatesHeld) return;
       for (const m of this.mounts) {
         if (!m.stop || !m.query || (first && m.truths)) continue;
         if (m.slice !== undefined && !host.sync.sliceLoaded(host.opfsHost!, { model: "Comment", indexName: "issueId", keyValue: m.slice })) continue;
@@ -963,11 +966,12 @@ class CacheWorld extends World {
       return out;
     };
     const opfsHost = host.opfsHost!;
-    const beginReplace = opfsHost.beginReplace.bind(opfsHost);
-    opfsHost.beginReplace = () => {
+    const asOneChange = opfsHost.asOneChange.bind(opfsHost);
+    opfsHost.asOneChange = (work) => {
       note(true);
-      beginReplace();
+      return asOneChange(work);
     };
+    e.finishLoad = noted(e.finishLoad.bind(e));
     e.applyServerBatch = noted(e.applyServerBatch!.bind(e));
     e.liveMutate = noted(e.liveMutate!.bind(e));
   }
@@ -1084,8 +1088,7 @@ class CacheWorld extends World {
         store.discardOverlay(OVERLAY);
         break;
       case "rebootstrapAtomic": {
-        // The confirmed state replaced while tabs keep their screen (the host's rebootstrap,
-        // `HostSync.rebootstrap`: deliveries held from the clear to the last row).
+        // The confirmed state replaced in one step (the host's rebootstrap, `HostSync.rebootstrap`).
         await this.settleAll();
         const rows = IDS.slice(0, 2 + r.int(4)).map((id) => {
           const f = fieldsOf(r);
@@ -1093,14 +1096,7 @@ class CacheWorld extends World {
         });
         this.seq = 1;
         this.serverLog = [];
-        const opfsHost = this.host.host.opfsHost!;
-        opfsHost.beginReplace();
-        try {
-          await this.rpc({ type: "clearOpfs", keepPending: true });
-          await this.rpc({ type: "hydrateRows", rows: encodeRows(rows), headSeq: 1 });
-        } finally {
-          opfsHost.endReplace();
-        }
+        await this.rpc({ type: "replace", rows, headSeq: 1 });
         break;
       }
       case "mount":
@@ -1646,6 +1642,7 @@ class SyncWorld extends CacheWorld {
 
   /** Every tab is online and asks for every group. */
   private async online(): Promise<void> {
+    const held = [...this.host.host.opfsHost?.syncGroups ?? []];
     this.srv.down = false;
     for (const st of this.stores) {
       await st.connect().catch(() => {});
@@ -1653,6 +1650,8 @@ class SyncWorld extends CacheWorld {
     }
     this.transport!.restore();
     await this.settleAll();
+    // The rows of a group lost since the last connect left, and others came: a count may go 1, 0, 1.
+    if (held.some((g) => !this.srv.access!.has(g))) for (const m of this.mounts) if (m.label.startsWith("comments-count")) m.checked = m.values.length - 1;
   }
 
   /** The connection closes and opens again, behind by a few commits, maybe past the server's log. */
@@ -1788,10 +1787,17 @@ class SyncWorld extends CacheWorld {
         this.trimLog();
         t.restore();
         for (let i = r.int(12); i > 0; i--) await new Promise((res) => setTimeout(res, 0));
+        const had = [...access];
         if (r.chance(0.5)) this.changeAccess();
         this.srv.commit(this.serverWrites(1 + r.int(2)));
         await this.killHost();
         for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
+        if (had.some((g) => !access.has(g))) {
+          // The rows of a lost group leave the screen at once. Those the user may still see through
+          // another group come back with the bootstrap.
+          await this.settleAll();
+          for (const m of this.mounts) m.checked = m.values.length - 1;
+        }
         break;
       }
       case "queriesHang": {
@@ -2374,13 +2380,13 @@ class SyncWorld extends CacheWorld {
         await this.hostTurns();
         // The server's answer (or nothing yet), with its rows over what the host holds. Not while
         // a rebootstrap waits for the held fetches: it holds the tabs' updates until it is done.
-        const replacing = () => this.host.host.opfsHost?.replacing === true;
-        if (!replacing()) await this.check(`handover answered`);
+        const held = () => this.host.host.opfsHost?.updatesHeld === true;
+        if (!held()) await this.check(`handover answered`);
         if (r.chance(0.7)) this.srv.commit([{ op: this.commentOp(r) }]);
         if (r.chance(0.5)) quiet(this.commentWrite(r.int(this.stores.length), this.commentOp(r)));
         await this.hostTurns();
         // Writes between the answer and going local: their fields over the answer's rows, membership the server's.
-        if (!replacing()) await this.check(`handover written`);
+        if (!held()) await this.check(`handover written`);
         if (action === "handoverFail") {
           this.srv.down = true;
           this.transport!.drop();
@@ -2725,6 +2731,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [269259, "a partitioned page finished a running eviction, and the tabs kept the rows it removed"],
     [631403699, "a rebootstrap cleared a row that a restored write moves before it knew the row: the view was empty until it came"],
     [3194415658, "(oracle) a dropped write was reported by a host that then went, and a rebootstrap brought its row back"],
+    [1379278933, "a new host's rebootstrap brought a slice's rows, but its views waited for the connect to end, which failed", "with offline edits"],
   ];
   for (const [seed, found, edits] of sliceRegressions) {
     test(`sync loop, regression seed ${seed}: ${found}`, async () => {
@@ -2743,6 +2750,7 @@ describe("main-thread cache: differential (RFC 0004 Phase 2)", () => {
     [2318564686, "an update in parts showed one row of a commit before the other"],
     [1043728364, "a view kept from the host before got one row of a commit, through another view, and never the other", "with offline edits"],
     [2692502303, "(oracle) a rebootstrap as a view mounts is a change of its own"],
+    [1130055260, "a waiting write into a group the user lacks made a new host run every view before it had their rows"],
     [3776248612, "a lost group took a public row a pending write had moved into it, and the server never sent it again"],
   ];
   for (const [seed, found, edits] of accessRegressions) {

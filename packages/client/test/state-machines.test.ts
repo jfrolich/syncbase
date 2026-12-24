@@ -129,7 +129,7 @@ describe("explicit client state machines", () => {
     reply(inits()[2]!.rpcId, { ok: true, result: { headSeq: 0, hasSnapshot: false, opfs: false } });
     await new Promise((r) => setTimeout(r, 0));
     const state = posted.find((m) => m.type === "syncState")!;
-    reply(state.rpcId, { ok: true, result: { headSeq: 0, pending: 0, slicesJson: "[]" } });
+    reply(state.rpcId, { ok: true, result: { headSeq: 0, pending: 0, slices: [] } });
     expect(await c).toBe(false);
     // Open: later calls answer without another round trip.
     expect(await store.restoreLocal()).toBe(false);

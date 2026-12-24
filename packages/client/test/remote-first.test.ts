@@ -371,6 +371,30 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
+  test("a rebootstrap shows its snapshot and the lists read after it as of one moment, with a commit in between", async () => {
+    const { srv, transport, host, store, quiet, close } = setup(0);
+    const both = (v: string) => srv.commit([{ op: { op: "patch", model: "Team", id: "eng", fields: { name: v } } as MutationOp }, put(rid("i"), "eng", 1, v)]);
+    both("one");
+    await store.connect();
+    await host.host.sync.loadPartial([slice]);
+    const view = watch(() => [store.query(Team).page({ suspend: true }).items[0]?.name, store.query(Issue).where("teamId", "eng").page({ suspend: true }).items[0]?.title]);
+    await quiet();
+    const fetch = transport.fetchBootstrap.bind(transport);
+    transport.fetchBootstrap = async (groups) => {
+      const boot = await fetch(groups);
+      both("three");
+      return boot;
+    };
+    transport.drop();
+    both("two");
+    srv.trimmedBelow = srv.seq;
+    transport.restore();
+    await quiet();
+    expect(shown(view).filter(([a, b]) => a && b)).toEqual([["one", "one"], ["three", "three"]]);
+    view.stop();
+    close();
+  });
+
   test("a row followed because this tab wrote it is still there, and still followed, after a rebootstrap", async () => {
     const { srv, host, store, quiet, held, close } = setup(0);
     await store.connect();

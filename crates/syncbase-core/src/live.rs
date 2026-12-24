@@ -517,14 +517,15 @@ struct Sub {
     /// The tab keeps the result it shows (`members` names its rows) until something at least as
     /// new comes: an answer, [`LiveTable::go_local`], or a local write that changes the result.
     keep: bool,
-    /// Rows left with a sync group the user lost: it runs with the next update, however short.
+    /// Rows left with a sync group the user lost, or with a clear: it runs with the next update,
+    /// however short, and only then goes on keeping its result.
     lost: bool,
 }
 
 impl Sub {
     /// The tab keeps an earlier result: its rows stay, and the engine does not run it.
     fn holds(&self) -> bool {
-        self.keep || self.remote == Remote::Waiting
+        (self.keep || self.remote == Remote::Waiting) && !(self.lost && self.shows())
     }
 
     /// Whether the tab shows an earlier result, from this host or the one before it.
@@ -985,8 +986,6 @@ impl LiveTable {
             return false;
         }
         match s.remote {
-            // It runs with the next update, without the rows the user lost.
-            _ if s.lost => {}
             // Its count, its total and where more rows follow stay the server's last.
             Remote::Window(_) => s.keep = true,
             _ => s.remote = Remote::Waiting,

@@ -13,6 +13,7 @@ import {
   createInProcessHost,
   field,
   model,
+  type ModelClass,
   type MutationOp,
   type RustWasmModule,
   type SharedPortLike,
@@ -721,9 +722,12 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       await settle(h, [a]);
       await a.flushPersistence();
       a.disconnect();
-      const y = (await a.load(Issue, rid("y")))!;
-      y.title = "edited offline";
-      await y.save();
+      // The edit of `x` stays: the file cannot just be removed.
+      for (const id of ["x", "y"]) {
+        const row = (await a.load(Issue, rid(id)))!;
+        row.title = "edited offline";
+        await row.save();
+      }
       await settle(h, [a]);
       full = true;
       await a.setSyncGroups(["g:1"]);
@@ -1140,6 +1144,138 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       saved = version;
       s3.dispose();
       h3.host.dispose();
+    }
+  });
+
+  test("a clear leaves nothing saved, whatever load, save or edit it lands in; the next connect loads everything", async () => {
+    for (const phase of ["bootstrap", "rebootstrap", "queue"] as const) for (const at of phase === "queue" ? [0] : [0, 8, 24, 40]) {
+      const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+      const ids = Array.from({ length: 40 }, (_, i) => rid(`i${i}`));
+      srv.commit(ids.map((id) => put(id, "g:1")));
+      let gate: Promise<void> | null = null, writing = () => {};
+      const opfs = memoryOpfs(async (name) => { if (gate && name === "pending.sbw1") { writing(); await gate; } });
+      const start = () => { const h = open(srv, opfs, { bootstrapChunkRows: 4 }); return { h, a: tab(h, ["g:1"]) }; };
+      const { h, a } = start();
+      const rows = (host: typeof h) => ids.filter((id) => host.host.opfsHost!.engine!.get("Issue", id)).length;
+      let work: Promise<unknown> | undefined;
+      if (phase !== "bootstrap") {
+        await a.connect();
+        await settle(h, [a]);
+      }
+      const saving = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      if (phase === "queue") {
+        a.disconnect();
+        writing = saving.resolve;
+        gate = release.promise;
+        void a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+        await saving.promise;
+      } else {
+        work = (phase === "bootstrap" ? a.connect() : a.performRebootstrap()).catch(() => {});
+        const loaded = () => { const s = h.host.sync.status(h.host.opfsHost).syncing; return s?.phase === phase && s.rows >= at; };
+        for (let i = 0; i < 1_000 && !loaded(); i++) await new Promise((r) => setImmediate(r));
+      }
+      const clear = a.clearPersistence();
+      await Bun.sleep(0);
+      gate = null;
+      release.resolve();
+      await clear;
+      await work;
+      await settle(h, [a]);
+      // Only a connect that was waiting for its load goes on, with a new one.
+      expect([phase, at, rows(h)]).toEqual([phase, at, h.host.opfsHost!.complete ? 40 : 0]);
+      expect(pending(h)).toEqual([]);
+      await a.flushPersistence();
+      a.dispose();
+      h.host.dispose();
+      const { h: h2, a: a2 } = start();
+      await a2.connect();
+      await settle(h2, [a2]);
+      srv.process();
+      expect([phase, at, rows(h2), srv.rowIds("Issue").length]).toEqual([phase, at, 40, 40]);
+      a2.dispose();
+      h2.host.dispose();
+    }
+  });
+
+  test("a group the server gives later: setSyncGroups asks for it again, and its rows come", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
+    const h = open(srv, memoryOpfs());
+    const a = tab(h, ["g:1", "g:2"]);
+    await a.connect();
+    await settle(h, [a]);
+    expect(h.host.opfsHost!.syncGroups).toEqual(["g:1"]);
+    srv.access!.add("g:2");
+    await a.setSyncGroups(["g:1", "g:2"]);
+    await settle(h, [a]);
+    expect(h.host.opfsHost!.syncGroups).toEqual(["g:1", "g:2"]);
+    expect(h.host.opfsHost!.engine!.get("Issue", rid("y"))).toBeDefined();
+    a.dispose();
+    h.host.dispose();
+  });
+
+  test("access that is gone for one answer: the replica neither misses the group's rows nor keeps them once it is gone for good", async () => {
+    for (const [call, back] of [["fetchDelta", true], ["fetchBootstrap", false]] as const) {
+      const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+      srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
+      const transport = srv.transport();
+      const h = open(srv, memoryOpfs(), { transport, retryBaseDelayMs: 1 });
+      const a = tab(h, ["g:1", "g:2"]);
+      await a.connect();
+      await settle(h, [a]);
+      // The hello still names both groups; the answer after it covers one.
+      const real = transport[call].bind(transport) as (...args: unknown[]) => Promise<never>;
+      let once = true;
+      transport[call] = async (...args: unknown[]) => {
+        if (!once) return real(...args);
+        once = false;
+        srv.access!.delete("g:2");
+        try { return await real(...args); } finally { if (back) srv.access!.add("g:2"); }
+      };
+      transport.drop();
+      srv.commit([put(rid("z"), "g:2")]);
+      if (!back) srv.trimmedBelow = srv.seq;
+      transport.restore();
+      for (let i = 0; i < 200 && (once || !transport.connected); i++) await Bun.sleep(1);
+      await settle(h, [a]);
+      srv.commit([put(rid("late"), "g:2")]);
+      await settle(h, [a]);
+      expect(h.host.opfsHost!.syncGroups).toEqual(back ? ["g:1", "g:2"] : ["g:1"]);
+      expect(["x", "y", "z", "late"].filter((id) => h.host.opfsHost!.engine!.get("Issue", rid(id)))).toEqual(back ? ["x", "y", "z", "late"] : ["x"]);
+      a.dispose();
+      h.host.dispose();
+    }
+  });
+
+  test("a new version of the app that holds one more model whole loads its rows, also those the old version was told of", async () => {
+    @model({ name: "Tag", loadStrategy: "partial" })
+    class PartialTag extends Model { @field({ indexed: true }) accessor team = ""; }
+    @model({ name: "Tag", loadStrategy: "instant" })
+    class InstantTag extends Model { @field({ indexed: true }) accessor team = ""; }
+    const tag = (id: string) => ({ op: { op: "put", model: "Tag", id: rid(id), fields: { team: "t" }, syncGroups: ["g:1"] } as MutationOp });
+    for (const before of [[Issue], [Issue, PartialTag]]) {
+      const srv = new ScriptedServer(wasm, buildSchemaDescriptor([Issue, InstantTag]), [], { access: ["g:1"] });
+      srv.commit([put(rid("x"), "g:1"), tag("a")]);
+      const opfs = memoryOpfs();
+      const start = async (models: ModelClass[], schemaVersion: number) => {
+        const schema = buildSchemaDescriptor(models);
+        const h = open(srv, opfs, { schema, transport: srv.transport(schema), schemaVersion, migrations: [{ fromVersion: 1, toVersion: 2, up: (row: never) => row }] });
+        const a = new SyncedStore({ models, host: { connect: () => h.connect(), dbName: "reopen", upstream: true }, syncGroups: ["g:1"], schemaVersion });
+        await a.connect();
+        await settle(h, [a]);
+        return { h, a };
+      };
+      const old = await start(before, 1);
+      srv.commit([tag("b"), put(rid("y"), "g:1")]);
+      await settle(old.h, [old.a]);
+      await old.a.flushPersistence();
+      old.a.dispose();
+      old.h.host.dispose();
+      const now = await start([Issue, InstantTag], 2);
+      expect(now.h.host.opfsHost!.openedReplica?.outcome).toBe("migrated");
+      expect(["a", "b"].filter((id) => now.h.host.opfsHost!.engine!.get("Tag", rid(id)))).toEqual(["a", "b"]);
+      now.a.dispose();
+      now.h.host.dispose();
     }
   });
 });
