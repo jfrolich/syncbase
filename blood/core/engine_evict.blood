@@ -4,9 +4,13 @@ namespace syncbase.core
 priv enum EvictPhase { Scan, Removals, File, Warm, Publish }
 priv struct EvictSegment {
     source: StoredSegment, cursor: StoredCursor = StoredCursor {}, writer: SegmentWriter, hit: bool = false
+    /// The first of `EvictJob.order` that is not below the last row read.
+    at: u64 = 0
 }
 priv struct EvictJob {
     keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>
+    /// The keys, ascending, if there is a segment to read.
+    order: Vec<RowKey> = []
     replacement: Option<Vec<(RowKey,RowState)>> = .None
     generation: u64, changes: DocChanges
     phase: EvictPhase = .Scan
@@ -14,7 +18,7 @@ priv struct EvictJob {
     cache: BlockCache = BlockCache.new(0)
     current: Option<EvictSegment> = .None
     rewritten: Vec<(str,Option<(SegmentMeta,SegmentFooter)>)> = []
-    evicted: std.BTreeMap<RowKey,(RowState,Option<u64>)> = std.BTreeMap.new<RowKey,(RowState,Option<u64>)>()
+    evicted: SortedMap<RowKey,(RowState,Option<u64>)> = SortedMap.new<RowKey,(RowState,Option<u64>)>()
     touched: Vec<RowKey> = []
     removal_at: u64 = 0
     unsorted: u64 = 0
@@ -40,6 +44,8 @@ priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Opt
         }
     }
     j.todo.reverse()
+    keys.sort()
+    if !j.todo.is_empty() { j.order = keys.clone() }
     for key in move keys { let _ = j.keys.insert(move key) }
     .Some(move j)
 }
@@ -57,13 +63,15 @@ priv fn evict_scan(mut j: EvictJob, mut num: u64, mut budget: StepBudget) -> boo
         while cur.cursor.fill(cur.source,mut j.cache)? {
             let key = cur.cursor.key()?
             let item = cur.cursor.take()
-            if j.keys.contains(key) {
+            // The rows of a segment ascend too.
+            while cur.at < j.order.len() && j.order[cur.at] < key { cur.at += 1 }
+            if cur.at < j.order.len() && j.order[cur.at] == key {
                 cur.hit = true
                 let state = item.row.decode()?
                 if j.evicted.remove(key) is .Some(old) {
                     old.0.merge_from(state)?
-                    j.evicted.insert(move key,(move old.0,larger(old.1,item.doc)))
-                } else { j.evicted.insert(move key,(move state,item.doc)) }
+                    let _ = j.evicted.insert(move key,(move old.0,larger(old.1,item.doc)))
+                } else { let _ = j.evicted.insert(move key,(move state,item.doc)) }
             } else { cur.writer.push(key,item.row,item.doc)? }
             if !budget.spend(1) { j.current = .Some(move cur); return false }
         }
@@ -104,7 +112,7 @@ priv fn evict_files(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudg
         if !budget.check() { return false }
     }
     if j.phase == .File {
-        while j.evicted.pop_first().is_some() { if !budget.spend(1) { return false } }
+        while j.evicted.pop_last().is_some() { if !budget.spend(1) { return false } }
         if j.file.take() is .Some(writer) {
             if !write_lists(mut writer,mut j.unsorted,mut budget)? || !budget.alone() { j.file = .Some(move writer); return false }
             let file = writer.finish()?
