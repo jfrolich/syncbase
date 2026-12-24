@@ -10,8 +10,8 @@ layer NoCommands: syncbase.core.CommandHost {
 
 @export("sbffi_run")
 pub fn run(op: u32, this: u64, n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8], mut out: [u64]) {
-    provide { std.Unsafe } { provide { C, State, Host, std.sys.Random.Live, std.sys.SystemFs, App.Foreign, NoCommands, syncbase.core.BlockHost.None, syncbase.core.CrdtHost.Yjs, syncbase.core.ObjectStore.Memory(0), syncbase.core.WalStore.Memory(0) } {
-        let result = try serve(op, this, Given { n, a, b, c, d, e })
+    provide { std.Unsafe } { provide { C, State, Host, std.sys.Random.Live, std.sys.SystemFs, syncbase.native_store.Disk, App.Foreign, NoCommands, syncbase.core.BlockHost.None, syncbase.core.CrdtHost.Yjs, syncbase.core.ObjectStore.Memory(0), syncbase.core.WalStore.Memory(0) } {
+        let result = provide { syncbase.native_store.EagerFs(true) } { try serve(op, this, Given { n, a, b, c, d, e }) }
         match move result {
             .Ok(x) => {
                 x.send(mut out)

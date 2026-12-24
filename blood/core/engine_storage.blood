@@ -74,7 +74,7 @@ priv fn decode_replay_keys(bytes: [u8]) -> Vec<RowKey> fails { Error } {
     keys
 }
 
-priv fn logged_event(ev: CommittedEvent) -> WalRecord {
+pub fn logged_event(ev: CommittedEvent) -> WalRecord {
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(ev.to_json())
     WalRecord { seq: ev.seq, event: bytes.into_vec() }
@@ -83,11 +83,9 @@ priv fn logged_event(ev: CommittedEvent) -> WalRecord {
 // Appending to the WAL and saving the head are separate write boundaries.
 // A failed save rolls the in-memory head back but not the durable append.
 priv fn save_head(mut m: Manifest, head: u64, events: Vec<CommittedEvent>, mut logged: u64) needs { WalStore } fails { ObjectError } {
-    if !events.is_empty() {
-        WalStore.append_events(events)?
-        logged += events.len()
-    }
-    let old = m.head_seq
+    let (old, appended) = (m.head_seq, false)
     m.head_seq = head
-    WalStore.save_manifest(m) catch { e => { m.head_seq = old; fail e } }
+    let saved = if events.is_empty() { try WalStore.save_manifest(m) } else { try WalStore.append_and_save(events, m, mut appended) }
+    if appended { logged += events.len() }
+    if saved is .Err(e) { m.head_seq = old; fail e }
 }

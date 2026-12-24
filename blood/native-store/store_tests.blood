@@ -74,3 +74,30 @@ test "whichever write of an append to the JSONL log fails, none of it stays" {
     } } } }
     assert failed > 2
 }
+test "a manifest saved with an append is never ahead of the log, whatever fails before the power does" {
+    let (failed, kept): (u64, u64) = (0, 0)
+    for at in 1..16 { for seed in 0..12u64 { provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+        provide { FsWalStore(open("/w")?) } {
+            let m = syncbase.core.Manifest.new()
+            let done: u64 = 0
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            for n in 1..4u64 {
+                m.head_seq = n
+                let appended = false
+                let ev = syncbase.core.CommittedEvent.new(n, .None, syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "m", id: "a" }, action: .Delete })
+                let result = try syncbase.core.WalStore.append_and_save([ev], m, mut appended)
+                if appended { done = n }
+                if result.is_err() { assert syncbase.core.WalStore.load_manifest()?.head_seq <= n; failed += 1; break }
+                assert appended && syncbase.core.WalStore.load_manifest()?.head_seq == n
+            }
+            std.sim.Disk.crash(seed)
+            let head = syncbase.core.WalStore.load_manifest()?.head_seq
+            let log = [r.seq for r in syncbase.core.WalStore.read_from(0)?]
+            assert head <= log.len() && log == [n for n in 1..log.len() + 1]
+            // What was told to be durable is.
+            assert log.len() >= done
+            kept += head
+        }
+    } } } }
+    assert failed > 60 && kept > 0
+}

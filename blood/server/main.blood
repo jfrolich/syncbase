@@ -112,7 +112,7 @@ pub fn main() -> u8 {
         opts.workers = if threads == 0 { 8 } else { std.num.min(threads,256) }
         opts.readers = std.num.max(2,std.num.min(std.tasks.Tasks.width(),16))
         let rt = Runtime.new(arg(args,"data-dir") ?? ".syncbase-data",opts)
-        let ok = provide { Disk } { provide { EagerFs(opts.wal_fsync) } { serve(rt,host,if port > 65535 { 0 } else { port.to_u16() }) } }
+        let ok = provide { syncbase.native_store.Disk } { provide { syncbase.native_store.EagerFs(opts.wal_fsync) } { serve(rt,host,if port > 65535 { 0 } else { port.to_u16() }) } }
         rt.close()
         if ok { 0 } else { usage("serve failed") }
     }

@@ -89,7 +89,7 @@ fn main() {
     let batches = |dir: bool, n: usize| move || -> Box<dyn FnMut(usize)> {
         let d = tempfile::tempdir().unwrap();
         let e = SyncbaseNativeEngine::open(schema(), dir.then(|| d.path().to_str().unwrap().into())).unwrap();
-        let all: Vec<String> = (0..300).map(|i| batch(i * n, n)).collect();
+        let all: Vec<String> = (0..rounds * if n == 1 { 20 } else { 5 }).map(|i| batch(i * n, n)).collect();
         Box::new(move |i| { let _ = &d; e.apply_server_batch(all[i].clone()).unwrap(); })
     };
     bench("applyServerBatch, 1 event", 20, &batches(false, 1));

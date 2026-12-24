@@ -12,8 +12,8 @@ struct Note {
     /// The last object that was not there. That may be as it should.
     missing: Option<str> = .None
     damage: str = ""
-    /// The last file opened: reads and writes only know its descriptor.
-    file: str = ""
+    /// The files opened, by descriptor: reads and writes only know that.
+    files: Vec<(i32, str)> = []
 }
 
 priv const NOTE_KEY: std.hot.BoxKey<Note> = std.hot.box_key<Note>()
@@ -69,7 +69,7 @@ priv fn os_text(kind: std.sys.IoKind) -> str {
 /// Remember that `path` failed. A file that is replaced is written beside it, as `path%t..`.
 priv fn leave(note: u64, e: std.sys.IoError, path: str) -> std.sys.IoError {
     std.hot.with_box_mut<Note, ()>(note, { mut n =>
-        let at = if path.is_empty() { n.file.clone() } else { path.clone() }
+        let at = path.clone()
         if (try at.rfind("%t")) is .Ok(i) { at = at[..i].clone() }
         if e.kind is .NotFound { n.missing = .Some(at) } else {
             n.at = at
@@ -77,6 +77,17 @@ priv fn leave(note: u64, e: std.sys.IoError, path: str) -> std.sys.IoError {
         }
     })
     e.clone()
+}
+
+/// The same for the file last opened as `fd`.
+priv fn leave_open(note: u64, e: std.sys.IoError, fd: std.os.Fd) -> std.sys.IoError {
+    let raw = fd.borrow().raw_fd()
+    let path = std.hot.with_box<Note, str>(note, { n =>
+        let i = n.files.len()
+        while i > 0 && n.files[i - 1].0 != raw { i -= 1 }
+        if i > 0 { n.files[i - 1].1.clone() } else { "" }
+    })
+    leave(note, e, path)
 }
 
 /// The same where it may be that there is no such file.
@@ -97,15 +108,17 @@ layer NotedFs(note: u64): std.sys.Fs needs { std.sys.Fs } {
         } }
     }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        std.hot.with_box_mut<Note, ()>(note, { mut n => n.file = path.clone() })
-        std.sys.Fs.open(path, how) catch { e => fail leave(note, e, path) }
+        let fd = std.sys.Fs.open(path, how) catch { e => fail leave(note, e, path) }
+        let raw = fd.borrow().raw_fd()
+        std.hot.with_box_mut<Note, ()>(note, { mut n => n.files.push((raw, path.clone())) })
+        move fd
     }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes) catch { e => fail leave(note, e, "") } }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how) catch { e => fail leave(note, e, "") } }
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how) catch { e => fail leave(note, e, "") } }
-    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd) catch { e => fail leave(note, e, "") } }
-    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into) catch { e => fail leave(note, e, "") } }
-    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len) catch { e => fail leave(note, e, "") } }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes) catch { e => fail leave_open(note, e, fd) } }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how) catch { e => fail leave_open(note, e, fd) } }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how) catch { e => fail leave_open(note, e, fd) } }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd) catch { e => fail leave_open(note, e, fd) } }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into) catch { e => fail leave_open(note, e, fd) } }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len) catch { e => fail leave_open(note, e, fd) } }
     fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path) catch { e => fail leave(note, e, e.path) } }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir) catch { e => fail leave(note, e, e.path) } }
     ..
