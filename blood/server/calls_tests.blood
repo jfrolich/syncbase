@@ -50,10 +50,19 @@ test "a query is brisk as long as those like it are, and one that was not is tri
     p.learn(5,120)
     assert p.is_brisk(5,300) && !p.is_brisk(6,300)
     assert p.is_brisk(5,120) && !p.is_brisk(5,119)
-    p.learn(5,5000)
+    p.learn(5,900)
+    assert p.is_brisk(5,300) && !p.is_brisk(5,150)
+    p.learn(5,120)
+    p.learn(5,900)
+    p.learn(5,900)
+    assert !p.is_brisk(5,300)
+    p.learn(6,120)
+    p.learn(6,5000)
+    p.learn(7,900)
+    assert !p.is_brisk(6,300) && !p.is_brisk(7,300)
     let n: u64 = 0
     while !p.is_brisk(5,300) && n < 100 { p.learn(5,100); n += 1 }
-    assert n > 10 && n < 30
+    assert n > 9 && n < 30
 }
 test "a reactor leaves a new connection to one that has fewer, but not forever" {
     let c = Calls.new(1,2)

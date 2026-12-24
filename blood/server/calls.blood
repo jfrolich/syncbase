@@ -102,8 +102,11 @@ fn Pace.is_brisk(p: Pace, shape: u64, most: u64) -> bool {
 }
 fn Pace.learn(p: Pace, shape: u64, us: u64) {
     let i = shape % p.times.len()
-    if us > BRISK { p.times[i].set(BRISK+1+PASS_BY) }
-    else if p.times[i].get() <= BRISK+1 { p.times[i].set(std.num.max(us,1)) }
+    let n = p.times[i].get()
+    // The system may have stopped the thread meanwhile: a shape that is brisk gets a second chance.
+    if us > BRISK && us < 10*BRISK && n > 0 && n < BRISK { p.times[i].set(BRISK) }
+    else if us > BRISK { p.times[i].set(BRISK+1+PASS_BY) }
+    else if n <= BRISK+1 { p.times[i].set(std.num.max(us,1)) }
 }
 /// A number for a query without the values it compares with: they are the texts after a colon
 /// whose name is one of the operators', and all digits.
