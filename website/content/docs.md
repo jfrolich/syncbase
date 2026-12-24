@@ -1376,7 +1376,7 @@ syncbase migrate ./data --schema schema.ts --apply
 syncbase inspect ./data                         # dump WAL and segments
 ```
 
-Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `StateFlow` models and Rust schema metadata from one canonical `schema.ir.json`. Migrations (`mig.step(from, to, [...])`) run forward on persisted client replicas, on pending writes, and on read for server segments not yet compacted.
+Codegen emits TypeScript `@model` classes, Swift `@Observable` types, Kotlin `StateFlow` models and Rust schema metadata from one canonical `schema.ir.json`. Migrations (`mig.step(from, to, [...])`, where `to` is higher than `from`) run forward on persisted client replicas, on pending writes, and on read for server segments not yet compacted.
 
 ## Storage engine
 
