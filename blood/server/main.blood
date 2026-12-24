@@ -53,38 +53,74 @@ priv fn sockets(rt: Runtime) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } 
     }
 }
 
+/// Another descriptor of the listener. Reactors that are idle take the connections that come.
+pub extern service Dup { fn dup(fd: i32) -> i32 = "dup" }
+
+/// Listeners for that many reactors, all of the same port.
+priv fn bind(ip: std.sys.Ipv4Addr, port: u16, reactors: u64) -> Vec<std.os.Fd> from {} needs { std.sys.Net, Dup } fails { std.sys.IoError } {
+    let one = std.sys.Net.listen(std.sys.SocketAddr.v4(ip,port),std.sys.ListenOptions { backlog: 1024 })?
+    let ok = (try std.sys.Net.set_nonblocking(one,true)).is_ok()
+    let raw = one.borrow().raw_fd()
+    let all: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    all.push_linear(move one)
+    for _ in 1..reactors { let n = Dup.dup(raw); if n >= 0 { all.push_linear(std.os.from_raw(n)) } }
+    if !ok || all.len() < reactors { for fd in move all { std.sys.Net.close_quiet(move fd) }; fail std.sys.io(.Invalid,"listener") }
+    move all
+}
+/// One reactor. If it ends by itself, `broken` tells the thread that waits for a signal.
+priv fn front(rt: Runtime, servers: std.sync.Channel<http.BoundServer>, i: u64, broken: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net } {
+    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, FromCalls(rt,i), Routes(rt,i) } { provide { FairNet(rt,i) } {
+        match servers.try_recv() {
+            .Ok(s) => { let ended: Option<()> = try s.run(); if ended.is_none() { broken.store(true,.Release) } }
+            .Err(_) => broken.store(true,.Release)
+        }
+    } }
+}
+
 /// Serve until a signal: `false` if the port or a thread is not to be had.
-pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals } {
+pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Signals, Dup } {
     let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { return false }
     let .Ok(watcher) = try std.sys.Signals.open([.Int,.Term]) else { return false }
     defer { let _ = try watcher.close() }
-    let cfg = http.ServerConfig { addr: ip.bits(), port, config: http.Config { max_body: 67108864, read_progress_ms: 10000 } }
-    let .Ok((server,handle)) = try http.BoundServer.bind(move cfg) else { return false }
-    defer handle.release()
-    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, FromCalls(rt), Routes(rt) } {
-        scope {
-            let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
-            let workers: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
-            for i in 0..rt.lanes.len() {
-                tasks.push_linear(fork { writer(rt.lanes[i],rt.post,rt.opts) })
-                tasks.push_linear(fork { syncer(rt.lanes[i],rt.post,rt.opts) })
-                tasks.push_linear(fork { job_thread(rt.lanes[i],rt.opts,rt.stop) })
-            }
-            for i in 0..rt.calls.desks.len() { workers.push_linear(fork { worker(rt,i) }) }
-            workers.push_linear(fork { stdin_loop(rt) })
-            tasks.push_linear(fork { sockets(rt) })
-            say("listening http://$host:${server.port()}\n")
-            let result: Option<()> = try server.run_on_signals(watcher)
-            // Each kind of thread ends when it has done what those before it left.
-            rt.stop.store(true,.Release)
-            rt.calls.close()
-            for t in move workers { t.join_ok() }
-            for l in rt.lanes { l.writes.close(); l.jobs.close() }
-            rt.post.ring()
-            for t in move tasks { t.join_ok() }
-            result.is_some()
-        }
+    let .Ok(listeners) = try bind(ip,port,rt.calls.fronts.len()) else { return false }
+    let bound = std.sys.Net.local_port(listeners[0]) ?? port
+    let servers = std.sync.Channel.new<http.BoundServer>(0)
+    let handles: Vec<http.ServerHandle> = Vec.new_linear<http.ServerHandle>()
+    for fd in move listeners {
+        let cfg = http.ServerConfig { addr: ip.bits(), port: bound, config: http.Config { max_body: 67108864, read_progress_ms: 10000 } }
+        let (server,handle) = http.BoundServer.from_listener(move fd,.Tcp { addr: ip.bits(), port: bound },move cfg)
+        handles.push_linear(move handle)
+        match servers.send(move server) { .Ok(_) => {}, .Err(e) => match e { .Full { item } | .Closed { item } => item.close() } }
     }
+    let broken = std.sync.Atomic.new(false)
+    scope {
+        let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        let workers: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        let fronts: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for i in 0..rt.lanes.len() {
+            tasks.push_linear(fork { writer(rt.lanes[i],rt.post,rt.opts) })
+            tasks.push_linear(fork { syncer(rt.lanes[i],rt.post,rt.opts) })
+            tasks.push_linear(fork { job_thread(rt.lanes[i],rt.opts,rt.stop) })
+        }
+        for i in 0..rt.calls.desks.len() { workers.push_linear(fork { worker(rt,i) }) }
+        workers.push_linear(fork { stdin_loop(rt) })
+        tasks.push_linear(fork { sockets(rt) })
+        for i in 0..rt.calls.fronts.len() { fronts.push_linear(fork { front(rt,servers,i,broken) }) }
+        say("listening http://$host:$bound\n")
+        while !broken.load(.Acquire) { match (try std.sys.Signals.wait(watcher,.Some(1000000000))) { .Ok(.None) => {}, _ => break } }
+        for h in handles { h.shutdown() }
+        for t in move fronts { t.join_ok() }
+        // Each kind of thread ends when it has done what those before it left.
+        rt.stop.store(true,.Release)
+        rt.calls.close()
+        for t in move workers { t.join_ok() }
+        for l in rt.lanes { l.writes.close(); l.jobs.close() }
+        rt.post.ring()
+        for t in move tasks { t.join_ok() }
+    }
+    for h in move handles { h.release() }
+    for s in move servers.into_vec() { s.close() }
+    !broken.load(.Acquire)
 }
 
 pub fn main() -> u8 {
@@ -110,9 +146,10 @@ pub fn main() -> u8 {
         opts.lanes = number(args,"lanes",4)
         let threads = number(args,"threads",0)
         opts.workers = if threads == 0 { 8 } else { std.num.min(threads,256) }
+        opts.reactors = std.num.max(1,std.num.min(std.tasks.Tasks.width(),8))
         opts.readers = std.num.max(2,std.num.min(std.tasks.Tasks.width(),16))
         let rt = Runtime.new(arg(args,"data-dir") ?? ".syncbase-data",opts)
-        let ok = provide { syncbase.native_store.Disk } { provide { syncbase.native_store.EagerFs(opts.wal_fsync) } { serve(rt,host,if port > 65535 { 0 } else { port.to_u16() }) } }
+        let ok = provide { syncbase.native_store.Disk, Dup } { provide { syncbase.native_store.EagerFs(opts.wal_fsync) } { serve(rt,host,if port > 65535 { 0 } else { port.to_u16() }) } }
         rt.close()
         if ok { 0 } else { usage("serve failed") }
     }

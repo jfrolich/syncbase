@@ -96,19 +96,26 @@ priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body
         o.object(1); o.key("results"); o.items(results); o.end()
         return Answer.of(o)
     }
-    if !(body is .Object(_)) { return bad("request body must be a JSON object") }
+    match query_of(rt.opts,user,kind,body) {
+        .Ok(pair) => rt.request(pair.0,.Read(kind.clone(),pair.1),binary)
+        .Err(answer) => answer
+    }
+}
+/// The query in a body, and whom it is for.
+fn query_of(opts: Options, user: User, kind: str, body: syncbase.core.WireValue) -> Result<(User,ReadBody),Answer> {
+    if !(body is .Object(_)) { return .Err(bad("request body must be a JSON object")) }
     if field(body,"model") is .None {
-        if !(body.get("spec") is .Some(.Object(_))) { return bad("request body must be a QuerySpec or { spec: QuerySpec }") }
-        if body.get("spec") is .Some(s) && (field(s,"model") ?? "") == "" { return bad("spec.model must be a non-empty string") }
-    } else if field(body,"model") is .Some(s) && s == "" { return bad("spec.model must be a non-empty string") }
-    if body.get("analyze") is .Some(a) && !(a is .Undefined) && !(a is .Bool(_)) { return bad("analyze must be a boolean") }
-    let .Ok(read) = try read_body(body) else { return bad("invalid query") }
-    if rt.opts.schema.get_model(read.spec.model) is .None { return bad("unknown model: ${read.spec.model}") }
-    if kind == "aggregate" && read.spec.aggregate is .None { return bad("invalid query: POST /sync/aggregate requires spec.aggregate") }
+        if !(body.get("spec") is .Some(.Object(_))) { return .Err(bad("request body must be a QuerySpec or { spec: QuerySpec }")) }
+        if body.get("spec") is .Some(s) && (field(s,"model") ?? "") == "" { return .Err(bad("spec.model must be a non-empty string")) }
+    } else if field(body,"model") is .Some(s) && s == "" { return .Err(bad("spec.model must be a non-empty string")) }
+    if body.get("analyze") is .Some(a) && !(a is .Undefined) && !(a is .Bool(_)) { return .Err(bad("analyze must be a boolean")) }
+    let .Ok(read) = try read_body(body) else { return .Err(bad("invalid query")) }
+    if opts.schema.get_model(read.spec.model) is .None { return .Err(bad("unknown model: ${read.spec.model}")) }
+    if kind == "aggregate" && read.spec.aggregate is .None { return .Err(bad("invalid query: POST /sync/aggregate requires spec.aggregate")) }
     let caller = user.clone()
     if read.sync_groups is .Some(asked) {
         caller.sync_groups = []
         for g in asked { if user.sync_groups.contains(g) { caller.sync_groups.push(g.clone()) } }
     }
-    rt.request(caller,.Read(kind.clone(),read),binary)
+    .Ok((move caller,move read))
 }

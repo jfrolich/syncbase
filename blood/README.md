@@ -90,6 +90,9 @@ differs is a bug.
 - When saving a manifest fails late, the files it names are kept.
 - A failed read of the store is reported as one. After it, jobs may read blocks again that Rust has
   in its cache, and counters in file names may differ.
+- A store of files writes the new manifest beside the old one before it syncs the log, and puts it
+  in place after. Rust writes it after the sync. A crash in between leaves a `manifest.json%t` file,
+  which nothing reads.
 
 **Error texts**
 
@@ -134,3 +137,5 @@ follow `yrs`.
 - A body over 64 KB is refused before it is read if the token is bad.
 - The directories of a new workspace are synced, so a power loss cannot take them away.
 - Reads, commits and jobs of a workspace do not wait for one another.
+- As many threads as there are cores, at most 8, read the requests and answer the short ones.
+  `--threads` is the number of those that do the rest.

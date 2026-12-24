@@ -1,14 +1,22 @@
 namespace syncbase.server
 
 /// The caches of one reader, and the segments they may hold blocks of.
-struct Cached { reads: syncbase.core.ReadCaches, bytes: u64, generation: u64 = 0, segments: Vec<str> = [] }
+struct Cached {
+    reads: syncbase.core.ReadCaches
+    bytes: u64
+    generation: u64 = 0
+    segments: Vec<str> = []
+    /// The thread it is for, and how many uses in a row were not that thread's.
+    home: u64 = 0
+    strangers: u64 = 0
+}
 fn Cached.new(bytes: u64) -> Cached { Cached { reads: syncbase.core.ReadCaches.pooled(bytes), bytes } }
 
 /// Forget the segments that left the store since these caches were last used.
 fn Cached.settle(mut c: Cached, m: syncbase.core.Manifest) {
     if m.generation == c.generation { return }
     // A read that failed may have left entries pinned.
-    if c.reads.pinned() > 0 { c = Cached.new(c.bytes) }
+    if c.reads.pinned() > 0 { c.reads = syncbase.core.ReadCaches.pooled(c.bytes) }
     let live: Vec<str> = [s.id.clone() for s in m.segments]
     for id in c.segments { if !live.contains(id) { let _ = c.reads.forget_segment(id) } }
     c.reads.footers.prune(m)
@@ -16,30 +24,41 @@ fn Cached.settle(mut c: Cached, m: syncbase.core.Manifest) {
     c.generation = m.generation
 }
 
-/// A set of caches for each of a few readers, the one used last first: a lone client then finds
-/// its blocks again, and more readers than there are sets wait for one.
+/// A set of caches for each of a few readers. More readers than there are sets wait for one.
 struct Caches { free: std.sync.Mutex<Vec<Cached>>, seats: std.sync.Semaphore }
+/// Others borrow a set this often in a row before it is theirs.
+priv const MOVE_AFTER: u64 = 16
 fn Caches.new(readers: u64, bytes: u64) -> Caches {
     let free: Vec<Cached> = []
     for _ in 0..readers { free.push(Cached.new(bytes/readers)) }
     Caches { free: std.sync.Mutex.new(move free), seats: std.sync.Semaphore.new(readers) }
 }
 fn Caches.close(move c: Caches) { match c { Caches { free, .. } => { let _ = free.into_inner() } } }
-priv fn Caches.back(c: Caches, move x: Cached) { let one: Vec<Cached> = [move x]; c.free.with { mut v => v.append_move(move one) } }
-/// The same if a set is free.
-fn Caches.try_lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> Option<R> {
-    if !c.seats.try_acquire(1) { return .None }
-    let mine = c.free.with { mut v => v.try_pop() ?? Cached.new(0) }
+/// A thread gets the set it used before, whose blocks its processor may still hold. If it has none,
+/// or another thread borrowed it, the one used last: a lone client then finds its blocks again.
+fn pick(mut free: Vec<Cached>, me: u64) -> Cached {
+    let at = free.len()
+    while at > 0 && free[at-1].home != me { at -= 1 }
+    let own = at > 0
+    let mine = if own { free.remove(at-1) ?? Cached.new(0) } else { free.try_pop() ?? Cached.new(0) }
+    mine.strangers = if own { 0 } else { mine.strangers+1 }
+    if mine.home == 0 || mine.strangers >= MOVE_AFTER { mine.home = me; mine.strangers = 0 }
+    mine
+}
+priv fn Caches.seated<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> R {
+    let me = std.perf.thread_id()
+    let mine = c.free.with { mut v => pick(mut v,me) }
     let r = f(mut mine)
-    c.back(move mine)
+    let one: Vec<Cached> = [move mine]
+    c.free.with { mut v => v.append_move(move one) }
     c.seats.release(1)
-    .Some(move r)
+    r
+}
+/// The same as `lend` if a set is free.
+fn Caches.try_lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> Option<R> {
+    if c.seats.try_acquire(1) { .Some(c.seated(f)) } else { .None }
 }
 fn Caches.lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> R {
     c.seats.acquire(1)
-    let mine = c.free.with { mut v => v.try_pop() ?? Cached.new(0) }
-    let r = f(mut mine)
-    c.back(move mine)
-    c.seats.release(1)
-    r
+    c.seated(f)
 }

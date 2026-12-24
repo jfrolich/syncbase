@@ -28,7 +28,50 @@ linear enum Work {
     /// Open the workspace of a new WebSocket and tell it the head.
     Join(u64,str)
 }
-/// Requests on their way to the request threads and back to the reactor.
+/// A reactor: a thread that reads requests and writes answers for its share of the connections.
+struct Front {
+    /// Requests that it waits for, while it runs, and its number in the HTTP package.
+    done: std.sync.Mutex<(u64,Option<http.OffloadQueue<http.Outcome>>)>
+    /// Its own answers, which it takes at the end of its turn.
+    own: std.sync.Mutex<Vec<http.OffloadResult<http.Outcome>>> = std.sync.Mutex.new<Vec<http.OffloadResult<http.Outcome>>>([])
+    /// The connection of its last request.
+    last: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// Its connections, and how often in a row it left a new one to others.
+    open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    left: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+priv fn Front.answer(f: Front, conn: http.ConnId, move out: http.Outcome) {
+    let one: Vec<http.OffloadResult<http.Outcome>> = [http.OffloadResult<http.Outcome> { conn, value: move out }]
+    f.own.with { mut v => v.append_move(move one) }
+}
+fn Front.load(f: Front) -> u64 { f.open.load(.Acquire) }
+fn Front.gone(f: Front) { let _ = f.open.fetch_sub(1,.AcqRel) }
+/// Whether to take a new connection: one with more than another leaves it to that one, which hears
+/// of it too, but not for long.
+fn Front.wants(f: Front, all: Vec<Front>) -> bool {
+    let mine = f.load()
+    let least = mine
+    for i in 0..all.len() { least = std.num.min(least,all[i].load()) }
+    if least < mine && f.left.fetch_add(1,.Relaxed) < 100 { return false }
+    f.left.store(0,.Relaxed)
+    let _ = f.open.fetch_add(1,.AcqRel)
+    true
+}
+/// The network as a reactor sees it, so that each gets as many connections as the others.
+layer FairNet(rt: Runtime, front: u64): std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if !rt.calls.fronts[front].wants(rt.calls.fronts) { fail std.sys.io(.WouldBlock,"") }
+        std.sys.Net.accept_nonblocking(listener) catch { e => { rt.calls.fronts[front].gone(); fail e } }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        rt.calls.fronts[front].gone()
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+priv fn Front.served(f: Front, conn: u64) { f.last.store(conn,.Relaxed) }
+priv fn Front.served_last(f: Front, conn: u64) -> bool { f.last.load(.Relaxed) == conn }
+/// Requests on their way to the request threads and back to the reactors.
 struct Calls {
     /// Work for which no thread was free. A channel wakes every thread that waits for it, so none
     /// waits for this one: each has a desk of its own.
@@ -36,22 +79,67 @@ struct Calls {
     /// The threads with nothing to do, the last to finish at the end: it is the quickest to begin.
     idle: std.sync.Mutex<Idle> = std.sync.Mutex.new(Idle {})
     desks: Vec<std.sync.Channel<Work>>
-    /// Requests that a reactor waits for, while one runs, and which reactor that is.
-    done: std.sync.Mutex<(u64,Option<http.OffloadQueue<http.Outcome>>)>
+    fronts: Vec<Front>
+    pace: Pace = Pace.new()
+}
+/// How long queries take, by their shape: `BRISK` or less in us, or how many to pass by until one
+/// that was longer is timed again. A shape that was not seen yet has 0.
+struct Pace { priv times: Vec<Timing> }
+priv struct Timing { us: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64) }
+priv fn Timing.get(t: Timing) -> u64 { t.us.load(.Relaxed) }
+priv fn Timing.set(t: Timing, n: u64) { t.us.store(n,.Relaxed) }
+priv const BRISK: u64 = 300
+/// What it costs to have another thread do it, in us: a shorter query is quicker done than given away.
+priv const HAND_OVER: u64 = 150
+priv const PASS_BY: u64 = 16
+fn Pace.new() -> Pace { Pace { times: [Timing {} for _ in 0..1024u64] } }
+/// Whether the last query of this shape took `most` us or less, and not more than `BRISK`.
+fn Pace.is_brisk(p: Pace, shape: u64, most: u64) -> bool {
+    let i = shape % p.times.len()
+    let n = p.times[i].get()
+    if n > BRISK+1 { p.times[i].set(n-1) }
+    n > 0 && n <= std.num.min(most,BRISK)
+}
+fn Pace.learn(p: Pace, shape: u64, us: u64) {
+    let i = shape % p.times.len()
+    if us > BRISK { p.times[i].set(BRISK+1+PASS_BY) }
+    else if p.times[i].get() <= BRISK+1 { p.times[i].set(std.num.max(us,1)) }
+}
+/// A number for a query without the values it compares with: they are the texts after a colon
+/// whose name is one of the operators', and all digits.
+fn shape_of(body: [u8]) -> u64 {
+    let (h,i,name): (u64,u64,[u8]) = (0xcbf29ce484222325,0,[])
+    while i < body.len() {
+        let from = i
+        i += 1
+        if body[from] == '"' {
+            while i < body.len() && body[i] != '"' { i += if body[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i+1,body.len())
+            if i < body.len() && body[i] == ':' { name = body[from..i] }
+            else if is_operand(name) { continue }
+        } else if body[from] >= '0' && body[from] <= '9' { continue }
+        h = std.hash.fnv1a_from(h,body[from..i])
+    }
+    h
+}
+priv fn is_operand(name: [u8]) -> bool {
+    for x in ["\"value\"","\"values\"","\"query\"","\"gt\"","\"gte\"","\"lt\"","\"lte\""] { if std.bytes.cmp(name,x) == .Equal { return true } }
+    false
 }
 struct Idle { free: Vec<u64> = [], closed: bool = false }
-fn Calls.new(threads: u64) -> Calls {
+fn Calls.new(threads: u64, reactors: u64) -> Calls {
     let desks: Vec<std.sync.Channel<Work>> = Vec.new_linear<std.sync.Channel<Work>>()
     for _ in 0..threads { desks.push_linear(std.sync.Channel.new<Work>(0)) }
-    Calls { desks, done: std.sync.Mutex.new<(u64,Option<http.OffloadQueue<http.Outcome>>)>((0u64,.None)) }
+    let fronts: Vec<Front> = Vec.new_linear<Front>()
+    for _ in 0..reactors { fronts.push_linear(Front { done: std.sync.Mutex.new<(u64,Option<http.OffloadQueue<http.Outcome>>)>((0u64,.None)) }) }
+    Calls { desks, fronts }
 }
 fn Calls.drop(move c: Calls) {
-    match c { Calls { work, desks, idle, done } => {
+    match c { Calls { work, desks, idle, fronts, .. } => {
         for w in move work.into_vec() { w.drop() }
         for d in move desks { for w in move d.into_vec() { w.drop() } }
         let _ = idle.into_inner()
-        let pair = done.into_inner()
-        if move pair.1 is .Some(q) { q.release() }
+        for f in move fronts { match f { Front { done, own, .. } => { let _ = own.into_inner(); let pair = done.into_inner(); if move pair.1 is .Some(q) { q.release() } } } }
     } }
 }
 /// No more work comes. The threads end when they have done what there is.
@@ -120,15 +208,17 @@ fn Post.close(move p: Post) needs { std.sys.Net } {
     } }
 }
 
+/// Whether nobody but `conn` keeps the reactor busy, or no other thread is free.
+fn Calls.alone(c: Calls, front: u64, conn: u64) -> bool { c.fronts[front].served_last(conn) || c.idle.with({ mut i => i.free.is_empty() }) }
 /// The request threads in the place of the HTTP package's pool: a commit's answer comes from
 /// whoever syncs the log, so no thread waits for the disk.
-layer FromCalls(rt: Runtime): http.WorkerLane needs { std.sys.Fs, std.sys.Clock } {
+layer FromCalls(rt: Runtime, front: u64): http.WorkerLane needs { std.sys.Fs, std.sys.Clock } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { rt.calls.work.is_closed() }
     // The limit is per connection, and an answer is in memory by then anyway.
     fn max_response_bytes() -> u64 { 1099511627776 }
     fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
-        rt.calls.done.with { mut d =>
+        rt.calls.fronts[front].done.with { mut d =>
             if d.1.is_some() { wake.release(); return false }
             d.0 = id
             let old = std.mem.replace(mut d.1,.Some(http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight: MAX_CALLS },move wake)))
@@ -137,26 +227,46 @@ layer FromCalls(rt: Runtime): http.WorkerLane needs { std.sys.Fs, std.sys.Clock 
         }
     }
     fn release_reactor(id: u64) {
-        let old = rt.calls.done.with { mut d => if d.0 == id { std.mem.replace(mut d.1,.None) } else { Option<http.OffloadQueue<http.Outcome>>.None } }
+        let old = rt.calls.fronts[front].done.with { mut d => if d.0 == id { std.mem.replace(mut d.1,.None) } else { Option<http.OffloadQueue<http.Outcome>>.None } }
         if move old is .Some(q) { q.release() }
     }
     fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(),(http.Overloaded,http.Request)> {
-        let job: Result<http.OffloadJob<http.Outcome>,http.Overloaded> = rt.calls.done.with { mut d =>
+        let short = quick(req)
+        if !short {
+            let here = read_here(rt,req)
+            if here.is_none() && is_query(req) { here = brisk_query(rt,req,if rt.calls.alone(front,conn.raw()) { BRISK } else { HAND_OVER }) }
+            rt.calls.fronts[front].served(conn.raw())
+            if move here is .Some(out) { rt.calls.fronts[front].answer(conn,move out); return .Ok(()) }
+        }
+        let job: Result<http.OffloadJob<http.Outcome>,http.Overloaded> = rt.calls.fronts[front].done.with { mut d =>
             if d.1 is .Some(q) { try { .Ok(q.try_submit(conn)?) } catch { e => .Err(e) } } else { .Err(http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .None }) }
         }
         match job {
             .Err(e) => .Err((e,move req))
-            .Ok(j) => { if quick(req) { answer_http(rt,move j,req,true) } else if read_here(rt,req) is .Some(out) { let _ = j.complete(move out) } else { rt.calls.send(.Http(move j,move req)) }; .Ok(()) }
+            .Ok(j) => { if short { answer_http(rt,move j,req,true) } else { rt.calls.send(.Http(move j,move req)) }; .Ok(()) }
         }
     }
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
-        rt.calls.done.with { mut d => if d.1 is .Some(q) { q.drain_into(mut out) } else { 0 } }
+        let own = rt.calls.fronts[front].own.with { mut v => std.mem.take(mut v) }
+        let n = own.len()
+        out.append_move(move own)
+        n+rt.calls.fronts[front].done.with { mut d => if d.1 is .Some(q) { q.drain_into(mut out) } else { 0 } }
     }
-    fn in_flight() -> u64 { rt.calls.done.with { mut d => if d.1 is .Some(q) { q.in_flight() } else { 0 } } }
+    fn in_flight() -> u64 { rt.calls.fronts[front].done.with { mut d => if d.1 is .Some(q) { q.in_flight() } else { 0 } } }
 }
 /// Whether the reactor deals with a commit itself: a short one only waits in a queue, and a switch
 /// to another thread costs more than to parse it.
 priv fn quick(req: http.Request) -> bool { req.method() is .Post && req.body_bytes().len() <= 4096 && std.text.from_utf8_lossy(req.path()) == "/sync/mutate" }
+/// The answer to a query like others that did not take long.
+priv fn brisk_query(rt: Runtime, req: http.Request, most: u64) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    let shape = shape_of(req.body_bytes())
+    if !rt.calls.pace.is_brisk(shape,most) { return .None }
+    let from = std.sys.Clock.now()
+    let out = query_here(rt,req)
+    rt.calls.pace.learn(shape,(std.sys.Clock.now()-from)/1000)
+    out
+}
+priv fn is_query(req: http.Request) -> bool { req.method() is .Post && req.body_bytes().len() <= 4096 && std.text.from_utf8_lossy(req.path()) == "/sync/query" }
 priv fn answer_http(rt: Runtime, move job: http.OffloadJob<http.Outcome>, req: http.Request, here: bool) needs { std.sys.Fs, std.sys.Clock } {
     match route(rt,req) {
         .Done(out) => { let _ = job.complete(move out) }
@@ -196,7 +306,11 @@ fn worker(rt: Runtime, me: u64) needs { std.sys.Fs, std.sys.Clock } {
         match rt.calls.take(me) {
             .None => { return }
             .Some(w) => match w {
-                .Http(job,req) => answer_http(rt,move job,req,false)
+                .Http(job,req) => {
+                    let from = std.sys.Clock.now()
+                    answer_http(rt,move job,req,false)
+                    if is_query(req) { rt.calls.pace.learn(shape_of(req.body_bytes()),(std.sys.Clock.now()-from)/1000) }
+                }
                 .Commit(job,c,binary) => rt.commit(move c,.Http(move job,binary))
                 .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,move words,binary,answer)
                 .Join(peer,id) => {

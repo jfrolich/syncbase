@@ -30,7 +30,7 @@ struct Runtime {
 fn Runtime.new(root: str, opts: Options) -> Runtime {
     let lanes: Vec<Lane> = []
     for _ in 0..std.num.max(opts.lanes,1) { lanes.push(Lane {}) }
-    Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new(std.num.max(opts.workers,1)) }
+    Runtime { opts: opts.clone(), spaces: Registry { root: root.clone(), list: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<Space>>()) }, lanes, calls: Calls.new(std.num.max(opts.workers,1),std.num.max(opts.reactors,1)) }
 }
 fn Runtime.close(move rt: Runtime) needs { std.sys.Fs, std.sys.Net } {
     match rt { Runtime { spaces, lanes, post, calls, .. } => {

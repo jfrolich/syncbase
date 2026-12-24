@@ -33,3 +33,18 @@ fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<st
     }
     if s.durable(head) { answer } else { error_answer() }
 }
+/// The answer to a query if nothing makes it wait, neither a lock nor the disk, and it succeeds.
+fn Space.read_now(s: Space, kind: str, body: ReadBody, groups: Vec<str>, version: u32, binary: bool) -> Option<Out> {
+    if s.failed.load(.Acquire) { return .None }
+    let head: u64 = 0
+    let got: Option<Option<Option<Out>>> = provide { InMemory, syncbase.core.BlockHost.None } {
+        s.caches.try_lend { mut c => s.engine.try_read { e =>
+            c.settle(e.manifest)
+            head = e.head_seq()
+            let o: Option<Out> = try execute(e,mut c.reads,kind,body.spec,groups,body.analyze,version,binary)
+            o
+        } }
+    }
+    if s.head() < head { return .None }
+    (got?)?
+}

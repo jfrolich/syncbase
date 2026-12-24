@@ -1,5 +1,10 @@
 namespace syncbase.server
 
+priv fn op_js(op: syncbase.core.MutationOp) -> str {
+    let o = Out.new(false)
+    o.op(op)
+    std.text.from_utf8_lossy(o.bytes.view_of())
+}
 test "lockfile codecs and ordered JSON and SBW1 mutations" {
     let schema = load_schema("{\"lockfileVersion\":1,\"schemaVersion\":9,\"ir\":{\"models\":[{\"name\":\"M\",\"crdtFields\":[{\"name\":\"doc\",\"codec\":\" YJS \"}]}]}}")?
     assert schema.schema_version == 9 && schema.descriptor.codec_for("M","doc") is .Some(s) && s == "yrs"

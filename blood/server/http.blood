@@ -19,6 +19,8 @@ pub struct Options {
     lanes: u64 = 4
     /// Threads that answer requests.
     workers: u64 = 8
+    /// Threads that read requests, each for the connections it took, and answer the shortest.
+    reactors: u64 = 1
 }
 /// The answer to a call: `body` is the whole message, or `error` why there is none.
 struct Answer { status: u16 = 200, body: Vec<u8> = [], error: str = "", plain: bool = false }
@@ -139,6 +141,16 @@ fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std
     }
     .None
 }
+/// The same for a query, if it is likely to be short: it takes less time than to have a thread do it.
+fn query_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
+    let body: Option<syncbase.core.WireValue> = try parse_body(req.body_bytes(),(req.header("content-type") ?? "").contains(BINARY_MIME))
+    answer_here(rt,req,query_pairs(req.query()),{ s,user,binary =>
+        match query_of(rt.opts,user,"query",body?) {
+            .Ok(pair) => s.read_now("query",pair.1,pair.0.sync_groups,rt.opts.schema_version,binary)
+            .Err(_) => .None
+        }
+    })
+}
 priv fn answer_here(rt: Runtime, req: http.Request, query: Vec<(str,str)>, f: |Space,User,bool| -> Option<Out>) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
     let user = who(rt.opts,req)?
     if outdated(rt.opts,req,query).is_some() { return .None }
@@ -154,7 +166,7 @@ priv const FREE_BODY: u64 = 65536
 /// Handshakes whose connection has yet to arrive.
 priv const MOST_PENDING: u64 = 4096
 
-layer Routes(rt: Runtime): http.Exchange needs { std.sys.Clock, std.sys.Net } {
+layer Routes(rt: Runtime, front: u64): http.Exchange needs { std.sys.Clock, std.sys.Net } {
     let pending: std.sync.Mutex<std.BTreeMap<u64,Session>> = std.sync.Mutex.new(std.BTreeMap.new<u64,Session>())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get,"/sync/ws",1,http.RoutePolicy { route_kind: .Upgrade })?
@@ -195,6 +207,8 @@ layer Routes(rt: Runtime): http.Exchange needs { std.sys.Clock, std.sys.Net } {
     }
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let .Some(s) = pending.with { mut map => map.remove(flight.raw()) } else { return .Some(move detached) }
+        // The thread of the WebSockets has it from here.
+        rt.calls.fronts[front].gone()
         rt.post.add(Socket.new(move detached,move s))
         .None
     }

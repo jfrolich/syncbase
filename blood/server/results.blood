@@ -5,11 +5,6 @@ priv fn Out.fields(mut o: Out, fields: Vec<(str,syncbase.core.Value)>) {
     for pair in fields { o.any_key(pair.0); o.value(pair.1) }
     o.end()
 }
-pub fn op_js(op: syncbase.core.MutationOp) -> str {
-    let o = Out.new(false)
-    o.op(op)
-    std.text.from_utf8_lossy(o.bytes.view_of())
-}
 fn Out.op(mut o: Out, op: syncbase.core.MutationOp) {
     let (kind,more): (str,u64) = match op.action {
         .Put(_) => ("put",1), .Patch(_) => ("patch",1), .Delete => ("delete",0), .Batch(_) => ("batch",1),
