@@ -198,7 +198,7 @@ priv fn batch_refusal(b: syncbase.core.ServerBatch, e: syncbase.core.SyncbaseEng
 
 priv fn rows_refusal(data: [u8], e: syncbase.core.SyncbaseEngine) -> Option<Failure> needs { syncbase.core.CrdtHost } {
     let rows = rows_in(data) catch { f => return .Some(f) }
-    if rows.any({ r => !e.schema.accepts_row(r.0.model, r.1) }) { .Some(yjs_refusal(.Client)) } else { .None }
+    if rows.any({ r => !syncbase.core.CrdtHost.accepts_row(e.schema, r.0.model, r.1) }) { .Some(yjs_refusal(.Client)) } else { .None }
 }
 
 priv fn no_overlay(name: str) -> Failure { .Engine("overlay not found: $name") }

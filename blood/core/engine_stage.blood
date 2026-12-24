@@ -16,8 +16,8 @@ priv fn reaches_seq(r: RowState, seq: u64) -> bool {
     for f in r.fields { if f.seq >= seq { return true } }
     false
 }
-priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, commands: CommandRegistry, replica: bool,
-    accepts: |MutationOp| -> bool, lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CommandHost } fails { Error } {
+priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, commands: CommandRegistry, replica: bool,
+    lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CommandHost, CrdtHost } fails { Error } {
     let expanded = commands.expand_with(ev.op,ev.seq,{ key =>
         if staged.rows.get_cloned(key) is .Some(row) { .Ok(.Some(move row)) }
         else { match move lookup(key) { .Ok(x) => .Ok(move x.row), .Err(e) => .Err(e) } }
@@ -25,7 +25,7 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, commands: Comman
     let local = StagedRows {}
     let tied = std.BTreeMap.new<RowKey,RowState>()
     for prim in expanded {
-        if !accepts(prim) { fail .Corrupt }
+        if !CrdtHost.accepts_op(schema,prim) { fail .Corrupt }
         let prior = local.rows.remove(prim.key)
         if prior.is_none() {
             prior = staged.rows.get_cloned(prim.key)
@@ -68,14 +68,14 @@ pub struct StagedBatch {
 
 // Even a duplicate event acknowledges the client IDs it carries. Advance
 // the watermark as each event is staged, not just at the end of the batch.
-pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, commands: CommandRegistry,
-    accepts: |MutationOp| -> bool, lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost } fails { Error } {
+pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schema: SchemaDescriptor, commands: CommandRegistry,
+    lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost, CrdtHost } fails { Error } {
     let out = StagedBatch { head: manifest.head_seq }
     for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
     for event in batch.events {
         for id in move event.confirmed_client_ids() { let _ = out.settled.insert(move id) }
         if event.seq <= out.head { continue }
-        stage_event(mut out.changes,event,commands,manifest.replica,accepts,lookup)?
+        stage_event(mut out.changes,event,schema,commands,manifest.replica,lookup)?
         out.head = event.seq
         if !unlogged { out.log.push(event.clone()) }
     }

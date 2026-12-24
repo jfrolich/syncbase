@@ -130,6 +130,6 @@ fn write_refusal(op: syncbase.core.MutationOp, e: syncbase.core.SyncbaseEngine, 
             for x in ops { if write_refusal(x, e, depth + 1) is .Some(why) { return .Some(why) } }
             .None
         }
-        _ => if e.schema.accepts_op(op) { .None } else { .Some(yjs_refusal(.Client)) }
+        _ => if syncbase.core.CrdtHost.accepts_op(e.schema, op) { .None } else { .Some(yjs_refusal(.Client)) }
     }
 }

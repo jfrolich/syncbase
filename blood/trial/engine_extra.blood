@@ -4,6 +4,8 @@ namespace syncbase.trial
 // number. It refuses an input that starts with 255.
 layer JoinedText: syncbase.core.CrdtHost {
     fn accepts(update: [u8]) -> bool { true }
+    fn accepts_op(schema: syncbase.core.SchemaDescriptor, op: syncbase.core.MutationOp) -> bool { true }
+    fn accepts_row(schema: syncbase.core.SchemaDescriptor, model: str, row: syncbase.core.RowState) -> bool { true }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, syncbase.core.Error> {
         let out: Vec<u8> = []
         for x in inputs {

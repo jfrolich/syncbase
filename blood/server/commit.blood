@@ -97,7 +97,7 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
             for name in models { if e.schema.get_model(name) is .None { unknown = .Some(name.clone()); break } }
             if unknown is .Some(name) { reject(mut answers[i],ids,"unknown model: $name"); continue }
             if op.action is .Command(name,_) { reject(mut answers[i],ids,"unknown command '$name'"); continue }
-            if !(provide { syncbase.core.CrdtHost.Yjs } { e.schema.accepts_op(op) }) { reject(mut answers[i],ids,"invalid mutation: a client id in the Yjs update has more than 32 bits"); continue }
+            if !(provide { syncbase.core.CrdtHost.Yjs } { syncbase.core.CrdtHost.accepts_op(e.schema,op) }) { reject(mut answers[i],ids,"invalid mutation: a client id in the Yjs update has more than 32 bits"); continue }
             let k = op.row_key()
             let .Some(model) = e.schema.get_model(k.model) else { fail syncbase.core.Error.Corrupt }
             let prev = staged.get_cloned(k) ?? previous(model,k,e.get_raw_confirmed(k.model,k.id,mut c)?)?

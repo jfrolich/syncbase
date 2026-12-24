@@ -35,6 +35,10 @@ pub fn SchemaDescriptor.codec_for(s: SchemaDescriptor, model: str, field: str) -
 pub service CrdtHost {
     /// Whether an update may be stored: one of Yjs with a client id over 32 bits may not.
     fn accepts(update: [u8]) -> bool;
+    /// `accepts` for all that an operation writes. What a command writes is not known yet.
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool;
+    /// `accepts` for a row from elsewhere.
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool;
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error>;
 }
 pub layer CrdtHost.Yjs: CrdtHost {
@@ -42,6 +46,8 @@ pub layer CrdtHost.Yjs: CrdtHost {
         let read = try syncbase.yjs.validate_yrs_v1_update(update)
         !(read is .Err(.Client))
     }
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { schema.reads_op(op) }
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { schema.reads_row(model, row) }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> {
         if id != 1 { return .Err(.Corrupt) }
         let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(inputs) else { return .Err(.Corrupt) }
@@ -50,6 +56,8 @@ pub layer CrdtHost.Yjs: CrdtHost {
 }
 pub layer CrdtHost.None: CrdtHost {
     fn accepts(update: [u8]) -> bool { true }
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { true }
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { true }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> { .Err(.Corrupt) }
 }
 pub struct CrdtRegistry { codecs: std.BTreeMap<str, u32> }
@@ -57,25 +65,25 @@ pub fn CrdtRegistry.new() -> CrdtRegistry { CrdtRegistry { codecs: std.BTreeMap.
 pub fn CrdtRegistry.register(mut r: CrdtRegistry, name: str, id: u32) { r.codecs.insert(normalize_crdt_codec(name), id) }
 priv fn SchemaDescriptor.is_yjs(s: SchemaDescriptor, model: str, field: str) -> bool { s.codec_for(model, field) is .Some(c) && c == "yrs" }
 
-/// Whether `op` writes only what `CrdtHost` accepts. What a command writes is not known yet.
-pub fn SchemaDescriptor.accepts_op(s: SchemaDescriptor, op: MutationOp) -> bool needs { CrdtHost } {
+priv fn reads(update: [u8]) -> bool { provide { CrdtHost.Yjs } { CrdtHost.accepts(update) } }
+
+priv fn SchemaDescriptor.reads_op(s: SchemaDescriptor, op: MutationOp) -> bool {
     match op.action {
-        .CrdtUpdate(field, bytes) => !s.is_yjs(op.key.model, field) || CrdtHost.accepts(bytes)
-        .CrdtCheckpoint(field, bytes, _) => bytes.is_empty() || !s.is_yjs(op.key.model, field) || CrdtHost.accepts(bytes)
+        .CrdtUpdate(field, bytes) => !s.is_yjs(op.key.model, field) || reads(bytes)
+        .CrdtCheckpoint(field, bytes, _) => bytes.is_empty() || !s.is_yjs(op.key.model, field) || reads(bytes)
         .Batch(ops) => {
-            for x in ops { if !s.accepts_op(x) { return false } }
+            for x in ops { if !s.reads_op(x) { return false } }
             true
         }
         _ => true
     }
 }
 
-/// `accepts_op` for a row from elsewhere.
-pub fn SchemaDescriptor.accepts_row(s: SchemaDescriptor, model: str, row: RowState) -> bool needs { CrdtHost } {
+priv fn SchemaDescriptor.reads_row(s: SchemaDescriptor, model: str, row: RowState) -> bool {
     for f in row.fields {
         if !f.scalar.is_empty() || !s.is_yjs(model, f.name) { continue }
-        if !f.crdt.checkpoint.is_empty() && !CrdtHost.accepts(f.crdt.checkpoint) { return false }
-        for u in f.crdt.updates { if !CrdtHost.accepts(u.bytes) { return false } }
+        if !f.crdt.checkpoint.is_empty() && !reads(f.crdt.checkpoint) { return false }
+        for u in f.crdt.updates { if !reads(u.bytes) { return false } }
     }
     true
 }

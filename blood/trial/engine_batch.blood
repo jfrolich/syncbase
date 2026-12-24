@@ -20,9 +20,9 @@ priv fn staged_batches(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs
     let confirmed = std.BTreeMap.new<syncbase.core.RowKey,syncbase.core.RowState>()
     for _ in 0..r.byte()?.to_u64() {
         let batch = server_batch(r.blob()?)?
-        let result = try syncbase.core.stage_batch(batch,manifest,false,commands,{ _ => true },{ key =>
+        let result = provide { syncbase.core.CrdtHost.None } { try syncbase.core.stage_batch(batch,manifest,false,syncbase.core.SchemaDescriptor.new(),commands,{ key =>
             .Ok(syncbase.core.ResolvedRow { row: confirmed.get_cloned(key) })
-        })
+        }) }
         if move result is .Ok(staged) {
             manifest.head_seq = staged.head
             while staged.changes.rows.pop_first() is .Some(pair) { confirmed.insert(move pair.0,move pair.1) }
