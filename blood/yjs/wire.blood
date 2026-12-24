@@ -274,7 +274,6 @@ priv fn put_id_at(mut to: [u8], at: u64, id: Id) -> u64 {
 }
 
 /// A block in an update. What it names is in the bytes of the update.
-@derive(Copy)
 pub struct Block {
     id: Id
     size: u64
@@ -374,6 +373,7 @@ pub fn read_block(all: [u8], mut pos: u64, trusts: bool, id: Id) -> Block from {
     Block { id, size, kind, keyed, origin, right, parent, root: all[root.from..root.to], key: all[key.from..key.to], data: all[start..r.pos], raw: all[from..r.pos] }
 }
 
+@derive(Copy)
 priv struct Head { origin: Id, right: Id, parent: Id, keyed: bool }
 
 /// What comes before the content of a block. A block without neighbors names its parent.

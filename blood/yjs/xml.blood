@@ -50,11 +50,11 @@ priv fn push_value(mut out: std.bytes.Bytes, kind: u8, data: [u8], size: u64) fa
             121 => { out.push_str("false") }
             120 => { out.push_str("true") }
             119 => { std.json.push_str_bytes(mut out, r.string()?) }
-            kind if kind == 117 || kind == 118 => {
-                objects = objects || kind == 118
-                out.push_byte(if kind == 118 { '{' } else { '[' })
+            tag if tag == 117 || tag == 118 => {
+                objects = objects || tag == 118
+                out.push_byte(if tag == 118 { '{' } else { '[' })
                 stack.push(now)
-                now = Container { remaining: r.num()?, object: kind == 118 }
+                now = Container { remaining: r.num()?, object: tag == 118 }
             }
             116 => {
                 let n = r.num()?

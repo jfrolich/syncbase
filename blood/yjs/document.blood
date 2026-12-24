@@ -52,7 +52,6 @@ priv struct Chunk { units: u64 = 0, marks: u64 = 0, count: u64 = 0, first: u32 =
 // Pack the wire clock and arena slot in one word so binary search touches
 // just the index rather than chasing cache-cold pointers into the arena.
 priv struct Client { id: u64, slots: Vec<u64> = [] }
-@derive(Copy)
 priv struct Saved { slot: u32, item: Item }
 @derive(Eq, Ord)
 priv struct BranchKey { owner: u64, name: str, keyed: bool, key: str }
@@ -806,7 +805,7 @@ priv fn Doc.rollback(mut d: Doc, clients: u64) {
             let v = d.client_slot(item.id.client())
             // Not there if it failed between the two.
             let at = upper(d.clients[v].slots, item.id.clock())
-            if at != 0 && (d.clients[v].slots[at - 1] & 0xffff_ffff) == i { let _ = try d.clients[v].slots.remove_copy(at - 1) }
+            if at != 0 && (d.clients[v].slots[at - 1] & 0xffff_ffff) == i { let _ = d.clients[v].slots.remove_copy(at - 1) catch { NotFound { .. } => 0 } }
         }
         if item.seq == 0 { continue }
         let s = item.seq.to_u64()
@@ -816,7 +815,7 @@ priv fn Doc.rollback(mut d: Doc, clients: u64) {
     }
     while d.clients.len() > clients {
         let n = d.clients.len() - 1
-        let _ = try d.order.remove_copy(d.client_rank(d.clients[n].id))
+        let _ = d.order.remove_copy(d.client_rank(d.clients[n].id)) catch { NotFound { .. } => 0 }
         d.clients.truncate(n)
     }
     // Links are right by now; what else an item had is in the copy.
@@ -925,7 +924,7 @@ priv fn Doc.squash(mut d: Doc) {
                     if n == 0 || n >= d.clients[v].slots.len() { continue }
                     let i = (d.clients[v].slots[n] & 0xffff_ffff).to_u32()
                     if !d.absorb((d.clients[v].slots[n - 1] & 0xffff_ffff).to_u32(), i) { continue }
-                    let _ = try d.clients[v].slots.remove_copy(n)
+                    let _ = d.clients[v].slots.remove_copy(n) catch { NotFound { .. } => 0 }
                     gone.push(i)
                 }
             }
