@@ -388,6 +388,28 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
+  test("a rebootstrap brings a row a waiting write moves into a list, which the replica lacked, with the list", async () => {
+    // Bug (`sync loop, regression seed 631403699`): the row came after the replica was replaced,
+    // so the list went empty in between.
+    const { srv, transport, host, store, quiet, close } = setup(0);
+    const one = rid("one"), two = rid("two");
+    srv.commit([put(one, "solo", 1), put(two, "ops", 2)]);
+    await store.connect();
+    await host.host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "solo" }]);
+    const view = watch(() => store.query(Issue).where("teamId", "solo").page({ suspend: true }).items.map((i) => i.id));
+    await quiet();
+    transport.drop();
+    store.cache!.client.mutate({ op: "patch", model: "Issue", id: two, fields: { teamId: "solo" } });
+    await quiet();
+    srv.commit([{ op: { op: "patch", model: "Issue", id: one, fields: { teamId: "ops" } } as MutationOp }]);
+    srv.trimmedBelow = srv.seq;
+    transport.restore();
+    await quiet();
+    expect(shown(view)).toEqual([[one], [two]]);
+    view.stop();
+    close();
+  });
+
   test("a failed point read leaves the cursor behind and repair completes the entering row", async () => {
     const { srv, host, transport, close } = setup(0);
     srv.commit([put("x", "des", 1)]);

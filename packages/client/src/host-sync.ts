@@ -612,20 +612,9 @@ export class HostSync {
       for (const cid of this._basesAsked) if (!live.has(cid)) this._basesAsked.delete(cid);
     }
     if (!transport || pending.length === 0) return;
-    const engine = host.engine!;
-    const models = this.schema(host)?.models;
-    const rows = new Map<string, RowKey>();
-    const visit = (op: MutationOp): void => {
-      if (op.op === "batch") for (const o of op.ops) visit(o);
-      else if ((model === undefined ? op.op !== "put" : op.model === model) && models?.[op.model]?.loadStrategy === "partial" && !engine.getRawConfirmed?.(op.model, op.id)) {
-        rows.set(rowKey(op), { model: op.model, id: op.id });
-      }
-    };
-    for (const m of pending) {
-      if (m.scopeKey || this._basesAsked.has(m.clientEventId)) continue;
-      if (model !== undefined) this._basesAsked.add(m.clientEventId);
-      visit(m.op);
-    }
+    const asked = model === undefined ? pending : pending.filter((m) => !this._basesAsked.has(m.clientEventId));
+    const rows = this.lackingBases(host, asked, model);
+    if (model !== undefined) for (const m of asked) this._basesAsked.add(m.clientEventId);
     if (rows.size === 0) return;
     const p = this.defaultParams();
     const reqs: PartialLoadRequest[] = [...rows.values()].map((k) => ({ model: k.model, indexName: "id", keyValue: k.id, syncGroups: this.sliceGroups(), schemaVersion: p.schemaVersion }));
@@ -641,6 +630,20 @@ export class HostSync {
       return;
     }
     await this.hydrateResults(host, results, epoch, signal);
+  }
+
+  /** The rows of partial models that `writes` change, those of `model` or else the ones not put whole, and the replica lacks. */
+  private lackingBases(host: OpfsWorkerHost, writes: PendingMutation[], model?: string): Map<string, RowKey> {
+    const models = this.schema(host)?.models;
+    const rows = new Map<string, RowKey>();
+    const visit = (op: MutationOp): void => {
+      if (op.op === "batch") for (const o of op.ops) visit(o);
+      else if ((model === undefined ? op.op !== "put" : op.model === model) && models?.[op.model]?.loadStrategy === "partial" && !host.engine!.getRawConfirmed?.(op.model, op.id)) {
+        rows.set(rowKey(op), { model: op.model, id: op.id });
+      }
+    };
+    for (const m of writes) if (!m.scopeKey) visit(m.op);
+    return rows;
   }
 
   /**
@@ -1427,16 +1430,17 @@ export class HostSync {
 
   /**
    * What a rebootstrap clears and its snapshot does not bring back: the slices held whole and the
-   * rows followed by id, fetched before the clear so that no view shows the replica without them
-   * and a failure changes nothing. They are `missing` from here until they are in. What a query
+   * rows followed by id, also those a waiting write changes and the replica lacked, fetched before
+   * the clear so that no view shows the replica without them and a failure changes nothing. They are `missing` from here until they are in. What a query
    * of any other list showed is asked of the server again.
    */
   private async readKept(host: OpfsWorkerHost, transport: SyncTransport, groups: string[], signal: AbortSignal): Promise<PartialLoadResult[]> {
     const read = new Map<Kept, PartialLoadResult>();
     // Again until nothing is left: a write made meanwhile may follow another row.
     for (;;) {
-      const todo = [...this._kept.values()].filter((k) => !read.has(k) && (k.rows !== "part" ||
-        (k.slice.indexName === "id" && host.engine!.getRawConfirmed?.(k.slice.model, k.slice.keyValue)))).slice(0, REFETCH_BATCH);
+      const bases = this.lackingBases(host, host.liveWrites());
+      const todo = [...this._kept.values()].filter((k) => !read.has(k) && (k.rows !== "part" || (k.slice.indexName === "id" &&
+        (host.engine!.getRawConfirmed?.(k.slice.model, k.slice.keyValue) || bases.has(rowKey({ model: k.slice.model, id: k.slice.keyValue })))))).slice(0, REFETCH_BATCH);
       if (todo.length === 0) break;
       const results = await readPartials(transport, todo.map((k) => ({ ...k.slice, syncGroups: groups, schemaVersion: this.defaultParams().schemaVersion })), signal);
       signal.throwIfAborted();
