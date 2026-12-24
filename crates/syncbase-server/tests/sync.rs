@@ -17,6 +17,7 @@ use syncbase_core::{
 use syncbase_server::auth::{sign_token, verify_token};
 use syncbase_server::value::{self, parse_json, to_json};
 use syncbase_server::{Auth, CommitRequest, Mutation, Options, Server, User, Workspace};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -294,6 +295,17 @@ async fn jwt_auth_guards_http_and_websocket_and_picks_the_workspace() {
         assert_eq!(s(pong.get("type")), "pong");
         assert_eq!(num(pong.get("id")), 9.0);
 
+        // The driver's commands ask for no token, so they are not here.
+        for (method, path) in [
+            ("POST", "/_admin/flush"),
+            ("POST", "/_admin/settle"),
+            ("GET", "/_admin/describe"),
+        ] {
+            let headers = [("authorization", &*bearer), ("x-workspace", "w1")];
+            let (status, _) = request(&mut conn, method, path, &headers, b"").await;
+            assert_eq!(status, 404, "{path}");
+        }
+
         // CORS: any origin, and a preflight.
         let (status, _) = request(&mut conn, "OPTIONS", "/sync/mutate", &[], b"").await;
         assert_eq!(status, 204);
@@ -554,6 +566,52 @@ async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
 // Bootstrap, partial loads, explain
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn a_catch_up_from_the_log_gives_a_row_that_moved_in_whole() {
+    let dir = TempDir::new("moved");
+    let open = |retain| {
+        let opts = Options {
+            delta_retain: retain,
+            ..Options::default()
+        };
+        Workspace::open(&dir.0, schema(), opts).unwrap()
+    };
+    let ws = open(50_000);
+    let patch = |field: &str, groups: serde_json::Value| {
+        let mut op = json!({"op": "patch", "model": "Issue", "id": "i", "fields": {field: 9}});
+        op["syncGroups"] = groups;
+        op
+    };
+    let steps = [
+        ("c1", issue("i", "b")),
+        ("c2", patch("priority", json!(["a"]))),
+        ("c3", patch("priority", json!(["a"]))),
+        ("c4", issue("j", "a")),
+    ];
+    for (cid, op) in steps {
+        let out = ws
+            .commit(commit_req(&["a", "b"], vec![(cid, op)]))
+            .await
+            .unwrap();
+        assert!(out.rejected.is_empty());
+    }
+    ws.close();
+    // From what a restart read into memory, and from the file.
+    for retain in [50_000, 1] {
+        let ws = open(retain);
+        for after in [0, 1] {
+            let d = ws.delta(after, &["a".into()], 0).unwrap();
+            assert_eq!(seqs(&d), [2, 3, 4]);
+            let op = |i: usize| serde_json::to_value(&d.events[i].event.op).unwrap();
+            assert_eq!(op(0)["op"], "put", "{}", op(0));
+            assert!(op(0)["fields"]["title"].is_object(), "{}", op(0));
+            // The caller had the row by then.
+            assert_eq!(op(1)["op"], "patch");
+        }
+        ws.close();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_partial_loads_and_explain() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
@@ -632,6 +690,43 @@ async fn bootstrap_partial_loads_and_explain() {
 // ---------------------------------------------------------------------------
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test]
+async fn a_handshake_needs_a_key_of_16_bytes() {
+    let dir = TempDir::new("key");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let cases = [
+        ("dGhlIHNhbXBsZSBub25jZQ==", 101),
+        ("", 400),
+        ("x", 400),
+        ("dGhlIHNhbXBsZSBub25jZQ", 400),
+        ("dGhlIHNhbXBsZSBub25j", 400),
+        ("dGhlIHNhbXBsZSBub25jZSE=", 400),
+    ];
+    for (key, expected) in cases {
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let headers = [
+            ("connection", "Upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", key),
+        ];
+        let head = "GET /sync/ws?user=u HTTP/1.1\r\nhost: x\r\n".to_string()
+            + &headers.map(|(k, v)| format!("{k}: {v}\r\n")).concat()
+            + "\r\n";
+        conn.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        conn.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer[9..], *expected.to_string().as_bytes(), "{key}");
+    }
+    server.close();
+}
+
+async fn connect(addr: SocketAddr, user: &str, groups: &str) -> Ws {
+    let url =
+        format!("ws://{addr}/sync/ws?user={user}&groups={groups}&clientId={user}&workspace=w");
+    connect_async(url).await.unwrap().0
+}
 
 async fn send_json(ws: &mut Ws, v: serde_json::Value) {
     ws.send(Message::Text(v.to_string().into())).await.unwrap();
@@ -782,6 +877,79 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     server.close();
     })
     .await;
+}
+
+/// One commit takes two rows from a client and brings one of them back. The
+/// client hears of both in one frame, or it could break off between two and
+/// never hear of the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_that_leave_come_with_the_events_of_their_commit() {
+    let dir = TempDir::new("leave");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let mutate = |list: serde_json::Value| json!({ "mutations": list });
+    let team =
+        |cid: &str, id: &str, group: &str| put(cid, "Team", id, json!({"name": cid}), &[group]);
+    let body = mutate(json!([team("c1", "x", "a"), team("c2", "y", "a")]));
+    call(&mut conn, "POST", "/sync/mutate", "u", "a,b", body).await;
+    let mut ws = connect(addr, "u1", "a").await;
+    send_json(
+        &mut ws,
+        json!({"type": "hello", "subscriptions": [], "lastSeq": 2, "ackId": 1}),
+    )
+    .await;
+    assert_eq!(s(next(&mut ws).await.get("type")), "subscribed");
+    let body = mutate(json!([
+        team("c3", "x", "b"),
+        team("c4", "x", "a"),
+        team("c5", "y", "b")
+    ]));
+    call(&mut conn, "POST", "/sync/mutate", "u", "a,b", body).await;
+    let frame = next(&mut ws).await;
+    let batch = frame.get("batch").unwrap();
+    assert_eq!(event_ids(batch), ["x"]);
+    assert_eq!(keys(batch.get("evictedKeys")), ["y"]);
+    assert_eq!(
+        (num(batch.get("prevSeq")), num(batch.get("headSeq"))),
+        (2.0, 5.0)
+    );
+    server.close();
+}
+
+/// Commits after a client's cursor and before its socket joined reach it
+/// through a catch-up, of which the server tells it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_joins_behind_the_head_is_told_to_catch_up() {
+    let dir = TempDir::new("join");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    for id in ["x", "y"] {
+        let body = json!({"mutations": [put(id, "Team", id, json!({"name": id}), &["a"])]});
+        call(&mut conn, "POST", "/sync/mutate", "u", "a", body).await;
+    }
+    let mut ws = connect(addr, "u1", "a").await;
+    send_json(
+        &mut ws,
+        json!({"type": "hello", "subscriptions": [], "lastSeq": 1}),
+    )
+    .await;
+    let frame = next(&mut ws).await;
+    let batch = frame.get("batch").unwrap();
+    assert!(event_ids(batch).is_empty());
+    assert_eq!(
+        (num(batch.get("prevSeq")), num(batch.get("headSeq"))),
+        (2.0, 0.0)
+    );
+    // One that knows the head hears nothing.
+    let mut ws = connect(addr, "u2", "a").await;
+    send_json(
+        &mut ws,
+        json!({"type": "hello", "subscriptions": [], "lastSeq": 2}),
+    )
+    .await;
+    send_json(&mut ws, json!({"type": "ping"})).await;
+    assert_eq!(s(next(&mut ws).await.get("type")), "pong");
+    server.close();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

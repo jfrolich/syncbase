@@ -88,7 +88,8 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
     let post = req.method() is .Post
     let path = std.text.from_utf8_lossy(req.path())
     let binary = wants_binary(req)
-    if (post && (path == "/_admin/flush" || path == "/_admin/settle")) || (get && path == "/_admin/describe") {
+    // These ask for no token.
+    if rt.opts.auth is .Dev && ((post && (path == "/_admin/flush" || path == "/_admin/settle")) || (get && path == "/_admin/describe")) {
         let result = rt.command(path[8..].clone(),req.header("x-workspace"))
         return .Done(reply(200,.Object([("result",.String(result))]),binary))
     }

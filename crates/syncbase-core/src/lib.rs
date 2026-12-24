@@ -89,7 +89,7 @@ pub use storage::{
     ObjectEntry, ObjectRead, ObjectStore, PutCondition, StoreOp, WalStore, WriteFault,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use storage::{FsObjectStore, FsWalStore};
+pub use storage::{create_dir_durable, FsObjectStore, FsWalStore};
 pub use value::{
     decode_rows, encode_row, encode_rows, RowsFrameCursor, CrdtFieldState, FieldEntry, FieldValue, RowBytes, RowKey, RowState, Value,
 };

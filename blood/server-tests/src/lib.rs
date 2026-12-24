@@ -425,6 +425,7 @@ impl Workspace {
                 .iter()
                 .map(|k| serde_json::from_slice(&value::to_json(k)).unwrap())
                 .collect(),
+            read_head: 0,
         })
     }
 
