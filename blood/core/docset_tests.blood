@@ -2,7 +2,7 @@ namespace syncbase.core
 
 test "ids that come in any order and sets of any number join as they do one by one" {
     let seed: u64 = 7
-    for n in [0u64, 1, 31, 32, 33, 100, 5000] { for span in [40u64, 3000, 200000, 0x2_0003_0000] {
+    for n in [0u64, 1, 31, 32, 33, 100, 5000, 30000] { for span in [40u64, 3000, 60000, 0x2_0003_0000] {
         let (all, one): (DocSet64, DocSet64) = (DocSet64 {}, DocSet64 {})
         for id in [5u64, 70, 0x1_0000_0001] { let _ = all.insert(id); let _ = one.insert(id) }
         let (ids, sets): (Vec<u64>, Vec<DocSet64>) = ([], [DocSet64 {} for _ in 0..5u64])
@@ -13,12 +13,13 @@ test "ids that come in any order and sets of any number join as they do one by o
             let _ = sets[i % 4].insert(id)
             let _ = one.insert(id)
         }
-        let joined = all.clone()
+        let (joined, pairs) = (all.clone(), all.clone())
+        for set in sets { pairs.union_with(set) }
         all.insert_all(ids)
         joined.union_all([sets[0], sets[1], sets[2], sets[3], sets[4]])
         let a: Vec<u64> = []
-        let (at, bt, ct) = (all.seek(0), joined.seek(0), one.seek(0))
-        while one.next(mut ct) is .Some(id) { a.push(id); assert all.next(mut at) == .Some(id) && joined.next(mut bt) == .Some(id) }
-        assert all.next(mut at).is_none() && joined.next(mut bt).is_none() && a.len() == one.len() && all.len() == one.len() && joined.len() == one.len()
+        let (at, bt, dt, ct) = (all.seek(0), joined.seek(0), pairs.seek(0), one.seek(0))
+        while one.next(mut ct) is .Some(id) { a.push(id); assert all.next(mut at) == .Some(id) && joined.next(mut bt) == .Some(id) && pairs.next(mut dt) == .Some(id) }
+        assert all.next(mut at).is_none() && joined.next(mut bt).is_none() && pairs.next(mut dt).is_none() && a.len() == one.len() && all.len() == one.len() && joined.len() == one.len() && pairs.len() == one.len()
     } }
 }

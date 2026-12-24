@@ -323,9 +323,20 @@ priv fn DocContainer.intersect_len(a: DocContainer, b: DocContainer) -> u64 {
     n
 }
 
+/// Set the bits of `values` in a bitmap.
+priv fn DocContainer.add_values(mut a: DocContainer, values: Vec<u16>) {
+    for v in values {
+        let (w, bit) = ((v >> 6).to_u64(), (v & 63).to_u64())
+        let word = a.words[w]
+        a.bits += (~word >> bit) & 1
+        a.words[w] = word | (1 << bit)
+    }
+}
+
 /// Add the values of `b`. A bitmap changes in place.
 priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
-    if a.kind is .Array && b.kind is .Array {
+    // What is too much for an array becomes a bitmap below, without a merge first.
+    if a.kind is .Array && b.kind is .Array && (b.values.len() <= 64 || a.values.len() + b.values.len() <= ARRAY_LIMIT) {
         if b.values.len() <= 64 {
             for v in b.values { let _ = a.insert(v) }
             return
@@ -343,18 +354,16 @@ priv fn DocContainer.union_with(mut a: DocContainer, b: DocContainer) {
         out.truncate(n)
         for k in i..a.values.len() { out.push(a.values[k]) }
         for k in j..b.values.len() { out.push(b.values[k]) }
-        a = DocContainer.from_values(out)
+        a = DocContainer { values: out }
         return
     }
-    if a.kind is .Bitmap && b.kind is .Array {
-        for v in b.values {
-            let (w, bit) = ((v >> 6).to_u64(), (v & 63).to_u64())
-            let word = a.words[w]
-            a.bits += (~word >> bit) & 1
-            a.words[w] = word | (1 << bit)
-        }
+    if a.kind is .Array && b.kind is .Bitmap {
+        let few = std.mem.take(mut a.values)
+        a = b.clone()
+        a.add_values(few)
         return
     }
+    if a.kind is .Bitmap && b.kind is .Array { a.add_values(b.values); return }
     let words = if a.kind is .Bitmap { std.mem.take(mut a.words) } else { a.to_words() }
     if b.kind is .Bitmap { for i in 0..BITMAP_WORDS { words[i] |= b.words[i] } }
     for v in b.values { words[(v >> 6).to_u64()] |= 1 << (v & 63).to_u64() }

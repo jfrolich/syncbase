@@ -193,11 +193,16 @@ pub fn Block.id(b: Block, pos: u64) -> str fails { Error } {
 }
 
 pub fn Block.compare(b: Block, pos: u64, key: RowKey) -> Ordering fails { Error } {
-    let rec = b.rows[pos]
-    let order = b.models[rec.model].cmp(key.model)
+    let order = b.models[b.rows[pos].model].cmp(key.model)
     if order != .Equal { return order }
-    if rec.shared == 0 { return rec.suffix.cmp(key.id) }
-    b.id(pos)?.cmp(key.id)
+    b.compare_id(pos, key.id)?
+}
+
+@inline
+priv fn Block.compare_id(b: Block, pos: u64, id: str) -> Ordering fails { Error } {
+    let rec = b.rows[pos]
+    if rec.shared == 0 { return rec.suffix.cmp(id) }
+    b.id(pos)?.cmp(id)
 }
 
 pub fn Block.key(b: Block, pos: u64) -> RowKey fails { Error } {
@@ -206,11 +211,17 @@ pub fn Block.key(b: Block, pos: u64) -> RowKey fails { Error } {
 
 /// First row at or above `key`.
 pub fn Block.lower(b: Block, key: RowKey) -> u64 fails { Error } {
+    // The names of the models ascend, so the rows need not be asked for theirs.
+    let m: u64 = 0
+    while m < b.models.len() && b.models[m] < key.model { m += 1 }
+    let here = m < b.models.len() && b.models[m] == key.model
     let lo: u64 = 0
     let hi = b.rows.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        if b.compare(mid, key)? == .Less { lo = mid + 1 } else { hi = mid }
+        let model = b.rows[mid].model
+        let below = if model == m && here { b.compare_id(mid, key.id)? == .Less } else { model < m }
+        if below { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
