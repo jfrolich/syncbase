@@ -36,9 +36,7 @@ fn lies_between(lo: Option<RowKey>, hi: Option<RowKey>, key: RowKey) -> bool {
 
 /// Join another version of the same row.
 pub fn StoredRow.merge_from(mut a: StoredRow, b: Packed, doc: Option<u64>) fails { Error } {
-    let row = a.row.decode()?
-    row.merge_from(b.decode()?)?
-    a.row = Packed.encode(row)
+    a.row = a.row.joined(b)?
     if doc is .Some(d) { a.doc = .Some(std.num.max(d, a.doc ?? 0)) }
 }
 

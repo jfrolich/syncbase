@@ -113,6 +113,106 @@ priv fn Packed.fields_reader(p: Packed) -> (Input, u64) fails { Error } {
     (r, n)
 }
 
+// What stands before the fields of a row, with the places of the partition's text and the groups. `r` is at the first field.
+priv struct PackedHead {
+    r: Input, updated: u64, flags: u8, deleted_at: u64, partition: (u64, u64), recreated: u64
+    groups_seq: u64, groups: (u64, u64), fields: u64
+}
+priv fn Packed.head(p: Packed) -> PackedHead fails { Error } {
+    let r = Input { data: p.bytes }
+    let updated = r.long()?
+    let flags = r.byte()?
+    let deleted_at = if (flags & 1) != 0 { r.long()? } else { 0 }
+    let partition: (u64, u64) = (0, 0)
+    if (flags & 4) != 0 {
+        partition.0 = r.pos + 4
+        let _ = r.blob()?
+        partition.1 = r.pos
+    }
+    let recreated = r.long()?
+    let groups_seq = r.long()?
+    let from = r.pos
+    let n = r.count(4)?
+    for _ in 0..n { let _ = r.blob()? }
+    let groups = (from, r.pos)
+    let fields = r.count(14)?
+    PackedHead { r, updated, flags, deleted_at, partition, recreated, groups_seq, groups, fields }
+}
+
+// Where a scalar field starts, its name ends, its value starts and it ends. The name starts 4 after the field.
+@derive(Copy)
+priv struct FieldSpan { from: u64, name_end: u64, seq: u64, value: u64, end: u64 }
+priv fn Input.field_span(mut r: Input) -> FieldSpan fails { Error } {
+    let from = r.pos
+    let _ = r.blob()?
+    let name_end = r.pos
+    let seq = r.long()?
+    let _ = r.byte()?
+    let value = r.pos
+    r.pass_scalar()?
+    FieldSpan { from, name_end, seq, value, end: r.pos }
+}
+
+/// `RowState.merge_from` for packed rows. Rows of scalars are joined without decoding them.
+pub fn Packed.joined(a: Packed, b: Packed) -> Packed fails { Error } {
+    let x = a.head()?
+    let y = b.head()?
+    let same_groups = a.bytes[x.groups.0..x.groups.1] == b.bytes[y.groups.0..y.groups.1]
+    if a.crdts || b.crdts || (x.groups_seq == y.groups_seq && !same_groups) {
+        let row = a.decode()?
+        row.merge_from(b.decode()?)?
+        return Packed.encode(row)
+    }
+    let w = std.bytes.Bytes.new()
+    w.reserve(std.num.max(a.bytes.len(), b.bytes.len()))
+    let recreated = std.num.max(x.recreated, y.recreated)
+    let deleted_at = std.num.max(x.deleted_at, y.deleted_at)
+    let deleted = ((x.flags | y.flags) & 1) != 0 && deleted_at >= recreated
+    let incomplete = (x.flags & y.flags & 2) != 0
+    let higher = (y.flags & 4) != 0 && ((x.flags & 4) == 0 ||
+        std.bytes.cmp(b.bytes[y.partition.0..y.partition.1], a.bytes[x.partition.0..x.partition.1]) == .Greater)
+    let theirs = y.recreated > x.recreated || (y.recreated == x.recreated && higher)
+    let partitioned = (if theirs { y.flags } else { x.flags }) & 4
+    w.push_u64_le(std.num.max(x.updated, y.updated))
+    w.push_byte((if deleted { 1 } else { 0 }) | (if incomplete { 2 } else { 0 }) | partitioned)
+    if deleted { w.push_u64_le(deleted_at) }
+    if partitioned != 0 {
+        if theirs { write_blob(mut w, b.bytes[y.partition.0..y.partition.1]) }
+        else { write_blob(mut w, a.bytes[x.partition.0..x.partition.1]) }
+    }
+    w.push_u64_le(recreated)
+    w.push_u64_le(std.num.max(x.groups_seq, y.groups_seq))
+    if y.groups_seq > x.groups_seq { w.push_bytes(b.bytes[y.groups.0..y.groups.1]) }
+    else { w.push_bytes(a.bytes[x.groups.0..x.groups.1]) }
+    let count_at = w.len()
+    w.push_u32_le(0)
+    let count: u64 = 0
+    let left = x.fields
+    let right = y.fields
+    let f: Option<FieldSpan> = .None
+    let g: Option<FieldSpan> = .None
+    while true {
+        if f.is_none() && left > 0 { f = .Some(x.r.field_span()?); left -= 1 }
+        if g.is_none() && right > 0 { g = .Some(y.r.field_span()?); right -= 1 }
+        let order: Ordering = .Equal
+        if f is .Some(p) {
+            if g is .Some(q) { order = std.bytes.cmp(a.bytes[p.from + 4..p.name_end], b.bytes[q.from + 4..q.name_end]) }
+            else { order = .Less }
+        } else if g.is_some() { order = .Greater } else { break }
+        let ours = order == .Less
+        if order == .Equal && f is .Some(p) && g is .Some(q) {
+            ours = p.seq > q.seq || (p.seq == q.seq && std.bytes.cmp(a.bytes[p.value..p.end], b.bytes[q.value..q.end]) != .Less)
+        }
+        if ours { if f is .Some(p) { w.push_bytes(a.bytes[p.from..p.end]) } }
+        else if g is .Some(q) { w.push_bytes(b.bytes[q.from..q.end]) }
+        if order != .Greater { f = .None }
+        if order != .Less { g = .None }
+        count += 1
+    }
+    w.put_u32_le(count_at, count.to_u32())
+    Packed { bytes: w.into_vec(), visible: !incomplete && !deleted, crdts: false }
+}
+
 /// The value of a scalar field. Fields ascend by name.
 pub fn Packed.read_field(p: Packed, name: str) -> Option<Value> fails { Error } {
     let (r, n) = p.fields_reader()?

@@ -17,8 +17,11 @@ priv fn values(op: u32, data: [u8], mut w: std.bytes.Bytes) fails { syncbase.cor
         1 => syncbase.core.Value.from_json(data)?.encode(mut w)
         2 => {
             let a = r.row()?
-            a.merge_from(r.row()?)?
-            a.encode(mut w)
+            let b = r.row()?
+            let joined = syncbase.core.Packed.encode(a).joined(syncbase.core.Packed.encode(b))?
+            a.merge_from(b)?
+            w.push_bytes(joined.bytes)
+            assert joined.bytes == syncbase.core.encode_row(a) && joined.visible == a.visible()
             w.push_byte(if a.is_tombstone() { 1 } else { 0 })
             w.push_byte(if a.is_deleted() { 1 } else { 0 })
             w.push_u64_le(a.max_field_seq())

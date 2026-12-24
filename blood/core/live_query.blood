@@ -1,6 +1,6 @@
 namespace syncbase.core
 
-pub fn run_subscription(e: SyncbaseEngine, req: SubscribeRequest, mut c: ReadCaches) -> (SubResult,Vec<(RowKey,RowState)>)
+pub fn run_subscription(e: SyncbaseEngine, req: SubscribeRequest, mut c: ReadCaches) -> (SubResult,Vec<(RowKey,Packed)>)
     needs { ObjectStore, BlockHost } {
     let out = SubResult { sub_id: req.sub_id }
     let which = req.view()
@@ -8,13 +8,17 @@ pub fn run_subscription(e: SyncbaseEngine, req: SubscribeRequest, mut c: ReadCac
         if which is .Overlay(name) { out.error = .Some("overlay not found: $name") }
         return (move out,[])
     }
-    let rows: Vec<(RowKey,RowState)> = []
+    let rows: Vec<(RowKey,Packed)> = []
     if req.mode == .Get {
         for id in req.ids {
             let k = RowKey { model: req.spec.model.clone(), id: id.clone() }
-            let .Ok(row) = raw_lookup(v,mut c,k) else { return (SubResult { sub_id: req.sub_id, error: .Some("row read failed") },[]) }
-            if move row is .Some(r) && r.visible() {
-                if req.sync_filter is .Some(f) && !f.allows_sync_groups(r.groups) { continue }
+            let found: Option<Option<Packed>> = try v.get_raw(k,mut c)
+            let .Some(row) = move found else { return (SubResult { sub_id: req.sub_id, error: .Some("row read failed") },[]) }
+            if move row is .Some(r) && r.visible {
+                if req.sync_filter is .Some(f) {
+                    let .Ok(allowed) = try r.allows_sync_groups(f.sync_groups) else { return (SubResult { sub_id: req.sub_id, error: .Some("row read failed") },[]) }
+                    if !allowed { continue }
+                }
                 out.ids.push(id.clone())
                 rows.push((move k,move r))
             }
@@ -39,8 +43,7 @@ pub fn run_subscription(e: SyncbaseEngine, req: SubscribeRequest, mut c: ReadCac
         for hit in move result.hits {
             scores.push(hit.score)
             if move hit.row is .Some(packed) {
-                let .Ok(row) = try packed.decode() else { return (SubResult { sub_id: req.sub_id, error: .Some("row read failed") },[]) }
-                rows.push((RowKey { model: spec.model.clone(), id: hit.id.clone() },move row))
+                rows.push((RowKey { model: spec.model.clone(), id: hit.id.clone() },move packed))
             }
             out.ids.push(move hit.id)
         }
