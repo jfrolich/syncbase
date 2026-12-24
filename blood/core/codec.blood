@@ -75,8 +75,11 @@ pub fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
     w.push_bytes(b)
 }
 
-@derive(Eq, Ord)
+@derive(Eq)
 pub struct RowKey { model: str, id: str }
+
+// Not derived: that goes through several calls for each text.
+impl Ord for RowKey { fn cmp(a: RowKey, b: RowKey) -> Ordering { KeyRef.of(a).compare(KeyRef.of(b)) } fn unordered(_k: RowKey) -> bool { false } }
 
 pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
     let start = r.pos
@@ -87,6 +90,7 @@ pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
 }
 
 /// Where the text at `at` ends, without checking that it is one.
+@inline(always)
 fn Input.text_end(r: Input, at: u64) -> u64 fails { Error } {
     if at > r.data.len() || r.data.len() - at < 4 { fail .Eof }
     let n = std.bytes.load_u32_le(r.data, at).to_u64()

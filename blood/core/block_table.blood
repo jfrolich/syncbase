@@ -14,7 +14,7 @@ pub fn KeyRef.compare(a: KeyRef, b: KeyRef) -> Ordering {
 }
 
 /// `std.bytes.cmp` without a call for the short texts that keys are made of.
-@inline
+@inline(always)
 priv fn text_order(a: [u8], b: [u8]) -> Ordering {
     let n = std.num.min(a.len(), b.len())
     let i: u64 = 0
@@ -23,9 +23,15 @@ priv fn text_order(a: [u8], b: [u8]) -> Ordering {
         if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
         i += 8
     }
-    while i < n {
-        if a[i] != b[i] { return a[i].cmp(b[i]) }
-        i += 1
+    if n >= 8 {
+        // The last eight, of which the first are known to be equal.
+        let (x, y) = (std.bytes.load_u64_le(a, n - 8), std.bytes.load_u64_le(b, n - 8))
+        if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
+    } else {
+        while i < n {
+            if a[i] != b[i] { return a[i].cmp(b[i]) }
+            i += 1
+        }
     }
     a.len().cmp(b.len())
 }
@@ -103,13 +109,25 @@ pub fn BlockTable.below(t: BlockTable, key: KeyRef, inclusive: bool) -> u64 {
     lo
 }
 
+test "keys within a buffer are ordered as others are" {
+    let ids = ["", "a", "abcdefg", "abcdefgh", "abcdefgi", "abcdefghi", "abcdefghij", "abcdefghik", "abcdefghijklmnop", "abcdefghijklmnoq", "abcdefghijklmnopq", "é", "éabcdefgh", "zzzzzzzzz"]
+    for x in ids {
+        assert is_ascii(x) == std.bytes.is_ascii(x)
+        for y in ids {
+            assert text_order(x, y) == x.cmp(y)
+            let (a, b) = (RowKey { model: x.clone(), id: y.clone() }, RowKey { model: y.clone(), id: x.clone() })
+            assert KeyRef.of(a).compare(KeyRef.of(b)) == a.cmp(b)
+        }
+    }
+}
+
 /// Whether all bytes are ASCII.
-@inline
+@inline(always)
 priv fn is_ascii(d: [u8]) -> bool {
     let high: u64 = 0
     let i: u64 = 0
     while i + 8 <= d.len() { high |= std.bytes.load_u64_le(d, i); i += 8 }
-    while i < d.len() { high |= d[i].to_u64(); i += 1 }
+    if i > 0 { high |= std.bytes.load_u64_le(d, d.len() - 8) } else { while i < d.len() { high |= d[i].to_u64(); i += 1 } }
     high & 0x8080_8080_8080_8080 == 0
 }
 

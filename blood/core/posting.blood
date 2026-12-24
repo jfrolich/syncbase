@@ -1,8 +1,10 @@
 namespace syncbase.core
 
 /// Names one posting list: an index of a model, and a value in it.
-@derive(Eq, Ord)
+@derive(Eq)
 pub struct PostingKey { model: str, index: str, key: str }
+
+impl Ord for PostingKey { fn cmp(a: PostingKey, b: PostingKey) -> Ordering { PosRef.of(a).compare_key(PosRef.of(b)) } fn unordered(_k: PostingKey) -> bool { false } }
 
 pub fn Input.posting_key(mut r: Input) -> PostingKey fails { Error } {
     let start = r.pos

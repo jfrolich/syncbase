@@ -15,7 +15,10 @@ pub fn refuse(p: std.json.Pull, expected: str) -> std.json.Bad {
 pub fn json_field(mut p: std.json.Pull, names: [str], mut seen: u64) -> Option<u64> fails { std.json.Bad } {
     loop {
         let .Some(key) = p.next_field_key()? else { return .None }
-        for i in 0..names.len() {
+        // Writers keep the fields in order, so the next one is most likely after the last.
+        let start = 64 - seen.leading_zeros()
+        for k in 0..names.len() {
+            let i = if start + k < names.len() { start + k } else { start + k - names.len() }
             if !std.json.key_eq(key, names[i]) { continue }
             if seen & (1 << i) != 0 { fail refuse(p, "a field once") }
             seen |= 1 << i
