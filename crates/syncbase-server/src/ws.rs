@@ -19,13 +19,15 @@
 //!
 //! Server to client: `delta { batch }` for every commit group with events
 //! the connection sees (its sync groups, and its subscription hashes when it
-//! has any), `evict { keys, seq, headSeq }` for rows that left its groups,
+//! has any) with the rows that left its groups as `evictedKeys`, or
+//! `evict { keys, seq, headSeq }` when it sees no event of the group,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
 //! closes), `upgrade_required` (then close 4426). A connection that falls
-//! behind the live stream gets an empty batch whose `prevSeq` is the head:
-//! the client catches up through `/sync/delta`.
+//! behind the live stream gets
+//! an empty batch whose `prevSeq` is the head: the client catches up through
+//! `/sync/delta`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -310,7 +312,7 @@ async fn run(
                 }
             }
             p = live.recv() => match p {
-                Ok(p) => c.publish(&p),
+                Ok(p) => c.publish(&p).into_iter().collect(),
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     c.lagged = true;
                     Vec::new()
@@ -538,73 +540,78 @@ async fn on_message(
 }
 
 impl Conn {
-    /// The frames a commit group makes for this connection (`broadcastDelta`).
-    fn publish(&mut self, p: &Published) -> Vec<Message> {
+    /// Tell the client that commits up to `head` did not reach it.
+    fn gap(&mut self, head: u64) -> Message {
+        self.last_sent = self.last_sent.max(head);
+        batch_frame(
+            self.binary,
+            &Batch {
+                prev_seq: Some(head),
+                ..Batch::new(&[], 0)
+            },
+        )
+    }
+
+    /// The frame a commit group makes for this connection (`broadcastDelta`).
+    fn publish(&mut self, p: &Published) -> Option<Message> {
         if std::mem::take(&mut self.lagged) {
             // Some groups never reached this connection: send it to `/sync/delta`.
-            self.last_sent = self.last_sent.max(p.head_seq);
-            return vec![batch_frame(
-                self.binary,
-                &Batch {
-                    prev_seq: Some(p.head_seq),
-                    ..Batch::new(&[], 0)
-                },
-            )];
+            return Some(self.gap(p.head_seq));
         }
         let groups = &self.user.sync_groups;
-        let matching: Vec<_> = p
-            .records
-            .iter()
-            .filter(|r| {
-                sees(groups, r.visible_groups())
-                    && (self.subscriptions.is_empty()
-                        || r.sub_hashes.is_empty()
-                        || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h)))
-            })
-            .cloned()
-            .collect();
-        let mut out = Vec::new();
-        if !matching.is_empty() {
+        let mut events = Vec::new();
+        // Rows that moved out of this connection's groups, unless a later event
+        // here brings them back: the client takes the events first, and would
+        // then drop them.
+        let mut gone: BTreeMap<RowKey, u64> = BTreeMap::new();
+        for r in &p.records {
+            if !sees(groups, r.visible_groups()) {
+                if r.groups.removed.iter().any(|g| has(groups, g)) {
+                    gone.insert(r.event.op.row_key(), r.event.seq);
+                }
+            } else if self.subscriptions.is_empty()
+                || r.sub_hashes.is_empty()
+                || r.sub_hashes.iter().any(|h| self.subscriptions.contains(h))
+            {
+                if !gone.is_empty() {
+                    gone.remove(&r.event.op.row_key());
+                }
+                events.push(r.clone());
+            }
+        }
+        if !events.is_empty() {
             let prev = self.last_sent;
             self.last_sent = prev.max(p.head_seq);
-            out.push(batch_frame(
+            // In one frame: after the events alone the client would not ask for
+            // this group again.
+            let evicted: Vec<RowKey> = gone.into_keys().collect();
+            return Some(batch_frame(
                 self.binary,
                 &Batch {
                     prev_seq: Some(prev),
-                    ..Batch::new(&matching, p.head_seq)
+                    evicted: &evicted,
+                    ..Batch::new(&events, p.head_seq)
                 },
             ));
         }
-        // Rows that moved out of this connection's groups.
-        let mut evicted: Vec<RowKey> = Vec::new();
-        let mut seq = 0;
-        for r in &p.records {
-            let had = r.groups.removed.iter().any(|g| has(groups, g));
-            if had && !sees(groups, &r.groups.after) {
-                evicted.push(r.event.op.row_key());
-                seq = seq.max(r.event.seq);
-            }
-        }
-        if !evicted.is_empty() {
-            let keys = evicted
-                .into_iter()
-                .map(|k| {
-                    WireValue::Object(vec![
-                        ("model".into(), WireValue::String(k.model)),
-                        ("id".into(), WireValue::String(k.id)),
-                    ])
-                })
-                .collect();
-            out.push(message(
-                self.binary,
-                "evict",
-                vec![
-                    ("keys".into(), WireValue::Array(keys)),
-                    ("seq".into(), WireValue::number(seq as f64)),
-                    ("headSeq".into(), WireValue::number(p.head_seq as f64)),
-                ],
-            ));
-        }
-        out
+        let seq = *gone.values().max()?;
+        let keys = gone
+            .into_keys()
+            .map(|k| {
+                WireValue::Object(vec![
+                    ("model".into(), WireValue::String(k.model)),
+                    ("id".into(), WireValue::String(k.id)),
+                ])
+            })
+            .collect();
+        Some(message(
+            self.binary,
+            "evict",
+            vec![
+                ("keys".into(), WireValue::Array(keys)),
+                ("seq".into(), WireValue::number(seq as f64)),
+                ("headSeq".into(), WireValue::number(p.head_seq as f64)),
+            ],
+        ))
     }
 }

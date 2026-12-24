@@ -679,6 +679,12 @@ async fn bootstrap_partial_loads_and_explain() {
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+async fn connect(addr: SocketAddr, user: &str, groups: &str) -> Ws {
+    let url =
+        format!("ws://{addr}/sync/ws?user={user}&groups={groups}&clientId={user}&workspace=w");
+    connect_async(url).await.unwrap().0
+}
+
 async fn send_json(ws: &mut Ws, v: serde_json::Value) {
     ws.send(Message::Text(v.to_string().into())).await.unwrap();
 }
@@ -828,6 +834,43 @@ async fn websocket_clients_see_each_others_writes_live_and_nothing_else() {
     server.close();
     })
     .await;
+}
+
+/// One commit takes two rows from a client and brings one of them back. The
+/// client hears of both in one frame, or it could break off between two and
+/// never hear of the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_that_leave_come_with_the_events_of_their_commit() {
+    let dir = TempDir::new("leave");
+    let (server, addr) = serve(&dir.0, Options::default()).await;
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    let mutate = |list: serde_json::Value| json!({ "mutations": list });
+    let team =
+        |cid: &str, id: &str, group: &str| put(cid, "Team", id, json!({"name": cid}), &[group]);
+    let body = mutate(json!([team("c1", "x", "a"), team("c2", "y", "a")]));
+    call(&mut conn, "POST", "/sync/mutate", "u", "a,b", body).await;
+    let mut ws = connect(addr, "u1", "a").await;
+    send_json(
+        &mut ws,
+        json!({"type": "hello", "subscriptions": [], "lastSeq": 2, "ackId": 1}),
+    )
+    .await;
+    assert_eq!(s(next(&mut ws).await.get("type")), "subscribed");
+    let body = mutate(json!([
+        team("c3", "x", "b"),
+        team("c4", "x", "a"),
+        team("c5", "y", "b")
+    ]));
+    call(&mut conn, "POST", "/sync/mutate", "u", "a,b", body).await;
+    let frame = next(&mut ws).await;
+    let batch = frame.get("batch").unwrap();
+    assert_eq!(event_ids(batch), ["x"]);
+    assert_eq!(keys(batch.get("evictedKeys")), ["y"]);
+    assert_eq!(
+        (num(batch.get("prevSeq")), num(batch.get("headSeq"))),
+        (2.0, 5.0)
+    );
+    server.close();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
