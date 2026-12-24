@@ -7,6 +7,10 @@
 //! start of a server to the first answer of a workspace with 100,000 rows), `reopen` (the same
 //! when the last 4,000 changes to them are only in the log) and `recover` (the same with 20,000
 //! rows that are only in the log).
+//!
+//! With `RATE`, both servers get that many requests per second in all, and one that is late is
+//! timed from when it was due. Without it the faster server gets more to do, so the times are of
+//! unequal loads.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -80,6 +84,7 @@ fn seen(mut waits: Vec<u64>, start: Instant) -> Seen {
 
 async fn measure(port: u16, mode: &str, conns: u64, time: Duration, round: u64) -> Seen {
     let (mode, start) = (mode.to_string(), Instant::now());
+    let gap = std::env::var("RATE").ok().map(|r| Duration::from_secs_f64(conns as f64 / r.parse::<f64>().unwrap()));
     let tasks: Vec<_> = (0..conns)
         .map(|c| {
             let mode = mode.clone();
@@ -89,7 +94,16 @@ async fn measure(port: u16, mode: &str, conns: u64, time: Duration, round: u64) 
                 let (mut buf, mut waits, mut i) = (Vec::new(), Vec::new(), 0);
                 while start.elapsed() < time {
                     let (path, body) = request(&mode, c + round * 10_000, i);
-                    let t = Instant::now();
+                    let mut t = Instant::now();
+                    if let Some(gap) = gap {
+                        let due = start + gap.mul_f64(i as f64 + c as f64 / conns as f64);
+                        if t < due {
+                            tokio::time::sleep_until(due.into()).await;
+                            t = Instant::now();
+                        } else {
+                            t = due;
+                        }
+                    }
                     call(&mut s, &mut buf, &path, &body).await;
                     waits.push(t.elapsed().as_micros() as u64);
                     i += 1;
