@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use syncbase_core::{
     CommittedEvent, Error, JobRequest, Manifest, MemoryObjectStore, MemoryWalStore, MutationOp,
-    ObjectStore, Result, RowKey, SchemaDescriptor, SyncbaseEngine, Value, WalStore,
+    ObjectStore, Result, RowKey, SchemaDescriptor, ServerBatch, SyncbaseEngine, Value, WalStore,
 };
 
 /// A WAL whose next append or manifest save fails, before or after the write.
@@ -17,6 +17,7 @@ struct Wal {
     inner: MemoryWalStore,
     save_lands_then_fails: AtomicBool,
     save_fails: AtomicBool,
+    append_fails: AtomicBool,
     append_lands_then_fails: AtomicBool,
 }
 
@@ -29,6 +30,9 @@ struct SharedWal(Arc<Wal>);
 
 impl WalStore for SharedWal {
     fn append(&self, events: &[CommittedEvent]) -> Result<()> {
+        if self.0.append_fails.swap(false, Ordering::SeqCst) {
+            return Err(failure());
+        }
         self.0.inner.append(events)?;
         if self.0.append_lands_then_fails.swap(false, Ordering::SeqCst) {
             return Err(failure());
@@ -173,4 +177,58 @@ fn an_import_can_take_the_id_of_a_segment_that_waits_for_deletion() {
     for (id, t) in [("a", "one"), ("b", "two"), ("c", "three")] {
         assert_eq!(title(&e, id), Some(Value::String(t.into())), "{id}");
     }
+}
+
+/// The next commit took the sequence number of an event the log had kept, and
+/// a reopen replayed both.
+#[test]
+fn a_write_that_failed_but_is_in_the_log_blocks_writes_until_the_store_is_opened_again() {
+    for append_fails in [false, true] {
+        let disk = Disk::default();
+        let mut e = disk.open();
+        e.commit_authoritative(None, put("a", "one")).unwrap();
+        let fault = if append_fails { &disk.wal.0.append_lands_then_fails } else { &disk.wal.0.save_fails };
+        fault.store(true, Ordering::SeqCst);
+        e.commit_authoritative(None, put("b", "two")).expect_err("the store failed");
+        assert_eq!((e.head_seq(), title(&e, "b")), (1, None));
+        let err = e.commit_authoritative(None, put("c", "three")).expect_err("its number is taken");
+        assert!(matches!(err, Error::Storage(_)), "{err}");
+        let batch = ServerBatch {
+            events: vec![CommittedEvent::new(2, None, put("c", "three"))],
+            rejected: Vec::new(),
+            head_seq: 2,
+        };
+        e.apply_server_batch(&batch).expect_err("its number is taken");
+        // Local writes, reads and jobs go on.
+        e.apply_local("l1", put("d", "four")).unwrap();
+        e.flush_l0().unwrap();
+
+        let mut e = disk.open();
+        assert_eq!((e.head_seq(), title(&e, "b")), (2, Some(Value::String("two".into()))));
+        assert_eq!(e.commit_authoritative(None, put("c", "three")).unwrap().seq, 3);
+        let seqs: Vec<u64> = disk.wal.read_from(0).unwrap().iter().map(|ev| ev.seq).collect();
+        assert_eq!(seqs, [2, 3]);
+    }
+}
+
+/// Nothing of the write is in the log: it can simply be tried again.
+#[test]
+fn a_write_the_log_did_not_take_can_be_retried() {
+    let disk = Disk::default();
+    let mut e = disk.open();
+    disk.wal.0.append_fails.store(true, Ordering::SeqCst);
+    e.commit_authoritative(None, put("a", "one")).expect_err("the store failed");
+    assert_eq!(e.commit_authoritative(None, put("a", "one")).unwrap().seq, 1);
+}
+
+/// A reset trims the log, so writes go on without a reopen.
+#[test]
+fn a_reset_accepts_writes_again() {
+    let disk = Disk::default();
+    let mut e = disk.open();
+    disk.wal.0.save_fails.store(true, Ordering::SeqCst);
+    e.commit_authoritative(None, put("a", "one")).expect_err("the store failed");
+    e.reset_confirmed_state().unwrap();
+    assert_eq!(e.commit_authoritative(None, put("b", "two")).unwrap().seq, 1);
+    assert_eq!(title(&disk.open(), "a"), None);
 }

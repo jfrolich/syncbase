@@ -117,6 +117,9 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     replay_logged: usize,
     /// Keep no WAL and no replay log ([`Self::set_unlogged`]).
     unlogged: bool,
+    /// The WAL holds an event past the head, of a write that failed after
+    /// (or in) its append: see [`Self::check_log`].
+    log_ahead: bool,
     /// The memtable a flush job is writing (RFC 0004 section 10.3): reads
     /// see it below `memtable`, writes go to `memtable`.
     frozen: Option<jobs::Frozen>,
@@ -211,6 +214,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             read_caches: ReadCaches::new(block_cache),
             replay_logged: 0,
             unlogged: false,
+            log_ahead: false,
             frozen: None,
             job: None,
             followup: None,
@@ -617,7 +621,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// 3. Drop confirmed (incl. coalesced) and rejected pending mutations.
     /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
+    ///
+    /// Fails with [`Error::Storage`] until the store is opened again when an
+    /// earlier write failed but its events are in the log
+    /// ([`Self::commit_authoritative`] too): a reopen replays them, and
+    /// another event with their sequence number would be replayed as well.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
+        self.check_log()?;
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -652,17 +662,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         }
 
         if !new_events.is_empty() && !self.unlogged {
-            self.wal.append(&new_events)?;
-            self.replay_logged += new_events.len();
+            self.append_to_log(&new_events)?;
         }
-        // The next manifest differs in its head only: saved in place (no
-        // copy of the manifest per commit), and put back if the save fails.
-        let prev_head = self.manifest.head_seq;
-        self.manifest.head_seq = head.max(batch.head_seq);
-        if let Err(e) = self.wal.save_manifest(&self.manifest) {
-            self.manifest.head_seq = prev_head;
-            return Err(e);
-        }
+        self.save_head(head.max(batch.head_seq))?;
         touched.extend(self.commit_staged(staged));
         self.flushed_bases.commit(&self.schema, bases);
 
@@ -861,6 +863,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         client_event_id: Option<String>,
         op: MutationOp,
     ) -> Result<CommittedEvent> {
+        self.check_log()?;
         let seq = self.manifest.head_seq + 1;
         let ev = CommittedEvent::new(seq, client_event_id, op);
         let mut staged = StagedRows::new();
@@ -876,17 +879,58 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &ev,
             self.manifest.replica,
         )?;
-        let mut next_manifest = self.manifest.clone();
-        next_manifest.head_seq = seq;
         if !self.unlogged {
-            self.wal.append(std::slice::from_ref(&ev))?;
-            self.replay_logged += 1;
+            self.append_to_log(std::slice::from_ref(&ev))?;
         }
-        self.wal.save_manifest(&next_manifest)?;
+        self.save_head(seq)?;
         self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
-        self.manifest = next_manifest;
         Ok(ev)
+    }
+
+    /// Append events past the head to the WAL.
+    fn append_to_log(&mut self, events: &[CommittedEvent]) -> Result<()> {
+        if let Err(e) = self.wal.append(events) {
+            self.note_log_ahead();
+            return Err(e);
+        }
+        self.replay_logged += events.len();
+        Ok(())
+    }
+
+    /// Save the manifest with another head: it differs in its head only, so
+    /// it is saved in place (no copy of the manifest per commit), and put
+    /// back if the save fails.
+    fn save_head(&mut self, head: u64) -> Result<()> {
+        let prev = std::mem::replace(&mut self.manifest.head_seq, head);
+        if let Err(e) = self.wal.save_manifest(&self.manifest) {
+            self.manifest.head_seq = prev;
+            self.note_log_ahead();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After a write failed: whether the WAL kept an event of it, or cannot
+    /// tell.
+    fn note_log_ahead(&mut self) {
+        if !self.unlogged {
+            let head = self.manifest.head_seq;
+            self.log_ahead = self.wal.read_from(head).map_or(true, |events| !events.is_empty());
+        }
+    }
+
+    /// Refuse a write that takes sequence numbers while the WAL holds events
+    /// the engine does not. Taking them out again could fail like the write
+    /// did (and a store of immutable objects cannot), and applying them here
+    /// would move the head under a caller that already numbered its events.
+    fn check_log(&self) -> Result<()> {
+        if self.log_ahead {
+            return Err(Error::Storage(
+                "an earlier write failed, but the log kept it: open the store again".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Flush the confirmed memtable to an immutable L0 segment in `ObjectStore`,
@@ -1618,6 +1662,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.frozen = None;
         self.flushed_bases.clear();
         self.replay_logged = 0;
+        self.log_ahead = false;
         self.deleted = DeleteSets::new();
         self.footer_cache.clear();
         self.block_cache.clear();
