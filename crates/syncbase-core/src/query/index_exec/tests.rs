@@ -3621,3 +3621,47 @@ fn a_host_tail_counts_a_key_given_twice_once() {
         assert!(twice.masked.is_empty() && twice.masked_stats.is_empty());
     }
 }
+
+/// Point scans of an `indexed` field: `scan`, the count and the frame agree
+/// on keys no filter can name, and on the order.
+#[test]
+fn scans_of_a_field_agree_on_odd_keys_and_on_the_order() {
+    let mut engine = SyncbaseEngine::open(schema_variant(false), MemoryObjectStore::new(), MemoryWalStore::new()).unwrap();
+    let mut seq = 0;
+    let values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0];
+    for (i, v) in values.iter().chain(&values).enumerate() {
+        commit(&mut engine, &mut seq, put(&format!("n{i}"), &[("rank", Value::F64(*v)), ("kind", Value::String("k".into()))], &[]));
+        if i == 3 {
+            engine.flush_l0().unwrap();
+        }
+    }
+    for (i, team) in ["NaN", "nan", "inf", "infinity"].iter().enumerate() {
+        commit(&mut engine, &mut seq, put(&format!("s{i}"), &[("team", Value::String(team.to_string())), ("kind", Value::String("k".into()))], &[]));
+    }
+    let view = engine.view();
+    let cases: [(&str, &str, &[&str]); 9] = [
+        ("rank", "NaN", &["n0", "n4"]),
+        ("rank", "inf", &["n1", "n5"]),
+        ("rank", "-inf", &["n2", "n6"]),
+        ("rank", "infinity", &[]),
+        ("rank", "1", &["n3", "n7"]),
+        ("team", "NaN", &["s0"]),
+        ("team", "nan", &["s1"]),
+        ("team", "infinity", &["s3"]),
+        ("by_team_kind", "inf\x1fk", &["s2"]),
+    ];
+    for (index, key, want) in cases {
+        for descending in [false, true] {
+            let spec = ScanSpec { descending, ..ScanSpec::key(MODEL, index, key) };
+            let mut want = want.to_vec();
+            if descending {
+                want.reverse();
+            }
+            let ids = |rows: Vec<(RowKey, RowState)>| rows.into_iter().map(|(k, _)| k.id).collect::<Vec<_>>();
+            assert_eq!(ids(view_exec::scan(&view, &spec, None).unwrap()), want, "{index} {key} {descending}");
+            let frame = view_exec::scan_frame(&view, &spec, None).unwrap();
+            assert_eq!(ids(crate::value::decode_rows(&frame).unwrap()), want, "frame: {index} {key} {descending}");
+            assert_eq!(view_exec::scan_count(&view, &spec, None).unwrap(), want.len(), "count: {index} {key}");
+        }
+    }
+}
