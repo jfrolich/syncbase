@@ -49,6 +49,8 @@ enum Note {
 struct Post {
     notes: std.sync.Channel<Note> = std.sync.Channel.new<Note>(0)
     sockets: std.sync.Channel<Socket> = std.sync.Channel.new<Socket>(0)
+    /// WebSockets that commits go to.
+    open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     bell: std.sync.Mutex<Option<std.sys.Waker>> = std.sync.Mutex.new(Option<std.sys.Waker>.None)
 }
 fn Post.send(p: Post, move n: Note) { if p.notes.send(move n).is_ok() { p.ring() } }
@@ -66,7 +68,7 @@ fn Post.hang(p: Post, move w: std.sys.Waker) {
 }
 fn Post.ring(p: Post) { p.bell.with { mut b => if b is .Some(w) { w.wake() } } }
 fn Post.close(move p: Post) needs { std.sys.Net } {
-    match p { Post { notes, sockets, bell } => {
+    match p { Post { notes, sockets, bell, .. } => {
         notes.release()
         for s in move sockets.into_vec() { s.close() }
         if move bell.into_inner() is .Some(w) { w.release() }
@@ -132,14 +134,14 @@ priv fn on_words(rt: Runtime, peer: u64, user: User, words: Words, binary: bool,
     let kind = kind_of(msg)
     if !needs_engine(kind) { rt.post.send(.Light(peer,msg)); rt.post.send(.Ready(peer,false)); return }
     let ask = Ask { id: if msg.get("id") is .Some(v) { .Some(v.to_owned()) } else { .None }, binary: answer }
-    match dispatch(rt,user,kind,[],msg) {
+    match dispatch(rt,user,kind,[],msg,answer) {
         .Commit(mutations) => {
             // In this order the peer's next commit cannot overtake this one.
             rt.commit(Commit { user: user.clone(), mutations },.Peer(peer,ask))
             rt.post.send(.Ready(peer,true))
         }
         .Answer(a) => {
-            rt.post.send(.Frames(peer,answer_frames(kind,ask,move a)))
+            rt.post.send(.Frames(peer,answer_frames(kind,ask,a)))
             rt.post.send(.Ready(peer,false))
         }
     }
@@ -154,7 +156,7 @@ fn worker(rt: Runtime) needs { std.sys.Fs, std.sys.Clock } {
                 .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,words,binary,answer)
                 .Join(peer,id) => {
                     let head: Option<u64> = .None
-                    if rt.space(id) is .Some(s) { head = .Some(s.with({ x => x.head() })); let_go(move s) }
+                    if rt.space(id) is .Some(s) { head = .Some(s.with({ x => x.head_for_live() })); let_go(move s) }
                     rt.post.send(.Joined(peer,head))
                 }
             }

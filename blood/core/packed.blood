@@ -127,6 +127,20 @@ pub fn Packed.read_field(p: Packed, name: str) -> Option<Value> fails { Error } 
     .None
 }
 
+/// Pass the name of every scalar field to `f`, ascending, and a reader at its value.
+pub fn Packed.each_scalar_at(p: Packed, f: |[u8], Input| -> ()) fails { Error } {
+    let (r, n) = p.fields_reader()?
+    for _ in 0..n {
+        let at = r
+        let name = at.blob()?
+        let _ = r.blob()?
+        let _ = r.take(8)?
+        if r.flag()? { r.pass_crdt()?; continue }
+        f(name, r)
+        r.pass_scalar()?
+    }
+}
+
 /// Pass every scalar field to `f`, ascending by name.
 pub fn Packed.each_scalar(p: Packed, f: |str, Value| -> ()) fails { Error } {
     let (r, n) = p.fields_reader()?

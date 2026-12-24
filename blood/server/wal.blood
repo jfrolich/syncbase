@@ -2,11 +2,18 @@ namespace syncbase.server
 
 pub const PREALLOC_BYTES: u64 = 4194304
 
+/// One file of the log.
+struct LogFile { path: str, number: u64 }
+/// The file that was synced last.
+linear struct Held { fd: Option<std.os.Fd> = .None, number: u64 = 0 }
+
 pub linear struct ServerWal {
     priv root: str
     priv files: Vec<(u64,str)>
     priv fsync: bool
     priv current: Option<std.os.Fd> = .None
+    /// How often one was opened: a name can come back.
+    priv opened: u64 = 0
     priv used: u64 = 0
     priv allocated: u64 = 0
     priv last: u64 = 0
@@ -32,7 +39,7 @@ pub fn ServerWal.open(root: str, fsync: bool) -> ServerWal from {} needs { std.s
     ServerWal { root: root.clone(), files, fsync }
 }
 
-priv fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } {
+fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } {
     match move f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 pub fn ServerWal.close(move log: ServerWal) needs { std.sys.Fs } {
@@ -41,8 +48,9 @@ pub fn ServerWal.close(move log: ServerWal) needs { std.sys.Fs } {
 pub fn ServerWal.sync(log: ServerWal) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     if log.fsync && log.current is .Some(fd) { std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage } }
 }
-fn ServerWal.sync_path(log: ServerWal) -> Option<str> {
-    if log.fsync && log.current.is_some() { return .Some(log.files[log.files.len()-1].1.clone()) }
+/// The file that a sync of the last append is for.
+fn ServerWal.to_sync(log: ServerWal) -> Option<LogFile> {
+    if log.fsync && log.current.is_some() { return .Some(LogFile { path: log.files[log.files.len()-1].1.clone(), number: log.opened }) }
     .None
 }
 pub fn ServerWal.first_seq(log: ServerWal) -> Option<u64> {
@@ -90,6 +98,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
         syncbase.native_store.sync_dir(dir) catch { e => { std.sys.Fs.close_quiet(move file); fail e } }
         if log.files.len() == 0 || log.files[log.files.len()-1].1 != path { log.files.push((first,path)) }
         close_file(std.mem.replace(mut log.current,.Some(move file)))
+        log.opened += 1
         log.used = 0
         log.allocated = 0
         log.torn = false

@@ -7,6 +7,21 @@ pub struct History {
     /// As logged, and it may have moved the row to groups that did not have it: their clients
     /// need the whole row.
     moved: bool = false
+    /// What it touches, for live clients that subscribe to slices.
+    hashes: Vec<u32> = []
+}
+
+/// Whether someone in the groups `mine` sees the event.
+fn History.visible_to(h: History, mine: Vec<str>) -> bool {
+    if h.groups is .Some(g) && !g.after.is_empty() { return shares(mine,g.after) }
+    if h.event.op.groups is .Some(list) && !list.is_empty() { return shares(mine,list) }
+    true
+}
+/// Whether the event took the row from one of these groups.
+fn History.taken_from(h: History, mine: Vec<str>) -> bool { if h.groups is .Some(g) { shares(mine,g.removed) } else { false } }
+fn shares(mine: Vec<str>, list: Vec<str>) -> bool {
+    for g in list { if mine.contains(g) { return true } }
+    false
 }
 
 /// Find the events of a log, or its end, that may have moved a row to other groups.
@@ -41,10 +56,16 @@ priv fn write_op(mut w: std.bytes.Bytes, op: syncbase.core.MutationOp, depth: u6
     op.key.encode(mut w)
     match op.action {
         .Put(f) | .Patch(f) => {
+            let ordered = for i in 1..std.num.max(f.len(),1) { if f[i-1].0 >= f[i].0 { break false } } else { true }
+            if ordered {
+                syncbase.core.write_varint(mut w, f.len())
+                for pair in f { syncbase.core.write_blob(mut w, pair.0); pair.1.encode(mut w) }
+            } else {
             let order = std.BTreeMap.new<str, u64>()
             for i in 0..f.len() { order.insert(f[i].0.clone(), i) }
             syncbase.core.write_varint(mut w, order.len())
             order.for_each { key, i => syncbase.core.write_blob(mut w, key); f[i].1.encode(mut w) }
+            }
         }
         .Delete => {}
         .CrdtUpdate(k,b) => { syncbase.core.write_blob(mut w,k); syncbase.core.write_blob(mut w,b) }

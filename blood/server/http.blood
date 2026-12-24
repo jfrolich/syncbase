@@ -20,7 +20,10 @@ pub struct Options {
     /// Threads that answer requests.
     workers: u64 = 8
 }
-pub struct Answer { status: u16 = 200, value: syncbase.core.WireValue }
+/// The answer to a call: `body` is the whole message, or `error` why there is none.
+struct Answer { status: u16 = 200, body: Vec<u8> = [], error: str = "", plain: bool = false }
+fn Answer.of(move o: Out) -> Answer { match o { Out { bytes, .. } => Answer { body: bytes.into_vec() } } }
+fn Answer.refuse(status: u16, error: str) -> Answer { Answer { status, error: error.clone() } }
 priv fn decode(data: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -52,8 +55,12 @@ priv fn response(status: u16, move bytes: Vec<u8>, mime: str) -> http.Outcome {
     .Reply(http.Response.bytes(status,move bytes).with_content_type(mime).with_header("access-control-allow-origin","*"))
 }
 fn plain(status: u16, text: str) -> http.Outcome { response(status,syncbase.core.copy_bytes(text),"text/plain") }
-fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome {
-    response(status,emit(v,binary),if binary { BINARY_MIME } else { "application/json" })
+fn send_body(status: u16, move body: Vec<u8>, binary: bool) -> http.Outcome { response(status,move body,if binary { BINARY_MIME } else { "application/json" }) }
+fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome { send_body(status,emit(v,binary),binary) }
+fn send_answer(move a: Answer, binary: bool) -> http.Outcome {
+    if a.status == 200 { return send_body(200,a.body,binary) }
+    if a.plain { return plain(a.status,a.error) }
+    reply(a.status,.Object([("error",.String(a.error))]),binary)
 }
 fn upgrade_required(opts: Options, v: f64, ws: bool) -> Option<syncbase.core.WireValue> {
     if !v.is_finite() || v >= opts.min_client_version.to_f64() { return .None }
@@ -105,12 +112,9 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
     let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
     let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
     if !(post && (read || write)) && !(get && read) { return .Done(plain(404,"Not Found")) }
-    match dispatch(rt,user,path[6..].clone(),query,body) {
+    match dispatch(rt,user,path[6..].clone(),query,body,binary) {
         .Commit(mutations) => .Commit(user,mutations,binary)
-        .Answer(a) => {
-            if a.status == 400 && a.value is .String(text) { return .Done(plain(400,text)) }
-            .Done(reply(a.status,a.value,binary))
-        }
+        .Answer(a) => .Done(send_answer(move a,binary))
     }
 }
 
@@ -126,9 +130,10 @@ fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std
     let user = who(rt.opts,req)?
     if outdated(rt.opts,req,query).is_some() { return .None }
     let space = rt.spaces.find(user.workspace_id)?
-    let value = space.with { s => s.point_here(model,id,user.sync_groups,rt.opts.schema_version) }
+    let binary = wants_binary(req)
+    let o = space.with { s => s.point_here(model,id,user.sync_groups,rt.opts.schema_version,binary) }
     let_go(move space)
-    .Some(reply(200,value?,wants_binary(req)))
+    .Some(send_answer(Answer.of(o?),binary))
 }
 
 /// Bodies longer than this are read only for callers who may send them.

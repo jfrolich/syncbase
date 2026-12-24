@@ -1,52 +1,61 @@
 namespace syncbase.server
 
-priv fn seq(n: u64) -> syncbase.core.WireValue { syncbase.core.WireValue.number(n.to_f64()) }
-priv fn names(list: Vec<str>) -> syncbase.core.WireValue {
-    let out: Vec<syncbase.core.WireValue> = []
-    for s in list { out.push(.String(s.clone())) }
-    .Array(move out)
+priv fn Out.fields(mut o: Out, fields: Vec<(str,syncbase.core.Value)>) {
+    o.object(fields.len())
+    for pair in fields { o.any_key(pair.0); o.value(pair.1) }
+    o.end()
 }
-priv fn values(fields: Vec<(str,syncbase.core.Value)>) -> syncbase.core.WireValue {
-    let out: Vec<(str,syncbase.core.WireValue)> = []
-    for (k,v) in fields { out.push((k.clone(),js_of(v))) }
-    .Object(move out)
+pub fn op_js(op: syncbase.core.MutationOp) -> str {
+    let o = Out.new(false)
+    o.op(op)
+    std.text.from_utf8_lossy(o.bytes.view_of())
 }
-pub fn op_js(op: syncbase.core.MutationOp) -> syncbase.core.WireValue {
-    let kind = match op.action {
-        .Put(_) => "put", .Patch(_) => "patch", .Delete => "delete", .Batch(_) => "batch",
-        .Command(_,_) => "command", .CrdtUpdate(_,_) => "crdtUpdate", .CrdtCheckpoint(_,_,_) => "crdtCheckpoint"
+fn Out.op(mut o: Out, op: syncbase.core.MutationOp) {
+    let (kind,more): (str,u64) = match op.action {
+        .Put(_) => ("put",1), .Patch(_) => ("patch",1), .Delete => ("delete",0), .Batch(_) => ("batch",1),
+        .Command(_,_) => ("command",2), .CrdtUpdate(_,_) => ("crdtUpdate",2), .CrdtCheckpoint(_,_,_) => ("crdtCheckpoint",3)
     }
-    let out: Vec<(str,syncbase.core.WireValue)> = [("op",.String(kind))]
-    if op.action is .Command(name,_) { out.push(("name",.String(name.clone()))) }
-    out.push(("model",.String(op.key.model.clone())))
-    out.push(("id",.String(op.key.id.clone())))
+    let grouped = op.groups is .Some(g) && !g.is_empty()
+    o.object(3 + more + (if grouped { 1 } else { 0 }))
+    o.key("op"); o.text(kind)
+    if op.action is .Command(name,_) { o.key("name"); o.text(name) }
+    o.key("model"); o.text(op.key.model)
+    o.key("id"); o.text(op.key.id)
     match op.action {
-        .Put(f) | .Patch(f) => out.push(("fields",values(f)))
+        .Put(f) | .Patch(f) => { o.key("fields"); o.fields(f) }
         .Delete => {}
-        .Command(_,v) => out.push(("payload",js_of(v)))
+        .Command(_,v) => { o.key("payload"); o.value(v) }
         .Batch(ops) => {
-            let items: Vec<syncbase.core.WireValue> = []
-            for child in ops { items.push(op_js(child)) }
-            out.push(("ops",.Array(move items)))
+            o.key("ops")
+            o.list(ops.len())
+            for child in ops { o.op(child) }
+            o.end_list()
         }
-        .CrdtUpdate(k,b) => { out.push(("field",.String(k.clone()))); out.push(("update",.Bytes(b.clone()))) }
-        .CrdtCheckpoint(k,b,n) => {
-            out.push(("field",.String(k.clone()))); out.push(("checkpoint",.Bytes(b.clone()))); out.push(("coveredSeq",seq(n)))
-        }
+        .CrdtUpdate(k,b) => { o.key("field"); o.text(k); o.key("update"); o.data(b) }
+        .CrdtCheckpoint(k,b,n) => { o.key("field"); o.text(k); o.key("checkpoint"); o.data(b); o.key("coveredSeq"); o.seq(n) }
     }
-    if op.groups is .Some(g) && !g.is_empty() { out.push(("syncGroups",names(g))) }
-    .Object(move out)
+    if grouped && op.groups is .Some(g) { o.key("syncGroups"); o.texts(g) }
+    o.end()
 }
-pub fn record(r: History) -> syncbase.core.WireValue {
-    let id: syncbase.core.WireValue = if r.event.client_event_id is .Some(s) { .String(s.clone()) } else { .Null }
-    let out: Vec<(str,syncbase.core.WireValue)> = [("seq",seq(r.event.seq)),("clientEventId",id),("op",op_js(r.event.op))]
-    if r.groups is .Some(g) && !g.after.is_empty() { out.push(("syncGroups",names(g.after))) }
-    if r.event.coalesced_client_event_ids is .Some(ids) { out.push(("coalescedClientEventIds",names(ids))) }
-    if r.groups is .Some(g) && !g.removed.is_empty() { out.push(("removedSyncGroups",names(g.removed))) }
-    .Object(move out)
+/// An event as clients get it.
+fn Out.record(mut o: Out, r: History) {
+    let after = r.groups is .Some(g) && !g.after.is_empty()
+    let removed = r.groups is .Some(g) && !g.removed.is_empty()
+    o.object(3 + (if after { 1 } else { 0 }) + (if removed { 1 } else { 0 }) + (if r.event.coalesced_client_event_ids.is_some() { 1 } else { 0 }))
+    o.key("seq"); o.seq(r.event.seq)
+    o.key("clientEventId")
+    if r.event.client_event_id is .Some(s) { o.text(s) } else { o.null() }
+    o.key("op"); o.op(r.event.op)
+    if after && r.groups is .Some(g) { o.key("syncGroups"); o.texts(g.after) }
+    if r.event.coalesced_client_event_ids is .Some(ids) { o.key("coalescedClientEventIds"); o.texts(ids) }
+    if removed && r.groups is .Some(g) { o.key("removedSyncGroups"); o.texts(g.removed) }
+    o.end()
 }
-pub struct Batch {
-    events: Vec<History> = []
+fn Items.record(mut list: Items, r: History) { list.out.record(r); list.n += 1 }
+
+/// What a client is told of commits: the answer to its own or to a catch-up, or a live frame.
+struct Batch {
+    events: Items
     rejected: Vec<(str,str)> = []
     head_seq: u64
     prev_seq: Option<u64> = .None
@@ -54,43 +63,92 @@ pub struct Batch {
     evicted: Vec<syncbase.core.RowKey> = []
     acked: Vec<str> = []
 }
-priv fn row_key(k: syncbase.core.RowKey) -> syncbase.core.WireValue {
-    .Object([("model",.String(k.model.clone())),("id",.String(k.id.clone()))])
+fn Batch.new(binary: bool, head_seq: u64) -> Batch { Batch { events: Items.new(binary), head_seq } }
+
+fn Out.row_key(mut o: Out, k: syncbase.core.RowKey) {
+    o.object(2)
+    o.key("model"); o.text(k.model)
+    o.key("id"); o.text(k.id)
+    o.end()
 }
-pub fn server_batch(b: Batch) -> syncbase.core.WireValue {
-    let events: Vec<syncbase.core.WireValue> = []
-    for r in b.events { events.push(record(r)) }
-    let rejected: Vec<syncbase.core.WireValue> = []
-    for (id,reason) in b.rejected { rejected.push(.Object([("clientEventId",.String(id.clone())),("reason",.String(reason.clone()))])) }
-    let out: Vec<(str,syncbase.core.WireValue)> = [("events",.Array(events)),("rejected",.Array(rejected)),("headSeq",seq(b.head_seq))]
-    if b.prev_seq is .Some(p) { out.push(("prevSeq",seq(p))) }
-    if b.delta is .Some(d) { out.push(("rebootstrapRequired",.Bool(d.0))); out.push(("hasMore",.Bool(d.1))) }
-    if !b.evicted.is_empty() {
-        let keys: Vec<syncbase.core.WireValue> = []
-        for k in b.evicted { keys.push(row_key(k)) }
-        out.push(("evictedKeys",.Array(keys)))
+fn Out.row_keys(mut o: Out, keys: Vec<syncbase.core.RowKey>) {
+    o.list(keys.len())
+    for k in keys { o.row_key(k) }
+    o.end_list()
+}
+fn Out.batch(mut o: Out, b: Batch) {
+    let (evicted,acked) = (!b.evicted.is_empty(),!b.acked.is_empty())
+    o.object(3 + (if b.prev_seq.is_some() { 1 } else { 0 }) + (if b.delta.is_some() { 2 } else { 0 }) + (if evicted { 1 } else { 0 }) + (if acked { 1 } else { 0 }))
+    o.key("events"); o.items(b.events)
+    o.key("rejected")
+    o.list(b.rejected.len())
+    for (id,reason) in b.rejected {
+        o.object(2)
+        o.key("clientEventId"); o.text(id)
+        o.key("reason"); o.text(reason)
+        o.end()
     }
-    if !b.acked.is_empty() { out.push(("ackedClientEventIds",names(b.acked))) }
-    .Object(move out)
+    o.end_list()
+    o.key("headSeq"); o.seq(b.head_seq)
+    if b.prev_seq is .Some(p) { o.key("prevSeq"); o.seq(p) }
+    if b.delta is .Some(d) { o.key("rebootstrapRequired"); o.bool(d.0); o.key("hasMore"); o.bool(d.1) }
+    if evicted { o.key("evictedKeys"); o.row_keys(b.evicted) }
+    if acked { o.key("ackedClientEventIds"); o.texts(b.acked) }
+    o.end()
 }
 
-pub fn row_state(row: syncbase.core.RowState) -> syncbase.core.WireValue fails { syncbase.core.Error } {
-    let fields: Vec<(str,syncbase.core.WireValue)> = []
-    for f in row.fields {
-        let value: syncbase.core.WireValue = .Null
-        if f.scalar.is_empty() {
-            let updates: Vec<syncbase.core.WireValue> = []
-            for u in f.crdt.updates { updates.push(.Object([("seq",seq(u.seq)),("bytes",.Bytes(u.bytes.clone()))])) }
-            value = .Object([("checkpoint",.Bytes(f.crdt.checkpoint.clone())),("checkpointCoveredSeq",seq(f.crdt.covered)),("updates",.Array(updates))])
-        } else {
-            let input = syncbase.core.Input.new(f.scalar)
-            value = js_of(input.value()?)
-        }
-        let kind = if f.scalar.is_empty() { "crdt" } else { "scalar" }
-        fields.push((f.name.clone(),.Object([("seq",seq(f.seq)),("kind",.String(kind)),("value",value)])))
+/// A stored row, from its bytes.
+fn Out.row(mut o: Out, p: syncbase.core.Packed) fails { syncbase.core.Error } {
+    let r = syncbase.core.Input.new(p.as_bytes())
+    let updated = r.long()?
+    let flags = r.byte()?
+    let deleted: Option<u64> = if flags & 1 != 0 { .Some(r.long()?) } else { .None }
+    if flags & 4 != 0 { let _ = r.blob()? }
+    let recreated = r.long()?
+    let groups_seq = r.long()?
+    let groups = r
+    let ng = r.count(4)?
+    for _ in 0..ng { let _ = r.blob()? }
+    let n = r.count(14)?
+    o.object(6)
+    o.key("fields")
+    o.object(n)
+    for _ in 0..n {
+        o.any_key(r.blob()?)
+        o.object(3)
+        o.key("seq"); o.seq(r.long()?)
+        o.key("kind")
+        if r.flag()? { o.text("crdt"); o.key("value"); o.crdt(r.crdt_state()?) }
+        else { o.text("scalar"); o.key("value"); o.scalar(mut r)? }
+        o.end()
     }
-    .Object([("fields",.Object(fields)),("deletedAt",if row.deleted { seq(row.deleted_at) } else { .Null }),
-        ("recreatedSeq",seq(row.recreated)),("syncGroupsSeq",seq(row.groups_seq)),("syncGroups",names(row.groups)),("updatedSeq",seq(row.updated))])
+    o.end()
+    o.key("deletedAt")
+    if deleted is .Some(at) { o.seq(at) } else { o.null() }
+    o.key("recreatedSeq"); o.seq(recreated)
+    o.key("syncGroupsSeq"); o.seq(groups_seq)
+    o.key("syncGroups")
+    let _ = groups.count(4)?
+    o.list(ng)
+    for _ in 0..ng { o.text(groups.blob()?) }
+    o.end_list()
+    o.key("updatedSeq"); o.seq(updated)
+    o.end()
+}
+priv fn Out.crdt(mut o: Out, c: syncbase.core.CrdtFieldState) {
+    o.object(3)
+    o.key("checkpoint"); o.data(c.checkpoint)
+    o.key("checkpointCoveredSeq"); o.seq(c.covered)
+    o.key("updates")
+    o.list(c.updates.len())
+    for u in c.updates {
+        o.object(2)
+        o.key("seq"); o.seq(u.seq)
+        o.key("bytes"); o.data(u.bytes)
+        o.end()
+    }
+    o.end_list()
+    o.end()
 }
 
 // Rust passes score statistics through serde_json::Value, whose object
@@ -100,45 +158,95 @@ priv fn ordered_stats(move v: syncbase.core.WireValue) -> syncbase.core.WireValu
     entries.sort_by_key { pair => pair.0.clone() }
     .Object(move entries)
 }
-pub fn cursor_js(c: syncbase.core.QueryCursor) -> syncbase.core.WireValue fails { syncbase.core.Error } {
-    let items: Vec<syncbase.core.WireValue> = []
-    for v in c.sort_values { items.push(js_of(v)) }
-    let out: Vec<(str,syncbase.core.WireValue)> = [("version",seq(c.version.to_u64())),("model",.String(c.model.clone())),
-        ("bindingHash",.String(c.binding_hash.clone())),("sortValues",.Array(items)),("lastId",.String(c.last_id.clone()))]
-    if c.score_stats is .Some(s) { out.push(("scoreStats",ordered_stats(parse_json(syncbase.core.to_json(s).view_of())?))) }
+fn Out.cursor(mut o: Out, c: syncbase.core.QueryCursor) fails { syncbase.core.Error } {
+    o.object(5 + (if c.score_stats.is_some() { 1 } else { 0 }) + (if c.partition_score_stats.is_empty() { 0 } else { 1 }))
+    o.key("version"); o.seq(c.version.to_u64())
+    o.key("model"); o.text(c.model)
+    o.key("bindingHash"); o.text(c.binding_hash)
+    o.key("sortValues")
+    o.list(c.sort_values.len())
+    for v in c.sort_values { o.value(v) }
+    o.end_list()
+    o.key("lastId"); o.text(c.last_id)
+    if c.score_stats is .Some(s) { o.key("scoreStats"); o.wire(ordered_stats(parse_json(syncbase.core.to_json(s).view_of())?)) }
     if !c.partition_score_stats.is_empty() {
         let .Object(parts) = parse_json(syncbase.core.to_json(c.partition_score_stats).view_of())? else { fail .Corrupt }
         let stats: Vec<(str,syncbase.core.WireValue)> = []
         for pair in move parts { stats.push((pair.0,ordered_stats(move pair.1))) }
-        out.push(("partitionScoreStats",.Object(move stats)))
+        o.key("partitionScoreStats"); o.wire(.Object(move stats))
     }
-    .Object(move out)
+    o.end()
 }
 
-pub fn rows_result(rows: Vec<(syncbase.core.RowKey,syncbase.core.RowState)>, head: u64, version: u32, partial: bool, cursor: Option<syncbase.core.QueryCursor>) -> syncbase.core.WireValue fails { syncbase.core.Error } {
-    let items: Vec<syncbase.core.WireValue> = []
-    for (k,r) in rows { items.push(.Object([("key",row_key(k)),("row",row_state(r)?)])) }
-    let out: Vec<(str,syncbase.core.WireValue)> = [("rows",.Array(items)),(if partial { "firstSeq" } else { "headSeq" },seq(head)),("schemaVersion",seq(version.to_u64()))]
-    if cursor is .Some(c) { out.push(("nextCursor",cursor_js(c)?)) }
-    .Object(move out)
+fn Items.row(mut list: Items, model: str, id: str, row: syncbase.core.Packed) fails { syncbase.core.Error } {
+    list.n += 1
+    list.out.object(2)
+    list.out.key("key")
+    list.out.object(2)
+    list.out.key("model"); list.out.text(model)
+    list.out.key("id"); list.out.text(id)
+    list.out.end()
+    list.out.key("row"); list.out.row(row)?
+    list.out.end()
 }
-pub struct Hit { id: str, fields: Vec<(str,syncbase.core.Value)>, score: Option<f64> = .None, row: Option<syncbase.core.RowState> = .None }
-pub fn query_result(hits: Vec<Hit>, has_next: bool, total: Option<u64>, cursor: Option<syncbase.core.QueryCursor>, head: u64) -> syncbase.core.WireValue fails { syncbase.core.Error } {
-    let items: Vec<syncbase.core.WireValue> = []
-    for h in hits {
-        let hit: Vec<(str,syncbase.core.WireValue)> = [("id",.String(h.id.clone())),("fields",values(h.fields))]
-        if h.score is .Some(s) && s.is_finite() { hit.push(("score",syncbase.core.WireValue.number(s))) }
-        if h.row is .Some(r) { hit.push(("row",row_state(r)?)) }
-        items.push(.Object(hit))
-    }
-    let out: Vec<(str,syncbase.core.WireValue)> = [("hits",.Array(items)),("hasNext",.Bool(has_next))]
-    if total is .Some(t) { out.push(("total",seq(t))) }
-    if cursor is .Some(c) { out.push(("nextCursor",cursor_js(c)?)) }
-    out.push(("headSeq",seq(head)))
-    .Object(move out)
+fn rows_result(rows: Items, head: u64, version: u32, partial: bool, cursor: view Option<syncbase.core.QueryCursor>) -> Out fails { syncbase.core.Error } {
+    let o = Out.message(rows.out.binary)
+    o.object(3 + (if cursor.is_some() { 1 } else { 0 }))
+    o.key("rows"); o.items(rows)
+    o.key(if partial { "firstSeq" } else { "headSeq" }); o.seq(head)
+    o.key("schemaVersion"); o.seq(version.to_u64())
+    if cursor is .Some(c) { o.key("nextCursor"); o.cursor(c)? }
+    o.end()
+    o
 }
-pub fn aggregate_result(groups: Vec<Vec<(str,syncbase.core.Value)>>, total: u64, has_next: bool, head: u64) -> syncbase.core.WireValue {
-    let items: Vec<syncbase.core.WireValue> = []
-    for g in groups { items.push(.Object([("columns",values(g))])) }
-    .Object([("groups",.Array(items)),("totalGroups",seq(total)),("hasNext",.Bool(has_next)),("headSeq",seq(head))])
+priv fn Out.columns(mut o: Out, map: std.BTreeMap<str,syncbase.core.Value>) {
+    o.object(map.len())
+    map.for_each { k,v => o.any_key(k); o.value(v) }
+    o.end()
+}
+priv fn Out.hit(mut o: Out, h: syncbase.core.QueryHit) fails { syncbase.core.Error } {
+    let score: Option<f64> = if h.score is .Some(s) && s.is_finite() { .Some(s) } else { .None }
+    o.object(2 + (if score.is_some() { 1 } else { 0 }) + (if h.row.is_some() { 1 } else { 0 }))
+    o.key("id"); o.text(h.id)
+    o.key("fields")
+    if h.row is .Some(row) {
+        // Unprojected hits keep the scalar values only in the packed row.
+        let n: u64 = 0
+        row.each_scalar_at({ _name,_r => n += 1 })?
+        o.object(n)
+        let bad = false
+        row.each_scalar_at({ name,r => { o.any_key(name); let at = r; if (try o.scalar(mut at)).is_err() { bad = true } } })?
+        if bad { fail .Corrupt }
+        o.end()
+    } else { o.columns(h.fields) }
+    if score is .Some(s) { o.key("score"); o.float(s) }
+    if h.row is .Some(row) { o.key("row"); o.row(row)? }
+    o.end()
+}
+fn query_result(x: syncbase.core.QueryResult, head: u64, binary: bool) -> Out fails { syncbase.core.Error } {
+    let o = Out.message(binary)
+    o.object(3 + (if x.total.is_some() { 1 } else { 0 }) + (if x.next_cursor.is_some() { 1 } else { 0 }))
+    o.key("hits")
+    o.list(x.hits.len())
+    for h in x.hits { o.hit(h)? }
+    o.end_list()
+    o.key("hasNext"); o.bool(x.has_next)
+    if x.total is .Some(t) { o.key("total"); o.seq(t) }
+    if x.next_cursor is .Some(c) { o.key("nextCursor"); o.cursor(c)? }
+    o.key("headSeq"); o.seq(head)
+    o.end()
+    o
+}
+fn aggregate_result(x: syncbase.core.AggregateResult, head: u64, binary: bool) -> Out {
+    let o = Out.message(binary)
+    o.object(4)
+    o.key("groups")
+    o.list(x.groups.len())
+    for g in x.groups { o.object(1); o.key("columns"); o.columns(g.columns); o.end() }
+    o.end_list()
+    o.key("totalGroups"); o.seq(x.total_groups)
+    o.key("hasNext"); o.bool(x.has_next)
+    o.key("headSeq"); o.seq(head)
+    o.end()
+    o
 }
