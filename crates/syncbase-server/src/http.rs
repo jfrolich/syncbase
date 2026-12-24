@@ -724,8 +724,11 @@ pub async fn delta(
     if !after.is_finite() || after < 0.0 {
         return Err(bad("lastSeq must be a non-negative number"));
     }
-    ws.delta(after as u64, groups, limit.max(0.0) as usize)
-        .map_err(failure)
+    let d = ws
+        .delta(after as u64, groups, limit.max(0.0) as usize)
+        .map_err(failure)?;
+    ws.durable(d.read_head).await.map_err(failure)?;
+    Ok(d)
 }
 
 /// The rows of `models` (else of the instant models) the caller sees.

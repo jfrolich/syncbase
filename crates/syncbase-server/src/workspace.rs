@@ -36,10 +36,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 use syncbase_core::{
-    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue, FsObjectStore,
-    IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult, QuerySpec,
-    RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget, SyncFilter,
-    SyncbaseEngine, Value,
+    subscription_hash, AggregateResult, CommittedEvent, Error, FieldType, FieldValue,
+    FsObjectStore, IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult,
+    QuerySpec, RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget,
+    SyncFilter, SyncbaseEngine, Value,
 };
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -124,6 +124,9 @@ pub struct Record {
     pub event: CommittedEvent,
     pub groups: EventGroups,
     pub sub_hashes: Vec<u32>,
+    /// The event is as the log has it, and may have moved the row to groups
+    /// that did not have it: their clients need the whole row.
+    pub moved: bool,
 }
 
 impl Record {
@@ -132,6 +135,7 @@ impl Record {
             event,
             groups,
             sub_hashes,
+            moved: false,
         }
     }
 
@@ -143,6 +147,29 @@ impl Record {
             &self.groups.after
         }
     }
+}
+
+/// Events of the log (or of its end, from some event on), marked where one may
+/// have moved its row to other groups.
+fn logged(events: Vec<(CommittedEvent, Option<EventGroups>)>) -> Vec<Record> {
+    let mut last: HashMap<RowKey, Vec<String>> = HashMap::new();
+    events
+        .into_iter()
+        .map(|(event, groups)| {
+            let mut r = Record::new(event, groups.unwrap_or_default(), Vec::new());
+            let key = r.event.op.row_key();
+            let after = &r.groups.after;
+            r.moved = !matches!(r.event.op, MutationOp::Delete { .. })
+                && match last.get(&key) {
+                    Some(old) => {
+                        !old.is_empty() && (after.is_empty() || after.iter().any(|g| !has(old, g)))
+                    }
+                    None => r.event.op.sync_groups().is_some(),
+                };
+            last.insert(key, after.clone());
+            r
+        })
+        .collect()
 }
 
 /// One commit group as live connections get it.
@@ -171,6 +198,9 @@ pub struct Delta {
     pub has_more: bool,
     /// Rows that left the caller's groups.
     pub evicted: Vec<RowKey>,
+    /// The head at which rows were read for `events`: they may be sent once it
+    /// is durable ([`Workspace::durable`]).
+    pub read_head: u64,
 }
 
 type Reply = oneshot::Sender<std::result::Result<CommitOutcome, String>>;
@@ -267,14 +297,11 @@ impl Workspace {
             covered_from: replayed.first().map_or(head, |(e, _)| e.seq - 1),
             head,
         };
-        for (ev, groups) in replayed {
-            for id in ev.confirmed_client_ids() {
+        for r in logged(replayed) {
+            for id in r.event.confirmed_client_ids() {
                 dedup.insert(id.clone());
             }
-            history.push(
-                Arc::new(Record::new(ev, groups.unwrap_or_default(), Vec::new())),
-                opts.delta_retain,
-            );
+            history.push(Arc::new(r), opts.delta_retain);
         }
         let (tx, rx) = mpsc::channel();
         let ws = Arc::new(Self {
@@ -452,14 +479,9 @@ impl Workspace {
                 .first_seq()
                 .is_some_and(|first| first <= after_seq + 1) =>
             {
-                self.wal
-                    .read_history(after_seq)?
-                    .into_iter()
-                    .filter(|(e, _)| e.seq <= head)
-                    .map(|(event, groups)| {
-                        Arc::new(Record::new(event, groups.unwrap_or_default(), Vec::new()))
-                    })
-                    .collect()
+                let mut events = self.wal.read_history(after_seq)?;
+                events.retain(|(e, _)| e.seq <= head);
+                logged(events).into_iter().map(Arc::new).collect()
             }
             None => {
                 return Ok(Delta {
@@ -488,13 +510,48 @@ impl Workspace {
         if has_more {
             events.truncate(limit);
         }
+        let read_head = self.complete(&mut events, groups)?;
         Ok(Delta {
+            read_head,
             events,
             head_seq: head,
             rebootstrap_required: false,
             has_more,
             evicted: evicted.into_iter().map(|(k, _)| k).collect(),
         })
+    }
+
+    /// Give the whole row where an event as logged may have moved it to the
+    /// caller. The row can be newer than the event: what changed it since
+    /// follows. If it is deleted or no longer the caller's, that follows too,
+    /// and the event stays as it is. Returns the head the rows were read at.
+    fn complete(&self, events: &mut [Arc<Record>], allowed: &[String]) -> Result<u64> {
+        let mut seen = 0;
+        for r in events.iter_mut().filter(|r| r.moved) {
+            let key = r.event.op.row_key();
+            let whole = matches!(r.event.op, MutationOp::Put { .. })
+                && self
+                    .schema
+                    .get_model(&key.model)
+                    .is_some_and(|m| m.fields.iter().all(|f| f.field_type != FieldType::Crdt));
+            if whole || r.groups.removed.iter().any(|g| has(allowed, g)) {
+                continue;
+            }
+            let row = {
+                let engine = self.engine.read();
+                seen = engine.head_seq();
+                engine.confirmed_view().get_raw(&key)?
+            };
+            let Some(row) = row.filter(|row| !row.is_deleted()) else {
+                continue;
+            };
+            if row.sync_groups.is_empty() || row.sync_groups.iter().any(|g| has(allowed, g)) {
+                let mut full = Record::clone(r);
+                full.event.op = full_row_op(&key, &row, &r.groups.after);
+                *r = Arc::new(full);
+            }
+        }
+        Ok(seen)
     }
 
     /// Commit groups as they become durable, for live connections.

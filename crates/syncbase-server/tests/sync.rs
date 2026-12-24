@@ -554,6 +554,52 @@ async fn delta_reads_back_from_the_wal_and_asks_for_a_bootstrap_past_it() {
 // Bootstrap, partial loads, explain
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn a_catch_up_from_the_log_gives_a_row_that_moved_in_whole() {
+    let dir = TempDir::new("moved");
+    let open = |retain| {
+        let opts = Options {
+            delta_retain: retain,
+            ..Options::default()
+        };
+        Workspace::open(&dir.0, schema(), opts).unwrap()
+    };
+    let ws = open(50_000);
+    let patch = |field: &str, groups: serde_json::Value| {
+        let mut op = json!({"op": "patch", "model": "Issue", "id": "i", "fields": {field: 9}});
+        op["syncGroups"] = groups;
+        op
+    };
+    let steps = [
+        ("c1", issue("i", "b")),
+        ("c2", patch("priority", json!(["a"]))),
+        ("c3", patch("priority", json!(["a"]))),
+        ("c4", issue("j", "a")),
+    ];
+    for (cid, op) in steps {
+        let out = ws
+            .commit(commit_req(&["a", "b"], vec![(cid, op)]))
+            .await
+            .unwrap();
+        assert!(out.rejected.is_empty());
+    }
+    ws.close();
+    // From what a restart read into memory, and from the file.
+    for retain in [50_000, 1] {
+        let ws = open(retain);
+        for after in [0, 1] {
+            let d = ws.delta(after, &["a".into()], 0).unwrap();
+            assert_eq!(seqs(&d), [2, 3, 4]);
+            let op = |i: usize| serde_json::to_value(&d.events[i].event.op).unwrap();
+            assert_eq!(op(0)["op"], "put", "{}", op(0));
+            assert!(op(0)["fields"]["title"].is_object(), "{}", op(0));
+            // The caller had the row by then.
+            assert_eq!(op(1)["op"], "patch");
+        }
+        ws.close();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_partial_loads_and_explain() {
     // Boxed: a debug build of this future outgrows the test thread's stack.
