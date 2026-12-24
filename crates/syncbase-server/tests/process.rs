@@ -1,6 +1,6 @@
 //! The server as a process: what it does when it runs out of something.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 
 use common::{request, TempDir};
@@ -21,6 +21,7 @@ fn start(dir: &TempDir, first: &str) -> (Child, String) {
         .arg(&dir.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut line = String::new();
@@ -95,4 +96,30 @@ fn a_handshake_of_another_version_is_told_the_version_there_is() {
     assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
     server.kill().unwrap();
     server.wait().unwrap();
+}
+
+#[tokio::test]
+async fn a_client_is_not_told_the_files_of_an_error() {
+    let dir = TempDir::new("texts");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    // No directory for the workspace: its place is taken.
+    std::fs::write(dir.0.join("ws-default"), "").unwrap();
+    let (mut server, addr) = start(&dir, ":");
+    let mut conn = TcpStream::connect(&addr).await.unwrap();
+    for _ in 0..3 {
+        let (status, body) = request(&mut conn, "GET", "/sync/bootstrap?user=u", &[], b"").await;
+        assert_eq!(status, 500);
+        assert_eq!(body, br#"{"error":"storage error"}"#);
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let mut log = String::new();
+    server
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("ws-default"), "{log}");
 }

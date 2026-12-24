@@ -529,7 +529,7 @@ async fn on_message(
                             binary,
                             &id,
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            &e,
+                            &http::internal(e),
                         )]
                     }
                     // `routeBatchResults`: refusals and acknowledgements go to the
@@ -556,7 +556,10 @@ async fn on_message(
                         }
                         f
                     }
-                    (Err(_), None) => Vec::new(),
+                    (Err(e), None) => {
+                        http::internal(e);
+                        Vec::new()
+                    }
                 };
                 let _ = out.send(frames);
             });
