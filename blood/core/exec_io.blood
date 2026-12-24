@@ -42,7 +42,7 @@ fn CacheUse.footer_name(u: CacheUse, key: str) -> str { if u.footer_store is .So
 
 priv fn name_in_store(store: str, key: str) -> str {
     if store.is_empty() { return key.clone() }
-    let out: str = ""
+    let out = std.text.with_capacity(store.len() + key.len() + 21)
     push_name(mut out, store)
     out.push(key)
     out
