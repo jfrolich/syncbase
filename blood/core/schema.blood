@@ -40,7 +40,7 @@ priv fn number_key(x: f64, residual: u16) -> str {
     key[1] = ':'
     for i in 0u64..16 { key[2 + i] = std.enc.hex_digit_lower(floor >> (60 - 4 * i)) }
     for i in 0u64..4 { key[18 + i] = std.enc.hex_digit_lower(residual.to_u64() >> (12 - 4 * i)) }
-    std.text.from_utf8_slice(key) catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(key)
 }
 
 priv fn truncate_key(s: str) -> view str {
