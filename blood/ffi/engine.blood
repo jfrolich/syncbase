@@ -195,14 +195,17 @@ priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x:
     match move request {
         .Plain => change_engine(mut e, note, op, x)?
         .Op(m) => apply_op(mut e, note, op, x, m)?
-        .Batch(b) => affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e)) })
+        .Batch(b) => {
+            // The write that failed says why itself; the ones after it say this.
+            if e.must_reopen() { fail .Engine("storage error: an earlier write failed, but the log kept it: open the store again") }
+            affected_json(e.apply_server_batch(b) catch { _ => fail left(note, batch_refusal(b, e)) })
+        }
         .Rows(rows) => affected_json(e.hydrate_rows(move rows, maybe_u64(x.b)) catch { _ => fail left(note, rows_refusal(x.a, e)) })
         .Keys(keys) => affected_json(e.evict_rows(move keys) catch { _ => fail left(note) })
     }
 }
 
 priv fn batch_refusal(b: syncbase.core.ServerBatch, e: syncbase.core.SyncbaseEngine) -> Option<Failure> needs { syncbase.core.CrdtHost } {
-    if e.must_reopen() { return .Some(.Engine("storage error: an earlier write failed, but the log kept it: open the store again")) }
     for ev in b.events { if write_refusal(ev.op, e) is .Some(why) { return .Some(why) } }
     .None
 }
