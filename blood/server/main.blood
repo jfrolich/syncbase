@@ -77,6 +77,15 @@ priv fn front(rt: Runtime, servers: std.sync.Channel<http.BoundServer>, i: u64, 
     } }
 }
 
+/// Start the request threads as they are needed, and wait until they end.
+priv fn run_workers(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        tasks.push_linear(fork { worker(rt,0) })
+        while next(rt.calls.more) is .Some(i) { tasks.push_linear(fork { worker(rt,i) }) }
+        for t in move tasks { t.join_ok() }
+    }
+}
 /// Start the threads of each lane when it gets its first workspace, and wait until they end.
 priv fn run_lanes(rt: Runtime) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     scope {
@@ -113,7 +122,7 @@ pub fn serve(rt: Runtime, host: str, port: u16) -> bool needs { std.tasks.Tasks,
         // The reactors first: the port takes connections already, and a first request needs few of the others.
         for i in 0..rt.calls.fronts.len() { fronts.push_linear(fork { front(rt,servers,i,broken) }) }
         say("listening http://$host:$bound\n")
-        for i in 0..rt.calls.desks.len() { workers.push_linear(fork { worker(rt,i) }) }
+        workers.push_linear(fork { run_workers(rt) })
         workers.push_linear(fork { stdin_loop(rt) })
         tasks.push_linear(fork { sockets(rt) })
         tasks.push_linear(fork { run_lanes(rt) })

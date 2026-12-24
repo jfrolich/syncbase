@@ -37,6 +37,28 @@ test "each request goes to one thread, and the threads end when all is done" {
     }
 }
 
+test "a thread starts when there is work and none is free" {
+    let c = Calls.new(3,1)
+    let asked = [0u64 for _ in 0..0u64]
+    // The first was started already; no more than there are desks.
+    for i in 0..5 {
+        c.send(.Join(i,""))
+        while c.more.try_recv() is .Ok(n) { asked.push(n) }
+        assert asked.len() == std.num.min(i+1,2)
+    }
+    assert asked == [1u64,2]
+    c.close()
+    assert next(c.more).is_none() && take_all(c,0).0 == 5
+    c.drop()
+    // Work for a thread that waits starts none.
+    let d = Calls.new(3,1)
+    d.idle.with { mut i => i.free.push(0) }
+    d.send(.Join(7,""))
+    assert d.more.len() == 0 && d.desks[0].len() == 1
+    d.close()
+    d.drop()
+}
+
 priv fn q(a: str, b: str) -> str { "{\"model\":\"M\",\"filter\":{\"type\":\"eq\",\"field\":\"$a\",\"value\":$b},\"limit\":20}" }
 test "queries differ in shape, not by their values" {
     let same = shape_of(q("t","\"x\\\"y\""))

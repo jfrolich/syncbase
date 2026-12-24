@@ -79,6 +79,8 @@ struct Calls {
     /// The threads with nothing to do, the last to finish at the end: it is the quickest to begin.
     idle: std.sync.Mutex<Idle> = std.sync.Mutex.new(Idle {})
     desks: Vec<std.sync.Channel<Work>>
+    /// Threads to start: the first at once, another when there is work and none is free.
+    more: std.sync.Channel<u64> = std.sync.Channel.new<u64>(0)
     fronts: Vec<Front>
     pace: Pace = Pace.new()
 }
@@ -129,7 +131,7 @@ priv fn is_operand(name: [u8]) -> bool {
     for x in ["\"value\"","\"values\"","\"query\"","\"gt\"","\"gte\"","\"lt\"","\"lte\""] { if std.bytes.cmp(name,x) == .Equal { return true } }
     false
 }
-struct Idle { free: Vec<u64> = [], closed: bool = false }
+struct Idle { free: Vec<u64> = [], started: u64 = 1, closed: bool = false }
 fn Calls.new(threads: u64, reactors: u64) -> Calls {
     let desks: Vec<std.sync.Channel<Work>> = Vec.new_linear<std.sync.Channel<Work>>()
     for _ in 0..threads { desks.push_linear(std.sync.Channel.new<Work>(0)) }
@@ -138,7 +140,8 @@ fn Calls.new(threads: u64, reactors: u64) -> Calls {
     Calls { desks, fronts }
 }
 fn Calls.drop(move c: Calls) {
-    match c { Calls { work, desks, idle, fronts, .. } => {
+    match c { Calls { work, desks, more, idle, fronts, .. } => {
+        let _ = more.into_vec()
         for w in move work.into_vec() { w.drop() }
         for d in move desks { for w in move d.into_vec() { w.drop() } }
         let _ = idle.into_inner()
@@ -149,6 +152,7 @@ fn Calls.drop(move c: Calls) {
 fn Calls.close(c: Calls) {
     let free = c.idle.with { mut i => i.closed = true; std.mem.take(mut i.free) }
     c.work.close()
+    c.more.close()
     for i in free { c.desks[i].close() }
 }
 /// The next work for thread `me`, or `None` once there will be no more.
@@ -165,7 +169,11 @@ fn Calls.take(c: Calls, me: u64) -> Option<Work> {
 fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Commit(job,_,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
 fn Calls.send(c: Calls, move w: Work) {
     // A thread leaves the list here and nowhere else, so its desk is empty.
-    c.idle.with { mut i => if i.free.try_pop() is .Some(n) { hand_over(c.desks[n],move w) } else { hand_over(c.work,move w) } }
+    c.idle.with { mut i =>
+        if i.free.try_pop() is .Some(n) { hand_over(c.desks[n],move w); return }
+        if i.started < c.desks.len() { let _ = c.more.send(i.started); i.started += 1 }
+        hand_over(c.work,move w)
+    }
 }
 priv fn hand_over(to: std.sync.Channel<Work>, move w: Work) {
     match to.send(move w) {

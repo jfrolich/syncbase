@@ -139,4 +139,4 @@ follow `yrs`.
 - The directories of a new workspace are synced, so a power loss cannot take them away.
 - Reads, commits and jobs of a workspace do not wait for one another.
 - As many threads as there are cores, at most 8, read the requests and answer the short ones.
-  `--threads` is the number of those that do the rest.
+  `--threads` is the most that do the rest; they start when they are needed.
