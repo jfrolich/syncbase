@@ -67,20 +67,24 @@ pub fn JsonReader.enter_array(mut p: JsonReader) fails { std.json.Bad } { p.ente
 pub fn JsonReader.enter_object(mut p: JsonReader) fails { std.json.Bad } { p.enter('{')? }
 
 /// Go past the comma before the next value, or past `close`: then false.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn JsonReader.next(mut p: JsonReader, close: u8) -> bool fails { std.json.Bad } {
-    p.at = json_space(p.src, p.at)
-    let c = p.peek()
+    let s = p.src
+    let at = json_space(s, p.at)
+    let c = if at < s.len() { s[at] } else { 0 }
+    if c == ',' && !p.opened {
+        p.at = json_space(s, at + 1)
+        return true
+    }
+    p.at = at
     if c == close {
-        p.at += 1
+        p.at = at + 1
         p.opened = false
         p.depth -= 1
         return false
     }
-    if p.opened { p.opened = false } else {
-        if c != ',' { fail p.bad("a comma or the end") }
-        p.at = json_space(p.src, p.at + 1)
-    }
+    if !p.opened { fail p.bad("a comma or the end") }
+    p.opened = false
     true
 }
 
@@ -95,15 +99,79 @@ pub fn JsonReader.next_item(mut p: JsonReader) -> bool fails { std.json.Bad } {
 /// Go to the next value of the object and answer its key as it is written, or none after the last.
 pub fn JsonReader.next_key(mut p: JsonReader) -> Option<[u8]> from { p } fails { std.json.Bad } {
     if !p.next('}')? { return .None }
-    let (from, end) = p.string()?
-    p.at = json_space(p.src, p.at)
-    if p.peek() != ':' { fail p.bad("a colon") }
-    p.at = json_space(p.src, p.at + 1)
+    let (from, end) = p.key_text()?
     .Some(p.src[from..end])
 }
 
+/// Read a key and the colon, and answer where the key is written.
+@inline(always) @overflow(wrap)
+priv fn JsonReader.key_text(mut p: JsonReader) -> (u64, u64) fails { std.json.Bad } {
+    let place = p.string()?
+    p.colon(p.at)?
+    place
+}
+@inline(always) @overflow(wrap)
+priv fn JsonReader.colon(mut p: JsonReader, from: u64) fails { std.json.Bad } {
+    let at = json_space(p.src, from)
+    if at >= p.src.len() || p.src[at] != ':' { fail p.bad("a colon") }
+    p.at = json_space(p.src, at + 1)
+}
+
+/// Go to the next field of the entered object that is in `names`, at most 64, and answer
+/// its position there. `seen` holds a bit for each field met.
+@overflow(wrap)
+pub fn json_field(mut p: JsonReader, names: [str], mut seen: u64) -> Option<u64> fails { std.json.Bad } {
+    loop {
+        if !p.next('}')? { return .None }
+        let found = names.len()
+        if named_at(p.src, p.at, names, 64 - seen.leading_zeros()) is .Some((i, end)) {
+            p.colon(end + 1)?
+            found = i
+        } else {
+            let (from, end) = p.key_text()?
+            found = names.find_index({ name => std.json.key_eq(p.src[from..end], name) }) ?? names.len()
+        }
+        if found < names.len() {
+            if seen & (1 << found) != 0 { fail p.bad("a field once") }
+            seen |= 1 << found
+            return .Some(found)
+        }
+        p.skip_value()?
+    }
+}
+
+/// Which of `names` stands at `at` in quotes, written as it is, and where it ends. Writers keep
+/// the fields in order, so this is most likely the one after the last, at `start`.
+@inline(always) @overflow(wrap)
+priv fn named_at(s: [u8], at: u64, names: [str], start: u64) -> Option<(u64, u64)> {
+    for k in 0..names.len() {
+        let i = if start + k < names.len() { start + k } else { start + k - names.len() }
+        let name: [u8] = names[i]
+        let end = at + 1 + name.len()
+        if end < s.len() && s[end] == '"' && s[at] == '"' && same_bytes(s[at + 1..end], name) { return .Some((i, end)) }
+    }
+    .None
+}
+
+/// `a == b` without a call, for short texts.
+@inline(always) @overflow(wrap)
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    if n < 8 {
+        for i in 0..n { if a[i] != b[i] { return false } }
+        return true
+    }
+    let at: u64 = 0
+    loop {
+        if std.bytes.load_u64_le(a, at) != std.bytes.load_u64_le(b, at) { return false }
+        if at + 8 == n { return true }
+        at = std.num.min(at + 8, n - 8)
+    }
+}
+
 /// Read a string and answer where it is written, checked.
-@inline(always)
+@inline(always) @overflow(wrap)
 priv fn JsonReader.string(mut p: JsonReader) -> (u64, u64) fails { std.json.Bad } {
     if p.peek() != '"' { fail p.bad("a string") }
     let from = p.at + 1
@@ -122,6 +190,7 @@ priv fn JsonReader.rare_string(mut p: JsonReader) fails { std.json.Bad } {
 pub fn json_unquote(raw: [u8]) -> str fails { std.json.Bad } {
     if plain_end(raw, 0) == raw.len() { std.text.from_utf8_slice(raw) ?? "" } else { std.json.key_str(raw)? }
 }
+@overflow(wrap)
 pub fn JsonReader.read_str(mut p: JsonReader) -> str fails { std.json.Bad } {
     if p.peek() != '"' { fail p.bad("a string") }
     let from = p.at + 1
@@ -153,16 +222,19 @@ pub fn JsonReader.read_bool(mut p: JsonReader) -> bool fails { std.json.Bad } {
 }
 
 /// An integer without a sign. What may not follow it is refused by whoever goes on.
+@overflow(wrap)
 pub fn JsonReader.read_u64(mut p: JsonReader) -> u64 fails { std.json.Bad } {
-    let (n, from): (u64, u64) = (0, p.at)
-    while p.at < p.src.len() {
-        let d = p.src[p.at].wrapping_sub('0')
+    let (s, from) = (p.src, p.at)
+    let (n, at): (u64, u64) = (0, from)
+    while at < s.len() {
+        let d = s[at] - '0'
         if d > 9 { break }
         if n > 1844674407370955160 && (n > 1844674407370955161 || d > 5) { fail p.bad("u64") }
         n = n * 10 + d.to_u64()
-        p.at += 1
+        at += 1
     }
-    if p.at == from || (p.src[from] == '0' && p.at > from + 1) { fail p.bad("u64") }
+    if at == from || (s[from] == '0' && at > from + 1) { fail p.bad("u64") }
+    p.at = at
     n
 }
 /// `-0` is a float to serde.

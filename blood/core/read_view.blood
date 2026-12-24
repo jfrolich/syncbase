@@ -20,8 +20,20 @@ pub struct ReadView {
 /// Positions of the segments in read order: the deepest level first, then the oldest.
 pub fn ordered_segments(m: Manifest) -> Vec<u64> {
     let out: Vec<u64> = [i for i in 0..m.segments.len()]
-    if out.len() > 1 { out.sort_by { a, b => m.segments[b].level.cmp(m.segments[a].level).then(m.segments[a].max_seq.cmp(m.segments[b].max_seq)).then(a.cmp(b)) } }
+    // Every query asks, and most manifests have one level of segments, whose flushes were in order.
+    for i in 1..out.len() {
+        if segment_order(m, i - 1, i) == .Greater {
+            out.sort_by { a, b => segment_order(m, a, b) }
+            break
+        }
+    }
     out
+}
+priv fn segment_order(m: Manifest, a: u64, b: u64) -> Ordering {
+    let x: view SegmentMeta = m.segments[a]
+    let y: view SegmentMeta = m.segments[b]
+    if x.level != y.level { return y.level.cmp(x.level) }
+    if x.max_seq != y.max_seq { x.max_seq.cmp(y.max_seq) } else { a.cmp(b) }
 }
 
 /// Whether the keys the manifest gives for a segment allow it to hold `key`.

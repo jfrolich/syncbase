@@ -81,7 +81,8 @@ impl ToJson for PostingKey {
     }
 }
 
-priv const SEGMENT_META_FIELDS: [str; 11] = ["id", "level", "minSeq", "maxSeq", "byteSize", "rowCount", "footer", "minKey", "maxKey", "syncGroups", "schemaVersion"]
+// In the order in which they are written, as is best for `json_field`.
+priv const SEGMENT_META_FIELDS: [str; 11] = ["id", "level", "minSeq", "maxSeq", "minKey", "maxKey", "byteSize", "rowCount", "syncGroups", "schemaVersion", "footer"]
 
 pub fn json_segment_meta(mut p: JsonReader) -> SegmentMeta fails { std.json.Bad } {
     let out = SegmentMeta {
@@ -96,16 +97,17 @@ pub fn json_segment_meta(mut p: JsonReader) -> SegmentMeta fails { std.json.Bad 
             1 => { out.level = json_u8(mut p)? }
             2 => { out.min_seq = p.read_u64()? }
             3 => { out.max_seq = p.read_u64()? }
-            4 => { out.byte_size = p.read_u64()? }
-            5 => { out.row_count = p.read_u64()? }
-            6 => { out.footer = json_footer_loc(mut p)? }
-            7 => { out.min_key = if json_null(mut p)? { .None } else { .Some(json_row_key(mut p)?) } }
-            8 => { out.max_key = if json_null(mut p)? { .None } else { .Some(json_row_key(mut p)?) } }
-            9 => { out.sync_groups = json_strs(mut p)? }
-            _ => { out.schema_version = json_u32(mut p)? }
+            4 => { out.min_key = if json_null(mut p)? { .None } else { .Some(json_row_key(mut p)?) } }
+            5 => { out.max_key = if json_null(mut p)? { .None } else { .Some(json_row_key(mut p)?) } }
+            6 => { out.byte_size = p.read_u64()? }
+            7 => { out.row_count = p.read_u64()? }
+            8 => { out.sync_groups = json_strs(mut p)? }
+            9 => { out.schema_version = json_u32(mut p)? }
+            _ => { out.footer = json_footer_loc(mut p)? }
         }
     }
-    json_require(p, seen, 7)?
+    // All but the keys, the groups and the version.
+    json_require_all(p, seen, 0b100_1100_1111)?
     out
 }
 
@@ -144,12 +146,15 @@ fn json_pair(mut p: JsonReader) -> (u64, u64) fails { std.json.Bad } {
     (first, last)
 }
 
-/// `[first, last]` by model.
+/// `[first, last]` by model, the last if a model is there twice.
 priv fn json_ranges(mut p: JsonReader) -> Vec<DocRange> fails { std.json.Bad } {
-    let (map, inside) = (std.BTreeMap.new<str, (u64, u64)>(), false)
-    while json_key(mut p, mut inside)? is .Some(model) { map.insert(model, json_pair(mut p)?) }
-    let out: Vec<DocRange> = []
-    map.for_each { model, r => out.push(DocRange { model: model.clone(), first: r.0, last: r.1 }) }
+    let (out, inside): (Vec<DocRange>, bool) = ([], false)
+    while json_key(mut p, mut inside)? is .Some(model) {
+        let (first, last) = json_pair(mut p)?
+        let at = out.len()
+        while at > 0 && out[at - 1].model > model { at -= 1 }
+        if at > 0 && out[at - 1].model == model { out[at - 1].first = first; out[at - 1].last = last } else { out.insert(at, DocRange { model, first, last }) ?? () }
+    }
     out
 }
 
@@ -160,7 +165,7 @@ priv fn put_ranges(mut w: JsonWriter, ranges: Vec<DocRange>) {
     w.end_object()
 }
 
-priv const INDEX_FILE_META_FIELDS: [str; 9] = ["id", "minKey", "maxKey", "byteSize", "footer", "docRanges", "docs", "deletes", "analyzers"]
+priv const INDEX_FILE_META_FIELDS: [str; 9] = ["id", "minKey", "maxKey", "docRanges", "docs", "deletes", "byteSize", "analyzers", "footer"]
 
 pub fn json_index_file_meta(mut p: JsonReader) -> IndexFileMeta fails { std.json.Bad } {
     let out = IndexFileMeta {
@@ -174,15 +179,16 @@ pub fn json_index_file_meta(mut p: JsonReader) -> IndexFileMeta fails { std.json
             0 => { out.id = p.read_str()? }
             1 => { out.min_key = json_posting_key(mut p)? }
             2 => { out.max_key = json_posting_key(mut p)? }
-            3 => { out.byte_size = p.read_u64()? }
-            4 => { out.footer = json_footer_loc(mut p)? }
-            5 => { out.doc_ranges = json_ranges(mut p)? }
-            6 => { out.docs = p.read_u64()? }
-            7 => { out.deletes = p.read_u64()? }
-            _ => { out.analyzers = json_names(mut p)? }
+            3 => { out.doc_ranges = json_ranges(mut p)? }
+            4 => { out.docs = p.read_u64()? }
+            5 => { out.deletes = p.read_u64()? }
+            6 => { out.byte_size = p.read_u64()? }
+            7 => { out.analyzers = json_names(mut p)? }
+            _ => { out.footer = json_footer_loc(mut p)? }
         }
     }
-    json_require(p, seen, 5)?
+    // The id, the keys, the size and the footer.
+    json_require_all(p, seen, 0b1_0100_0111)?
     out
 }
 

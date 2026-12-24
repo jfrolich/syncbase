@@ -27,6 +27,11 @@ priv fn text_order(a: [u8], b: [u8]) -> Ordering {
         // The last eight, of which the first are known to be equal.
         let (x, y) = (std.bytes.load_u64_le(a, n - 8), std.bytes.load_u64_le(b, n - 8))
         if x != y { return x.swap_bytes().cmp(y.swap_bytes()) }
+    } else if n >= 4 {
+        // The same with two times four.
+        let x = (std.bytes.load_u32_le(a, 0).swap_bytes().to_u64() << 32) | std.bytes.load_u32_le(a, n - 4).swap_bytes().to_u64()
+        let y = (std.bytes.load_u32_le(b, 0).swap_bytes().to_u64() << 32) | std.bytes.load_u32_le(b, n - 4).swap_bytes().to_u64()
+        if x != y { return x.cmp(y) }
     } else {
         while i < n {
             if a[i] != b[i] { return a[i].cmp(b[i]) }
@@ -110,7 +115,7 @@ pub fn BlockTable.below(t: BlockTable, key: KeyRef, inclusive: bool) -> u64 {
 }
 
 test "keys within a buffer are ordered as others are" {
-    let ids = ["", "a", "abcdefg", "abcdefgh", "abcdefgi", "abcdefghi", "abcdefghij", "abcdefghik", "abcdefghijklmnop", "abcdefghijklmnoq", "abcdefghijklmnopq", "é", "éabcdefgh", "zzzzzzzzz"]
+    let ids = ["", "a", "abc", "abd", "abcd", "abce", "abcda", "abcdef", "abddef", "abcdeg", "abcdefg", "abcdefgh", "abcdefgi", "abcdefghi", "abcdefghij", "abcdefghik", "abcdefghijklmnop", "abcdefghijklmnoq", "abcdefghijklmnopq", "é", "éabcdefgh", "zzzzzzzzz"]
     for x in ids {
         assert is_ascii(x) == std.bytes.is_ascii(x)
         for y in ids {

@@ -10,51 +10,15 @@ pub fn refuse(p: JsonReader, expected: str) -> std.json.Bad {
     std.json.Bad { at: p.offset(), field: .None, expected: expected.clone(), found: .Other }
 }
 
-/// Go to the next field of the entered object that is in `names`, at most 64, and answer
-/// its position there. `seen` holds a bit for each field met.
-pub fn json_field(mut p: JsonReader, names: [str], mut seen: u64) -> Option<u64> fails { std.json.Bad } {
-    loop {
-        let .Some(key) = p.next_key()? else { return .None }
-        if field_place(key, names, 64 - seen.leading_zeros()) is .Some(i) {
-            if seen & (1 << i) != 0 { fail refuse(p, "a field once") }
-            seen |= 1 << i
-            return .Some(i)
-        }
-        p.skip_value()?
-    }
-}
-
-/// The place of `key`, as it is written, in `names`. Writers keep the fields in order, so it
-/// is most likely the one after the last, at `start`.
-@inline(always)
-priv fn field_place(key: [u8], names: [str], start: u64) -> Option<u64> {
-    for i in start..names.len() { if same_bytes(key, names[i]) { return .Some(i) } }
-    for i in 0..std.num.min(start, names.len()) { if same_bytes(key, names[i]) { return .Some(i) } }
-    if plain_end(key, 0) == key.len() { return .None }
-    names.find_index({ name => std.json.key_eq(key, name) })
-}
-
-/// `a == b` without a call, for short texts.
-@inline(always) @overflow(wrap)
-priv fn same_bytes(a: [u8], b: [u8]) -> bool {
-    let n = a.len()
-    if n != b.len() { return false }
-    if n < 8 {
-        for i in 0..n { if a[i] != b[i] { return false } }
-        return true
-    }
-    let at: u64 = 0
-    loop {
-        if std.bytes.load_u64_le(a, at) != std.bytes.load_u64_le(b, at) { return false }
-        if at + 8 == n { return true }
-        at = std.num.min(at + 8, n - 8)
-    }
-}
-
 /// Check that the first `n` fields were met.
 pub fn json_require(p: JsonReader, seen: u64, n: u64) fails { std.json.Bad } {
     let all: u64 = (1 << n) - 1
     if seen & all != all { fail refuse(p, "every required field") }
+}
+
+/// Check that the fields of `required`, a bit for each, were met.
+pub fn json_require_all(p: JsonReader, seen: u64, required: u64) fails { std.json.Bad } {
+    if seen & required != required { fail refuse(p, "every required field") }
 }
 
 /// Go to the next item of a list; its first call enters the list. For `while` loops.

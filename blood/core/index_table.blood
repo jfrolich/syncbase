@@ -55,20 +55,34 @@ priv fn pos_at(raw: [u8], at: u64) -> (PosRef, u64) from { raw } {
     (PosRef { model: raw[at + 4..b], index: raw[b + 4..c], key: raw[c + 4..d], doc: std.bytes.load_u64_le(raw, d) }, d + 8)
 }
 
-/// The entry at `start`, and where it ends.
-priv fn entry_at(raw: [u8], start: u64) -> (IndexBlockEntry, u64) from { raw } {
+/// How the postings at `x` and `y` are ordered, as `pos_at` finds them.
+@overflow(wrap)
+priv fn order_at(raw: [u8], x: u64, y: u64) -> Ordering {
+    let (a, b) = (x, y)
+    for _ in 0..3 {
+        let (c, d) = (a + 4 + std.bytes.load_u32_le(raw, a).to_u64(), b + 4 + std.bytes.load_u32_le(raw, b).to_u64())
+        let order = text_order(raw[a + 4..c], raw[b + 4..d])
+        if order != .Equal { return order }
+        a = c
+        b = d
+    }
+    std.bytes.load_u64_le(raw, a).cmp(std.bytes.load_u64_le(raw, b))
+}
+
+/// The entry at `start`.
+priv fn entry_at(raw: [u8], start: u64) -> IndexBlockEntry from { raw } {
     let (first, mid) = pos_at(raw, start)
     let (last, at) = pos_at(raw, mid)
     let flags = raw[at + 16]
     let bound: Option<ScoreBound> = if flags & BLOCK_BOUND != 0 { .Some(ScoreBound { max_tf: std.bytes.load_u32_le(raw, at + 21), min_len_code: raw[at + 25] }) } else { .None }
-    (IndexBlockEntry {
+    IndexBlockEntry {
         first, last, offset: std.bytes.load_u64_le(raw, at), size: std.bytes.load_u32_le(raw, at + 8), crc: std.bytes.load_u32_le(raw, at + 12),
         compressed: flags & BLOCK_LZ4 != 0, postings: std.bytes.load_u32_le(raw, at + 17), bound
-    }, at + (if bound.is_some() { 26 } else { 21 }))
+    }
 }
 
 pub fn IndexTable.at(t: IndexTable, i: u64) -> IndexBlockEntry {
-    entry_at(t.raw, t.starts[i].to_u64()).0
+    entry_at(t.raw, t.starts[i].to_u64())
 }
 
 pub fn IndexTable.push(mut t: IndexTable, first: PostingPos, last: PostingPos, loc: FooterLoc, compressed: bool, postings: u32, bound: Option<ScoreBound>) {
@@ -125,25 +139,30 @@ pub fn Input.index_table(mut r: Input, n: u64, offset: u64) -> IndexTable fails 
     let from = r.pos
     let at = from
     let starts: Vec<u32> = Vec.with_capacity(n)
-    let above: Option<PosRef> = .None
+    // Where the last posting of the block before starts.
+    let above: u64 = 0
     let file: u64 = 8
     for _ in 0..n {
         starts.push((at - from).to_u32())
-        let end = r.pos_end(r.pos_end(at)?)?
+        let last = r.pos_end(at)?
+        let end = r.pos_end(last)?
         let rest = data.len() - end
         if rest < 17 { fail .Eof }
         let flags = data[end + 16]
         if flags > 3 { fail .Corrupt }
         if rest < 21 || (flags & BLOCK_BOUND != 0 && rest < 26) { fail .Eof }
-        let (e, next) = entry_at(data, at)
-        if e.last.compare(e.first) == .Less { fail .Corrupt }
-        if above is .Some(k) && e.first.compare(k) != .Greater { fail .Corrupt }
+        let size = std.bytes.load_u32_le(data, end + 8).to_u64()
+        if order_at(data, last, at) == .Less { fail .Corrupt }
+        if above > 0 && order_at(data, at, above) != .Greater { fail .Corrupt }
         // `file` grows by less than 2^32 for each entry read, so it cannot overflow.
-        if e.offset != file || e.size == 0 || e.postings == 0 { fail .Corrupt }
-        if e.bound.is_some() && (e.first.compare_key(e.last) != .Equal || !std.bytes.starts_with(e.first.index, FULL_TEXT_PREFIX)) { fail .Corrupt }
-        file += e.size.to_u64()
-        above = .Some(e.last)
-        at = next
+        if std.bytes.load_u64_le(data, end) != file || size == 0 || std.bytes.load_u32_le(data, end + 17) == 0 { fail .Corrupt }
+        if flags & BLOCK_BOUND != 0 {
+            let first = pos_at(data, at).0
+            if first.compare_key(pos_at(data, last).0) != .Equal || !std.bytes.starts_with(first.index, FULL_TEXT_PREFIX) { fail .Corrupt }
+        }
+        file += size
+        above = last
+        at = end + (if flags & BLOCK_BOUND != 0 { 26 } else { 21 })
     }
     if at != data.len() || file != offset { fail .Corrupt }
     let raw = std.bytes.Bytes.from_vec(copy_bytes(data[from..at]))
