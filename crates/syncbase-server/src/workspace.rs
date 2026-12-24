@@ -489,19 +489,18 @@ impl Workspace {
                 (None, h.head)
             }
         };
-        let records = match records {
-            Some(r) => r,
-            // Older than memory: the WAL, when it reaches back to the cursor.
-            None if self
-                .wal
-                .first_seq()
-                .is_some_and(|first| first <= after_seq + 1) =>
-            {
-                let mut events = apart(|| self.wal.read_history(after_seq))?;
+        // Older than memory: the WAL, when it reaches back to the cursor.
+        let logged = match records {
+            Some(_) => None,
+            None => apart(|| self.wal.read_since(after_seq))?,
+        };
+        let records = match (records, logged) {
+            (Some(r), _) => r,
+            (None, Some(mut events)) => {
                 events.retain(|(e, _)| e.seq <= head);
-                logged(events).into_iter().map(Arc::new).collect()
+                self::logged(events).into_iter().map(Arc::new).collect()
             }
-            None => {
+            (None, None) => {
                 return Ok(Delta {
                     head_seq: head,
                     rebootstrap_required: true,

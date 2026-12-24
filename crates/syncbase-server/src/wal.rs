@@ -250,36 +250,68 @@ impl ServerWal {
     }
 
     /// Every event after `after_seq` with its groups (`None` for events of
-    /// a JSON record).
+    /// a JSON record). Cuts off the torn end of a log that was just opened.
     pub fn read_history(
         &self,
         after_seq: u64,
     ) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
         let mut files = self.inner.files.lock();
-        let n = files.list.len();
-        let mut out = Vec::new();
-        for (i, (_, path)) in files.list.iter().enumerate() {
-            // A file whose successor starts at or below `after_seq + 1` holds nothing newer.
-            if files
-                .list
-                .get(i + 1)
-                .is_some_and(|(next, _)| *next <= after_seq + 1)
-            {
-                continue;
-            }
-            // The open file is never cut: its zeros are its end, not a torn record.
-            let cut = i + 1 == n && files.current.is_none();
-            out.extend(
-                read_file(path, i + 1 == n, cut)?
-                    .into_iter()
-                    .filter(|(e, _)| e.seq > after_seq),
-            );
-        }
+        // The open file is never cut: its zeros are its end, not a torn record.
+        let out = read_files(&files.after(after_seq), after_seq, files.current.is_none())?;
         if let Some((last, _)) = out.last() {
             files.last_seq = files.last_seq.max(last.seq);
         }
         Ok(out)
     }
+
+    /// Every event after `after_seq`, or `None` if the log does not reach back
+    /// to it. Appends and syncs go on meanwhile, so the end may be newer or
+    /// older than an event that is under way.
+    pub fn read_since(
+        &self,
+        after_seq: u64,
+    ) -> Result<Option<Vec<(CommittedEvent, Option<EventGroups>)>>> {
+        let reaches = || self.first_seq().is_some_and(|first| first <= after_seq + 1);
+        let files = self.inner.files.lock().after(after_seq);
+        if !reaches() {
+            return Ok(None);
+        }
+        let events = read_files(&files, after_seq, false);
+        // A trim deletes the oldest files first: what it left must still reach the cursor.
+        if !reaches() {
+            return Ok(None);
+        }
+        events.map(Some)
+    }
+}
+
+impl Files {
+    /// The files that may hold events after `after_seq`.
+    fn after(&self, after_seq: u64) -> Vec<PathBuf> {
+        let next = self.list.iter().skip(1).map(|(first, _)| Some(*first));
+        self.list
+            .iter()
+            .zip(next.chain([None]))
+            .filter(|(_, next)| next.is_none_or(|n| n > after_seq + 1))
+            .map(|((_, path), _)| path.clone())
+            .collect()
+    }
+}
+
+/// The events after `after_seq` of `files`, the last of which is the newest of
+/// the log (and is cut after its last valid record when `cut`).
+fn read_files(
+    files: &[PathBuf],
+    after_seq: u64,
+    cut: bool,
+) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
+    let mut out = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        let last = i + 1 == files.len();
+        let events = read_file(path, last, cut && last)?;
+        out.extend(events.into_iter().filter(|(e, _)| e.seq > after_seq));
+    }
+    Ok(out)
 }
 
 /// Every valid record of `path` with its groups. A zero length ends the
@@ -726,33 +758,28 @@ impl WalStore for ServerWal {
 
     fn trim_up_to(&self, seq: u64) -> Result<()> {
         let mut files = self.inner.files.lock();
-        let mut keep = Vec::with_capacity(files.list.len());
-        let list = std::mem::take(&mut files.list);
-        let n = list.len();
-        let everything = seq >= files.last_seq;
-        for (i, (first, path)) in list.iter().enumerate() {
-            let is_last = i + 1 == n;
+        while let Some((_, path)) = files.list.first() {
             // Every event of a closed file is below the next file's first seq.
-            let covered = match list.get(i + 1) {
-                Some((next, _)) => *next <= seq + 1,
-                None => everything && files.last_seq > 0,
+            let covered = match files.list.get(1) {
+                Some((next, _)) => *next <= seq.saturating_add(1),
+                None => files.last_seq > 0 && files.last_seq <= seq,
             };
-            if covered {
-                if is_last {
-                    files.current = None;
-                    files.current_len = 0;
-                    files.allocated = 0;
-                }
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(io(path, e)),
-                }
-            } else {
-                keep.push((*first, path.clone()));
+            if !covered {
+                break;
+            }
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io(path, e)),
+            }
+            files.list.remove(0);
+            if files.list.is_empty() {
+                files.current = None;
+                files.current_len = 0;
+                files.allocated = 0;
+                files.torn = false;
             }
         }
-        files.list = keep;
         Ok(())
     }
 
@@ -878,6 +905,33 @@ pub(crate) mod tests {
             wal.append(&[event(2, "b")]).unwrap();
             wal.sync().unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_trim_that_fails_keeps_what_it_did_not_delete() {
+        let dir = temp("trim");
+        let mut wal = ServerWal::open(&dir, false).unwrap();
+        Arc::get_mut(&mut wal.inner).unwrap().rotate = 1;
+        for seq in 1..5 {
+            wal.append(&[event(seq, "a")]).unwrap();
+        }
+        // The third file cannot be deleted.
+        let third = dir.join(format!("wal/{:020}.wal", 3));
+        let held = fs::read(&third).unwrap();
+        fs::remove_file(&third).unwrap();
+        fs::create_dir(&third).unwrap();
+        wal.trim_up_to(4).unwrap_err();
+        fs::remove_dir(&third).unwrap();
+        fs::write(&third, held).unwrap();
+        // The log says what it still has, and no more.
+        assert_eq!(wal.first_seq(), Some(3));
+        assert!(wal.read_since(1).unwrap().is_none());
+        assert_eq!(wal.read_since(2).unwrap().unwrap().len(), 2);
+        wal.trim_up_to(4).unwrap();
+        assert_eq!(wal.first_seq(), None);
+        wal.append(&[event(5, "a")]).unwrap();
+        assert_eq!(wal.read_from(0).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
