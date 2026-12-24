@@ -204,13 +204,9 @@ function generateScript(seed: number, steps: number): Step[] {
             localSeq: localSeq++,
             clientEventId,
             op: randomOp(),
-            ...(rnd() < 0.08 ? { coalescedClientEventIds: [`${clientEventId}-co1`, `${clientEventId}-co2`] } : {}),
           };
           mutations.push(mutation);
           sent.push({ user, mutation });
-          if (mutation.coalescedClientEventIds && rnd() < 0.5) {
-            sent.push({ user, mutation: { ...mutation, clientEventId: `${clientEventId}-co1`, coalescedClientEventIds: undefined } });
-          }
         }
         entries.push({ userId: user.userId, syncGroups: user.syncGroups, mutations });
       }

@@ -100,7 +100,6 @@ impl Default for Options {
 #[derive(Debug, Clone)]
 pub struct Mutation {
     pub client_event_id: String,
-    pub coalesced_client_event_ids: Vec<String>,
     /// The op, or why it could not be read.
     pub op: std::result::Result<MutationOp, String>,
 }
@@ -359,7 +358,7 @@ impl Workspace {
             head,
         };
         for (ev, groups) in replayed {
-            for id in ev.confirmed_client_ids() {
+            if let Some(id) = &ev.client_event_id {
                 dedup.insert(id.clone());
             }
             history.push(
@@ -742,10 +741,10 @@ impl Workspace {
                         self.wal.clear_staged();
                         outcomes[p.request]
                             .rejected
-                            .extend(p.ids.iter().map(|c| RejectedEvent {
-                                client_event_id: c.clone(),
+                            .push(RejectedEvent {
+                                client_event_id: p.id,
                                 reason: format!("invalid mutation: {err}"),
-                            }))
+                            })
                     }
                 }
             }
@@ -763,9 +762,7 @@ impl Workspace {
         // this one is durable) is acknowledged, not applied again.
         let mut records = Vec::with_capacity(planned.len());
         for (p, event) in planned.into_iter().zip(events) {
-            for id in p.ids {
-                dedup.insert(id);
-            }
+            dedup.insert(p.id);
             let record = Arc::new(Record::new(event, p.groups));
             outcomes[p.request].events.push(record.clone());
             records.push(record);
@@ -802,18 +799,12 @@ impl Workspace {
             let allowed = &req.sync_groups;
             let out = &mut outcomes[ri];
             'mutation: for m in req.mutations {
-                let mut ids = Vec::with_capacity(1 + m.coalesced_client_event_ids.len());
-                ids.push(m.client_event_id);
-                for c in m.coalesced_client_event_ids {
-                    if c != ids[0] {
-                        ids.push(c);
-                    }
-                }
+                let id = m.client_event_id;
                 let reject = |out: &mut CommitOutcome, reason: String| {
-                    out.rejected.extend(ids.iter().map(|c| RejectedEvent {
-                        client_event_id: c.clone(),
-                        reason: reason.clone(),
-                    }));
+                    out.rejected.push(RejectedEvent {
+                        client_event_id: id.clone(),
+                        reason,
+                    });
                 };
                 let op = match m.op {
                     Ok(op) => op,
@@ -826,11 +817,8 @@ impl Workspace {
                     reject(out, "forbidden: reserved system model".into());
                     continue;
                 }
-                if ids
-                    .iter()
-                    .all(|c| dedup.contains(c) || group_ids.contains(c))
-                {
-                    out.acked_client_event_ids.extend(ids);
+                if dedup.contains(&id) || group_ids.contains(&id) {
+                    out.acked_client_event_ids.push(id);
                     continue;
                 }
                 if let Some(model) = op_models(&op).find(|m| self.schema.get_model(m).is_none()) {
@@ -918,15 +906,11 @@ impl Workspace {
                     });
                 }
                 head += 1;
-                let mut ev = CommittedEvent::new(head, Some(ids[0].clone()), op);
-                if ids.len() > 1 {
-                    ev.coalesced_client_event_ids = Some(ids.clone());
-                }
-                group_ids.extend(ids.iter().cloned());
-                events.push(ev);
+                events.push(CommittedEvent::new(head, Some(id.clone()), op));
+                group_ids.insert(id.clone());
                 planned.push(Planned {
                     request: ri,
-                    ids,
+                    id,
                     groups,
                 });
             }
@@ -1165,7 +1149,7 @@ impl History {
 /// A planned event of a commit group (the event itself goes alongside).
 struct Planned {
     request: usize,
-    ids: Vec<String>,
+    id: String,
     groups: EventGroups,
 }
 

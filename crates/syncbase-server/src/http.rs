@@ -776,20 +776,12 @@ pub fn commit_request(user: &User, body: &WireValue) -> Result<CommitRequest, St
                 .and_then(WireValue::as_str)
                 .ok_or("every mutation needs a clientEventId")?
                 .to_string();
-            let coalesced = match m.get("coalescedClientEventIds") {
-                Some(WireValue::Array(ids)) => ids
-                    .iter()
-                    .filter_map(|i| i.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            };
             let op = m
                 .get("op")
                 .ok_or("every mutation needs an op")
                 .map(value::mutation_op)?;
             Ok(Mutation {
                 client_event_id,
-                coalesced_client_event_ids: coalesced,
                 op,
             })
         })

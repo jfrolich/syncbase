@@ -163,7 +163,7 @@ export class PartitionedWorkspaceSequencer {
         const named = isPartitioned(this.resolver, mut.op?.model) ? mut.op?.partition : this.resolver.resolveOp(mut.op, entry.syncGroups);
         const reason = partitionAccessError(this.resolver, mut.op?.model, named, entry.syncGroups);
         if (reason) {
-          const rejected = [...new Set([mut.clientEventId, ...mut.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason }));
+          const rejected = [{ clientEventId: mut.clientEventId, reason }];
           refused.push(...rejected);
           if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected, ackedClientEventIds: [], seqs: [] });
           continue;

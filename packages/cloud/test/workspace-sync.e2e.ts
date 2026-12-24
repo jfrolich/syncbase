@@ -83,25 +83,6 @@ test("preview uses saved groups and roles, including for writes, while admin see
   expect(result.rejected.map(r => r.reason)).toEqual(["Forbidden: patch policy", "forbidden: user lacks sync group access to target sync groups"]);
 });
 
-test("a request whose writes name merged client event IDs is refused whole, and every ID is answered", async () => {
-  const body = mutations(put("merged"), put("alone"));
-  Object.assign(body.mutations[0]!, { coalescedClientEventIds: ["other"] });
-  const named = [body.mutations[0]!.clientEventId, "other", body.mutations[1]!.clientEventId];
-  const refused = (batch: ServerBatch) => {
-    expect(batch.rejected).toEqual(named.map(clientEventId => ({ clientEventId, reason: expect.stringContaining("coalescedClientEventIds is not accepted") })));
-    expect(batch.events).toEqual([]);
-  };
-  refused(await call(`${admin}/mutate`, body));
-  const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
-  const socket = new Socket(origin.replace("http", "ws") + admin + "/ws", { headers: { ...owner, origin } });
-  await new Promise(resolve => { socket.onopen = resolve; });
-  const answer = new Promise<ServerBatch>(resolve => { socket.onmessage = e => resolve(JSON.parse(e.data).batch); });
-  socket.send(JSON.stringify({ type: "mutate", ...body }));
-  refused(await answer);
-  socket.close();
-  expect(ids(await call(`${admin}/query`, spec))).not.toContain(rid("alone"));
-});
-
 test("same-origin sockets see new groups only as admin and reject preview writes through the live policy", async () => {
   const sockets: WebSocket[] = [];
   function open(path: string) {

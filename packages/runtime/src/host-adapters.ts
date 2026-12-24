@@ -394,14 +394,6 @@ export function deserializeWalPayload(json: string): {
   return { op: deserializeOpValue(raw as RawOp) };
 }
 
-/** Every client event id an event acknowledges (its own plus coalesced ones). */
-export function eventClientIds(ev: CommittedEvent): string[] {
-  const ids = new Set<string>();
-  if (ev.clientEventId) ids.add(ev.clientEventId);
-  for (const id of ev.coalescedClientEventIds ?? []) ids.add(id);
-  return Array.from(ids);
-}
-
 /**
  * `WalStore` over Durable Object SQLite (`sb_wal`, `sb_dedup`), also used on
  * `bun:sqlite` by the single-node server. There is one instance per Durable
@@ -541,10 +533,7 @@ export class DoSqliteWalStore implements WalStore {
       );
     }
 
-    const dedupRows: Array<{ clientEventId: string; seq: number }> = [];
-    for (const ev of events) {
-      for (const cid of eventClientIds(ev)) dedupRows.push({ clientEventId: cid, seq: ev.seq });
-    }
+    const dedupRows = events.filter((ev) => ev.clientEventId);
     // 2 params per row -> max 50 rows = 100 bound params.
     const DEDUP_CHUNK = 50;
     for (let i = 0; i < dedupRows.length; i += DEDUP_CHUNK) {

@@ -519,7 +519,7 @@ fn on_message(
                         for r in &o.events {
                             let seen = filter_prefix(std::slice::from_ref(r), r.event.seq, &sender_groups, &subscriptions, 0);
                             if seen.events.is_empty() {
-                                acked.extend(r.event.client_event_id.iter().chain(r.event.coalesced_client_event_ids.iter().flatten()).cloned());
+                                acked.extend(r.event.client_event_id.clone());
                             }
                         }
                         if !acked.is_empty() {

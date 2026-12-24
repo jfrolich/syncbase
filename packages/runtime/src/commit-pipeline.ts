@@ -102,8 +102,8 @@ export interface CommitView {
   prefetchRows?(keys: RowKey[]): Promise<void> | void;
   /** Whether `id` committed before the source kept receipts, when its dedup entry is its only proof. */
   committedBeforeReceipts?(id: string): boolean | Promise<boolean>;
-  /** True when every id was already committed (a client retry). */
-  hasClientEventIds(ids: string[]): boolean | Promise<boolean>;
+  /** Whether `id` was already committed (a client retry). */
+  hasClientEventId(id: string): boolean | Promise<boolean>;
   /** Apply one committed event with per-field LWW. */
   applyEvent(ev: CommittedEvent): Promise<void>;
   /**
@@ -114,9 +114,9 @@ export interface CommitView {
   /**
    * Called synchronously once `ev` is final (sync groups attached, op
    * materialized). The view advances `headSeq()` to `ev.seq` and records the
-   * event and its client event ids.
+   * event and its client event id.
    */
-  recordCommitted(ev: CommittedEvent, clientEventIds: string[]): void;
+  recordCommitted(ev: CommittedEvent): void;
 }
 
 export interface ScopeAcl {
@@ -345,7 +345,7 @@ export async function planTransaction(ctx: CommitPipelineContext, entries: Commi
       }
       // The event carries the command's ID, so its sender drops the preview as the result shows.
       // An ID already committed (another caller's, or this one's whose receipt was pruned) must not stop the command.
-      if (hash) mutations[0] = { ...mut, clientEventId: await ctx.view.hasClientEventIds([id]) ? crypto.randomUUID() : id, coalescedClientEventIds: undefined };
+      if (hash) mutations[0] = { ...mut, clientEventId: await ctx.view.hasClientEventId(id) ? crypto.randomUUID() : id };
       const part = await planCommit({ ...ctx, maxMutationsPerBatch }, [{ ...entry, mutations }]);
       if (hash) {
         const failure = part.rejected[0];
@@ -420,7 +420,7 @@ export async function planCommit(
     pendingIds.clear();
   };
   // One transition per distinct row, even if several primitives touched it.
-  const finishEvent = ({ ev, allEventIds, rows }: PendingEvent) => {
+  const finishEvent = ({ ev, rows }: PendingEvent) => {
     const primary = ev.op;
     const ops: MutationOp[] = [];
     ev.routes = [];
@@ -452,7 +452,7 @@ export async function planCommit(
     if (!scoped) ev.op = primary.op !== "batch" && ops.length === 1 ? ops[0]! : {
       op: "batch", model: primary.model, id: primary.id, ops, ...(ev.syncGroups ? { syncGroups: ev.syncGroups } : {}),
     };
-    view.recordCommitted(ev, allEventIds);
+    view.recordCommitted(ev);
     committed.push(ev);
   };
 
@@ -464,72 +464,59 @@ export async function planCommit(
 
     if (clientVer !== undefined && clientVer < ctx.minClientSchemaVersion) {
       for (const mut of entry.mutations) {
-        const ids = mut.coalescedClientEventIds?.length
-          ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
-          : [mut.clientEventId];
-        for (const cid of ids) {
-          rejected.push({
-            clientEventId: cid,
-            reason: `upgrade_required: client schema v${clientVer} < min v${ctx.minClientSchemaVersion}`,
-          });
-        }
+        rejected.push({
+          clientEventId: mut.clientEventId,
+          reason: `upgrade_required: client schema v${clientVer} < min v${ctx.minClientSchemaVersion}`,
+        });
       }
       continue;
     }
 
     for (let idx = 0; idx < entry.mutations.length; idx++) {
       const mut = entry.mutations[idx]!;
-      const allEventIds = mut.coalescedClientEventIds?.length
-        ? Array.from(new Set([mut.clientEventId, ...mut.coalescedClientEventIds]))
-        : [mut.clientEventId];
+      const id = mut.clientEventId;
 
       // `__sb_*` models are engine-internal (e.g. `__sb_dedup`): no client may write them.
       const denied = scoped && (!ctx.scopeAcl || (!ctx.trusted && !scopeAclAllows(ctx.scopeAcl, entry.syncGroups)));
       const initialError = invalidGroups ? "invalid sync groups" : denied ? "forbidden: caller does not have access to scope" :
         hasPrivateMetadata(mut) ? "forbidden: private metadata" : shapeError(mut.op);
       if (initialError) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: initialError,
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: initialError,
+        });
         continue;
       }
 
       // Idempotency check for client retries: do not re-apply, but acknowledge
       // the already-committed IDs so clients whose original delta was dropped
       // (or who rebootstrapped from R2) can drain their pending queue cleanly.
-      if (allEventIds.some((cid) => pendingIds.has(cid))) await flush();
-      const seenBefore = view.hasClientEventIds(allEventIds);
+      if (pendingIds.has(id)) await flush();
+      const seenBefore = view.hasClientEventId(id);
       if (typeof seenBefore === "boolean" ? seenBefore : await seenBefore) {
-        for (const cid of allEventIds) ackedClientEventIds.push(cid);
+        ackedClientEventIds.push(id);
         continue;
       }
 
       if (idx >= ctx.maxMutationsPerBatch) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: `batch limit exceeded (max ${ctx.maxMutationsPerBatch})`,
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: `batch limit exceeded (max ${ctx.maxMutationsPerBatch})`,
+        });
         continue;
       }
 
       if (ctx.rateLimitPerSec > 0 && !ctx.consumeRateToken(entry.userId)) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: "rate limit exceeded",
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: "rate limit exceeded",
+        });
         ctx.onMetric?.({
           type: "reject",
           workspaceId: ctx.workspaceId,
           partitionId: ctx.partitionId,
           durationMs: 0,
-          count: allEventIds.length,
+          count: 1,
           reason: "rate_limit",
         });
         continue;
@@ -537,18 +524,16 @@ export async function planCommit(
 
       const estBytes = estimateOpBytes(mut.op);
       if (estBytes > ctx.maxMutationBytes) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: `mutation payload too large (${estBytes} > ${ctx.maxMutationBytes} bytes)`,
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: `mutation payload too large (${estBytes} > ${ctx.maxMutationBytes} bytes)`,
+        });
         ctx.onMetric?.({
           type: "reject",
           workspaceId: ctx.workspaceId,
           partitionId: ctx.partitionId,
           durationMs: 0,
-          count: allEventIds.length,
+          count: 1,
           bytes: estBytes,
           reason: "payload_too_large",
         });
@@ -558,12 +543,10 @@ export async function planCommit(
       let opToApply = mut.op;
       if (clientVer !== undefined && clientVer < ctx.schemaVersion) {
         if (!ctx.migrations.canMigrate(clientVer, ctx.schemaVersion)) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `no migration path from client schema v${clientVer} to v${ctx.schemaVersion}`,
-            });
-          }
+          rejected.push({
+            clientEventId: id,
+            reason: `no migration path from client schema v${clientVer} to v${ctx.schemaVersion}`,
+          });
           continue;
         }
         const upgraded = ctx.migrations.migrateMutationOp(
@@ -572,12 +555,10 @@ export async function planCommit(
           ctx.schemaVersion,
         );
         if (!upgraded) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `mutation dropped by schema migration v${clientVer}->v${ctx.schemaVersion}`,
-            });
-          }
+          rejected.push({
+            clientEventId: id,
+            reason: `mutation dropped by schema migration v${clientVer}->v${ctx.schemaVersion}`,
+          });
           continue;
         }
         opToApply = upgraded;
@@ -595,7 +576,7 @@ export async function planCommit(
       };
       const migrationError = sourceError(ctx, opToApply) ?? routeError(opToApply);
       if (migrationError) {
-        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: migrationError });
+        rejected.push({ clientEventId: id, reason: migrationError });
         continue;
       }
       // A scope stamps its own groups below.
@@ -617,12 +598,10 @@ export async function planCommit(
         currentRow.syncGroups.length > 0 &&
         !currentRow.syncGroups.some((g) => allowedGroups.has(g))
       ) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: "forbidden: user lacks sync group access to target row",
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: "forbidden: user lacks sync group access to target row",
+        });
         continue;
       }
 
@@ -634,12 +613,10 @@ export async function planCommit(
         rowAuth && requestedTargetGroups.length > 0 &&
         !requestedTargetGroups.every((g) => allowedGroups.has(g))
       ) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: "forbidden: user lacks sync group access to target sync groups",
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: "forbidden: user lacks sync group access to target sync groups",
+        });
         continue;
       }
 
@@ -651,12 +628,10 @@ export async function planCommit(
         requestedTargetGroups.length > 0 &&
         !requestedTargetGroups.every((g) => allowedPrefixes.some((p) => g.startsWith(p)))
       ) {
-        for (const cid of allEventIds) {
-          rejected.push({
-            clientEventId: cid,
-            reason: `forbidden: target sync groups must match allowed prefixes (${allowedPrefixes.join(", ")})`,
-          });
-        }
+        rejected.push({
+          clientEventId: id,
+          reason: `forbidden: target sync groups must match allowed prefixes (${allowedPrefixes.join(", ")})`,
+        });
         continue;
       }
 
@@ -681,7 +656,7 @@ export async function planCommit(
           }
           opToApply = original.op === "batch" ? { ...original, ops: checked } : checked[0]!;
         } catch (err) {
-          for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: err instanceof Error ? err.message : String(err) });
+          rejected.push({ clientEventId: id, reason: err instanceof Error ? err.message : String(err) });
           continue;
         }
       }
@@ -698,7 +673,7 @@ export async function planCommit(
           await ctx.stage.emit(expansion.outbox ?? [], expansion.abortLanes ?? [], domainSeq);
           return true;
         } catch (err) {
-          for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: (err as Error).message });
+          rejected.push({ clientEventId: id, reason: (err as Error).message });
           return false;
         }
       };
@@ -706,12 +681,10 @@ export async function planCommit(
         await flush();
         const def = ctx.commands.get(opToApply.name);
         if ((server ?? def)?.model !== opToApply.model || (!server && def?.serverOnly)) {
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `unknown command '${opToApply.name}'`,
-            });
-          }
+          rejected.push({
+            clientEventId: id,
+            reason: `unknown command '${opToApply.name}'`,
+          });
           continue;
         }
         let expanded: MutationOp[];
@@ -743,12 +716,10 @@ export async function planCommit(
         } catch (err) {
           if (readFailure) throw readFailure;
           const msg = err instanceof Error ? err.message : String(err);
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: server ? msg : `command '${opToApply.name}' failed: ${msg}`,
-            });
-          }
+          rejected.push({
+            clientEventId: id,
+            reason: server ? msg : `command '${opToApply.name}' failed: ${msg}`,
+          });
           continue;
         }
         if (expanded.length === 0) {
@@ -756,12 +727,10 @@ export async function planCommit(
             await stageExpansion(view.headSeq());
             continue;
           }
-          for (const cid of allEventIds) {
-            rejected.push({
-              clientEventId: cid,
-              reason: `command '${opToApply.name}' produced no operations`,
-            });
-          }
+          rejected.push({
+            clientEventId: id,
+            reason: `command '${opToApply.name}' produced no operations`,
+          });
           continue;
         }
         const cmdGroups = opToApply.syncGroups;
@@ -783,7 +752,7 @@ export async function planCommit(
 
       const error = sourceError(ctx, opToApply);
       if (error) {
-        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: error });
+        rejected.push({ clientEventId: id, reason: error });
         continue;
       }
       if (scoped) opToApply = stampScopeOp(opToApply, ctx.scopeAcl!.public ? [] : [...ctx.scopeAcl!.syncGroups]);
@@ -826,7 +795,7 @@ export async function planCommit(
         if (invalid) break;
       }
       if (invalid) {
-        for (const clientEventId of allEventIds) rejected.push({ clientEventId, reason: invalid });
+        rejected.push({ clientEventId: id, reason: invalid });
         continue;
       }
       opToApply = withoutPartition(opToApply);
@@ -834,12 +803,9 @@ export async function planCommit(
       if (expansion && !await stageExpansion(seq)) continue;
       const ev: CommittedEvent = {
         seq,
-        clientEventId: allEventIds[0]!,
+        clientEventId: id,
         op: opToApply,
         ...(ctx.partitionId ? { partitionId: ctx.partitionId } : {}),
-        ...(mut.coalescedClientEventIds?.length
-          ? { coalescedClientEventIds: [...allEventIds] }
-          : {}),
       };
 
       const rows: PendingEvent["rows"] = new Map();
@@ -853,9 +819,9 @@ export async function planCommit(
           rows.set(k, { model, id, prev, primitives: [op] });
         }
       }
-      pending.push({ ev, allEventIds, rows });
+      pending.push({ ev, rows });
       for (const k of mutationOpRowKeys(opToApply)) pendingKeys.add(`${k.model}\x1f${k.id}`);
-      for (const cid of allEventIds) pendingIds.add(cid);
+      pendingIds.add(id);
       // A batch reads other rows once applied; without `applyEvents` nothing waits.
       if (opToApply.op === "batch" || !view.applyEvents) await flush();
     }
@@ -868,7 +834,6 @@ export async function planCommit(
 /** An event `planCommit` planned, with what it read before applying it. */
 interface PendingEvent {
   ev: CommittedEvent;
-  allEventIds: string[];
   rows: Map<string, RowKey & { prev: RowState | null; primitives: MutationOp[] }>;
 }
 

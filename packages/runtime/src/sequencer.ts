@@ -46,7 +46,6 @@ import {
   OutputGate,
   type WalBatch,
   type WalStore,
-  eventClientIds,
 } from "./host-adapters.ts";
 import {
   CompactionCheckpoint,
@@ -654,7 +653,7 @@ export class WorkspaceSequencer {
         getRow: (model, id) => this._engine.get(model, id),
         getRawRow: (model, id) => this.rawRow(model, id),
         prefetchRows: (keys) => this.ensureRowsLoaded(keys),
-        hasClientEventIds: (ids) => this.hasClientEventIds(ids),
+        hasClientEventId: (id) => this.hasClientEventId(id),
         applyEvent: async (ev) => {
           this.notePreImages([ev]);
           await this.engineWrite(() =>
@@ -682,14 +681,11 @@ export class WorkspaceSequencer {
             }),
           );
         },
-        recordCommitted: (ev, clientEventIds) => {
+        recordCommitted: (ev) => {
           this._manifest.headSeq = ev.seq;
           this._wal.push(ev);
           if (this._flushThresholdBytes > 0) this._walBytes += estimateEventBytes(ev);
-          for (const cid of clientEventIds) {
-            this._dedup.set(cid, ev.seq);
-            this._rowSource?.recordDedup(cid, ev.seq);
-          }
+          this.recordDedup(ev);
           this.markDirty(ev);
           this._rowSource?.recordCommittedBatch([ev]);
         },
@@ -718,10 +714,16 @@ export class WorkspaceSequencer {
   }
 
   /** Flushed ids live in `__sb_dedup` segment rows. */
-  hasClientEventIds(ids: string[]): boolean | Promise<boolean> {
-    if (ids.every(id => this._dedup.has(id))) return true;
+  hasClientEventId(id: string): boolean | Promise<boolean> {
+    if (this._dedup.has(id)) return true;
     if (!this._rowSource || !this._manifest.flushedSeq) return false;
-    return this._rowSource.hasClientEventIds(ids);
+    return this._rowSource.hasClientEventId(id);
+  }
+
+  private recordDedup({ clientEventId, seq }: CommittedEvent): void {
+    if (!clientEventId) return;
+    this._dedup.set(clientEventId, seq);
+    this._rowSource?.recordDedup(clientEventId, seq);
   }
 
   private async committedBeforeReceipts(id: string): Promise<boolean> {
@@ -1061,10 +1063,7 @@ export class WorkspaceSequencer {
         if (ev.seq <= Math.max(flushedSeq, this._wal[this._wal.length - 1]?.seq ?? 0)) continue;
         this._wal.push(ev);
         this.markDirty(ev);
-        for (const cid of eventClientIds(ev)) {
-          this._dedup.set(cid, ev.seq);
-          this._rowSource?.recordDedup(cid, ev.seq);
-        }
+        this.recordDedup(ev);
       }
     }
     if (this._wal.length > 0) {
@@ -1605,10 +1604,10 @@ export class WorkspaceSequencer {
           }
           if (rows.length) await scratch.hydrateRows(rows);
         },
-        hasClientEventIds: ids => this.hasClientEventIds(ids.filter(id => !seen.has(id))),
+        hasClientEventId: id => seen.has(id) || this.hasClientEventId(id),
         committedBeforeReceipts: id => this.committedBeforeReceipts(id),
         applyEvent: ev => apply([ev]), applyEvents: apply,
-        recordCommitted: (ev, ids) => { head = ev.seq; for (const id of ids) seen.add(id); },
+        recordCommitted: ev => { head = ev.seq; if (ev.clientEventId) seen.add(ev.clientEventId); },
       } }, entries, position, this._receipts, this.usesReceipts && !tx);
       if (tx && plan.rejected.length) {
         plan.events.length = 0;
@@ -1652,7 +1651,7 @@ export class WorkspaceSequencer {
       if (events.length) {
         this._engine.applyCommitted({ events, rejected: [], headSeq: events.at(-1)!.seq });
         this._engineWrites++;
-        for (const ev of events) this._commitCtx.view.recordCommitted(ev, eventClientIds(ev));
+        for (const ev of events) this._commitCtx.view.recordCommitted(ev);
       }
       for (const receipt of receipts) this._receipts.set(receipt.key, receipt);
       if (this._extWal && receipts.length) this._receiptGen++;

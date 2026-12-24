@@ -197,7 +197,7 @@ describe("DoSqliteWalStore", () => {
       routes: [{ model: "Issue", id: rid("i3"), before: { groups: ["team:b"], hashes: [11] }, after: { groups: ["team:a"], hashes: [22] } }],
     });
     // More rows than one multi-row INSERT may bind (33 WAL rows, 50 dedup rows).
-    const many = Array.from({ length: 120 }, (_, i) => ev(4 + i, { coalescedClientEventIds: [`c-${4 + i}`, `co-${4 + i}`] }));
+    const many = Array.from({ length: 120 }, (_, i) => ev(4 + i));
     const restricted = ev(2, { syncGroups: ["team:a"], routes: [{ model: "Issue", id: rid("i2"), before: { groups: [], hashes: [] }, after: { groups: ["team:a"], hashes: [] } }] });
     expect(await wal.append(0, 1, batch(1, [ev(1), restricted, crdt]))).toBe("ok");
     expect(await wal.append(0, 2, batch(2, many))).toBe("ok");
@@ -210,8 +210,8 @@ describe("DoSqliteWalStore", () => {
     // Binary payloads, sync groups and the partition survive the round trip.
     expect(recovered[0]!.events[1]).toEqual({ ...restricted, partitionId: "p1" });
     expect(recovered[0]!.events[2]).toEqual({ ...crdt, partitionId: "p1" });
-    expect(wal.readDedup()).toHaveLength(3 + 240);
-    expect(wal.readDedup().find((d) => d.clientEventId === "co-50")?.seq).toBe(50);
+    expect(wal.readDedup()).toHaveLength(123);
+    expect(wal.readDedup().find((d) => d.clientEventId === "c-50")?.seq).toBe(50);
 
     // Only what the manifest does not cover yet.
     expect((await wal.recover(0, 0, 100))[0]!.firstSeq).toBe(101);
@@ -220,7 +220,7 @@ describe("DoSqliteWalStore", () => {
     await wal.trim(100);
     expect(wal.readEvents().map((e) => e.seq)).toEqual(Array.from({ length: 23 }, (_, i) => 101 + i));
     // Plain trim keeps dedup rows; consolidation with __sb_dedup rows drops them too.
-    expect(wal.readDedup()).toHaveLength(243);
+    expect(wal.readDedup()).toHaveLength(123);
     wal.deleteUpTo(123, { trimDedup: true });
     expect(wal.readEvents()).toEqual([]);
     expect(wal.readDedup()).toEqual([]);
@@ -249,14 +249,14 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
         headSeq: () => headSeq,
         getRow: (model, id) => engine.get(model, id),
         getRawRow: (model, id) => engine.getRawConfirmed(model, id),
-        hasClientEventIds: (ids) => ids.every((id) => dedup.has(id)),
+        hasClientEventId: (id) => dedup.has(id),
         applyEvent: async (e) => {
           await engine.applyServerBatch({ events: [e], rejected: [], headSeq: e.seq });
         },
-        recordCommitted: (e, ids) => {
+        recordCommitted: (e) => {
           headSeq = e.seq;
           log.push(e);
-          for (const id of ids) dedup.add(id);
+          dedup.add(e.clientEventId!);
         },
       },
     };
@@ -319,7 +319,7 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
           headSeq: () => headSeq,
           getRow: (model, id) => engine.get(model, id),
           getRawRow: (model, id) => engine.getRawConfirmed(model, id),
-          hasClientEventIds: (ids) => ids.every((id) => dedup.has(id)),
+          hasClientEventId: (id) => dedup.has(id),
           applyEvent: async (e) => {
             applied.push([e.seq]);
             await engine.applyServerBatch({ events: [e], rejected: [], headSeq: e.seq });
@@ -332,9 +332,9 @@ describe("planCommit over a plain CommitView (no sequencer, no storage)", () => 
                 },
               }
             : {}),
-          recordCommitted: (e, ids) => {
+          recordCommitted: (e) => {
             headSeq = e.seq;
-            for (const id of ids) dedup.add(id);
+            dedup.add(e.clientEventId!);
           },
         },
       };

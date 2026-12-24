@@ -62,7 +62,7 @@ export async function commit(env: Env, c: EngineConfig, entries: CommitBatchEntr
   const requests: Promise<void>[] = [];
   for (const entry of entries) {
     const refuse = (m: PendingMutation, reason: string) => {
-      const refused = [...new Set([m.clientEventId, ...m.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason }));
+      const refused = [{ clientEventId: m.clientEventId, reason }];
       rejected.push(...refused);
       if (entry.requestId) refusals.push({ requestId: entry.requestId, rejected: refused, ackedClientEventIds: [], seqs: [] });
     };

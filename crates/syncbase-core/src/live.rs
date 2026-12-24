@@ -1704,11 +1704,9 @@ impl LiveTable {
         }
         self.observe_change(e, probe, &affected, Change::Server);
         for ev in &batch.events {
-            for cid in ev.confirmed_client_ids() {
-                if let Some((tab, local_seq)) = self.origin.remove(cid) {
-                    if let Some(t) = self.tabs.get_mut(&tab) {
-                        t.confirmed.push(local_seq);
-                    }
+            if let Some((tab, local_seq)) = ev.client_event_id.as_ref().and_then(|cid| self.origin.remove(cid)) {
+                if let Some(t) = self.tabs.get_mut(&tab) {
+                    t.confirmed.push(local_seq);
                 }
             }
         }

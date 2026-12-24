@@ -633,7 +633,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// 1. Stage server events on a copy of the confirmed memtable (nothing is
     ///    mutated if any event fails to expand or validate).
     /// 2. Persist new events to the hot WAL and the manifest, then swap state.
-    /// 3. Drop confirmed (incl. coalesced) and rejected pending mutations.
+    /// 3. Drop confirmed and rejected pending mutations.
     /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
@@ -698,7 +698,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut head = self.manifest.head_seq;
         let mut new_events = Vec::new();
         for ev in &batch.events {
-            done_client_ids.extend(ev.confirmed_client_ids().cloned());
+            done_client_ids.extend(ev.client_event_id.clone());
             if let Some(vector) = &batch.partition_seqs {
                 let pid = ev.partition_id.as_ref().ok_or_else(|| Error::Validation("missing event partition".into()))?;
                 if vector.get(pid).is_none_or(|seq| *seq < ev.seq) {
@@ -2611,7 +2611,6 @@ mod tests {
                     seq: 1,
                     client_event_id: None,
                     sync_groups: None,
-                    coalesced_client_event_ids: None,
                     partition_id: None,
                     op: MutationOp::Put {
                         model: "Todo".into(),
@@ -2687,7 +2686,6 @@ mod tests {
                         seq: 2,
                         client_event_id: Some("other-user-1".into()),
                         sync_groups: None,
-                        coalesced_client_event_ids: None,
                         partition_id: None,
                         op: MutationOp::Command {
                             name: "incrementVotes".into(),
@@ -2701,7 +2699,6 @@ mod tests {
                         seq: 3,
                         client_event_id: Some("other-user-2".into()),
                         sync_groups: None,
-                        coalesced_client_event_ids: None,
                         partition_id: None,
                         op: MutationOp::CrdtUpdate {
                             model: "Todo".into(),
@@ -2745,7 +2742,6 @@ mod tests {
                     seq: 4,
                     client_event_id: Some("local-2".into()),
                     sync_groups: None,
-                    coalesced_client_event_ids: None,
                     partition_id: None,
                     op: MutationOp::CrdtUpdate {
                         model: "Todo".into(),
@@ -3068,7 +3064,6 @@ mod tests {
                     seq: 2,
                     client_event_id: Some("remote-1".into()),
                     sync_groups: None,
-                    coalesced_client_event_ids: None,
                     partition_id: None,
                     op: MutationOp::Command {
                         name: "incrementVotes".into(),
@@ -3407,7 +3402,7 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_client_ids_drop_pending_and_batch_ops_apply() {
+    fn a_batch_event_applies_its_ops() {
         let mut e = new_engine();
         e.apply_local("c1", MutationOp::CrdtUpdate {
             model: "Todo".into(),
@@ -3417,10 +3412,9 @@ mod tests {
             sync_groups: None,
         })
         .unwrap();
-        e.apply_local("c2", patch("t1", "x")).unwrap();
-        assert_eq!(e.pending_mutations().len(), 2);
+        assert_eq!(e.pending_mutations().len(), 1);
 
-        let mut ev = CommittedEvent::new(
+        let ev = CommittedEvent::new(
             1,
             Some("c1".into()),
             MutationOp::Batch {
@@ -3439,10 +3433,8 @@ mod tests {
                 sync_groups: Some(vec!["team:eng".into()]),
             },
         );
-        ev.coalesced_client_event_ids = Some(vec!["c2".into()]);
         // JSON round-trip with TS field names.
         let json = serde_json::to_string(&ev).unwrap();
-        assert!(json.contains("\"coalescedClientEventIds\":[\"c2\"]"));
         assert!(json.contains("\"op\":\"batch\""));
         assert!(!json.contains("partitionId"));
         let ev: CommittedEvent = serde_json::from_str(&json).unwrap();
@@ -3476,10 +3468,8 @@ mod tests {
         let json = r#"{"seq":5,"clientEventId":null,"op":{"op":"delete","model":"Todo","id":"t1"}}"#;
         let ev: CommittedEvent = serde_json::from_str(json).unwrap();
         assert_eq!(ev.sync_groups, None);
-        assert_eq!(ev.coalesced_client_event_ids, None);
         let out = serde_json::to_string(&ev).unwrap();
         assert!(!out.contains("\"syncGroups\""));
-        assert!(!out.contains("coalescedClientEventIds"));
     }
 
     #[test]

@@ -1604,9 +1604,6 @@ export class HostSync {
       if (ev.clientEventId) rejected.push({ clientEventId: ev.clientEventId, reason: "already_committed" });
     };
     for (const ev of b.events) {
-      for (const cid of ev.coalescedClientEventIds ?? []) {
-        if (cid !== ev.clientEventId) rejected.push({ clientEventId: cid, reason: "coalesced" });
-      }
       const pid = scope ? undefined : ev.partitionId ?? b.partitionId;
       if (pid) {
         // Per partition, events arrive in order: one at or below the cursor was applied.
@@ -1639,7 +1636,6 @@ export class HostSync {
         clientEventId: ev.clientEventId,
         op: opToRustJson(op),
         ...(pid ? { partitionId: pid } : {}),
-        ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
       });
     }
     if (!scope && b.partitionSeqs) {
@@ -1834,13 +1830,11 @@ export class HostSync {
     for (const ev of b.events) {
       if (ev.seq <= durableSeq) continue;
       if (ev.seq > this._provisionalHead) this._provisionalHead = ev.seq;
-      const ids = ev.coalescedClientEventIds?.length ? [ev.clientEventId, ...ev.coalescedClientEventIds] : [ev.clientEventId];
-      for (const cid of ids) {
-        if (!cid || this._provisional.has(cid)) continue;
-        byId ??= new Map(host.liveWrites().map((m) => [m.clientEventId, m]));
-        const m = byId.get(cid);
-        if (m) this._provisional.set(cid, { seq: ev.seq, mutation: m });
-      }
+      const cid = ev.clientEventId;
+      if (!cid || this._provisional.has(cid)) continue;
+      byId ??= new Map(host.liveWrites().map((m) => [m.clientEventId, m]));
+      const m = byId.get(cid);
+      if (m) this._provisional.set(cid, { seq: ev.seq, mutation: m });
     }
   }
 

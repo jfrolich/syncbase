@@ -38,7 +38,7 @@ const ROTATE_BYTES: u64 = 16 << 20;
 pub const PREALLOC_BYTES: u64 = 4 << 20;
 const HEADER: usize = 8;
 /// First bytes of a binary event list (a JSON array starts with `[`).
-pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x03";
+pub const EVENTS_MAGIC: &[u8; 4] = b"SBE\x04";
 
 /// What the server knows of a committed event beyond the event: the row's
 /// sync groups after it, and each row's audience before and after. Kept in the WAL record, so
@@ -292,8 +292,8 @@ pub fn decode_payload(payload: &[u8]) -> Result<Vec<(CommittedEvent, Option<Even
 // ---------------------------------------------------------------------------
 
 /// `EVENTS_MAGIC | varint count | event*`. An event is `varint seq`, the
-/// optional client event id, the op, the optional `sync_groups`,
-/// coalesced ids and partition of the event, then the [`EventGroups`].
+/// optional client event id, the op, the optional `sync_groups` and
+/// partition of the event, then the [`EventGroups`].
 /// Strings are `u32 length | UTF-8`, values [`Value::encode`].
 pub fn encode_events(
     w: &mut BinWriter,
@@ -307,7 +307,6 @@ pub fn encode_events(
         opt_str(w, ev.client_event_id.as_deref());
         op(w, &ev.op);
         opt_strs(w, ev.sync_groups.as_deref());
-        opt_strs(w, ev.coalesced_client_event_ids.as_deref());
         opt_str(w, ev.partition_id.as_deref());
         let g = groups(ev.seq).unwrap_or_default();
         strs(w, &g.after);
@@ -341,7 +340,6 @@ fn decode_events(bytes: &[u8]) -> Result<Vec<(CommittedEvent, EventGroups)>> {
         let op = read_op(&mut r)?;
         let mut ev = CommittedEvent::new(seq, client_event_id, op);
         ev.sync_groups = read_opt_strs(&mut r)?;
-        ev.coalesced_client_event_ids = read_opt_strs(&mut r)?;
         ev.partition_id = read_opt_str(&mut r)?;
         let after = read_strs(&mut r)?;
         let mut routes = Vec::new();

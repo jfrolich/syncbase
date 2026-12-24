@@ -513,7 +513,6 @@ export class RowSource {
   ): void {
     for (const ev of events) {
       if (ev.clientEventId) this.recordDedup(ev.clientEventId, ev.seq);
-      for (const cid of ev.coalescedClientEventIds ?? []) this.recordDedup(cid, ev.seq);
       this.takeCachedAsBase(compound(ev.op.model, ev.op.id));
       if (ev.op.op === "batch") {
         for (const inner of ev.op.ops) this.takeCachedAsBase(compound(inner.model, inner.id));
@@ -655,13 +654,5 @@ export class RowSource {
   /** Hot dedup map first, then the `__sb_dedup` row in segments. */
   async hasClientEventId(clientEventId: string): Promise<boolean> {
     return (await this.lookupClientEventSeq(clientEventId)) !== null;
-  }
-
-  /** True when every id was committed before. One batched segment lookup for the ids not hot. */
-  async hasClientEventIds(clientEventIds: readonly string[]): Promise<boolean> {
-    const cold = clientEventIds.filter((id) => !this._hotDedup.has(id));
-    if (cold.length === 0) return true;
-    const rows = await this.getSegmentRows(cold.map((id) => ({ model: DEDUP_MODEL, id })));
-    return cold.every((id) => rows.has(compound(DEDUP_MODEL, id)));
   }
 }

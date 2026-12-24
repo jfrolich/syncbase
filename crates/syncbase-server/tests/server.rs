@@ -35,7 +35,6 @@ fn mutation(cid: &str, op: &str) -> Mutation {
     with_rids(&mut op);
     Mutation {
         client_event_id: cid.into(),
-        coalesced_client_event_ids: Vec::new(),
         op: value::mutation_op(&js(&op.to_string())),
     }
 }
@@ -288,7 +287,6 @@ async fn a_row_id_that_is_not_a_lowercase_uuid_is_refused_on_every_kind_of_write
     };
     let send = |cid: String, op: serde_json::Value| Mutation {
         client_event_id: cid,
-        coalesced_client_event_ids: Vec::new(),
         op: value::mutation_op(&js(&op.to_string())),
     };
     for id in &bad {

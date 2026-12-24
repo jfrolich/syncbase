@@ -72,11 +72,6 @@ export class FanoutDO extends DurableObject {
       if (identity.trusted && Array.isArray(op.syncGroups)) for (const g of op.syncGroups) groups.add(g);
       return { clientEventId, localSeq, op };
     });
-    // Only a server merges writes. Every ID the request names gets an answer, and nothing commits.
-    if (entry.mutations.some(m => m.coalescedClientEventIds?.length)) {
-      const ids = new Set(entry.mutations.flatMap(m => [m.clientEventId, ...m.coalescedClientEventIds ?? []]));
-      return { events: [], headSeq: 0, rejected: Array.from(ids, clientEventId => ({ clientEventId, reason: "coalescedClientEventIds is not accepted from a client: send each write on its own" })) };
-    }
     // Authenticated role sets must stay separate even for two tokens for the same user.
     const batch = await this.get().submitMutations({ userId: JSON.stringify(identity), syncGroups: [...groups], mutations, clientSchemaVersion: entry.clientSchemaVersion }, socket);
     if (!identity.trusted) batch.events = batch.events.filter(e => !e.syncGroups?.length || e.syncGroups.some(g => groups.has(g)));

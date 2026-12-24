@@ -208,8 +208,6 @@ export interface CommittedEvent {
   syncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;
-  /** Additional clientEventIds merged into this event. */
-  coalescedClientEventIds?: string[];
 }
 
 export interface StreamRelayFrame extends RowKey {
@@ -226,8 +224,6 @@ export interface PendingMutation {
   localSeq: number;
   clientEventId: string;
   op: MutationOp;
-  /** Additional clientEventIds collapsed into this mutation by a pre-sequencer coalescer. */
-  coalescedClientEventIds?: string[];
 }
 
 export interface RejectedEvent {

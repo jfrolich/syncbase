@@ -147,32 +147,21 @@ pub struct CommittedEvent {
     /// Row sync groups resolved by the Sequencer at commit time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_groups: Option<Vec<String>>,
-    /// Additional client event ids folded into this event by write coalescing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coalesced_client_event_ids: Option<Vec<String>>,
     /// Sequencer partition that committed this event (partitioned workspaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_id: Option<String>,
 }
 
 impl CommittedEvent {
-    /// Event without coalescing/partition metadata.
+    /// Event without partition metadata.
     pub fn new(seq: u64, client_event_id: Option<String>, op: MutationOp) -> Self {
         Self {
             seq,
             client_event_id,
             op,
             sync_groups: None,
-            coalesced_client_event_ids: None,
             partition_id: None,
         }
-    }
-
-    /// Every client event id this event confirms (primary + coalesced).
-    pub fn confirmed_client_ids(&self) -> impl Iterator<Item = &String> {
-        self.client_event_id
-            .iter()
-            .chain(self.coalesced_client_event_ids.iter().flatten())
     }
 }
 

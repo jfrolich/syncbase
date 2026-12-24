@@ -247,13 +247,7 @@ export class WorkspaceFanout implements FanoutTarget {
       return Promise.resolve({ events: [], rejected: [], headSeq: this.currentHeadSeq() });
     }
     return new Promise<ServerBatch>((resolve, reject) => {
-      const eventIds = new Set<string>();
-      for (const m of params.mutations) {
-        eventIds.add(m.clientEventId);
-        if (m.coalescedClientEventIds) {
-          for (const cid of m.coalescedClientEventIds) eventIds.add(cid);
-        }
-      }
+      const eventIds = new Set(params.mutations.map(m => m.clientEventId));
       const write = {
         httpWaiter: { eventIds, resolve, reject, socket },
         userId: params.userId,
@@ -428,7 +422,7 @@ export class WorkspaceFanout implements FanoutTarget {
       );
       if (valid.length === 0) return;
       if (att.readOnly) {
-        const rejected = valid.flatMap(m => [...new Set([m.clientEventId, ...m.coalescedClientEventIds ?? []])].map(clientEventId => ({ clientEventId, reason: "forbidden: read-only scope" })));
+        const rejected = valid.map(m => ({ clientEventId: m.clientEventId, reason: "forbidden: read-only scope" }));
         const reply = { type: "delta", batch: { headSeq: 0, events: [], rejected } };
         ws.send(att.binary ? encodeWire(reply) : JSON.stringify(reply));
         return;
@@ -1030,9 +1024,7 @@ export class WorkspaceFanout implements FanoutTarget {
   private routeSubmission(item: BufferedWrite, requestId: string, res: ServerBatch & { requestResults?: RequestResult[] }) {
     const results = res.requestResults?.filter(r => r.requestId === requestId);
     const owners = new Map<string, HibernatableWebSocket>();
-    if (item.socket) for (const m of item.mutations) {
-      for (const id of [m.clientEventId, ...m.coalescedClientEventIds ?? []]) owners.set(id, item.socket);
-    }
+    if (item.socket) for (const m of item.mutations) owners.set(m.clientEventId, item.socket);
     const waiters = item.httpWaiter ? [item.httpWaiter] : [];
     if (!results) return this.routeBatchResults(res, owners, waiters);
     const events = res.events.filter(e => results.some(r => r.partitionId === e.partitionId && r.seqs.includes(e.seq)));
@@ -1088,12 +1080,10 @@ export class WorkspaceFanout implements FanoutTarget {
     const hides = this.hiddenEvents();
     const ackedIds = new Set(res.ackedClientEventIds);
     for (const ev of res.events) {
-      const ids = writeIds(ev);
-      const blind = new Set([...new Set(ids.map(cid => ownerByEventId.get(cid)))].filter(owner => owner && hides(owner, ev)));
-      for (const cid of ids) {
-        if (blind.has(ownerByEventId.get(cid))) ackedIds.add(cid);
-        else ackedIds.delete(cid);
-      }
+      const id = ev.clientEventId;
+      const owner = id && ownerByEventId.get(id);
+      if (owner && hides(owner, ev)) ackedIds.add(id);
+      else if (id) ackedIds.delete(id);
     }
     if (ackedIds.size > 0) {
       const acksByOwner = new Map<HibernatableWebSocket, string[]>();
@@ -1127,11 +1117,8 @@ export class WorkspaceFanout implements FanoutTarget {
       const matchedRejected = res.rejected.filter((r) => w.eventIds.has(r.clientEventId));
       const acked = res.ackedClientEventIds?.filter(id => w.eventIds.has(id)) ?? [];
       // What a command wrote reaches its caller through the filtered stream only.
-      const matchedEvents = res.events.filter(ev => {
-        const ids = writeIds(ev);
-        return ids.some(id => w.eventIds.has(id)) && !ids.some(id => acked.includes(id));
-      });
-      if (w.socket) for (const ev of matchedEvents) if (hides(w.socket, ev)) acked.push(...writeIds(ev));
+      const matchedEvents = res.events.filter(({ clientEventId: id }) => id && w.eventIds.has(id) && !acked.includes(id));
+      if (w.socket) for (const ev of matchedEvents) if (hides(w.socket, ev)) acked.push(ev.clientEventId!);
       if (!matchedEvents.length && (acked.length || matchedRejected.length)) {
         w.resolve({ events: [], rejected: matchedRejected, ...(acked.length && { ackedClientEventIds: acked }), headSeq: 0 });
         continue;
@@ -1252,11 +1239,6 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     );
   }
-}
-
-/** The ids of the client writes an event carries. */
-function writeIds(ev: CommittedEvent): string[] {
-  return [...new Set([...ev.clientEventId ? [ev.clientEventId] : [], ...ev.coalescedClientEventIds ?? []])];
 }
 
 function serializeOpForJson(op: CommittedEvent["op"]): unknown {

@@ -183,7 +183,6 @@ export class ScopeSources {
       for (const ev of batch.events) {
         this.deps.clear(key, affected(ev.op), ev.seq);
         if (ev.clientEventId) s.sent.delete(ev.clientEventId);
-        for (const id of ev.coalescedClientEventIds ?? []) s.sent.delete(id);
       }
       for (const id of batch.ackedClientEventIds ?? []) s.sent.delete(id);
       for (const r of batch.rejected) s.sent.delete(r.clientEventId);

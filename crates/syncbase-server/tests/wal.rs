@@ -91,7 +91,6 @@ fn every_kind() -> Vec<CommittedEvent> {
             let mut ev =
                 CommittedEvent::new(i as u64 + 1, (i % 2 == 0).then(|| format!("c{i}")), op);
             if i == 1 {
-                ev.coalesced_client_event_ids = Some(g(&["c1", "x1"]));
                 ev.sync_groups = Some(g(&["a"]));
                 ev.partition_id = Some("p".into());
             }

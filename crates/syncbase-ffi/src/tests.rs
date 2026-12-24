@@ -1127,7 +1127,7 @@ fn server_rows_hydrate_and_read_back_as_plain_values() {
 }
 
 #[test]
-fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
+fn server_batches_settle_acked_held_and_rejected_writes() {
     let e = canvas_engine();
     hydrate_server(&e, vec![server_node("c1", json!(10), 5)], 10);
     let patch = |field: &str, v: Json| json!({ "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { field: v } });
@@ -1159,14 +1159,14 @@ fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
     let back: Json = serde_json::from_str(&decode_wire_json(frame).unwrap()).unwrap();
     assert_eq!(back["mutations"], sent);
 
-    // me:1 commits as itself; me:2 folded into another client's event; me:3 already committed
+    // me:1 and me:2 commit as themselves; me:3 already committed
     // (the server's ack); me:4 rejected, so its optimistic value goes.
     apply_server(
         &e,
         json!({
             "events": [
                 { "seq": 11, "clientEventId": "me:1", "op": { "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { "text": "mine" }, "syncGroups": ["board:main"] }, "syncGroups": ["board:main"] },
-                { "seq": 12, "clientEventId": "peer:1", "coalescedClientEventIds": ["peer:1", "me:2"], "op": { "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { "y": 99 } } }
+                { "seq": 12, "clientEventId": "me:2", "op": { "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { "y": 99 } } }
             ],
             "rejected": [{ "clientEventId": "me:4", "reason": "forbidden" }],
             "ackedClientEventIds": ["me:3"],

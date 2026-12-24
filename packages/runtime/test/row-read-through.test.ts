@@ -482,7 +482,6 @@ describe("RowSource point lookups", () => {
     const ev: CommittedEvent = {
       seq: 2,
       clientEventId: "c-2",
-      coalescedClientEventIds: ["c-2", "c-2b"],
       op: { op: "patch", model: "Issue", id: "a", fields: { title: "hot" } },
     };
     const hot: RowState = { ...scalarRow(1, { title: "old", votes: 1 }), updatedSeq: 2 };
@@ -491,28 +490,24 @@ describe("RowSource point lookups", () => {
     expect((await source.getRawRow("Issue", "a"))!.fields.title).toMatchObject({ value: "hot" });
     expect(source.overlayRowCount).toBe(1);
     expect(await source.hasClientEventId("c-2")).toBe(true);
-    expect(await source.hasClientEventId("c-2b")).toBe(true);
     expect(await source.hasClientEventId("c-3")).toBe(false);
 
     // Consolidation writes the row and its dedup rows, then the overlay is dropped.
     await addSegment("l0", 0, [
       { key: issue("a"), row: hot },
       encodeDedupRow("c-2", 2, 1700000000000),
-      encodeDedupRow("c-2b", 2, 1700000000000),
     ]);
     source.markFlushed(2);
     expect(source.overlayRowCount).toBe(0);
     expect(source.hotDedupSize).toBe(0);
     expect((await source.getRawRow("Issue", "a"))!.fields.title).toMatchObject({ value: "hot" });
-    expect(await source.lookupClientEventSeq("c-2b")).toBe(2);
-    expect(await source.hasClientEventIds(["c-2", "c-2b"])).toBe(true);
-    expect(await source.hasClientEventIds(["c-2", "c-3"])).toBe(false);
+    expect(await source.lookupClientEventSeq("c-2")).toBe(2);
 
     // Without overlay rows, a commit still invalidates the cached segment state.
     const cold = new RowSource({ store, codec, segments: () => segments, segmentKey });
     await cold.getRawRow("Issue", "a");
     expect(cold.cachedRowCount).toBe(1);
-    cold.recordCommittedBatch([{ ...ev, seq: 3, clientEventId: "c-4", coalescedClientEventIds: undefined }]);
+    cold.recordCommittedBatch([{ ...ev, seq: 3, clientEventId: "c-4" }]);
     expect(cold.cachedRowCount).toBe(0);
     expect(cold.hasHotClientEventId("c-4")).toBe(true);
   });
@@ -651,7 +646,6 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       {
         localSeq: 3,
         clientEventId: "c-3",
-        coalescedClientEventIds: ["c-3", "c-3b", "c-3c"],
         op: { op: "patch", model: "Issue", id: rid("i1"), fields: { title: "three" } },
       },
     ],
@@ -663,7 +657,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     let { seq } = await openSeq(sql, store);
     const first = await seq.commitMultiUserBatch([firstBatch()]);
     expect(first.events.map((e) => e.seq)).toEqual([1, 2, 3]);
-    expect(count(sql, "sb_dedup")).toBe(5);
+    expect(count(sql, "sb_dedup")).toBe(3);
 
     const meta = await seq.flushL0ToR2();
     // Consolidation trims WAL and dedup table: the ids now live in the segment.
@@ -677,14 +671,12 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
       ["c-1", 1],
       ["c-2", 2],
       ["c-3", 3],
-      ["c-3b", 3],
-      ["c-3c", 3],
     ]);
     expect(dedupRows.every((d) => d.createdAt > 1_600_000_000_000)).toBe(true);
     // The manifest records both user key bounds and dedup key bounds separately.
-    expect(meta!.rowCount).toBe(6);
+    expect(meta!.rowCount).toBe(4);
     expect(meta!.maxKey).toEqual({ model: "Issue", id: rid("i1") });
-    expect(meta!.dedupMaxKey).toEqual({ model: DEDUP_MODEL, id: "c-3c" });
+    expect(meta!.dedupMaxKey).toEqual({ model: DEDUP_MODEL, id: "c-3" });
 
     // ---- Cold restart: nothing in SQLite remembers the ids. ----------------
     ({ seq } = await openSeq(sql, store));
@@ -692,20 +684,11 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     const retry = await seq.commitMultiUserBatch([firstBatch()]);
     expect(retry.events).toEqual([]);
     expect(retry.rejected).toEqual([]);
-    expect(retry.ackedClientEventIds).toEqual(["c-1", "c-2", "c-3", "c-3b", "c-3c"]);
+    expect(retry.ackedClientEventIds).toEqual(["c-1", "c-2", "c-3"]);
     expect(retry.headSeq).toBe(3);
     expect(store.fullReadCount).toBe(0);
     // The upvote was not applied a second time.
     expect((await seq.getAuthoritativeRow("Issue", rid("i1")))!.fields.votes).toMatchObject({ value: 6 });
-
-    // A retry carrying only a coalesced id is acknowledged too.
-    const coalescedRetry = await seq.commitBatch({
-      userId: "ann",
-      syncGroups: ["team:a"],
-      mutations: [{ localSeq: 9, clientEventId: "c-3b", op: { op: "patch", model: "Issue", id: rid("i1"), fields: { title: "three" } } }],
-    });
-    expect(coalescedRetry.events).toEqual([]);
-    expect(coalescedRetry.ackedClientEventIds).toEqual(["c-3b"]);
 
     // A new id commits, and a mixed batch only commits the new one.
     const mixed = await seq.commitBatch({
@@ -728,7 +711,7 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     ({ seq } = await openSeq(sql, store));
     const afterCompaction = await seq.commitMultiUserBatch([firstBatch()]);
     expect(afterCompaction.events).toEqual([]);
-    expect(afterCompaction.ackedClientEventIds).toHaveLength(5);
+    expect(afterCompaction.ackedClientEventIds).toEqual(["c-1", "c-2", "c-3"]);
     expect(seq.manifest.headSeq).toBe(4);
   });
 
@@ -839,15 +822,15 @@ describe("RFC 0002 Phase 2: __sb_dedup system rows", () => {
     });
     const obj = await store.get(seq.segmentR2Key(compacted!.id));
     const rows = codec.readRows(new Uint8Array(await obj!.arrayBuffer()));
-    expect(rows.filter((r) => r.key.model === DEDUP_MODEL).map((r) => r.key.id)).toEqual(["c-3", "c-3b", "c-3c", "c-late"]);
+    expect(rows.filter((r) => r.key.model === DEDUP_MODEL).map((r) => r.key.id)).toEqual(["c-3", "c-late"]);
     expect(rows.filter((r) => r.key.model === "Issue")).toHaveLength(1);
-    expect(compacted!.rowCount).toBe(5);
+    expect(compacted!.rowCount).toBe(3);
 
     ({ seq } = await openSeq(sql, store));
     // Inside the window: still acknowledged.
     const kept = await seq.commitBatch({ userId: "ann", syncGroups: ["team:a"], mutations: [firstBatch().mutations[2]!] });
     expect(kept.events).toEqual([]);
-    expect(kept.ackedClientEventIds).toEqual(["c-3", "c-3b", "c-3c"]);
+    expect(kept.ackedClientEventIds).toEqual(["c-3"]);
     // Past the window: the id is forgotten, so the retry is a new commit.
     const expired = await seq.commitBatch({ userId: "ann", syncGroups: ["team:a"], mutations: [firstBatch().mutations[1]!] });
     expect(expired.events.map((e) => e.clientEventId)).toEqual(["c-2"]);

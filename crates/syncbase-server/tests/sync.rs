@@ -548,7 +548,6 @@ fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRe
             .into_iter()
             .map(|(cid, op)| Mutation {
                 client_event_id: cid.into(),
-                coalesced_client_event_ids: Vec::new(),
                 op: value::mutation_op(&js(op)),
             })
             .collect(),

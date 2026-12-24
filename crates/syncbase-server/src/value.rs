@@ -331,9 +331,7 @@ pub fn mutation_op(v: &WireValue) -> Result<MutationOp, String> {
 pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
     let ev = &r.event;
     let after = &r.groups.after;
-    e.obj(
-        3 + usize::from(!after.is_empty()) + usize::from(ev.coalesced_client_event_ids.is_some()),
-    );
+    e.obj(3 + usize::from(!after.is_empty()));
     e.key("seq");
     seq(e, ev.seq);
     e.key("clientEventId");
@@ -346,10 +344,6 @@ pub fn record<E: Emit + ?Sized>(e: &mut E, r: &Record) {
     if !after.is_empty() {
         e.key("syncGroups");
         str_array(e, after);
-    }
-    if let Some(c) = &ev.coalesced_client_event_ids {
-        e.key("coalescedClientEventIds");
-        str_array(e, c);
     }
     e.end();
 }
@@ -1121,14 +1115,13 @@ mod tests {
     #[test]
     fn records_write_as_the_client_reads_them() {
         let op = mutation_op(&parse_json(br#"{"op":"patch","model":"Issue","id":"i1","fields":{"status":"done","n":5,"meta":{"k":[1]}},"syncGroups":["t:2"]}"#).unwrap()).unwrap();
-        let mut ev = syncbase_core::CommittedEvent::new(7, Some("c1".into()), op);
-        ev.coalesced_client_event_ids = Some(vec!["c1".into(), "c0".into()]);
+        let ev = syncbase_core::CommittedEvent::new(7, Some("c1".into()), op);
         let groups = crate::wal::EventGroups {
             after: vec!["t:2".into()],
             routes: vec![],
         };
         let r = Record::new(ev, groups);
-        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"],"coalescedClientEventIds":["c1","c0"]}"#;
+        let expected = r#"{"seq":7,"clientEventId":"c1","op":{"op":"patch","model":"Issue","id":"i1","fields":{"meta":{"k":[1]},"n":5,"status":"done"},"syncGroups":["t:2"]},"syncGroups":["t:2"]}"#;
         let mut json = Json::default();
         record(&mut json, &r);
         assert_eq!(String::from_utf8(json.finish()).unwrap(), expected);

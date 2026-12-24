@@ -2,7 +2,7 @@
 //!
 //! Random sequences of `apply_local`, `apply_local_to_overlay`,
 //! `create_overlay`, `promote_overlay`, `discard_overlay`, `evict_rows`, and
-//! `apply_server_batch` (confirmations, coalesced confirmations, rejections,
+//! `apply_server_batch` (confirmations, rejections,
 //! other users' writes, and commands that go stale) drive one engine. After
 //! every step:
 //! - `view()` equals the confirmed state plus the remaining pending mutations
@@ -230,9 +230,8 @@ enum Action {
     Flush,
     Compact,
     Server {
-        /// Pending entries (by index) the server confirms, optionally two at a
-        /// time as one coalesced event.
-        confirm: Vec<(prop::sample::Index, bool)>,
+        /// Pending entries (by index) the server confirms.
+        confirm: Vec<prop::sample::Index>,
         reject: Vec<prop::sample::Index>,
         others: Vec<MutationOp>,
     },
@@ -311,7 +310,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => Just(Action::Flush),
         1 => Just(Action::Compact),
         4 => (
-            prop::collection::vec((any::<prop::sample::Index>(), any::<bool>()), 0..3),
+            prop::collection::vec(any::<prop::sample::Index>(), 0..3),
             prop::collection::vec(any::<prop::sample::Index>(), 0..2),
             prop::collection::vec(prop_oneof![3 => primitive(), 1 => command("inc")], 0..3),
         )
@@ -447,24 +446,11 @@ impl Harness {
                 let mut events = Vec::new();
                 let mut done: BTreeSet<String> = BTreeSet::new();
                 if !pending.is_empty() {
-                    for (idx, coalesce) in confirm {
-                        let i = idx.index(pending.len());
-                        let p = &pending[i];
+                    for idx in confirm {
+                        let p = &pending[idx.index(pending.len())];
                         seq += 1;
-                        let mut ev = CommittedEvent::new(seq, Some(p.client_event_id.clone()), p.op.clone());
+                        events.push(CommittedEvent::new(seq, Some(p.client_event_id.clone()), p.op.clone()));
                         done.insert(p.client_event_id.clone());
-                        if *coalesce && i + 1 < pending.len() {
-                            let q = &pending[i + 1];
-                            ev.op = MutationOp::Batch {
-                                model: "Todo".into(),
-                                id: p.op.row_key().id,
-                                ops: vec![p.op.clone(), q.op.clone()],
-                                sync_groups: None,
-                            };
-                            ev.coalesced_client_event_ids = Some(vec![q.client_event_id.clone()]);
-                            done.insert(q.client_event_id.clone());
-                        }
-                        events.push(ev);
                     }
                 }
                 for op in others {

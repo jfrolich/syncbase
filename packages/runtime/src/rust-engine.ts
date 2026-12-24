@@ -157,7 +157,6 @@ export class RustEngine {
       clientEventId: string | null;
       op: Record<string, unknown>;
       syncGroups?: string[];
-      coalescedClientEventIds?: string[];
       partitionId?: string;
     }> = [];
 
@@ -168,14 +167,6 @@ export class RustEngine {
     };
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
-      if (ev.coalescedClientEventIds) {
-        for (const cid of ev.coalescedClientEventIds) {
-          doneIds.add(cid);
-          if (cid !== ev.clientEventId) {
-            rustRejected.push({ clientEventId: cid, reason: "coalesced" });
-          }
-        }
-      }
 
       const partitionId = ev.partitionId ?? batch.partitionId;
       if (partitionId) {
@@ -195,7 +186,6 @@ export class RustEngine {
               : ev.clientEventId,
           op: opToRustJson(expanded[i]!),
           ...(ev.syncGroups ? { syncGroups: ev.syncGroups } : {}),
-          ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
           ...(partitionId ? { partitionId } : {}),
         });
       }

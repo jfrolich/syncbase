@@ -322,7 +322,6 @@ describe("RFC 0002 Phase 3: delta packs", () => {
         op: { op: "crdtUpdate", model: "Issue", id: rid("i-2"), field: "notes", update: new Uint8Array([1, 2, 250, 0]) },
         syncGroups: ["team:b"],
         routes: [{ model: "Issue", id: rid("i-2"), before: { groups: ["team:a"], hashes: [] }, after: { groups: ["team:b"], hashes: [] } }],
-        coalescedClientEventIds: ["c-2", "c-2b"],
       },
     ];
     const bytes = encodeDeltaPack(events, { blockTargetBytes: 64 });
@@ -334,7 +333,6 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     const crdt = decoded.events[1]!;
     expect(crdt.op.op === "crdtUpdate" && Array.from(crdt.op.update)).toEqual([1, 2, 250, 0]);
     expect(crdt.routes).toEqual(events[2]!.routes);
-    expect(crdt.coalescedClientEventIds).toEqual(["c-2", "c-2b"]);
     // Block index: a public event makes its block unskippable, groups a row left are indexed.
     const blockOf = (seq: number) => decoded.footer.blocks.find((b) => b.firstSeq <= seq && b.lastSeq >= seq)!;
     expect(blockOf(1).syncGroups).toEqual([]);

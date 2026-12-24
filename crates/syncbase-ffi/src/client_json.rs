@@ -424,10 +424,9 @@ pub fn mutations_from_engine(pending: &Value) -> Result<Value> {
 /// `HostSync.engineBatch` for a stream without partitions: the engine's batch
 /// for a server batch (`delta` frame or `/sync/delta` page) applied over a
 /// replica at `head`, or `None` when it changes nothing. Writes the server
-/// answered as already committed (`ackedClientEventIds`), folded into another
-/// event (`coalescedClientEventIds`), or carried by an event the replica
-/// already holds settle like rejected ones, so the engine drops them from
-/// the pending queue.
+/// answered as already committed (`ackedClientEventIds`), or carried by an
+/// event the replica already holds, settle like rejected ones, so the engine
+/// drops them from the pending queue.
 pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
     let mut rejected: Vec<Value> = batch
         .get("rejected")
@@ -457,16 +456,6 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         .flatten()
     {
         let primary = ev.get("clientEventId").cloned().unwrap_or(Value::Null);
-        for cid in ev
-            .get("coalescedClientEventIds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if *cid != primary {
-                settle(&mut rejected, cid, "coalesced");
-            }
-        }
         let seq = ev
             .get("seq")
             .and_then(Value::as_u64)
@@ -499,9 +488,6 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         let mut out = json!({ "seq": seq, "clientEventId": primary, "op": op_to_engine(&op)? });
         if let Some(pid) = ev.get("partitionId").or_else(|| batch.get("partitionId")) {
             out["partitionId"] = pid.clone();
-        }
-        if let Some(c) = ev.get("coalescedClientEventIds").filter(|c| c.is_array()) {
-            out["coalescedClientEventIds"] = c.clone();
         }
         events.push(out);
     }
