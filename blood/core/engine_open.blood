@@ -9,13 +9,16 @@ pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transform
     sweep_orphans(m)
     let caches = ReadCaches.new()
     for s in m.segments { caches.load_segment(s.id,m,transformer)? }
+    let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: move caches }
+    let events = WalStore.read_events(e.manifest.replay_from())?
+    if e.manifest.replay.is_empty() && events.is_empty() { return e }
     // Replay changes the head and memtable. Its immutable base lookup only
     // needs the segment directory; move it aside instead of cloning the root.
     let base = Manifest.new()
-    base.segments = std.mem.take(mut m.segments)
-    let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: ReadCaches.new() }
+    base.segments = std.mem.take(mut e.manifest.segments)
+    caches = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let broken: Option<ObjectError> = .None
-    replay_log(mut e,{ key => flushed_lookup(base,transformer,mut caches,key,mut broken) }) catch { err => { store_failure(broken)?; fail err } }
+    replay_log(mut e,events,{ key => flushed_lookup(base,transformer,mut caches,key,mut broken) }) catch { err => { store_failure(broken)?; fail err } }
     e.manifest.segments = move base.segments
     e.caches = move caches
     e
@@ -34,7 +37,7 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
     e.frozen = .None
     e.bases = FlushedBases {}
     e.replay_logged = 0
-    e.deleted = std.BTreeMap.new<str,DocSet64>()
+    e.deleted.clear()
     e.caches.clear()
     delete_objects(obsolete)
     after_rebase(mut e,move touched)?
@@ -99,7 +102,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
     for name in move e.named.keys_cloned() {
         let .Some(ov) = e.named.remove(name) else { fail Error.Corrupt }
         let result = try ov.materialized.reindex(e.schema)
-        e.named.insert(move name,move ov)
+        let _ = e.named.insert(move name,move ov)
         if result.is_err() { fail Error.Corrupt }
     }
     relens(mut e.bases,e.schema)?
@@ -113,7 +116,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
         WalStore.save_manifest(next)?
         e.manifest = move next
         e.next_segment_num = num
-        e.deleted = std.BTreeMap.new<str,DocSet64>()
+        e.deleted.clear()
         delete_objects(obsolete)
         return .None
     }
@@ -122,7 +125,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
     WalStore.save_manifest(next)?
     e.manifest = move next
     e.next_segment_num = num
-    e.deleted = std.BTreeMap.new<str,DocSet64>()
+    e.deleted.clear()
     e.caches.keep_segment(out.0.id,move out.0.footer)
     for id in out.1 {
         let _ = (try ObjectStore.delete(id)).is_ok()

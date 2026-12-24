@@ -90,7 +90,7 @@ priv fn live_mutate(mut s: Engine, tab: u32, mut r: syncbase.core.Input)
     }
     put_none()
     // A re-send answers nothing too, and leaves no reject that asks for the reason.
-    if unknown is .Some(name) { s.rejects.insert(id, "unknown command: $name") } else if why(0) is .Some(text) { s.rejects.insert(id, text) }
+    if unknown is .Some(name) { let _ = s.rejects.insert(id, "unknown command: $name") } else if why(0) is .Some(text) { let _ = s.rejects.insert(id, text) }
 }
 
 priv fn has_failed(s: Engine, tab: u32) -> bool {

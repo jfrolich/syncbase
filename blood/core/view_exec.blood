@@ -59,7 +59,7 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
     if v.overlays.is_empty() { return out }
     let versions: Vec<u64> = [l.version() for l in out.layers]
     // Taken out, since a miss reads through the caches.
-    let cache = std.mem.replace(mut caches.versions, FlushedVersions {})
+    let cache = caches.versions.try_pop() ?? FlushedVersions {}
     cache.settle(v.manifest)
     let at = cache.views.find_index({ x => x.0 == model && x.1 == versions }) ?? cache.views.len()
     if at == cache.views.len() {
@@ -70,7 +70,7 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
     }
     out.masked.union_with(cache.views[at].2.ids)
     add_stats(mut out.stats, cache.views[at].2.stats)
-    caches.versions = cache
+    caches.versions.push(cache)
     out
 }
 
@@ -154,8 +154,55 @@ pub fn ReadView.query(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>, 
     result
 }
 
+/// The number of matches if one list, or a range of them, in memory has it. Most counts are of
+/// this kind, and an execution takes longer to set up than to run for them.
+priv fn ReadView.count_in_memory(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>) -> Option<u64> {
+    if filter.is_some() || spec.distinct_by.is_some() || !v.manifest.segments.is_empty() || !v.manifest.index.runs.is_empty() { return .None }
+    let model = v.schema.get_model(spec.model)?
+    let rows: Option<view ModelPostings> = .None
+    for l in v.layers() {
+        if l.rows_only() { return .None }
+        if l.model(spec.model) is .Some(m) {
+            // Of two versions of a row only the upper one counts.
+            if rows.is_some() || !m.dead.is_empty() { return .None }
+            rows = .Some(move m)
+        }
+    }
+    let l = lower(model, spec.filter)
+    if l.root is .All { return .Some(if rows is .Some(m) { m.live.len() } else { 0 }) }
+    let .Leaf(i) = l.root else { return .None }
+    match l.leaves[i] {
+        .Key { key, exact } => {
+            if !exact { return .None }
+            if rows is .Some(m) && m.list(key.index, key.key) is .Some(set) { .Some(set.len()) } else { .Some(0) }
+        }
+        .OrdRange { index, lo, hi, all_maybe } => {
+            // A row has one key in an ordered index, but one for each of its words in others.
+            if all_maybe || !(index.starts_with(ORDERED_INDEX_PREFIX)) { return .None }
+            let n: u64 = 0
+            if rows is .Some(m) && m.index(index) is .Some(x) {
+                let keys = m.keys(x)
+                let (at, end) = m.key_range(x, included(ord_key(lo)), included(ord_key(hi)))
+                while at < end {
+                    let place = classify(keys.key(at), lo, hi)
+                    if place == .Maybe { return .None }
+                    if place == .Yes { n += keys.value(at).len() }
+                    at = keys.next(at)
+                }
+            }
+            .Some(n)
+        }
+        .Ids(_) => .None
+    }
+}
+
 /// The number of rows that match the filter, or of the values of `distinct_by` among them.
 pub fn ReadView.count_query(v: ReadView, spec: QuerySpec, filter: Option<SyncFilter>, mut caches: ReadCaches, limits: QueryLimits = QueryLimits {}) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
+    spec.validate(limits)?
+    if v.count_in_memory(spec, filter) is .Some(n) {
+        caches.footers.prune(v.manifest)
+        return n
+    }
     let e = v.execution(.Count, spec, filter, limits, mut caches)?
     defer e.close(mut caches)
     let .Count { n } = v.finish(mut e, mut caches)? else { fail QueryError.Invalid }

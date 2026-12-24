@@ -92,7 +92,7 @@ pub fn LiveTable.take_update_within(mut l: LiveTable, e: SyncbaseEngine, tab: u3
     l.stats.reruns += d.reruns
     l.stats.changed_results += d.changed
     let result = try finish_delivery(mut t,move d)
-    l.tabs.insert(tab,move t)
+    let _ = l.tabs.insert(tab,move t)
     match move result { .Ok(bytes) => bytes, .Err(err) => fail err }
 }
 pub fn LiveTable.take_update(mut l: LiveTable, e: SyncbaseEngine, tab: u32, mut c: ReadCaches)

@@ -60,9 +60,9 @@ pub layer CrdtHost.None: CrdtHost {
     fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { true }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> { .Err(.Corrupt) }
 }
-pub struct CrdtRegistry { codecs: std.BTreeMap<str, u32> }
-pub fn CrdtRegistry.new() -> CrdtRegistry { CrdtRegistry { codecs: std.BTreeMap.new<str, u32>() } }
-pub fn CrdtRegistry.register(mut r: CrdtRegistry, name: str, id: u32) { r.codecs.insert(normalize_crdt_codec(name), id) }
+pub struct CrdtRegistry { codecs: SortedMap<str, u32> }
+pub fn CrdtRegistry.new() -> CrdtRegistry { CrdtRegistry { codecs: SortedMap.new<str, u32>() } }
+pub fn CrdtRegistry.register(mut r: CrdtRegistry, name: str, id: u32) { let _ = r.codecs.insert(normalize_crdt_codec(name), id) }
 priv fn SchemaDescriptor.is_yjs(s: SchemaDescriptor, model: str, field: str) -> bool { s.codec_for(model, field) is .Some(c) && c == "yrs" }
 
 priv fn reads(update: [u8]) -> bool { provide { CrdtHost.Yjs } { CrdtHost.accepts(update) } }

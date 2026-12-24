@@ -21,13 +21,17 @@ pub struct DocEntries {
     field_lens: Vec<(str, u32)> = []
 }
 
-/// The lists without payload that hold `row`, ascending; none hold a deleted row.
-pub fn plain_entries(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<EntryKey> fails { Error } {
+/// The lists without payload that hold `row`, ascending; none hold a deleted row. Those that
+/// surely hold `other` too, a row that is not deleted either, may be left out.
+pub fn plain_entries(schema: SchemaDescriptor, model: str, row: RowState, other: Option<view RowState> = .None) -> Vec<EntryKey> fails { Error } {
     let out: Vec<EntryKey> = []
     if row.is_deleted() { return out }
-    for k in move schema.extract_plain_index_keys(model, row)? { out.push(EntryKey { index: move k.0, key: move k.1 }) }
-    if row.groups.is_empty() { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: "" }) }
-    for g in row.groups { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: g.clone() }) }
+    let same_groups = if other is .Some(o) { o.groups == row.groups } else { false }
+    for k in move schema.extract_plain_index_keys(model, row, other)? { out.push(EntryKey { index: move k.0, key: move k.1 }) }
+    if !same_groups {
+        if row.groups.is_empty() { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: "" }) }
+        for g in row.groups { out.push(EntryKey { index: SYNC_GROUP_INDEX, key: g.clone() }) }
+    }
     out.sort()
     out.dedup()
     out
@@ -386,8 +390,8 @@ pub fn IndexFooter.open(object: str, t: Transformer = Transformer {}) -> IndexFo
 }
 
 /// The deleted documents of `models`, from the delete lists of all files of `runs`.
-pub fn load_delete_sets(runs: Vec<IndexRun>, models: Vec<str>, t: Transformer = Transformer {}) -> std.BTreeMap<str, DocSet64> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    let out = std.BTreeMap.new<str, DocSet64>()
+pub fn load_delete_sets(runs: Vec<IndexRun>, models: Vec<str>, t: Transformer = Transformer {}) -> SortedMap<str, DocSet64> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    let out = SortedMap.new<str, DocSet64>()
     for r in runs {
         for f in r.files {
             if f.deletes == 0 { continue }
@@ -400,7 +404,7 @@ pub fn load_delete_sets(runs: Vec<IndexRun>, models: Vec<str>, t: Transformer = 
                 if list.docs.is_empty() { continue }
                 let set = out.remove(model) ?? DocSet64 {}
                 for doc in list.docs { let _ = set.insert(doc) }
-                out.insert(model.clone(), set)
+                let _ = out.insert(model.clone(), set)
             }
         }
     }
@@ -408,11 +412,11 @@ pub fn load_delete_sets(runs: Vec<IndexRun>, models: Vec<str>, t: Transformer = 
 }
 
 /// Add the documents of `more` to `sets`.
-pub fn extend_delete_sets(mut sets: std.BTreeMap<str, DocSet64>, more: std.BTreeMap<str, DocSet64>) {
+pub fn extend_delete_sets(mut sets: SortedMap<str, DocSet64>, more: std.BTreeMap<str, DocSet64>) {
     more.for_each { model, ids =>
         let set = sets.remove(model) ?? DocSet64 {}
         set.union_with(ids)
-        sets.insert(model.clone(), set)
+        let _ = sets.insert(model.clone(), set)
     }
 }
 
@@ -426,7 +430,7 @@ pub fn add_dead_sets(mut runs: Vec<IndexRun>, gone: std.BTreeMap<str, DocSet64>)
 
 /// Store the file of a write and add it to `runs` and `deleted`, the state after the write.
 /// They become true only with the manifest the caller saves next.
-pub fn publish_index_file(mut runs: Vec<IndexRun>, mut deleted: std.BTreeMap<str, DocSet64>, move file: Option<IndexOutput>, gone: std.BTreeMap<str, DocSet64>) needs { ObjectStore } fails { ObjectError } {
+pub fn publish_index_file(mut runs: Vec<IndexRun>, mut deleted: SortedMap<str, DocSet64>, move file: Option<IndexOutput>, gone: std.BTreeMap<str, DocSet64>) needs { ObjectStore } fails { ObjectError } {
     add_dead_sets(mut runs, gone)
     extend_delete_sets(mut deleted, gone)
     if move file is .Some(f) {

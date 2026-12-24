@@ -455,6 +455,13 @@ pub struct DocSet { priv chunks: Vec<DocChunk> = [] }
 
 pub fn DocSet.new() -> DocSet { DocSet {} }
 
+/// The set of one id, which most words and ordered keys have.
+pub fn DocSet.of(id: u32) -> DocSet {
+    let s = DocSet { chunks: Vec.with_capacity<DocChunk>(1) }
+    s.chunks.push(DocChunk { key: (id >> 16).to_u16(), set: DocContainer { values: [(id & 0xffff).to_u16()] } })
+    s
+}
+
 pub fn DocSet.is_empty(s: DocSet) -> bool { s.chunks.is_empty() }
 
 pub fn DocSet.len(s: DocSet) -> u64 {
@@ -483,7 +490,7 @@ pub fn DocSet.insert(mut s: DocSet, id: u32) -> bool {
     if i < s.chunks.len() && s.chunks[i].key == key { return s.chunks[i].set.insert(low) }
     // A high-cardinality memtable index has one set per key. Nearly all
     // those sets stay in a single 16-bit chunk for their entire lifetime.
-    if s.chunks.is_empty() { s.chunks = Vec.with_capacity<DocChunk>(1) }
+    if s.chunks.is_empty() { s = DocSet.of(id); return true }
     assert (try s.chunks.insert(i, DocChunk { key, set: DocContainer { values: [low] } })).is_ok()
     true
 }

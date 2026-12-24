@@ -53,7 +53,7 @@ pub struct BlockCaches {
     /// Blocks of segments.
     data: BlockCache
     /// What `data` calls each segment.
-    priv numbers: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    priv numbers: SortedMap<str, u64> = SortedMap.new<str, u64>()
     /// Forget the numbers of segments without a block here when there are this many.
     priv most_numbers: u64 = 1024
 }
@@ -73,7 +73,7 @@ pub fn BlockCaches.number(mut c: BlockCaches, key: str, blocks: u64) -> u64 {
         c.most_numbers = std.num.max(1024, 2 * c.numbers.len())
     }
     let n = c.data.add_segment(blocks)
-    c.numbers.insert(key.clone(), n)
+    let _ = c.numbers.insert(key.clone(), n)
     n
 }
 
@@ -100,7 +100,8 @@ pub struct ReadCaches {
     priv lists: PinCache<FileList>
     priv auth: PinCache<FlushedAuth>
     priv tables: PinCache<DocTable> = PinCache { budget: DOC_ROW_CACHE_ENTRIES }
-    priv versions: FlushedVersions = FlushedVersions {}
+    /// One, once a view has an overlay.
+    priv versions: Vec<FlushedVersions> = []
     /// The budget of index blocks, lists and data blocks together, if they share one.
     priv pool: Option<u64> = .None
 }
@@ -123,7 +124,7 @@ pub fn ReadCaches.pooled(bytes: u64) -> ReadCaches {
 
 /// Give data blocks what the other caches leave of the pool.
 fn ReadCaches.rebalance(mut c: ReadCaches) {
-    if c.pool is .Some(all) { c.blocks.data.set_budget(all.saturating_sub(c.index_blocks.weight + c.lists.weight + c.auth.weight)) }
+    if c.pool is .Some(all) { c.blocks.data.set_budget(all.saturating_sub(c.index_blocks.weight() + c.lists.weight() + c.auth.weight())) }
 }
 
 /// Take in a decoded value and answer its pinned slot. Without a name, or if it is too heavy
@@ -140,7 +141,7 @@ pub fn ReadCaches.clear(mut c: ReadCaches) {
     c.lists.clear()
     c.auth.clear()
     c.tables.clear()
-    c.versions = FlushedVersions {}
+    c.versions.clear()
 }
 
 /// Keep the footer of a segment just written, so that no read has to fetch it.

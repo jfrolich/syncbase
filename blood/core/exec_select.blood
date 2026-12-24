@@ -333,7 +333,7 @@ fn IndexExecution.window_size(e: IndexExecution) -> u64 {
 fn IndexExecution.may_walk(e: IndexExecution) -> bool { e.spec.limit.is_some() && !e.spec.include_total && !e.spec.sort.is_empty() && e.spec.sort[0].nulls == .Last }
 
 fn IndexExecution.ordered_eligible(e: IndexExecution) -> bool {
-    e.may_walk() && e.spec.sort[0].field != "_score" && e.spec.sort[0].field != "_id" && is_ordered(e.model, e.spec.sort[0].field)
+    e.may_walk() && e.spec.sort[0].field != "_score" && e.spec.sort[0].field != "_id" && e.sorts_by_index
 }
 fn IndexExecution.compound_eligible(e: IndexExecution) -> bool { e.compound.is_some() && e.may_walk() }
 
