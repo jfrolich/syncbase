@@ -76,8 +76,8 @@ fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
     out
 }
 
-/// `number` is what the cache of data blocks calls the segment.
-struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
+/// `number` is what the cache of data blocks calls the segment, and `near` the block of the last row found.
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, seen: bool = false }
 
 /// Where a row is.
 @derive(Copy)
@@ -285,8 +285,9 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
             ready = false
             continue
         }
-        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key) } else { .None }
+        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
         let .Some(b) = at else { continue }
+        io.segments[i].near = b
         let .Some(slot) = io.data_block(i, b, s, mut c)? else {
             ready = false
             continue

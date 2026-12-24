@@ -101,6 +101,14 @@ pub fn BlockTable.push(mut t: BlockTable, first: RowKey, last: RowKey, loc: Foot
     t.raw.push_byte(if compressed { 1 } else { 0 })
 }
 
+/// Whether `key` lies between the first and the last key of block `i`.
+fn BlockTable.spans(t: BlockTable, i: u64, key: KeyRef) -> bool {
+    if i >= t.len() { return false }
+    let raw = t.raw.view_of()
+    let (first, mid) = key_at(raw, t.starts[i].to_u64())
+    first.compare(key) != .Greater && key_at(raw, mid).0.compare(key) != .Less
+}
+
 /// The number of blocks whose last key is below `key`, or also at it.
 pub fn BlockTable.below(t: BlockTable, key: KeyRef, inclusive: bool) -> u64 {
     let raw = t.raw.view_of()

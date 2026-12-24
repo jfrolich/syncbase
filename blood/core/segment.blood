@@ -85,10 +85,16 @@ pub fn SegmentFooter.seek(f: SegmentFooter, key: RowKey) -> u64 {
     f.blocks.below(KeyRef.of(key), false)
 }
 
-/// The block that may hold `key`; `None` when the segment holds no row for it.
-pub fn SegmentFooter.block_for(f: SegmentFooter, key: RowKey) -> Option<u64> {
-    let i = f.seek(key)
-    if i == f.blocks.len() || KeyRef.of(key).compare(f.blocks.at(i).first) == .Less { return .None }
+/// The block that may hold `key`; `None` when the segment holds no row for it. It looks at block
+/// `near` and the next one first: a scan reads rows in the order of their keys, so most of them
+/// are in the block of the row before, or in the one after that.
+pub fn SegmentFooter.block_for(f: SegmentFooter, key: RowKey, near: u64 = 0) -> Option<u64> {
+    let i = near
+    if !f.blocks.spans(i, KeyRef.of(key)) { i += 1 }
+    if i > near && !f.blocks.spans(i, KeyRef.of(key)) {
+        i = f.seek(key)
+        if i == f.blocks.len() || KeyRef.of(key).compare(f.blocks.at(i).first) == .Less { return .None }
+    }
     if f.bloom is .Some(b) && !b.may_contain(key) { return .None }
     .Some(i)
 }

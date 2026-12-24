@@ -172,3 +172,16 @@ test "a row merge takes exactly the ranges it asked for, and is over after a fai
         assert (try f.check_layout(loc.offset)).is_err()
     }
 }
+
+test "a hint does not change which block may hold a key" {
+    let t = BlockTable {}
+    for i in 1u64..5 { t.push(RowKey { model: "m", id: "${i}b" }, RowKey { model: "m", id: "${i}d" }, FooterLoc { offset: 0, len: 0, crc32: 0 }, 1, false) }
+    let f = SegmentFooter { min_seq: 0, max_seq: 0, row_count: 4, blocks: t, sync_groups: [], schema_version: 1, bloom: .None }
+    for i in 0u64..6 {
+        for end in ["a", "b", "c", "d", "e"] {
+            let key = RowKey { model: "m", id: "$i$end" }
+            let want: Option<u64> = if i > 0 && i < 5 && end != "a" && end != "e" { .Some(i - 1) } else { .None }
+            for near in 0u64..6 { assert f.block_for(key, near) == want }
+        }
+    }
+}
