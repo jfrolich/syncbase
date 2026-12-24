@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use yrs::block::ClientID;
 use yrs::types::text::YChange;
 use yrs::types::{Attrs, SharedRef};
 use yrs::updates::decoder::Decode;
 use yrs::{
     Any, Assoc, BranchID, Doc, GetString, Hook, IndexScope, IndexedSequence, Map, MapRef,
-    OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Text, Transact, Update, Xml,
+    Number, OffsetKind, Options, Out, ReadTxn, StateVector, StickyIndex, Text, Transact, Update, Xml,
     XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut, XmlTextPrelim,
     XmlTextRef, ID,
 };
@@ -77,7 +78,8 @@ fn any_to_json(any: &Any) -> JsonValue {
     match any {
         Any::Null | Any::Undefined => JsonValue::Null,
         Any::Bool(b) => JsonValue::Bool(*b),
-        Any::Number(n) => {
+        Any::Number(Number::Int(i)) => JsonValue::Number((*i).into()),
+        Any::Number(Number::Float(n)) => {
             if n.is_finite()
                 && n.fract() == 0.0
                 && *n >= i64::MIN as f64
@@ -90,7 +92,6 @@ fn any_to_json(any: &Any) -> JsonValue {
                     .unwrap_or(JsonValue::Null)
             }
         }
-        Any::BigInt(i) => JsonValue::Number((*i).into()),
         Any::String(s) => JsonValue::String(s.to_string()),
         Any::Buffer(b) => JsonValue::Array(b.iter().map(|x| JsonValue::from(*x)).collect()),
         Any::Array(arr) => JsonValue::Array(arr.iter().map(any_to_json).collect()),
@@ -111,7 +112,7 @@ fn json_to_any(value: &JsonValue) -> Any {
     match value {
         JsonValue::Null => Any::Null,
         JsonValue::Bool(b) => Any::Bool(*b),
-        JsonValue::Number(n) => Any::Number(n.as_f64().unwrap_or(0.0)),
+        JsonValue::Number(n) => Any::Number(Number::try_i64(n.as_f64().unwrap_or(0.0))),
         JsonValue::String(s) => Any::String(Arc::from(s.as_str())),
         JsonValue::Array(arr) => {
             let items: Vec<Any> = arr.iter().map(json_to_any).collect();
@@ -391,14 +392,14 @@ fn sticky_index_to_json(sticky: &StickyIndex) -> RelPosJson {
             r#type: None,
             tname: None,
             item: Some(RelIdJson {
-                client: id.client,
+                client: id.client.get(),
                 clock: id.clock,
             }),
             assoc,
         },
         IndexScope::Nested(id) => RelPosJson {
             r#type: Some(RelIdJson {
-                client: id.client,
+                client: id.client.get(),
                 clock: id.clock,
             }),
             tname: None,
@@ -421,9 +422,9 @@ fn json_to_sticky_index(pos: RelPosJson) -> Option<StickyIndex> {
         Assoc::After
     };
     let scope = if let Some(item) = pos.item {
-        IndexScope::Relative(ID::new(item.client, item.clock))
+        IndexScope::Relative(ID::new(ClientID::new(item.client), item.clock))
     } else if let Some(ty) = pos.r#type {
-        IndexScope::Nested(ID::new(ty.client, ty.clock))
+        IndexScope::Nested(ID::new(ClientID::new(ty.client), ty.clock))
     } else {
         let tname = pos.tname?;
         IndexScope::Root(Arc::from(tname.as_str()))
@@ -543,7 +544,7 @@ impl YrsDocument {
 
     /// This document's Yjs client ID (used in awareness payloads).
     pub fn client_id(&self) -> u64 {
-        self.lock().client_id()
+        self.lock().client_id().get()
     }
 
     /// Apply a remote v1 update (idempotent, commutative).
@@ -825,33 +826,33 @@ impl YrsDocument {
     ) -> FfiResult<Option<String>> {
         let doc = self.lock();
         let fragment = doc.get_or_insert_xml_fragment(field.as_str());
-        let mut txn = doc.transact_mut();
+        let txn = doc.transact();
         let assoc = if assoc < 0 {
             Assoc::Before
         } else {
             Assoc::After
         };
+        // At the end there is nothing to be before.
+        let at = |len: u32| {
+            let index = index.min(len);
+            (index, if index == len { Assoc::Before } else { assoc })
+        };
         let sticky = if path.is_empty() {
-            let idx = index.min(fragment.len(&txn));
-            fragment
-                .sticky_index(&mut txn, idx, assoc)
-                .or_else(|| fragment.sticky_index(&mut txn, idx, Assoc::Before))
+            let (index, assoc) = at(fragment.len(&txn));
+            fragment.sticky_index(&txn, index, assoc)
         } else {
             match resolve_xml_out(&fragment, &txn, &path)? {
                 XmlOut::Text(text) => {
-                    let idx = index.min(text.len(&txn));
-                    text.sticky_index(&mut txn, idx, assoc)
-                        .or_else(|| text.sticky_index(&mut txn, idx, Assoc::Before))
+                    let (index, assoc) = at(text.len(&txn));
+                    text.sticky_index(&txn, index, assoc)
                 }
                 XmlOut::Element(el) => {
-                    let idx = index.min(el.len(&txn));
-                    el.sticky_index(&mut txn, idx, assoc)
-                        .or_else(|| el.sticky_index(&mut txn, idx, Assoc::Before))
+                    let (index, assoc) = at(el.len(&txn));
+                    el.sticky_index(&txn, index, assoc)
                 }
                 XmlOut::Fragment(f) => {
-                    let idx = index.min(f.len(&txn));
-                    f.sticky_index(&mut txn, idx, assoc)
-                        .or_else(|| f.sticky_index(&mut txn, idx, Assoc::Before))
+                    let (index, assoc) = at(f.len(&txn));
+                    f.sticky_index(&txn, index, assoc)
                 }
             }
         };

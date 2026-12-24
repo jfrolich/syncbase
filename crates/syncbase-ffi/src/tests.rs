@@ -1495,3 +1495,44 @@ fn yrs_xml_fragment_rich_text_edits_marks_and_relative_positions() {
     assert_eq!(after.as_array().unwrap().len(), 2);
     assert_eq!(after[0]["attrs"]["level"], json!(3));
 }
+
+/// An update of client `client` from clock `clock` on: `blocks` are the bytes after that.
+fn yjs(count: u8, client: u8, clock: u8, blocks: &[u8]) -> Vec<u8> {
+    [&[1, count, client, clock], blocks, &[0]].concat()
+}
+
+/// The text of `body` after these updates, in a document that got them and in one that loads its state.
+fn yjs_text(updates: &[&[u8]]) -> String {
+    let doc = YrsDocument::new();
+    for u in updates {
+        doc.apply_update(u.to_vec()).unwrap();
+    }
+    let again = YrsDocument::from_update(doc.encode_state_as_update()).unwrap();
+    let text = doc.get_text("body".into());
+    assert_eq!(again.get_text("body".into()), text);
+    assert_eq!(again.encode_state_vector(), doc.encode_state_vector());
+    let merged = merge_yrs_updates(updates.iter().map(|u| u.to_vec()).collect()).unwrap();
+    assert_eq!(YrsDocument::from_update(merged).unwrap().get_text("body".into()), text);
+    text
+}
+
+const BODY: [u8; 6] = [1, 4, b'b', b'o', b'd', b'y'];
+
+#[test]
+fn yjs_deletions_wait_for_their_text() {
+    let first = yjs(1, 1, 0, &[&[4], &BODY[..], b"\x03abc"].concat());
+    let second = yjs(1, 1, 3, b"\x84\x01\x02\x03def");
+    let gone = [0, 1, 1, 1, 1, 4];
+    assert_eq!(yjs_text(&[&gone, &first, &second]), "af");
+    assert_eq!(yjs_text(&[&first, &gone, &second]), "af");
+    assert_eq!(yjs_text(&[&second, &gone, &first]), "af");
+}
+
+#[test]
+fn a_new_yjs_node_at_the_start_goes_first() {
+    // A fragment that holds <old/> of client 1, below any id made here.
+    let doc = YrsDocument::from_update(yjs(1, 1, 0, b"\x07\x01\x01f\x03\x03old")).unwrap();
+    doc.xml_insert_nodes_json("f".into(), vec![], 0, r#"{"kind":"element","tag":"new"}"#.into()).unwrap();
+    let nodes: serde_json::Value = serde_json::from_str(&doc.get_xml_fragment_json("f".into()).unwrap()).unwrap();
+    assert_eq!((nodes[0]["tag"].as_str(), nodes[1]["tag"].as_str()), (Some("new"), Some("old")));
+}

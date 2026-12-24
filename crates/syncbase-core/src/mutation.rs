@@ -213,7 +213,7 @@ fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
 }
 
 /// Pre-validate unchecked `try_reserve` length prefixes in a `yrs` v1 update
-/// before calling into `yrs::merge_updates_v1`. `yrs 0.21` calls
+/// before calling into `yrs::merge_updates_v1`. `yrs` calls
 /// `HashMap::try_reserve(clients_len)` and `VecDeque::try_reserve(blocks_len)`
 /// without checking those counts against the remaining input length, so a
 /// 10-byte hostile update can request multi-gigabyte allocations and OOM-kill
