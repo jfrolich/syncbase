@@ -60,13 +60,13 @@ export class ScriptedServer {
   /** Committed client event ids -> seq (dedup of re-sent writes). */
   readonly committed = new Map<string, number>();
   readonly rejected = new Set<string>();
-  /** The model of every write rejected so far, in order (tests compare its length across a step). */
-  readonly rejectedModels: string[] = [];
   /** Writes received and not processed, in arrival order (with the groups of the connection that sent them). */
   readonly inbox: Array<PendingMutation & { senderGroups?: string[] }> = [];
   /** Every write received, with its submission count. */
   readonly submissions = new Map<string, number>();
   readonly transports = new Set<ScriptedTransport>();
+  /** The groups each connection got, and what a revoke left it, in order: only these change what a client may read. */
+  readonly givenGroups: string[][] = [];
   /** Partitioned workspace: partition ids (events of a row go to `partitionOf`). */
   readonly partitions: string[] | null;
   readonly partitionSeqs: PartitionCursorMap = {};
@@ -185,7 +185,7 @@ export class ScriptedServer {
     return this.live().filter((r) => visibleTo(r.row.syncGroups, allowed));
   }
 
-  private partitionOf(key: RowKey): string | undefined {
+  partitionOf(key: RowKey): string | undefined {
     if (!this.partitions) return undefined;
     const k = `${key.model}\u0000${key.id}`;
     let h = 0;
@@ -258,7 +258,6 @@ export class ScriptedServer {
         continue;
       }
       if (this.rejected.has(m.clientEventId)) {
-        this.rejectedModels.push(m.op.model);
         for (const t of this.transports) t.reject(m.clientEventId, "denied");
         continue;
       }
@@ -269,7 +268,6 @@ export class ScriptedServer {
       }
       if (d === "reject") {
         this.rejected.add(m.clientEventId);
-        this.rejectedModels.push(m.op.model);
         for (const t of this.transports) t.reject(m.clientEventId, "denied");
         continue;
       }
@@ -480,6 +478,7 @@ export class ScriptedTransport implements SyncTransport {
     const socket = new AbortController();
     const open = (this.greeted = { socket, buffer: [] });
     this.groups = this.server.given(params.syncGroups);
+    this.server.givenGroups.push(this.groups);
     this.lastSent = this.server.seq;
     this.lastSentP = { ...this.server.partitionSeqs };
     try {
@@ -515,6 +514,7 @@ export class ScriptedTransport implements SyncTransport {
       return this.greet(params, attempt);
     }
     this.groups = [...params.syncGroups];
+    this.server.givenGroups.push(this.groups);
     // The stream starts at the client's cursor: what was committed after it (between the
     // client's catch-up and this connect) comes first, as a server's connect catch-up.
     const missed = this.server.partitions
@@ -660,6 +660,7 @@ export class ScriptedTransport implements SyncTransport {
     // A closed socket cannot deliver a live revoke frame.
     if (!this.connected && !this.greeted) return;
     this.groups = this.groups.filter((g) => !groups.includes(g));
+    this.server.givenGroups.push(this.groups);
     for (const l of this.revokes) l(groups);
   }
 

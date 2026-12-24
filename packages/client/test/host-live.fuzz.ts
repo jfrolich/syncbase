@@ -1402,6 +1402,13 @@ function remoteSpec(req: LiveSubscribeRequest): QuerySpec {
   return req.mode === "count" ? { ...spec, limit: 1, includeTotal: true } : spec;
 }
 const answerKey = (spec: QuerySpec) => JSON.stringify(spec);
+/** What puts a comment in a list, and who may read it. */
+interface CommentRow {
+  issueId?: string;
+  groups: readonly string[];
+}
+const commentRow = (put: MutationOp | null): CommentRow | null =>
+  put?.op === "put" ? { issueId: put.fields.issueId as string | undefined, groups: put.syncGroups ?? [] } : null;
 const isPending = (json: string) => json === '"error: [object Promise]"';
 
 class SyncWorld extends CacheWorld {
@@ -1642,7 +1649,6 @@ class SyncWorld extends CacheWorld {
 
   /** Every tab is online and asks for every group. */
   private async online(): Promise<void> {
-    const held = [...this.host.host.opfsHost?.syncGroups ?? []];
     this.srv.down = false;
     for (const st of this.stores) {
       await st.connect().catch(() => {});
@@ -1650,12 +1656,6 @@ class SyncWorld extends CacheWorld {
     }
     this.transport!.restore();
     await this.settleAll();
-    // The rows of a group lost since the last connect left. Others may have come (a count goes
-    // 1, 0, 1), and the lost ones come back when this step grants the group again.
-    if (held.some((g) => !this.srv.access!.has(g))) {
-      for (const m of this.mounts) if (m.label.startsWith("comments-count")) m.checked = m.values.length - 1;
-      this.checkSliceViews("after a lost group");
-    }
   }
 
   /** The connection closes and opens again, behind by a few commits, maybe past the server's log. */
@@ -1797,8 +1797,8 @@ class SyncWorld extends CacheWorld {
         await this.killHost();
         for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
         if (had.some((g) => !access.has(g))) {
-          // The rows of a lost group leave the screen at once. Those the user may still see through
-          // another group come back with the bootstrap.
+          // A known limit: the new host's replica is older than the screen and cannot tell which of
+          // its rows were of the lost group, so all of them leave until the bootstrap brings them.
           await this.settleAll();
           for (const m of this.mounts) m.checked = m.values.length - 1;
         }
@@ -1939,8 +1939,6 @@ class SyncWorld extends CacheWorld {
       this.srv.process(() => "commit");
     }
     await this.settleAll();
-    // A killed host shows what it had saved until it catches up: several changes, all real.
-    for (const m of this.mounts) m.checked = m.values.length - 1;
     const committed = this.srv.log.some((e) => (e.op as { fields?: { title?: unknown } }).fields?.title === last);
     const row = this.srv.row({ model: "Issue", id });
     // The server may have refused the edits (groups) or have deleted the row meanwhile.
@@ -2134,6 +2132,14 @@ class SyncWorld extends CacheWorld {
     // A new store numbers its subscriptions from 1 again.
     for (const m of [this.subFloor, this.beforeRebind]) for (const k of [...m.keys()]) if (k.startsWith(`${i}:`)) m.delete(k);
     const store = super.makeStore(i);
+    // Rows of groups no tab asks for any more leave at once, also offline.
+    const setSyncGroups = store.setSyncGroups.bind(store);
+    store.setSyncGroups = (groups) => {
+      const done = setSyncGroups(groups);
+      const asked = new Set(this.stores.flatMap((st) => st.syncGroups));
+      this.since.groups.push((this.srv.givenGroups.at(-1) ?? []).filter((g) => asked.has(g)));
+      return done;
+    };
     const client = store.cache!.client;
     const subscribe = client.subscribe.bind(client);
     client.subscribe = (req) => {
@@ -2309,6 +2315,7 @@ class SyncWorld extends CacheWorld {
 
   /** A store writes a comment through the API (an instance it holds, or a new one). */
   commentWrite(si: number, op: MutationOp): Promise<unknown> {
+    this.since.writes.push(op);
     const store = this.stores[si]!;
     const pooled = store.cache!.pool(undefined, "Comment").get(op.id) as Comment | undefined;
     if (op.op === "put") {
@@ -2440,18 +2447,43 @@ class SyncWorld extends CacheWorld {
   }
 
   /**
+   * What could be on a tab's screen since the client last had everything the server had: the
+   * comments the server had then, its events since, and the tabs' own writes. And the groups the
+   * client was given since it was last connected (`given`: those of `srv.givenGroups` before it).
+   */
+  private since = { log: 0, comments: new Map<string, CommentRow>(), writes: [] as MutationOp[], groups: [[]] as string[][], given: 0 };
+
+  /**
+   * Whether a list of comments (of one issue, or all) was empty by rights at some moment since
+   * then: nothing in it that the server had, the user could read and no tab had deleted or moved.
+   * Rows of a lost group leave before those of a new one come, so only the groups the user had all
+   * the time count. A client may be behind, so they go with any commit since; and each partition
+   * has its own cursor, so each may be as of another commit.
+   */
+  private couldBeEmpty(issue: string | undefined): boolean {
+    const { log, comments, writes, groups, given } = this.since;
+    const kept = [...groups, ...this.srv.givenGroups.slice(given)].reduce((a, b) => a.filter((g) => b.includes(g)));
+    const inList = (c: CommentRow) => c.issueId !== undefined && (issue === undefined || c.issueId === issue);
+    const takenOut = (id: string) => writes.some((w) => w.id === id && (w.op === "delete" || (w.op === "put" && !inList({ issueId: w.fields.issueId as string, groups: [] }))));
+    const shown = (id: string, c: CommentRow) => inList(c) && (c.groups.length === 0 || c.groups.some((g) => kept.includes(g))) && !takenOut(id);
+    return (this.srv.partitions ?? [undefined]).every((partition) => {
+      const rows = new Set([...comments].filter(([id, c]) => this.srv.partitionOf({ model: "Comment", id }) === partition && shown(id, c)).map(([id]) => id));
+      return rows.size === 0 || this.srv.log.slice(log).some((ev) => {
+        if (ev.key.model !== "Comment" || ev.partitionId !== partition) return false;
+        const c = commentRow(ev.whole);
+        if (c && shown(ev.key.id, c)) rows.add(ev.key.id);
+        else rows.delete(ev.key.id);
+        return rows.size === 0;
+      });
+    });
+  }
+
+  /**
    * Views of partial slices: once one showed a value it never goes back to pending, and a
    * view that showed rows never shows an empty list (or a zero count) between two equal
-   * values (what `partialUnload` of a slice a mounted view used did).
+   * values (what `partialUnload` of a slice a mounted view used did), unless the list was empty.
    */
-  /** `srv.rejectedModels.length` at the last `checkSliceViews`. */
-  rejectsChecked = 0;
-
   checkSliceViews(ctx: string): void {
-    // A write of the model the server rejected since the last check: another tab's write (sent
-    // when its store came online) showed, then went, two changes of the view that are both real.
-    const rejected = new Set(this.srv.rejectedModels.slice(this.rejectsChecked));
-    this.rejectsChecked = this.srv.rejectedModels.length;
     for (const m of this.mounts) {
       if (m.slice === undefined && !m.model) continue;
       syncStats.sliceViewChecks++;
@@ -2466,11 +2498,20 @@ class SyncWorld extends CacheWorld {
       m.checked = vs.length - 1;
       for (let i = from; i + 1 < vs.length; i++) {
         const empty = vs[i] === "[]" || vs[i] === "0" || vs[i] === '{"rows":[],"total":0}' || vs[i] === '{"rows":[]}';
-        if (empty && vs[i - 1] === vs[i + 1] && vs[i - 1] !== vs[i] && !rejected.has("Comment")) {
-          expect(false, `${ctx}: view ${m.label} flickered empty: ${vs.slice(i - 1, i + 2).join(" ")}`).toBe(true);
-        }
+        if (!empty || vs[i - 1] !== vs[i + 1] || vs[i - 1] === vs[i]) continue;
+        expect(this.couldBeEmpty(m.slice), `${ctx}: view ${m.label} flickered empty: ${vs.slice(i - 1, i + 2).join(" ")}`).toBe(true);
       }
     }
+    if (!this.transport!.connected || !this.host.host.caughtUp) return;
+    this.since = { ...this.since, groups: [this.transport!.groups], given: this.srv.givenGroups.length };
+    if (!this.isDelivered()) return;
+    const waiting = new Set((JSON.parse(this.wasmEngine.pendingMutations!()) as Array<{ op: { model: string; id: string } }>).flatMap(({ op }) => (op.model === "Comment" ? [op.id] : [])));
+    this.since = {
+      ...this.since,
+      log: this.srv.log.length,
+      comments: new Map(this.srv.rowIds("Comment").map((id) => [id, commentRow(this.srv.wholeRow({ model: "Comment", id }))!])),
+      writes: this.since.writes.filter((w) => waiting.has(w.id)),
+    };
   }
 
   opfsKeys(): string[] {
@@ -2521,9 +2562,14 @@ class SyncWorld extends CacheWorld {
     }
   }
 
-  isQuiet(pending: number): boolean {
+  /** The host has everything the server committed. */
+  isDelivered(): boolean {
     const t = this.transport!;
-    return t.connected && !this.partialsHeld && !this.srv.down && this.srv.inbox.length === 0 && t.held.length === 0 && !t.holding && t.dropNext === 0 && !t.gapOpen && pending === 0;
+    return t.connected && !this.partialsHeld && !this.srv.down && t.held.length === 0 && !t.holding && t.dropNext === 0 && !t.gapOpen;
+  }
+
+  isQuiet(pending: number): boolean {
+    return this.isDelivered() && this.srv.inbox.length === 0 && pending === 0;
   }
 
   /** The host's confirmed state is the server's for the host's sync groups (instant rows; loaded slices of partial ones). */
