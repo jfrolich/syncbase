@@ -1153,6 +1153,7 @@ pub fn Doc.encode_diff(d: Doc, data: [u8]) -> Vec<u8> fails { Error } {
     let r = Reader { data }
     let n = r.num()?
     if n > (data.len() - r.pos) / 2 { fail .Invalid }
+    if n == 0 { return d.encode([]) }
     // One more, as an empty list stands for a peer without anything.
     let remote = Vec.filled<u64>(d.order.len() + 1, 0)
     for _ in 0..n {
