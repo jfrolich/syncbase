@@ -178,9 +178,10 @@ priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>,
                 if m.text(field, m.slot_at(r.p)) is .Some(doc) {
                     put_str(mut w, m.id_at(r.p))
                     w.push_u32_le(doc.len)
-                    for t in doc.tokens {
-                        put_str(mut w, t.0)
-                        w.push_u32_le(doc.tf(t.0))
+                    for i in 0..doc.distinct() {
+                        let token = std.bytes.to_str(doc.token(i)) ?? ""
+                        put_str(mut w, token)
+                        w.push_u32_le(doc.tf(token))
                     }
                 }
                 r.p = m.next(r.p)

@@ -7,14 +7,46 @@
 namespace syncbase.core
 
 /// What a full-text field of one row says: its length in tokens and its distinct tokens,
-/// ascending, with their counts.
-@derive(Eq)
-pub struct TextDoc { len: u32 = 0, tokens: Vec<(str, u32)> = [] }
+/// ascending, with their counts. The tokens lie in one buffer: a string for each would be
+/// an allocation of its own.
+pub struct TextDoc {
+    len: u32 = 0
+    /// For each token where it ends in `text`, and its count.
+    priv marks: Vec<(u32, u32)> = []
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn TextDoc.of(len: u32, tokens: Vec<(str, u32)>) -> TextDoc {
+    let size: u64 = 0
+    for t in tokens { size += t.0.len() }
+    let d = TextDoc { len, marks: Vec.with_capacity<(u32, u32)>(tokens.len()), text: std.bytes.Bytes.with_capacity(size) }
+    for t in tokens {
+        d.text.push_str(t.0)
+        d.marks.push((d.text.len().to_u32(), t.1))
+    }
+    d
+}
+
+priv fn TextDoc.is_empty(d: TextDoc) -> bool { d.marks.is_empty() }
+
+/// How many distinct tokens it has, and each of them.
+pub fn TextDoc.distinct(d: TextDoc) -> u64 { d.marks.len() }
+pub fn TextDoc.token(d: TextDoc, i: u64) -> [u8] from { d } {
+    d.text.view_range(if i == 0 { 0 } else { d.marks[i - 1].0.to_u64() }, d.marks[i].0.to_u64())
+}
 
 /// How often `token` is in the field.
 pub fn TextDoc.tf(d: TextDoc, token: str) -> u32 {
-    let i = d.tokens.view_of().partition_point { t => t.0 < token }
-    if i < d.tokens.len() && d.tokens[i].0 == token { d.tokens[i].1 } else { 0 }
+    let (lo, hi) = (0u64, d.marks.len())
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        match std.bytes.cmp(d.token(mid), token) {
+            .Equal => return d.marks[mid].1
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    0
 }
 
 /// A slot that is free has no row bytes.
@@ -111,7 +143,7 @@ pub fn ModelPostings.text_at(m: ModelPostings, i: u64, slot: u32) -> Option<view
 
 pub fn ModelPostings.text(m: ModelPostings, field: str, slot: u32) -> Option<view TextDoc> {
     let i = m.texts.find_index({ t => t.field == field })?
-    if slot.to_u64() >= m.texts[i].docs.len() || m.texts[i].docs[slot.to_u64()].tokens.is_empty() { return .None }
+    if slot.to_u64() >= m.texts[i].docs.len() || m.texts[i].docs[slot.to_u64()].is_empty() { return .None }
     m.texts[i].docs.get_view(slot.to_u64())
 }
 
@@ -169,32 +201,33 @@ priv fn ModelPostings.set_plain(mut m: ModelPostings, slot: u32, old: Vec<EntryK
 
 /// Put the full-text fields `new` of a row, each with a token, in the place of those its
 /// slot has. The old ones are the tokens held, so no text is split into words to remove it.
-priv fn ModelPostings.set_text(mut m: ModelPostings, slot: u32, move new: Vec<(str, TextDoc)>) {
+priv fn ModelPostings.set_text(mut m: ModelPostings, slot: u32, new: Vec<TextTokens>) {
     for f in new {
-        if !m.texts.any({ t => t.field == f.0 }) { m.texts.push(TextField { field: f.0.clone() }) }
+        if !m.texts.any({ t => t.field == f.field }) { m.texts.push(TextField { field: f.field.clone() }) }
     }
     let i = m.texts.len()
     while i > 0 {
         i -= 1
         let old = m.texts[i].take(slot)
         m.texts[i].uncount(old)
-        let doc = TextDoc {}
-        if new.find_index({ f => f.0 == m.texts[i].field }) is .Some(n) { doc = std.mem.take(mut new[n].1) }
-        m.set_tokens(full_text_index_name(m.texts[i].field), slot, old.tokens, doc.tokens)
-        m.texts[i].put(slot, doc)
+        let index = full_text_index_name(m.texts[i].field)
+        if new.find_index({ f => f.field == m.texts[i].field }) is .Some(n) {
+            m.set_tokens(index, slot, old, new[n].tokens)
+            m.texts[i].put(slot, TextDoc.of(new[n].len, new[n].tokens))
+        } else { m.set_tokens(index, slot, old, []) }
         if m.texts[i].held == 0 { let _ = m.texts.try_remove(i) }
     }
 }
 
 /// Both lists of tokens ascend: one walk finds what left and what came.
-priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, old: Vec<(str, u32)>, new: Vec<(str, u32)>) {
+priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, old: TextDoc, new: Vec<(str, u32)>) {
     if old.is_empty() && new.is_empty() { return }
     let l = m.lists.find_index({ l => l.index == index }) ?? m.lists.len()
     if l == m.lists.len() { m.lists.push(KeyLists { index: index.clone(), keys: SortedMap.new<str, DocSet>() }) }
     let (i, j) = (0u64, 0u64)
-    while i < old.len() || j < new.len() {
-        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { old[i].0.cmp(new[j].0) }
-        if order == .Less { m.lists[l].drop(old[i].0, slot) }
+    while i < old.marks.len() || j < new.len() {
+        let order: Ordering = if i == old.marks.len() { .Greater } else if j == new.len() { .Less } else { std.bytes.cmp(old.token(i), new[j].0) }
+        if order == .Less { m.lists[l].drop(std.bytes.to_str(old.token(i)) ?? "", slot) }
         if order == .Greater { m.lists[l].add(new[j].0, slot) }
         if order != .Greater { i += 1 }
         if order != .Less { j += 1 }
@@ -205,17 +238,17 @@ priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, ol
 priv fn TextField.take(mut t: TextField, slot: u32) -> TextDoc {
     if slot.to_u64() >= t.docs.len() { return TextDoc {} }
     let old = std.mem.take(mut t.docs[slot.to_u64()])
-    if !old.tokens.is_empty() { t.held -= 1 }
+    if !old.is_empty() { t.held -= 1 }
     old
 }
 
 priv fn TextField.uncount(mut t: TextField, doc: TextDoc) {
-    if doc.tokens.is_empty() { return }
+    if doc.is_empty() { return }
     t.stats = FieldStats { docs: t.stats.docs.saturating_sub(1), tokens: t.stats.tokens.saturating_sub(doc.len.to_u64()) }
 }
 
 priv fn TextField.put(mut t: TextField, slot: u32, move doc: TextDoc) {
-    if doc.tokens.is_empty() { return }
+    if doc.is_empty() { return }
     while t.docs.len() <= slot.to_u64() { t.docs.push(TextDoc {}) }
     t.held += 1
     t.stats = FieldStats { docs: t.stats.docs + 1, tokens: t.stats.tokens + doc.len.to_u64() }
@@ -224,16 +257,19 @@ priv fn TextField.put(mut t: TextField, slot: u32, move doc: TextDoc) {
 
 impl std.Default for TextDoc { fn default() -> TextDoc { TextDoc {} } }
 
+/// A full-text field of a row, its length in tokens, and its distinct tokens with their counts.
+priv struct TextTokens { field: str, len: u32, tokens: Vec<(str, u32)> }
+
 /// The full-text fields of a row that have a token.
-priv fn text_docs(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<(str, TextDoc)> fails { Error } {
-    let out: Vec<(str, TextDoc)> = []
+priv fn text_docs(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<TextTokens> fails { Error } {
+    let out: Vec<TextTokens> = []
     if row.is_deleted() { return out }
     if schema.get_model(model) is .Some(m) {
         for f in m.fields {
-            if !f.full_text || out.any({ x => x.0 == f.name }) { continue }
+            if !f.full_text || out.any({ x => x.field == f.name }) { continue }
             let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
             let (tokens, len) = tokenize_full_text_counts(text)
-            if !tokens.is_empty() { out.push((f.name.clone(), TextDoc { len, tokens })) }
+            if !tokens.is_empty() { out.push(TextTokens { field: f.name.clone(), len, tokens }) }
         }
     }
     out
@@ -366,7 +402,7 @@ pub fn MemLayer.upsert(mut l: MemLayer, key: RowKey, row: RowState, schema: Sche
 pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: RowState, schema: SchemaDescriptor) fails { Error } {
     // What can fail comes first, so that a failure changes nothing.
     let (before, after): (Vec<EntryKey>, Vec<EntryKey>) = ([], [])
-    let text: Option<Vec<(str, TextDoc)>> = .None
+    let text: Option<Vec<TextTokens>> = .None
     if !l.rows_only {
         let same = false
         if old is .Some(o) {
@@ -392,7 +428,7 @@ pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: Ro
     }
     if l.rows_only { return }
     l.models[i].set_plain(slot, before, after)
-    if move text is .Some(t) { l.models[i].set_text(slot, move t) }
+    if move text is .Some(t) { l.models[i].set_text(slot, t) }
     let _ = if row.is_deleted() { l.models[i].live.remove(slot) } else { l.models[i].live.insert(slot) }
 }
 
@@ -436,7 +472,7 @@ pub fn MemLayer.remove_deferred(mut l: MemLayer, key: RowKey) -> Option<Packed> 
 /// Take a doc that stays where it is out of the statistics.
 priv fn TextField.hide(mut t: TextField, slot: u32) {
     if slot.to_u64() >= t.docs.len() { return }
-    let (none, len) = (t.docs[slot.to_u64()].tokens.is_empty(), t.docs[slot.to_u64()].len.to_u64())
+    let (none, len) = (t.docs[slot.to_u64()].is_empty(), t.docs[slot.to_u64()].len.to_u64())
     if !none { t.stats = FieldStats { docs: t.stats.docs.saturating_sub(1), tokens: t.stats.tokens.saturating_sub(len) } }
 }
 
@@ -466,7 +502,7 @@ priv fn ModelPostings.bury(mut m: ModelPostings, slot: u32, plain: Vec<EntryKey>
     while i > 0 {
         i -= 1
         let old = m.texts[i].take(slot)
-        m.set_tokens(full_text_index_name(m.texts[i].field), slot, old.tokens, [])
+        m.set_tokens(full_text_index_name(m.texts[i].field), slot, old, [])
         if m.texts[i].held == 0 { let _ = m.texts.try_remove(i) }
     }
     let _ = m.dead.remove(slot)
