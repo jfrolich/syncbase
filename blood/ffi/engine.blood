@@ -278,7 +278,7 @@ fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { App, C, Stat
 
 priv fn send_row(row: syncbase.core.Packed, mut out: [u64]) needs { C, std.Unsafe } {
     if row.is_deleted() { return }
-    Answer.MaybeJson(.Some(syncbase.core.to_json(row))).send(mut out)
+    Answer.MaybeJson(.Some(row_json(row))).send(mut out)
 }
 
 @inline(always)
@@ -345,7 +345,7 @@ priv fn query_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.
     let q = syncbase.core.QuerySpec.from_json(spec) catch { _ => fail json_failure(spec) }
     let allowed = filter_in(filter)?
     match op {
-        OP_QUERY_JSON | OP_QUERY_IN_OVERLAY_JSON => .Json(syncbase.core.to_json(v.query(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Query))) }))
+        OP_QUERY_JSON | OP_QUERY_IN_OVERLAY_JSON => .Json(result_json(v.query(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Query))) }))
         OP_COUNT_QUERY_JSON | OP_COUNT_QUERY_IN_OVERLAY_JSON => .Number(v.count_query(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Count))) })
         OP_AGGREGATE_JSON | OP_AGGREGATE_IN_OVERLAY_JSON => .Json(syncbase.core.to_json(v.aggregate(q, allowed, mut caches) catch { _ => fail left(note, .Some(query_failure(e.schema, q, .Aggregate))) }))
         _ => {
