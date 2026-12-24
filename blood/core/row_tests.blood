@@ -107,6 +107,9 @@ test "packed rows join like decoded ones" {
             let want = Packed.encode(both)
             let got = left.joined(Packed.encode(b))?
             assert got.bytes == want.bytes && got.visible == want.visible && got.crdts == want.crdts
+            let changed = left.changed_scalars(Packed.encode(b))?
+            assert changed.is_some() == (a.groups == b.groups)
+            if changed is .Some(names) { for name in ["a", "ab", "b", "c", "d"] { assert names.contains(name) != a.same_scalar(b, name) } }
         }
     }
 }
