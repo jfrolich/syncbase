@@ -14,12 +14,13 @@ pub fn Update.read(mut u: Update, data: [u8]) fails { Error } {
         for _ in 0..count {
             let b = r.block(id)?
             id.clock = b.end()
-            if b.kind != 10 { u.blocks.push(move b) }
+            if b.kind != 10 && b.size != 0 { u.blocks.push(move b) }
         }
     }
     u.read_deletes(mut r)?
 }
 
+/// Reads the delete set at the end of an update. Yjs and yrs ignore bytes after it.
 pub fn Update.read_deletes(mut u: Update, mut r: Reader) fails { Error } {
     for _ in 0..r.num()? {
         let client = r.num()?
@@ -28,11 +29,10 @@ pub fn Update.read_deletes(mut u: Update, mut r: Reader) fails { Error } {
         for _ in 0..count {
             let clock = r.num()?
             let end = clock + r.num()?
-            if end <= clock || end > 4_294_967_295 { fail .Invalid }
-            u.deletes.push(Deletion { id: Id { client, clock }, end })
+            if end > 4_294_967_295 { fail .Invalid }
+            if end > clock { u.deletes.push(Deletion { id: Id { client, clock }, end }) }
         }
     }
-    if r.pos != r.data.len() { fail .Invalid }
 }
 
 priv fn normalize(mut ds: Vec<Deletion>) {
@@ -51,14 +51,14 @@ priv fn normalize(mut ds: Vec<Deletion>) {
     ds.truncate(n)
 }
 
-pub fn Update.encode(mut u: Update) -> Vec<u8> fails { Error } {
+pub fn Update.encode(mut u: Update) -> Vec<u8> {
     normalize(mut u.deletes)
-    u.write()?
+    u.write()
 }
 
 // TransactionMut::encode_update_v1 runs before DeleteSet::squash. Only
 // join with the last range for the client, retaining traversal order.
-pub fn Update.encode_transaction(mut u: Update) -> Vec<u8> fails { Error } {
+pub fn Update.encode_transaction(mut u: Update) -> Vec<u8> {
     u.deletes.sort_by { a, b => a.id.client.cmp(b.id.client) }
     let n: u64 = 0
     for i in 0..u.deletes.len() {
@@ -79,10 +79,10 @@ pub fn Update.encode_transaction(mut u: Update) -> Vec<u8> fails { Error } {
             break
         }
     }
-    u.write()?
+    u.write()
 }
 
-priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
+priv fn Update.write(mut u: Update) -> Vec<u8> {
     u.blocks.sort_by { a, b =>
         if a.id.client == b.id.client { a.id.clock.cmp(b.id.clock) }
         else { b.id.client.cmp(a.id.client) }
@@ -115,7 +115,7 @@ priv fn Update.write(mut u: Update) -> Vec<u8> fails { Error } {
                 w.push_byte(10)
                 put(mut w, b.id.clock - clock)
             }
-            if b.id.clock < clock { b.suffix(clock - b.id.clock)?.write(mut w) }
+            if b.id.clock < clock { b.suffix(clock - b.id.clock).write(mut w) }
             else { b.write(mut w) }
             clock = b.end()
         }
@@ -152,7 +152,7 @@ pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
     for data in inputs {
         u.read(data)?
     }
-    u.encode()?
+    u.encode()
 }
 
 pub fn validate_yrs_v1_update(data: [u8]) fails { Error } {

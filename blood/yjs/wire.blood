@@ -48,6 +48,8 @@ pub fn Reader.string(mut r: Reader) -> [u8] fails { Error } {
     s
 }
 
+priv fn Reader.skip_string(mut r: Reader) fails { Error } { let _ = r.string()? }
+
 // Consume lib0 Any with an explicit stack of container counts. Never reserve
 // based on a wire count, even for nested arrays inside an opaque peer map.
 @derive(Copy)
@@ -105,18 +107,6 @@ priv fn units(s: [u8]) -> u64 {
     n
 }
 
-priv fn boundary(s: [u8], offset: u64) -> u64 fails { Error } {
-    let n: u64 = 0
-    for i in 0..s.len() {
-        let b = s[i]
-        if b >= 128 && b < 192 { continue }
-        if n == offset { return i }
-        n += if b >= 240 { 2 } else { 1 }
-    }
-    if n != offset { fail .Invalid }
-    s.len()
-}
-
 @derive(Copy, Eq, Ord, std.Json)
 pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
 
@@ -145,7 +135,7 @@ pub fn Block.end(b: Block) -> u64 { b.id.clock + b.size }
 // the following block starts one clock early and edits can disappear on sync.
 priv fn local_offset(b: Block, offset: u64) -> u64 {
     if offset != 0 && offset < b.size && b.kind == 4 && b.size != b.data.len() &&
-        (try boundary(b.data, offset)).is_err() { return offset + 1 }
+        b.cut(Cut {}, offset).torn { return offset + 1 }
     offset
 }
 
@@ -153,6 +143,7 @@ priv fn text(s: [u8]) -> str fails { Error } {
     std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail .Invalid }
 }
 
+/// The next block of a client. It can be empty: yrs writes such blocks, and callers skip them.
 pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
     let info = r.byte()?
     let b = Block { id, kind: info & 31, keyed: (info & 32) != 0 }
@@ -172,7 +163,6 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
         // Same-client dependencies always precede the block they created.
         // Retaining impossible self-references as pending would leak slots.
         if b.origin.clock == 4_294_967_295 || b.right.clock == 4_294_967_295 || b.parent.clock == 4_294_967_295 ||
-            (b.origin.present() && b.origin == b.right) ||
             (b.origin.client == id.client && b.origin.clock >= id.clock) ||
             (b.right.client == id.client && b.right.clock >= id.clock) ||
             (b.parent.client == id.client && b.parent.clock >= id.clock) { fail .Invalid }
@@ -202,8 +192,8 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
             }
             7 => {
                 match r.byte()? {
-                    0 | 1 | 2 | 4 | 5 | 6 | 9 | 15 => {}
-                    3 => { let _ = r.string()? }
+                    0 | 1 | 2 | 4 | 6 | 9 | 15 => {}
+                    3 | 5 => { let _ = r.string()? }
                     _ => fail .Invalid
                 }
             }
@@ -226,7 +216,7 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
         }
         if b.kind == 3 || (b.kind >= 5 && b.kind != 8) { b.data = r.data[start..r.pos].to_vec() }
     }
-    if b.size == 0 || b.end() > 4_294_967_295 { fail .Invalid }
+    if b.end() > 4_294_967_295 { fail .Invalid }
     b
 }
 
@@ -253,24 +243,56 @@ pub fn Block.write(b: Block, mut w: std.bytes.Bytes) {
     w.push_bytes(b.data)
 }
 
-pub fn Block.cut(b: Block, offset: u64) -> u64 fails { Error } {
-    if b.kind == 4 { return boundary(b.data, offset)? }
-    let r = Reader { data: b.data }
-    if b.kind == 2 || b.kind == 8 {
-        for _ in 0..offset {
-            if b.kind == 8 { r.any_value()? } else { let _ = r.string()? }
+// A place in the content of a block, in bytes and in clocks.
+@derive(Copy)
+pub struct Cut { at: u64 = 0, clocks: u64 = 0, torn: bool = false }
+
+// Go on from `from` to `offset`. A cut inside a surrogate pair stops after the
+// pair, and is `torn`.
+pub fn Block.cut(b: Block, from: Cut, offset: u64) -> Cut {
+    let c = Cut { at: from.at, clocks: offset }
+    if b.kind == 4 {
+        if b.size == b.data.len() { c.at = offset; return c }
+        let n = from.clocks
+        if from.torn { n += 1 }
+        while n < offset {
+            let x = b.data[c.at]
+            c.at += if x < 128 { 1 } else if x < 224 { 2 } else if x < 240 { 3 } else { 4 }
+            n += if x < 240 { 1 } else { 2 }
         }
+        c.torn = n > offset
+    } else if b.kind == 2 || b.kind == 8 {
+        // `Reader.block` has read these values before.
+        let r = Reader { data: b.data, pos: from.at }
+        for _ in from.clocks..offset {
+            let read = if b.kind == 8 { try r.any_value() } else { try r.skip_string() }
+            if read.is_err() { break }
+        }
+        c.at = r.pos
     }
-    r.pos
+    c
 }
 
-pub fn Block.suffix(b: Block, offset: u64) -> Block fails { Error } {
-    if offset == 0 || offset >= b.size { fail .Invalid }
-    let at = b.cut(offset)?
-    let part = Block { id: b.id, size: b.size, kind: b.kind, right: b.right, keyed: b.keyed }
-    part.id.clock += offset
-    part.size -= offset
-    if b.kind != 0 && b.kind != 10 { part.origin = Id { client: b.id.client, clock: part.id.clock - 1 } }
-    part.data = b.data[at..].to_vec()
+// The content between two cuts. Yjs replaces each half of a torn pair with
+// U+FFFD, so both sides keep their number of UTF-16 units.
+pub fn Block.content(b: Block, from: Cut, to: Cut) -> Vec<u8> {
+    let end = if to.torn { to.at - 4 } else { to.at }
+    if !from.torn && !to.torn { return b.data[from.at..end].to_vec() }
+    let w = std.bytes.Bytes.new()
+    if from.torn { w.push_str("\u{fffd}") }
+    w.push_bytes(b.data[from.at..end])
+    if to.torn { w.push_str("\u{fffd}") }
+    w.into_vec()
+}
+
+pub fn Block.part(b: Block, from: Cut, to: Cut) -> Block {
+    let id = Id { client: b.id.client, clock: b.id.clock + from.clocks }
+    let part = Block { id, size: to.clocks - from.clocks, kind: b.kind, right: b.right, keyed: b.keyed, data: b.content(from, to) }
+    if b.kind != 0 { part.origin = Id { client: id.client, clock: id.clock - 1 } }
     part
 }
+
+pub fn Block.whole(b: Block) -> Cut { Cut { at: b.data.len(), clocks: b.size } }
+
+/// The block from `offset` on. The offset is inside the block.
+pub fn Block.suffix(b: Block, offset: u64) -> Block { b.part(b.cut(Cut {}, offset), b.whole()) }

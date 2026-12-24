@@ -300,7 +300,7 @@ fn documents_answer_the_same_text() {
     for data in [vec![], vec![0], vec![0, 0], vec![1], vec![255; 3], vec![255; 12], vec![1, 1, 1, 0, 4], vec![0, 5], vec![2, 0]] {
         both(&format!("apply {data:?}"), || shown(&YrsDocument::new().try_apply_update(data.clone())));
         both(&format!("from {data:?}"), || result(YrsDocument::from_update(data.clone()).map(|_| ())));
-        if !TRAILING.contains(&data.as_slice()) { both(&format!("diff {data:?}"), || shown(&YrsDocument::new().try_encode_diff(data.clone()))) }
+        both(&format!("diff {data:?}"), || shown(&YrsDocument::new().try_encode_diff(data.clone())));
         both(&format!("merge {data:?}"), || result(merge_yrs_updates(vec![data.clone()])));
         both(&format!("merge twice {data:?}"), || result(merge_yrs_updates(vec![data.clone(), data.clone()])));
     }
@@ -308,13 +308,9 @@ fn documents_answer_the_same_text() {
     finish();
 }
 
-/// State vectors with more behind them.
-const TRAILING: [&[u8]; 3] = [&[0, 0], &[0, 5], &[1, 1, 1, 0, 4]];
-
 #[test]
-#[ignore = "blood/yjs/document.blood: encode_diff refuses a state vector with bytes behind it, which yrs ignores"]
 fn state_vectors_may_have_more_behind_them() {
-    for data in TRAILING { both(&format!("diff {data:?}"), || shown(&YrsDocument::new().try_encode_diff(data.to_vec()))) }
+    for data in [[0, 0].as_slice(), &[0, 5], &[1, 1, 1, 0, 4]] { both(&format!("diff {data:?}"), || shown(&YrsDocument::new().try_encode_diff(data.to_vec()))) }
     finish();
 }
 
