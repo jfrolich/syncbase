@@ -571,9 +571,9 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   const put = (id: string, group: string): { op: MutationOp } => ({ op: { op: "put", model: "Issue", id, fields: { title: id, status: "todo", prio: 1 }, syncGroups: [group] } as MutationOp });
   const open = (srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, extra: Record<string, unknown> = {}) =>
     createInProcessHost({ schema, wasm, dbName: "reopen", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 }, ...extra });
-  const tab = (host: ReturnType<typeof open>, groups: string[], schemaVersion = 1) => {
+  const tab = (host: ReturnType<typeof open>, groups: string[], schemaVersion = 1, onReject?: (r: StoreReject) => void) => {
     const port = host.connect();
-    return new SyncedStore({ models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion });
+    return new SyncedStore({ models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion, onReject });
   };
   const settle = async (host: ReturnType<typeof open>, stores: SyncedStore[]) => {
     for (let i = 0; i < 3; i++) {
@@ -672,6 +672,30 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     expect(a2.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("y"), fields: { title: "edited offline" } }, error: expect.stringContaining("denied") }]);
     a2.dispose();
     h2.host.dispose();
+  });
+
+  test("a refusal is reported when the tab that made the write is closed", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:1")]);
+    const h = open(srv, memoryOpfs());
+    const rejects: StoreReject[] = [];
+    const a = tab(h, ["g:1"]), b = tab(h, ["g:1"], 1, (r) => rejects.push(r));
+    await a.connect();
+    await b.connect();
+    for (const [store, id] of [[a, "x"], [b, "y"]] as const) {
+      const row = (await store.load(Issue, rid(id)))!;
+      row.title = "edited";
+      await row.save();
+    }
+    a.dispose();
+    await settle(h, [b]);
+    srv.process(() => "reject");
+    await settle(h, [b]);
+    // The open tab hears of its own only once.
+    expect(rejects.map((r) => r.op?.id)).toEqual([rid("y")]);
+    expect(b.hostSyncStatus?.droppedWrites).toMatchObject([{ op: { id: rid("x"), fields: { title: "edited" } }, error: expect.stringContaining("denied") }]);
+    b.dispose();
+    h.host.dispose();
   });
 
   test("save() resolves when an update with nothing in it runs as the write's save to disk ends", async () => {

@@ -220,7 +220,7 @@ interface JobStepResult {
   affectedCount?: number;
 }
 
-/** A write that will not reach the server, or that it refused after the app restarted. */
+/** A write that will not reach the server, or that it refused when the tab that made it was closed. */
 export interface DroppedWrite {
   clientEventId: string;
   op: MutationOp;
@@ -303,8 +303,8 @@ export class OpfsWorkerHost {
 
   /** IDs two partitions share, as met since this host opened (the first `MAX_NOTICES`). */
   readonly idClashes = new Map<string, IdClash>();
-  /** Writes `pending.sbw1` held when this host opened: the tab that would hear of a reject may be gone. */
-  private readonly _restored = new Set<string>();
+  /** The open tab that made each waiting write, by `clientEventId`: it hears of a reject. */
+  private readonly _writers = new Map<string, string>();
   /** Writes this client gave up (the first `MAX_NOTICES`). */
   readonly droppedWrites: DroppedWrite[] = [];
 
@@ -760,10 +760,7 @@ export class OpfsWorkerHost {
       for (const p of writes.sort((a, b) => a.localSeq - b.localSeq)) {
         const refused = this.restoreWrite(engine, p);
         if (refused) this._unsavedDrops.push(refused);
-        else {
-          livePending.set(p.clientEventId, p);
-          this._restored.add(p.clientEventId);
-        }
+        else livePending.set(p.clientEventId, p);
       }
       // Reported once the file no longer lists them, or a later open could take one and send it.
       // When the storage is full, a later save reports them, or the next open drops them again.
@@ -989,12 +986,20 @@ export class OpfsWorkerHost {
     }
   }
 
-  /** The restored writes among those the server refused, to report once the batch that says so applied. */
+  /**
+   * Those of the refused writes no open tab made (it closed, or an earlier host saved them), to
+   * report once the batch that says so applied.
+   */
   refusedWrites(rejected: ServerBatch["rejected"]): DroppedWrite[] {
     return rejected.flatMap(({ clientEventId, reason }) => {
-      const p = this._restored.has(clientEventId) && this._state.status === "ready" ? this._state.livePending.get(clientEventId) : undefined;
+      const p = !this._writers.has(clientEventId) && this._state.status === "ready" ? this._state.livePending.get(clientEventId) : undefined;
       return p ? [{ clientEventId, op: p.op, error: reason }] : [];
     });
+  }
+
+  /** A tab closed: `droppedWrites` reports the rejects of its writes from now on. */
+  forgetWriter(tab: string): void {
+    for (const [cid, writer] of this._writers) if (writer === tab) this._writers.delete(cid);
   }
 
   /** Writes dropped while opening that `pending.sbw1` still lists. */
@@ -1114,8 +1119,9 @@ export class OpfsWorkerHost {
    * A live write of the default view the engine applied: saved to `pending.sbw1`. Resolves once
    * the file holds it (at once without OPFS); `liveDurable` covers every write tracked so far.
    */
-  trackLiveWrite(p: PendingMutation): Promise<void> {
+  trackLiveWrite(p: PendingMutation, tab?: string): Promise<void> {
     const ready = this.requireReady();
+    if (tab) this._writers.set(p.clientEventId, tab);
     ready.livePending.set(p.clientEventId, p);
     this._pendingIds = "";
     return this.savePendingFile(ready);
@@ -1125,11 +1131,12 @@ export class OpfsWorkerHost {
    * Track writes an overlay promote moved into the default view's queue (`pending`: as
    * `promoteOverlay` reports them); resolves once `pending.sbw1` holds them.
    */
-  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }>, overlay?: string): Promise<void> {
+  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }>, overlay?: string, tab?: string): Promise<void> {
     const ready = this.requireReady();
     let added = false;
     for (const p of pending) {
       if (ready.livePending.has(p.clientEventId)) continue;
+      if (tab) this._writers.set(p.clientEventId, tab);
       const scopeKey = overlay && this.drafts.get(overlay)?.get(p.clientEventId)?.scopeKey;
       ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), ...(scopeKey && { scopeKey }) });
       added = true;
@@ -1186,6 +1193,7 @@ export class OpfsWorkerHost {
     for (const cid of ready.livePending.keys()) {
       if (!pending.has(cid)) {
         ready.livePending.delete(cid);
+        this._writers.delete(cid);
         gone = true;
       }
     }

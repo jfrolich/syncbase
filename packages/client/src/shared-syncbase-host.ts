@@ -523,6 +523,7 @@ export class SharedSyncbaseHost {
     if (!tab) return;
     this._tabs.delete(tabId);
     this._sync.detach(tabId);
+    this._opfsHost?.forgetWriter(tabId);
     if (tab.liveTab !== undefined) {
       this._opfsHost?.engine?.liveDisconnect?.(tab.liveTab);
       this._liveTabs--;
@@ -890,7 +891,7 @@ export class SharedSyncbaseHost {
         if (pendingJson && msg.overlay === undefined) {
           const { localSeq, partition, rows } = JSON.parse(pendingJson) as { localSeq: number; partition?: string; rows?: RowKey[] };
           this._sync.followWrite(this._opfsHost!, msg.op, rows);
-          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: withPartition(msg.op, partition), ...(msg.scopeKey && { scopeKey: msg.scopeKey }) });
+          void this._opfsHost!.trackLiveWrite({ localSeq, clientEventId: msg.clientEventId, op: withPartition(msg.op, partition), ...(msg.scopeKey && { scopeKey: msg.scopeKey }) }, tab.id);
           // Not awaited: the queue would wait for the network (queries behind it).
           void this.sendLiveWrites();
         } else if (msg.overlay && msg.scopeKey) {
@@ -907,7 +908,7 @@ export class SharedSyncbaseHost {
           const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending?: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string; rows?: RowKey[] }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
           for (const p of promoted.pending ?? []) this._sync.followWrite(this._opfsHost!, rustJsonToOp(p.op), p.rows);
-          void this._opfsHost!.adoptLiveWrites(promoted.pending ?? [], msg.name);
+          void this._opfsHost!.adoptLiveWrites(promoted.pending ?? [], msg.name, tab.id);
           void this.sendLiveWrites();
         }
         this._opfsHost!.drafts.delete(msg.name);

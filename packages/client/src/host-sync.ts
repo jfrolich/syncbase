@@ -77,7 +77,7 @@ export interface HostSyncStatus {
   upgradeRequired: UpgradeRequiredInfo | null;
   /** IDs that live rows of two partitions share (up to 100): the app reused an ID. */
   idClashes?: IdClash[];
-  /** Writes saved by an earlier session that this host could not restore (up to 100). */
+  /** Writes that will not reach the server, or that it refused when their tab was closed (up to 100). */
   droppedWrites?: DroppedWrite[];
   /**
    * The host of another build of the app (an older worker whose tabs are still open) keeps the
