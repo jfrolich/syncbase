@@ -27,11 +27,6 @@ priv fn row_json(key: RowKey, row: RowState) -> Json fails { Error } {
     }
     .Object(move fields)
 }
-priv fn scalar_bytes(v: Value) -> Vec<u8> {
-    let w = std.bytes.Bytes.new()
-    v.encode(mut w)
-    w.into_vec()
-}
 priv fn remove_field(mut row: RowState, name: str) -> Option<FieldEntry> fails { Error } {
     let i = row.field_slot(name)
     if i == row.fields.len() || row.fields[i].name != name { return .None }
@@ -53,7 +48,7 @@ priv fn migrate_fields(mut key: RowKey, mut row: RowState, target: Target, chain
                     if m != key.model || target == .Patch { continue }
                     let i = row.field_slot(name)
                     if i == row.fields.len() || row.fields[i].name != name {
-                        let entry = FieldEntry { name: name.clone(), seq: row.updated, scalar: scalar_bytes(d.value()) }
+                        let entry = FieldEntry { name: name.clone(), seq: row.updated, scalar: d.value().encoded() }
                         row.set_entry(i, move entry)?
                     }
                 }
@@ -75,7 +70,7 @@ priv fn migrate_fields(mut key: RowKey, mut row: RowState, target: Target, chain
                     if m != key.model { continue }
                     if row.scalar_field(name)? is .Some(v) {
                         let i = row.field_slot(name)
-                        row.fields[i].scalar = scalar_bytes(cast_value(v, kind))
+                        row.fields[i].scalar = cast_value(v, kind).encoded()
                     }
                 }
                 .RecomputeSyncGroups(m, templates) => {

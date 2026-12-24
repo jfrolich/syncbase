@@ -72,6 +72,9 @@ pub fn encode_ordered_index_key(v: Value) -> Option<str> {
     }
 }
 
+/// `index == prefix + name`, without making that.
+priv fn is_named(index: str, prefix: str, name: str) -> bool { index.len() == prefix.len() + name.len() && index.starts_with(prefix) && index.ends_with(name) }
+
 priv fn push_key_part(mut out: str, key: str) {
     if !out.is_empty() { out.push("\x00\x01") }
     if key.contains("\x00") { out.push(key.replace("\x00", "\x00\x02")) } else { out.push(key) }
@@ -82,7 +85,7 @@ priv fn compound_key(idx: IndexSchema, row: RowState, keys: Vec<(str, str)>, mad
     let out: str = ""
     for name in idx.fields {
         let i: u64 = 0
-        while i < made && !(keys[i].0.len() == ORDERED_INDEX_PREFIX.len() + name.len() && keys[i].0.ends_with(name)) { i += 1 }
+        while i < made && !is_named(keys[i].0, ORDERED_INDEX_PREFIX, name) { i += 1 }
         if i < made { push_key_part(mut out, keys[i].1); continue }
         let .Some(v) = row.scalar_field(name)? else { return .None }
         let .Some(key) = encode_ordered_index_key(v) else { return .None }
@@ -147,10 +150,11 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
     if row.is_deleted() { return keys }
     let .Some(m) = s.get_model(model) else { return keys }
     let skips = other.is_some() && m.has_distinct_lists()
+    if !skips && !full && only.is_none() { keys.reserve(m.fields.len() + m.indexes.len()) }
     for f in m.fields {
         if !f.indexed { continue }
         if skips && other is .Some(o) && row.same_scalar(o, f.name) { continue }
-        if only is .Some(o) { if o != ordered_index_name(f.name) { continue } }
+        if only is .Some(o) { if !is_named(o, ORDERED_INDEX_PREFIX, f.name) { continue } }
         let .Some(v) = row.scalar_field(f.name)? else { continue }
         if encode_ordered_index_key(v) is .Some(k) { keys.push((ordered_index_name(f.name), k)) }
     }
@@ -158,7 +162,7 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
     for idx in m.indexes {
         if skips && other is .Some(o) && idx.fields.all({ f => row.same_scalar(o, f) }) { continue }
         if idx.fields.len() >= 2 {
-            if only is .Some(o) { if o != compound_ordered_index_name(idx.name) { continue } }
+            if only is .Some(o) { if !is_named(o, COMPOUND_ORDERED_INDEX_PREFIX, idx.name) { continue } }
             if compound_key(idx, row, keys, made)? is .Some(k) { keys.push((compound_ordered_index_name(idx.name), k)) }
         } else if idx.fields.len() == 1 {
             if only is .Some(o) { if o != idx.name { continue } }
@@ -170,7 +174,7 @@ priv fn SchemaDescriptor.keys(s: SchemaDescriptor, model: str, row: RowState, fu
     if full {
         for f in m.fields {
             if !f.full_text { continue }
-            if only is .Some(o) { if o != full_text_index_name(f.name) { continue } }
+            if only is .Some(o) { if !is_named(o, FULL_TEXT_INDEX_PREFIX, f.name) { continue } }
             let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
             let name = full_text_index_name(f.name)
             for token in move tokenize_full_text(text) { keys.push((name.clone(), move token)) }
