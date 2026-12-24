@@ -116,6 +116,8 @@ fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
             group.finish(post,opts,good)
             continue
         }
+        // The syncer waits for the disk meanwhile, and then only has to send them.
+        if group.replies.len() <= 4 { group.data = answers_of(group.replies,group.applied) }
         group.space.with { s => { let _ = s.syncing.fetch_add(1,.AcqRel) } }
         match l.syncs.send(move group) {
             .Ok(_) => {}
