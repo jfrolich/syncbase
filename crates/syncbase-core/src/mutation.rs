@@ -200,6 +200,42 @@ impl<'a> BuiltInCrdtMerger<'a> {
     }
 }
 
+/// Refuse what a field of Yjs updates would keep forever but nothing can merge:
+/// an update with a client id over 32 bits. `yrs` before 0.25 cut such an id
+/// off, and so could change the text of another client. Damaged updates go in,
+/// as the engine does not know of them in builds that do not merge updates.
+fn check_yjs<'u>(schema: &SchemaDescriptor, model: &str, field: &str, mut updates: impl Iterator<Item = &'u [u8]>) -> Result<()> {
+    if BuiltInCrdtMerger::new(schema).codec_for(model, field).as_deref() == Some("yrs")
+        && updates.any(crate::yjs::has_large_client_id)
+    {
+        return Err(crate::yjs::YjsError::ClientId.into());
+    }
+    Ok(())
+}
+
+/// Whether the Yjs updates that `op` writes may be stored. What a command
+/// writes is not known yet.
+pub fn check_yjs_op(schema: &SchemaDescriptor, op: &MutationOp) -> Result<()> {
+    match op {
+        MutationOp::CrdtUpdate { model, field, update, .. } => check_yjs(schema, model, field, std::iter::once(&update[..])),
+        MutationOp::CrdtCheckpoint { model, field, checkpoint, .. } => check_yjs(schema, model, field, std::iter::once(&checkpoint[..])),
+        MutationOp::Batch { ops, .. } => ops.iter().try_for_each(|op| check_yjs_op(schema, op)),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_yjs_op`] for a row from elsewhere.
+#[cfg(feature = "yrs")]
+pub(crate) fn check_yjs_row(schema: &SchemaDescriptor, model: &str, row: &RowState) -> Result<()> {
+    row.fields.iter().try_for_each(|(field, entry)| match &entry.value {
+        FieldValue::Crdt(state) => {
+            let updates = state.updates.iter().map(|(_, u)| &u[..]);
+            check_yjs(schema, model, field, updates.chain([&state.checkpoint[..]]))
+        }
+        _ => Ok(()),
+    })
+}
+
 /// Non-empty checkpoint followed by every update in seq order.
 fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
     state.updates.sort();
@@ -210,110 +246,6 @@ fn fold_inputs(state: &mut CrdtFieldState) -> Vec<Vec<u8>> {
     }
     inputs.extend(state.updates.iter().map(|(_, u)| u.clone()));
     inputs
-}
-
-/// Pre-validate unchecked `try_reserve` length prefixes in a `yrs` v1 update
-/// before calling into `yrs::merge_updates_v1`. `yrs 0.21` calls
-/// `HashMap::try_reserve(clients_len)` and `VecDeque::try_reserve(blocks_len)`
-/// without checking those counts against the remaining input length, so a
-/// 10-byte hostile update can request multi-gigabyte allocations and OOM-kill
-/// a 128 MB isolate.
-#[cfg(feature = "yrs")]
-fn validate_yrs_v1_update(bytes: &[u8]) -> Result<()> {
-    fn read_var_u32(slice: &[u8], pos: &mut usize) -> Result<u32> {
-        let mut out: u32 = 0;
-        let mut shift: u32 = 0;
-        loop {
-            let &b = slice
-                .get(*pos)
-                .ok_or_else(|| Error::Validation("truncated yrs update".into()))?;
-            *pos += 1;
-            if shift >= 35 {
-                return Err(Error::Validation("yrs varint overflow".into()));
-            }
-            out |= u32::from(b & 0x7f).wrapping_shl(shift);
-            if b & 0x80 == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-        }
-    }
-
-    fn validate_delete_set(bytes: &[u8], pos: &mut usize) -> Result<()> {
-        if *pos >= bytes.len() {
-            return Ok(());
-        }
-        let ds_clients = read_var_u32(bytes, pos)? as usize;
-        if ds_clients > bytes.len().saturating_sub(*pos) / 2 {
-            return Err(Error::Validation(format!(
-                "yrs delete set claims {ds_clients} clients in {} bytes",
-                bytes.len()
-            )));
-        }
-        for _ in 0..ds_clients {
-            // client id (varint u64)
-            while *pos < bytes.len() {
-                let b = bytes[*pos];
-                *pos += 1;
-                if b & 0x80 == 0 {
-                    break;
-                }
-            }
-            let ranges_len = read_var_u32(bytes, pos)? as usize;
-            // Each deleted range takes at least 2 bytes (clock + len).
-            if ranges_len > bytes.len().saturating_sub(*pos) / 2 {
-                return Err(Error::Validation(format!(
-                    "yrs delete set claims {ranges_len} ranges in {} bytes",
-                    bytes.len()
-                )));
-            }
-            for _ in 0..ranges_len {
-                let _ = read_var_u32(bytes, pos)?;
-                let _ = read_var_u32(bytes, pos)?;
-            }
-        }
-        Ok(())
-    }
-
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let mut pos = 0usize;
-    let clients_len = read_var_u32(bytes, &mut pos)? as usize;
-    // Each client entry requires at least 3 bytes (blocks_len, client, clock).
-    if clients_len > bytes.len().saturating_sub(pos) / 3 {
-        return Err(Error::Validation(format!(
-            "yrs update claims {clients_len} clients in {} bytes",
-            bytes.len()
-        )));
-    }
-    let mut all_empty_blocks = true;
-    for _ in 0..clients_len {
-        let blocks_len = read_var_u32(bytes, &mut pos)? as usize;
-        if blocks_len > bytes.len().saturating_sub(pos) {
-            return Err(Error::Validation(format!(
-                "yrs update claims {blocks_len} blocks in {} bytes",
-                bytes.len()
-            )));
-        }
-        if blocks_len > 0 {
-            all_empty_blocks = false;
-            break;
-        }
-        // client id (varint u64) + clock (varint u32)
-        while pos < bytes.len() {
-            let b = bytes[pos];
-            pos += 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-        }
-        let _ = read_var_u32(bytes, &mut pos)?;
-    }
-    if all_empty_blocks {
-        validate_delete_set(bytes, &mut pos)?;
-    }
-    Ok(())
 }
 
 impl CrdtMerger for BuiltInCrdtMerger<'_> {
@@ -335,11 +267,11 @@ impl CrdtMerger for BuiltInCrdtMerger<'_> {
                     return Ok(());
                 }
                 let inputs = fold_inputs(state);
-                for u in &inputs {
-                    validate_yrs_v1_update(u)?;
-                }
-                state.checkpoint = yrs::merge_updates_v1(&inputs)
-                    .map_err(|e| Error::Validation(format!("yrs merge failed: {e}")))?;
+                state.checkpoint = match crate::yjs::merge_updates(&inputs) {
+                    // Stored before such updates were refused. The field keeps its updates.
+                    Err(crate::yjs::YjsError::ClientId) => return Ok(()),
+                    merged => merged.map_err(|e| Error::Validation(format!("yrs merge failed: {e}")))?,
+                };
                 state.updates.clear();
                 Ok(())
             }

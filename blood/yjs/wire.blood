@@ -3,12 +3,17 @@ namespace syncbase.yjs
 @derive(Copy)
 pub enum Error {
     Invalid, Limit,
-    /// A client id over 32 bits, which Yjs never makes. yrs cuts it off when it merges.
+    /// A client id over 32 bits, which Yjs never makes.
     Client,
 }
 
 @derive(Copy)
-pub struct Reader { data: [u8], priv pos: u64 = 0 }
+pub struct Reader {
+    data: [u8]
+    pos: u64 = 0
+    /// Whether the data was read before, so that text and JSON in it are known to be good.
+    trusts: bool = false
+}
 
 pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Error } {
     if n > r.data.len() - r.pos { fail .Invalid }
@@ -17,9 +22,21 @@ pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { Error } {
     r.data[at..r.pos]
 }
 
-pub fn Reader.byte(mut r: Reader) -> u8 fails { Error } { r.take(1)?[0] }
+@inline(always)
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Error } {
+    if r.pos >= r.data.len() { fail .Invalid }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
 
+@inline(always)
 pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
+    if r.pos < r.data.len() && r.data[r.pos] < 128 { r.pos += 1; return r.data[r.pos - 1].to_u64() }
+    r.long_num()?
+}
+
+pub fn Reader.long_num(mut r: Reader) -> u64 fails { Error } {
     let x: u64 = 0
     for i in 0..5 {
         let b = r.byte()?
@@ -30,7 +47,13 @@ pub fn Reader.num(mut r: Reader) -> u64 fails { Error } {
     fail .Invalid
 }
 
+@inline(always)
 pub fn Reader.client(mut r: Reader) -> u64 fails { Error } {
+    if r.pos < r.data.len() && r.data[r.pos] < 128 { r.pos += 1; return r.data[r.pos - 1].to_u64() }
+    r.long_client()?
+}
+
+pub fn Reader.long_client(mut r: Reader) -> u64 fails { Error } {
     let x: u64 = 0
     for i in 0..10 {
         let b = r.byte()?
@@ -40,45 +63,130 @@ pub fn Reader.client(mut r: Reader) -> u64 fails { Error } {
     fail .Invalid
 }
 
+/// Bytes of an update that is written. The buffer is longer than what is in it, so that a small
+/// number needs no call.
+pub struct Out { buf: Vec<u8> = [], at: u64 = 0 }
+
+pub fn Out.of(size: u64) -> Out { Out { buf: Vec.zeroed_u8(size + 10) } }
+
 @inline(always)
-priv fn put(mut w: std.bytes.Bytes, n: u64) {
-    let x = n
-    while x >= 128 {
-        w.push_byte(((x & 127) | 128).to_u8())
-        x >>= 7
-    }
-    w.push_byte(x.to_u8())
+pub fn Out.room(mut w: Out, n: u64) { if w.buf.len() - w.at < n { w.more(n) } }
+
+@inline(never)
+priv fn Out.more(mut w: Out, n: u64) { w.buf.resize_u8(std.num.max(2 * w.buf.len(), w.at + n + 16), 0) }
+
+@inline(always)
+pub fn Out.byte(mut w: Out, b: u8) {
+    w.room(1)
+    w.buf[w.at] = b
+    w.at += 1
 }
 
-priv fn blob(mut w: std.bytes.Bytes, data: [u8]) {
+pub fn Out.bytes(mut w: Out, data: [u8]) {
+    w.room(data.len())
+    let _ = std.slice.copy_bytes(mut w.buf[w.at..w.at + data.len()], data)
+    w.at += data.len()
+}
+
+pub fn Out.into_vec(move w: Out) -> Vec<u8> {
+    let v = std.mem.take(mut w.buf)
+    v.truncate(w.at)
+    v
+}
+
+/// Write a number where there is room for it, and return the place after it.
+@inline(always)
+priv fn put_at(mut to: [u8], at: u64, n: u64) -> u64 {
+    if n < 128 { to[at] = n.to_u8(); return at + 1 }
+    if n < 16384 { to[at] = (n | 128).to_u8(); to[at + 1] = (n >> 7).to_u8(); return at + 2 }
+    put_long(mut to, at, n)
+}
+
+priv fn put_long(mut to: [u8], from: u64, n: u64) -> u64 {
+    let (at, x) = (from, n)
+    while x >= 128 {
+        to[at] = (x | 128).to_u8()
+        at += 1
+        x >>= 7
+    }
+    to[at] = x.to_u8()
+    at + 1
+}
+
+@inline(always)
+priv fn put(mut w: Out, n: u64) {
+    w.room(10)
+    w.at = put_at(mut w.buf, w.at, n)
+}
+
+priv fn blob(mut w: Out, data: [u8]) {
     put(mut w, data.len())
-    w.push_bytes(data)
+    w.bytes(data)
+}
+
+/// `to_vec` copies one byte at a time.
+pub fn copied(data: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity_u8(data.len())
+    v.push_bytes(data)
+    v
+}
+
+/// Copy `len` bytes of the source, of which a few go faster with those after them.
+@inline(always)
+priv fn copy_run(mut to: [u8], at: u64, from: [u8], start: u64, len: u64) {
+    if len <= 32 && from.len() - start >= 32 && to.len() - at >= 32 {
+        std.bytes.store_u64_le_slice(mut to, at, std.bytes.load_u64_le(from, start))
+        if len <= 8 { return }
+        for k in [8u64, 16, 24] { std.bytes.store_u64_le_slice(mut to, at + k, std.bytes.load_u64_le(from, start + k)) }
+    } else { let _ = std.slice.copy_bytes(mut to[at..at + len], from[start..start + len]) }
 }
 
 pub fn Reader.string(mut r: Reader) -> [u8] fails { Error } {
-    let n = r.num()?
-    let s = r.take(n)?
-    std.bytes.validate_utf8(s) catch { std.Malformed { .. } => fail .Invalid }
-    s
+    let n = r.skip_string()?
+    r.data[r.pos - n..r.pos]
 }
 
-priv fn Reader.skip_string(mut r: Reader) fails { Error } { let _ = r.string()? }
+/// Read a text, and return its length.
+pub fn Reader.skip_string(mut r: Reader) -> u64 fails { Error } {
+    let n = r.num()?
+    let s = r.take(n)?
+    if !r.trusts { std.bytes.validate_utf8(s) catch { std.Malformed { .. } => fail .Invalid } }
+    n
+}
+
+@derive(Copy)
+priv struct Span { from: u64 = 0, to: u64 = 0 }
+
+priv fn Reader.span(mut r: Reader) -> Span fails { Error } {
+    let n = r.skip_string()?
+    Span { from: r.pos - n, to: r.pos }
+}
+
+pub fn Reader.json(mut r: Reader) fails { Error } {
+    let s = r.string()?
+    if r.trusts || std.bytes.eq(s, "{}") || std.bytes.eq(s, "null") || std.bytes.eq(s, "true") { return }
+    let c = std.json.Cursor.new(s)
+    c.skip_value() catch { std.json.Bad { .. } => fail .Invalid }
+    if !c.at_end() { fail .Invalid }
+}
 
 // Consume lib0 Any with an explicit stack of container counts. Never reserve
 // based on a wire count, even for nested arrays inside an opaque peer map.
 @derive(Copy)
 priv struct Frame { count: u64, keys: bool }
 
-priv fn Reader.any_value(mut r: Reader) fails { Error } {
-    let stack: Vec<Frame> = [Frame { count: 1, keys: false }]
-    while stack.len() > 0 {
-        let i = stack.len() - 1
-        if stack[i].count == 0 {
-            stack.truncate(i)
+pub fn Reader.any_value(mut r: Reader) fails { Error } {
+    let stack: Vec<Frame> = []
+    let left = Frame { count: 1, keys: false }
+    loop {
+        if left.count == 0 {
+            if stack.len() == 0 { return }
+            left = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
             continue
         }
-        stack[i].count -= 1
-        if stack[i].keys { let _ = r.string()? }
+        left.count -= 1
+        if left.keys { let _ = r.skip_string()? }
         match r.byte()? {
             127 | 126 | 121 | 120 => {}
             125 => {
@@ -93,14 +201,23 @@ priv fn Reader.any_value(mut r: Reader) fails { Error } {
             }
             124 => { let _ = r.take(4)? }
             123 | 122 => { let _ = r.take(8)? }
-            119 => { let _ = r.string()? }
+            119 => { let _ = r.skip_string()? }
             116 => { let n = r.num()?; let _ = r.take(n)? }
             kind if kind == 117 || kind == 118 => {
-                stack.push(Frame { count: r.num()?, keys: kind == 118 })
+                stack.push(left)
+                left = Frame { count: r.num()?, keys: kind == 118 }
             }
             _ => fail .Invalid
         }
     }
+}
+
+priv fn word_units(x: u64) -> u64 {
+    let high: u64 = 0x8080808080808080
+    if (x & high) == 0 { return 8 }
+    let continuation = x & ~(x << 1) & high
+    let pair = x & (x << 1) & (x << 2) & (x << 3) & high
+    8 - continuation.popcount() + pair.popcount()
 }
 
 priv fn units(s: [u8]) -> u64 {
@@ -108,110 +225,132 @@ priv fn units(s: [u8]) -> u64 {
     let i: u64 = 0
     // One unit per non-continuation byte, plus one per 1111xxxx lead.
     while s.len() - i >= 8 {
-        let x = std.bytes.load_u64_le(s, i)
-        let high: u64 = 0x8080808080808080
-        let continuation = x & ~(x << 1) & high
-        let pair = x & (x << 1) & (x << 2) & (x << 3) & high
-        n += 8 - continuation.popcount() + pair.popcount()
+        n += word_units(std.bytes.load_u64_le(s, i))
         i += 8
     }
-    for b in s[i..] {
+    while i < s.len() {
+        let b = s[i]
         if b >= 240 { n += 2 } else if b < 128 || b >= 192 { n += 1 }
+        i += 1
     }
     n
 }
 
-@derive(Copy, Eq, Ord, std.Json)
-pub struct Id { client: u64 = 4_294_967_296, clock: u64 = 0 }
+/// A client in the upper half and a clock in the lower. No block has the last
+/// clock, so all ones is no id.
+@derive(Copy, Eq, Ord)
+pub struct Id { raw: u64 = 18_446_744_073_709_551_615 }
 
-pub fn Id.present(id: Id) -> bool { id.client < 4_294_967_296 }
-pub fn Reader.id(mut r: Reader) -> Id fails { Error } { Id { client: r.client()?, clock: r.num()? } }
 @inline(always)
-pub fn Id.write(id: Id, mut w: std.bytes.Bytes) { put(mut w, id.client); put(mut w, id.clock) }
+pub fn Id.of(client: u64, clock: u64) -> Id { Id { raw: (client << 32) | clock } }
+@inline(always)
+pub fn Id.client(id: Id) -> u64 { id.raw >> 32 }
+@inline(always)
+pub fn Id.clock(id: Id) -> u64 { id.raw & 0xffff_ffff }
+@inline(always)
+pub fn Id.present(id: Id) -> bool { id.raw != 18_446_744_073_709_551_615 }
+/// Whether a block with this id cannot need `n`: a block needs what has a lower clock, or another client.
+@inline(always)
+priv fn Id.before(id: Id, n: Id) -> bool { (n.raw ^ id.raw) >> 32 == 0 && n.raw >= id.raw && n.present() }
+@inline(always)
+pub fn Reader.id(mut r: Reader) -> Id fails { Error } {
+    let client = r.client()?
+    let clock = r.num()?
+    // The id that stands for none is no less wrong as a neighbor.
+    if clock == 0xffff_ffff { fail .Invalid }
+    Id.of(client, clock)
+}
+/// Where a client goes on, which can be at the last clock if nothing follows.
+pub fn Reader.place(mut r: Reader) -> Id fails { Error } {
+    let client = r.client()?
+    Id.of(client, r.num()?)
+}
+@inline(always)
+pub fn Id.write(id: Id, mut w: Out) { put(mut w, id.client()); put(mut w, id.clock()) }
+@inline(always)
+priv fn put_id_at(mut to: [u8], at: u64, id: Id) -> u64 {
+    let next = put_at(mut to, at, id.client())
+    put_at(mut to, next, id.clock())
+}
 
+/// A block in an update. What it names is in the bytes of the update.
 pub struct Block {
     id: Id
-    size: u64 = 1
+    size: u64
     kind: u8
-    origin: Id = Id {}
-    right: Id = Id {}
-    parent: Id = Id {}
-    root: str = ""
-    keyed: bool = false
-    key: str = ""
-    data: Vec<u8> = []
+    keyed: bool
+    origin: Id
+    right: Id
+    parent: Id
+    root: [u8]
+    key: [u8]
+    /// The text, the values one after the other, or what follows the header.
+    data: [u8]
+    /// All of it.
+    raw: [u8]
 }
 
-pub fn Block.end(b: Block) -> u64 { b.id.clock + b.size }
-
-// yrs::split_str walks whole scalars until reaching the requested UTF-16
-// offset. Round the *clock* too, not just the UTF-8 byte offset: otherwise
-// the following block starts one clock early and edits can disappear on sync.
-priv fn local_offset(b: Block, offset: u64) -> u64 {
-    if offset != 0 && offset < b.size && b.kind == 4 && b.size != b.data.len() &&
-        b.cut(Cut {}, offset).torn { return offset + 1 }
-    offset
-}
+@inline(always)
+pub fn Block.end(b: Block) -> u64 { b.id.clock() + b.size }
 
 priv fn text(s: [u8]) -> str fails { Error } {
     std.text.from_utf8_slice(s) catch { std.Malformed { .. } => fail .Invalid }
 }
 
-/// The next block of a client. It can be empty: yrs writes such blocks, and callers skip them.
-pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
+/// The next block of a client. It can be empty: old versions of yrs wrote such blocks, and callers skip them.
+@inline(always)
+pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } { read_block(r.data, mut r.pos, r.trusts, id)? }
+
+pub fn read_block(all: [u8], mut pos: u64, trusts: bool, id: Id) -> Block from { all } fails { Error } {
+    let from = pos
+    let r = Reader { data: all, pos, trusts }
+    let (root, key, start) = (Span {}, Span {}, from)
     let info = r.byte()?
-    let b = Block { id, kind: info & 31, keyed: (info & 32) != 0 }
-    if info == 0 || info == 10 {
-        b.size = r.num()?
-    } else {
-        if (info & 128) != 0 { b.origin = r.id()? }
-        if (info & 64) != 0 { b.right = r.id()? }
+    let kind = info & 31
+    let keyed = (info & 32) != 0
+    let (origin, right, parent) = (Id {}, Id {}, Id {})
+    let size: u64 = 1
+    if info == 0 || info == 10 { size = r.num()?; start = r.pos }
+    else {
+        if (info & 128) != 0 { origin = r.id()? }
+        if (info & 64) != 0 { right = r.id()? }
         if (info & 192) == 0 {
             match r.num()? {
-                0 => { b.parent = r.id()? }
-                1 => { b.root = text(r.string()?)? }
+                0 => { parent = r.id()? }
+                1 => { root = r.span()? }
                 _ => fail .Invalid
             }
-            if b.keyed { b.key = text(r.string()?)? }
+            if keyed { key = r.span()? }
         }
         // Same-client dependencies always precede the block they created.
         // Retaining impossible self-references as pending would leak slots.
-        if b.origin.clock == 4_294_967_295 || b.right.clock == 4_294_967_295 || b.parent.clock == 4_294_967_295 ||
-            (b.origin.client == id.client && b.origin.clock >= id.clock) ||
-            (b.right.client == id.client && b.right.clock >= id.clock) ||
-            (b.parent.client == id.client && b.parent.clock >= id.clock) { fail .Invalid }
-        let start = r.pos
-        match b.kind {
-            1 => { b.size = r.num()? }
+        if id.before(origin) || id.before(right) || id.before(parent) { fail .Invalid }
+        start = r.pos
+        match kind {
+            4 => {
+                let s = r.span()?
+                start = s.from
+                size = units(r.data[s.from..s.to])
+            }
+            1 => { size = r.num()?; start = r.pos }
             2 | 8 => {
-                b.size = r.num()?
-                let at = r.pos
-                for _ in 0..b.size {
-                    if b.kind == 8 { r.any_value()? } else { let _ = r.string()? }
+                size = r.num()?
+                start = r.pos
+                for _ in 0..size {
+                    if kind == 8 { r.any_value()? } else { let _ = r.skip_string()? }
                 }
-                b.data = r.data[at..r.pos].to_vec()
             }
             3 => { let n = r.num()?; let _ = r.take(n)? }
-            4 => {
-                let s = r.string()?
-                b.size = units(s)
-                let bytes = std.bytes.Bytes.with_capacity(s.len())
-                bytes.push_bytes(s)
-                b.data = bytes.into_vec()
-            }
-            5 | 6 => {
-                if b.kind == 6 { let _ = r.string()? }
-                let json = r.string()?
-                let _ = std.json.Doc.parse_bytes(json) catch { std.json.Bad { .. } => fail .Invalid }
-            }
+            6 => { let _ = r.skip_string()?; r.json()? }
+            5 => { r.json()? }
             7 => {
                 match r.byte()? {
                     0 | 1 | 2 | 4 | 6 | 9 | 15 => {}
-                    3 | 5 => { let _ = r.string()? }
+                    3 | 5 => { let _ = r.skip_string()? }
                     _ => fail .Invalid
                 }
             }
-            9 => { let _ = r.string()?; r.any_value()? }
+            9 => { let _ = r.skip_string()?; r.any_value()? }
             11 => {
                 // yrs Move is not edited locally. Retain the signed flags and
                 // one or two sticky IDs verbatim for peers that understand it.
@@ -223,90 +362,101 @@ pub fn Reader.block(mut r: Reader, id: Id) -> Block fails { Error } {
                     byte = r.byte()?
                     n += 1
                 }
-                let _ = r.id()?
-                if (flags & 1) == 0 { let _ = r.id()? }
+                let _ = r.place()?
+                if (flags & 1) == 0 { let _ = r.place()? }
             }
             _ => fail .Invalid
         }
-        if b.kind == 3 || (b.kind >= 5 && b.kind != 8) { b.data = r.data[start..r.pos].to_vec() }
     }
-    if b.end() > 4_294_967_295 { fail .Invalid }
-    b
+    if id.clock() + size > 4_294_967_295 { fail .Invalid }
+    pos = r.pos
+    Block { id, size, kind, keyed, origin, right, parent, root: all[root.from..root.to], key: all[key.from..key.to], data: all[start..r.pos], raw: all[from..r.pos] }
 }
 
-pub fn Block.write(b: Block, mut w: std.bytes.Bytes) {
-    let info = b.kind
-    if b.origin.present() { info |= 128 }
-    if b.right.present() { info |= 64 }
-    if b.keyed { info |= 32 }
-    w.push_byte(info)
-    if b.kind != 0 && b.kind != 10 {
-        if b.origin.present() { b.origin.write(mut w) }
-        if b.right.present() { b.right.write(mut w) }
-        if (info & 192) == 0 {
-            if b.parent.present() { w.push_byte(0); b.parent.write(mut w) }
-            else { w.push_byte(1); blob(mut w, b.root) }
-            if b.keyed { blob(mut w, b.key) }
-        }
-    }
-    match b.kind {
-        0 | 1 | 2 | 8 | 10 => { put(mut w, b.size) }
-        4 => { put(mut w, b.data.len()) }
-        _ => {}
-    }
-    w.push_bytes(b.data)
-}
-
-// A place in the content of a block, in bytes and in clocks.
 @derive(Copy)
-pub struct Cut { at: u64 = 0, clocks: u64 = 0, torn: bool = false }
+priv struct Head { origin: Id, right: Id, parent: Id, keyed: bool }
 
-// Go on from `from` to `offset`. A cut inside a surrogate pair stops after the
-// pair, and is `torn`.
-pub fn Block.cut(b: Block, from: Cut, offset: u64) -> Cut {
-    let c = Cut { at: from.at, clocks: offset }
-    if b.kind == 4 {
-        if b.size == b.data.len() { c.at = offset; return c }
-        let n = from.clocks
-        if from.torn { n += 1 }
-        while n < offset {
-            let x = b.data[c.at]
-            c.at += if x < 128 { 1 } else if x < 224 { 2 } else if x < 240 { 3 } else { 4 }
-            n += if x < 240 { 1 } else { 2 }
-        }
-        c.torn = n > offset
-    } else if b.kind == 2 || b.kind == 8 {
-        // `Reader.block` has read these values before.
-        let r = Reader { data: b.data, pos: from.at }
-        for _ in from.clocks..offset {
-            let read = if b.kind == 8 { try r.any_value() } else { try r.skip_string() }
-            if read.is_err() { break }
-        }
-        c.at = r.pos
+/// What comes before the content of a block. A block without neighbors names its parent.
+priv fn write_head(mut w: Out, kind: u8, h: Head, root: [u8], key: [u8]) {
+    let info = kind
+    if h.origin.present() { info |= 128 }
+    if h.right.present() { info |= 64 }
+    if h.keyed { info |= 32 }
+    w.room(24)
+    let at = w.at + 1
+    w.buf[w.at] = info
+    if h.origin.present() { at = put_id_at(mut w.buf, at, h.origin) }
+    if h.right.present() { at = put_id_at(mut w.buf, at, h.right) }
+    w.at = at
+    if (info & 192) == 0 {
+        if h.parent.present() { w.byte(0); h.parent.write(mut w) }
+        else { w.byte(1); blob(mut w, root) }
+        if h.keyed { blob(mut w, key) }
     }
-    c
 }
 
-// The content between two cuts. Yjs replaces each half of a torn pair with
-// U+FFFD, so both sides keep their number of UTF-16 units.
-pub fn Block.content(b: Block, from: Cut, to: Cut) -> Vec<u8> {
-    let end = if to.torn { to.at - 4 } else { to.at }
-    if !from.torn && !to.torn { return b.data[from.at..end].to_vec() }
-    let w = std.bytes.Bytes.new()
-    if from.torn { w.push_str("\u{fffd}") }
-    w.push_bytes(b.data[from.at..end])
-    if to.torn { w.push_str("\u{fffd}") }
-    w.into_vec()
+/// The content of a block from a place in it on, which has `size` more units.
+priv fn write_content(mut w: Out, kind: u8, data: [u8], from: Cut, size: u64) {
+    let rest = data[from.at..]
+    if kind == 4 && !from.torn {
+        w.room(rest.len() + 10)
+        let at = put_at(mut w.buf, w.at, rest.len())
+        copy_run(mut w.buf, at, data, from.at, rest.len())
+        w.at = at + rest.len()
+        return
+    }
+    if kind == 4 {
+        put(mut w, rest.len() + (if from.torn { 3 } else { 0 }))
+        if from.torn { w.bytes(HALF) }
+    } else if kind <= 2 || kind == 8 || kind == 10 { put(mut w, size) }
+    w.bytes(rest)
 }
 
-pub fn Block.part(b: Block, from: Cut, to: Cut) -> Block {
-    let id = Id { client: b.id.client, clock: b.id.clock + from.clocks }
-    let part = Block { id, size: to.clocks - from.clocks, kind: b.kind, right: b.right, keyed: b.keyed, data: b.content(from, to) }
-    if b.kind != 0 { part.origin = Id { client: id.client, clock: id.clock - 1 } }
-    part
+/// The block from `skip` units on. That is inside the block.
+pub fn Block.write_from(b: Block, mut w: Out, skip: u64) {
+    if skip == 0 { w.bytes(b.raw); return }
+    if b.kind == 0 || b.kind == 10 { w.byte(b.kind) } else {
+        let origin = Id.of(b.id.client(), b.id.clock() + skip - 1)
+        write_head(mut w, b.kind, Head { origin, right: b.right, parent: Id {}, keyed: b.keyed }, b.root, b.key)
+    }
+    write_content(mut w, b.kind, b.data, cut(b.kind, b.data, b.size, skip), b.size - skip)
 }
 
-pub fn Block.whole(b: Block) -> Cut { Cut { at: b.data.len(), clocks: b.size } }
+// Yjs replaces each half of a cut surrogate pair with this, so both sides keep
+// their number of UTF-16 units.
+const HALF: str = "\u{fffd}"
 
-/// The block from `offset` on. The offset is inside the block.
-pub fn Block.suffix(b: Block, offset: u64) -> Block { b.part(b.cut(Cut {}, offset), b.whole()) }
+/// A place in the content of a block, in bytes. One inside a surrogate pair
+/// is after the pair, and `torn`.
+@derive(Copy)
+priv struct Cut { at: u64 = 0, torn: bool = false }
+
+/// The place of unit `n` in the content of a block of `size` units.
+priv fn cut(kind: u8, data: [u8], size: u64, n: u64) -> Cut {
+    if kind == 4 {
+        if size == data.len() { return Cut { at: n } }
+        let at: u64 = 0
+        let k: u64 = 0
+        while data.len() - at >= 8 {
+            let more = word_units(std.bytes.load_u64_le(data, at))
+            if k + more >= n { break }
+            k += more
+            at += 8
+        }
+        // The units of a character count where it starts.
+        while at < data.len() && (data[at] & 192) == 128 { at += 1 }
+        while k < n {
+            let x = data[at]
+            at += if x < 128 { 1 } else if x < 224 { 2 } else if x < 240 { 3 } else { 4 }
+            k += if x < 240 { 1 } else { 2 }
+        }
+        return Cut { at, torn: k > n }
+    }
+    if kind != 2 && kind != 8 { return Cut {} }
+    // `Reader.block` has read these values before.
+    let r = Reader { data, trusts: true }
+    for _ in 0..n {
+        if (if kind == 8 { (try r.any_value()).is_err() } else { (try r.skip_string()).is_err() }) { break }
+    }
+    Cut { at: r.pos }
+}

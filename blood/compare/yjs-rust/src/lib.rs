@@ -17,13 +17,10 @@ impl From<serde_json::Error> for FfiError {
 mod binding {
     include!(concat!(env!("OUT_DIR"), "/binding.rs"));
     pub fn with_id(client_id: u32) -> YrsDocument {
-        YrsDocument {
-            doc: Mutex::new(Doc::with_options(Options {
-                client_id: client_id.into(),
-                offset_kind: OffsetKind::Utf16,
-                ..Default::default()
-            })),
-        }
+        YrsDocument::with_options(Options {
+            client_id: ClientID::new(client_id.into()),
+            ..Default::default()
+        })
     }
 }
 
@@ -55,7 +52,7 @@ fn run(doc: &YrsDocument, op: u32, index: u32, len: u32, mut data: &[u8]) -> Opt
                 inputs.push(data.get(..n)?);
                 data = &data[n..];
             }
-            yrs::merge_updates_v1(inputs).ok()
+            syncbase_core::yjs::merge_updates(&inputs).ok()
         }
         1 => {
             doc.apply_update(data.to_vec()).ok()?;

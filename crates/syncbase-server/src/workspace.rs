@@ -903,6 +903,11 @@ impl Workspace {
                     reject(out, format!("unknown command '{name}'"));
                     continue;
                 }
+                if syncbase_core::check_yjs_op(&self.schema, &op).is_err() {
+                    let reason = "invalid mutation: a client id in the Yjs update has more than 32 bits";
+                    reject(out, reason.into());
+                    continue;
+                }
                 let key = op.row_key();
                 let model = self.schema.get_model(&key.model).expect("known model");
                 let prev = match staged.remove(&key) {

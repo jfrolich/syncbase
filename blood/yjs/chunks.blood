@@ -1,0 +1,156 @@
+namespace syncbase.yjs
+
+// A long sequence is cut in chunks once somebody looks for a place in it. From
+// then on each transaction keeps them up to date, or drops them if it changes
+// too much. An item only has a chunk if its sequence has.
+
+/// An item, or 0 at the end, and how many units there are from it to a place.
+@derive(Copy)
+priv struct Spot { item: u32, rest: u64 }
+
+pub fn Doc.drop_chunks(mut d: Doc, seq: u32) {
+    let c = d.branches[seq.to_u64()].chunks
+    d.branches[seq.to_u64()].chunks = 0
+    while c != 0 { d.unused_chunks.push(c); c = d.chunks[c.to_u64()].next }
+}
+
+/// A new chunk after `prev`.
+priv fn add_chunk(mut d: Doc, prev: u32, first: u32) -> u32 {
+    let next = if prev == 0 { 0 } else { d.chunks[prev.to_u64()].next }
+    let made = Chunk { first, prev, next }
+    if d.chunks.len() == 0 { d.chunks.push(Chunk {}) }
+    let c = d.chunks.len().to_u32()
+    if d.unused_chunks.len() != 0 {
+        c = d.unused_chunks[d.unused_chunks.len() - 1]
+        d.unused_chunks.truncate(d.unused_chunks.len() - 1)
+        d.chunks[c.to_u64()] = made
+    } else { d.chunks.push(made) }
+    if prev != 0 { d.chunks[prev.to_u64()].next = c }
+    if next != 0 { d.chunks[next.to_u64()].prev = c }
+    c
+}
+
+priv fn put_in_chunk(mut d: Doc, c: u32, i: u32) {
+    let k = c.to_u64()
+    d.chunks[k].units += visible(d.items[i.to_u64()])
+    d.chunks[k].count += 1
+    if hidden(d.items[i.to_u64()].kind) { d.chunks[k].marks += 1 }
+    d.items[i.to_u64()].chunk = c
+}
+
+@inline(always)
+priv fn need_chunks(mut d: Doc, seq: u32) {
+    if d.branches[seq.to_u64()].chunks == 0 && d.branches[seq.to_u64()].count > 2 * CHUNK { make_chunks(mut d, seq) }
+}
+
+priv fn make_chunks(mut d: Doc, seq: u32) {
+    let s = seq.to_u64()
+    let i = d.branches[s].first
+    let c = add_chunk(mut d, 0, i)
+    d.branches[s].chunks = c
+    while i != 0 {
+        if d.chunks[c.to_u64()].count == CHUNK { c = add_chunk(mut d, c, i) }
+        put_in_chunk(mut d, c, i)
+        i = d.items[i.to_u64()].next
+    }
+}
+
+/// Put a new item, and those before it that are new too, in the chunk they are in.
+pub fn Doc.enter_chunk(mut d: Doc, i: u32) {
+    let j = i
+    while d.items[j.to_u64()].prev != 0 && d.items[d.items[j.to_u64()].prev.to_u64()].chunk == 0 { j = d.items[j.to_u64()].prev }
+    let prev = d.items[j.to_u64()].prev
+    let c = if prev == 0 { d.branches[d.items[j.to_u64()].seq.to_u64()].chunks } else { d.items[prev.to_u64()].chunk }
+    if prev == 0 { d.chunks[c.to_u64()].first = j }
+    while j != 0 && d.items[j.to_u64()].chunk == 0 { put_in_chunk(mut d, c, j); j = d.items[j.to_u64()].next }
+    while d.chunks[c.to_u64()].count > 2 * CHUNK {
+        let old = c.to_u64()
+        let k = d.chunks[old].first
+        d.chunks[old].units = 0
+        d.chunks[old].marks = 0
+        d.chunks[old].count = 0
+        // Other new items in it, which have no chunk yet, go in now too.
+        while k != 0 && (d.items[k.to_u64()].chunk.to_u64() == old || d.items[k.to_u64()].chunk == 0) {
+            if d.chunks[old].count == CHUNK && c.to_u64() == old { c = add_chunk(mut d, c, k) }
+            put_in_chunk(mut d, c, k)
+            k = d.items[k.to_u64()].next
+        }
+    }
+}
+
+/// Item `j` is in the item before it now, which is in chunk `to`.
+pub fn Doc.leave_chunk(mut d: Doc, to: u32, j: u32, item: Item) {
+    let c = item.chunk.to_u64()
+    if to != item.chunk {
+        d.chunks[c].units -= visible(item)
+        d.chunks[to.to_u64()].units += visible(item)
+    }
+    d.chunks[c].count -= 1
+    if d.chunks[c].count == 0 {
+        let (prev, next) = (d.chunks[c].prev, d.chunks[c].next)
+        if prev != 0 { d.chunks[prev.to_u64()].next = next } else { d.branches[item.seq.to_u64()].chunks = next }
+        if next != 0 { d.chunks[next.to_u64()].prev = prev }
+        d.unused_chunks.push(item.chunk)
+    } else if d.chunks[c].first == j { d.chunks[c].first = item.next }
+}
+
+/// The first item of the next chunk, if `i` is the first one of a chunk in which all is deleted.
+/// An edit only adds items before the place it is at, so what it added is not passed.
+@inline(always)
+pub fn Doc.past_chunk(d: Doc, i: u32) -> u32 {
+    let c = d.items[i.to_u64()].chunk.to_u64()
+    // An item keeps its old chunk when its sequence drops them.
+    if c == 0 || d.branches[d.items[i.to_u64()].seq.to_u64()].chunks == 0 { return 0 }
+    let k = d.chunks[c]
+    if k.first != i || k.units != 0 || k.marks != 0 || k.next == 0 { 0 } else { d.chunks[k.next.to_u64()].first }
+}
+
+/// Where to start a walk to unit `n` of a sequence. All before it has less than `n` units.
+@inline(always)
+priv fn near(mut d: Doc, seq: u32, n: u64) -> Spot {
+    let first = d.branches[seq.to_u64()].first
+    if n <= visible(d.items[first.to_u64()]) { return Spot { item: first, rest: n } }
+    walk(mut d, seq, n)
+}
+
+priv fn walk(mut d: Doc, seq: u32, n: u64) -> Spot {
+    let rest = n
+    if d.branches[seq.to_u64()].chunks == 0 {
+        // A place near the start is no reason to make chunks.
+        let i = d.branches[seq.to_u64()].first
+        for _ in 0..CHUNK {
+            if i == 0 { break }
+            let size = visible(d.items[i.to_u64()])
+            if rest <= size { return Spot { item: i, rest } }
+            rest -= size
+            i = d.items[i.to_u64()].next
+        }
+        need_chunks(mut d, seq)
+        if d.branches[seq.to_u64()].chunks == 0 { return Spot { item: i, rest } }
+        rest = n
+    }
+    let c = d.branches[seq.to_u64()].chunks
+    loop {
+        let chunk = d.chunks[c.to_u64()]
+        if chunk.next == 0 || rest <= chunk.units { return Spot { item: chunk.first, rest } }
+        rest -= chunk.units
+        c = chunk.next
+    }
+}
+
+/// How many units come before an item.
+priv fn units_before(mut d: Doc, i: u32) -> u64 {
+    let seq = d.items[i.to_u64()].seq
+    need_chunks(mut d, seq)
+    let chunked = d.branches[seq.to_u64()].chunks != 0
+    let c = d.items[i.to_u64()].chunk
+    let first = if chunked { d.chunks[c.to_u64()].first } else { d.branches[seq.to_u64()].first }
+    let n: u64 = 0
+    let j = i
+    while j != first { j = d.items[j.to_u64()].prev; n += visible(d.items[j.to_u64()]) }
+    if chunked {
+        c = d.chunks[c.to_u64()].prev
+        while c != 0 { n += d.chunks[c.to_u64()].units; c = d.chunks[c.to_u64()].prev }
+    }
+    n
+}

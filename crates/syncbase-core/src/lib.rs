@@ -21,6 +21,7 @@ pub mod segment;
 pub mod storage;
 pub mod value;
 pub mod wire;
+pub mod yjs;
 
 pub use block_cache::{
     BlockCache, BlockCacheStats, CachePolicy, CacheRole, CacheRoleStats, DEFAULT_BLOCK_CACHE_BYTES,
@@ -46,7 +47,7 @@ pub use error::{Error, Result};
 pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
 pub use mutation::{
-    normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
+    check_yjs_op, normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     PendingMutation,
 };
 pub use overlay::OptimisticOverlay;

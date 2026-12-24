@@ -297,7 +297,8 @@ fn documents_answer_the_same_text() {
         let [a, b] = l.map(|l| with_lib(l, script));
         for (i, (x, y)) in a.lines().zip(b.lines()).enumerate() { same(&format!("document, line {i}"), x.into(), y.into()) }
     }
-    for data in [vec![], vec![0], vec![0, 0], vec![1], vec![255; 3], vec![255; 12], vec![1, 1, 1, 0, 4], vec![0, 5], vec![2, 0]] {
+    for data in [vec![], vec![0], vec![0, 0], vec![1], vec![255; 3], vec![255; 12], vec![1, 1, 1, 0, 4], vec![0, 5], vec![2, 0],
+        vec![0, 1, 128, 128, 128, 128, 16, 1, 0, 1], vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, 97, 1, 33, 0]] {
         both(&format!("apply {data:?}"), || shown(&YrsDocument::new().try_apply_update(data.clone())));
         both(&format!("from {data:?}"), || result(YrsDocument::from_update(data.clone()).map(|_| ())));
         both(&format!("diff {data:?}"), || shown(&YrsDocument::new().try_encode_diff(data.clone())));
