@@ -13,11 +13,11 @@
 
 let wasm, root, wasmModule;
 
-// Memory. A view goes stale when the memory grows, so every use asks for it again.
+// Memory. A view goes stale when the memory grows: it is then empty, and every use looks.
 
 let bytesView = new Uint8Array(0);
 function memory() {
-  if (bytesView.buffer !== wasm.memory.buffer) bytesView = new Uint8Array(wasm.memory.buffer);
+  if (bytesView.length === 0) bytesView = new Uint8Array(wasm.memory.buffer);
   return bytesView;
 }
 const part = (ptr, len) => memory().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0));
@@ -35,132 +35,192 @@ function text(ptr, len) {
   return decoder.decode(part(ptr, len));
 }
 
-// Arguments, packed here first. Large ones stay where they are until the copy into the module.
+// Arguments. Those of a call that is not inside another are packed where the module reads them, at
+// `scratch`; others go to `spare` first, and large ones stay where they are until the copy into the
+// module. Plain functions over plain variables, because most calls run before the JavaScript
+// engine has optimized them.
 
 const LARGE = 4096;
-const packed = {
-  buf: new Uint8Array(65536),
-  view: undefined,
-  at: 0,
-  /** Large arguments and where they go. */
-  large: [],
-  largeBytes: 0,
-  start() {
-    this.at = 0;
-    if (this.largeBytes !== 0) this.large.length = this.largeBytes = 0;
-    return this;
-  },
-  room(n) {
-    if (this.at + n > this.buf.length) {
-      const old = this.buf;
-      this.buf = new Uint8Array(2 * (this.at + n));
-      this.buf.set(old);
-      this.view = undefined;
+const SCRATCH = 65536;
+let scratch = 0;
+/** The bytes at `scratch`, and where arguments go if not there. */
+let home = new Uint8Array(0);
+let homeView = new DataView(home.buffer);
+let spare = new Uint8Array(65536);
+let spareView = new DataView(spare.buffer);
+let buf = spare;
+let view = spareView;
+let at = 0;
+/** Large arguments and where they go. */
+const large = [];
+let largeBytes = 0;
+/** How many calls are running, each inside the one before. */
+let depth = 0;
+
+function start() {
+  at = 0;
+  if (largeBytes !== 0) large.length = largeBytes = 0;
+  if (depth === 0) {
+    if (home.length === 0) {
+      home = new Uint8Array(wasm.memory.buffer, scratch, SCRATCH);
+      homeView = new DataView(home.buffer, scratch, SCRATCH);
     }
-    this.view ??= new DataView(this.buf.buffer);
-  },
-  byte(x) {
-    this.room(1);
-    this.buf[this.at++] = x;
-    return this;
-  },
-  /** As WebAssembly takes a number for an `i32` that is read as a `bool`. */
-  flag(x) {
-    return this.byte((x | 0) !== 0 ? 1 : 0);
-  },
-  u32(x) {
-    this.room(4);
-    this.view.setUint32(this.at, x >>> 0, true);
-    this.at += 4;
-    return this;
-  },
-  u64(x) {
-    this.room(8);
-    this.view.setBigInt64(this.at, BigInt.asIntN(64, x), true);
-    this.at += 8;
-    return this;
-  },
-  f64(x) {
-    this.room(8);
-    this.view.setFloat64(this.at, +x, true);
-    this.at += 8;
-    return this;
-  },
-  bytes(arg) {
-    const len = arg.length;
-    this.u32(len);
-    if (len > LARGE) {
-      this.large.push(this.at, arg);
-      this.largeBytes += len;
-      return this;
+    buf = home;
+    view = homeView;
+  } else {
+    buf = spare;
+    view = spareView;
+  }
+}
+/** Go on in a `spare` with room for `n` bytes more. */
+function widen(n) {
+  const old = buf;
+  if (at + n > spare.length) {
+    spare = new Uint8Array(2 * (at + n));
+    spareView = new DataView(spare.buffer);
+  }
+  if (old !== spare) spare.set(old.subarray(0, at));
+  buf = spare;
+  view = spareView;
+}
+function addByte(x) {
+  if (at + 1 > buf.length) widen(1);
+  buf[at++] = x;
+}
+/** As WebAssembly takes a number for an `i32` that is read as a `bool`. */
+function addFlag(x) {
+  addByte((x | 0) !== 0 ? 1 : 0);
+}
+function addU32(x) {
+  if (at + 4 > buf.length) widen(4);
+  view.setUint32(at, x >>> 0, true);
+  at += 4;
+}
+function addU64(x) {
+  if (at + 8 > buf.length) widen(8);
+  view.setBigInt64(at, BigInt.asIntN(64, x), true);
+  at += 8;
+}
+function addF64(x) {
+  if (at + 8 > buf.length) widen(8);
+  view.setFloat64(at, +x, true);
+  at += 8;
+}
+function addBytes(arg) {
+  const len = arg.length;
+  addU32(len);
+  if (len > LARGE) {
+    large.push(at, arg);
+    largeBytes += len;
+    return;
+  }
+  if (at + len > buf.length) widen(len);
+  buf.set(arg, at);
+  at += len;
+}
+function addStr(arg) {
+  const len = arg.length;
+  if (typeof arg !== "string") throw new TypeError("expected a string argument");
+  if (len > LARGE) return addBytes(encoder.encode(arg));
+  if (len <= 32 && at + 4 + len <= buf.length) {
+    // A view for `encodeInto` costs more than a few bytes do.
+    const from = at + 4;
+    let i = 0;
+    for (; i < len; i++) {
+      const c = arg.charCodeAt(i);
+      if (c > 127) break;
+      buf[from + i] = c;
     }
-    this.room(len);
-    this.buf.set(arg, this.at);
-    this.at += len;
-    return this;
-  },
-  str(arg) {
-    const len = arg.length;
-    if (typeof arg !== "string") throw new TypeError("expected a string argument");
-    if (len > LARGE) return this.bytes(encoder.encode(arg));
-    this.room(4 + 3 * len);
-    const { written } = encoder.encodeInto(arg, this.buf.subarray(this.at + 4));
-    this.view.setUint32(this.at, written, true);
-    this.at += 4 + written;
-    return this;
-  },
-  /** `undefined` and `null` are no value; `kind` writes another. */
-  opt(x, kind) {
-    return x === undefined || x === null ? this.byte(0) : this.byte(1)[kind](x);
-  },
-};
+    if (i === len) {
+      view.setUint32(at, len, true);
+      at = from + len;
+      return;
+    }
+  }
+  if (at + 4 + 3 * len > buf.length) widen(4 + 3 * len);
+  const { written } = encoder.encodeInto(arg, buf.subarray(at + 4));
+  view.setUint32(at, written, true);
+  at += 4 + written;
+}
+/** `undefined` and `null` are no value; `add` writes another. */
+function addOpt(x, add) {
+  if (x === undefined || x === null) return addByte(0);
+  addByte(1);
+  add(x);
+}
 
 /** Copy the packed arguments to `ptr`. */
 function unload(ptr) {
   const to = memory();
-  let from = 0;
-  for (let i = 0; i < packed.large.length; i += 2) {
-    to.set(packed.buf.subarray(from, packed.large[i]), ptr);
-    ptr += packed.large[i] - from;
-    from = packed.large[i];
-    to.set(packed.large[i + 1], ptr);
-    ptr += packed.large[i + 1].length;
+  // Taken again, since the allocation of `ptr` can have made it stale.
+  const from = buf === home ? new Uint8Array(wasm.memory.buffer, scratch, SCRATCH) : buf;
+  let done = 0;
+  for (let i = 0; i < large.length; i += 2) {
+    to.set(from.subarray(done, large[i]), ptr);
+    ptr += large[i] - done;
+    done = large[i];
+    to.set(large[i + 1], ptr);
+    ptr += large[i + 1].length;
   }
-  to.set(packed.buf.subarray(from, packed.at), ptr);
-  packed.start();
+  to.set(from.subarray(done, at), ptr);
 }
 
 // Calls.
 
-/** What the running call has: its answers, blobs, the text to throw, and why the last command
- *  and the last object failed. */
-let now = { out: [], blobs: undefined, thrown: undefined, whyCommand: undefined, whyObject: undefined, taken: undefined };
-/** Room in the module for the arguments of a call that is not inside another. */
-let scratch = 0;
-const SCRATCH = 65536;
-let depth = 0;
+// What the running call has: its answers, its blobs, the text to throw, why its last command and its
+// last object failed, and what the module takes next. Variables and not an object for each call:
+// after a garbage collection an engine makes its first objects slowly.
+const NONE = [];
+let out = NONE;
+let given;
+let thrown;
+let whyCommand;
+let whyObject;
+let taken;
+function answer(x) {
+  if (out === NONE) out = [x];
+  else out.push(x);
+}
 
-/** Run `op` on object `id` with the packed arguments; answers all parts of its answer. */
-function call(op, id, blobs) {
-  const outer = now;
-  const mine = (now = { out: [], blobs, thrown: undefined, whyCommand: undefined, whyObject: undefined, taken: undefined });
-  const size = packed.at + packed.largeBytes;
-  const own = depth > 0 || size > SCRATCH;
-  const ptr = own ? wasm.blood_alloc(size + 1, 16) >>> 0 : scratch;
-  if (ptr === 0) {
-    now = outer;
-    throw new RangeError("out of memory");
+/** Run `op` on object `id` with the packed arguments; answers all parts of its answer. `handle`, the
+ *  object if a class holds it, is busy until the module answers. A trap leaves it unusable, as in Rust. */
+function call(op, id, blobs, handle) {
+  if (buf !== home || largeBytes !== 0) return callAside(op, id, blobs, handle);
+  out = NONE;
+  given = blobs;
+  if (handle !== undefined) handle.__busy = true;
+  depth = 1;
+  let ok;
+  try {
+    ok = wasm.sb_call(root, op, id, scratch, at);
+  } finally {
+    depth = 0;
   }
+  if (handle !== undefined) handle.__busy = false;
+  if (ok === 0) throw thrown;
+  return out;
+}
+/** `call` with arguments that do not lie at `scratch`, or inside another call. */
+function callAside(op, id, blobs, handle) {
+  const size = at + largeBytes;
+  const ptr = wasm.blood_alloc(size + 1, 16) >>> 0;
+  if (ptr === 0) throw new RangeError("out of memory");
   unload(ptr);
+  large.length = largeBytes = 0;
+  const outer = { out, given, thrown, whyCommand, whyObject, taken };
+  out = NONE;
+  given = blobs;
+  if (handle !== undefined) handle.__busy = true;
   depth += 1;
   try {
     const ok = wasm.sb_call(root, op, id, ptr, size);
-    if (own) wasm.blood_free(ptr, size + 1);
-    if (ok === 0) throw mine.thrown;
-    return mine.out;
+    if (handle !== undefined) handle.__busy = false;
+    wasm.blood_free(ptr, size + 1);
+    if (ok === 0) throw thrown;
+    return out;
   } finally {
     depth -= 1;
-    now = outer;
+    ({ out, given, thrown, whyCommand, whyObject, taken } = outer);
   }
 }
 /** The call's only answer. */
@@ -172,7 +232,7 @@ const run = (op, blobs) => call(op, 0, blobs)[0];
 const finalizer = typeof FinalizationRegistry === "undefined" ? { register() {}, unregister() {} } : new FinalizationRegistry((held) => release(held));
 
 function release(held) {
-  packed.start();
+  start();
   call(held.freeOp, held.id);
   if (held.commands) for (const h of held.commands.values()) handlers.delete(h);
   if (held.store !== undefined) stores.delete(held.store);
@@ -193,22 +253,12 @@ class Handle {
     if (this.__busy) throw new Error("recursive use of an object detected which would lead to unsafe aliasing in rust");
     return this.__wbg_ptr - 1;
   }
-  /** All parts of the answer of a call on this object. A trap leaves it unusable, as in Rust. */
+  /** All parts of the answer of a call on this object. */
   __parts(op, blobs) {
-    const id = this.__id();
-    this.__busy = true;
-    let out;
-    try {
-      out = call(op, id, blobs);
-    } catch (e) {
-      if (typeof e === "string") this.__busy = false;
-      throw e;
-    }
-    this.__busy = false;
-    return out;
+    return call(op, this.__id(), blobs, this);
   }
   __run(op) {
-    return this.__parts(op, undefined)[0];
+    return call(op, this.__id(), undefined, this)[0];
   }
   free() {
     const ptr = this.__wbg_ptr;
@@ -272,37 +322,37 @@ function debugString(val) {
 }
 
 const commandFailed = (model, id, what) => {
-  now.whyCommand = encoder.encode(`validation error: command on ${model}/${id}: ${what}`);
+  whyCommand = encoder.encode(`validation error: command on ${model}/${id}: ${what}`);
 };
-const objectFailed = (what, answer) => {
-  now.whyObject = encoder.encode(what);
-  return answer;
+const objectFailed = (what, code) => {
+  whyObject = encoder.encode(what);
+  return code;
 };
 
 /** What the module imports; `blood/wasm/host.blood` says what each does. */
 const env = {
   js_put(kind, ptr, len) {
-    if (kind === 1) now.out.push(part(ptr, len).slice());
-    else if (kind === 2) now.thrown = text(ptr, len);
-    else now.out.push(text(ptr, len));
+    if (kind === 1) answer(part(ptr, len).slice());
+    else if (kind === 2) thrown = text(ptr, len);
+    else answer(text(ptr, len));
   },
   js_put_number(kind, n) {
-    now.out.push(kind === 0 ? n : kind === 1 ? n !== 0 : undefined);
+    answer(kind === 0 ? n : kind === 1 ? n !== 0 : undefined);
   },
   js_put_u64(n) {
-    now.out.push(BigInt.asUintN(64, n));
+    answer(BigInt.asUintN(64, n));
   },
   js_blob_len(i) {
-    const blob = now.blobs?.[i >>> 0];
+    const blob = given?.[i >>> 0];
     return blob instanceof Uint8Array ? BigInt(blob.length) : -1n;
   },
   js_blob_read(i, ptr, len) {
-    part(ptr, len).set(now.blobs[i >>> 0]);
+    part(ptr, len).set(given[i >>> 0]);
   },
   js_object(op, store, keyPtr, keyLen, offset, len, dataPtr, dataLen, outPtr, outLen) {
     const objects = objectsOf(store >>> 0);
     if (op === 4 && objects.size === 0) {
-      now.taken = new Uint8Array(0);
+      taken = new Uint8Array(0);
       return 0n;
     }
     const key = text(keyPtr, keyLen);
@@ -315,19 +365,19 @@ const env = {
       return 0n;
     }
     if (op === 4) {
-      packed.start();
-      for (const k of objects.keys()) if (k.startsWith(key)) packed.str(k);
-      now.taken = packed.buf.slice(0, packed.at);
-      return BigInt(now.taken.length);
+      start();
+      for (const k of objects.keys()) if (k.startsWith(key)) addStr(k);
+      taken = buf.slice(0, at);
+      return BigInt(taken.length);
     }
     const data = objects.get(key);
     if (data === undefined) return objectFailed(`object not found: ${key}`, -1n);
     if (op === 2) return BigInt(data.length);
-    const start = BigInt.asUintN(64, offset);
-    const end = start + BigInt.asUintN(64, len);
-    if (end > BigInt(data.length)) return objectFailed(`corrupt segment: range ${start}..${end} out of bounds for '${key}' (len ${data.length})`, -2n);
-    part(outPtr, outLen).set(data.subarray(Number(start), Number(end)));
-    return end - start;
+    const from = BigInt.asUintN(64, offset);
+    const end = from + BigInt.asUintN(64, len);
+    if (end > BigInt(data.length)) return objectFailed(`corrupt segment: range ${from}..${end} out of bounds for '${key}' (len ${data.length})`, -2n);
+    part(outPtr, outLen).set(data.subarray(Number(from), Number(end)));
+    return end - from;
   },
   js_command(handler, modelPtr, modelLen, idPtr, idLen, hasRow, rowPtr, rowLen, payloadPtr, payloadLen) {
     const model = text(modelPtr, modelLen);
@@ -337,8 +387,8 @@ const env = {
     try {
       const ops = command.apply(null, [model, id, row, text(payloadPtr, payloadLen)]);
       if (typeof ops === "string") {
-        now.taken = encoder.encode(ops);
-        return BigInt(now.taken.length);
+        taken = encoder.encode(ops);
+        return BigInt(taken.length);
       }
       commandFailed(model, id, "apply returned no JSON");
     } catch (e) {
@@ -347,13 +397,13 @@ const env = {
     return -1n;
   },
   js_take(which, ptr, len) {
-    part(ptr, len).set(now.taken);
-    now.taken = undefined;
+    part(ptr, len).set(taken);
+    taken = undefined;
   },
   js_why(kind) {
-    const why = kind === 0 ? now.whyCommand : now.whyObject;
+    const why = kind === 0 ? whyCommand : whyObject;
     if (why === undefined) return -1n;
-    now.taken = why;
+    taken = why;
     return BigInt(why.length);
   },
   js_command_failed(modelPtr, modelLen, idPtr, idLen, whatPtr, whatLen) {
@@ -366,91 +416,91 @@ const env = {
 
 export class WasmEngine extends Handle {
   abandonJob() {
-    packed.start();
+    start();
     this.__run(124);
   }
   aggregateInOverlayJson(overlay, spec_json, filter_json) {
-    packed.start().byte(1).str(overlay).str(spec_json).opt(filter_json, "str");
+    start(); addByte(1); addStr(overlay); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(162);
   }
   aggregateJson(spec_json, filter_json) {
-    packed.start().byte(0).str(spec_json).opt(filter_json, "str");
+    start(); addByte(0); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(162);
   }
   applyLocal(client_event_id, op_json) {
-    packed.start().str(client_event_id).str(op_json);
+    start(); addStr(client_event_id); addStr(op_json);
     return this.__run(109);
   }
   applyLocalToOverlay(name, client_event_id, op_json) {
-    packed.start().str(name).str(client_event_id).str(op_json);
+    start(); addStr(name); addStr(client_event_id); addStr(op_json);
     return this.__run(140);
   }
   applyServerBatch(batch_json) {
-    packed.start().str(batch_json);
+    start(); addStr(batch_json);
     return this.__run(110);
   }
   beginHydrate(rows, head_seq) {
-    packed.start().opt(head_seq, "u64").bytes(rows);
+    start(); addOpt(head_seq, addU64); addBytes(rows);
     this.__run(113);
   }
   beginServerBatch(batch_json) {
-    packed.start().str(batch_json);
+    start(); addStr(batch_json);
     this.__run(112);
   }
   checkpointMemtable() {
-    packed.start();
+    start();
     this.__run(120);
   }
   commitAuthoritative(client_event_id, op_json) {
-    packed.start().opt(client_event_id, "str").str(op_json);
+    start(); addOpt(client_event_id, addStr); addStr(op_json);
     return this.__run(118);
   }
   compactAll(tombstone_watermark) {
-    packed.start().u64(tombstone_watermark);
+    start(); addU64(tombstone_watermark);
     return this.__run(131);
   }
   countIndex(model, index_name, key_value, filter_json) {
-    packed.start().byte(0).str(model).str(index_name).str(key_value).opt(filter_json, "str");
+    start(); addByte(0); addStr(model); addStr(index_name); addStr(key_value); addOpt(filter_json, addStr);
     return this.__run(156);
   }
   countQueryInOverlayJson(overlay, spec_json, filter_json) {
-    packed.start().byte(1).str(overlay).str(spec_json).opt(filter_json, "str");
+    start(); addByte(1); addStr(overlay); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(161);
   }
   countQueryJson(spec_json, filter_json) {
-    packed.start().byte(0).str(spec_json).opt(filter_json, "str");
+    start(); addByte(0); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(161);
   }
   createOverlay(name, from_optimistic) {
-    packed.start().str(name).flag(from_optimistic);
+    start(); addStr(name); addFlag(from_optimistic);
     this.__run(137);
   }
   discardOverlay(name) {
-    packed.start().str(name);
+    start(); addStr(name);
     return this.__run(139);
   }
   dueJob() {
-    packed.start();
+    start();
     return this.__run(126);
   }
   evictRows(keys_json) {
-    packed.start().str(keys_json);
+    start(); addStr(keys_json);
     return this.__run(133);
   }
   explainInOverlayJson(overlay, spec_json, filter_json, analyze) {
-    packed.start().byte(1).str(overlay).str(spec_json).opt(filter_json, "str").flag(analyze);
+    start(); addByte(1); addStr(overlay); addStr(spec_json); addOpt(filter_json, addStr); addFlag(analyze);
     return this.__run(163);
   }
   explainJson(spec_json, filter_json, analyze) {
-    packed.start().byte(0).str(spec_json).opt(filter_json, "str").flag(analyze);
+    start(); addByte(0); addStr(spec_json); addOpt(filter_json, addStr); addFlag(analyze);
     return this.__run(163);
   }
   exportConfirmedRows(include_tombstones) {
-    packed.start().byte(include_tombstones ? 1 : 0);
+    start(); addByte(include_tombstones ? 1 : 0);
     return this.__run(146);
   }
   exportObject(key) {
-    packed.start().str(key);
+    start(); addStr(key);
     this.__id();
     const data = objectsOf(this.__held.store).get(key);
     if (data === undefined) throw `object not found: ${key}`;
@@ -460,140 +510,140 @@ export class WasmEngine extends Handle {
     return this.exportObject(segment_id);
   }
   flushL0() {
-    packed.start();
+    start();
     return this.__run(119);
   }
   get(model, id) {
-    packed.start().byte(0).str(model).str(id);
+    start(); addByte(0); addStr(model); addStr(id);
     return this.__run(150);
   }
   getConfirmed(model, id) {
-    packed.start().str(model).str(id);
+    start(); addStr(model); addStr(id);
     return this.__run(144);
   }
   getInOverlay(name, model, id) {
-    packed.start().byte(1).str(name).str(model).str(id);
+    start(); addByte(1); addStr(name); addStr(model); addStr(id);
     return this.__run(150);
   }
   getRawConfirmed(model, id) {
-    packed.start().str(model).str(id);
+    start(); addStr(model); addStr(id);
     return this.__run(145);
   }
   headSeq() {
-    packed.start();
+    start();
     return this.__run(102);
   }
   hydrateRows(rows, head_seq) {
-    packed.start().opt(head_seq, "u64").bytes(rows);
+    start(); addOpt(head_seq, addU64); addBytes(rows);
     return this.__run(116);
   }
   importSegment(segment_id, level, bytes) {
-    packed.start().str(segment_id).byte(level).bytes(bytes);
+    start(); addStr(segment_id); addByte(level); addBytes(bytes);
     return this.__run(130);
   }
   ingestStep(budget_ms, max_slice) {
-    packed.start().f64(budget_ms).u32(max_slice);
+    start(); addF64(budget_ms); addU32(max_slice);
     return this.__run(114);
   }
   isPartialLoaded(model, index_name, key_value) {
-    packed.start().str(model).str(index_name).str(key_value);
+    start(); addStr(model); addStr(index_name); addStr(key_value);
     return this.__run(143);
   }
   jobKind() {
-    packed.start();
+    start();
     return this.__run(125);
   }
   listOverlays() {
-    packed.start();
+    start();
     return this.__run(138);
   }
   liveConnect(tab) {
-    packed.start().u32(tab);
+    start(); addU32(tab);
     this.__run(170);
   }
   liveDisconnect(tab) {
-    packed.start().u32(tab);
+    start(); addU32(tab);
     this.__run(171);
   }
   liveGoLocal(tab, sub_id) {
-    packed.start().u32(tab).u32(sub_id);
+    start(); addU32(tab); addU32(sub_id);
     this.__run(178);
   }
   liveHasUpdate(tab) {
-    packed.start().u32(tab);
+    start(); addU32(tab);
     return this.__run(183);
   }
   liveHeldRows(tab) {
-    packed.start().u32(tab);
+    start(); addU32(tab);
     return this.__run(184);
   }
   liveHoldRemote(tab, sub_id) {
-    packed.start().u32(tab).u32(sub_id);
+    start(); addU32(tab); addU32(sub_id);
     return this.__run(174);
   }
   liveLocalFirst(tab, sub_id) {
-    packed.start().u32(tab).u32(sub_id);
+    start(); addU32(tab); addU32(sub_id);
     return this.__run(175);
   }
   liveMutate(tab, local_seq, client_event_id, op_json, overlay) {
-    packed.start().u32(tab).u64(local_seq).str(client_event_id).str(op_json).opt(overlay, "str");
+    start(); addU32(tab); addU64(local_seq); addStr(client_event_id); addStr(op_json); addOpt(overlay, addStr);
     return this.__run(181);
   }
   liveRead(tab, req_id, view, keys_json) {
-    packed.start().u32(tab).u32(req_id).opt(view, "str").str(keys_json);
+    start(); addU32(tab); addU32(req_id); addOpt(view, addStr); addStr(keys_json);
     this.__run(180);
   }
   liveRelease(tab, view, keys_json) {
-    packed.start().u32(tab).opt(view, "str").str(keys_json);
+    start(); addU32(tab); addOpt(view, addStr); addStr(keys_json);
     this.__run(179);
   }
   liveRemoteAnswer(tab, sub_id, result_json, rows) {
-    packed.start().u32(tab).u32(sub_id).str(result_json).bytes(rows);
+    start(); addU32(tab); addU32(sub_id); addStr(result_json); addBytes(rows);
     return this.__run(176);
   }
   liveRunFresh(request_json) {
-    packed.start().str(request_json);
+    start(); addStr(request_json);
     return this.__run(188);
   }
   liveSetMaxHeldRows(n) {
-    packed.start().u32(n);
+    start(); addU32(n);
     this.__run(189);
   }
   liveStats(reset) {
-    packed.start().flag(reset);
+    start(); addFlag(reset);
     return this.__run(190);
   }
   liveSubscribe(tab, request_json) {
-    packed.start().u32(tab).str(request_json);
+    start(); addU32(tab); addStr(request_json);
     this.__run(172);
   }
   liveTakeUpdate(tab, budget_ms) {
-    packed.start().u32(tab).opt(budget_ms, "f64");
+    start(); addU32(tab); addOpt(budget_ms, addF64);
     return this.__run(182);
   }
   liveUnsubscribe(tab, sub_id) {
-    packed.start().u32(tab).u32(sub_id);
+    start(); addU32(tab); addU32(sub_id);
     this.__run(173);
   }
   liveWindowAnswer(tab, sub_id, facts_json) {
-    packed.start().u32(tab).u32(sub_id).str(facts_json);
+    start(); addU32(tab); addU32(sub_id); addStr(facts_json);
     return this.__run(177);
   }
   manifestJson() {
-    packed.start();
+    start();
     return this.__run(108);
   }
   markPartialLoaded(model, index_name, key_value) {
-    packed.start().str(model).str(index_name).str(key_value);
+    start(); addStr(model); addStr(index_name); addStr(key_value);
     return this.__run(142);
   }
   memtableRows() {
-    packed.start();
+    start();
     return this.__run(129);
   }
   constructor(schema_json) {
     super();
-    packed.start().str(schema_json);
+    start(); addStr(schema_json);
     openEngine(this, newStore());
   }
   static openStored(schema_json, manifest_json, keys_json, blobs) {
@@ -607,41 +657,41 @@ export class WasmEngine extends Handle {
     const store = newStore();
     keys.forEach((key, i) => putObject(store, key, new Uint8Array(blobs[i])));
     const engine = Object.create(WasmEngine.prototype);
-    packed.start().str(schema_json);
+    start(); addStr(schema_json);
     openEngine(engine, store, manifest_json);
     return engine;
   }
   pendingClientEventIds() {
-    packed.start();
+    start();
     return this.__run(136);
   }
   pendingMutations() {
-    packed.start();
+    start();
     return this.__run(135);
   }
   promoteOverlay(name) {
-    packed.start().str(name);
+    start(); addStr(name);
     return this.__run(141);
   }
   purgeUnauthorizedRows(allowed_groups_json) {
-    packed.start().str(allowed_groups_json);
+    start(); addStr(allowed_groups_json);
     return this.__run(132);
   }
   query(spec_json, filter_json) {
-    packed.start().byte(0).str(spec_json).opt(filter_json, "str");
+    start(); addByte(0); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(160);
   }
   queryInOverlay(overlay, spec_json, filter_json) {
-    packed.start().byte(1).str(overlay).str(spec_json).opt(filter_json, "str");
+    start(); addByte(1); addStr(overlay); addStr(spec_json); addOpt(filter_json, addStr);
     return this.__run(160);
   }
   reclaimStep(max) {
-    packed.start().u32(max);
+    start(); addU32(max);
     return this.__run(128);
   }
   registerCommand(name, apply) {
     const h = (nextHandler = (nextHandler + 1) >>> 0);
-    packed.start().str(name).u32(h);
+    start(); addStr(name); addU32(h);
     this.__run(111);
     const commands = (this.__held.commands ??= new Map());
     handlers.delete(commands.get(name));
@@ -649,96 +699,96 @@ export class WasmEngine extends Handle {
     handlers.set(h, apply);
   }
   replaceScopeConfirmed(models_json, scope_id, rows) {
-    packed.start().str(models_json).str(scope_id).bytes(rows);
+    start(); addStr(models_json); addStr(scope_id); addBytes(rows);
     return this.__run(117);
   }
   resetConfirmedState() {
-    packed.start();
+    start();
     return this.__run(134);
   }
   scanIndex(model, index_name, key_value, filter_json) {
-    packed.start().byte(0).str(model).str(index_name).str(key_value).opt(filter_json, "str");
+    start(); addByte(0); addStr(model); addStr(index_name); addStr(key_value); addOpt(filter_json, addStr);
     return this.__run(152);
   }
   scanIndexInOverlay(name, model, index_name, key_value, filter_json) {
-    packed.start().byte(1).str(name).str(model).str(index_name).str(key_value).opt(filter_json, "str");
+    start(); addByte(1); addStr(name); addStr(model); addStr(index_name); addStr(key_value); addOpt(filter_json, addStr);
     return this.__run(152);
   }
   scanIndexRange(model, index_name, min_key, max_key, inclusive_min, inclusive_max, limit, descending, filter_json) {
-    packed.start().byte(0).str(model).str(index_name).opt(min_key, "str").opt(max_key, "str");
-    packed.flag(inclusive_min).flag(inclusive_max).opt(limit, "u32").flag(descending).opt(filter_json, "str");
+    start(); addByte(0); addStr(model); addStr(index_name); addOpt(min_key, addStr); addOpt(max_key, addStr);
+    addFlag(inclusive_min); addFlag(inclusive_max); addOpt(limit, addU32); addFlag(descending); addOpt(filter_json, addStr);
     return this.__run(154);
   }
   scanModel(model, filter_json) {
-    packed.start().byte(0).str(model).opt(filter_json, "str");
+    start(); addByte(0); addStr(model); addOpt(filter_json, addStr);
     return this.__run(151);
   }
   scanModelInOverlay(name, model, filter_json) {
-    packed.start().byte(1).str(name).str(model).opt(filter_json, "str");
+    start(); addByte(1); addStr(name); addStr(model); addOpt(filter_json, addStr);
     return this.__run(151);
   }
   scanRange(model, start_id, end_id, limit, filter_json) {
-    packed.start().byte(0).str(model).opt(start_id, "str").opt(end_id, "str").opt(limit, "u32").opt(filter_json, "str");
+    start(); addByte(0); addStr(model); addOpt(start_id, addStr); addOpt(end_id, addStr); addOpt(limit, addU32); addOpt(filter_json, addStr);
     return this.__run(153);
   }
   scanRangeInOverlay(name, model, start_id, end_id, limit, filter_json) {
-    packed.start().byte(1).str(name).str(model).opt(start_id, "str").opt(end_id, "str").opt(limit, "u32").opt(filter_json, "str");
+    start(); addByte(1); addStr(name); addStr(model); addOpt(start_id, addStr); addOpt(end_id, addStr); addOpt(limit, addU32); addOpt(filter_json, addStr);
     return this.__run(153);
   }
   scanSyncGroup(sync_group, model) {
-    packed.start().byte(0).str(sync_group).opt(model, "str");
+    start(); addByte(0); addStr(sync_group); addOpt(model, addStr);
     return this.__run(155);
   }
   scanSyncGroupInOverlay(name, sync_group, model) {
-    packed.start().byte(1).str(name).str(sync_group).opt(model, "str");
+    start(); addByte(1); addStr(name); addStr(sync_group); addOpt(model, addStr);
     return this.__run(155);
   }
   schemaVersion() {
-    packed.start();
+    start();
     return this.__run(106);
   }
   setBlockCacheBytes(bytes) {
-    packed.start().u32(bytes);
+    start(); addU32(bytes);
     this.__run(115);
   }
   setDeferJobs(defer) {
-    packed.start().flag(defer);
+    start(); addFlag(defer);
     this.__run(127);
   }
   setReplica(replica) {
-    packed.start().flag(replica);
+    start(); addFlag(replica);
     this.__run(105);
   }
   setRowsOnly(rows_only) {
-    packed.start().flag(rows_only);
+    start(); addFlag(rows_only);
     this.__run(103);
   }
   setSchemaVersion(version) {
-    packed.start().u32(version);
+    start(); addU32(version);
     this.__run(107);
   }
   setUnlogged(unlogged) {
-    packed.start().flag(unlogged);
+    start(); addFlag(unlogged);
     this.__run(104);
   }
   startJob(kind, arg, keys_json) {
-    packed.start().str(kind).opt(arg, "f64").opt(keys_json, "str");
+    start(); addStr(kind); addOpt(arg, addF64); addOpt(keys_json, addStr);
     return this.__run(121);
   }
   stepJob(budget_ms) {
-    packed.start().f64(budget_ms);
+    start(); addF64(budget_ms);
     return this.__run(122);
   }
   storedManifestJson() {
-    packed.start();
+    start();
     return this.__run(100);
   }
   storedObjectKeys() {
-    packed.start();
+    start();
     return this.__run(101);
   }
   takeJobAffected() {
-    packed.start();
+    start();
     return this.__run(123);
   }
 }
@@ -746,7 +796,7 @@ export class WasmEngine extends Handle {
 /** Open an engine over `store`; its schema is packed already. */
 function openEngine(engine, store, manifest_json) {
   try {
-    packed.u32(store).opt(manifest_json, "str");
+    addU32(store); addOpt(manifest_json, addStr);
     engine.__hold(99, run(98), store);
   } catch (e) {
     stores.delete(store);
@@ -757,27 +807,27 @@ function openEngine(engine, store, manifest_json) {
 export class WasmExecutorManifest extends Handle {
   constructor(manifest_json) {
     super();
-    packed.start().str(manifest_json);
+    start(); addStr(manifest_json);
     this.__hold(228, run(227));
   }
 }
 
 export class WasmFooterCache extends Handle {
   clear() {
-    packed.start();
+    start();
     this.__run(223);
   }
   constructor(segment_footer_bytes) {
     super();
-    packed.start().opt(segment_footer_bytes, "u32");
+    start(); addOpt(segment_footer_bytes, addU32);
     this.__hold(221, run(220));
   }
   retain(live_keys_json) {
-    packed.start().str(live_keys_json);
+    start(); addStr(live_keys_json);
     this.__run(224);
   }
   size() {
-    packed.start();
+    start();
     return this.__run(222);
   }
 }
@@ -785,19 +835,19 @@ export class WasmFooterCache extends Handle {
 export class WasmIndexExecution extends Handle {
   absorbInto(i, cache) {
     assertClass(cache, WasmFooterCache);
-    packed.start().u32(i).u32(cache.__id());
+    start(); addU32(i); addU32(cache.__id());
     this.__run(278);
   }
   addPartition(id, manifest_json, tail_json, cache) {
     assertClass(cache, WasmFooterCache);
-    packed.start().str(id).str(manifest_json).str(tail_json).u32(cache.__id());
+    start(); addStr(id); addStr(manifest_json); addStr(tail_json); addU32(cache.__id());
     this.__run(272);
   }
   addPartitionCached(id, manifest, tail_json, cache, shared, namespace) {
     assertClass(manifest, WasmExecutorManifest);
     assertClass(cache, WasmFooterCache);
     assertClass(shared, WasmReadCaches);
-    packed.start().str(id).u32(manifest.__id()).str(tail_json).u32(cache.__id()).u32(shared.__id()).str(namespace);
+    start(); addStr(id); addU32(manifest.__id()); addStr(tail_json); addU32(cache.__id()); addU32(shared.__id()); addStr(namespace);
     this.__run(273);
   }
   addPartitionTail(id, manifest, tail, cache, shared, namespace) {
@@ -805,28 +855,28 @@ export class WasmIndexExecution extends Handle {
     assertClass(tail, WasmTail);
     assertClass(cache, WasmFooterCache);
     assertClass(shared, WasmReadCaches);
-    packed.start().str(id).u32(manifest.__id()).u32(tail.__id()).u32(cache.__id()).u32(shared.__id()).str(namespace);
+    start(); addStr(id); addU32(manifest.__id()); addU32(tail.__id()); addU32(cache.__id()); addU32(shared.__id()); addStr(namespace);
     this.__run(274);
   }
   explainJson() {
-    packed.start();
+    start();
     return this.__run(277);
   }
   constructor(kind, schema_json, spec_json, sync_filter_json, limits_json) {
     super();
-    packed.start().str(kind).str(schema_json).str(spec_json).opt(sync_filter_json, "str").opt(limits_json, "str");
+    start(); addStr(kind); addStr(schema_json); addStr(spec_json); addOpt(sync_filter_json, addStr); addOpt(limits_json, addStr);
     this.__hold(271, run(270));
   }
   setClientJson(head_seq) {
-    packed.start().f64(head_seq).byte(0);
+    start(); addF64(head_seq); addByte(0);
     this.__run(276);
   }
   setClientWire(head_seq) {
-    packed.start().f64(head_seq).byte(1);
+    start(); addF64(head_seq); addByte(1);
     this.__run(276);
   }
   step(requests_json, blobs) {
-    packed.start().str(requests_json).u32(blobs.length);
+    start(); addStr(requests_json); addU32(blobs.length);
     return this.__parts(275, blobs);
   }
 }
@@ -834,45 +884,45 @@ export class WasmIndexExecution extends Handle {
 export class WasmIndexMerge extends Handle {
   absorbInto(cache) {
     assertClass(cache, WasmFooterCache);
-    packed.start().u32(cache.__id());
+    start(); addU32(cache.__id());
     this.__run(244);
   }
   ioJson() {
-    packed.start();
+    start();
     return this.__run(243);
   }
   constructor(spec_json, cache) {
     super();
     assertClass(cache, WasmFooterCache);
-    packed.start().str(spec_json).u32(cache.__id());
+    start(); addStr(spec_json); addU32(cache.__id());
     this.__hold(241, run(240));
   }
   step(requests_json, blobs) {
-    packed.start().str(requests_json).u32(blobs.length);
+    start(); addStr(requests_json); addU32(blobs.length);
     return this.__parts(242, blobs);
   }
 }
 
 export class WasmIndexRunBuilder extends Handle {
   add(rows_json) {
-    packed.start().str(rows_json);
+    start(); addStr(rows_json);
     this.__run(262);
   }
   isFull() {
-    packed.start();
+    start();
     return this.__run(263);
   }
   constructor(schema_json, budget_bytes) {
     super();
-    packed.start().str(schema_json).opt(budget_bytes, "f64");
+    start(); addStr(schema_json); addOpt(budget_bytes, addF64);
     this.__hold(261, run(260));
   }
   resultJson() {
-    packed.start();
+    start();
     return this.__run(265);
   }
   takeRun(id) {
-    packed.start().str(id);
+    start(); addStr(id);
     const out = this.__parts(264);
     return out.length > 1 ? out : undefined;
   }
@@ -881,46 +931,46 @@ export class WasmIndexRunBuilder extends Handle {
 export class WasmReadCaches extends Handle {
   constructor(budget_bytes) {
     super();
-    packed.start().f64(budget_bytes);
+    start(); addF64(budget_bytes);
     this.__hold(226, run(225));
   }
 }
 
 export class WasmRowMerge extends Handle {
   ioJson() {
-    packed.start();
+    start();
     return this.__run(253);
   }
   constructor(spec_json) {
     super();
-    packed.start().str(spec_json);
+    start(); addStr(spec_json);
     this.__hold(251, run(250));
   }
   step(requests_json, blobs) {
-    packed.start().str(requests_json).u32(blobs.length);
+    start(); addStr(requests_json); addU32(blobs.length);
     return this.__parts(252, blobs);
   }
 }
 
 export class WasmTail extends Handle {
   apply(upserts_json, removed_json) {
-    packed.start().str(upserts_json).str(removed_json);
+    start(); addStr(upserts_json); addStr(removed_json);
     this.__run(233);
   }
   constructor(schema_json, model) {
     super();
-    packed.start().str(schema_json).str(model);
+    start(); addStr(schema_json); addStr(model);
     this.__hold(231, run(230));
   }
   update(tail_json) {
-    packed.start().str(tail_json);
+    start(); addStr(tail_json);
     this.__run(232);
   }
 }
 
 export function bloomMayContainKey(lanes, seed, model, id) {
   const words = Uint32Array.from(lanes);
-  packed.start().u64(seed).str(model).str(id).bytes(new Uint8Array(words.buffer));
+  start(); addU64(seed); addStr(model); addStr(id); addBytes(new Uint8Array(words.buffer));
   return run(7);
 }
 
@@ -929,13 +979,13 @@ export function buildSegmentFromRows(schema_json, rows_json, segment_id, level, 
 }
 
 export function buildSegmentFromRowsWithVersion(schema_json, rows_json, segment_id, level, block_size, schema_version) {
-  packed.start().str(schema_json).str(rows_json).str(segment_id).byte(level).opt(block_size, "u32").u32(schema_version);
+  start(); addStr(schema_json); addStr(rows_json); addStr(segment_id); addByte(level); addOpt(block_size, addU32); addU32(schema_version);
   return run(4);
 }
 
 export function checkIndexInvariants(schema_json, manifest_json, exact, keys_json, blobs) {
   return withStore((store) => {
-    packed.start().str(schema_json).str(manifest_json).flag(exact).str(keys_json).u32(store).u32(blobs.length);
+    start(); addStr(schema_json); addStr(manifest_json); addFlag(exact); addStr(keys_json); addU32(store); addU32(blobs.length);
     return run(211, blobs);
   });
 }
@@ -951,146 +1001,148 @@ function withStore(f) {
 }
 
 export function compactSegmentBlobs(schema_json, blobs, tombstone_watermark, out_segment_id, target_level) {
-  return compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, () => packed.byte(0));
+  return compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, () => addByte(0));
 }
 
 export function compactSegmentBlobsWithMigrations(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, target_schema_version, migrations_json) {
-  return compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, () => packed.byte(1).u32(target_schema_version).str(migrations_json));
+  return compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, () => {
+    addByte(1); addU32(target_schema_version); addStr(migrations_json);
+  });
 }
 
 function compact(schema_json, blobs, tombstone_watermark, out_segment_id, target_level, packMigrations) {
   return withStore((store) => {
     for (let i = 0; i < blobs.length; i++) putObject(store, `in-${i}`, blobs[i]);
-    packed.start().str(schema_json).u32(store).u32(blobs.length).u64(tombstone_watermark).str(out_segment_id).byte(target_level);
+    start(); addStr(schema_json); addU32(store); addU32(blobs.length); addU64(tombstone_watermark); addStr(out_segment_id); addByte(target_level);
     packMigrations();
     return run(11);
   });
 }
 
 export function decodeDataBlockBytes(block_bytes, expected_crc32, compressed, version) {
-  packed.start().u32(expected_crc32).byte(compressed ? 1 : 0).opt(version, "u32").bytes(block_bytes);
+  start(); addU32(expected_crc32); addByte(compressed ? 1 : 0); addOpt(version, addU32); addBytes(block_bytes);
   return run(8);
 }
 
 export function decodeSegmentFooter(segment_bytes) {
-  packed.start().bytes(segment_bytes);
+  start(); addBytes(segment_bytes);
   return run(10);
 }
 
 export function decodeSegmentFooterBytes(footer_bytes, expected_crc32) {
-  packed.start().u32(expected_crc32).bytes(footer_bytes);
+  start(); addU32(expected_crc32); addBytes(footer_bytes);
   return run(6);
 }
 
 export function decodeSegmentTrailer(trailer32) {
-  packed.start().bytes(trailer32);
+  start(); addBytes(trailer32);
   return run(5);
 }
 
 export function evalDeclarativeCommand(cmd_ir_json, current_row_json, payload_json) {
-  packed.start().str(cmd_ir_json).opt(current_row_json, "str").str(payload_json);
+  start(); addStr(cmd_ir_json); addOpt(current_row_json, addStr); addStr(payload_json);
   return run(15);
 }
 
 export function evalSyncGroups(templates_json, row_json) {
-  packed.start().str(templates_json).str(row_json);
+  start(); addStr(templates_json); addStr(row_json);
   return run(14);
 }
 
 export function fullTextLength(text) {
-  packed.start().str(text);
+  start(); addStr(text);
   return run(2);
 }
 
 export function indexAfterJob(index_json, levels_json, job_json, outputs_json) {
-  packed.start().str(index_json).str(levels_json).str(job_json).str(outputs_json);
+  start(); addStr(index_json); addStr(levels_json); addStr(job_json); addStr(outputs_json);
   return run(207);
 }
 
 export function indexAfterReindex(index_json, outputs_json) {
-  packed.start().str(index_json).str(outputs_json);
+  start(); addStr(index_json); addStr(outputs_json);
   return run(208);
 }
 
 export function indexApplyUpdate(current_json, update_json) {
-  packed.start().str(current_json).str(update_json);
+  start(); addStr(current_json); addStr(update_json);
   return run(202);
 }
 
 export function indexConsolidate(schema_json, index_json, fingerprint, rows_json, segment_id, index_file_id, schema_version, block_size) {
-  packed.start().str(schema_json).str(index_json).str(fingerprint).str(rows_json).str(segment_id).str(index_file_id);
-  packed.u32(schema_version).opt(block_size, "u32");
+  start(); addStr(schema_json); addStr(index_json); addStr(fingerprint); addStr(rows_json); addStr(segment_id); addStr(index_file_id);
+  addU32(schema_version); addOpt(block_size, addU32);
   return call(201, 0);
 }
 
 export function indexExecutorManifest(segments_json, index_json, levels_json, flushed_seq, schema_version) {
-  packed.start().str(segments_json).str(index_json).str(levels_json).f64(flushed_seq).u32(schema_version);
+  start(); addStr(segments_json); addStr(index_json); addStr(levels_json); addF64(flushed_seq); addU32(schema_version);
   return run(210);
 }
 
 export function indexJobDue(index_json, options_json) {
-  packed.start().str(index_json).str(options_json);
+  start(); addStr(index_json); addStr(options_json);
   return run(204);
 }
 
 export function indexJobMergeSpec(job_json, index_json, levels_json, schema_json, id_prefix, max_file_bytes, read_ahead_bytes) {
-  packed.start().str(job_json).str(index_json).str(levels_json).str(schema_json).str(id_prefix);
-  packed.f64(max_file_bytes).opt(read_ahead_bytes, "f64");
+  start(); addStr(job_json); addStr(index_json); addStr(levels_json); addStr(schema_json); addStr(id_prefix);
+  addF64(max_file_bytes); addOpt(read_ahead_bytes, addF64);
   return run(205);
 }
 
 export function indexPickJob(index_json, levels_json, options_json) {
-  packed.start().str(index_json).str(levels_json).str(options_json);
+  start(); addStr(index_json); addStr(levels_json); addStr(options_json);
   return run(203);
 }
 
 export function indexRebase(base_json, current_json, runs_json, replaced_json, new_levels, reindex_json) {
-  packed.start().str(base_json).str(current_json).str(runs_json).str(replaced_json).opt(new_levels, "str").opt(reindex_json, "str");
+  start(); addStr(base_json); addStr(current_json); addStr(runs_json); addStr(replaced_json); addOpt(new_levels, addStr); addOpt(reindex_json, addStr);
   return run(209);
 }
 
 export function indexRunsMergeSpec(chains_json, schema_json, id_prefix, max_file_bytes, read_ahead_bytes) {
-  packed.start().str(chains_json).str(schema_json).str(id_prefix).f64(max_file_bytes).opt(read_ahead_bytes, "f64");
+  start(); addStr(chains_json); addStr(schema_json); addStr(id_prefix); addF64(max_file_bytes); addOpt(read_ahead_bytes, addF64);
   return run(206);
 }
 
 export function indexSchemaFingerprint(schema_json, schema_version) {
-  packed.start().str(schema_json).u32(schema_version);
+  start(); addStr(schema_json); addU32(schema_version);
   return run(200);
 }
 
 export function mergeBuiltinCrdt(codec_name, updates) {
-  packed.start().str(codec_name).u32(updates.length);
+  start(); addStr(codec_name); addU32(updates.length);
   return run(12, updates);
 }
 
 export function mergeRowStates(a, b) {
-  packed.start().bytes(a).bytes(b);
+  start(); addBytes(a); addBytes(b);
   return run(13);
 }
 
 export function migratePendingOpJson(op_json, from_version, to_version, migrations_json) {
-  packed.start().str(op_json).u32(from_version).u32(to_version).str(migrations_json);
+  start(); addStr(op_json); addU32(from_version); addU32(to_version); addStr(migrations_json);
   return run(17);
 }
 
 export function migrateRowsFrame(rows, from_version, to_version, migrations_json) {
-  packed.start().bytes(rows).u32(from_version).u32(to_version).str(migrations_json);
+  start(); addBytes(rows); addU32(from_version); addU32(to_version); addStr(migrations_json);
   return run(16);
 }
 
 export function readAllSegmentRows(segment_bytes) {
-  packed.start().bytes(segment_bytes);
+  start(); addBytes(segment_bytes);
   return run(9);
 }
 
 export function subscription_hash(model, index_name, key_value) {
-  packed.start().str(model).str(index_name).str(key_value);
+  start(); addStr(model); addStr(index_name); addStr(key_value);
   return run(3);
 }
 
 export function tokenizeFullText(text) {
-  packed.start().str(text);
+  start(); addStr(text);
   return run(1);
 }
 
