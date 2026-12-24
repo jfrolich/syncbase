@@ -1615,4 +1615,71 @@ mod tests {
         b.close();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A client that does not wait for answers is read no further while many
+    /// of its mutations are without one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_with_many_unanswered_mutations_is_not_read() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let root = temp("asked");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        let (addr, _task) = crate::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let ws = server.workspace("default").unwrap();
+        let held = ws.wal.faults().hold.lock();
+        let url = format!("ws://{addr}/sync/ws?user=u&groups=a");
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        for i in 0..200 {
+            let text = format!(
+                r#"{{"type":"mutate","id":{i},"mutations":[{{"clientEventId":"c{i}","op":{{"op":"put","model":"M","id":"{i}","fields":{{}}}}}}]}}"#
+            );
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Each mutation under way holds the workspace.
+        let under_way = Arc::strong_count(&ws);
+        assert!((60..100).contains(&under_way), "{under_way}");
+        drop(held);
+        let mut answers = 0;
+        while answers < 200 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+            let text = frame.unwrap().unwrap().unwrap().into_text().unwrap();
+            answers += usize::from(text.contains(r#""type":"result""#));
+        }
+        assert_eq!(ws.head_seq(), 200);
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A workspace that takes long to open, here because its manifest is a pipe
+    /// that nobody writes to, does not hold up those that are open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn opening_a_workspace_does_not_hold_up_others() {
+        let root = temp("opening");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        server.workspace("open").unwrap();
+        std::fs::create_dir_all(root.join("ws-slow")).unwrap();
+        let pipe = root.join("ws-slow/manifest.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let opening = {
+            let server = server.clone();
+            tokio::spawn(async move { server.workspace("slow").is_ok() })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = mpsc::channel();
+        {
+            let server = server.clone();
+            tokio::spawn(async move { tx.send(server.workspace("open").is_ok()).unwrap() });
+        }
+        let served = rx.recv_timeout(Duration::from_secs(2));
+        let manifest = serde_json::to_vec(&syncbase_core::Manifest::default()).unwrap();
+        std::fs::write(&pipe, manifest).unwrap();
+        assert_eq!(served, Ok(true));
+        assert!(opening.await.unwrap());
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

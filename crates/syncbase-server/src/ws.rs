@@ -53,6 +53,10 @@ use crate::http::{self, respond};
 use crate::value::{self, Batch};
 use crate::workspace::{has, sees, Published, Workspace};
 
+/// Mutations of one connection that may be without an answer: with that many it
+/// is not read, so that a client cannot queue work without end.
+const MOST_ASKED: usize = 64;
+
 /// The live connections of one workspace, for awareness.
 pub struct Hub {
     awareness: broadcast::Sender<Arc<Awareness>>,
@@ -173,6 +177,7 @@ pub fn upgrade(
             subscriptions: HashSet::new(),
             last_sent: last_seq.max(0.0) as u64,
             joined: 0,
+            asked: 0,
             lagged: false,
         };
         run(stream, ws, hub, conn).await;
@@ -206,6 +211,8 @@ struct Conn {
     last_sent: u64,
     /// Commits up to here are not sent live: the client catches up with them.
     joined: u64,
+    /// Mutations without their answer.
+    asked: usize,
     /// Commit groups were missed: the next one is replaced by a catch-up nudge.
     lagged: bool,
 }
@@ -280,10 +287,10 @@ async fn run(
     c.joined = ws.durable_head();
     let mut aware = hub.awareness.subscribe();
     // Answers of work done off the loop (commits).
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<Message>>();
     loop {
         let outgoing: Vec<Message> = tokio::select! {
-            msg = source.next() => {
+            msg = source.next(), if c.asked < MOST_ASKED => {
                 let parsed = match msg {
                     Some(Ok(Message::Text(t))) => value::parse_json(t.as_bytes()).ok(),
                     Some(Ok(Message::Binary(b))) => {
@@ -332,7 +339,10 @@ async fn run(
                 }
                 _ => Vec::new(),
             },
-            Some(m) = out_rx.recv() => vec![m],
+            Some(frames) = out_rx.recv() => {
+                c.asked -= 1;
+                frames
+            }
         };
         for m in outgoing {
             if sink.send(m).await.is_err() {
@@ -369,7 +379,7 @@ async fn on_message(
     hub: &Hub,
     c: &mut Conn,
     msg: WireValue,
-    out: &mpsc::UnboundedSender<Message>,
+    out: &mpsc::UnboundedSender<Vec<Message>>,
 ) -> Step {
     let kind = msg.get("type").and_then(WireValue::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
@@ -473,6 +483,7 @@ async fn on_message(
                     )
                 }
             };
+            c.asked += 1;
             let ws = ws.clone();
             let out = out.clone();
             tokio::spawn(async move {
@@ -515,9 +526,7 @@ async fn on_message(
                     }
                     (Err(_), None) => Vec::new(),
                 };
-                for f in frames {
-                    let _ = out.send(f);
-                }
+                let _ = out.send(frames);
             });
             Step::Send(Vec::new())
         }

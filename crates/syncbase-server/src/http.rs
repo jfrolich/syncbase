@@ -36,8 +36,8 @@ use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use parking_lot::RwLock;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use parking_lot::{Mutex, RwLock};
 use syncbase_core::{
     decode_wire, AggregateResult, Error, LoadStrategy, QueryResult, SchemaDescriptor, SyncFilter,
     WireValue,
@@ -47,6 +47,7 @@ use tokio::sync::Semaphore;
 
 use crate::auth::{Auth, User};
 use crate::emit::{self, Emit, Json, Sbw1};
+use crate::net::Door;
 use crate::value;
 use crate::workspace::{apart, CommitRequest, Delta, Mutation, Options, Workspace};
 use crate::ws::{self, Hub};
@@ -62,6 +63,8 @@ pub struct Server {
     schema: SchemaDescriptor,
     opts: Options,
     workspaces: RwLock<HashMap<String, Open>>,
+    /// Held while a workspace opens, which can read much of its log.
+    opening: Mutex<()>,
 }
 
 impl Server {
@@ -71,6 +74,7 @@ impl Server {
             schema,
             opts,
             workspaces: RwLock::new(HashMap::new()),
+            opening: Mutex::new(()),
         })
     }
 
@@ -89,22 +93,27 @@ impl Server {
 
     /// The workspace `id` and its live connections.
     pub fn open(&self, id: &str) -> Result<Open, String> {
-        if let Some(ws) = self.workspaces.read().get(id) {
-            return Ok(ws.clone());
+        let find = || self.workspaces.read().get(id).cloned();
+        if let Some(open) = find() {
+            return Ok(open);
         }
-        let mut all = self.workspaces.write();
-        if let Some(ws) = all.get(id) {
-            return Ok(ws.clone());
-        }
-        let ws = Workspace::open(
-            &self.data_dir.join(dir_name(id)),
-            self.schema.clone(),
-            self.opts.clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        let entry = (ws, Arc::new(Hub::default()));
-        all.insert(id.to_string(), entry.clone());
-        Ok(entry)
+        apart(|| {
+            let _one = self.opening.lock();
+            if let Some(open) = find() {
+                return Ok(open);
+            }
+            let ws = Workspace::open(
+                &self.data_dir.join(dir_name(id)),
+                self.schema.clone(),
+                self.opts.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            let entry = (ws, Arc::new(Hub::default()));
+            self.workspaces
+                .write()
+                .insert(id.to_string(), entry.clone());
+            Ok(entry)
+        })
     }
 
     /// Workspaces open now.
@@ -224,11 +233,15 @@ fn dir_name(id: &str) -> String {
     out
 }
 
+/// A connection whose next request has not come this long after the last answer
+/// is closed.
+const HEAD_PATIENCE: Duration = Duration::from_secs(60);
+
 /// Serve `server` on `listener` until the task is dropped.
 pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
+    let door = Door::new(listener);
     loop {
-        let (stream, _) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
+        let stream = door.next().await;
         let server = server.clone();
         tokio::spawn(async move {
             let svc = service_fn(move |req| {
@@ -237,6 +250,8 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Resul
             });
             let _ = http1::Builder::new()
                 .keep_alive(true)
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEAD_PATIENCE)
                 .serve_connection(TokioIo::new(stream), svc)
                 .with_upgrades()
                 .await;
