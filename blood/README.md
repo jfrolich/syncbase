@@ -54,7 +54,8 @@ message until `scripts/build-wasm-blood.sh` has run. Nothing else needs a Blood 
   `SYNCBASE_ENGINE` exists only in our test scripts and benchmarks; published packages do not read it.
 - **Swift and Kotlin**: link the library of `scripts/build-ffi-blood.sh` in place of the Rust one.
 - **Server**: `cd blood && blood build server --release -o syncbase-server`. It takes the options of
-  the Rust server and reads its files.
+  the Rust server and reads its files. Both take the commands `flush`, `settle` and `describe` on
+  standard input, and over HTTP (`/_admin/flush` and so on) only with `--dev-auth`.
 
 ## Differences from Rust
 
