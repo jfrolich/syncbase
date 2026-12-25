@@ -41,6 +41,39 @@ priv fn Bloom.hash_encoded(b: Bloom, bytes: [u8], n: u64) -> u64 {
     mix(h)
 }
 
+/// `hash` of a key that is not encoded: the words of its encoding, made from its parts.
+@overflow(wrap)
+priv fn Bloom.hash_parts(b: Bloom, key: KeyRef) -> u64 {
+    let n = 4 + key.model.len() + key.id.len()
+    let h = mix(b.seed ^ n * 0xff51afd7ed558ccd)
+    // The bytes of the word under way, and eight times their number.
+    let (word, bits): (u64, u64) = (key.model.len(), 32)
+    for part in [key.model, key.id] {
+        let len = part.len()
+        let i: u64 = 0
+        while i + 8 <= len {
+            let x = std.bytes.load_u64_le(part, i)
+            h = mix(h ^ (word | (x << bits)))
+            word = if bits == 0 { 0 } else { x >> (64 - bits) }
+            i += 8
+        }
+        let left = len - i
+        if left == 0 { continue }
+        let x: u64 = 0
+        if len >= 8 { x = std.bytes.load_u64_le(part, len - 8) >> (64 - 8 * left) }
+        else { for k in 0..left { x |= part[k].to_u64() << (8 * k) } }
+        word |= x << bits
+        bits += 8 * left
+        if bits >= 64 {
+            h = mix(h ^ word)
+            bits -= 64
+            word = if bits == 0 { 0 } else { x >> (8 * left - bits) }
+        }
+    }
+    if bits != 0 { h = mix(h ^ word ^ 0x8000000000000000) }
+    mix(h)
+}
+
 priv fn bloom_blocks(keys: u64) -> u64 {
     if keys == 0 { return 0 }
     // MAX_BLOOM_BLOCKS blocks are full long before the product could overflow.
@@ -77,22 +110,7 @@ pub fn Bloom.may_contain(b: Bloom, key: RowKey) -> bool { b.may_contain_ref(KeyR
 
 pub fn Bloom.may_contain_ref(b: Bloom, key: KeyRef) -> bool {
     if b.lanes.is_empty() { return false }
-    let (m, n) = (key.model.len(), 4 + key.model.len() + key.id.len())
-    let hash: u64 = 0
-    if n <= 120 {
-        // Most keys are short: encode those without a buffer from the heap.
-        let short: [u8; 128] = [0; 128]
-        std.bytes.store_u32_le_slice(mut short, 0, m.to_u32())
-        let _ = std.slice.copy_bytes(mut short[4..4 + m], key.model)
-        let _ = std.slice.copy_bytes(mut short[4 + m..n], key.id)
-        hash = b.hash_encoded(short[..], n)
-    } else {
-        let long = std.bytes.Bytes.new()
-        write_blob(mut long, key.model)
-        long.push_bytes(key.id)
-        long.push_u64_le(0)
-        hash = b.hash_encoded(long.view_of(), n)
-    }
+    let hash = b.hash_parts(key)
     let at = b.locate(hash)
     for salt in SALTS {
         let bit = hash.to_u32().wrapping_mul(salt) >> 27
@@ -119,8 +137,9 @@ pub fn Input.bloom(mut r: Input) -> Bloom fails { Error } {
 test "a key is found by its texts as by the hash it was put in with" {
     let scratch = std.bytes.Bytes.new()
     for n in 0..260 {
-        let key = RowKey { model: "Größe".repeat(n % 3), id: "${"é".repeat(n % 2)}${"x".repeat(n)}" }
+        let key = RowKey { model: "Größe".repeat(n % 3), id: "${"é".repeat(n % 2)}${"0123456789abcdefg".repeat(n)[..n]}" }
         let hash = Bloom {}.hash(key, mut scratch)
+        assert Bloom {}.hash_parts(KeyRef.of(key)) == hash
         assert Bloom.from_hashes([hash]).may_contain(key)
         assert !Bloom.from_hashes([hash ^ 0x5555_5555_5555]).may_contain(key)
     }

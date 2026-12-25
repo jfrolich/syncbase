@@ -76,8 +76,9 @@ fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
     out
 }
 
-/// `number` is what the cache of data blocks calls the segment, and `near` the block of the last row found.
-struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, seen: bool = false }
+/// `number` is what the cache of data blocks calls the segment. `near` is the block of the last row found,
+/// `slot` where that is pinned, and `pos` the place of the row in it.
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, slot: u64 = NO_PIN, pos: u64 = 0, seen: bool = false }
 
 /// Where a row is.
 @derive(Copy)
@@ -274,27 +275,51 @@ fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCache
     .Some(slot)
 }
 
-/// Join the versions of a row in all segments. `Unknown` after asking for some.
-fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) -> Found needs { BlockHost } fails { Error, StoreError } {
+/// Where the row of `key` is in the block of the last row found in segment `i`, if it has document `doc`
+/// and lies as far from that row as its document from that one's. A flush numbers its rows in order, so a
+/// scan finds most of its rows with this one look.
+@inline(always)
+fn ExecIo.next_place(io: ExecIo, i: u64, key: KeyRef, doc: u64, c: ReadCaches) -> Option<u64> {
+    let x = io.segments[i]
+    if x.slot == NO_PIN { return .None }
+    let block = c.blocks.data.slots[x.slot].block
+    let last = block.rows[x.pos].doc ?? return .None
+    if doc < last || doc - last >= block.rows.len() - x.pos { return .None }
+    let pos = x.pos + (doc - last)
+    if block.rows[pos].doc != .Some(doc) || !block.is_at(pos, key) { return .None }
+    .Some(pos)
+}
+
+/// Join the versions of a row in all segments, with document `doc` if that is known. `Unknown` after
+/// asking for some.
+fn ExecIo.find_row(mut io: ExecIo, key: RowKey, doc: Option<u64>, s: Supply, mut c: ReadCaches) -> Found needs { BlockHost } fails { Error, StoreError } {
     let out: Found = .Missing
     let joined: Option<StoredRow> = .None
     let ready = true
     for i in 0..io.segments.len() {
-        if !lies_between(io.segments[i].min_key, io.segments[i].max_key, key) { continue }
-        if !io.segment_footer(i, s, mut c)? {
-            ready = false
-            continue
+        let next: Option<u64> = if doc is .Some(d) { io.next_place(i, KeyRef.of(key), d, c) } else { .None }
+        if next.is_none() && !lies_between(io.segments[i].min_key, io.segments[i].max_key, key) { continue }
+        let (slot, pos): (u64, u64) = (io.segments[i].slot, next ?? 0)
+        if next.is_none() {
+            if !io.segment_footer(i, s, mut c)? {
+                ready = false
+                continue
+            }
+            let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
+            let .Some(b) = at else { continue }
+            io.segments[i].near = b
+            let .Some(found) = io.data_block(i, b, s, mut c)? else {
+                ready = false
+                continue
+            }
+            slot = found
+            let there = c.blocks.data.slots[slot].block
+            pos = there.place_of(key, doc)
+            if pos == there.rows.len() || !there.is_at(pos, KeyRef.of(key)) { continue }
+            io.segments[i].slot = slot
         }
-        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
-        let .Some(b) = at else { continue }
-        io.segments[i].near = b
-        let .Some(slot) = io.data_block(i, b, s, mut c)? else {
-            ready = false
-            continue
-        }
+        io.segments[i].pos = pos
         let block = c.blocks.data.slots[slot].block
-        let pos = block.lower(key)
-        if pos == block.rows.len() || block.compare(pos, key) != .Equal { continue }
         if out is .Missing {
             out = .Block { slot, pos }
             continue

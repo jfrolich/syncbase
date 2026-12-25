@@ -535,7 +535,7 @@ fn IndexExecution.find_ids(mut e: IndexExecution, s: Supply, t: TailRows, mut c:
             e.id_rows[i] = .Tail(doc)
             continue
         }
-        e.id_rows[i] = e.io.find_row(RowKey { model: e.spec.model.clone(), id: e.ids[i].clone() }, s, mut c)?
+        e.id_rows[i] = e.io.find_row(RowKey { model: e.spec.model.clone(), id: e.ids[i].clone() }, .None, s, mut c)?
         if e.id_rows[i] is .Unknown { complete = false }
     }
     complete
@@ -549,12 +549,20 @@ fn IndexExecution.find_rows(mut e: IndexExecution, s: Supply, mut c: ReadCaches)
     for i in 0..e.row_docs.len() {
         if !(e.rows[i] is .Unknown) { continue }
         let .Some((table, pos)) = e.locate(e.row_docs[i], mut hints, c) else { fail Error.Corrupt }
+        let doc = e.row_docs[i]
+        if e.io.segments.len() == 1 && e.ids.is_empty() && e.io.next_place(0, KeyRef { model: key.model, id: c.doc_id(e.tables[table].slot, pos) }, doc, c) is .Some(at) {
+            // As `find_row` would, without a copy of the id.
+            e.io.segments[0].pos = at
+            e.io.rows_fetched += 1
+            e.rows[i] = .Block { slot: e.io.segments[0].slot, pos: at }
+            continue
+        }
         key.id = c.doc_id(e.tables[table].slot, pos).to_owned()
         if (try e.ids.binary_search(key.id)) is .Ok(at) {
             e.rows[i] = e.id_rows[at]
             continue
         }
-        e.rows[i] = e.io.find_row(key, s, mut c)?
+        e.rows[i] = e.io.find_row(key, .Some(doc), s, mut c)?
         if e.rows[i] is .Unknown { complete = false }
     }
     complete

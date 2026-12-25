@@ -185,17 +185,53 @@ priv fn Block.long_id(b: Block, pos: u64) -> std.bytes.Bytes {
     bytes
 }
 
+/// Whether the row at `pos` is that of `key`: its id is compared where its parts lie.
+fn Block.is_at(b: Block, pos: u64, key: KeyRef) -> bool {
+    let rec = b.rows[pos]
+    let id = key.id
+    let end = (rec.shared + rec.id_end - rec.id).to_u64()
+    if end != id.len() || text_order(b.models[rec.model.to_u64()], key.model) != .Equal { return false }
+    loop {
+        let from = rec.shared.to_u64()
+        if text_order(b.suffix(rec)[..end - from], id[from..end]) != .Equal { return false }
+        if from == 0 { return true }
+        end = from
+        rec = b.rows[rec.parent.to_u64()]
+    }
+}
+
 pub fn Block.compare(b: Block, pos: u64, key: RowKey) -> Ordering { b.compare_ref(pos, KeyRef.of(key)) }
 
 fn Block.compare_ref(b: Block, pos: u64, key: KeyRef) -> Ordering {
     let rec = b.rows[pos]
     if rec.shared == 0 { return KeyRef { model: b.models[rec.model.to_u64()], id: b.suffix(rec) }.compare(key) }
-    let id = b.long_id(pos)
-    KeyRef { model: b.models[rec.model.to_u64()], id }.compare(key)
+    let models = text_order(b.models[rec.model.to_u64()], key.model)
+    if models != .Equal { return models }
+    // The parts of the id lie apart, the last one here: of two that differ the one before decides.
+    let end = (rec.shared + rec.id_end - rec.id).to_u64()
+    let n = key.id.len()
+    let order = end.cmp(n)
+    loop {
+        let from = rec.shared.to_u64()
+        if from < n {
+            let part = text_order(b.suffix(rec)[..end - from], key.id[from..std.num.min(end, n)])
+            if part != .Equal { order = part }
+        }
+        if from == 0 { return order }
+        end = from
+        rec = b.rows[rec.parent.to_u64()]
+    }
 }
 
 pub fn Block.key(b: Block, pos: u64) -> RowKey fails { Error } {
     RowKey { model: b.models[b.rows[pos].model.to_u64()].clone(), id: b.id(pos)? }
+}
+
+/// Where the row of `key` is, or `lower`. A flush numbers its rows in order, so document `doc`, if that is
+/// known, mostly tells.
+fn Block.place_of(b: Block, key: RowKey, doc: Option<u64>) -> u64 {
+    if b.rows.len() > 0 && doc is .Some(d) && b.rows[0].doc is .Some(first) && d >= first && d - first < b.rows.len() && b.is_at(d - first, KeyRef.of(key)) { return d - first }
+    b.lower(key)
 }
 
 /// First row at or above `key`.

@@ -325,6 +325,7 @@ fn IndexExecution.row(e: IndexExecution, f: Found, t: TailRows, c: ReadCaches) -
 /// index is sure, that it matches. A row in memory was checked before.
 fn IndexExecution.check(e: IndexExecution, doc: u64, id: Option<IdPlace>, sure: bool, mut h: Hints, t: TailRows, c: ReadCaches) -> Checked fails { Error } {
     if is_tail(doc) { return .Row(.Tail(doc)) }
+    if h.row < e.row_docs.len() && e.row_docs[h.row] > doc { h.row = 0 }
     h.row = gallop(e.row_docs, h.row, doc)
     if h.row == e.row_docs.len() || e.row_docs[h.row] != doc { return .Unread }
     let f = e.rows[h.row]
@@ -364,15 +365,15 @@ fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Q
             .Count { n }
         }
         .Scan => {
+            // `each_row` checks them when it gives them to the caller.
+            if e.lend { return .Count { n: e.page.len() } }
             let docs: Vec<u64> = []
             for d in e.page {
-                h.row = 0
                 if e.check(d, .None, true, mut h, t, c)? is .Row(_) { docs.push(d) }
             }
             e.page = docs
             let n = e.page.len()
             e.counts.rows_returned = n
-            if e.lend { return .Count { n } }
             let rows: Vec<(RowKey, Packed)> = []
             e.each_row(t, c, { id, row => rows.push((RowKey { model: e.spec.model.clone(), id: id.clone() }, row.to_packed())) })?
             .Rows { rows }
@@ -401,7 +402,6 @@ fn IndexExecution.each_row(e: IndexExecution, t: TailRows, c: ReadCaches, visit:
     let h = e.hints()
     for d in e.page {
         for x in mut h.ids { x = 0 }
-        h.row = 0
         let .Some(id) = e.id_place(d, mut h.ids, c) else { fail .Corrupt }
         if e.check(d, .None, true, mut h, t, c)? is .Row(f) {
             let name = id_at(id, t, c).to_owned()
