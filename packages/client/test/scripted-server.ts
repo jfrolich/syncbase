@@ -695,7 +695,7 @@ export function memoryOpfs(beforeWrite?: (name: string) => Promise<void>): OpfsD
     },
     async getFileHandle(name, opts) {
       const key = `${prefix}${name}`;
-      if (!opts?.create && !files.has(key)) throw new Error(`Not found: ${key}`);
+      if (!opts?.create && !files.has(key)) throw new DOMException(`Not found: ${key}`, "NotFoundError");
       const handle: OpfsFileHandleLike = {
         async createWritable() {
           return {

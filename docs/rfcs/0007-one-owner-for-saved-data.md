@@ -82,6 +82,8 @@ The server checks the same thing once more. Each request names the user, and all
 
 Swift and Kotlin save the user in the file `owner` in the storage folder. A client of another user does not open: it throws, and the app calls the static `SyncbaseClient.clear` for the folder. `clear()` on a client deletes the file first, and a folder without it is emptied before use. After it the client loads and writes nothing until `connect()`, which fails once another user has the folder.
 
+Only a missing owner file means that the data is nobody's. When a client cannot read the file, it leaves everything as it is, because unsent edits are nowhere else. Swift and Kotlin throw. The browser host runs without the saved data until it starts again or the app clears it, and does the same when it cannot read `pending.sbw1`.
+
 Data that version 0.0.3 saved names no owner. The clients delete it and load again, and edits it had not sent are lost.
 
 ## Every answer says which groups it covers

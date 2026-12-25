@@ -1266,6 +1266,83 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
+  test("a clear that was killed before it deleted anything gives the next user no row and no edit", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+    srv.commit([put(rid("private"), "g:2")]);
+    const opfs = memoryOpfs(), file = (name: string) => (opfs as unknown as { get(k: string): Uint8Array | undefined }).get(`syncbase-reopen/${name}`);
+    const root: typeof opfs = { ...opfs, getDirectoryHandle: async (...args) => ({ ...await opfs.getDirectoryHandle(...args), removeEntry: () => new Promise(() => {}) }) };
+    const h = open(srv, root), alice = tab(h, "all");
+    await alice.connect();
+    alice.disconnect();
+    await alice.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    await alice.flushPersistence();
+    alice.clearPersistence().catch(() => {});
+    while (!new TextDecoder().decode(file("owner.json")).includes('"userId":null')) await Bun.sleep(1);
+    expect([file("pending.sbw1"), file("manifest.json")]).toEqual([expect.any(Uint8Array), expect.any(Uint8Array)]);
+
+    srv.access = new Set(["g:1"]);
+    const next = open(srv, opfs), bob = tab(next, "all", 1, undefined, "v");
+    expect(await bob.restoreLocal()).toBeFalse();
+    expect(next.host.opfsHost!.engine!.get("Issue", rid("private"))).toBeUndefined();
+    await bob.connect();
+    await settle(next, [bob]);
+    await bob.preload(bob.query(Issue));
+    expect([bob.query(Issue).all(), pending(next), srv.inbox, bob.hostSyncStatus?.droppedWrites ?? []]).toEqual([[], [], [], []]);
+    for (const s of [alice, bob]) s.dispose();
+    for (const host of [h, next]) host.host.dispose();
+  });
+
+  test.each(["owner.json", "pending.sbw1"])("while %s cannot be read a host runs without the saved data and keeps it, until a clear", async (file) => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const opfs = memoryOpfs(), disk = opfs as unknown as { keys(): string[]; get(k: string): Uint8Array };
+    let locked = false;
+    const root: typeof opfs = { ...opfs, getDirectoryHandle: async (...args) => {
+      const dir = await opfs.getDirectoryHandle(...args);
+      return { ...dir, getFileHandle: async (name, options) => {
+        if (locked && name.startsWith(file)) throw new DOMException("in use", "NoModificationAllowedError");
+        return dir.getFileHandle(name, options);
+      } };
+    } };
+    const start = async () => {
+      const h = open(srv, root), a = tab(h, ["g:1"]);
+      await a.connect();
+      await settle(h, [a]);
+      return { h, a, close: () => { a.dispose(); h.host.dispose(); } };
+    };
+    const first = await start();
+    first.a.disconnect();
+    await first.a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    await first.a.flushPersistence();
+    first.close();
+    const files = () => Object.fromEntries(disk.keys().map((k) => [k, disk.get(k)]));
+    const saved = files();
+
+    locked = true;
+    const second = await start();
+    expect([second.h.host.opfsHost!.engine!.get("Issue", rid("x")) !== undefined, pending(second.h), second.a.hostSyncStatus?.localDatabaseUnavailable]).toEqual([true, [], true]);
+    await second.a.flushPersistence();
+    second.close();
+    expect(files()).toEqual(saved);
+
+    locked = false;
+    const third = await start();
+    expect([srv.inbox.length, third.a.hostSyncStatus?.localDatabaseUnavailable]).toEqual([1, undefined]);
+    third.close();
+
+    locked = true;
+    const fourth = await start();
+    locked = false;
+    await fourth.a.clearPersistence();
+    expect(disk.keys().filter((k) => !k.includes("owner.json"))).toEqual([]);
+    await fourth.a.connect();
+    await settle(fourth.h, [fourth.a]);
+    await fourth.a.flushPersistence();
+    expect(disk.keys().some((k) => k.endsWith("manifest.json"))).toBeTrue();
+    expect(fourth.a.hostSyncStatus?.localDatabaseUnavailable).toBeUndefined();
+    fourth.close();
+  });
+
   test.each<[string, SyncGroups]>([["named", ["g:1", "g:2"]], ["all", "all"]])("a group the server gives later: setSyncGroups asks for it again, and its rows come (%s)", async (_how, groups) => {
     const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
@@ -1455,11 +1532,16 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     expect(await back.restoreLocal()).toBeTrue();
     await back.preload(back.query(Issue));
     expect(titles(back)).toEqual([rid("private"), "unsent"].sort());
+    // The clear reports the unsent edit to her alone.
+    const reported = () => [back, bob].map((s) => s.hostSyncStatus?.droppedWrites?.map(({ op }) => op.id) ?? []);
     await bob.clearPersistence();
+    await settle(next, [bob, back]);
+    expect(reported()).toEqual([[rid("unsent")], []]);
     srv.access = new Set(["g:bob", "g:team"]);
     srv.commit([put(rid("own"), "g:bob")]);
     await bob.connect();
     await settle(next, [bob, back]);
+    expect(reported()[1]).toEqual([]);
     await bob.preload(bob.query(Issue));
     expect([titles(bob), titles(back)]).toEqual([[rid("own")], []]);
     expect(await back.connect().catch((e) => e)).toMatchObject(refused);

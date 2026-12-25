@@ -210,6 +210,8 @@ export interface DroppedWrite {
   clientEventId: string;
   op: MutationOp;
   error: string;
+  /** Who made it. Another user, who goes on after a clear, does not hear of it. */
+  userId?: string | null;
 }
 
 const MAX_NOTICES = 100;
@@ -324,7 +326,7 @@ export class OpfsWorkerHost {
   readonly idClashes = new Map<string, IdClash>();
   /** The open tab that made each waiting write, by `clientEventId`: it hears of a reject. */
   private readonly _writers = new Map<string, string>();
-  /** Writes this client gave up (the first `MAX_NOTICES`). */
+  /** Writes this client gave up (the first `MAX_NOTICES` of each user). */
   readonly droppedWrites: DroppedWrite[] = [];
 
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
@@ -414,6 +416,11 @@ export class OpfsWorkerHost {
   /** `OWNER_FILE` as last written or read (`null`: neither, or the write failed). */
   private _savedOwner: string | null = null;
   private _ownerSave: Promise<void> = Promise.resolve();
+  /** The saved data, when it could not be read: this host runs without it, and only a clear touches it. */
+  private _unread: OpfsDirs | null = null;
+  get unread(): boolean {
+    return this._unread !== null;
+  }
   /**
    * Names the last clear of the saved data (`""`: never cleared), saved beside it: a tab that has
    * not connected since names another one, and may still show what the clear forgot.
@@ -552,7 +559,7 @@ export class OpfsWorkerHost {
       this._schemaHash = schemaFingerprint(schemaJson);
       let engine: RustWasmEngineInstance | null = null;
       const tDirs = this._trace?.now() ?? 0;
-      const dirs = await this.openOpfs(dbName);
+      let dirs = await this.openOpfs(dbName);
       this._trace?.add("open.dirs", tDirs);
       let writes: PendingMutation[] = [];
       const objectsOnDisk = new Map<string, string>();
@@ -562,9 +569,22 @@ export class OpfsWorkerHost {
       // was recorded may be any schema's, so it counts as another.
       let savedUnderThisSchema = true;
       let migrated = false;
+      let saved: SavedPending | null = null;
+      if (dirs) {
+        try {
+          await this.readOwner(dirs.dbDir);
+          saved = await this.readPending(dirs.dbDir);
+        } catch (err) {
+          // Unsent writes are nowhere else: the next host may be able to read them.
+          console.warn(`syncbase: the saved data cannot be read, so this session runs without it: ${err instanceof Error ? err.message : String(err)}`);
+          this._clearId = "";
+          this._userId = this._savedOwner = null;
+          this._unread = dirs;
+          dirs = null;
+        }
+      }
       if (dirs) {
         const tRestore = this._trace?.now() ?? 0;
-        await this.readOwner(dirs.dbDir);
         const restored = await this.restoreFromOpfs(schemaJson, dirs, objectsOnDisk);
         this._trace?.add("open.restore", tRestore, { n: objectsOnDisk.size });
         if (restored === null) {
@@ -583,7 +603,6 @@ export class OpfsWorkerHost {
         // so none of them is a candidate.
         files = new Set(objectsOnDisk.values());
         this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(files));
-        const saved = await this.readPending(dirs.dbDir);
         if (saved) {
           writes = saved.writes;
           // No replica: the file names the version this browser was last used with.
@@ -593,7 +612,7 @@ export class OpfsWorkerHost {
               writes = this._migrations.migratePendingMutations(writes, saved.schemaVersion, this._schemaVersion);
             } else {
               const error = `it was saved by version ${saved.schemaVersion} of the app's schema, which version ${this._schemaVersion} cannot read`;
-              this._unsavedDrops.push(...writes.map(({ clientEventId, op }) => ({ clientEventId, op, error })));
+              this.drop(writes.map(({ clientEventId, op }) => ({ clientEventId, op, error })));
               writes = [];
             }
             // Not saved (the storage is full): the next open migrates the file again.
@@ -637,7 +656,7 @@ export class OpfsWorkerHost {
       const restoredWrites: PendingMutation[] = [];
       for (const p of writes.sort((a, b) => a.localSeq - b.localSeq)) {
         const refused = this.restoreWrite(engine, p);
-        if (refused) this._unsavedDrops.push(refused);
+        if (refused) this.drop([refused]);
         else restoredWrites.push(p);
       }
       // Reported once the file no longer lists them, or a later open could take one and send it.
@@ -841,13 +860,17 @@ export class OpfsWorkerHost {
    */
   async clear(clearId: string): Promise<void> {
     const ready = this.requireReady();
+    if (this._unread) {
+      ready.dirs = this._unread;
+      this._unread = null;
+    }
+    ready.engine.clear();
+    this.takeDropped(ready);
     this._clearId = clearId;
     this._userId = null;
-    ready.engine.clear();
     this.provisional = false;
     this.heldWrites = [];
     this.idClashes.clear();
-    this.takeDropped(ready);
     // Behind a save or a flush that runs, which would bring its files back.
     await Promise.all([this.savePending(true), this.serialized(async () => {
       if (!ready.dirs) return;
@@ -1047,12 +1070,15 @@ export class OpfsWorkerHost {
 
   /** Dropped writes `pending.sbw1` may still list: a restart would send them, so they are not reported yet. */
   private readonly _unsavedDrops: DroppedWrite[] = [];
+  private drop(dropped: DroppedWrite[]): void {
+    this._unsavedDrops.push(...dropped.map((d) => ({ ...d, userId: this._userId })));
+  }
 
   /** Report writes that were dropped, once `pending.sbw1` no longer lists them. */
   reportDropped(dropped: DroppedWrite[]): void {
-    for (const d of dropped) {
+    for (const { userId = this._userId, ...d } of dropped) {
       console.warn(`syncbase: dropped a write to ${d.op.model} '${d.op.id}': ${d.error}`);
-      if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
+      if (this.droppedWrites.filter((o) => o.userId === userId).length < MAX_NOTICES) this.droppedWrites.push({ ...d, userId });
     }
   }
 
@@ -1164,7 +1190,7 @@ export class OpfsWorkerHost {
   private takeDropped(ready: ReadyHost): boolean {
     const dropped = ready.engine.takeDroppedWrites?.();
     if (!dropped) return false;
-    this._unsavedDrops.push(...(JSON.parse(dropped) as Array<Parameters<typeof writeOf>[0] & { error: string }>).map((d) => ({ clientEventId: d.clientEventId, op: writeOf(d).op, error: d.error })));
+    this.drop((JSON.parse(dropped) as Array<Parameters<typeof writeOf>[0] & { error: string }>).map((d) => ({ clientEventId: d.clientEventId, op: writeOf(d).op, error: d.error })));
     return true;
   }
 
@@ -1429,8 +1455,8 @@ export class OpfsWorkerHost {
     /** `schemaFingerprint` of the schema the replica was saved under (`null`: not recorded). */
     schemaHash: string | null;
   } | null> {
-    const primaryBytes = await this.readOpfsFile(dbDir, "manifest.json");
-    const backupBytes = await this.readOpfsFile(dbDir, "manifest.json.bak");
+    const primaryBytes = await this.readRows(dbDir, "manifest.json");
+    const backupBytes = await this.readRows(dbDir, "manifest.json.bak");
     if (!primaryBytes && !backupBytes) {
       return { engine: null, schemaVersion: null, schemaHash: null };
     }
@@ -1459,7 +1485,7 @@ export class OpfsWorkerHost {
       let allPresent = true;
       const loadedMap = new Map<string, string>();
       for (const key of keys) {
-        const bytes = await this.readOpfsFile(objDir, manifest.files[key]!);
+        const bytes = await this.readRows(objDir, manifest.files[key]!);
         if (!bytes) {
           allPresent = false;
           break;
@@ -1629,6 +1655,12 @@ export class OpfsWorkerHost {
     }
   }
 
+  /** A file of the replica. The server has the rows too: one that cannot be read counts as missing. */
+  private readRows(dir: OpfsDirectoryHandleLike, name: string): Promise<Uint8Array | null> {
+    return this.readOpfsFile(dir, name).catch(() => null);
+  }
+
+  /** `null` when there is no such file; throws when it cannot be read. */
   private async readOpfsFile(
     dir: OpfsDirectoryHandleLike,
     name: string,
@@ -1651,7 +1683,8 @@ export class OpfsWorkerHost {
         return new Uint8Array(await blob.arrayBuffer());
       }
       return null;
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string }).name !== "NotFoundError") throw err;
       return null;
     }
   }

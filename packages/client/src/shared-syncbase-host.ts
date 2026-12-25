@@ -636,7 +636,10 @@ export class SharedSyncbaseHost {
 
   /** The tab of another user hears of a clear and of a new host, and nothing of the data. */
   private statusFor(tab: TabSession, status = this._sync.status(this._opfsHost)): HostSyncStatus {
-    if (!this.foreign(tab)) return this.withDatabaseState(status);
+    if (!this.foreign(tab)) {
+      const mine = status.droppedWrites?.filter((d) => d.userId === tab.userId);
+      return this.withDatabaseState(mine ? { ...status, droppedWrites: mine } : status);
+    }
     return this.withDatabaseState({
       scopes: {}, connection: "disconnected", bootstrapped: false, syncing: null, headSeq: 0, partitionSeqs: {}, durableSeq: null,
       provisional: 0, pending: 0, syncGroups: [], error: null, upgradeRequired: status.upgradeRequired, clearId: this._opfsHost!.clearId,
@@ -644,8 +647,9 @@ export class SharedSyncbaseHost {
   }
 
   private withDatabaseState(status: HostSyncStatus): HostSyncStatus {
-    if (!this._withoutDb && !this._handedOver) return status;
-    return { ...status, ...(this._withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
+    const withoutDb = this._withoutDb || this._opfsHost?.unread;
+    if (!withoutDb && !this._handedOver) return status;
+    return { ...status, ...(withoutDb ? { localDatabaseUnavailable: true } : {}), ...(this._handedOver ? { databaseHandedOver: this._handedOver } : {}) };
   }
 
   /**
