@@ -8,6 +8,9 @@
 //! when the last 4,000 changes to them are only in the log) and `recover` (the same with 20,000
 //! rows that are only in the log).
 //!
+//! After each round of commits, the server that made fewer makes the rest, so that both hold the
+//! same rows in what follows.
+//!
 //! With `RATE`, both servers get that many requests per second in all, and one that is late is
 //! timed from when it was due. Without it the faster server gets more to do, so the times are of
 //! unequal loads.
@@ -87,7 +90,8 @@ fn seen(mut waits: Vec<u64>, start: Instant) -> Seen {
     (waits.len() as f64 / start.elapsed().as_secs_f64(), waits[waits.len() / 2], waits[waits.len() * 99 / 100])
 }
 
-async fn measure(port: u16, mode: &str, conns: u64, time: Duration, round: u64) -> Seen {
+/// The requests per second, and how many each connection made.
+async fn measure(port: u16, mode: &str, conns: u64, time: Duration, round: u64) -> (Seen, Vec<u64>) {
     let (mode, start) = (mode.to_string(), Instant::now());
     let gap = std::env::var("RATE").ok().map(|r| Duration::from_secs_f64(conns as f64 / r.parse::<f64>().unwrap()));
     let tasks: Vec<_> = (0..conns)
@@ -117,11 +121,31 @@ async fn measure(port: u16, mode: &str, conns: u64, time: Duration, round: u64) 
             })
         })
         .collect();
-    let mut waits = Vec::new();
+    let (mut waits, mut counts) = (Vec::new(), Vec::new());
     for t in tasks {
-        waits.extend(t.await.unwrap());
+        let w = t.await.unwrap();
+        counts.push(w.len() as u64);
+        waits.extend(w);
     }
-    seen(waits, start)
+    (seen(waits, start), counts)
+}
+
+/// Make the commits of a round that this server had no time for and the other did, so that both
+/// have the same rows: a faster server must not have to read more.
+async fn catch_up(port: u16, mode: &str, round: u64, mine: &[u64], other: &[u64]) {
+    let tasks: Vec<_> = (0..mine.len())
+        .map(|c| {
+            let (mode, from, to) = (mode.to_string(), mine[c], other[c]);
+            tokio::spawn(async move {
+                let (mut s, mut buf) = (TcpStream::connect(("127.0.0.1", port)).await.unwrap(), Vec::new());
+                for i in from..to {
+                    let (path, body) = request(&mode, c as u64 + round * 10_000, i);
+                    if path == "mutate" { call(&mut s, &mut buf, &path, &body).await; }
+                }
+            })
+        })
+        .collect();
+    for t in tasks { t.await.unwrap(); }
 }
 
 /// Read a WebSocket and send a word for each frame of commits.
@@ -158,7 +182,7 @@ async fn listen(port: u16, client: u64, ready: mpsc::UnboundedSender<bool>) {
 }
 
 /// Commits one after the other, each until all of the WebSockets have it.
-async fn watch(port: u16, conns: u64, time: Duration, round: u64) -> Seen {
+async fn watch(port: u16, conns: u64, time: Duration, round: u64) -> (Seen, Vec<u64>) {
     let (send, mut news) = mpsc::unbounded_channel();
     let tasks: Vec<_> = (0..conns).map(|c| tokio::spawn(listen(port, c, send.clone()))).collect();
     let mut left = conns;
@@ -175,7 +199,7 @@ async fn watch(port: u16, conns: u64, time: Duration, round: u64) -> Seen {
         for _ in 0..conns { assert!(news.recv().await.unwrap()) }
         waits.push(t.elapsed().as_micros() as u64);
     }
-    let out = seen(waits, start);
+    let out = (seen(waits, start), Vec::new());
     for t in &tasks { t.abort() }
     for t in tasks { let _ = t.await; }
     out
@@ -276,6 +300,7 @@ async fn main() {
         // Of each round: the rate, both times and the CPU time per request.
         let mut all: [Vec<[f64; 4]>; 2] = [vec![], vec![]];
         for round in 0..rounds {
+            let mut counts = [vec![], vec![]];
             for k in 0..2 {
                 let i = (k + round as usize) % 2;
                 let (seen, ms) = if restart {
@@ -290,11 +315,15 @@ async fn main() {
                 } else {
                     let (child, port) = &servers[i];
                     let (before, t) = (cpu(child.id()), Instant::now());
-                    let seen = if mode == "watch" { watch(*port, conns, time, round).await } else { measure(*port, mode, conns, time, round).await };
+                    let (seen, n) = if mode == "watch" { watch(*port, conns, time, round).await } else { measure(*port, mode, conns, time, round).await };
+                    counts[i] = n;
                     let n = seen.0 * t.elapsed().as_secs_f64();
                     (seen, (cpu(child.id()) - before) / n)
                 };
                 all[i].push([seen.0, seen.1 as f64, seen.2 as f64, ms * 1000.0]);
+            }
+            if mode.starts_with("commit") || mode == "mixed" {
+                for i in 0..2 { catch_up(servers[i].1, mode, round, &counts[i], &counts[1 - i]).await }
             }
         }
         let col = |i: usize, k: usize| middle(all[i].iter().map(|r| r[k]).collect()).0;
