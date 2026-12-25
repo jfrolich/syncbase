@@ -206,7 +206,7 @@ def authentication(exe, directory):
             r = c.getresponse()
             assert r.status == status, (r.status, r.read())
             r.read()
-            with peer(port, 'c','a', token=token, status=101 if status == 200 else 401) as session:
+            with peer(port, 'u1','a', token=token, status=101 if status == 200 else 401) as session:
                 if session:
                     send, recv = session
                     send(type='ping',id=9)

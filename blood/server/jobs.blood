@@ -7,6 +7,8 @@ struct Later {
     /// Objects written and not synced. No manifest names them.
     files: Vec<str> = []
     manifest: Option<Vec<u8>> = .None
+    /// The head of that manifest.
+    head: u64 = 0
     /// Objects that the manifest no longer names.
     deletes: Vec<str> = []
     trim: Option<u64> = .None
@@ -28,7 +30,7 @@ layer LaterWal(later: std.sync.Mutex<Later>, log: std.sync.Mutex<ServerWal>, roo
         // Those that this slice wrote; the manifest may name them.
         sync_objects(later,root)?
         let bytes = syncbase.core.to_json(m).view_of().to_vec()
-        later.with { mut l => l.manifest = .Some(bytes.clone()) }
+        later.with { mut l => l.manifest = .Some(bytes.clone()); l.head = m.head_seq }
         log.with { mut w => w.saves_later(m) }
     }
     fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } { later.with { mut l => l.trim = .Some(seq) } }
@@ -41,6 +43,16 @@ priv fn sync_objects(later: std.sync.Mutex<Later>, root: str) needs { std.sys.Fs
     for key in files { syncbase.native_store.sync_file("$root/${syncbase.native_store.encode(key)}")? }
     syncbase.native_store.sync_dir(root)?
 }
+/// Make the log durable up to `head` before a manifest covers those events: only the log has their
+/// ids, by which an edit that is sent again is known. Mostly the commits have synced it by now. The
+/// file is opened anew, for commits would wait for the descriptor that they share.
+fn Space.keep_log(s: Space, head: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    if s.settled.load(.Acquire) >= head { return }
+    if s.log.with({ mut w => w.to_sync() }) is .Some(file) && (try syncbase.native_store.sync_file(file.path)).is_err() { s.failed.store(true,.Release) }
+    // Commits sync the file too, and the writer when it begins the next. An error of theirs does not
+    // show here: wait until they have said it.
+    if s.syncer.with({ mut _held => s.failed.load(.Acquire) }) || s.log.with({ mut w => w.broken }) { fail .Storage }
+}
 /// Do what the last slice left on the disk, while commits and reads go on. A job whose objects
 /// cannot be synced is given up. A manifest that cannot be saved stays for the next call: until
 /// then the one on the disk has its objects, and the log every event since.
@@ -48,6 +60,7 @@ priv fn Space.finish_slice(s: Space) needs { std.sys.Fs, syncbase.core.ObjectSto
     let synced = try sync_objects(s.later,s.objects)
     if synced.is_err() { provide { LaterObjects(s.later,s.objects) } { s.engine.write { mut e => e.abandon_job() } } }
     if s.later.with({ mut l => l.manifest.clone() }) is .Some(bytes) {
+        s.keep_log(s.later.with({ mut l => l.head }))?
         syncbase.native_store.replace(s.path,"manifest.json",bytes)?
         s.later.with { mut l => l.manifest = .None }
     }
