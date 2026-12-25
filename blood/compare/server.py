@@ -165,6 +165,9 @@ def tokens(root):
         claims = json.dumps(dict(exp=exp,sub='u',syncGroups=['a'],workspaceId='w'))
         token = invoke(blood, 'sign', root, claims)
         assert compare('verify',root,token.decode()) == valid
+    for groups, valid in [([], b"1"), (["a", "b c"], b"1"), (["a", ""], b"0"), (["a,b"], b"0"), ([","], b"0"), ("a", b"0"), (None, b"0")]:
+        token = invoke(blood, "sign", root, json.dumps(dict(sub="u", workspaceId="w", syncGroups=groups))).decode()
+        assert compare("verify", root, token) == valid, groups
     for alg in ["HS256", "none", "HS512", "RS256", None]:
         for exp in [41, 42, 43, None, "42", False]:
             body = dict(sub="a", workspaceId="w", syncGroups=["g"], exp=exp)

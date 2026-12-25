@@ -284,26 +284,29 @@ def a_connection_misses_nothing_while_it_joins(exe, d, probe):
         lost = 0
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
             tasks = [pool.submit(work, c) for c in range(4)]
-            for i in range(150):
-                # A client that comes back with the head it has just heard of.
-                after = s.call('delta', dict(lastSeq=1 << 50))['headSeq']
-                with Peer(s, after=after) as p:
-                    p.send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=1)
-                    head = p.recv()
-                    assert head['type'] == 'hello_ack' and head['headSeq'] >= after, head
-                    cursor = head['headSeq']
-                    seen = {e['seq'] for e in s.call('delta?through=%7B%22headSeq%22:'+str(cursor)+'%7D', dict(lastSeq=after))['events']}
-                    gap = False
-                    for _ in range(3):
-                        m = p.recv()
-                        assert m['type'] == 'delta'
-                        b = m['batch']
-                        gap = gap or b['prevSeq'] > cursor
-                        seen |= {e['seq'] for e in b['events']}
-                        cursor = max(cursor, b['headSeq'])
-                    if gap or seen != set(range(after+1, cursor+1)):
-                        lost += 1
-            stop.set()
+            try:
+                for i in range(150):
+                    # A client that comes back with the head it has just heard of.
+                    after = s.call('delta', dict(lastSeq=1 << 50))['headSeq']
+                    with Peer(s, after=after) as p:
+                        p.send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=1)
+                        # The catch-up covers what comes before the answer.
+                        head = p.until('hello_ack')
+                        assert head['headSeq'] >= after, head
+                        cursor = head['headSeq']
+                        seen = {e['seq'] for e in s.call('delta?through=%7B%22headSeq%22:'+str(cursor)+'%7D', dict(lastSeq=after))['events']}
+                        gap = False
+                        for _ in range(3):
+                            m = p.recv()
+                            assert m['type'] == 'delta'
+                            b = m['batch']
+                            gap = gap or b['prevSeq'] > cursor
+                            seen |= {e['seq'] for e in b['events']}
+                            cursor = max(cursor, b['headSeq'])
+                        if gap or seen != set(range(after+1, cursor+1)):
+                            lost += 1
+            finally:
+                stop.set()
             for t in tasks:
                 t.result()
     return expect(lost == 0, f'{lost} of 150 lost')
@@ -352,7 +355,9 @@ def reads_show_no_commit_that_can_be_lost(exe, d, probe):
         def work(c):
             n = 0
             while not stop.is_set():
-                s.put(f'{c}-{n}')
+                # The same rows again, so that the bootstraps do not grow with the time they take.
+                op = dict(op='put', model='Team', id=f'{c}-{n % 200}', fields=dict(name=str(n)), syncGroups=['a'])
+                s.call('mutate', dict(mutations=[dict(clientEventId=f'e{c}-{n}', op=op)]))
                 n += 1
         early = 0
         reads = [('bootstrap', None), ('query', dict(model='Team', limit=1)), ('partial?model=Team&index=id&value=0-0', None)]
@@ -389,6 +394,17 @@ def a_slow_disk_does_not_stop_the_sockets(exe, d, probe):
                     got.add(m['id'])
     p90 = round(sorted(waits)[45]*1000, 1)
     return expect(p90 < 50, p90)
+
+
+@case
+def a_user_with_a_bad_group_name_is_nobody(exe, d, probe):
+    """Lists of groups are joined with commas, so a name has none and is not empty."""
+    answers = []
+    with Server(exe, d) as s:
+        for groups in ['a,,b', 'a,', ',', 'a, b ', '']:
+            answers.append(s.raw('bootstrap', '{}', groups=groups)[0])
+            answers.append(s.raw(f'ws?user=u&groups={groups.replace(" ", "%20")}', None, method='GET')[0])
+    return expect(answers == [401]*6 + [200, 400]*2, answers)
 
 
 @case
