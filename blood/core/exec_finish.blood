@@ -187,12 +187,13 @@ fn IndexExecution.rank_known(e: IndexExecution, docs: DocSet64, keep: u64, t: Ta
     let best = Best.new<Known>(keep)
     let h = e.hints()
     let sort = e.known_sort()
-    let by_id = !e.ranked && sort.all({ f => f.field == "_id" })
+    let only_ids = keep > 0 && sort.all({ f => f.field == "_id" })
+    let by_id = only_ids && !e.ranked
+    let descending = sort.len() > 0 && sort[0].direction == .Desc
     let at = docs.seek(0)
     if by_id && e.tables_are_apart() {
         // The ids of a run ascend with its documents, so only the first `keep` of a run can be
         // on the page: no other id is read.
-        let descending = sort.len() > 0 && sort[0].direction == .Desc
         for x in e.tables {
             if x.slot == NO_PIN { continue }
             let .Some(table) = c.tables.at(x.slot) else { continue }
@@ -222,10 +223,21 @@ fn IndexExecution.rank_known(e: IndexExecution, docs: DocSet64, keep: u64, t: Ta
         }
         at = docs.seek(TAIL_HIGH.to_u64() << 32)
     }
+    let last: view str = if only_ids && best.is_full() { id_at(best.items[0].id, t, c) } else { "" }
     while docs.next(mut at) is .Some(d) {
         let .Some(id) = e.id_place(d, mut h.ids, c) else { continue }
         let k = e.known(d, id, mut h)
-        if e.is_after(k, t, c) { best.push(k, { a, b => e.compare_known(a, b, t, c) }) }
+        // Most come after the last of the best so far, which is quick to see.
+        if only_ids && best.is_full() {
+            if k.rank > best.items[0].rank { continue }
+            if k.rank == best.items[0].rank {
+                let order = id_at(id, t, c).cmp(last)
+                if (if descending { order.reverse() } else { order }) != .Less { continue }
+            }
+        }
+        if !e.is_after(k, t, c) { continue }
+        best.push(k, { a, b => e.compare_known(a, b, t, c) })
+        if only_ids && best.is_full() { last = id_at(best.items[0].id, t, c) }
     }
     best.finish({ a, b => e.compare_known(a, b, t, c) })
 }
