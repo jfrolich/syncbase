@@ -24,7 +24,7 @@
  * because readers skip seqs they have already seen.
  */
 
-import { type CommittedEvent, type RowKey, decodeWire, encodeWire } from "@syncbase/client";
+import { type CommittedEvent, type Eviction, type RowKey, decodeWire, encodeWire } from "@syncbase/client";
 import type { SegmentMeta } from "./bindings.ts";
 import { type ObjectStoreLike, type SegmentBlockCache, segmentBlockCacheKey } from "./object-store.ts";
 import { isDedupOnlySegment } from "./row-source.ts";
@@ -278,7 +278,7 @@ export class DeltaFold {
   private readonly limit: number;
   readonly events: CommittedEvent[] = [];
   private readonly _allowed: Set<string>;
-  private readonly _evicted = new Map<string, RowKey & { seq: number }>();
+  private readonly _evicted = new Map<string, Eviction>();
   private _lastSeq: number;
 
   private readonly _unfiltered: boolean;
@@ -296,12 +296,8 @@ export class DeltaFold {
     return this._lastSeq;
   }
 
-  get evictedKeys(): RowKey[] {
-    return Array.from(this._evicted.values(), ({ model, id }) => ({ model, id }));
-  }
-
-  evictions(partitionId?: string) {
-    return partitionId ? Array.from(this._evicted.values(), key => ({ ...key, partitionId })) : this.evictedKeys;
+  evictions(partitionId?: string): Eviction[] {
+    return Array.from(this._evicted.values(), key => partitionId ? { ...key, partitionId } : key);
   }
 
   get full(): boolean {
@@ -462,14 +458,14 @@ export async function readPackEventsRange(
   afterSeq: number,
   syncGroups: string[],
   cache?: SegmentBlockCache,
-): Promise<{ events: CommittedEvent[]; evictedKeys: RowKey[]; lastSeq: number }> {
+): Promise<{ events: CommittedEvent[]; evictedKeys: Eviction[]; lastSeq: number }> {
   const fold = new DeltaFold(syncGroups, afterSeq);
   await foldPackEvents(store, key, fold, syncGroups, { cache });
   const footer = await readPackFooter(store, key, cache);
   const covered = parsePackKey(key)?.lastSeq ?? 0;
   return {
     events: fold.events,
-    evictedKeys: fold.evictedKeys,
+    evictedKeys: fold.evictions(),
     lastSeq: Math.max(footer.lastSeq, covered),
   };
 }

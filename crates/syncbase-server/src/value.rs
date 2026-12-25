@@ -451,11 +451,15 @@ fn op<E: Emit + ?Sized>(e: &mut E, o: &MutationOp) {
 
 fn row_key<E: Emit + ?Sized>(e: &mut E, k: &RowKey) {
     e.obj(2);
+    row_key_fields(e, k);
+    e.end();
+}
+
+fn row_key_fields<E: Emit + ?Sized>(e: &mut E, k: &RowKey) {
     e.key("model");
     e.str(&k.model);
     e.key("id");
     e.str(&k.id);
-    e.end();
 }
 
 fn rejected<E: Emit + ?Sized>(e: &mut E, items: &[RejectedEvent]) {
@@ -508,7 +512,7 @@ pub struct Batch<'a> {
     pub prev_seq: Option<u64>,
     /// `/sync/delta`'s `rebootstrapRequired` and `hasMore`.
     pub delta: Option<(bool, bool)>,
-    pub evicted: &'a [RowKey],
+    pub evicted: &'a [(RowKey, u64)],
     pub acked: &'a [String],
     /// The groups a page of `/sync/delta` covers.
     pub sync_groups: Option<&'a [String]>,
@@ -560,8 +564,12 @@ pub fn server_batch<E: Emit + ?Sized>(e: &mut E, b: &Batch) {
     if !b.evicted.is_empty() {
         e.key("evictedKeys");
         e.arr(b.evicted.len());
-        for k in b.evicted {
-            row_key(e, k);
+        for (k, seq) in b.evicted {
+            e.obj(3);
+            row_key_fields(e, k);
+            e.key("seq");
+            e.num(*seq as f64);
+            e.end();
         }
         e.end();
     }

@@ -133,11 +133,14 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     clashes: Clashes,
     /// Pending writes that went with their row since [`Self::take_dropped_writes`].
     dropped: Vec<DroppedWrite>,
-    /// Grows each time rows leave the replica ([`Self::read_token`]).
-    removals: u64,
-    /// `removals` at the last clear, purge or reload: what a load started before it fetched may be
+    /// Grows when what was fetched before may no longer go in ([`Self::read_token`]).
+    token: u64,
+    /// `token` at the last clear, purge or reload: what a load started before it fetched may be
     /// of other groups ([`Self::check_load`]).
     cancelled_at: u64,
+    /// Rows the server took away since `token` changed, each with the partition and position that
+    /// says so: an answer from before may still bring one ([`Self::taken`]).
+    evicted: BTreeMap<RowKey, (Option<String>, u64)>,
     /// What the segments cover, without the memtable. `None`: a page moved rows from them to the
     /// memtable, so only the next flush makes them a whole replica again.
     stored: Option<jobs::Stored>,
@@ -191,6 +194,8 @@ const CHECKPOINT_SLACK: usize = 1024;
 
 /// Object numbers a load has to itself ([`SyncbaseEngine::begin_load`]).
 const LOAD_NUMBERS: u64 = 1 << 20;
+/// Rows the server took away that an engine remembers for the answers on their way.
+const EVICTED_KEPT: usize = 10_000;
 /// Rows of one step of [`SyncbaseEngine::load_snapshot`].
 const LOAD_ROWS: usize = 500;
 
@@ -266,8 +271,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             garbage: Vec::new(),
             clashes: Clashes::default(),
             dropped: Vec::new(),
-            removals: 0,
+            token: 0,
             cancelled_at: 0,
+            evicted: BTreeMap::new(),
             stored: None,
             load: None,
         };
@@ -816,6 +822,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 }
             }
             let mut keys = BTreeSet::new();
+            let mut evicted = Vec::new();
             let mut advanced = Vec::new();
             if let Some(vector) = &batch.partition_seqs {
                 for (pid, seq) in vector {
@@ -829,7 +836,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 let (owner, after, through) = if filtered {
                     // OPFS keeps source cursors outside the engine and already
                     // checked this interval against the corresponding cursor.
-                    (eviction.partition_id.as_ref(), 0, eviction.seq.unwrap_or(batch.head_seq))
+                    (eviction.partition_id.as_ref(), 0, eviction.seq)
                 } else if let Some(vector) = &batch.partition_seqs {
                     let pid = match (&eviction.partition_id, advanced.as_slice()) {
                         (Some(pid), _) => pid,
@@ -842,7 +849,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 } else {
                     (None, self.manifest.head_seq, batch.head_seq)
                 };
-                let seq = eviction.seq.unwrap_or(through);
+                let seq = eviction.seq;
                 if seq > through { return Err(Error::Validation("eviction outside covered prefix".into())); }
                 if seq <= after { continue; }
                 let existing;
@@ -858,8 +865,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 }
                 keys.insert(key.clone());
                 staged.remove(key);
+                evicted.push((key.clone(), (owner.cloned(), seq)));
             }
             let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)))?;
+            self.evicted.extend(evicted);
+            if self.evicted.len() > EVICTED_KEPT {
+                self.expire_reads();
+            }
             self.clashes.report(clashes);
             touched.extend(affected.into_iter().map(|r| r.key));
         } else {
@@ -956,6 +968,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
         let given = rows.len();
+        let rows = if self.evicted.is_empty() { rows } else { rows.into_iter().filter(|(k, row)| !self.taken(k, row)).collect() };
         let mut clashes = Clashes::default();
         let (rows, replacing) = self.settle_clashes(rows, &mut clashes)?;
         if rows.len() < given {
@@ -2035,13 +2048,20 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// A token for rows about to be fetched, given back with them ([`Self::check_read`]).
     pub fn read_token(&self) -> u64 {
-        self.removals
+        self.token
     }
 
-    /// Whether rows fetched since `token` may go in: `Stale` when a clear, a purge, an eviction or
-    /// a reload took rows away meanwhile, one of which they could bring back.
+    /// Whether rows fetched since `token` may go in: `Stale` after a clear, a purge or a reload, or
+    /// when the server took away more rows than the engine remembers. Those it remembers stay out
+    /// by themselves ([`Self::taken`]).
     pub fn check_read(&self, token: u64) -> Result<()> {
-        if token == self.removals { Ok(()) } else { Err(Error::Stale) }
+        if token == self.token { Ok(()) } else { Err(Error::Stale) }
+    }
+
+    /// Whether `row` is an answer's version of a row from before the server took it away. The event
+    /// that did changed the row, so a version from after it, of another list or back again, is as new.
+    pub(crate) fn taken(&self, key: &RowKey, row: &RowState) -> bool {
+        self.evicted.get(key).is_some_and(|(owner, seq)| row.updated_seq < *seq && !foreign(row, owner.as_ref()))
     }
 
     /// [`Self::check_read`] for a load, which follows the server's evictions itself: only a clear, a
@@ -2051,8 +2071,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     fn cancel_loads(&mut self) {
-        self.removals += 1;
-        self.cancelled_at = self.removals;
+        self.expire_reads();
+        self.cancelled_at = self.token;
+    }
+
+    fn expire_reads(&mut self) {
+        self.token += 1;
+        self.evicted.clear();
     }
 
     /// Forget everything saved: the rows, what they cover and the pending writes, which
@@ -2111,8 +2136,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             garbage: Vec::new(),
             clashes: Clashes::default(),
             dropped: Vec::new(),
-            removals: 0,
+            token: 0,
             cancelled_at: 0,
+            evicted: BTreeMap::new(),
             stored: None,
             load: Some(Load { token: self.read_token(), settled: Settled::default() }),
         }
@@ -4149,7 +4175,7 @@ mod tests {
             // The server takes away a row this client does not hold, but may be fetching.
             (|e| {
                 let mut page = batch_of(2, vec![]);
-                page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("gone")), partition_id: None, seq: Some(2) }];
+                page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("gone")), partition_id: None, seq: 2 }];
                 e.apply_server_batch(&page).unwrap();
             }, true),
             (|e| drop(e.apply_server_batch(&batch_of(2, vec![CommittedEvent::new(2, None, put("t2", "b", &[]))])).unwrap()), true),
@@ -4161,11 +4187,48 @@ mod tests {
             copy.load_snapshot(vec![row_of("new", 1, "new")], 1, BTreeMap::new(), BTreeSet::new()).unwrap();
             copy.flush_l0().unwrap();
             step(&mut e);
-            assert_eq!(e.check_read(token).is_ok(), i == 5, "read, step {i}");
+            assert_eq!(e.check_read(token).is_ok(), goes_on, "read, step {i}");
             assert_eq!(e.check_load(token).is_ok(), goes_on, "load, step {i}");
             assert_eq!(e.finish_load(copy).is_ok(), goes_on, "step {i}");
             assert_eq!(title(&e, "new").is_some(), goes_on, "step {i}");
             assert!(goes_on || !e.objects().list_prefix("").unwrap().iter().any(|k| !e.stored_object_keys().contains(k) && k.starts_with("seg")), "step {i}");
+        }
+    }
+
+    #[test]
+    fn an_answer_goes_in_without_the_rows_the_server_took_away_meanwhile() {
+        let row = |id: &str, seq, partition: Option<&str>| {
+            let (key, mut row) = row_of(id, seq, id);
+            row.partition = partition.map(Into::into);
+            (key, row)
+        };
+        for unlogged in [false, true] {
+            let mut e = replica_engine();
+            e.set_unlogged(unlogged);
+            let token = e.read_token();
+            let mut page = batch_of(6, vec![]);
+            let take = |id: &str, partition: Option<&str>, seq| crate::Eviction { key: RowKey::new("Todo", rid(id)), partition_id: partition.map(Into::into), seq };
+            // Not held here: the answer that brings them is still on its way.
+            page.evicted_keys = vec![take("left", None, 5), take("back", None, 5)];
+            e.apply_server_batch(&page).unwrap();
+            e.check_read(token).unwrap();
+            e.hydrate_partial_rows(vec![row("left", 4, None), row("back", 5, None), row("other", 1, None)]).unwrap();
+            assert_eq!(["left", "back", "other"].map(|id| title(&e, id).is_some()), [false, true, true]);
+            page.evicted_keys = vec![take("p", Some("A"), 9)];
+            page.partition_seqs = Some([("A".to_string(), 9)].into());
+            e.apply_server_batch(&page).unwrap();
+            e.hydrate_partial_rows(vec![row("p", 8, Some("A"))]).unwrap();
+            assert_eq!(title(&e, "p"), None);
+            e.hydrate_partial_rows(vec![row("p", 3, Some("B"))]).unwrap();
+            assert!(title(&e, "p").is_some(), "another partition's positions say nothing of it");
+            // Too many to remember: fetch again.
+            page.evicted_keys = (0..=EVICTED_KEPT).map(|i| take(&format!("x{i}"), Some("A"), 10)).collect();
+            page.partition_seqs = Some([("A".to_string(), 10)].into());
+            let mut copy = e.begin_load(MemoryWalStore::new());
+            copy.load_snapshot(vec![], 9, BTreeMap::new(), BTreeSet::new()).unwrap();
+            e.apply_server_batch(&page).unwrap();
+            assert!(e.check_read(token).is_err());
+            e.finish_load(copy).unwrap();
         }
     }
 
@@ -4192,7 +4255,7 @@ mod tests {
         assert_eq!(covers(&e), Some((2, Some(1))));
         // An atomic page moves a row from a segment to memory.
         let mut page = batch_of(3, vec![CommittedEvent::new(3, None, put("a", "a3", &[]))]);
-        page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("z")), partition_id: None, seq: Some(3) }];
+        page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("z")), partition_id: None, seq: 3 }];
         e.apply_server_batch(&page).unwrap();
         advance(&mut e, 3);
         assert_eq!(covers(&e), None);
@@ -4302,7 +4365,7 @@ mod tests {
         let mut row = e.get("Todo", &rid("x")).unwrap().unwrap();
         apply_primitive_op(&mut row, 70, &patch("x", "partial")).unwrap();
         e.hydrate_partial_rows(vec![(key.clone(), row.clone())]).unwrap();
-        let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq: Some(seq) };
+        let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq };
         let mut page = batch_of(1001, vec![]);
         page.partition_seqs = Some(BTreeMap::from([("A".into(), 69), ("B".into(), 1001)]));
         page.evicted_keys = vec![eviction("A", 6), eviction("B", 1001)];
@@ -4886,7 +4949,7 @@ mod tests {
         e.apply_server_batch(&batch_of(1, vec![CommittedEvent::new(1, None, put("t1", "a", &["team:eng"]))])).unwrap();
         e.apply_local("p1", patch("t1", "local")).unwrap();
         let mut page = batch_of(2, vec![]);
-        page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("t1")), partition_id: None, seq: Some(2) }];
+        page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("t1")), partition_id: None, seq: 2 }];
         e.apply_server_batch(&page).unwrap();
         assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
         assert_eq!(e.pending_mutations().len(), 1);

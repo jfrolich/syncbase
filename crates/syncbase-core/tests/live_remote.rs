@@ -885,7 +885,7 @@ fn a_row_the_server_takes_away_leaves_a_page_that_waits() {
     w.seq += 1;
     let evicted = ServerBatch {
         head_seq: w.seq,
-        evicted_keys: vec![syncbase_core::Eviction { key: RowKey::new("Issue", id(4)), partition_id: None, seq: Some(w.seq) }],
+        evicted_keys: vec![syncbase_core::Eviction { key: RowKey::new("Issue", id(4)), partition_id: None, seq: w.seq }],
         ..Default::default()
     };
     w.live.apply_server_batch(&mut w.host, &evicted).unwrap();

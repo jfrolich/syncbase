@@ -407,8 +407,8 @@ impl SyncbaseNativeEngine {
     }
 
     /// Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
-    /// (`None`). `Stale` when rows left the replica since `token`: fetch again, or one could come
-    /// back. Returns `AffectedRow[]`.
+    /// (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
+    /// a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
     pub fn hydrate_slice(&self, slice: Option<ReplicaSlice>, rows_json: String, token: u64) -> FfiResult<String> {
         let rows = serde_json::from_str(&rows_json)?;
         let mut engine = self.lock()?;

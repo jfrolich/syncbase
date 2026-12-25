@@ -239,7 +239,7 @@ pub(crate) fn filter_prefix(
     }
     let mut lost: Vec<_> = evicted.into_iter().collect();
     lost.sort_by_key(|(k, n)| (*n, k.clone()));
-    delta.evicted = lost.into_iter().map(|(key, _)| key).collect();
+    delta.evicted = lost;
     delta
 }
 
@@ -267,8 +267,8 @@ pub struct Delta {
     /// The cursor is older than the history kept: the client must bootstrap.
     pub rebootstrap_required: bool,
     pub has_more: bool,
-    /// Rows that left the caller's groups.
-    pub evicted: Vec<RowKey>,
+    /// Rows that left what the caller follows, each with the `seq` of the event that took it.
+    pub evicted: Vec<(RowKey, u64)>,
 }
 
 type Reply = oneshot::Sender<std::result::Result<CommitOutcome, String>>;

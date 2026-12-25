@@ -133,6 +133,52 @@ test("workspace 10, scope 900 and intervening 901, workspace 11, detached parent
   host.host.dispose();
 });
 
+test.each(["revoke", "reconnect"])("a room whose rows went with a lost group loads them again, for the group its parent moved to (%s)", async (how) => {
+  const { workspace, socket, store, transport, wait, settle, host } = await setup(undefined, undefined, undefined, undefined, undefined, ["g1", "g2"]);
+  const move = (group: string) => workspace.commit([{ op: { op: "patch", model: "Session", id: "a", fields: {}, syncGroups: [group] } }]);
+  // The server stamps a room's rows with the groups of the parent.
+  const load = socket.fetchBootstrap;
+  socket.fetchBootstrap = async (groups) => {
+    const boot = await load(groups);
+    return { ...boot, rows: boot.rows.map((r) => ({ ...r, row: { ...r.row, syncGroups: workspace.row({ model: "Session", id: "a" })!.syncGroups } })) };
+  };
+  move("g1");
+  store.attachScope(key);
+  await wait("live");
+  move("g2");
+  await settle();
+  if (how === "revoke") transport.revoke(["g1"]);
+  else {
+    transport.drop();
+    workspace.access = new Set(["g2"]);
+    transport.restore();
+  }
+  await settle();
+  await wait("live");
+  expect((await store.load(Message, row.id))?.text).toBe("initial");
+  host.host.dispose();
+});
+
+test("a clear also forgets which rooms the user opened", async () => {
+  const root = memoryOpfs();
+  const { store, wait, settle, host } = await setup(root);
+  const files = root as unknown as { keys(): string[]; get(k: string): Uint8Array };
+  const saved = () => files.keys().filter((k) => k.includes("manifest.json")).map((k) => new TextDecoder().decode(files.get(k))).join("");
+  const leave = store.attachScope(key);
+  await wait("live");
+  leave();
+  await wait("detached");
+  await store.flushPersistence();
+  expect(saved()).toContain(key);
+  await store.clearPersistence();
+  await store.connect();
+  await settle();
+  await store.flushPersistence();
+  expect(saved()).toContain("allGroups");
+  expect(saved()).not.toContain(key);
+  host.host.dispose();
+});
+
 test("one collection lease covers load + watcher and a detached cache can be evicted", async () => {
   const { store, socket, host, wait, settle } = await setup(undefined, 0);
   const col = store.where(Message, "sessionId", "a");

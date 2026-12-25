@@ -534,7 +534,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
       ],
     });
     expect(engSock.sent.some(m => m.type === "evict")).toBe(false);
-    expect(engSock.sent.at(-1)?.batch.evictedKeys).toEqual([{ model: "Issue", id: rid("shared-1") }]);
+    expect(engSock.sent.at(-1)?.batch.evictedKeys).toEqual([{ model: "Issue", id: rid("shared-1"), seq: 4 }]);
   });
 
   test("Bug 6: Fan-out prevSeq detects dropped frames without false positives on filtered events", async () => {

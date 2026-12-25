@@ -460,6 +460,7 @@ async fn delta_filters_by_group_evicts_rows_that_leave_and_sends_moved_rows_whol
     let (_, d) = call(&mut conn, "GET", "/sync/delta?lastSeq=0", "ua", "a", json!(null)).await;
     assert_eq!(event_ids(&d), vec!["i1", "pub"]);
     assert_eq!(keys(d.get("evictedKeys")), vec!["i1"]);
+    assert_eq!(num(arr(d.get("evictedKeys"))[0].get("seq")), 4.0);
     // A row moved back in is not evicted any more.
     call(&mut conn, "POST", "/sync/mutate", "admin", "a,b", json!({"mutations": [
         {"clientEventId": "c5", "op": {"op": "patch", "model": "Issue", "id": "i1", "fields": {}, "syncGroups": ["a"]}},
@@ -573,7 +574,7 @@ fn seqs(d: &syncbase_server::workspace::Delta) -> Vec<u64> {
 }
 
 fn evicted(d: &syncbase_server::workspace::Delta) -> Vec<String> {
-    d.evicted.iter().map(|k| name_of(&k.id)).collect()
+    d.evicted.iter().map(|(k, _)| name_of(&k.id)).collect()
 }
 
 // Same seven-event history and page boundaries as manifest-and-packs.test.ts.

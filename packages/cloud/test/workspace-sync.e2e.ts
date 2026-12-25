@@ -111,7 +111,7 @@ test("same-origin sockets see new groups only as admin and reject preview writes
     const move = { ...patch, id: rid("public"), syncGroups: ["red"] };
     a.send(JSON.stringify({ type: "mutate", ...mutations(move) }));
     expect(await evicted).toMatchObject({ type: "delta", batch: { events: [], evictedKeys: [{ model: "Note", id: rid("public") }] } });
-    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: rid("public") }]);
+    expect((await call(`${member}/delta?lastSeq=4`)).evictedKeys).toEqual([{ model: "Note", id: rid("public"), seq: expect.any(Number) }]);
     const restored = next(b);
     a.send(JSON.stringify({ type: "mutate", ...mutations({ ...move, syncGroups: [] }) }));
     expect((await restored).events[0]?.op.id).toBe(rid("public"));

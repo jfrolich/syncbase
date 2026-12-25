@@ -231,6 +231,12 @@ export interface RejectedEvent {
   reason: string;
 }
 
+/** The event at `seq` (of `partitionId`) took the row out of what the client follows. */
+export interface Eviction extends RowKey {
+  partitionId?: string;
+  seq: number;
+}
+
 export interface ServerBatch {
   events: CommittedEvent[];
   rejected: RejectedEvent[];
@@ -251,8 +257,7 @@ export interface ServerBatch {
   rebootstrapRequired?: boolean;
   /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
   hasMore?: boolean;
-  /** A partitioned eviction carries its own source and event clock, independent of the page head. */
-  evictedKeys?: Array<RowKey & { partitionId?: string; seq?: number }>;
+  evictedKeys?: Eviction[];
   /** Already-committed clientEventIds acknowledged on idempotent retry so clients can drain pending queues. */
   ackedClientEventIds?: string[];
   /**

@@ -326,7 +326,7 @@ export class ScriptedServer {
     const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
     for (const ev of page) {
       if (visibleTo(ev.groups, allowed)) giveBack(evicted, ev);
-      else if (visibleTo(ev.before, allowed)) evicted.push(ev.key);
+      else if (visibleTo(ev.before, allowed)) evicted.push({ ...ev.key, seq: ev.seq });
     }
     const hasMore = after.length > page.length;
     const head = hasMore ? page[page.length - 1]!.seq : this.seq;
@@ -654,7 +654,7 @@ export class ScriptedTransport implements SyncTransport {
       if (ev.partitionId) touched.add(ev.partitionId);
       last = Math.max(last, ev.seq);
       if (visible) giveBack(evicted, ev);
-      else if (wasVisible) evicted.push(ev.partitionId ? { ...ev.key, partitionId: ev.partitionId, seq: ev.seq } : ev.key);
+      else if (wasVisible) evicted.push({ ...ev.key, ...(ev.partitionId && { partitionId: ev.partitionId }), seq: ev.seq });
       if (shown) events.push(shown);
     }
     if (events.length === 0 && evicted.length === 0) return null;

@@ -48,7 +48,11 @@ A reload holds both copies until the swap. It did not cost more memory in the me
 
 ## A late answer cannot bring rows back
 
-A client takes a token before it fetches a list and passes it back with the rows. The engine refuses the rows as `Stale` when a purge, an eviction or a clear happened in between, and the client fetches again. This replaces the epoch checks in `host-sync.ts` and gives Swift the check it lacks.
+A client takes a token before it fetches a list and passes it back with the rows. The engine refuses the rows as `Stale` when a purge, a reload or a clear happened in between, and the client fetches again. This replaces the epoch checks in `host-sync.ts` and gives Swift the check it lacks.
+
+One row that leaves is not a reason to fetch again, because on a busy server the list would then never load. The server says for each row at which event it left (`seq` in `evictedKeys`). The engine remembers that, and leaves an older version of the row out of any answer that arrives later. It remembers 10,000 rows. When more leave, it forgets them all and the running fetches start over.
+
+Rooms have their own cursors. A purge can take rows of a room whose events are long past, so it sets the cursor of every room to 0, and each open room loads a new snapshot.
 
 ## The engine holds the only list of unsent edits
 

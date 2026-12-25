@@ -304,31 +304,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
-  test("a no-op store eviction invalidates a pending point read", async () => {
-    const { srv, store, transport, held, close } = setup(0);
-    srv.commit([put("x", "eng", 1)]);
-    await store.connect();
-    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const fetch = transport.fetchPartial.bind(transport);
-    transport.fetchPartial = async req => {
-      const result = await fetch(req);
-      started.resolve();
-      await release.promise;
-      return result;
-    };
-    const load = store.load(Issue, "x");
-    await started.promise;
-    transport.holding = true;
-    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: {}, syncGroups: ["other"] } }]);
-    expect(await store.evictRows([{ model: "Issue", id: "x" }], srv.seq)).toBe(0);
-    release.resolve();
-    await load;
-    expect(transport.calls.partial).toBe(2);
-    expect(held()).toEqual([]);
-    close();
-  });
-
-  test.each([false, true])("an eviction fences an outstanding partial read (during catch-up: %s)", async duringCatchUp => {
+  test.each([false, true])("a list answer goes in without the row the server took away meanwhile (during catch-up: %s)", async duringCatchUp => {
     const { srv, host, transport, held, close } = setup(0);
     const sync = host.host.sync;
     if (duringCatchUp) await sync.connect("tab", params);
@@ -349,7 +325,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     await sync.idle();
     release.resolve();
     await load;
-    expect(transport.calls.partial).toBe(2);
+    expect(transport.calls.partial).toBe(1);
     expect(held()).toEqual([]);
     expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
     close();

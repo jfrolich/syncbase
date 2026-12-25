@@ -1528,7 +1528,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 17199.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 36636.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models() != 48694.toShort()) {
@@ -2513,8 +2513,8 @@ public interface SyncbaseNativeEngineInterface {
     
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
-     * (`None`). `Stale` when rows left the replica since `token`: fetch again, or one could come
-     * back. Returns `AffectedRow[]`.
+     * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
+     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
      */
     fun `hydrateSlice`(`slice`: ReplicaSlice?, `rowsJson`: kotlin.String, `token`: kotlin.ULong): kotlin.String
     
@@ -3103,8 +3103,8 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
-     * (`None`). `Stale` when rows left the replica since `token`: fetch again, or one could come
-     * back. Returns `AffectedRow[]`.
+     * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
+     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
      */
     @Throws(FfiException::class)override fun `hydrateSlice`(`slice`: ReplicaSlice?, `rowsJson`: kotlin.String, `token`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(

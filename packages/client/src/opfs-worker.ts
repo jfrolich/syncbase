@@ -206,7 +206,7 @@ export interface DroppedWrite {
 
 const MAX_NOTICES = 100;
 
-/** Rows did not go in: a clear, a lost group or an eviction came after they were asked for. */
+/** Rows did not go in: a clear, a lost group or a reload came after they were asked for. */
 export class StaleReadError extends Error {
   constructor() {
     super("the replica was cleared, replaced or lost a group while rows were loading");
@@ -692,7 +692,7 @@ export class OpfsWorkerHost {
    * `atSeq`, a row the server wrote again after the eviction was decided stays. A tagged
    * eviction only applies to rows owned by its source partition.
    */
-  async evictRows(keys: NonNullable<ServerBatch["evictedKeys"]>, atSeq?: number): Promise<number> {
+  async evictRows(keys: Array<RowKey & { seq?: number; partitionId?: string }>, atSeq?: number): Promise<number> {
     const ready = this.requireReady();
     return this.serialized(async () => {
       const kept = keys.filter(({ model, id, seq = atSeq, partitionId }) => {

@@ -376,7 +376,7 @@ export class HostSync {
   }
 
   private get authEpoch(): number { return this._authEpoch; }
-  /** Taken before rows are fetched: another one when they arrive says that rows left meanwhile, one of which they could bring back. */
+  /** Taken before rows are fetched: another one when they arrive says that they may not go in. */
   get readToken(): bigint | undefined { return this._host?.engine?.readToken(); }
 
   /** HTTP requests can also run offline. When live, a socket loss must release the queue. */
@@ -1170,6 +1170,9 @@ export class HostSync {
     drop();
     if (token === this.readToken) return;
     this.scopes.parentsChanged(host);
+    // Rows of rooms may have gone too: the engine makes each start from a snapshot again.
+    this.scopes.stop();
+    this.scopes.resume(host);
     this._deps.flushLive();
     for (const k of this._kept.values()) k.facts.clear();
     this._deps.batchApplied?.(null);
@@ -1758,15 +1761,14 @@ export class HostSync {
   private newEvictions({ workspace, partitions: local }: Cursors, b: ServerBatch) {
     if (!b.evictedKeys?.length) return [];
     const vector = b.partitionSeqs ?? (b.partitionId ? { [b.partitionId]: b.headSeq } : undefined);
-    if (!vector) return b.headSeq <= workspace ? [] : b.evictedKeys.map(k => ({ ...k, seq: b.headSeq }));
+    if (!vector) return b.evictedKeys.filter(k => k.seq > workspace);
     const advanced = Object.keys(vector).filter(pid => vector[pid]! > (local[pid] ?? 0));
     if (!advanced.length) return [];
     return b.evictedKeys.flatMap(k => {
       const partitionId = k.partitionId ?? b.partitionId ?? (advanced.length === 1 ? advanced[0] : undefined);
       if (!partitionId || vector[partitionId] === undefined) throw new Error("missing eviction partition");
-      const seq = k.seq ?? vector[partitionId];
-      if (seq > vector[partitionId]) throw new Error("eviction outside covered prefix");
-      return seq > (local[partitionId] ?? 0) ? [{ ...k, partitionId, seq }] : [];
+      if (k.seq > vector[partitionId]) throw new Error("eviction outside covered prefix");
+      return k.seq > (local[partitionId] ?? 0) ? [{ ...k, partitionId }] : [];
     });
   }
 
@@ -1848,7 +1850,7 @@ export class HostSync {
    * (their newest seq), so rows newer than the replica's cursor would make it skip the events in
    * between: the host catches up first. Partition cursors never move with a slice (it covers
    * that slice only). A load that first catches up (the replica missed events) reaches the tabs
-   * as one change. `false`: rows left the replica since `token`, so these stay out.
+   * as one change. `false`: the `token` they were fetched with is too old, so these stay out.
    */
   private async hydrateResults(host: OpfsWorkerHost, results: PartialLoadResult[], token: bigint, signal: AbortSignal): Promise<boolean> {
     const engine = host.engine!;

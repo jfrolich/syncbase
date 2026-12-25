@@ -57,8 +57,8 @@ pub struct RejectedEvent {
     pub reason: String,
 }
 
-/// A row left the reader's audience at this source position. Scalar and
-/// single-source pages can supply the position on the batch instead.
+/// The event at `seq` took a row out of what the reader follows. An older version of the row must
+/// not come back; one as new as `seq` is of a list the reader asked for since.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Eviction {
@@ -66,8 +66,7 @@ pub struct Eviction {
     pub key: RowKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seq: Option<u64>,
+    pub seq: u64,
 }
 
 /// Authoritative batch pushed from the server (or fetched via `/sync/delta`).

@@ -1775,10 +1775,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let remove_ids: Vec<String> = j.rewritten.iter().map(|(id, _)| id.clone()).collect();
         let mut new_footers = Vec::new();
         let mut publish_deleted = None;
-        // Also for a row not held: one being fetched must not come in after its eviction.
-        if j.keys.len() > j.replacement.as_ref().map_or(0, Vec::len) {
-            self.removals += 1;
-        }
         // A group revocation doesn't name its partitions. Invalidate the vector (and the groups
         // the replica holds) in the same publication, even when the revoked slice held no rows.
         let revoke = j.allowed_groups.is_some() && (!self.manifest.partition_seqs.is_empty() || self.manifest.coverage.groups.is_some());
@@ -1793,6 +1789,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             if let Some(allowed) = &j.allowed_groups {
                 for coverage in [&mut next.coverage].into_iter().chain(self.stored.as_mut().map(|s| &mut s.coverage)) {
                     coverage.groups.iter_mut().for_each(|groups| groups.retain(|g| allowed.contains(g)));
+                    // Rows of a room may have gone, which the room's own events would not bring back.
+                    coverage.cursors.scopes.values_mut().for_each(|seq| *seq = 0);
                 }
             }
             if !remove_ids.is_empty() && j.replacement.as_ref().is_some_and(|rows| !rows.is_empty()) {

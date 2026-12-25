@@ -403,10 +403,10 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     await store.put(key, encodeDeltaPack(events, { blockTargetBytes: 1 }));
     const a = await readPackEventsRange(store, key, 0, ["team:a"]);
     expect(a.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
-    expect(a.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+    expect(a.evictedKeys).toEqual([{ model: "Issue", id: "leaves", seq: 4 }]);
     const b = await readPackEventsRange(store, key, 3, ["team:b"]);
     expect(b.events.map((e) => e.seq)).toEqual([4, 5, 6]);
-    expect(b.evictedKeys).toEqual([{ model: "Issue", id: "returns" }]);
+    expect(b.evictedKeys).toEqual([{ model: "Issue", id: "returns", seq: 7 }]);
 
     // Same answer when the events are spread over several packs.
     const split = new MemoryObjectStore();
@@ -423,14 +423,14 @@ describe("RFC 0002 Phase 3: delta packs", () => {
     expect(caught.status).toBe("ok");
     if (caught.status !== "ok") throw new Error("unreachable");
     expect(caught.fold.events.map((e) => e.seq)).toEqual([1, 2, 3, 7]);
-    expect(caught.fold.evictedKeys).toEqual([{ model: "Issue", id: "leaves" }]);
+    expect(caught.fold.evictions()).toEqual([{ model: "Issue", id: "leaves", seq: 4 }]);
 
     // A public reader cannot skip a block that only restricts a formerly public row.
     const restricted = packObjectKey("workspaces/ws", 8, 8);
     await store.put(restricted, encodeDeltaPack([ev(8, "public", ["team:b"], [])]));
     const guest = await readPackEventsRange(store, restricted, 7, []);
     expect(guest.events).toEqual([]);
-    expect(guest.evictedKeys).toEqual([{ model: "Issue", id: "public" }]);
+    expect(guest.evictedKeys).toEqual([{ model: "Issue", id: "public", seq: 8 }]);
   });
 
   test("listPacksAfter starts after the cursor, and overlapping packs deliver each seq once", async () => {
@@ -891,7 +891,7 @@ describe("authorized page prefixes", () => {
     mirror.onWebSocketClose(socket);
     expect(seen.map(f => f.type)).toEqual(["delta", "delta"]);
     const last = seen.at(-1).batch;
-    expect(last.evictedKeys).toEqual([{ model: "Issue", id: rid("two") }]);
+    expect(last.evictedKeys).toEqual([{ model: "Issue", id: rid("two"), seq: last.headSeq }]);
     expect(last.events[0].op.ops.map((o: RowKey) => o.id)).toEqual([rid("one")]);
     const edge = new EdgeSegmentReader(store, codec);
     const fresh = await edge.readBootstrap("ws", groups, seq.readHotRows(groups));
@@ -945,7 +945,7 @@ describe("authorized page prefixes", () => {
     await store.put(key, encodeDeltaPack(moved.events));
     const page = await readPackEventsRange(store, key, 2, groups);
     expect(page.events).toEqual([]);
-    expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("secondary") }]);
+    expect(page.evictedKeys).toEqual([{ model: "Issue", id: rid("secondary"), seq: 3 }]);
   });
 
   test("1,3,2 invalidates hot coverage and HTTP falls back to the authoritative prefix", async () => {

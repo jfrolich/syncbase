@@ -121,7 +121,10 @@ export interface RustWasmEngineInstance {
   discardLoad(): void;
   /** Forget the rows, what they cover and the pending writes (`takeDroppedWrites`). */
   clear(): void;
-  /** Taken before rows are fetched. `checkRead`: none left since, one of which they could bring back. `checkLoad`: no clear, lost group or load since. */
+  /**
+   * Taken before rows are fetched. `checkRead`: they may go in (without the ones the server took
+   * away meanwhile, which the engine leaves out). `checkLoad`: no clear, lost group or load since.
+   */
   readToken(): bigint;
   checkRead(token: bigint): boolean;
   checkLoad(token: bigint): boolean;

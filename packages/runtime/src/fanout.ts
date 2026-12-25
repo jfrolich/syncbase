@@ -3,6 +3,7 @@ import {
   type CommittedEvent,
   type PartitionCursorMap,
   type PendingMutation,
+  type Eviction,
   type RowKey,
   type RowState,
   type RustWasmModule,
@@ -493,7 +494,7 @@ export class WorkspaceFanout implements FanoutTarget {
     for (const ws of this.allSockets()) {
       const att = this.readAttachment(ws);
       const matching: CommittedEvent[] = [];
-      const evictedKeys: RowKey[] = [];
+      const evictedKeys: Eviction[] = [];
       const folds = new Map<string, DeltaFold>();
       for (const ev of batch.events) {
         if (att.scopeAuthorized && this.scope) {
@@ -728,7 +729,7 @@ export class WorkspaceFanout implements FanoutTarget {
 
     const partitionSeqs = options.partitionSeqs && { ...options.partitionSeqs };
     const events: CommittedEvent[] = [];
-    const evictedKeys: RowKey[] = [];
+    const evictedKeys: Eviction[] = [];
     let headSeq = afterSeq;
     let hasMore = false;
     for (const [pid, cursor] of Object.entries(partitionSeqs ?? { "": afterSeq })) {

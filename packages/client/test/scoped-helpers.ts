@@ -19,7 +19,7 @@ const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
 export const key = "session:a";
 export const row = { model: "Message", id: rid("m") };
 
-export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer, workspaceSeq = 10) {
+export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, existingScope?: ScriptedServer, workspaceSeq = 10, groups = ["g"]) {
   const workspace = new ScriptedServer(wasm, schema);
   workspace.seq = workspaceSeq - 1;
   workspace.commit([{ op: { op: "put", model: "Session", id: "a", fields: { title: "ten" }, syncGroups: [] } }]);
@@ -42,7 +42,7 @@ export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, e
   const host = createInProcessHost({ schema, wasm, transport, dbName, scopeDetachMs: 0, maxCachedScopes: limit, schemaVersion,
     migrations: [{ fromVersion: 1, toVersion: 2, up: row => row, upOp: op => op }],
     createScopeTransport: (_, k) => k === key ? scoped : offline.transport(), opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0 } });
-  const tab = () => new SyncedStore({ models, schemaVersion, host: { connect: host.connect, dbName, upstream: true }, syncGroups: ["g"] });
+  const tab = () => new SyncedStore({ models, schemaVersion, host: { connect: host.connect, dbName, upstream: true }, syncGroups: groups });
   const store = tab();
   const settle = async () => { await host.settled(); await store.settled(); };
   await store.connect();

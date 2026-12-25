@@ -262,12 +262,17 @@ function wrongOffline({ workspace, scope }: World, host: OpfsWorkerHost): string
   const all = shown(then.rows(host.syncGroups!));
   const list = host.engine!.holdsSlice(LIST.model, LIST.indexName, LIST.keyValue);
   const eng = shown(then.partial({ ...LIST, syncGroups: host.syncGroups!, schemaVersion: 1 }).rows);
+  const cursor = host.scopeSeqs[SCOPE];
+  // A lost group sets the room's cursor to 0: its rows, of any earlier moment, stay on screen until the next snapshot.
+  const room = (rows: Map<string, string>) => !scope || cursor === undefined ? difference(rows, new Map())
+    : cursor === 0 ? scope.log.map(({ seq }) => difference(rows, shown(fork(scope, (ev) => ev.seq <= seq).rows([]))).filter((d) => d.startsWith("shows"))).sort((a, b) => a.length - b.length)[0]!
+    : difference(rows, shown(fork(scope, (ev) => ev.seq <= cursor).rows([])));
   return [
     ...difference(only(got, isInstant), only(all, isInstant)),
     ...difference(only(got, isNew), only(all, isNew)).filter((d) => d.startsWith("shows")),
     // Rows of a list whose load had not ended are there without it.
     ...difference(only(got, (m) => m === "Issue"), list ? eng : new Map()).filter((d) => list || !eng.has(d.slice(6))),
-    ...difference(only(got, (m) => m === "Message"), scope && host.scopeSeqs[SCOPE] ? shown(fork(scope, (ev) => ev.seq <= host.scopeSeqs[SCOPE]!).rows([])) : new Map()),
+    ...room(only(got, (m) => m === "Message")),
   ];
 }
 

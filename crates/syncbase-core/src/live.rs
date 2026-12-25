@@ -1102,6 +1102,10 @@ impl LiveTable {
         if s.view == LiveView::Optimistic && e.has_pending_on_model(s.model()) {
             return false;
         }
+        // The page is shown as it is, so it is asked for again without the row.
+        if rows.iter().any(|(k, row)| e.taken(k, row)) {
+            return false;
+        }
         let was_waiting = s.holds();
         result.sub_id = sub;
         let view = s.view.clone();

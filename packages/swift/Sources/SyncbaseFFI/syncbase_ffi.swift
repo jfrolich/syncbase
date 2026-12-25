@@ -882,8 +882,8 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
-     * (`None`). `Stale` when rows left the replica since `token`: fetch again, or one could come
-     * back. Returns `AffectedRow[]`.
+     * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
+     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
      */
     func hydrateSlice(slice: ReplicaSlice?, rowsJson: String, token: UInt64) throws  -> String
     
@@ -1368,8 +1368,8 @@ open func hydrateRows(rowsJson: String, headSeq: UInt64?)throws  -> String {
     
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
-     * (`None`). `Stale` when rows left the replica since `token`: fetch again, or one could come
-     * back. Returns `AffectedRow[]`.
+     * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
+     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
      */
 open func hydrateSlice(slice: ReplicaSlice?, rowsJson: String, token: UInt64)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
@@ -2896,7 +2896,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 17199) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 36636) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models() != 48694) {

@@ -46,8 +46,9 @@ export class WasmEngine {
      */
     checkLoad(token: bigint): boolean;
     /**
-     * Whether rows fetched since `token` may go in: `false` when rows left meanwhile, one of
-     * which they could bring back.
+     * Whether rows fetched since `token` may go in: `false` after a clear, a purge or a load, or
+     * when the server took away too many rows to remember. A row that it took away meanwhile stays
+     * out by itself.
      */
     checkRead(token: bigint): boolean;
     /**
