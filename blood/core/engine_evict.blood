@@ -4,13 +4,12 @@ namespace syncbase.core
 priv enum EvictPhase { Scan, Removals, File, Warm, Publish }
 priv struct EvictSegment {
     source: StoredSegment, cursor: StoredCursor = StoredCursor {}, writer: SegmentWriter, hit: bool = false
-    /// The first of `EvictJob.order` that is not below the last row read.
+    /// The first of `EvictJob.keys` that is not below the last row read.
     at: u64 = 0
 }
 priv struct EvictJob {
-    keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>
-    /// The keys, ascending, if there is a segment to read.
-    order: Vec<RowKey> = []
+    /// Ascending, each once.
+    keys: Vec<RowKey>, allowed: Option<Vec<str>>
     replacement: Option<Vec<(RowKey,RowState)>> = .None
     /// The head and the cursors of partitions to save with it.
     cursors: Option<(u64,std.BTreeMap<str,u64>)> = .None
@@ -34,7 +33,7 @@ priv struct EvictJob {
 priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Option<Vec<str>>) -> EvictJob
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     if e.manifest.generation == std.u64.MAX { fail Error.Corrupt }
-    let j = EvictJob { keys: std.BTreeSet.new<RowKey>(), allowed, generation: e.manifest.generation+1,
+    let j = EvictJob { keys: [], allowed, generation: e.manifest.generation+1,
         changes: DocChanges.new(e.manifest.index.next_doc_id,e.manifest.index.stats) }
     for meta in e.manifest.segments {
         let s = StoredSegment.open_kept(meta.id,e.transformer,e.caches.footers,mut j.cache)?
@@ -47,8 +46,8 @@ priv fn start_evict(e: SyncbaseEngine, move keys: Vec<RowKey>, move allowed: Opt
     }
     j.todo.reverse()
     keys.sort()
-    if !j.todo.is_empty() { j.order = keys.clone() }
-    for key in move keys { let _ = j.keys.insert(move key) }
+    keys.dedup()
+    j.keys = move keys
     j
 }
 
@@ -66,8 +65,8 @@ priv fn evict_scan(mut j: EvictJob, mut num: u64, mut budget: StepBudget) -> boo
             let key = cur.cursor.key()?
             let item = cur.cursor.take()
             // The rows of a segment ascend too.
-            while cur.at < j.order.len() && j.order[cur.at] < key { cur.at += 1 }
-            if cur.at < j.order.len() && j.order[cur.at] == key {
+            while cur.at < j.keys.len() && j.keys[cur.at] < key { cur.at += 1 }
+            if cur.at < j.keys.len() && j.keys[cur.at] == key {
                 cur.hit = true
                 let state = item.row.decode()?
                 if j.evicted.remove(key) is .Some(old) {
@@ -142,8 +141,8 @@ priv fn evict_files(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudg
 priv fn unauthorized(groups: Vec<str>, allowed: Vec<str>) -> bool {
     !groups.is_empty() && !groups.any({ g => allowed.contains(g) })
 }
-priv fn op_evicts(op: MutationOp, keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>) -> bool {
-    if keys.contains(op.key) { return true }
+priv fn op_evicts(op: MutationOp, keys: Vec<RowKey>, allowed: Option<Vec<str>>) -> bool {
+    if (try keys.binary_search(op.key)).is_ok() { return true }
     if allowed is .Some(a) && op.groups is .Some(g) && unauthorized(g,a) { return true }
     if op.action is .Batch(ops) { for child in ops { if op_evicts(child,keys,allowed) { return true } } }
     false
@@ -153,10 +152,10 @@ priv fn op_has_command(op: MutationOp) -> bool {
     if op.action is .Batch(ops) { for child in ops { if op_has_command(child) { return true } } }
     false
 }
-priv fn evict_pending(mut ov: OptimisticOverlay, keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>, replacing: bool,
+priv fn evict_pending(mut ov: OptimisticOverlay, keys: Vec<RowKey>, allowed: Option<Vec<str>>, replacing: bool,
     mut touched: Vec<RowKey>, mut dropped: Vec<PendingMutation>) -> bool {
     let rebase = replacing
-    keys.for_each { key => if ov.materialized.contains_key(key) { touched.push(key.clone()); rebase = true } }
+    for key in keys { if ov.materialized.contains_key(key) { touched.push(key.clone()); rebase = true } }
     if !replacing {
         for p in move ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }) {
             rebase = true

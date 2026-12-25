@@ -62,7 +62,7 @@ pub fn SyncbaseEngine.abandon_job(mut e: SyncbaseEngine) needs { ObjectStore } {
     if e.checkpoint.take() is .Some(j) { delete_objects(j.view().written) }
 }
 pub fn SyncbaseEngine.job_publish_keys(e: SyncbaseEngine) -> Option<Vec<RowKey>> {
-    if e.job is .Some(job) && job is .Evict(j) && j.view().phase == .Publish { return .Some(j.view().keys.to_vec_cloned()) }
+    if e.job is .Some(job) && job is .Evict(j) && j.view().phase == .Publish { return .Some(j.view().keys.clone()) }
     .None
 }
 pub fn SyncbaseEngine.warm_job_specs(mut e: SyncbaseEngine, move specs: Vec<(QuerySpec,Option<SyncFilter>)>) {
