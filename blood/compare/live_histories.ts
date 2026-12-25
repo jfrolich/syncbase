@@ -3,7 +3,7 @@
 import { type Engine, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 import { misshapen, routed } from "./programs";
 
-export { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch };
+export { liveHistories, manyRemote, manyWritten, repeatedKey, repeatedResult, unknownInBatch };
 
 type Count = (name: string, n?: number) => void;
 const json = (x: unknown) => JSON.stringify(x);
@@ -136,6 +136,26 @@ function manyRemote(engines: [Engine, Engine], count: Count) {
   });
   if (blood! > 200 + 8 * rust!) throw Error(`answers for many queries took ${Math.round(blood!)} ms, in Rust ${Math.round(rust!)} ms`);
   count("manyRemote");
+}
+
+/** A write of more rows than are probed ends the wait of the kept results on its model alone. */
+function manyWritten(engines: [Engine, Engine], count: Count) {
+  const said = engines.map((e) => {
+    const x = connected(e), out: string[] = [], step = (code: number, w: W) => out.push(String(plain(x.step(code, w.done()), code === 34 ? 1 : Infinity)));
+    ["m", "m", "p"].forEach((model, i) => {
+      subscribe(x, json({ subId: i + 1, mode: i ? "ids" : "rows", spec: { model, limit: 3 }, shown: [rid("a")] }));
+      step(54, new W().u32(1).u32(i + 1));
+    });
+    write(x, 1, { op: "batch", model: "m", id: rid("a"), ops: Array.from({ length: 4097 }, (_, i) => ({ op: "put", model: "m", id: rid(`k${i}`), fields: {} })) });
+    for (const id of [1, 2, 3]) step(59, new W().u32(1).u32(id));
+    if (out.slice(3).join() !== "0,0,1") throw Error(`${e.name}: after a write of many rows the queries wait: ${out.slice(3)}`);
+    step(34, new W().u32(1).u32(0));
+    step(53, new W().u32(1));
+    x.drop();
+    return out.join("\n");
+  });
+  same("a write of many rows", said[0], said[1]);
+  count("manyWritten");
 }
 
 function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
