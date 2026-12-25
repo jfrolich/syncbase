@@ -33,6 +33,11 @@ def with_names(v):
     return name_of(v) if isinstance(v, str) and ID.fullmatch(v) else v
 
 
+def covered(groups, asked=None):
+    """The groups that an answer covers: those of the groups asked for that the caller has."""
+    return list(groups) if asked is None else [g for g in asked if g in groups]
+
+
 def path(route):
     """A route that asks for a row by its name."""
     return re.sub(r'(index=_?id&value=)([^&]+)', lambda m: m[1]+rid(m[2]), route)

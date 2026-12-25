@@ -18,6 +18,7 @@ import time
 from rows import path as route_path, with_names, with_rids
 
 sys.argv, wanted = sys.argv[:3], sys.argv[3:]
+PROBE = str(Path(sys.argv[2]).with_name('syncbase-server-probe'))
 SCHEMA = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', Path('../crates/syncbase-server/tests/sync.rs').read_text(), re.S)[1]
 
 
@@ -110,20 +111,35 @@ class Peer:
     def send(self, **msg):
         self.frame(json.dumps(with_rids(msg)).encode())
 
-    def recv(self):
+    def read(self):
+        """The next frame as it is: its opcode, with the bit for a last frame, and its bytes."""
         head = self.f.read(2)
         if len(head) < 2:
-            return None
+            return None, b''
         op, n = head
         if n >= 126:
             n = int.from_bytes(self.f.read(2 if n == 126 else 8), 'big')
-        raw = self.f.read(n)
-        return dict(type='close') if op == 136 else dict(type='pong') if op == 138 else with_names(json.loads(raw))
+        return op, self.f.read(n)
+
+    def recv(self):
+        op, raw = self.read()
+        if op is None:
+            return None
+        return dict(type='close') if op == 136 else dict(type='pong') if op == 138 else decoded(raw) if op == 130 else with_names(json.loads(raw))
 
     def until(self, kind):
         while (m := self.recv()) and m['type'] != kind:
             pass
         return m
+
+
+def encoded(v):
+    """In SBW1. The text of `v` must fit in an argument of a program."""
+    return subprocess.check_output([PROBE, 'bin', '/tmp', json.dumps(with_rids(v)), '1'])
+
+
+def decoded(raw):
+    return with_names(json.loads(subprocess.check_output([PROBE, 'unwire', '/dev/stdin', '', '1'], input=raw)))
 
 
 def text(s):
@@ -343,8 +359,10 @@ def a_row_that_comes_back_is_not_evicted(exe, d, probe):
             s.call('mutate', dict(mutations=[move('x', 'b', 3), move('x', 'a', 4), move('y', 'b', 5)]))
             batch = p.recv()['batch']
             assert [e['seq'] for e in batch['events']] == [4]
-            keys = [k['id'] for k in batch.get('evictedKeys') or []]
-    return expect(keys == ['y'], keys)
+            live = [(k['id'], k['seq']) for k in batch.get('evictedKeys') or []]
+        # The same to a client that catches up, whichever events its pages end with.
+        later = [[(k['id'], k['seq']) for k in s.call('delta', dict(lastSeq=2, **more), groups='a').get('evictedKeys') or []] for more in ({}, dict(limit=1))]
+    return expect(live == [('y', 5)] and later == [[('y', 5)], []], (live, later))
 
 
 @case
@@ -482,6 +500,29 @@ def a_commit_repeated_after_a_flush_and_a_restart_is_known(exe, d, probe):
             if n % 2:
                 s.kill()
     return 'ok'
+
+
+@case
+def ids_that_could_not_be_saved_go_with_the_next_flush(exe, d, probe):
+    """The log has them until then."""
+    with Server(exe, d) as s:
+        s.put('1')
+        assert s.call('/_admin/flush')['result'] == 'ok'
+        ids, away = d/'ws-default'/'ids', d/'away'
+        ids.rename(away)
+        ids.write_text('')
+        s.put('2')
+        failed = s.call('/_admin/flush')['result']
+        ids.unlink()
+        away.rename(ids)
+        s.put('3')
+        after = s.call('/_admin/flush')['result']
+        left = len(list((d/'ws-default'/'wal').iterdir()))
+        s.kill()
+        s.p.stderr.read()
+    with Server(exe, d) as s:
+        heads = [s.put(key) for key in '123']
+    return expect(failed.startswith('error') and after == 'ok' and left == 0 and heads == [3]*3, (failed, after, left, heads))
 
 
 @case
@@ -640,7 +681,6 @@ def workspaces_do_not_wait_for_each_other(exe, d, probe):
 
 
 if __name__ == '__main__':
-    probe = str(Path(sys.argv[2]).with_name('syncbase-server-probe'))
     failed = 0
     with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
         for name, f in CASES.items():
@@ -649,7 +689,7 @@ if __name__ == '__main__':
             for label, exe in [('rust', sys.argv[2]), ('blood', sys.argv[1])]:
                 t = time.time()
                 try:
-                    out = f(exe, Path(tmp)/f'{label}-{name}', probe)
+                    out = f(exe, Path(tmp)/f'{label}-{name}', PROBE)
                 except Exception as e:
                     failed += 1
                     out = f'FAILED {type(e).__name__}: {str(e)[:300]}'

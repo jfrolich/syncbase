@@ -20,6 +20,7 @@ parser.add_argument('--seed', type=int, default=1)
 opts = parser.parse_args()
 sys.argv = sys.argv[:1]+[opts.blood, opts.rust]
 from faults import Server  # noqa: E402
+from rows import covered  # noqa: E402
 
 SCHEMA = json.dumps({'models': {'Item': {'name': 'Item', 'fields': [
     {'name': 'team', 'fieldType': 'string', 'indexed': True}, {'name': 'n', 'fieldType': 'number', 'indexed': True},
@@ -62,21 +63,23 @@ def history(seed, directory):
         asked = []
         for _ in range(12):
             groups = ','.join(rng.sample('abcd', rng.randint(1, 4)))
+            named = rng.choice([{}, dict(syncGroups=rng.sample('abcde', rng.randint(0, 5)))])
             team, one = f't{rng.randrange(7)}', rid(rng.randrange(4000), kind)
             order = [dict(field=rng.choice(['n', '_id']), direction=rng.choice(['asc', 'desc']))]
-            asked += [(f'/sync/partial?model=Item&index=team&value={team}', {}, groups),
-                      (f'/sync/partial?model=Item&index=id&value={one}', {}, groups),
-                      ('/sync/query', dict(model='Item', filter=dict(type='eq', field='team', value=team), sort=order, limit=rng.choice([1, 20, 900])), groups),
-                      ('/sync/query', dict(model='Item', filter=dict(type='text', field='text', query=f'word{rng.randrange(9)}'), limit=30), groups),
-                      (f'/sync/delta?lastSeq={rng.randrange(head+2)}&limit=50', {}, groups)]
+            asked += [(f'/sync/partial?model=Item&index=team&value={team}', named, groups),
+                      (f'/sync/partial?model=Item&index=id&value={one}', named, groups),
+                      ('/sync/query', dict(model='Item', filter=dict(type='eq', field='team', value=team), sort=order, limit=rng.choice([1, 20, 900]), **named), groups),
+                      ('/sync/query', dict(model='Item', filter=dict(type='text', field='text', query=f'word{rng.randrange(9)}'), limit=30, **named), groups),
+                      (f'/sync/delta?lastSeq={rng.randrange(head+2)}&limit=50', named, groups)]
         asked.append(('/sync/bootstrap?models=Item', {}, 'a,b'))
         with ThreadPoolExecutor(8) as pool:
             answers = [list(pool.map(lambda q: s.raw(q[0], json.dumps(q[1]), groups=q[2]), asked)) for s in servers]
         for q, (status, expected), *others in zip(asked, *answers):
             assert status == 200, (q, expected)
-            expected = json.loads(expected)
+            raw, expected = expected, json.loads(expected)
+            assert expected['syncGroups'] == covered(q[2].split(','), q[1].get('syncGroups')), (q, expected['syncGroups'])
             for s, (status, other) in zip(servers[1:], others):
-                assert status == 200 and json.loads(other) == expected, (seed, step, q, s.directory, expected, other)
+                assert status == 200 and other == raw, (seed, step, q, s.directory, raw, other)
             counts[q[0].split('?')[0]] += 1
             counts['rows'] += len(expected.get('rows', expected.get('hits', [])))
             counts['cursors too old'] += expected.get('rebootstrapRequired', False)
