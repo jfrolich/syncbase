@@ -57,6 +57,9 @@ export class Memo extends Model {
 
 export const GROUPS = ["team:all"];
 
+/** Set by `cluster-epoch.fuzz.ts`: tests the critical path runs in one WAL mode run in both. */
+export const bothWalModes = () => process.env.SYNCBASE_BOTH_WAL_MODES === "1";
+
 export function authenticate(req: Request): AuthenticatedUser | null {
   const header = req.headers.get("authorization");
   const token = header?.startsWith("Bearer ") ? header.slice(7) : new URL(req.url).searchParams.get("token");
@@ -388,7 +391,7 @@ export function defineClusterModeSuite(walMode: ClusterWalMode): void {
     }
 
     // The epoch mode's own part of a graceful stop is in `cluster-s3.test.ts` and in "runGc after a graceful stop".
-    if (walMode === "follower") {
+    if (walMode === "follower" || bothWalModes()) {
     test("graceful rolling restart: a surviving replica takes over a handed-back workspace with no lost mutation", async () => {
       const c = trackCluster(await startCluster(walMode));
       const ws = "rolling";

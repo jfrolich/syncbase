@@ -27,6 +27,7 @@ import {
   S3ObjectStore,
   createClusterSyncbaseServer,
 } from "../src/index.ts";
+import { bothWalModes } from "./cluster-suite.ts";
 import { type MockS3, startMockS3 } from "./mock-s3.ts";
 import { rid } from "../../client/test/rid.ts";
 
@@ -332,7 +333,7 @@ for (const walMode of ["follower", "epoch"] as const) {
     }
 
     // In epoch mode the next test covers this: its second owner crashes with writes only in its WAL.
-    if (walMode === "follower") {
+    if (walMode === "follower" || bothWalModes()) {
     test("hard crash failover: a survivor recovers the dead owner's WAL through S3 with zero lost acknowledged writes", async () => {
       // Nothing is consolidated or uploaded in the background: at the crash the
       // acknowledged writes live only in the hot WAL (follower disks, or wal/e1/ in the bucket).
@@ -354,7 +355,7 @@ for (const walMode of ["follower", "epoch"] as const) {
       }
       await until(() => settled(a) && settled(b) && texts(a).length === 6 && texts(b).length === 6, "six acknowledged writes");
       expect((await c.store.get(`${workspaceStoragePrefix(ws)}/manifest.json`)) === null || (await c.manifest(ws)).flushedSeq === 0).toBe(true);
-      expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([]);
+      if (walMode === "follower") expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([]);
 
       await c.crash(owner);
       await until(() => c.ownerOf(ws) !== undefined, "a survivor to take over", 15_000);
@@ -365,11 +366,13 @@ for (const walMode of ["follower", "epoch"] as const) {
       const root = await c.manifest(ws);
       expect(root.epoch).toBe(2);
       expect(root.flushedSeq).toBe(6);
-      // Sealed with `If-None-Match: *` at slot 1, and the tail from the followers stored once.
-      expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([
-        { key: `${nodeBundleKeyPrefix(owner.nodeId)}0000000001.sbwal`, size: 0 },
-      ]);
-      expect(await c.keys(`nodes/${owner.nodeId}/recovered/`)).toHaveLength(1);
+      if (walMode === "follower") {
+        // Sealed with `If-None-Match: *` at slot 1, and the tail from the followers stored once.
+        expect(await c.keys(nodeBundleKeyPrefix(owner.nodeId))).toEqual([
+          { key: `${nodeBundleKeyPrefix(owner.nodeId)}0000000001.sbwal`, size: 0 },
+        ]);
+        expect(await c.keys(`nodes/${owner.nodeId}/recovered/`)).toHaveLength(1);
+      }
       const conditionalCreates = c.mock.requests.filter((r) => r.method === "PUT" && r.headers["if-none-match"] === "*");
       const conditionalSwaps = c.mock.requests.filter((r) => r.method === "PUT" && r.headers["if-match"]);
       expect(conditionalCreates.length).toBeGreaterThan(0);
