@@ -212,7 +212,8 @@ pub struct DocTable {
     priv first: u64 = 0
     /// Empty if there is no gap.
     priv docs: Vec<u64> = []
-    /// The length of every id, or 0, and then `ends` tells.
+    /// The length of every id, or 0, and then `ends` tells. With it each id in `text` has a byte with its
+    /// length before it, as in a frame, so that a frame is added as a whole.
     priv width: u64 = 0
     priv ends: Vec<u32> = []
     priv text: str = ""
@@ -228,7 +229,7 @@ fn DocTable.doc(t: DocTable, i: u64) -> u64 { if t.docs.is_empty() { t.first + i
 
 @inline(always)
 fn DocTable.id(t: DocTable, i: u64) -> view str {
-    if t.width > 0 { t.text[i * t.width..(i + 1) * t.width] } else { t.text[(if i == 0 { 0 } else { t.ends[i - 1].to_u64() })..t.ends[i].to_u64()] }
+    if t.width > 0 { t.text[i * (t.width + 1) + 1..(i + 1) * (t.width + 1)] } else { t.text[(if i == 0 { 0 } else { t.ends[i - 1].to_u64() })..t.ends[i].to_u64()] }
 }
 
 /// Whether it holds every document from its first to its last.
@@ -251,8 +252,6 @@ struct TableWriter {
     priv damaged: bool = false
     priv t: DocTable = DocTable {}
     priv text: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// Where the last id starts in `text`.
-    priv last: u64 = 0
     /// How many documents to make room for, and bytes at most.
     priv room: u64
     priv most: u64
@@ -261,37 +260,98 @@ struct TableWriter {
 /// For about `room` documents. Mostly their ids are as long as the first one, and then nothing grows.
 fn TableWriter.new(room: u64, most: u64 = std.u64.MAX) -> TableWriter { TableWriter { room, most } }
 
+/// Add documents above all others, which ascend.
+priv fn TableWriter.push_docs(mut w: TableWriter, docs: Vec<u64>) {
+    let (n, m) = (w.t.count, docs.len())
+    if n == 0 { w.t.first = docs[0] } else if docs[0] <= w.t.doc(n - 1) {
+        w.damaged = true
+        return
+    }
+    w.t.count = n + m
+    if w.t.docs.is_empty() {
+        if docs[m - 1] - w.t.first == n + m - 1 { return }
+        w.t.docs = Vec.with_capacity(std.num.max(w.room, n + m))
+        for i in 0..n { w.t.docs.push(w.t.first + i) }
+    }
+    w.t.docs.append_copy(docs)
+}
+
+/// Whether all of `ids`, as they follow the documents of a frame, are as long as those so far.
+priv fn TableWriter.are_even(w: TableWriter, ids: [u8], n: u64) -> bool {
+    if ids.is_empty() || (w.t.count > 0 && w.t.width != ids[0].to_u64()) { return false }
+    let step = ids[0].to_u64() + 1
+    if step == 1 || step > 128 || ids.len() != n * step { return false }
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] != ids[0] { return false }
+        i += step
+    }
+    true
+}
+
+/// Add the documents `docs`, which ascend above all others, with `ids` as in a frame.
+fn TableWriter.push_frame(mut w: TableWriter, docs: Vec<u64>, ids: [u8]) {
+    let (n, m) = (w.t.count, docs.len())
+    if !w.are_even(ids, m) {
+        let r = Input { data: ids }
+        for d in docs {
+            let .Ok(id) = try r.varint_blob() else { w.damaged = true; return }
+            w.push(d, id)
+        }
+        if r.pos != ids.len() { w.damaged = true }
+        return
+    }
+    let width = ids[0].to_u64()
+    if n == 0 {
+        w.t.width = width
+        w.text = std.bytes.Bytes.with_capacity(std.num.min(w.room.saturating_mul(width + 1), w.most))
+    }
+    w.push_docs(docs)
+    if n == 0 || text_order(w.text.view_range(w.text.len() - width, w.text.len()), ids[1..1 + width]) != .Less { w.t.runs.push(n) }
+    let last = ids[1..1 + width]
+    for i in 1..m {
+        let at = i * (width + 1) + 1
+        let id = ids[at..at + width]
+        if text_order(last, id) != .Less { w.t.runs.push(n + i) }
+        last = id
+    }
+    w.text.push_bytes(ids)
+}
+
+/// Whether an id starts within a character. The text of all ids may be one even so.
+priv fn starts_within(id: [u8]) -> bool { id.len() > 0 && id[0] & 192 == 128 }
+
 /// Add a document above all others.
 fn TableWriter.push(mut w: TableWriter, doc: u64, id: [u8]) {
     let n = w.t.count
-    // An id that starts within a character makes the text of all one that is, but not itself.
-    if id.len() > 0 && id[0] & 192 == 128 { w.damaged = true }
     if n == 0 {
-        w.t.first = doc
-        w.t.width = id.len()
-        w.text = std.bytes.Bytes.with_capacity(std.num.min(w.room.saturating_mul(id.len()), w.most))
-    } else {
-        let before = w.t.doc(n - 1)
-        if doc <= before {
-            w.damaged = true
-            return
-        }
-        if w.t.docs.is_empty() && doc != before + 1 {
-            w.t.docs = Vec.with_capacity(std.num.max(w.room, n + 1))
-            for i in 0..n { w.t.docs.push(w.t.first + i) }
-        }
-    }
-    if w.t.width != id.len() && w.t.ends.is_empty() {
+        if id.len() < 128 { w.t.width = id.len() }
+        w.text = std.bytes.Bytes.with_capacity(std.num.min(w.room.saturating_mul(id.len() + 1), w.most))
+    } else if w.t.width != id.len() && w.t.width > 0 {
+        // From here on without the bytes that tell the length.
+        let step = w.t.width + 1
+        let text = std.bytes.Bytes.with_capacity(w.text.cap())
         w.t.ends = Vec.with_capacity(std.num.max(w.room, n + 1))
-        for i in 0..n { w.t.ends.push(((i + 1) * w.t.width).to_u32()) }
+        for i in 0..n {
+            let old = w.text.view_range(i * step + 1, (i + 1) * step)
+            if starts_within(old) { w.damaged = true }
+            text.push_bytes(old)
+            w.t.ends.push(text.len().to_u32())
+        }
+        w.text = move text
         w.t.width = 0
     }
-    if n == 0 || text_order(w.text.view_range(w.last, w.text.len()), id) != .Less { w.t.runs.push(n) }
-    w.last = w.text.len()
+    let last = if w.t.width > 0 { w.t.width } else if n < 2 { w.text.len() } else { (w.t.ends[n - 1] - w.t.ends[n - 2]).to_u64() }
+    if n == 0 || text_order(w.text.view_range(w.text.len() - last, w.text.len()), id) != .Less { w.t.runs.push(n) }
+    if w.t.width > 0 { w.text.push_byte(id.len().to_u8()) } else if starts_within(id) { w.damaged = true }
     w.text.push_bytes(id)
-    if !w.t.docs.is_empty() { w.t.docs.push(doc) }
     if w.t.width == 0 { w.t.ends.push(w.text.len().to_u32()) }
-    w.t.count = n + 1
+    w.push_docs([doc])
+}
+
+/// Add all of a table above all others.
+fn TableWriter.push_table(mut w: TableWriter, t: DocTable) {
+    if t.width == 0 || t.count == 0 || (w.t.count > 0 && w.t.width != t.width) { for i in 0..t.count { w.push(t.doc(i), t.id(i)) } } else { w.push_frame([t.doc(i) for i in 0..t.count], t.text) }
 }
 
 fn TableWriter.finish(move w: TableWriter) -> DocTable fails { Error } {
@@ -332,7 +392,7 @@ fn IdGroup.count_to(g: IdGroup, doc: u64) -> u64 { g.order.view_of().partition_p
 priv fn IdGroup.goes_on(g: IdGroup, at: u64) -> bool { at + 1 < g.order.len() && g.parts[g.order[at]].end == g.parts[g.order[at + 1]].first }
 
 /// Make one part of those that follow each other. In time a group has one table, which is found at once.
-priv fn IdGroup.join(mut g: IdGroup) fails { Error } {
+priv fn IdGroup.join(mut g: IdGroup) {
     let out: Vec<IdPart> = []
     let at: u64 = 0
     while at < g.order.len() {
@@ -343,12 +403,11 @@ priv fn IdGroup.join(mut g: IdGroup) fails { Error } {
         }
         at += 1
         let w = TableWriter.new(room)
-        for i in from..at {
-            let t = g.parts[g.order[i]].ids
-            for j in 0..t.len() { w.push(t.doc(j), t.id(j)) }
-        }
+        for i in from..at { w.push_table(g.parts[g.order[i]].ids) }
+        // Of a damaged file they stay apart.
+        let .Ok(ids) = try w.finish() else { return }
         let (first, last) = (g.order[from], g.order[at - 1])
-        out.push(IdPart { first: g.parts[first].first, end: g.parts[last].end, lo: g.parts[first].lo, hi: g.parts[last].hi, ids: w.finish()? })
+        out.push(IdPart { first: g.parts[first].first, end: g.parts[last].end, lo: g.parts[first].lo, hi: g.parts[last].hi, ids })
     }
     g.order = [i for i in 0..out.len()]
     g.parts = out
@@ -362,10 +421,7 @@ fn PinCache.add_part(mut c: PinCache<IdGroup>, slot: u64, move p: IdPart, most: 
         g.parts.push(move p)
         // Each time at least a third of the parts go, so that an id is not copied often.
         let n = g.parts.len()
-        if n > 1 && c.table[0].slots[slot].pins == 1 && 3 * [i for i in 0..n if g.goes_on(i)].len() >= n {
-            // Those of a damaged file stay apart.
-            g.join() catch { _ => {} }
-        }
+        if n > 1 && c.table[0].slots[slot].pins == 1 && 3 * [i for i in 0..n if g.goes_on(i)].len() >= n { g.join() }
     }
     let weight = g.weight()
     c.table[0].slots[slot].value = .Some(move g)

@@ -31,10 +31,20 @@ test "the first bytes of ids never order them otherwise than the ids do" {
     } }
 }
 
-/// The ids of a table that was made of `rows`, or `None` if it was refused.
-priv fn table_of(rows: Vec<(u64, str)>) -> Option<DocTable> {
+/// A table made of `rows`, in frames of `size` if that is not 0, or `None` if it was refused.
+priv fn table_of(rows: Vec<(u64, str)>, size: u64 = 0) -> Option<DocTable> {
     let w = TableWriter.new(rows.len())
-    for r in rows { w.push(r.0, r.1) }
+    let (docs, ids): (Vec<u64>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
+    for i in 0..rows.len() {
+        if size == 0 { w.push(rows[i].0, rows[i].1); continue }
+        docs.push(rows[i].0)
+        write_varint(mut ids, rows[i].1.len())
+        ids.push_str(rows[i].1)
+        if docs.len() < size && i + 1 < rows.len() { continue }
+        w.push_frame(docs, ids)
+        docs.clear()
+        ids.clear()
+    }
     let t: Option<DocTable> = try w.finish()
     t
 }
@@ -43,24 +53,38 @@ test "a table of row ids finds each one, whether documents or lengths are even o
     let tables: Vec<Vec<(u64, str)>> = [
         [(5, "aa"), (6, "ab"), (7, "aa")], [(5, "aa"), (7, "ab"), (8, "b")], [(1, ""), (2, "a"), (3, "é")], [(0, ""), (9, "")], [(std.u64.MAX, "x")], []
     ]
-    for rows in tables {
-        let .Some(t) = table_of(rows) else { assert false; return }
+    let long = std.text.repeat("x", 200)
+    tables.push([(1, "aa"), (2, "ab"), (3, "ac"), (4, long.clone()), (5, "b")])
+    tables.push([(1, long), (3, "ab"), (4, "ac")])
+    for rows in tables { for size in 0u64..5 {
+        let .Some(t) = table_of(rows, size) else { assert false; return }
         assert t.len() == rows.len()
         let runs: u64 = 0
         for i in 0..rows.len() {
             assert t.find(rows[i].0) == .Some(i) && t.doc(i) == rows[i].0 && t.id(i) == rows[i].1
             if i == 0 || rows[i - 1].1 >= rows[i].1 { runs += 1 }
         }
-        assert t.runs.len() == runs && t.find(4).is_none() && t.find(100).is_none()
-    }
+        assert t.runs.len() == runs && t.find(100).is_none()
+        let w = TableWriter.new(0)
+        w.push(0, "zz")
+        if rows.len() == 0 || rows[0].0 == 0 { continue }
+        w.push_table(t)
+        let joined: Option<DocTable> = try w.finish()
+        let .Some(both) = joined else { assert false; return }
+        assert both.len() == rows.len() + 1 && both.id(0) == "zz"
+        for i in 0..rows.len() { assert both.id(i + 1) == rows[i].1 && both.doc(i + 1) == rows[i].0 }
+    } }
     assert table_of([(2, "a"), (2, "b")]).is_none() && table_of([(2, "a"), (1, "b")]).is_none()
     // The bytes of both ids are a character, but neither id is.
-    let w = TableWriter.new(2)
-    let e: [u8] = "é"
-    w.push(1, e[..1])
-    w.push(2, e[1..])
-    let refused: Option<DocTable> = try w.finish()
-    assert refused.is_none()
+    for more in [false, true] {
+        let w = TableWriter.new(2)
+        let e: [u8] = "é"
+        w.push(1, e[..1])
+        w.push(2, e[1..])
+        if more { w.push(3, "abc") }
+        let refused: Option<DocTable> = try w.finish()
+        assert refused.is_none()
+    }
 }
 
 /// Keep the ids of blocks `first..end` in `c`, with ten documents for each.

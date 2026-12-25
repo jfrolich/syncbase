@@ -144,7 +144,7 @@ priv fn IndexExecution.missing_runs(e: IndexExecution, key: PostingKey, missing:
 priv fn IndexExecution.read_run(mut e: IndexExecution, r: BlockRun, key: PostingKey, missing: DocSet64, s: Supply, mut c: ReadCaches) needs { BlockHost } fails { Error, StoreError } {
     let g = e.groups[r.group]
     let all = e.io.cache.blocks
-    let out = TableWriter.new(0)
+    let (out, docs, gaps): (TableWriter, Vec<u64>, Vec<u64>) = (TableWriter.new(0), [], [])
     for n in r.first..r.end {
         let .Some(slot) = e.io.index_block(g.file, n, s, mut c)? else { fail Error.Corrupt }
         let .Some(b) = c.index_block(s.lent, slot) else { fail Error.Corrupt }
@@ -153,8 +153,10 @@ priv fn IndexExecution.read_run(mut e: IndexExecution, r: BlockRun, key: Posting
             let l = b.list(i)
             for j in l.first..l.end {
                 let h = b.frames[j].header
-                if !all && !missing.intersects_range(h.first_doc, h.last_doc) { continue }
-                doc_table_rows(h, b.body(j), { d => all || missing.contains(d) }, { d, id => out.push(d, id) })?
+                if all {
+                    let ids = doc_table_ids(h, b.body(j), mut docs, mut gaps)?
+                    out.push_frame(docs, ids)
+                } else if missing.intersects_range(h.first_doc, h.last_doc) { doc_table_rows(h, b.body(j), { d => missing.contains(d) }, { d, id => out.push(d, id) })? }
             }
         }
         e.io.drop_index_block(g.file, n, mut c)

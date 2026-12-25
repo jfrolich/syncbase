@@ -54,7 +54,7 @@ priv fn Input.varint_count(mut r: Input, min_size: u64) -> u64 fails { Error } {
     n
 }
 
-priv fn Input.varint_blob(mut r: Input) -> [u8] fails { Error } {
+fn Input.varint_blob(mut r: Input) -> [u8] fails { Error } {
     let n = r.varint()?
     r.take(n)?
 }
