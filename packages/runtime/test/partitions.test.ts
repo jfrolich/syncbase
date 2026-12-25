@@ -64,9 +64,8 @@ async function workspace(resolver: PartitionResolver) {
   const received: PendingMutation[] = [];
   const { transport, emit } = emittingTransport();
   let online = true;
-  Object.assign(transport, { repairsOnConnect: true });
   transport.connect = async params => {
-    await params.repair!(await server.getHeadSeq(groups));
+    await params.repair!(params.syncGroups, await server.getHeadSeq(groups));
     await params.drained!();
   };
   transport.fetchBootstrap = async allowed => {

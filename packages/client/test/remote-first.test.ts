@@ -447,11 +447,11 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: { teamId: "eng" } } }]);
     const fetch = transport.fetchPartial.bind(transport);
     transport.fetchPartial = async () => { throw Error("offline"); };
-    await expect(repair({ headSeq: srv.seq })).rejects.toThrow("offline");
+    await expect(repair(params.syncGroups, { headSeq: srv.seq })).rejects.toThrow("offline");
     const replica = host.host.opfsHost!;
     expect(replica.workspaceCursor).toBe(before);
     transport.fetchPartial = fetch;
-    await repair({ headSeq: srv.seq });
+    await repair(params.syncGroups, { headSeq: srv.seq });
     expect(replica.workspaceCursor).toBe(srv.seq);
     expect(replica.engine!.get("Issue", "x")).toBeDefined();
     close();

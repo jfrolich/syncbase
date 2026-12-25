@@ -95,7 +95,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
       return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
     };
     upstream.connect = async params => {
-      await params.repair!({ headSeq: 3 });
+      await params.repair!(params.syncGroups, { headSeq: 3 });
       expect(host.host.opfsHost!.workspaceCursor).toBe(3);
     };
     await host.host.sync.connect("tab", { clientId: "c", userId: "u", syncGroups: [], schemaVersion: 1 });
@@ -128,7 +128,6 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
   test("group shrink retains authorized cursors and replaces the replica when a partition leaves", async () => {
     const { host, transport } = setup();
     const upstream: SyncTransport = transport;
-    Object.assign(upstream, { repairsOnConnect: true });
     let boots = 0;
     const vector = (groups: string[]): Record<string, number> => groups.includes("b") ? { A: 8, B: 4 } : { A: 8 };
     upstream.fetchBootstrap = async groups => {
@@ -136,7 +135,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
       return { headSeq: 8, partitionSeqs: vector(groups), rows: [] };
     };
     upstream.connect = async params => {
-      await params.repair!({ headSeq: 8, partitionSeqs: vector(params.syncGroups) });
+      await params.repair!(params.syncGroups, { headSeq: 8, partitionSeqs: vector(params.syncGroups) });
       await params.drained!();
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: ["a", "b", "c"], schemaVersion: 1 });
@@ -152,7 +151,6 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
   test("a group shrink supersedes an outstanding first hello and discards its buffered partition", async () => {
     const { host, transport } = setup();
     const upstream: SyncTransport = transport;
-    Object.assign(upstream, { repairsOnConnect: true });
     const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const opened: string[][] = [];
     const vector = (groups: string[]): Record<string, number> => groups.includes("b") ? { A: 8, B: 4 } : { A: 8 };
@@ -163,7 +161,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
         started.resolve();
         await release.promise;
       }
-      await params.repair!({ headSeq: 8, partitionSeqs: vector(params.syncGroups) });
+      await params.repair!(params.syncGroups, { headSeq: 8, partitionSeqs: vector(params.syncGroups) });
       if (params.syncGroups.includes("b")) host.host.sync.onServerBatch({ partitionId: "B", headSeq: 5, rejected: [], events: [
         { seq: 5, clientEventId: null, op: { op: "put", model: "Issue", id: "revoked", fields: { title: "hidden" }, syncGroups: ["b"] } },
       ] });
@@ -183,11 +181,10 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
   test("failed live gap repair retries without another visible broadcast", async () => {
     const { host, transport, srv } = setup({ retryBaseDelayMs: 1 });
     const upstream: SyncTransport = transport;
-    Object.assign(upstream, { repairsOnConnect: true });
     const repaired = Promise.withResolvers<void>();
     const cursors: number[] = [];
     upstream.connect = async params => {
-      await params.repair!({ headSeq: srv.seq });
+      await params.repair!(params.syncGroups, { headSeq: srv.seq });
       await params.drained!();
       host.host.sync.onConnectionState("connected");
       if (srv.seq === 3) repaired.resolve();
@@ -213,11 +210,11 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const upstream: SyncTransport = transport;
     upstream.connect = async params => {
       const signal = new AbortController().signal;
-      await params.repair!({ headSeq: 1 }, signal);
+      await params.repair!(params.syncGroups, { headSeq: 1 }, signal);
       transport.fetchDelta = async () => { throw new Error("repair failed"); };
       host.host.sync.onServerBatch({ events: [], rejected: [], prevSeq: 2, headSeq: 3 });
       await expect(params.drained!(signal)).rejects.toThrow("repair failed");
-      await params.repair!({ headSeq: 1 }, new AbortController().signal);
+      await params.repair!(params.syncGroups, { headSeq: 1 }, new AbortController().signal);
       await params.drained!();
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
@@ -238,9 +235,9 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
         signal!.throwIfAborted();
         throw new Error("missing cancellation");
       };
-      await expect(params.repair!({ headSeq: 1 }, controller.signal)).rejects.toThrow("timeout");
+      await expect(params.repair!(params.syncGroups, { headSeq: 1 }, controller.signal)).rejects.toThrow("timeout");
       upstream.fetchBootstrap = bootstrap;
-      await params.repair!({ headSeq: 1 }, new AbortController().signal);
+      await params.repair!(params.syncGroups, { headSeq: 1 }, new AbortController().signal);
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
     host.host.dispose();
@@ -273,7 +270,8 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     await sync.idle();
     expect(pending()).toEqual([]);
     transport.fetchBootstrap = async () => ({ headSeq: 1, rows: [] });
-    sync.onReconnect();
+    transport.drop();
+    transport.restore();
     await sync.idle();
     await host.settled();
     expect(pending()).toEqual(["w1"]);

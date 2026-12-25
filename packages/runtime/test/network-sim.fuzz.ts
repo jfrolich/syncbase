@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type MutationOp,
   type PartitionCursorMap,
+  type ConnectionState,
   type PendingMutation,
   PnCounterCrdtCodec,
   PnCounterDoc,
@@ -170,7 +171,9 @@ interface SimClientNode {
   ws: HibernatableWebSocket;
   batchListeners: Set<(b: ServerBatch) => void>;
   revokeListeners: Set<(groups: string[]) => void>;
-  reconnectListeners: Set<() => void>;
+  /** Opens a connection from a cursor: the client repairs and sends its waiting writes again. */
+  open(lastSentSeq: number): Promise<void>;
+  drop(): void;
   /** Monotonicity tracker (reset only on explicit rebootstrap). */
   maxObservedHeadSeq: number;
   rebootstrapped: boolean;
@@ -265,7 +268,27 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     const cfg = clientConfigs[i]!;
     const batchListeners = new Set<(b: ServerBatch) => void>();
     const revokeListeners = new Set<(groups: string[]) => void>();
-    const reconnectListeners = new Set<() => void>();
+    const stateListeners = new Set<(state: ConnectionState) => void>();
+    const state = (s: ConnectionState) => stateListeners.forEach((l) => l(s));
+    let params: Parameters<SyncTransport["connect"]>[0];
+    const drop = () => {
+      nodes[i]!.online = false;
+      fanout.onWebSocketClose(ws);
+      state("disconnected");
+    };
+    const open = async (lastSentSeq: number) => {
+      nodes[i]!.online = true;
+      fanout.acceptClient(ws, {
+        clientId: params.clientId,
+        userId: params.userId,
+        syncGroups: [...nodes[i]!.syncGroups],
+        subscriptions: [...params.subscriptions],
+        lastSentSeq,
+      });
+      await params.repair!([...nodes[i]!.syncGroups]);
+      await params.drained!();
+      if (nodes[i]!.online) state("connected");
+    };
 
     let attachment: unknown = null;
     const ws: HibernatableWebSocket = {
@@ -291,20 +314,11 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     };
 
     const transport: SyncTransport = {
-      connect: async (params) => {
-        nodes[i]!.online = true;
-        fanout.acceptClient(ws, {
-          clientId: params.clientId,
-          userId: params.userId,
-          syncGroups: [...nodes[i]!.syncGroups],
-          subscriptions: [...params.subscriptions],
-          lastSentSeq: params.lastSeq,
-        });
+      connect: (p) => {
+        params = p;
+        return open(p.lastSeq);
       },
-      disconnect: () => {
-        nodes[i]!.online = false;
-        fanout.onWebSocketClose(ws);
-      },
+      disconnect: drop,
       sendMutations: async (mutations) => {
         const node = nodes[i]!;
         if (!node.online) return; // stays in pending until reconnect!
@@ -345,9 +359,9 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
         revokeListeners.add(l);
         return () => revokeListeners.delete(l);
       },
-      onReconnect: (l) => {
-        reconnectListeners.add(l);
-        return () => reconnectListeners.delete(l);
+      onConnectionState: (l) => {
+        stateListeners.add(l);
+        return () => stateListeners.delete(l);
       },
     };
 
@@ -372,7 +386,8 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       ws,
       batchListeners,
       revokeListeners,
-      reconnectListeners,
+      open,
+      drop,
       maxObservedHeadSeq: 0,
       rebootstrapped: false,
     });
@@ -529,20 +544,8 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
     } else if (action === 6) {
       // Disconnect or reconnect a random client
       const node = rng.pick(nodes);
-      if (node.online) {
-        node.online = false;
-        fanout.onWebSocketClose(node.ws);
-      } else {
-        node.online = true;
-        fanout.acceptClient(node.ws, {
-          clientId: node.clientId,
-          userId: node.userId,
-          syncGroups: [...node.syncGroups],
-          subscriptions: [],
-          lastSentSeq: node.tab.headSeq,
-        });
-        for (const l of node.reconnectListeners) l();
-      }
+      if (node.online) node.drop();
+      else void node.open(node.tab.headSeq);
     } else if (action === 7) {
       // Sequencer DO restart from SQLite + R2: drain the outgoing instance
       // before the replacement reads SQLite so no background commit races the swap.
@@ -558,17 +561,19 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       fanout = makeFanout();
       for (const n of nodes) {
         if (!n.online) continue;
+        if (isCrash) {
+          n.drop();
+          void n.open(n.tab.headSeq);
+          continue;
+        }
         const prevAtt = n.ws.deserializeAttachment() as { lastSentSeq?: number } | null;
         fanout.acceptClient(n.ws, {
           clientId: n.clientId,
           userId: n.userId,
           syncGroups: [...n.syncGroups],
           subscriptions: [],
-          lastSentSeq: isCrash ? n.tab.headSeq : (prevAtt?.lastSentSeq ?? n.tab.headSeq),
+          lastSentSeq: prevAtt?.lastSentSeq ?? n.tab.headSeq,
         });
-        if (isCrash) {
-          for (const l of n.reconnectListeners) l();
-        }
       }
     } else if (action === 9) {
       // Explicit L0 flush to R2 (trims hot WAL -> disconnected clients may need rebootstrap!)
@@ -590,16 +595,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
 
   // --- Quiescence phase: reconnect everyone, drain frames, flush pending, catch up! ---
   for (const n of nodes) {
-    if (!n.online) {
-      n.online = true;
-      fanout.acceptClient(n.ws, {
-        clientId: n.clientId,
-        userId: n.userId,
-        syncGroups: [...n.syncGroups],
-        subscriptions: [],
-        lastSentSeq: n.tab.headSeq,
-      });
-    }
+    if (!n.online) await n.open(n.tab.headSeq);
   }
   await deliverDueFrames(true);
 
@@ -607,7 +603,8 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
   for (let round = 0; round < 3; round++) {
     for (const n of nodes) {
       // Trigger reconnect catchup; the host sends its pending writes again on the new connection.
-      for (const l of n.reconnectListeners) l();
+      n.drop();
+      await n.open(n.tab.headSeq);
       await n.tab.settled();
     }
     await sequencer.waitForBackgroundWork();
@@ -722,7 +719,6 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
   // misses some batches and gets others twice. IDs `clash-*` are used in every partition.
   const mine = ["team:design", "team:eng"];
   const link = emittingTransport();
-  Object.assign(link.transport, { repairsOnConnect: true });
   let open = false;
   let onState = (_state: "connected" | "disconnected") => {};
   link.transport.onConnectionState = (listener) => {
@@ -731,7 +727,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
   };
   link.transport.connect = async (params) => {
     open = true;
-    await params.repair!(await sharded.getHeadSeq(mine));
+    await params.repair!(params.syncGroups, await sharded.getHeadSeq(mine));
     await params.drained!();
     onState("connected");
   };

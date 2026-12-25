@@ -777,9 +777,9 @@ describe("authorized page prefixes", () => {
     const page = await seq.commitBatch(entry("page", [patch(rid("z"), {}, ["team:b"]),
       { op: "batch", model: "Issue", id: rid("x"), ops: [patch(rid("x"), { teamId: "eng" }), patch(rid("y"), { title: "new" })] }]));
     expect(page.headSeq).toBe(5);
-    await expect(repair({ headSeq: 5 })).rejects.toThrow("point read failed");
+    await expect(repair(groups, { headSeq: 5 })).rejects.toThrow("point read failed");
     for (fail of ["behind", "stale"]) {
-      await expect(repair({ headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
+      await expect(repair(groups, { headSeq: 5 })).rejects.toThrow("missing or stale entering-row response");
       expect(first.host.opfsHost!.workspaceCursor).toBe(3);
     }
     await first.host.opfsHost!.flushL0();
@@ -794,7 +794,7 @@ describe("authorized page prefixes", () => {
     });
     fail = "";
     await reopened.host.sync.connect("tab", params);
-    await repair({ headSeq: 5 });
+    await repair(groups, { headSeq: 5 });
     const replica = reopened.host.opfsHost!;
     expect(replica.workspaceCursor).toBe(5);
     expect(decodeRow(replica.engine!.get("Issue", rid("x"))!).fields.title?.value).toBe("base");
@@ -823,11 +823,11 @@ describe("authorized page prefixes", () => {
       await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ["team:a"] });
       await host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "eng" }]);
       await seq.commitBatch(entry("move", [patch(rid("x"), { teamId: "eng" }), leave]));
-      await repair({ headSeq: 3 });
+      await repair(["team:a"], { headSeq: 3 });
       expect(host.opfsHost!.workspaceCursor).toBe(3);
       expect(host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
       await seq.commitBatch(entry("back", [put(rid("x"), { title: "back", teamId: "eng" }, ["team:a"])]));
-      await repair({ headSeq: 4 });
+      await repair(["team:a"], { headSeq: 4 });
       expect(decodeRow(host.opfsHost!.engine!.get("Issue", rid("x"))!).fields.title?.value).toBe("back");
       host.dispose();
     }
@@ -862,7 +862,7 @@ describe("authorized page prefixes", () => {
     await router.commitBatch(entry("enter", [at("team:a", patch(rid("x"), { teamId: "eng" }, ["team:a"]))]));
     const target = await router.getHeadSeq(ALL_GROUPS);
     await router.commitBatch(entry("leave", [at("team:a", del(rid("x")))]));
-    await repair(target);
+    await repair(ALL_GROUPS, target);
     expect(covered).toEqual([{ "team:a": 1, "team:b": 9 }, { "team:a": 3, "team:b": 9 }]);
     expect(host.opfsHost!.partitionSeqs).toEqual({ "team:a": 2, "team:b": 9 });
     expect(host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();

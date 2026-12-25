@@ -221,14 +221,16 @@ async function fetchWhileReceiving(url: string, init: RequestInit, idleMs: numbe
  * (Cloudflare Fan-out DO + R2/Edge Worker, or in-memory test hub).
  */
 export interface SyncTransport {
-  readonly repairsOnConnect?: boolean;
   readonly files?: SyncbaseFiles;
   connect(params: {
     /**
-     * Runs before live traffic and writes. The signal lasts until this socket closes or is replaced.
-     * `syncGroups`: those of the groups asked for that the user has, as the server says.
+     * Brings the replica up to date. Every connection must run it before live traffic and writes,
+     * also one that the transport reopens by itself: it is open once this resolves, and closes when
+     * it rejects. `syncGroups`: those of the groups asked for that the user has, as the server says:
+     * the rows of the others leave the replica. `target`: the server's head as this connection
+     * starts to deliver. The signal lasts until this socket closes or is replaced.
      */
-    repair?(target?: import("./types.ts").SyncHead, signal?: AbortSignal, syncGroups?: string[]): Promise<void>;
+    repair?(syncGroups: string[], target?: import("./types.ts").SyncHead, signal?: AbortSignal): Promise<void>;
     drained?(signal?: AbortSignal): Promise<void>;
     clientId: string;
     userId: string;
@@ -291,8 +293,8 @@ export interface SyncTransport {
   onServerBatch(listener: (batch: ServerBatch) => void): () => void;
   onAwareness(listener: (frame: AwarenessFrame) => void): () => void;
   onCrdtRelay?(listener: (frame: CrdtRelayFrame) => void): () => void;
+  /** Needed by a transport that reopens its connection: the host sends waiting writes again after each `connected`. */
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
-  onReconnect?(listener: () => void): () => void;
   onRevoke?(listener: (removedGroups: string[]) => void): () => void;
   onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
 }
@@ -345,7 +347,6 @@ export class SyncHttpError extends Error {
 }
 
 export class WebSocketSyncTransport implements SyncTransport {
-  readonly repairsOnConnect = true;
   readonly files: SyncbaseFiles;
   private readonly _baseUrl: string;
   private readonly _token?: string;
@@ -362,8 +363,6 @@ export class WebSocketSyncTransport implements SyncTransport {
   /** `subscribe` frames the server has not answered yet (`ackId` -> resolve). */
   private readonly _subAcks = new Map<number, () => void>();
   private _nextSubAck = 1;
-  /** Whether any socket ever opened, so later opens report a reconnect. */
-  private _hasConnectedOnce = false;
   private _onlineHandler: (() => void) | null = null;
   /** The connecting socket's deadline: `left` is what remained when its clock last started. */
   private _deadline?: { left: number; started: number; timer?: ReturnType<typeof setTimeout>; expire(): void };
@@ -373,7 +372,6 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
   private readonly _crdtRelayListeners = new Set<(frame: CrdtRelayFrame) => void>();
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
-  private readonly _reconnectListeners = new Set<() => void>();
   private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
   private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
@@ -529,10 +527,10 @@ export class WebSocketSyncTransport implements SyncTransport {
       };
       this._deadline = { left: this.handshakeTimeoutMs, started: 0, expire: () => restart("hello timeout") };
       this.runDeadline();
-      const complete = async (target?: import("./types.ts").SyncHead, syncGroups?: string[]) => {
+      const complete = async (syncGroups: string[], target?: import("./types.ts").SyncHead) => {
         if (repairing || settled) return;
         repairing = true;
-        if (params.repair) await params.repair(target, socket.signal, syncGroups);
+        if (params.repair) await params.repair(syncGroups, target, socket.signal);
         do {
           if (!isCurrent() || settled) return;
           for (const frame of buffer) {
@@ -546,10 +544,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         waiting = false;
         this._socket = { status: "open", ws, cancel };
         this.emitConn("connected");
-        const isReconnect = this._hasConnectedOnce;
-        this._hasConnectedOnce = true;
         settle();
-        if (isReconnect && !params.repair) for (const l of this._reconnectListeners) l();
       };
       ws.onopen = () => {
         if (!isCurrent()) return;
@@ -565,7 +560,7 @@ export class WebSocketSyncTransport implements SyncTransport {
           schemaVersion: schemaVer,
         };
         this.sendFrame(ws, hello);
-        if (!waiting) void complete();
+        if (!waiting) void complete(params.syncGroups);
         else {
           // A server that cannot read the head (Syncbase Cloud) answers this without the hello_ack capability.
           this.sendFrame(ws, { type: "subscribe", subscriptions: params.subscriptions, ackId: 0 });
@@ -600,7 +595,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         if (raw.length + bytes > this.maxHandshakeBytes) return restart("hello buffer overflow");
         const msg = isSyncbaseBinary(raw) ? decodeWire<any>(raw) : JSON.parse(new TextDecoder().decode(raw));
         if (msg.type === "hello_ack" || (msg.type === "subscribed" && msg.ackId === 0 && !msg.capabilities?.includes("hello_ack"))) {
-          void complete(msg.type === "hello_ack" ? msg : undefined, msg.syncGroups).catch(err => restart("repair failed", err));
+          void complete(msg.syncGroups, msg.type === "hello_ack" ? msg : undefined).catch(err => restart("repair failed", err));
         } else if (["subscribed", "upgrade_required", "scope_revoked", "revoke"].includes(msg.type)) this.handleMessage(ev);
         else {
           bytes += raw.length;
@@ -972,11 +967,6 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._connListeners.delete(listener);
   }
 
-  onReconnect(listener: () => void): () => void {
-    this._reconnectListeners.add(listener);
-    return () => this._reconnectListeners.delete(listener);
-  }
-
   onRevoke(listener: (removedGroups: string[]) => void): () => void {
     this._revokeListeners.add(listener);
     return () => this._revokeListeners.delete(listener);
@@ -1167,6 +1157,7 @@ export class InMemorySyncTransport implements SyncTransport {
     syncGroups: string[];
     lastSeq: number;
     subscriptions: number[];
+    repair?(syncGroups: string[]): Promise<void>;
   }): Promise<void> {
     this._userId = params.userId;
     this._connectionId = params.clientId;
@@ -1177,6 +1168,7 @@ export class InMemorySyncTransport implements SyncTransport {
     const held: ServerBatch[] = [];
     this._holding = held;
     try {
+      await params.repair?.(this._syncGroups);
       const delta = await this._backend.fetchDelta(params.lastSeq, this._syncGroups);
       this._holding = null;
       if (delta.events.length > 0 || delta.headSeq > params.lastSeq) {

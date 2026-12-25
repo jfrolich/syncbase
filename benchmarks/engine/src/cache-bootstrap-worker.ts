@@ -28,7 +28,7 @@ const schema = {
 
 let bootstrapDone = 0;
 const transport: SyncTransport = {
-  async connect() {},
+  connect: async ({ repair, syncGroups }) => repair?.(syncGroups),
   disconnect() {},
   async sendMutations() {},
   async updateSubscriptions() {},

@@ -620,16 +620,6 @@ export class SharedSyncbaseHost {
         transport.onConnectionState((state) => this.upstreamState(state)),
       );
     }
-    if (transport.onReconnect) {
-      this._unsubTransport.push(
-        transport.onReconnect(() => {
-          // A new connection carries none of the writes the last one did: all are sent again
-          // (after the resync; the server acknowledges the ones it committed).
-          this._sentLive.clear();
-          if (this._sync.active) this._sync.onReconnect();
-        }),
-      );
-    }
     if (transport.onRevoke) {
       this._unsubTransport.push(
         transport.onRevoke((removedGroups) => {

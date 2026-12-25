@@ -71,7 +71,7 @@ export function DataExplorerPage(page: ConsolePageProps) {
   useEffect(() => {
     if (!impersonateUserId || !sync.session) return;
     if (sync.connection === "disconnected") void reloadUsers();
-    return sync.session.transport.onReconnect?.(reloadUsers);
+    return sync.session.transport.onConnectionState?.(state => { if (state === "connected") void reloadUsers(); });
   }, [sync.session, sync.connection, impersonateUserId, reloadUsers]);
   if (!active) return <NoModels connect={page.onOpenConnect} />;
 

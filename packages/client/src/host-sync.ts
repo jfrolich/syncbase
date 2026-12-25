@@ -302,10 +302,7 @@ export class HostSync {
   private _durableSeq: number | null = null;
   private _provisionalHead = 0;
   private readonly _provisional = new Map<string, { seq: number; mutation: PendingMutation }>();
-  private _rollback: Promise<void> | null = null;
   private _retry: ReturnType<typeof setTimeout> | null = null;
-  private _resyncRetry: ReturnType<typeof setTimeout> | null = null;
-  private _resyncAttempt = 0;
   private _retryAttempt = 0;
   private _onlineSince = 0;
   /** What waits for the scheduled retry (`fetchSlices`). */
@@ -863,30 +860,6 @@ export class HostSync {
     this.pushStatus();
   }
 
-  onReconnect(): void {
-    this.resyncWithRetry();
-  }
-
-  /** Catch up after a reconnect; a failure (the server answers the socket but not the fetch) retries with backoff while connected. */
-  private resyncWithRetry(): void {
-    void this.resync().then(
-      () => {
-        this._resyncAttempt = 0;
-      },
-      (err: unknown) => {
-        this.fail(err);
-        if (err instanceof UpgradeRequiredError || this._disposed || this._resyncRetry) return;
-        const delay = Math.min(30_000, this._retryBaseMs * 2 ** this._resyncAttempt++);
-        const t = setTimeout(() => {
-          this._resyncRetry = null;
-          if (this._connection === "connected" && this._active) this.resyncWithRetry();
-        }, delay);
-        if (typeof t === "object" && "unref" in t && typeof t.unref === "function") t.unref();
-        this._resyncRetry = t;
-      },
-    );
-  }
-
   onRevoke(groups: string[]): void {
     void this.revoke(groups).catch((err: unknown) => this.fail(err));
   }
@@ -934,8 +907,6 @@ export class HostSync {
     this._attempt.abort();
     this.scopes.stop();
     this.cancelRetry();
-    if (this._resyncRetry) clearTimeout(this._resyncRetry);
-    this._resyncRetry = null;
   }
 
   // -- internals ------------------------------------------------------------------
@@ -1195,7 +1166,8 @@ export class HostSync {
   private async confirmGroups(host: OpfsWorkerHost, given: string[], signal: AbortSignal, replace = false): Promise<void> {
     let lacks = false;
     await this.dropping(host, () => { lacks = host.engine!.confirmGroups(JSON.stringify(this._requestedGroups ?? given), JSON.stringify(given)); });
-    // The rows may be of events that are gone (`rollbackProvisional`).
+    // The last connection may have delivered events that its owner lost before they were durable: only
+    // a fresh bootstrap is without them, and this host's writes in them are sent again.
     const provisional = this.hasProvisionalState();
     if (provisional || replace || lacks) await this.rebootstrap(signal, given, true);
     if (provisional) await this.replayProvisional(host);
@@ -1271,7 +1243,7 @@ export class HostSync {
     const pSeqs = host.partitionSeqs;
     const groups = this._requestedGroups ?? this.groups();
     await transport.connect({
-      repair: async (target, socketSignal, given = groups) => {
+      repair: async (given, target, socketSignal) => {
         attempt.throwIfAborted();
         const signal = socketSignal ? AbortSignal.any([attempt, socketSignal]) : attempt;
         this._socketSignal = signal;
@@ -1333,19 +1305,15 @@ export class HostSync {
   private async ensureBootstrapped(host: OpfsWorkerHost, signal: AbortSignal): Promise<void> {
     const transport = this._deps.transport();
     if (!transport) return;
-    if (host.complete) {
-      // A transport that repairs on connect catches up then, for the groups the server confirms.
-      if (!transport.repairsOnConnect) {
-        if (this.lacks(host)) await this.rebootstrap(signal, this._requestedGroups!);
-        else if (transport.fetchDelta) await this.catchUp(host, undefined, signal);
-      }
-    }
+    // A whole replica catches up when the connection opens, for the groups the server confirms.
     // Rows of a bootstrap that failed, or slices loaded before the first one (offline, or while it
     // failed), are as of their fetch: the snapshot's cursor would skip every event of them in
     // between, so they are replaced with it (`sync loop, regression seed 1981513777`).
     // One saved by a build of the app without an instant model stays on screen until then.
-    else if (this._kept.size > 0 || Number(host.engine!.headSeq()) > 0) await this.rebootstrap(signal, this._requestedGroups!);
-    else await this.bootstrap(host, signal);
+    if (!host.complete) {
+      if (this._kept.size > 0 || Number(host.engine!.headSeq()) > 0) await this.rebootstrap(signal, this._requestedGroups!);
+      else await this.bootstrap(host, signal);
+    }
     signal.throwIfAborted();
     this._bootstrapped = true;
     await this.fetchPendingBases(host);
@@ -1792,20 +1760,6 @@ export class HostSync {
     });
   }
 
-  /** After a reconnect: roll back provisional events when there are any, else catch up. */
-  private async resync(): Promise<void> {
-    if (!this._active) return;
-    const host = await this._deps.ready();
-    if (this.hasProvisionalState()) {
-      await this.rollbackProvisional();
-      await this.enqueue(() => this.catchUp(host));
-    }
-    else if (this._bootstrapped && this.lacks(host)) await this.enqueue(() => this.rebootstrap(undefined, this._requestedGroups!));
-    else await this.enqueue(() => this.catchUp(host));
-    // The pending writes again, on the new connection (the server acknowledges committed ones).
-    await this._deps.sendLiveWrites();
-  }
-
   private async fetchSlices(host: OpfsWorkerHost, slices: SliceKey[]): Promise<void> {
     const clears = this._clears;
     for (;;) {
@@ -1970,36 +1924,6 @@ export class HostSync {
     await host.savePending();
     if (dropped.length) await this.reportRefused(host, dropped);
     await this._deps.sendLiveWrites();
-  }
-
-  /**
-   * The connection dropped while events above the durable watermark were applied: replace the
-   * confirmed state with a fresh bootstrap (only durable state), replay the held writes, catch up.
-   * The bootstrap is retried while a new owner takes over.
-   */
-  private rollbackProvisional(): Promise<void> {
-    this._rollback ??= (async () => {
-      const host = await this._deps.ready();
-      await this.enqueue(async () => {
-        let lastErr: unknown = null;
-        for (let attempt = 0; attempt < 8 && !this._disposed; attempt++) {
-          try {
-            await this.rebootstrap();
-            lastErr = null;
-            break;
-          } catch (err) {
-            if (err instanceof UpgradeRequiredError) throw err;
-            lastErr = err;
-            await new Promise<void>((r) => setTimeout(r, Math.min(1_000, 100 * 2 ** attempt)));
-          }
-        }
-        if (lastErr) throw lastErr;
-        await this.replayProvisional(host);
-      });
-    })().finally(() => {
-      this._rollback = null;
-    });
-    return this._rollback;
   }
 }
 

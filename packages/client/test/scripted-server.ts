@@ -72,8 +72,8 @@ export class ScriptedServer {
   readonly partitionSeqs: PartitionCursorMap = {};
   /** Fail the next connect / fetches (an outage). */
   down = false;
-  /** The sync groups the user has (`null`: all). With it, transports work as `WebSocketSyncTransport`: see `ScriptedTransport.repairsOnConnect`. */
-  readonly access: Set<string> | null;
+  /** The sync groups the user has (`null`: all). */
+  access: Set<string> | null;
   private readonly commands = new Map<string, CommandDefinition<any>>();
 
   /**
@@ -452,7 +452,6 @@ export class ScriptedTransport implements SyncTransport {
   private attempts = 0;
   readonly batches = new Set<Listener<ServerBatch>>();
   readonly conn = new Set<Listener<ConnectionState>>();
-  readonly reconnects = new Set<() => void>();
   readonly revokes = new Set<Listener<string[]>>();
   /** Calls made, for "no row crosses the main thread" accounting. */
   readonly calls = { bootstrap: 0, delta: 0, partial: 0, connect: 0, sent: 0, query: 0 };
@@ -461,18 +460,15 @@ export class ScriptedTransport implements SyncTransport {
   private readonly heldQueries: Array<() => void> = [];
 
   /**
-   * On a server with `access` the transport works as `WebSocketSyncTransport`: the server answers
-   * the hello with its head and the groups the user has, the client repairs up to that head, and
-   * what the server sent meanwhile follows. So does every reconnect.
+   * As `WebSocketSyncTransport`: the server answers the hello with its head and the groups the
+   * user has, the client repairs up to that head, and what the server sent meanwhile follows. So
+   * does every reconnect.
    */
-  readonly repairsOnConnect: boolean;
   private params: ConnectParams | null = null;
   /** The hello was answered and the repair runs: what the server sends waits here. */
   private greeted: { socket: AbortController; buffer: ServerBatch[] } | null = null;
 
-  constructor(readonly server: ScriptedServer, readonly schema = server.schema) {
-    this.repairsOnConnect = server.access !== null;
-  }
+  constructor(readonly server: ScriptedServer, readonly schema = server.schema) {}
 
   private async greet(params: ConnectParams, attempt: number): Promise<void> {
     const socket = new AbortController();
@@ -482,7 +478,7 @@ export class ScriptedTransport implements SyncTransport {
     this.lastSent = this.server.seq;
     this.lastSentP = { ...this.server.partitionSeqs };
     try {
-      await params.repair?.(this.server.partitions ? { headSeq: 0, partitionSeqs: { ...this.lastSentP } } : { headSeq: this.lastSent }, socket.signal, [...this.groups]);
+      await params.repair?.([...this.groups], this.server.partitions ? { headSeq: 0, partitionSeqs: { ...this.lastSentP } } : { headSeq: this.lastSent }, socket.signal);
       do {
         for (const b of open.buffer.splice(0)) this.deliver(b);
         await params.drained?.(socket.signal);
@@ -509,25 +505,8 @@ export class ScriptedTransport implements SyncTransport {
     await Promise.resolve();
     if (this.attempt !== attempt) throw new Error("connection cancelled");
     if (this.server.down) throw new Error("server unreachable");
-    if (this.repairsOnConnect) {
-      this.params = params;
-      return this.greet(params, attempt);
-    }
-    this.groups = [...params.syncGroups];
-    this.server.givenGroups.push(this.groups);
-    // The stream starts at the client's cursor: what was committed after it (between the
-    // client's catch-up and this connect) comes first, as a server's connect catch-up.
-    const missed = this.server.partitions
-      ? this.server.log.filter((ev) => ev.partitionId && ev.seq > (params.partitionSeqs?.[ev.partitionId] ?? 0))
-      : this.server.log.filter((ev) => ev.seq > params.lastSeq);
-    this.lastSent = this.server.partitions ? this.server.seq : params.lastSeq;
-    this.lastSentP = this.server.partitions ? { ...(params.partitionSeqs ?? {}) } : { ...this.server.partitionSeqs };
-    const was = this.everConnected;
-    this.connected = true;
-    this.everConnected = true;
-    for (const l of this.conn) l("connected");
-    if (missed.length > 0) this.batchFor(missed);
-    if (was) for (const l of this.reconnects) l();
+    this.params = params;
+    return this.greet(params, attempt);
   }
 
   disconnect(): void {
@@ -541,26 +520,17 @@ export class ScriptedTransport implements SyncTransport {
     this.greeted = null;
     if (!this.connected) return;
     this.socket?.abort();
-    if (this.repairsOnConnect) this.held.length = 0;
+    this.held.length = 0;
     this.connected = false;
     for (const l of this.conn) l("disconnected");
   }
 
   restore(): void {
     // A server that is down takes no connection (`serverDown` restores once it is up).
-    if (this.connected || !this.everConnected || !this.attempt || this.server.down) return;
-    if (this.repairsOnConnect) {
-      if (this.greeted) return;
-      const attempt = this.attempt;
-      // A repair that failed starts over, as a socket that closed does.
-      void this.greet(this.params!, attempt).catch(() => setTimeout(() => this.attempt === attempt && this.restore(), 1));
-      return;
-    }
-    this.lastSent = this.server.seq;
-    this.lastSentP = { ...this.server.partitionSeqs };
-    this.connected = true;
-    for (const l of this.conn) l("connected");
-    for (const l of this.reconnects) l();
+    if (this.connected || this.greeted || !this.everConnected || !this.attempt || this.server.down) return;
+    const attempt = this.attempt;
+    // A repair that failed starts over, as a socket that closed does.
+    void this.greet(this.params!, attempt).catch(() => setTimeout(() => this.attempt === attempt && this.restore(), 1));
   }
 
   async sendMutations(m: PendingMutation[]): Promise<void> {
@@ -640,10 +610,6 @@ export class ScriptedTransport implements SyncTransport {
   onConnectionState(l: Listener<ConnectionState>) {
     this.conn.add(l);
     return () => this.conn.delete(l);
-  }
-  onReconnect(l: () => void) {
-    this.reconnects.add(l);
-    return () => this.reconnects.delete(l);
   }
   onRevoke(l: Listener<string[]>) {
     this.revokes.add(l);

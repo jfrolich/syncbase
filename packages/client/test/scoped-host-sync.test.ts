@@ -9,7 +9,6 @@ import { rid } from "./rid.ts";
 test("a cold room repairs after both its first snapshot and a trimmed delta", async () => {
   const { socket, store, host, wait } = await setup();
   const upstream: SyncTransport = socket;
-  Object.assign(upstream, { repairsOnConnect: true });
   let boots = 0;
   const cursors: number[] = [];
   upstream.fetchBootstrap = async () => ({ headSeq: ++boots, rows: [] });
@@ -17,7 +16,7 @@ test("a cold room repairs after both its first snapshot and a trimmed delta", as
     cursors.push(after);
     return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
   };
-  upstream.connect = async params => { await params.repair!({ headSeq: 3 }); };
+  upstream.connect = async params => { await params.repair!(params.syncGroups, { headSeq: 3 }); };
   store.attachScope(key);
   await wait("live");
   expect(cursors).toEqual([1, 2]);

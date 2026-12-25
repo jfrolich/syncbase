@@ -253,7 +253,7 @@ export class ScopeSources {
     }));
     try {
       await transport.connect({ ...params, lastSeq: cursor(), subscriptions: [],
-        repair: async (target, attempt) => {
+        repair: async (_groups, target, attempt) => {
           signal = attempt;
           if (!cursor()) {
             await snapshot();
@@ -279,10 +279,6 @@ export class ScopeSources {
       throw err;
     }
     if (!current()) return;
-    if (!transport.repairsOnConnect) {
-      if (cursor()) await catchUp();
-      else await snapshot();
-    }
     await drain();
   }
 

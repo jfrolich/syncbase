@@ -606,7 +606,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     let fetchDeltaCalls = 0;
     const batchListeners = new Set<(b: ServerBatch) => void>();
     const transport: SyncTransport = {
-      connect: async () => {},
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups, { headSeq: 0 }),
       disconnect: () => {},
       sendMutations: async () => {},
       updateSubscriptions: async () => {},

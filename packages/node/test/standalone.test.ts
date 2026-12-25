@@ -73,7 +73,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
       client.onServerBatch(b => seen.push(...b.events.map(e => e.op.id)));
       let given: string[] | undefined;
       await client.connect({ clientId: "reader", userId: "user", syncGroups: ["A", "C"], subscriptions: [], lastSeq: boot.headSeq,
-        repair: async (_target, _signal, groups) => { given = groups; } });
+        repair: async (groups) => { given = groups; } });
       expect(given).toEqual(["A"]);
       await write("new");
       await until(() => seen.includes(rid("newA")), "visible write", 1000);

@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
 import { PnCounterDoc, type CrdtFieldState, type RustWasmModule } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import * as Y from "yjs";
 import { ScriptedServer } from "../../client/test/scripted-server.ts";
+import { installMinimalDom } from "../../react/test/minimal-dom.ts";
 import { inspectCrdt } from "../src/app/lib/crdt.ts";
-import { openWorkspace } from "../src/app/lib/workspace-sync.ts";
+import { openWorkspace, useWorkspaceQuery, useWorkspaceRow, type WorkspaceSession } from "../src/app/lib/workspace-sync.ts";
 import { formatRows, parseRows } from "../src/shared/rows.ts";
 import { parseSchema } from "../src/shared/schema.ts";
 import { rid } from "../../client/test/rid.ts";
@@ -97,4 +100,41 @@ test("runtime descriptors drive live WASM rows and counts; only server verdicts 
     expect(transport.calls.query).toBe(0);
   } finally { session.close(); }
   expect(transport.connected).toBe(false);
+});
+
+test("a list and a row that the server answers show what changed while the connection was down", async () => {
+  const schema = parseSchema({ models: { History: { loadStrategy: "partial", fields: [{ name: "note", fieldType: "string" }] } } });
+  const server = new ScriptedServer(await loadSyncbaseWasm() as unknown as RustWasmModule, schema, [], { access: ["g"] });
+  const put = (id: string) => ({ op: { op: "put" as const, model: "History", id: rid(id), fields: { note: id }, syncGroups: ["g"] } });
+  server.commit([put("first")]);
+  const transport = server.transport();
+  const connected = Promise.withResolvers<void>();
+  const session: WorkspaceSession = openWorkspace({ projectId: "p", workspaceId: "w", schemaVersion: 1, schema, impersonateUserId: "u", syncGroups: ["g"] }, transport,
+    s => { if (s.connection === "connected") connected.resolve(); });
+  await connected.promise;
+  const dom = installMinimalDom();
+  const container = dom.document.createElement("div");
+  const root = createRoot(container);
+  const query = () => ({ model: "History" });
+  const List = () => createElement("p", null, useWorkspaceQuery(session, query).data?.hits.map(h => h.fields.note).join(" "));
+  const Row = () => {
+    const note = useWorkspaceRow(session, "History", rid("first")).data?.fields.note;
+    return createElement("p", null, note?.kind === "scalar" ? ` | ${note.value}` : "");
+  };
+  const shows = async (text: string) => {
+    for (let i = 0; i < 50 && container.textContent !== text; i++) await act(() => Bun.sleep(1));
+    expect(container.textContent).toBe(text);
+  };
+  try {
+    await act(() => root.render([createElement(List, { key: "list" }), createElement(Row, { key: "row" })]));
+    await shows("first | first");
+    transport.drop();
+    server.commit([put("second"), { op: { op: "patch", model: "History", id: rid("first"), fields: { note: "edited" } } }]);
+    transport.restore();
+    await shows("edited second | edited");
+  } finally {
+    await act(() => root.unmount());
+    dom.cleanup();
+    session.close();
+  }
 });
