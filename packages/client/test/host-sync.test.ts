@@ -1397,6 +1397,8 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       await clear;
       await settle(h, [a, b]);
       expect([steps, pending(h), steps ? await write : "reported"]).toEqual([steps, [], steps ? expect.stringContaining("cleared its saved data") : "reported"]);
+      // The refused row leaves no trace, though no view watched it go.
+      expect([steps, b.get(Issue, rid("x"))]).toEqual([steps, undefined]);
       srv.inbox.length = 0;
       await a.connect();
       await settle(h, [a, b]);

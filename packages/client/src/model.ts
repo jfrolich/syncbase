@@ -41,6 +41,9 @@ export interface RowSource {
   watch(m: Model, on: boolean): void;
 }
 
+/** @internal What an instance shows when its row went. */
+export const DELETED_ROW: RowState = { fields: {}, deletedAt: 1, recreatedSeq: 0, syncGroups: [], updatedSeq: 0 };
+
 /**
  * Unwrap a tracking snapshot Proxy back to its underlying live `Model`
  * instance (or return the model as-is if already live).
@@ -236,7 +239,9 @@ export abstract class Model {
     const lazy = this._lazyRow;
     if (lazy === null) return;
     this._lazyRow = null;
-    const row = lazy();
+    // No row: a create the host refused, or a row that went, while nothing watched it. An
+    // instance the cache let go of keeps what it shows (`_detachRowSource`).
+    const row = lazy() ?? (this._rowSrc ? DELETED_ROW : undefined);
     if (row) this._hydrateFromRow(row, isRowDeleted(row), this._lazyExact);
   }
 
