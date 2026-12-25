@@ -118,13 +118,14 @@ fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u3
 }
 /// What `Space.delta` tells a client that has every event, or one whose next event neither memory
 /// nor the log has any more. `None` for others, or if a lock is taken.
-fn Space.no_events_after(s: Space, after: u64, binary: bool) -> Option<Out> {
+fn Space.no_events_after(s: Space, after: u64, groups: Vec<str>, binary: bool) -> Option<Out> {
     let head = s.head()
     if s.failed.load(.Acquire) { return .None }
     let lost = after < head
     if lost && !((s.recent.try_read { r => after < r.covered })? && (s.log.try_with { mut w => w.begins_after(after) })?) { return .None }
     let b = Batch.new(binary,head)
     b.delta = .Some((lost,false))
+    b.sync_groups = .Some(groups.clone())
     let o = Out.message(binary)
     o.batch(b)
     .Some(o)

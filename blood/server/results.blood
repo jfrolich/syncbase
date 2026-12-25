@@ -91,25 +91,16 @@ struct Batch {
     head_seq: u64
     prev_seq: Option<u64> = .None
     delta: Option<(bool,bool)> = .None
-    evicted: Vec<syncbase.core.RowKey> = []
+    evicted: Vec<(syncbase.core.RowKey,u64)> = []
     acked: Vec<str> = []
+    /// The groups that a catch-up covers.
+    sync_groups: Option<Vec<str>> = .None
 }
 fn Batch.new(binary: bool, head_seq: u64) -> Batch { Batch { events: Items.new(binary), head_seq } }
 
-fn Out.row_key(mut o: Out, k: syncbase.core.RowKey) {
-    o.object(2)
-    o.key("model"); o.text(k.model)
-    o.key("id"); o.text(k.id)
-    o.end()
-}
-fn Out.row_keys(mut o: Out, keys: Vec<syncbase.core.RowKey>) {
-    o.list(keys.len())
-    for k in keys { o.row_key(k) }
-    o.end_list()
-}
 fn Out.batch(mut o: Out, b: Batch) {
     let (evicted,acked) = (!b.evicted.is_empty(),!b.acked.is_empty())
-    o.object(3 + (if b.prev_seq.is_some() { 1 } else { 0 }) + (if b.delta.is_some() { 2 } else { 0 }) + (if evicted { 1 } else { 0 }) + (if acked { 1 } else { 0 }))
+    o.object(3 + (if b.prev_seq.is_some() { 1 } else { 0 }) + (if b.delta.is_some() { 2 } else { 0 }) + (if evicted { 1 } else { 0 }) + (if acked { 1 } else { 0 }) + (if b.sync_groups.is_some() { 1 } else { 0 }))
     o.key("events"); o.items(b.events)
     o.key("rejected")
     o.list(b.rejected.len())
@@ -123,8 +114,20 @@ fn Out.batch(mut o: Out, b: Batch) {
     o.key("headSeq"); o.seq(b.head_seq)
     if b.prev_seq is .Some(p) { o.key("prevSeq"); o.seq(p) }
     if b.delta is .Some(d) { o.key("rebootstrapRequired"); o.bool(d.0); o.key("hasMore"); o.bool(d.1) }
-    if evicted { o.key("evictedKeys"); o.row_keys(b.evicted) }
+    if evicted {
+        o.key("evictedKeys")
+        o.list(b.evicted.len())
+        for (k,seq) in b.evicted {
+            o.object(3)
+            o.key("model"); o.text(k.model)
+            o.key("id"); o.text(k.id)
+            o.key("seq"); o.seq(seq)
+            o.end()
+        }
+        o.end_list()
+    }
     if acked { o.key("ackedClientEventIds"); o.texts(b.acked) }
+    if b.sync_groups is .Some(g) { o.key("syncGroups"); o.texts(g) }
     o.end()
 }
 
@@ -231,12 +234,13 @@ fn bootstrap_result(rows: Items, head: u64, version: u32, groups: Vec<str>) -> O
     o.end()
     o
 }
-fn rows_result(rows: Items, head: u64, version: u32, cursor: view Option<syncbase.core.QueryCursor>) -> Out fails { syncbase.core.Error } {
+fn rows_result(rows: Items, head: u64, version: u32, groups: Vec<str>, cursor: view Option<syncbase.core.QueryCursor>) -> Out fails { syncbase.core.Error } {
     let o = Out.message(rows.out.binary)
-    o.object(3 + (if cursor.is_some() { 1 } else { 0 }))
+    o.object(4 + (if cursor.is_some() { 1 } else { 0 }))
     o.key("rows"); o.items(rows)
     o.key("firstSeq"); o.seq(head)
     o.key("schemaVersion"); o.seq(version.to_u64())
+    o.key("syncGroups"); o.texts(groups)
     if cursor is .Some(c) { o.key("nextCursor"); o.cursor(c)? }
     o.end()
     o
@@ -265,9 +269,9 @@ priv fn Out.hit(mut o: Out, h: syncbase.core.QueryHit) fails { syncbase.core.Err
     if h.row is .Some(row) { o.key("row"); o.row(row.view())? }
     o.end()
 }
-fn query_result(x: syncbase.core.QueryResult, head: u64, binary: bool) -> Out fails { syncbase.core.Error } {
+fn query_result(x: syncbase.core.QueryResult, head: u64, groups: Vec<str>, binary: bool) -> Out fails { syncbase.core.Error } {
     let o = Out.message(binary)
-    o.object(3 + (if x.total.is_some() { 1 } else { 0 }) + (if x.next_cursor.is_some() { 1 } else { 0 }))
+    o.object(4 + (if x.total.is_some() { 1 } else { 0 }) + (if x.next_cursor.is_some() { 1 } else { 0 }))
     o.key("hits")
     o.list(x.hits.len())
     for h in x.hits { o.hit(h)? }
@@ -276,12 +280,13 @@ fn query_result(x: syncbase.core.QueryResult, head: u64, binary: bool) -> Out fa
     if x.total is .Some(t) { o.key("total"); o.seq(t) }
     if x.next_cursor is .Some(c) { o.key("nextCursor"); o.cursor(c)? }
     o.key("headSeq"); o.seq(head)
+    o.key("syncGroups"); o.texts(groups)
     o.end()
     o
 }
-fn aggregate_result(x: syncbase.core.AggregateResult, head: u64, binary: bool) -> Out {
+fn aggregate_result(x: syncbase.core.AggregateResult, head: u64, groups: Vec<str>, binary: bool) -> Out {
     let o = Out.message(binary)
-    o.object(4)
+    o.object(5)
     o.key("groups")
     o.list(x.groups.len())
     for g in x.groups { o.object(1); o.key("columns"); o.columns(g.columns); o.end() }
@@ -289,6 +294,7 @@ fn aggregate_result(x: syncbase.core.AggregateResult, head: u64, binary: bool) -
     o.key("totalGroups"); o.seq(x.total_groups)
     o.key("hasNext"); o.bool(x.has_next)
     o.key("headSeq"); o.seq(head)
+    o.key("syncGroups"); o.texts(groups)
     o.end()
     o
 }

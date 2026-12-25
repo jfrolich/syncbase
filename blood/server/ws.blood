@@ -295,7 +295,7 @@ priv fn pump(mut c: Crowd, i: u64, rt: Runtime, reading: bool, now: u64) -> bool
 struct Published { workspace_id: str, head: u64, records: Vec<History> }
 
 /// A frame of a commit group that a peer got. Most peers get the same.
-priv struct Sent { binary: bool, prev: u64, head: u64, picks: Vec<Pick>, evicted: Vec<syncbase.core.RowKey>, frame: std.bytes.Bytes }
+priv struct Sent { binary: bool, prev: u64, head: u64, picks: Vec<Pick>, evicted: Vec<(syncbase.core.RowKey,u64)>, frame: std.bytes.Bytes }
 priv const MOST_SENT: u64 = 8
 
 priv fn publish(mut s: Socket, p: Published, mut sent: Vec<Sent>) {
