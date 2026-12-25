@@ -196,17 +196,26 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
       - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
       - run: ./scripts/test-swift.sh
         env:
           SYNCBASE_FFI: blood
+      - run: ./scripts/build-ffi-blood.sh ios
 
   blood-kotlin:
     name: Native Kotlin SDK tests on Blood
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
       - uses: ./.github/actions/setup-blood
+      - run: bun install --frozen-lockfile
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
