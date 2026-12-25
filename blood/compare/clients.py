@@ -29,7 +29,7 @@ parser.add_argument('--slow', type=float, default=1, help='longer waits, for a s
 opts = parser.parse_args()
 sys.argv = sys.argv[:1]+[opts.blood, opts.rust]
 from faults import Peer, Server  # noqa: E402
-from rows import path as route_path, rid, with_names, with_rids  # noqa: E402
+from rows import covered, path as route_path, rid, with_names, with_rids  # noqa: E402
 
 GONE = (OSError, IndexError, http.client.HTTPException, AssertionError, ValueError)
 SPACES = ['w0', 'w1', 'w2']
@@ -122,7 +122,9 @@ class Writer(threading.Thread):
             raise Wrong(route, r.status, raw[:300])
         if r.status != 200:
             raise OSError(r.status)
-        return with_names(json.loads(raw))
+        answer = with_names(json.loads(raw))
+        check(route == 'mutate' or answer.get('syncGroups') == covered(GROUPS), route, 'covers', answer.get('syncGroups'))
+        return answer
 
     def commit(self, mutations):
         """Until the server says what became of it: over kills, a retry has the same id."""
@@ -276,6 +278,9 @@ class Listener(threading.Thread):
         self.groups = rng.choice(['a', 'b', 'a,b', 'c', 'a,b,c'])
         # Some ask for a part of the groups they have, and for a part of the rows.
         self.has = rng.choice([self.groups, 'a,b,c'])
+        # Naming one it has not is no use.
+        self.asks = self.groups.split(',')+[g for g in 'abcz' if g not in self.has and rng.random() < .5]
+        rng.shuffle(self.asks)
         self.slices = [] if n % 3 == 0 else [MARK, *rng.sample(SLICES, rng.randint(1, 3))]
         self.rows, self.cursor, self.heard = None, 0, None
         self.past = collections.defaultdict(lambda: collections.deque(maxlen=8))  # what became of each row
@@ -286,7 +291,9 @@ class Listener(threading.Thread):
 
     def http(self, route, body):
         self.did(('asks', route))
-        return self.server.call(route, dict(body, syncGroups=self.groups.split(',')), groups=self.has, workspace=self.space, timeout=20*opts.slow)
+        r = self.server.call(route, dict(body, syncGroups=self.asks), groups=self.has, workspace=self.space, timeout=20*opts.slow)
+        check(r['syncGroups'] == covered(self.has.split(','), self.asks), self.space, route, 'covers', r['syncGroups'], 'for', self.asks, 'of', self.has)
+        return r
 
     def sees(self, key, fields):
         return not self.slices or any(f(key, fields) for _, f in self.slices)
@@ -311,9 +318,14 @@ class Listener(threading.Thread):
             for op in e['op']['ops'] if batch else [e['op']]:
                 self.apply(e, op, batch)
             counts['events heard'] += 1
+        left = self.cursor
         for k in evicted:
-            k = (k['model'], k['id'])
-            self.past[k].append(('evicted', seq, self.rows.get(k, [None])[0]))
+            k, at = (k['model'], k['id']), k['seq']
+            self.past[k].append(('evicted', at, self.rows.get(k, [None])[0]))
+            check(left <= at <= seq and at > self.cursor, self.space, k, 'left at', at, 'after', left, 'of', self.cursor, 'to', seq)
+            left = at
+            # It left after all that this listener heard of it.
+            check(at > self.rows.get(k, [0])[0], self.space, k, 'left at', at, list(self.past[k]))
             # Only what this listener has can leave it.
             # A row can come and go between two pages.
             if self.rows.pop(k, None):
@@ -358,12 +370,12 @@ class Listener(threading.Thread):
             self.load()
         self.did(('joins', Path(self.server.exe).name, self.cursor))
         with Peer(self.server, f'l{self.n}&workspace={self.space}', after=self.cursor, groups=self.has, timeout=.5) as p:
-            p.send(type='hello', subscriptions=[h for h, _ in self.slices], syncGroups=self.groups.split(','), lastSeq=self.cursor, schemaVersion=1, ackId=1)
+            p.send(type='hello', subscriptions=[h for h, _ in self.slices], syncGroups=self.asks, lastSeq=self.cursor, schemaVersion=1, ackId=1)
             p.s.settimeout(20*opts.slow)
             # Until then the server knows neither the slices nor the groups; the catch-up covers it.
             if not (m := p.until('hello_ack')):
                 return
-            check(m['syncGroups'] == self.groups.split(','), m)
+            check(m['syncGroups'] == covered(self.has.split(','), self.asks), m)
             if m['headSeq'] > self.cursor:
                 self.did(('behind', m['headSeq']))
                 self.catch_up(self.rng.choice([None, m['headSeq']]))

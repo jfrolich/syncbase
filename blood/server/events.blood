@@ -56,13 +56,13 @@ fn Seen.take(mut s: Seen, i: u64, h: History, groups: Vec<str>, slices: Slices) 
     }
     any
 }
-/// The rows that left, in the order in which they did.
-fn Seen.evicted(s: Seen) -> Vec<syncbase.core.RowKey> {
-    if s.lost.is_empty() { return [] }
-    let lost: Vec<(u64,syncbase.core.RowKey)> = []
-    s.lost.for_each { k,n => lost.push((n,k.clone())) }
-    lost.sort_by_key { pair => pair.0 }
-    [pair.1.clone() for pair in lost]
+/// The rows that left, in the order in which they did, each with the seq of the event that took it.
+fn Seen.evicted(s: Seen) -> Vec<(syncbase.core.RowKey,u64)> {
+    let lost: Vec<(syncbase.core.RowKey,u64)> = []
+    if s.lost.is_empty() { return lost }
+    s.lost.for_each { k,n => lost.push((k.clone(),n)) }
+    lost.sort_by_key { pair => pair.1 }
+    lost
 }
 
 priv fn strings(mut w: std.bytes.Bytes, list: Vec<str>) {

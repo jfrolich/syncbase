@@ -156,7 +156,7 @@ fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std
         if first(query,"subscriptions").is_some() || first(query,"through").is_some() { return .None }
         let after = (try std.num.parse_f64(first(query,"lastSeq")?)).ok()?
         if !after.is_finite() || after < 0.0 { return .None }
-        return answer_here(rt,req,query,{ s,_,binary => s.no_events_after(count_of(after),binary) })
+        return answer_here(rt,req,query,{ s,user,binary => s.no_events_after(count_of(after),user.sync_groups,binary) })
     }
     .None
 }
