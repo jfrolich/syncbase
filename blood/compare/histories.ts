@@ -27,9 +27,21 @@ const opened = (id: number) => new W().raw(Uint8Array.of(0xff, 0xff, 0xff, 0xfe)
 const titled = (seq: number, id: string, title: string) => keyed("m", id,
   new W().u64(seq).u8(0).u64(seq).u64(0).u32(0).u32(1).str("title").u64(seq).u8(0).u8(4).str(title).done());
 
-/** A counter's update: SBW1 of `{n:{},p:{x:1}}`. */
-const counter = (r: Rng) => new W().raw(utf8("SBW\x01")).u8(9).u8(2).u8(1).raw(utf8("n")).u8(9).u8(0).u8(1).raw(utf8("p")).u8(9).u8(1).u8(1)
+/** SBW1 of `{[none]:{},[one]:{x:1}}`: with `n` and `p` an update of a counter, with `removes` and `adds` of a set. */
+const state = (r: Rng, none: string, one: string) => new W().raw(utf8("SBW\x01")).u8(9).u8(2).u8(none.length).raw(utf8(none)).u8(9).u8(0).u8(one.length).raw(utf8(one)).u8(9).u8(1).u8(1)
   .raw(utf8(r.pick(["x", "y"]))).u8(4).u32(r.int(9)).done();
+const counter = (r: Rng) => state(r, "n", "p");
+/** What a client sends for a counter or a set: most of the time an update of its codec, or none at all, or a damaged one. */
+function sent(r: Rng, good: Uint8Array): number[] {
+  switch (r.int(24)) {
+    case 0: return [1, 2];
+    case 1: return [];
+    case 2: return [...good.slice(0, r.int(good.length))];
+    case 3: return [...state(r, r.pick(["n", "removes", "q"]), r.pick(["p", "adds", "q"]))];
+    case 4: case 5: { const bad = [...good]; bad[r.int(bad.length)] = r.pick([0, 1, 4, 5, 6, 8, 9, 255, r.int(256)]); return bad; }
+    default: return [...good];
+  }
+}
 
 function mutation(r: Rng, id: string, ids: string[], depth = 0): object {
   const base = { model: r.int(5) ? "m" : "p", id };
@@ -42,9 +54,10 @@ function mutation(r: Rng, id: string, ids: string[], depth = 0): object {
     { ...base, op: "put", fields, sync_groups }, { ...base, op: "put", fields, sync_groups },
     { ...base, op: "patch", fields, sync_groups }, { ...base, op: "patch", fields }, { ...base, op: "delete" },
     { ...base, op: "command", name: "append", payload: { t: "String", v: "+" } },
-    { ...base, op: "crdtUpdate", field: r.pick(["c", "title"]), update: r.int(6) ? [...counter(r)] : [1, 2] },
-    { ...base, op: "crdtUpdate", field: "j", update: [r.pick([1, 2, 3, 3, 3, 255])] },
-    { ...base, op: "crdtCheckpoint", field: "c", checkpoint: [...counter(r)], covered_seq: r.int(12) },
+    { ...base, op: "crdtUpdate", field: r.pick(["c", "c", "title"]), update: sent(r, counter(r)) },
+    { ...base, op: "crdtUpdate", field: "s", update: sent(r, state(r, "removes", "adds")) },
+    { ...base, op: "crdtUpdate", field: "j", update: [r.pick([1, 2, 3, 3, 3, 254, 255])] },
+    { ...base, op: "crdtCheckpoint", field: "c", checkpoint: sent(r, counter(r)), covered_seq: r.int(12) },
     depth < 2 ? { ...base, op: "batch", ops: Array.from({ length: r.int(4) }, () => mutation(r, r.pick([...ids.slice(0, 2), id]), ids, depth + 1)), sync_groups } : { ...base, op: "delete" },
     { ...base, op: "command", name: "nope", payload: v },
   ]);

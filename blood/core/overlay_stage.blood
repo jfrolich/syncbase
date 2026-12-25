@@ -5,8 +5,9 @@ namespace syncbase.core
 @derive(Copy, Eq)
 pub enum OverlayError { Read, Invalid }
 /// The rows that a pending write gives over those of `resolve`. A row that now belongs to another
-/// partition (two rows with one id) keeps the write out: their fields never mix.
-priv fn stage_one(p: PendingMutation, seq: u64, schema: SchemaDescriptor, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost, CrdtHost } fails { OverlayError } {
+/// partition (two rows with one id) keeps the write out: their fields never mix. `fresh`: the write was
+/// not accepted before, and so may still be refused.
+priv fn stage_one(p: PendingMutation, fresh: bool, seq: u64, schema: SchemaDescriptor, commands: CommandRegistry, resolve: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost, CrdtHost } fails { OverlayError } {
     let read_failed = false
     let op = p.op
     let staged = std.BTreeMap.new<RowKey,RowState>()
@@ -20,7 +21,7 @@ priv fn stage_one(p: PendingMutation, seq: u64, schema: SchemaDescriptor, comman
         result
     }) catch { _ => { if read_failed { fail .Read }; fail .Invalid } }
     for prim in expanded {
-        if write_error(schema,prim).is_some() || !CrdtHost.accepts_op(schema,prim) { fail .Invalid }
+        if write_error(schema,prim).is_some() || (fresh && crdt_error(schema,prim).is_some()) { fail .Invalid }
         let row = staged.remove(prim.key)
         if row.is_none() {
             let .Ok(found) = resolve(prim.key) else { fail .Read }

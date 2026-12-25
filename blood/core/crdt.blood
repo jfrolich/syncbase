@@ -157,6 +157,23 @@ pub fn FractionalOrder.to_state(s: FractionalOrder) -> WireValue {
     }
     .Object([("positions", .Object(move positions))])
 }
+priv fn is_builtin_codec(codec: str) -> bool { codec == "pn_counter" || codec == "lww_set" || codec == "fractional_order" }
+priv fn has_counts(state: WireValue, name: str) -> bool {
+    let .Some(f) = state.get(name) else { return false }
+    let .Some(o) = f.as_object() else { return false }
+    !o.any({ x => x.1.as_f64().is_none() })
+}
+/// Whether `merge_builtin_crdt` takes `update`, for one of its codecs. Its cost is that of reading
+/// the update once.
+priv fn is_builtin_update(codec: str, update: [u8]) -> bool {
+    if update.is_empty() { return true }
+    let .Ok(state) = try decode_wire(update) else { return false }
+    if codec == "pn_counter" { return has_counts(state,"p") && has_counts(state,"n") }
+    if codec == "lww_set" { return has_counts(state,"adds") && has_counts(state,"removes") }
+    let .Some(f) = state.get("positions") else { return false }
+    let .Some(o) = f.as_object() else { return false }
+    !o.any({ x => !(x.1.get("key") is .Some(k) && k.as_str().is_some() && x.1.get("ts") is .Some(t) && t.as_f64().is_some()) })
+}
 pub fn merge_builtin_crdt(codec: str, updates: [Vec<u8>]) -> Vec<u8> fails { Error } {
     let counter = PnCounter {}
     let set = LwwSet {}

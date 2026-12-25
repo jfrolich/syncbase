@@ -93,6 +93,7 @@ differs is a bug.
 
 - Invalid JSON gets a general message, without serde's detail and position.
 - Some messages use other words, such as those for damaged files and failed queries.
+- Of a Yjs update with two faults, another one can be named.
 - In JavaScript, a number where a string belongs throws `TypeError`, not `RuntimeError`.
 
 **Yjs documents**

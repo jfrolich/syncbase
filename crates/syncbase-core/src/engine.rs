@@ -2495,7 +2495,9 @@ fn stage_event<O: ObjectStore>(
     // state that already holds them. See the join below.
     let mut tied: BTreeMap<RowKey, RowState> = BTreeMap::new();
     for prim in &expanded {
-        crate::overlay::check_incoming(incoming, prim)?;
+        if let Some(schema) = incoming.filter(|_| cfg!(feature = "yrs")) {
+            crate::mutation::check_yjs_op(schema, prim)?;
+        }
         let key = prim.row_key();
         if !local.contains_key(&key) {
             let base = if staged.contains_key(&key) || layer.contains_key(&key) {

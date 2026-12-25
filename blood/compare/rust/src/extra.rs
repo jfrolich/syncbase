@@ -23,8 +23,10 @@ impl CrdtMerger for JoinedText {
             inputs.push(state.checkpoint.clone());
         }
         inputs.extend(state.updates.iter().map(|(_, u)| u.clone()));
-        if inputs.iter().any(|x| x.first() == Some(&255)) {
-            return Err(Error::Validation("joined text".into()));
+        match inputs.iter().filter_map(|x| x.first()).find(|x| **x >= 254) {
+            Some(254) => return Ok(()),
+            Some(_) => return Err(Error::Validation("joined text".into())),
+            None => {}
         }
         state.checkpoint = inputs.concat();
         state.checkpoint.push(inputs.len() as u8);
@@ -141,7 +143,7 @@ pub fn operation(
         }
         76 => {
             let done = e.apply_local("refused", local_write(r)?);
-            let known = ["invalid row ID", "invalid CRDT field", "invalid write", "duplicate_id", "partition_required"];
+            let known = ["invalid row ID", "invalid CRDT ", "invalid write", "duplicate_id", "partition_required"];
             w.write_str(match &done {
                 Err(Error::Validation(why)) if known.iter().any(|k| why.starts_with(k)) => why,
                 _ => "",

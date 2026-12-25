@@ -330,4 +330,31 @@ describe("Server-side /sync/query (range, full-text) & Rust WASM BuiltInCrdtMerg
       expect(doc.orderedIds()).toEqual(["a", "b"]);
     }
   });
+
+  // The flush failed, and the ones after it left the row out.
+  test("a damaged CRDT update is kept as it is, and the flush goes on", async () => {
+    const codec = createWasmSegmentCodec(await loadSyncbaseWasm());
+    const r2 = new MemoryR2Bucket();
+    const seq = new WorkspaceSequencer({
+      workspaceId: "ws-damaged", schema: buildSchemaDescriptor([Doc]), sql: createMemorySql(), r2, segmentCodec: codec,
+      crdtCompactors: { "*": (updates) => PnCounterCrdtCodec.mergeUpdates(updates) },
+    });
+    const good = PnCounterCrdtCodec.createDoc().increment("alice", 3), bad = new Uint8Array([1, 2, 3]);
+    const sent: [string, Uint8Array][] = [["a", good], ["a", bad], ["b", good]];
+    await seq.commitBatch({
+      userId: "alice",
+      syncGroups: [],
+      mutations: sent.map(([id, update], i) => ({ localSeq: i + 1, clientEventId: `e${i}`, op: { op: "crdtUpdate", model: "Doc", id: rid(id), field: "votes", update } })),
+    });
+    const segment = await seq.flushL0ToR2();
+    const file = await r2.get(`workspaces/ws-damaged/segments/${segment!.id}.sbseg`);
+    const rows = codec.readRows(new Uint8Array(await file!.arrayBuffer()));
+    const votes = (id: string) => {
+      const entry = rows.find((r) => r.key.id === rid(id))!.row.fields.votes!;
+      return entry.kind === "crdt" ? entry.value : undefined;
+    };
+    expect(votes("a")?.updates.map((u) => [...u.bytes])).toEqual([[...good], [...bad]]);
+    expect(votes("a")?.checkpoint.length).toBe(0);
+    expect([votes("b")?.updates.length, [...votes("b")!.checkpoint]]).toEqual([0, [...good]]);
+  });
 });

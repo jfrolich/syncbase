@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{Error, Result};
 use crate::layer::MemLayer;
 use crate::mutation::{
-    apply_primitive_op, write_error, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route,
+    apply_primitive_op, check_crdt_op, write_error, CommandRegistry, LocalWrite, MutationOp, PendingMutation, Route,
 };
 use crate::schema::SchemaDescriptor;
 use crate::value::{RowBytes, RowKey, RowState};
@@ -210,15 +210,6 @@ impl OptimisticOverlay {
     }
 }
 
-/// Refuse an op that would store a Yjs update nothing can merge. Only builds
-/// that merge Yjs updates look at them.
-pub(crate) fn check_incoming(schema: Option<&SchemaDescriptor>, op: &MutationOp) -> Result<()> {
-    match schema {
-        Some(schema) if cfg!(feature = "yrs") => crate::mutation::check_yjs_op(schema, op),
-        _ => Ok(()),
-    }
-}
-
 /// Rows produced by applying one pending mutation.
 type Staged = BTreeMap<RowKey, RowState>;
 
@@ -314,8 +305,11 @@ where
         if let Some(reason) = write_error(schema, prim) {
             return Ok(Err(Error::Validation(reason)));
         }
-        if let Err(e) = check_incoming(new.then_some(schema), prim) {
-            return Ok(Err(e));
+        if new {
+            // Only builds that merge Yjs updates look at them.
+            if let Err(e) = check_crdt_op(schema, prim, cfg!(feature = "yrs")) {
+                return Ok(Err(e));
+            }
         }
         let key = prim.row_key();
         if !staged.contains_key(&key) {

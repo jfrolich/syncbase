@@ -197,7 +197,7 @@ pub fn Reader.any_value(mut r: Reader) fails { Error } {
                     n += 1
                     b = r.byte()?
                 }
-                if n == 10 && b > 2 { fail .Invalid }
+                if n == 10 && b > 1 { fail .Invalid }
             }
             124 => { let _ = r.take(4)? }
             123 | 122 => { let _ = r.take(8)? }

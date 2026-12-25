@@ -854,6 +854,10 @@ for await (const token of llm.stream(prompt)) text.insert(text.length, token);
 
 Local edits on `controller.doc` are captured automatically (via the codec's `onLocalUpdate`), sent as `crdtUpdate` ops, committed like any other write, and compacted into checkpoints. The server rejects a CRDT update or checkpoint for a field the schema does not declare with `@crdtField` (`invalid CRDT field`).
 
+The codec's update is opaque bytes to the server. The Rust server and the Rust engine in clients check them for the codecs they merge: they reject an update or checkpoint of a counter, a set, an order or a Yjs document that its codec cannot read (`invalid CRDT update`, `invalid CRDT checkpoint`), and the other writes of its request go in. The web client's engine leaves Yjs updates to Yjs. The TypeScript server accepts any bytes, and so does every server for your own codecs.
+
+Bytes that cannot be merged never block a flush or a compaction, whatever server or version stored them. The field then keeps its checkpoint and all of its updates as they are, so nothing is lost, but it is no longer compacted. Readers get the damaged update too, and a codec that throws for it throws in the client's `controller`.
+
 A plain write never replaces a document. The server rejects a `put` or `patch` that names a CRDT field, also with `null` (`invalid write`). A `put` that leaves the field out keeps the document. Both checks also cover what batches, commands, `beforeWrite` and trusted writes produce. The client throws before it shows such a write, so create the row first and then edit `controller.doc`.
 
 **Built-in codecs** (also understood by the Rust compactor): `createYjsCodec(Y)` (rich text, Yjs-compatible via `yrs`), `FractionalOrderCrdtCodec` (ordering a small set, see [Ordering lists](#ordering-lists)), `PnCounterCrdtCodec` (counters), `LwwSetCrdtCodec` (sets), `SimpleTextCrdtCodec`.

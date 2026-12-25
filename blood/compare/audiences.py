@@ -39,7 +39,8 @@ SCHEMA = json.dumps(dict(models=dict(
     Team=dict(name='Team', loadStrategy='instant', fields=[field('name')]),
     Issue=dict(name='Issue', loadStrategy='partial', fields=[
         field('title'), field('team', indexed=True), field('rank', 'number', indexed=True), field('done', 'boolean', indexed=True),
-        field('note', 'json', indexed=True), field('raw', 'bytes', indexed=True), field('count', 'crdt', crdtCodec='pn_counter')],
+        field('note', 'json', indexed=True), field('raw', 'bytes', indexed=True), field('count', 'crdt', crdtCodec='pn_counter'),
+        field('doc', 'crdt', crdtCodec='yrs'), field('own', 'crdt', crdtCodec='custom')],
         indexes=[dict(name='team_rank', fields=['team', 'rank']), dict(name='all_three', fields=['done', 'team', 'rank'])]),
     Own=dict(name='Own', loadStrategy='instant', fields=[field('name', indexed=True)], allowedSyncGroupPrefixes=['a', 'b']))))
 VALUES = dict(
@@ -52,8 +53,23 @@ def counter(n):
     return list(subprocess.check_output([Path(opts.rust).with_name('syncbase-server-probe'), 'bin', '/tmp', state, '1']))
 
 
-# Damaged ones would stop the compactions of both servers.
-UPDATES = [counter(n) for n in range(5)]
+UPDATES = dict(count=[counter(n) for n in range(5)], doc=[
+    [1, 1, 5, 0, 4, 1, 1, 116, 1, 97, 0],  # "a" of client 5
+    [1, 1, 6, 0, 132, 5, 0, 1, 98, 0],  # "b" of client 6 after it
+    [1, 1, 7, 0, 6, 1, 1, 116, 4, 98, 111, 108, 100, 4, 116, 114, 117, 101, 0],  # the mark bold
+    [0, 1, 5, 1, 0, 1]])  # without the "a"
+
+
+def update(field):
+    data = list(rng.choice(UPDATES.get(field, [[1, 2, 3]])))
+    kind = rng.randrange(20)
+    if kind == 0:
+        data = data[:rng.randrange(len(data))]
+    elif kind == 1:
+        data[rng.randrange(len(data))] = rng.choice([0, 1, 9, 128, 255, rng.randrange(256)])
+    elif kind == 2 and field == 'doc':
+        data[2:3] = [128, 128, 128, 128, 16]  # a client id over 32 bits
+    return data
 
 
 def slice_of(model, index, value):
@@ -90,7 +106,11 @@ def primitive(depth=0):
     elif kind < .87:
         op.update(op='delete')
     elif model == 'Issue':
-        op.update(op='crdtUpdate', field='count', update=rng.choice(UPDATES))
+        name = rng.choice(['count', 'doc', 'own'])
+        if rng.random() < .9:
+            op.update(op='crdtUpdate', field=name, update=update(name))
+        else:
+            op.update(op='crdtCheckpoint', field=name, checkpoint=update(name), coveredSeq=0)
     else:
         op.update(op='delete')
     if rng.random() < .03:  # refused

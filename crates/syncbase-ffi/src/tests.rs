@@ -1138,7 +1138,7 @@ fn server_batches_settle_acked_held_and_rejected_writes() {
     local(
         &e,
         "me:5",
-        json!({ "op": "crdtUpdate", "model": "CanvasNode", "id": rid("c1"), "field": "votes", "update": { "$bytes": [83, 66, 87, 1, 9] } }),
+        json!({ "op": "crdtUpdate", "model": "CanvasNode", "id": rid("c1"), "field": "votes", "update": { "$bytes": [83, 66, 87, 1, 9, 2, 1, 110, 9, 0, 1, 112, 9, 0] } }),
     );
 
     // What the server is sent: plain values, bytes as `$bytes` (a byte string once SBW1-encoded).
@@ -1152,7 +1152,7 @@ fn server_batches_settle_acked_held_and_rejected_writes() {
     );
     assert_eq!(
         sent[4]["op"]["update"],
-        json!({ "$bytes": [83, 66, 87, 1, 9] })
+        json!({ "$bytes": [83, 66, 87, 1, 9, 2, 1, 110, 9, 0, 1, 112, 9, 0] })
     );
     let frame =
         encode_wire_json(json!({ "type": "mutate", "mutations": sent }).to_string()).unwrap();
@@ -1192,7 +1192,7 @@ fn server_batches_settle_acked_held_and_rejected_writes() {
     // An event the replica already holds still settles the write it carries, and is not applied again.
     apply_server(
         &e,
-        json!({ "events": [{ "seq": 12, "clientEventId": "me:5", "op": { "op": "crdtUpdate", "model": "CanvasNode", "id": rid("c1"), "field": "votes", "update": [83, 66, 87, 1, 9] } }], "rejected": [], "headSeq": 12 }),
+        json!({ "events": [{ "seq": 12, "clientEventId": "me:5", "op": { "op": "crdtUpdate", "model": "CanvasNode", "id": rid("c1"), "field": "votes", "update": [83, 66, 87, 1, 9, 2, 1, 110, 9, 0, 1, 112, 9, 0] } }], "rejected": [], "headSeq": 12 }),
     );
     assert!(pending_ids(&e).is_empty());
     assert_eq!(

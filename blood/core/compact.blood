@@ -39,51 +39,81 @@ pub service CrdtHost {
     fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool;
     /// `accepts` for a row from elsewhere.
     fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool;
-    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error>;
+    /// Whether `merge` takes an update, which a new write must have. A server can send another one,
+    /// as not every server looks at them.
+    fn reads(update: [u8]) -> bool;
+    /// `None` if the inputs cannot be merged, now or later: the field keeps them then. An error fails
+    /// the job.
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Option<Vec<u8>>, Error>;
 }
 pub layer CrdtHost.Yjs: CrdtHost {
     fn accepts(update: [u8]) -> bool {
         let read = try syncbase.yjs.validate_yrs_v1_update(update)
         !(read is .Err(.Client))
     }
-    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { schema.reads_op(op) }
-    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { schema.reads_row(model, row) }
-    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> {
+    fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { schema.accepts_op(op) }
+    fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { schema.accepts_row(model, row) }
+    fn reads(update: [u8]) -> bool { (try syncbase.yjs.validate_yrs_v1_update(update)).is_ok() }
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
         if id != 1 { return .Err(.Corrupt) }
-        let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(inputs) else { return .Err(.Corrupt) }
-        .Ok(move checkpoint)
+        let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(inputs) else { return .Ok(.None) }
+        .Ok(.Some(move checkpoint))
     }
 }
 pub layer CrdtHost.None: CrdtHost {
     fn accepts(update: [u8]) -> bool { true }
     fn accepts_op(schema: SchemaDescriptor, op: MutationOp) -> bool { true }
     fn accepts_row(schema: SchemaDescriptor, model: str, row: RowState) -> bool { true }
-    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Vec<u8>, Error> { .Err(.Corrupt) }
+    fn reads(update: [u8]) -> bool { true }
+    fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Option<Vec<u8>>, Error> { .Err(.Corrupt) }
 }
 pub struct CrdtRegistry { codecs: SortedMap<str, u32> }
 pub fn CrdtRegistry.new() -> CrdtRegistry { CrdtRegistry { codecs: SortedMap.new<str, u32>() } }
 pub fn CrdtRegistry.register(mut r: CrdtRegistry, name: str, id: u32) { let _ = r.codecs.insert(normalize_crdt_codec(name), id) }
 priv fn SchemaDescriptor.is_yjs(s: SchemaDescriptor, model: str, field: str) -> bool { s.codec_for(model, field) is .Some(c) && c == "yrs" }
 
-priv fn reads(update: [u8]) -> bool { provide { CrdtHost.Yjs } { CrdtHost.accepts(update) } }
+priv fn accepted(update: [u8]) -> bool { provide { CrdtHost.Yjs } { CrdtHost.accepts(update) } }
 
-priv fn SchemaDescriptor.reads_op(s: SchemaDescriptor, op: MutationOp) -> bool {
+/// Why a new write may not store the CRDT bytes that `op` holds, if it may not: bytes that the field's
+/// codec cannot read would stay in the row for good, and no reader could use them. Any bytes may go in
+/// for a codec that is not built in. What a command writes is not known yet.
+pub fn crdt_error(schema: SchemaDescriptor, op: MutationOp) -> Option<str> needs { CrdtHost } {
     match op.action {
-        .CrdtUpdate(field, bytes) => !s.is_yjs(op.key.model, field) || reads(bytes)
-        .CrdtCheckpoint(field, bytes, _) => bytes.is_empty() || !s.is_yjs(op.key.model, field) || reads(bytes)
+        .CrdtUpdate(field, bytes) => bytes_error(schema, op.key.model, field, bytes, "update")
+        .CrdtCheckpoint(field, bytes, _) => bytes_error(schema, op.key.model, field, bytes, "checkpoint")
         .Batch(ops) => {
-            for x in ops { if !s.reads_op(x) { return false } }
+            for x in ops { if crdt_error(schema, x) is .Some(why) { return .Some(why) } }
+            .None
+        }
+        _ => .None
+    }
+}
+priv fn bytes_error(schema: SchemaDescriptor, model: str, field: str, bytes: [u8], what: str) -> Option<str> needs { CrdtHost } {
+    let .Some(codec) = schema.codec_for(model, field) else { return .None }
+    if codec == "yrs" {
+        if bytes.is_empty() || CrdtHost.reads(bytes) { return .None }
+        if !CrdtHost.accepts(bytes) { return .Some("invalid mutation: a client id in the Yjs update has more than 32 bits") }
+    } else if !is_builtin_codec(codec) || is_builtin_update(codec, bytes) { return .None }
+    .Some("invalid CRDT $what: the bytes for '$model.$field' are not of codec '$codec'")
+}
+
+priv fn SchemaDescriptor.accepts_op(s: SchemaDescriptor, op: MutationOp) -> bool {
+    match op.action {
+        .CrdtUpdate(field, bytes) => !s.is_yjs(op.key.model, field) || accepted(bytes)
+        .CrdtCheckpoint(field, bytes, _) => bytes.is_empty() || !s.is_yjs(op.key.model, field) || accepted(bytes)
+        .Batch(ops) => {
+            for x in ops { if !s.accepts_op(x) { return false } }
             true
         }
         _ => true
     }
 }
 
-priv fn SchemaDescriptor.reads_row(s: SchemaDescriptor, model: str, row: RowState) -> bool {
+priv fn SchemaDescriptor.accepts_row(s: SchemaDescriptor, model: str, row: RowState) -> bool {
     for f in row.fields {
         if !f.scalar.is_empty() || !s.is_yjs(model, f.name) { continue }
-        if !f.crdt.checkpoint.is_empty() && !reads(f.crdt.checkpoint) { return false }
-        for u in f.crdt.updates { if !reads(u.bytes) { return false } }
+        if !f.crdt.checkpoint.is_empty() && !accepted(f.crdt.checkpoint) { return false }
+        for u in f.crdt.updates { if !accepted(u.bytes) { return false } }
     }
     true
 }
@@ -97,15 +127,15 @@ pub fn CrdtRegistry.compact(r: CrdtRegistry, schema: SchemaDescriptor, model: st
     state.append_only()
     let .Some(codec) = schema.codec_for(model, field) else { return }
     let handler = r.codecs.get_cloned(codec)
-    if handler.is_none() && codec != "pn_counter" && codec != "lww_set" && codec != "fractional_order" { return }
+    if handler.is_none() && !is_builtin_codec(codec) { return }
     let inputs: Vec<Vec<u8>> = []
     if !state.checkpoint.is_empty() { inputs.push(state.checkpoint.clone()) }
-    for update in state.updates { inputs.push(update.bytes.clone()) }
-    if handler is .Some(id) {
-        // A store of the Rust version can hold such an update. The field keeps its updates then.
-        for data in inputs { if !CrdtHost.accepts(data) { return } }
-        let .Ok(bytes) = CrdtHost.merge(id, inputs) else { fail .Corrupt }
-        state.checkpoint = move bytes
-    } else { state.checkpoint = merge_builtin_crdt(codec, inputs)? }
+    for update in state.updates { if !update.bytes.is_empty() { inputs.push(update.bytes.clone()) } }
+    let merged: Option<Vec<u8>> = if handler is .Some(id) { CrdtHost.merge(id, inputs)? } else { try merge_builtin_crdt(codec, inputs) }
+    // A store can hold bytes that nothing can merge, from before they were refused or from a server
+    // that takes them. The field keeps all of it then: a checkpoint without them would say that it
+    // has them.
+    let .Some(checkpoint) = move merged else { return }
+    state.checkpoint = move checkpoint
     state.updates.clear()
 }

@@ -51,7 +51,7 @@ pub use error::{Error, Result};
 pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
 pub use manifest::{Coverage, FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord, SliceKey};
 pub use mutation::{
-    check_yjs_op, normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
+    check_crdt_op, normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
     write_error, LocalWrite, PendingMutation, Route,
 };
 pub use overlay::OptimisticOverlay;

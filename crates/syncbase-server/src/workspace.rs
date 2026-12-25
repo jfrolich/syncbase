@@ -927,10 +927,16 @@ impl Workspace {
                     reject(out, reason);
                     continue;
                 }
-                if syncbase_core::check_yjs_op(&self.schema, &op).is_err() {
-                    let reason = "invalid mutation: a client id in the Yjs update has more than 32 bits";
-                    reject(out, reason.into());
-                    continue;
+                match syncbase_core::check_crdt_op(&self.schema, &op, true) {
+                    Ok(()) => {}
+                    Err(syncbase_core::Error::Validation(reason)) => {
+                        reject(out, reason);
+                        continue;
+                    }
+                    Err(_) => {
+                        reject(out, "invalid mutation: a client id in the Yjs update has more than 32 bits".into());
+                        continue;
+                    }
                 }
                 let lookup = |key: &RowKey| match staged.get(key) {
                     Some(row) => Ok(Some(row.clone())),

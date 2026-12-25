@@ -832,3 +832,30 @@ async fn a_yjs_client_id_over_32_bits_is_rejected_and_the_others_go_in() {
     assert_eq!(out.rejected[0].client_event_id, "b");
     assert_eq!(out.rejected[0].reason, "invalid mutation: a client id in the Yjs update has more than 32 bits");
 }
+
+#[tokio::test]
+async fn bytes_that_are_not_of_the_codec_are_rejected_and_the_others_go_in() {
+    let dir = TempDir::new("damaged");
+    let schema = r#"{"models":{"m":{"name":"m","fields":[{"name":"doc","fieldType":"crdt","crdtCodec":"yrs"},
+        {"name":"n","fieldType":"crdt","crdtCodec":"pn_counter"},{"name":"own","fieldType":"crdt","crdtCodec":"custom"}]}}}"#;
+    let ws = Workspace::open(&dir.0, serde_json::from_str(schema).unwrap(), Options::default()).unwrap();
+    let update = |field: &str, update: &[u8]| syncbase_core::MutationOp::CrdtUpdate {
+        model: "m".into(), id: rid("1"), field: field.into(), update: update.into(), sync_groups: None,
+    };
+    let write = |cid: &str, op| Mutation { client_event_id: cid.into(), op: Ok(op) };
+    let batch = syncbase_core::MutationOp::Batch { model: "m".into(), id: rid("1"), ops: vec![update("own", &[1]), update("n", &[1, 2, 3])], sync_groups: None };
+    // "a" in bold, with marks that are no JSON.
+    let marks = [1, 1, 5, 0, 6, 1, 1, 116, 1, 98, 1, 123, 0];
+    let out = commit(&ws, &[], vec![
+        write("a", update("own", &[1, 2, 3])),
+        write("b", update("n", &[1, 2, 3])),
+        write("c", update("doc", &[1, 2, 3])),
+        write("d", update("doc", &marks)),
+        write("e", batch),
+        write("f", update("doc", &[1, 1, 5, 0, 4, 1, 1, 116, 1, 97, 0])),
+    ]).await;
+    assert_eq!((out.events.len(), out.head_seq), (2, 2));
+    let why: Vec<_> = out.rejected.iter().map(|r| (r.client_event_id.as_str(), r.reason.as_str())).collect();
+    let (n, doc) = ("invalid CRDT update: the bytes for 'm.n' are not of codec 'pn_counter'", "invalid CRDT update: the bytes for 'm.doc' are not of codec 'yrs'");
+    assert_eq!(why, [("b", n), ("c", doc), ("d", doc), ("e", n)]);
+}
