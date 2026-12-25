@@ -3,7 +3,7 @@
 import { misshapen, routed } from "./programs";
 import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport };
+export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport, startedOver };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -268,7 +268,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       const answer = run("beginLoad", 200);
       loading = answer instanceof Uint8Array;
       if (loading && r.int(5)) { // the snapshot comes first
-        const w = new W().u64(Math.max(0, head + r.pick([0, 0, 1, 5, -2]))), some = partitions.filter(() => r.int(2)), groups = r.pick([["g"], ["h", "g"], [], ["g", "g"]]);
+        const w = new W().u64(Math.max(0, r.int(6) ? head + r.pick([0, 0, 1, 5, -2]) : r.int(head + 1))), some = partitions.filter(() => r.int(2)), groups = r.pick([["g"], ["h", "g"], [], ["g", "g"]]);
         w.u8(some.length);
         for (const pid of some) w.str(pid).u64(r.int(head + 3));
         w.u8(groups.length);
@@ -442,6 +442,47 @@ function refusedLoads(engines: [Engine, Engine], count: Count) {
     if (left.length) throw Error(`a load that was ${refused ? "refused" : "given up"} leaves ${left}`);
     x.drop();
     count("refusedLoads");
+  }
+}
+
+/** A server that lost its data has a lower head, which a load takes. One write of that load fails, or all
+ * from it on, and it lands or not: a restart finds the old replica, the new one, or an empty
+ * one that covers nothing. Then the load goes in, and no old event comes back. */
+function startedOver(engines: [Engine, Engine], count: Count) {
+  const put = (id: string) => ({ model: "m", id: rid(id), op: "put", fields: { title: { t: "String", v: id } }, sync_groups: ["g"] });
+  const server = (seq: number, id: string) => json({ events: [{ seq, clientEventId: null, op: put(id) }], headSeq: seq, rejected: [] }).done();
+  for (const flushed of [false, true]) for (const how of ["late", "refuse"] as const) for (const once of [false, true]) for (let k = 0, whole = false; !whole; k++) {
+    const states = engines.map((e) => {
+      const what = `${e.name}: a lower head ${flushed ? "over a flushed event " : ""}with ${once ? "only " : ""}a ${how} write ${k}`, answers: (Uint8Array | string)[] = [];
+      e.objects.clear();
+      let x = e.instance()!;
+      const load = (id: string, seq: number, head: number) => [[200], [510, new W().bytes(frame([titled(seq, rid(id), "t")])).done()], [512, new W().u64(head).u8(0).u8(1).str("g").done()], [201]]
+        .every(([code, data]) => typeof x.step(code as number, data as Uint8Array | undefined) !== "number");
+      const reopen = () => { x.drop(); x = e.instance()!; if (!x) throw Error(`${what}: it does not open`); };
+      const found = () => {
+        const text = Buffer.from(x.step(0) as Uint8Array).toString("latin1"), covers = coverageOf(x);
+        answers.push(x.step(0) as Uint8Array, covers);
+        return `${["old", "event", "new", "next"].filter((id) => text.includes(rid(id)))}${covers.includes('"groups":["g"]') ? "" : " covers nothing"}`;
+      };
+      x.step(9, Uint8Array.of(1));
+      if (!load("old", 4, 5) || typeof x.step(2, server(6, "event")) === "number") throw Error(`${what}: no old replica`);
+      if (flushed) x.step(11);
+      let writes = 0;
+      e.fault = (op) => ((op === 0 || op === 3) && writes++ >= k ? (writes === k + 1 ? how : once ? undefined : "refuse") : undefined);
+      const done = load("new", 1, 1);
+      delete e.fault;
+      whole = writes <= k;
+      reopen();
+      const now = found();
+      if (now !== "new" && (done || (now !== "old,event" && now !== " covers nothing"))) throw Error(`${what}: ${now} after a load that ${done ? "succeeded" : "failed"}`);
+      if (!load("new", 1, 1) || typeof x.step(2, server(2, "next")) === "number") throw Error(`${what}: no new replica`);
+      reopen();
+      if (found() !== "new,next") throw Error(`${what}: ${found()} at last`);
+      x.drop();
+      return answers;
+    });
+    states[0]!.forEach((a, i) => same(`a lower head, ${once ? "only " : ""}${how} write ${k}, answer ${i}`, a, states[1]![i]!));
+    count("startedOver");
   }
 }
 

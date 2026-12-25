@@ -270,7 +270,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
   function loadStep() {
     if (!loading) {
       loading = run("beginLoad", 200, new W()) instanceof Uint8Array;
-      if (loading) run("load.complete", 512, new W().u64(head).u8(0).u8(1).str("g"));
+      if (loading) run("load.complete", 512, new W().u64(r.int(8) ? head : r.int(head + 1)).u8(0).u8(1).str("g"));
       return;
     }
     switch (r.int(6)) {
