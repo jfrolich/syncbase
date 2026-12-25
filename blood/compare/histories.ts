@@ -447,7 +447,8 @@ function refusedLoads(engines: [Engine, Engine], count: Count) {
 
 /** A server that lost its data has a lower head, which a load takes. One write of that load fails, or all
  * from it on, and it lands or not: a restart finds the old replica, the new one, or an empty
- * one that covers nothing. Then the load goes in, and no old event comes back. */
+ * one that covers nothing. Then the load goes in: nothing old comes back or keeps a new row out, and
+ * an unsent edit stays. */
 function startedOver(engines: [Engine, Engine], count: Count) {
   const put = (id: string) => ({ model: "m", id: rid(id), op: "put", fields: { title: { t: "String", v: id } }, sync_groups: ["g"] });
   const server = (seq: number, id: string) => json({ events: [{ seq, clientEventId: null, op: put(id) }], headSeq: seq, rejected: [] }).done();
@@ -462,11 +463,13 @@ function startedOver(engines: [Engine, Engine], count: Count) {
       const found = () => {
         const text = Buffer.from(x.step(0) as Uint8Array).toString("latin1"), covers = coverageOf(x);
         answers.push(x.step(0) as Uint8Array, covers);
+        if (!text.includes(rid("mine"))) throw Error(`${what}: the unsent edit is gone`);
         return `${["old", "event", "new", "next"].filter((id) => text.includes(rid(id)))}${covers.includes('"groups":["g"]') ? "" : " covers nothing"}`;
       };
       x.step(9, Uint8Array.of(1));
       if (!load("old", 4, 5) || typeof x.step(2, server(6, "event")) === "number") throw Error(`${what}: no old replica`);
       if (flushed) x.step(11);
+      if (typeof x.step(1, new W().str("l").str(JSON.stringify(put("mine"))).done()) === "number") throw Error(`${what}: no edit`);
       let writes = 0;
       e.fault = (op) => ((op === 0 || op === 3) && writes++ >= k ? (writes === k + 1 ? how : once ? undefined : "refuse") : undefined);
       const done = load("new", 1, 1);
@@ -475,7 +478,14 @@ function startedOver(engines: [Engine, Engine], count: Count) {
       reopen();
       const now = found();
       if (now !== "new" && (done || (now !== "old,event" && now !== " covers nothing"))) throw Error(`${what}: ${now} after a load that ${done ? "succeeded" : "failed"}`);
+      // The old server took the new row away, late in its life, and answers to a list are on their way.
+      const gone = json({ events: [], headSeq: 100, rejected: [], evictedKeys: [{ model: "m", id: rid("new"), seq: 90 }] }).done();
+      if (typeof x.step(2, gone) === "number") throw Error(`${what}: no eviction`);
+      const list = (token: Uint8Array) => x.step(209, new W().raw(token).str("p").str("id").str("x").bytes(frame([titled(1, rid("new"), "t")])).done());
+      const token = x.step(208) as Uint8Array;
       if (!load("new", 1, 1) || typeof x.step(2, server(2, "next")) === "number") throw Error(`${what}: no new replica`);
+      if (typeof list(token) !== "number") throw Error(`${what}: rows of the old server went in`);
+      if (typeof list(x.step(208) as Uint8Array) === "number") throw Error(`${what}: rows of the new server did not`);
       reopen();
       if (found() !== "new,next") throw Error(`${what}: ${found()} at last`);
       x.drop();
