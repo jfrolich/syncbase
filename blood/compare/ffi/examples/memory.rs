@@ -155,11 +155,11 @@ fn one_engine(s: &Steps, dir: Option<&str>) {
 
 fn replica(s: &Steps, dir: Option<&str>) {
     let e = SyncbaseNativeEngine::open(schema().replace("\"name\":\"Issue\"", "\"loadStrategy\":\"partial\",\"name\":\"Issue\""), dir.map(String::from)).unwrap();
-    e.replace_replica("[]".into(), 5000, "{\"p1\":5000}".into(), vec!["g1".into()], vec![]).unwrap();
+    e.try_replace("[]".into(), 5000, "{\"p1\":5000}".into(), vec!["g1".into()], vec![]).unwrap();
     let list = |team: usize| {
         let rows: Vec<Json> = (0..50).map(|i| json!([{ "model": "Issue", "id": rid(&format!("i{:06}", team * 50 + i)) }, { "updated_seq": i + 1, "sync_groups": ["g1"], "deleted_at": null, "fields": {
             "title": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": format!("Fix the login flow number {i}") } } }, "teamId": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": format!("team{team}") } } } } }])).collect();
-        e.hydrate_slice(ReplicaSlice { model: "Issue".into(), index: "teamId".into(), key: format!("team{team}") }, json!(rows).to_string()).unwrap();
+        e.hydrate_slice(Some(ReplicaSlice { model: "Issue".into(), index: "teamId".into(), key: format!("team{team}") }), json!(rows).to_string(), e.read_token().unwrap()).unwrap();
     };
     for team in 0..200 { list(team) }
     s.after("200 lists of 50 rows");
