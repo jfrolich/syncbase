@@ -26,8 +26,9 @@ OUT="$(cd "$OUT" && pwd)"
 
 # Any 64-bit x86, as Rust builds for, and not only those with AVX2.
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
-# The oldest macOS of `packages/swift/Package.swift`; the default is that of the build machine.
+# The oldest macOS and iOS of `packages/swift/Package.swift`; the default is that of the build machine.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+IOS_TARGET=17.0
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -63,7 +64,7 @@ shared() {
 
 # static <file> [flags]: one object with only the interface global, as `--rt-prefix` would make it.
 static() {
-  local file="$1" flags=() h
+  local file="$1" flags=() platform h
   shift
   mkdir -p "$(dirname "$file")"
   (cd "$ROOT/blood" && "$BLOOD" build syncbase.ffi "$MODE" --emit staticlib "$@" -o "$TMP/all.a")
@@ -71,7 +72,12 @@ static() {
   if [[ "$HOST" == macos ]]; then
     { sed 's/^/_/' "$TMP/names"; printf '_syncbase_rt_%s\n' "${HOOKS[@]}"; } >"$TMP/list"
     for h in "${HOOKS[@]}"; do flags+=(-alias "_blood_$h" "_syncbase_rt_$h"); done
-    xcrun ld -r -arch arm64 -exported_symbols_list "$TMP/list" "${flags[@]}" -all_load "$TMP/all.a" -o "$TMP/syncbase_ffi.o"
+    case "$*" in
+      *ios-sim*) platform=(ios-simulator "$IOS_TARGET" "$(xcrun --sdk iphonesimulator --show-sdk-version)") ;;
+      *ios*) platform=(ios "$IOS_TARGET" "$(xcrun --sdk iphoneos --show-sdk-version)") ;;
+      *) platform=(macos "$MACOSX_DEPLOYMENT_TARGET" "$(xcrun --sdk macosx --show-sdk-version)") ;;
+    esac
+    xcrun ld -r -arch arm64 -platform_version "${platform[@]}" -exported_symbols_list "$TMP/list" "${flags[@]}" -all_load "$TMP/all.a" -o "$TMP/syncbase_ffi.o"
     xcrun libtool -static -D -o "$file" "$TMP/syncbase_ffi.o"
     check "$file" -gU
   else
