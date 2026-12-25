@@ -70,8 +70,6 @@ differs is a bug.
 - A partitioned execution must be closed, also after an error, or its cache entries stay in use.
 - Once the head is the last sequence number of all, 2^64-1, a write with a command runs every live
   query again, also one that keeps an earlier result until the server answers.
-- With a bound on the rows a tab holds, Rust picks among rows that a tab got at once, from a result
-  it kept from another host, in a random order. Blood takes them by id.
 
 **Input**
 
@@ -121,8 +119,6 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - A command handler that throws, or an internal failure, gives an error. A release build of the
   Rust library ends the app. Our Swift package turns what an app's command throws into an error
   itself, so only an app that uses the generated bindings directly sees this.
-- A page of one partition whose `evictedKeys` holds something other than objects is an error of
-  `engineBatchFromServer`. Rust panics there, which ends the app. No server sends that.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
 - `headSeq` and `schemaVersion` do not wait for a call on another thread: they answer what the last
   call that ended left. Rust waits for the call under way.

@@ -2181,7 +2181,10 @@ impl LiveTable {
                 continue;
             }
             let Ok(rv) = e.tail_view(sub.view.tail()) else { continue };
-            for id in &sub.members {
+            // By id: past the bound on held rows, the first ones sent go first.
+            let mut ids: Vec<&String> = sub.members.iter().collect();
+            ids.sort_unstable();
+            for id in ids {
                 let key = RowKey::new(sub.model(), id.as_str());
                 let Some(r) = rv.get_raw(&key).ok().flatten().filter(|r| !r.is_deleted()) else { continue };
                 let v = row_version(&r, &mut scratch);

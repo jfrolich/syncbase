@@ -165,7 +165,6 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
   const subs = new Map<string, Record<string, unknown>>(), cursors: Record<string, unknown>[] = [];
   let head = 0, writes = 0;
   const tab = () => new W().u32(r.pick(tabs)), sub = () => 1 + r.int(5), partitions = ["p0", "p1", "p2"], cursor: Record<string, number> = {};
-  // Rust drops rows past the bound in the order of a hash set if it sends all rows of a shown result.
   const bounded = r.int(2) === 1;
   /** The tab and number of a query, mostly of one that runs. */
   const target = () => { const known = [...subs.keys()], [t, id] = known.length && r.int(6) ? r.pick(known).split("/").map(Number) : [r.pick(tabs), sub()]; return { t: t!, id: id!, w: new W().u32(t!).u32(id!) }; };
@@ -228,7 +227,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
     for (const [key, q] of subs) {
       if (Number(key[0]) !== t || r.int(5) === 0) continue;
       const w = new W().u32(t).u32(q.subId as number);
-      run("subscribe", 32, new W().u32(t).str(json({ ...q, ...(bounded ? {} : { shown: some() }) })));
+      run("subscribe", 32, new W().u32(t).str(json({ ...q, shown: some() })));
       if (r.int(3)) run("keep", 54, w);
       if (r.int(3) === 0) run("hold", 43, w);
       if (r.int(3) === 0) run("asked", 55, w);
@@ -273,7 +272,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       case 0: case 1: case 2: case 3: {
         const t = r.pick(tabs), mode = r.pick(["rows", "rows", "ids", "count", "aggregate", "get"]);
         const q = { subId: sub(), mode, spec: spec(r, ids, mode, cursors.at(-1)), ...(mode === "get" ? { ids: ids.filter(() => r.int(3) === 0) } : {}), ...(r.int(4) === 0 ? { confirmed: true } : {}),
-          ...(r.int(4) === 0 ? { overlay: r.pick(overlays) } : {}), ...(r.int(5) === 0 ? { syncFilter: { syncGroups: ["g"], subscriptions: [] } } : {}), ...(!bounded && r.int(5) === 0 ? { shown: some() } : {}) };
+          ...(r.int(4) === 0 ? { overlay: r.pick(overlays) } : {}), ...(r.int(5) === 0 ? { syncFilter: { syncGroups: ["g"], subscriptions: [] } } : {}), ...(r.int(5) === 0 ? { shown: some() } : {}) };
         const bad = r.int(12) === 0;
         const answer = run(bad ? "subscribe~" : "subscribe", 32, new W().u32(t).str(bad ? readAlike(misshapen(q, r)) : json(q)));
         if (!bad && answer instanceof Uint8Array) subs.set(`${t}/${q.subId}`, q);
