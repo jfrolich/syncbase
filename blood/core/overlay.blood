@@ -8,15 +8,19 @@ pub struct OptimisticOverlay {
 
 pub fn OptimisticOverlay.new() -> OptimisticOverlay { OptimisticOverlay {} }
 
-pub fn OptimisticOverlay.drop_pending_where(mut ov: OptimisticOverlay, reject: |PendingMutation| -> bool) -> u64 {
-    let before = ov.pending.len()
-    ov.pending.retain { item => !reject(item) }
-    before-ov.pending.len()
+/// Drop pending writes and return them. The next `rebase` builds the rows again.
+pub fn OptimisticOverlay.drop_pending_where(mut ov: OptimisticOverlay, reject: |PendingMutation| -> bool) -> Vec<PendingMutation> {
+    let dropped: Vec<PendingMutation> = []
+    if !ov.pending.any({ p => reject(p) }) { return dropped }
+    let kept: Vec<PendingMutation> = []
+    for p in move std.mem.take(mut ov.pending) { if reject(p) { dropped.push(move p) } else { kept.push(move p) } }
+    ov.pending = move kept
+    dropped
 }
 
 priv fn stage_pending(mem: MemLayer, p: PendingMutation, head: u64, schema: SchemaDescriptor, commands: CommandRegistry,
     base: |RowKey| -> Result<Option<RowState>, Error>) -> std.BTreeMap<RowKey,RowState> needs { CommandHost, CrdtHost } fails { OverlayError } {
-    stage_one(p.op,head.saturating_add(p.local_seq),schema,commands,{ key =>
+    stage_one(p,head.saturating_add(p.local_seq),schema,commands,{ key =>
         let found = try mem.row(key)
         match move found {
             .Ok(row) => if row.is_some() { .Ok(move row) } else { base(key) }
@@ -29,32 +33,95 @@ priv fn commit_pending(mut mem: MemLayer, move staged: std.BTreeMap<RowKey,RowSt
     while staged.pop_first() is .Some(pair) { mem.upsert(pair.0,pair.1,schema)? }
 }
 
-pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event_id: str, move op: MutationOp,
+/// Add a write and apply it on top of the others, or, if it had a number before, in its old place
+/// below those with a higher one. Returns it, and the rows that may have changed. Fails for a write that
+/// the server would refuse, or a command that comes down to one, and changes nothing then.
+pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event_id: str, move write: LocalWrite,
     head: u64, schema: SchemaDescriptor, commands: CommandRegistry,
     base: |RowKey| -> Result<Option<RowState>, Error>) -> (PendingMutation,Vec<RowKey>) needs { CommandHost, CrdtHost } fails { Error } {
-    let p = PendingMutation { local_seq: ov.next_local_seq, client_event_id, op }
-    let keys: Vec<RowKey> = []
-    if p.op.action is .Put(_) | .Patch(_) | .Delete {
-        // A primitive needs no expansion or multi-key staging map. Keep
-        // the old overlay row to update postings without a second decode.
-        let old = ov.materialized.row(p.op.key)?
-        let row = RowState {}
-        if old is .Some(held) { row = held.clone() }
-        else {
-            let .Ok(prior) = base(p.op.key) else { fail .Corrupt }
-            if move prior is .Some(found) { row = move found }
+    if write_error(schema,write.op).is_some() { fail .Corrupt }
+    if write.route.is_some() {
+        let found = ov.materialized.row(write.op.key)?
+        if found.is_none() {
+            let .Ok(prior) = base(write.op.key) else { fail .Corrupt }
+            found = move prior
         }
-        write_primitive_op(mut row,head.saturating_add(p.local_seq),p.op)?
-        ov.materialized.put(p.op.key,old,row,schema)?
-        keys.push(p.op.key.clone())
-    } else {
-        let staged = stage_pending(ov.materialized,p,head,schema,commands,base) catch { _ => fail .Corrupt }
-        keys = staged.keys_cloned()
-        commit_pending(mut ov.materialized,move staged,schema)?
+        let shown: Option<str> = .None
+        if found is .Some(row) && row.visible() && row.partitioned { shown = .Some(row.partition.clone()) }
+        let .Ok(partition) = write.find_partition(shown) else { fail .Corrupt }
+        write.partition = move partition
     }
-    ov.next_local_seq += 1
-    ov.pending.push(p.clone())
+    let LocalWrite { op, partition, local_seq, .. } = move write
+    let p = PendingMutation { local_seq: local_seq ?? ov.next_local_seq, client_event_id, op, partition }
+    let at = ov.pending.len()
+    while at > 0 && ov.pending[at-1].local_seq > p.local_seq { at -= 1 }
+    let keys: Vec<RowKey> = []
+    if at < ov.pending.len() {
+        let none = std.BTreeSet.new<str>()
+        let below = replay_pending(ov.pending.slice(0,at),none,head,schema,commands,base)?
+        let staged = stage_pending(below,p,head,schema,commands,base) catch { _ => fail .Corrupt }
+        p.rows = unnamed_rows(p.op,staged)
+        let all = ov.pending.clone()
+        all.insert(at,p.clone()) catch { NotFound { .. } => fail .Corrupt }
+        let rebuilt = replay_pending(all,none,head,schema,commands,base)?
+        keys = both_keys(ov.materialized,rebuilt)
+        ov.pending = move all
+        ov.materialized = move rebuilt
+    } else {
+        if p.op.action is .Put(_) | .Patch(_) | .Delete {
+            // A primitive needs no expansion or multi-key staging map. Keep
+            // the old overlay row to update postings without a second decode.
+            let old = ov.materialized.row(p.op.key)?
+            let row = RowState {}
+            if old is .Some(held) { row = held.clone() }
+            else {
+                let .Ok(prior) = base(p.op.key) else { fail .Corrupt }
+                if move prior is .Some(found) { row = move found }
+            }
+            let foreign = row.is_foreign(p.partition)
+            if !foreign || !row.visible() {
+                if foreign { row = RowState {} }
+                if p.partition is .Some(name) { row.partitioned = true; row.partition = name.clone() }
+                write_primitive_op(mut row,head.saturating_add(p.local_seq),p.op)?
+                ov.materialized.put(p.op.key,old,row,schema)?
+                keys.push(p.op.key.clone())
+            }
+        } else {
+            let staged = stage_pending(ov.materialized,p,head,schema,commands,base) catch { _ => fail .Corrupt }
+            p.rows = unnamed_rows(p.op,staged)
+            keys = staged.keys_cloned()
+            commit_pending(mut ov.materialized,move staged,schema)?
+        }
+        ov.pending.push(p.clone())
+    }
+    ov.next_local_seq = std.num.max(ov.next_local_seq,p.local_seq.saturating_add(1))
     (move p,move keys)
+}
+
+priv fn add_named(op: MutationOp, mut keys: std.BTreeSet<RowKey>) {
+    let _ = keys.insert(op.key.clone())
+    if op.action is .Batch(ops) { for inner in ops { add_named(inner,mut keys) } }
+}
+/// The rows of `staged` that `op` does not name: those that a command in it changed.
+priv fn unnamed_rows(op: MutationOp, staged: std.BTreeMap<RowKey,RowState>) -> Vec<RowKey> {
+    let named = std.BTreeSet.new<RowKey>()
+    add_named(op,mut named)
+    let out: Vec<RowKey> = []
+    staged.for_each { key, _ => if !named.contains(key) { out.push(key.clone()) } }
+    out
+}
+priv fn MemLayer.push_keys(l: MemLayer, mut keys: Vec<RowKey>) {
+    let at = l.first()
+    while !l.at_end(at) { keys.push(l.key_at(at)); at = l.next(at) }
+}
+
+priv fn both_keys(a: MemLayer, b: MemLayer) -> Vec<RowKey> {
+    let keys: Vec<RowKey> = []
+    a.push_keys(mut keys)
+    b.push_keys(mut keys)
+    keys.sort()
+    keys.dedup()
+    keys
 }
 
 // Rebuild off to the side: a read failure must leave both pending edits
@@ -78,19 +145,7 @@ pub fn OptimisticOverlay.rebase(mut ov: OptimisticOverlay, settled: std.BTreeSet
     schema: SchemaDescriptor, commands: CommandRegistry,
     base: |RowKey| -> Result<Option<RowState>, Error>) -> Vec<RowKey> needs { CommandHost } fails { Error } {
     let rebuilt = replay_pending(ov.pending,settled,head,schema,commands,base)?
-    let touched: Vec<RowKey> = []
-    let at = ov.materialized.first()
-    while !ov.materialized.at_end(at) {
-        touched.push(ov.materialized.key_at(at))
-        at = ov.materialized.next(at)
-    }
-    at = rebuilt.first()
-    while !rebuilt.at_end(at) {
-        touched.push(rebuilt.key_at(at))
-        at = rebuilt.next(at)
-    }
-    touched.sort()
-    touched.dedup()
+    let touched = both_keys(ov.materialized,rebuilt)
     ov.pending.retain { p => !settled.contains(p.client_event_id) }
     ov.materialized = move rebuilt
     touched

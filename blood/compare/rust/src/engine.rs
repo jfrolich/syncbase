@@ -78,6 +78,13 @@ fn schema() -> SchemaDescriptor {
             lazy: false,
             crdt_codec: None,
             full_text: true,
+        }, FieldSchema {
+            name: "body".into(),
+            field_type: FieldType::Crdt,
+            indexed: false,
+            lazy: false,
+            crdt_codec: None,
+            full_text: false,
         }],
         indexes: vec![],
         allowed_sync_group_prefixes: vec![],
@@ -115,12 +122,20 @@ pub unsafe extern "C" fn sb_engine_drop(h: u64) {
     drop(Box::from_raw(h as *mut (Engine, LiveTable)));
 }
 
-fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
+pub fn local_write(r: &mut BinReader<'_>) -> Result<LocalWrite> {
+    LocalWrite::from_json(&r.read_str()?).map_err(|e| Error::Serialization(e.to_string()))
+}
+pub fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
     w.write_u32(list.len() as u32);
     for p in list {
         w.write_u64(p.local_seq);
         w.write_str(&p.client_event_id);
         w.write_bytes(&encode(&p.op));
+        w.write_str(p.partition.as_deref().unwrap_or("-"));
+        w.write_u32(p.rows.len() as u32);
+        for key in &p.rows {
+            key.encode(w);
+        }
     }
 }
 pub fn affected(w: &mut BinWriter, rows: Vec<AffectedRow>) {
@@ -165,7 +180,7 @@ fn operation(
     match code {
         0 => state(e, w)?,
         1 => {
-            let (p, a) = e.apply_local(r.read_str()?, json::<MutationOp>(r)?)?;
+            let (p, a) = e.apply_local(r.read_str()?, local_write(r)?)?;
             w.write_u64(p.local_seq);
             affected(w, a);
         }
@@ -177,7 +192,7 @@ fn operation(
         4 => w.write_u64(e.commit_authoritative(Some(r.read_str()?), json(r)?)?.seq),
         5 => e.create_overlay(r.read_str()?, r.read_bool()?)?,
         6 => {
-            let (p, a) = e.apply_local_to_overlay(&r.read_str()?, r.read_str()?, json::<MutationOp>(r)?)?;
+            let (p, a) = e.apply_local_to_overlay(&r.read_str()?, r.read_str()?, local_write(r)?)?;
             w.write_u64(p.local_seq);
             affected(w, a);
         }
@@ -420,7 +435,7 @@ fn live_operation(
 
 fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
     let mut ov = OptimisticOverlay::new();
-    let schema = SchemaDescriptor::new();
+    let schema = schema();
     let mut commands = CommandRegistry::new();
     commands.register("append", Append);
     let base = RowState::decode(r)?;
@@ -438,7 +453,7 @@ fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         };
         let result = match code {
             0 => ov
-                .push_local(id, json::<MutationOp>(r)?, head, &schema, &commands, resolve)
+                .push_local(id, local_write(r)?, head, &schema, &commands, resolve)
                 .map(|(_, keys)| keys),
             1 => ov.rebase(&[id].into(), head, &schema, &commands, resolve),
             2 => {
@@ -446,7 +461,7 @@ fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
                 Ok(Default::default())
             }
             3 => {
-                ov.drop_pending_where(|p| p.client_event_id == id);
+                pending(w, &ov.drop_pending_where(|p| p.client_event_id == id));
                 Ok(Default::default())
             }
             4 => {
@@ -472,12 +487,7 @@ fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
                 k.encode(w);
             }
         }
-        w.write_u32(ov.pending_len() as u32);
-        for p in ov.pending() {
-            w.write_u64(p.local_seq);
-            w.write_str(&p.client_event_id);
-            w.write_bytes(&serde_json::to_vec(&p.op).unwrap());
-        }
+        pending(w, ov.pending());
         w.write_u32(ov.overlay_rows().len() as u32);
         for (key, v) in ov.overlay_rows() {
             key.encode(w);

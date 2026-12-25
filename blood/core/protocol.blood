@@ -22,6 +22,19 @@ pub fn SyncFilter.allows_subscriptions(f: SyncFilter, hashes: [u32]) -> bool {
     false
 }
 pub struct RejectedEvent { client_event_id: str, reason: str }
-pub struct ServerBatch { events: Vec<CommittedEvent> = [], rejected: Vec<RejectedEvent> = [], head_seq: u64 = 0 }
+/// A row left the reader's audience at `seq` of its partition. Pages of one source can say both once.
+pub struct Eviction { key: RowKey, partition_id: Option<str> = .None, seq: Option<u64> = .None }
+pub struct ServerBatch {
+    events: Vec<CommittedEvent> = [], rejected: Vec<RejectedEvent> = [], head_seq: u64 = 0
+    /// The host of an unlogged engine left out the events it had already, by the cursor of their source.
+    source_filtered: bool = false
+    /// Up to where the page covers each partition, in place of `head_seq`.
+    partition_seqs: Option<std.BTreeMap<str,u64>> = .None
+    evicted_keys: Vec<Eviction> = []
+}
+/// Whether the rows, evictions and cursors of a page are stored in one save of the manifest.
+pub fn ServerBatch.is_atomic(b: ServerBatch, completions: Vec<(RowKey,RowState)>) -> bool {
+    b.partition_seqs.is_some() || !b.evicted_keys.is_empty() || !completions.is_empty()
+}
 pub struct AffectedRow { key: RowKey, deleted: bool }
 pub struct AwarenessFrame { channel: str, client_id: str, user_id: str, payload: Vec<u8>, timestamp_ms: u64 }

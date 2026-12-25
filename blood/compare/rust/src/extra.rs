@@ -1,6 +1,6 @@
 //! Engine calls that hosts make less often; see `trial/engine_extra.blood`.
 use crate::{
-    engine::{affected, Engine},
+    engine::{affected, local_write, pending, Engine},
     store::json,
     BinReader, BinWriter,
 };
@@ -33,6 +33,9 @@ impl CrdtMerger for JoinedText {
     }
 }
 
+fn texts(r: &mut BinReader<'_>) -> Result<Vec<String>> {
+    (0..r.read_u8()?).map(|_| r.read_str()).collect()
+}
 fn view(r: &mut BinReader<'_>) -> Result<(u8, String)> {
     Ok((r.read_u8()?, r.read_str()?))
 }
@@ -122,6 +125,82 @@ pub fn operation(
             Some(JobRequest::Evict { .. }) => "evict",
         }),
         69 => affected(w, e.hydrate_rows_frame(r.read_bytes()?, None)?),
+        74 => affected(w, e.hydrate_partial_rows(decode_rows(&r.read_bytes()?)?)?),
+        75 => {
+            let mut models = vec![];
+            for _ in 0..r.read_u8()? {
+                models.push(r.read_str()?);
+            }
+            let mut slices = vec![];
+            for _ in 0..r.read_u8()? {
+                slices.push((r.read_str()?, r.read_str()?, r.read_str()?));
+            }
+            for k in e.uncovered_rows(&models, &slices)? {
+                k.encode(w);
+            }
+        }
+        76 => {
+            let done = e.apply_local("refused", local_write(r)?);
+            let known = ["invalid row ID", "invalid CRDT field", "invalid write", "duplicate_id", "partition_required"];
+            w.write_str(match &done {
+                Err(Error::Validation(why)) if known.iter().any(|k| why.starts_with(k)) => why,
+                _ => "",
+            });
+            w.write_bool(done.is_ok());
+        }
+        77 => {
+            let rows = decode_rows(&r.read_bytes()?)?;
+            let head = r.read_u64()?;
+            let mut partitions = std::collections::BTreeMap::new();
+            for _ in 0..r.read_u8()? {
+                partitions.insert(r.read_str()?, r.read_u64()?);
+            }
+            let groups = if r.read_bool()? { Some(texts(r)?.into_iter().collect()) } else { None };
+            let mut slices = vec![];
+            for _ in 0..r.read_u8()? {
+                slices.push((r.read_str()?, r.read_str()?, r.read_str()?));
+            }
+            affected(w, e.replace_replica(rows, head, partitions, Coverage { groups, slices })?);
+        }
+        78 => {
+            let slice = (r.read_str()?, r.read_str()?, r.read_str()?);
+            affected(w, e.hydrate_slice(slice, decode_rows(&r.read_bytes()?)?)?);
+        }
+        79 => {
+            let (rows, lacks) = e.confirm_groups(&texts(r)?.into_iter().collect())?;
+            affected(w, rows);
+            w.write_bool(lacks);
+        }
+        81 => e.trim_replica(r.read_u8()?.into(), r.read_u8()?.into())?,
+        82 => {
+            for (model, index, key) in e.held_slices()? {
+                w.write_str(&model);
+                w.write_str(&index);
+                w.write_str(&key);
+            }
+        }
+        83 => {
+            pending(w, &e.take_dropped_writes());
+            for clash in e.take_id_clashes() {
+                clash.key.encode(w);
+                w.write_str(&clash.shown);
+                w.write_str(&clash.hidden);
+            }
+        }
+        84 => {
+            let batch: ServerBatch = json(r)?;
+            let rows = decode_rows(&r.read_bytes()?)?;
+            affected(w, live::LiveTable::new().apply_server_page(e, &batch, rows)?);
+        }
+        85 => {
+            let known = ["missing event partition", "event outside covered prefix", "ambiguous eviction partition",
+                "missing eviction partition", "eviction outside covered prefix"];
+            if let Err(Error::Validation(why)) = e.apply_server_batch(&json(r)?) {
+                if known.contains(&why.as_str()) {
+                    w.write_raw(why.as_bytes());
+                }
+            }
+        }
         72 => {
             for k in e.objects_pending_release() {
                 w.write_str(&k);

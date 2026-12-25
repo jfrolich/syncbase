@@ -13,6 +13,9 @@ priv fn write_pending(items: Vec<syncbase.core.PendingMutation>, mut w: std.byte
         w.push_u64_le(p.local_seq)
         syncbase.core.write_blob(mut w,p.client_event_id)
         syncbase.core.write_blob(mut w,p.op.to_json())
+        syncbase.core.write_blob(mut w,p.partition ?? "-")
+        w.push_u32_le(p.rows.len().to_u32())
+        for key in p.rows { key.encode(mut w) }
     }
 }
 priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.core.SchemaDescriptor,
@@ -20,8 +23,7 @@ priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.c
     code: u8, head: u64, move id: str, resolve: |syncbase.core.RowKey| -> Result<Option<syncbase.core.RowState>,syncbase.core.Error>) -> Vec<syncbase.core.RowKey> needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
     match code {
         0 => {
-            let op = syncbase.core.MutationOp.parse(syncbase.core.Json.parse(r.blob()?)?)?
-            let pair = provide { syncbase.core.CrdtHost.None } { ov.push_local(move id,move op,head,schema,commands,resolve)? }
+            let pair = provide { syncbase.core.CrdtHost.None } { ov.push_local(move id,local_write(mut r)?,head,schema,commands,resolve)? }
             return move pair.1
         }
         1 => {
@@ -30,7 +32,7 @@ priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.c
             return ov.rebase(settled,head,schema,commands,resolve)?
         }
         2 => ov.materialized.clear()
-        3 => { let _ = ov.drop_pending_where { p => p.client_event_id == id } }
+        3 => write_pending(ov.drop_pending_where { p => p.client_event_id == id },mut w)
         4 => ov.materialized.reindex(schema)?
         _ => {
             let key = syncbase.core.RowKey { model: "m", id }
@@ -42,7 +44,7 @@ priv fn overlay_step(mut ov: syncbase.core.OptimisticOverlay, schema: syncbase.c
 }
 priv fn overlays(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { syncbase.core.CommandHost } fails { syncbase.core.Error } {
     let ov = syncbase.core.OptimisticOverlay.new()
-    let schema = syncbase.core.SchemaDescriptor.new()
+    let schema = engine_schema()
     let commands = syncbase.core.CommandRegistry.new()
     commands.register("append",7)
     let base = r.row()?

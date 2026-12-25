@@ -16,35 +16,35 @@ priv fn reaches_seq(r: RowState, seq: u64) -> bool {
     for f in r.fields { if f.seq >= seq { return true } }
     false
 }
-priv fn apply_event_op(mut row: RowState, ev: CommittedEvent, prim: MutationOp) fails { Error } {
-    // A delete from the source of a cross-partition move cannot
-    // remove the live destination row.
-    if ev.partition_id is .Some(pid) && prim.action is .Delete && row.visible() && row.partitioned && row.partition != pid { return }
-    write_primitive_op(mut row,ev.seq,prim)?
-    if prim.action is .Put(_) && ev.partition_id is .Some(pid) { row.partitioned = true; row.partition = pid.clone() }
-}
 // One write of one row: what the steps below do for it, without maps and copies. A failure may
 // leave `staged` without the row, since whoever stages drops all of it then.
-priv fn stage_primitive(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, replica: bool,
+priv fn stage_primitive(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, replica: bool, mut clashes: Clashes,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) needs { CrdtHost } fails { Error } {
     if !CrdtHost.accepts_op(schema,ev.op) { fail .Corrupt }
     let prior = staged.rows.remove(ev.op.key)
-    if prior.is_none() {
+    let first = prior.is_none()
+    if first {
         let .Ok(found) = lookup(ev.op.key) else { fail .Corrupt }
         if found.flushed { staged.bases.insert(ev.op.key.clone(),found.indexed_base()) }
         prior = move found.row
     }
     let row = move prior ?? (if replica { RowState.absent() } else { RowState {} })
     let tied: Option<RowState> = if reaches_seq(row,ev.seq) { .Some(row.clone()) } else { .None }
-    apply_event_op(mut row,ev,ev.op)?
+    let claim = claim_row(mut row,ev,ev.op,replica,mut clashes)
+    if claim == .Skipped {
+        if first { let _ = staged.bases.remove(ev.op.key) } else { staged.rows.insert(ev.op.key.clone(),move row) }
+        return
+    }
+    if claim == .Replaced { tied = .None }
+    write_primitive_op(mut row,ev.seq,ev.op)?
     if ev.sync_groups is .Some(groups) { assign_sync_groups(mut row,ev.seq,groups) }
     if tied is .Some(base) { row.merge_from(base)? }
     staged.rows.insert(ev.op.key.clone(),move row)
 }
 /// Returns the primitive ops the event came down to, or none if it is one itself.
-priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, commands: CommandRegistry, replica: bool,
+priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDescriptor, commands: CommandRegistry, replica: bool, mut clashes: Clashes,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> Vec<MutationOp> needs { CommandHost, CrdtHost } fails { Error } {
-    if ev.op.action is .Put(_) | .Patch(_) | .Delete { stage_primitive(mut staged,ev,schema,replica,lookup)?; return [] }
+    if ev.op.action is .Put(_) | .Patch(_) | .Delete { stage_primitive(mut staged,ev,schema,replica,mut clashes,lookup)?; return [] }
     let expanded = commands.expand_with(ev.op,ev.seq,{ key =>
         if staged.rows.get_cloned(key) is .Some(row) { .Ok(.Some(move row)) }
         else { match move lookup(key) { .Ok(x) => .Ok(move x.row), .Err(e) => .Err(e) } }
@@ -65,12 +65,16 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDe
             if prior is .Some(base) && reaches_seq(base,ev.seq) { tied.insert(prim.key.clone(),base.clone()) }
         }
         let .Some(row) = move prior else { fail .Corrupt }
-        apply_event_op(mut row,ev,prim)?
+        let claim = claim_row(mut row,ev,prim,replica,mut clashes)
+        if claim == .Replaced { let _ = tied.remove(prim.key) }
+        if claim != .Skipped { write_primitive_op(mut row,ev.seq,prim)? }
         local.rows.insert(prim.key.clone(),move row)
     }
     // Intra-event writes replace at equal sequence. State at the same
     // sequence from outside this event must instead join by the row tie rule.
     while local.rows.pop_first() is .Some(pair) {
+        // The row of another partition stays.
+        if pair.1.is_foreign(ev.partition_id) { let _ = local.bases.remove(pair.0); continue }
         if pair.0 == ev.op.key && ev.sync_groups is .Some(groups) { assign_sync_groups(mut pair.1,ev.seq,groups) }
         if tied.get_view(pair.0) is .Some(base) { pair.1.merge_from(base)? }
         staged.rows.insert(move pair.0,move pair.1)
@@ -85,32 +89,59 @@ pub struct StagedBatch {
     settled: std.BTreeSet<str> = std.BTreeSet.new<str>()
     // What to log, if that is not all events of the batch as they are.
     log: Option<Vec<CommittedEvent>> = .None
+    clashes: Clashes = Clashes {}
 }
 
-// Even a duplicate event acknowledges the client IDs it carries. Advance
+/// Why an event may not be in a page that says up to where it covers each partition.
+priv fn uncovered_event(vector: std.BTreeMap<str,u64>, ev: CommittedEvent) -> Option<str> {
+    let .Some(pid) = ev.partition_id else { return .Some("missing event partition") }
+    if vector.get_cloned(pid) is .Some(seq) && seq >= ev.seq { return .None }
+    .Some("event outside covered prefix")
+}
+
+/// How a batch is staged: for an engine without a log, or as one page (`ServerBatch.is_atomic`).
+@derive(Copy)
+pub struct Staging { unlogged: bool = false, atomic: bool = false }
+
+// Even a duplicate event acknowledges the client ID it carries. Advance
 // the watermark as each event is staged, not just at the end of the batch.
-pub fn stage_batch(batch: ServerBatch, manifest: Manifest, unlogged: bool, schema: SchemaDescriptor, commands: CommandRegistry,
+//
+// An `atomic` page is not logged: its rows are stored with its cursors. Otherwise staging ends
+// at an event that replaces a row of another partition: the batch must be staged as one such page.
+pub fn stage_batch(batch: ServerBatch, manifest: Manifest, how: Staging, schema: SchemaDescriptor, commands: CommandRegistry,
     lookup: |RowKey| -> Result<ResolvedRow,Error>) -> StagedBatch needs { CommandHost, CrdtHost } fails { Error } {
     let out = StagedBatch { head: manifest.head_seq }
+    let filtered = how.unlogged && batch.source_filtered
+    let quiet = how.unlogged || how.atomic
+    let cursors = if batch.partition_seqs.is_some() { manifest.partition_seqs.clone() } else { std.BTreeMap.new<str,u64>() }
     let bare = CommandRegistry.new()
     for rejected in batch.rejected { let _ = out.settled.insert(rejected.client_event_id.clone()) }
     for i in 0..batch.events.len() {
         let event = batch.events[i]
-        for id in move event.confirmed_client_ids() { let _ = out.settled.insert(move id) }
-        if event.seq <= out.head {
-            if !unlogged && out.log.is_none() { out.log = .Some(batch.events.slice(0,i)) }
+        if event.client_event_id is .Some(id) { let _ = out.settled.insert(id.clone()) }
+        let old = false
+        if batch.partition_seqs is .Some(vector) {
+            if uncovered_event(vector,event).is_some() { fail .Corrupt }
+            if event.partition_id is .Some(pid) {
+                old = event.seq <= (cursors.get_cloned(pid) ?? 0)
+                if !old { cursors.insert(pid.clone(),event.seq) }
+            }
+        } else { old = event.seq <= out.head && !filtered }
+        if old {
+            if !quiet && out.log.is_none() { out.log = .Some(batch.events.slice(0,i)) }
             continue
         }
-        let expanded = stage_event(mut out.changes,event,schema,commands,manifest.replica,lookup)?
-        out.head = event.seq
-        if unlogged { continue }
+        let expanded = stage_event(mut out.changes,event,schema,commands,manifest.replica,mut out.clashes,lookup)?
+        if out.clashes.replaced && !how.atomic { return out }
+        out.head = std.num.max(out.head,event.seq)
+        if quiet { continue }
         if out.log.is_none() && unknown_command(bare,event.op).is_some() { out.log = .Some(batch.events.slice(0,i)) }
         if out.log.take() is .Some(log) {
             log.push(expanded_event(event,move expanded))
             out.log = .Some(move log)
         }
     }
-    if unlogged { out.log = .Some([]) }
+    if quiet { out.log = .Some([]) }
     out.head = std.num.max(out.head,batch.head_seq)
     out
 }

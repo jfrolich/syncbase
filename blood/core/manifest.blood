@@ -52,10 +52,23 @@ pub enum ReplayKind {
 @derive(Eq)
 pub struct ReplayRecord { seq: u64, kind: ReplayKind, object: str, count: u64 }
 
+/// The rows of the server that a replica holds.
+@derive(Eq)
+pub struct Coverage {
+    /// The sync groups whose rows it holds, as the server confirmed them. `None`: no bootstrap of this
+    /// schema version was saved, so the client must fetch one, whatever `head_seq` says.
+    groups: Option<std.BTreeSet<str>> = .None
+    /// The lists of partial models it holds whole, `(model, index, key)`, the one loaded longest ago
+    /// first. Rows held by their id are not named: `held_slices` finds them.
+    slices: Vec<(str,str,str)> = []
+}
+
 /// What an engine's storage holds.
 pub struct Manifest {
     generation: u64 = 0
     head_seq: u64 = 0
+    /// Up to where the rows hold the events of each partition, on a replica of a partitioned workspace.
+    partition_seqs: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
     flushed_seq: u64 = 0
     tombstone_watermark: u64 = 0
     schema_version: u32 = 1
@@ -65,6 +78,8 @@ pub struct Manifest {
     replay: Vec<ReplayRecord> = []
     /// Whether this is a client's partial copy of the server's rows.
     replica: bool = false
+    /// What a native client's replica is complete for.
+    coverage: Coverage = Coverage {}
 }
 
 pub fn Manifest.new() -> Manifest { Manifest { index: IndexManifest {} } }

@@ -122,7 +122,12 @@ fn run(op: u32, data: &[u8]) -> Option<Vec<u8>> {
             if let Some(s) = a.to_index_key() {
                 w.write_str(&s);
             }
-            w.write_str(&to_json(a).to_string());
+            w.write_str(&to_json(a.clone()).to_string());
+            if let Value::F64(x) = a {
+                let mut text = String::new();
+                syncbase_core::value::write_number(&mut text, x);
+                w.write_str(&text);
+            }
         }
         1 => from_json(serde_json::from_slice(data).ok()?).encode(&mut w),
         2 => {

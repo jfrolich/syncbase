@@ -10,17 +10,18 @@ priv fn read_texts(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core
     out
 }
 
+// A field with a codec is a CRDT field. The model `p` is loaded in parts.
 priv fn read_schema(mut r: syncbase.core.Input) -> syncbase.core.SchemaDescriptor fails { syncbase.core.Error } {
     let s = syncbase.core.SchemaDescriptor.new()
     let n = r.word()?
     for _ in 0..n {
         let m = syncbase.core.ModelSchema { name: r.text()? }
+        if m.name == "p" { m.load_strategy = .Partial }
         let fields = r.word()?
         for _ in 0..fields {
-            m.fields.push(syncbase.core.FieldSchema {
-                name: r.text()?, field_type: .String, indexed: r.flag()?, full_text: r.flag()?,
-                crdt_codec: if r.flag()? { .Some(r.text()?) } else { .None }
-            })
+            let f = syncbase.core.FieldSchema { name: r.text()?, field_type: .String, indexed: r.flag()?, full_text: r.flag()? }
+            if r.flag()? { f.field_type = .Crdt; f.crdt_codec = .Some(r.text()?) }
+            m.fields.push(f)
         }
         let indexes = r.word()?
         for _ in 0..indexes { m.indexes.push(syncbase.core.IndexSchema { name: r.text()?, fields: read_texts(mut r)? }) }

@@ -122,8 +122,9 @@ pub fn SyncbaseEngine.row_over_base(e: SyncbaseEngine, key: RowKey, base: RowSta
     let merged = base.clone()
     if v.get_raw(key,mut caches)? is .Some(row) { merged.merge_from(row.decode()?)? }
     if which == .Optimistic && e.overlay.materialized.contains_key(key) {
+        let broken: Option<ObjectError> = .None
         let row = e.overlay.replay_key(key,e.head_seq(),e.schema,e.commands,{ k =>
-            if k == key { .Ok(.Some(merged.clone())) } else { raw_lookup(v,mut caches,k) }
+            if k == key { .Ok(.Some(merged.clone())) } else { pending_base(v.memtable,v.manifest,v.transformer,mut caches,k,mut broken) }
         })?
         if move row is .Some(r) && r.visible() { return .Some(move r) }
         return .None

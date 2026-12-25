@@ -29,7 +29,6 @@ priv fn shown(b: Batch) -> str {
 test "an answer is written in SBW1 as its value would be" {
     let op = syncbase.core.MutationOp { key: syncbase.core.RowKey { model: "M", id: "\"é" }, action: .Put([("a",.I64(5000000000)),("b",.F64(-0.0)),("c",.Json("[1,{\"x\":null}]")),("d",.F64(1.5)),("e",.Bytes([1])),("f",.Null),("g",.I64(-7))]), groups: .Some(["g"]) }
     let event = syncbase.core.CommittedEvent.new(3,.None,op)
-    event.coalesced_client_event_ids = .Some(["x","y"])
     let texts: Vec<Vec<u8>> = []
     for binary in [false,true] {
         let b = Batch.new(binary,9)

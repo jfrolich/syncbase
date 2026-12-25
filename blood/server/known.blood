@@ -62,7 +62,7 @@ fn Known.reserve(mut s: Known, more: u64) {
         s.slots[at] = w
     }
 }
-fn Known.add(mut s: Known, e: syncbase.core.CommittedEvent) { for id in e.confirmed_client_ids() { s.add_id(id) } }
+fn Known.add(mut s: Known, e: syncbase.core.CommittedEvent) { if e.client_event_id is .Some(id) { s.add_id(id) } }
 fn Known.add_id(mut s: Known, id: [u8]) {
     s.reserve(1)
     let tag = s.tag_of(id)

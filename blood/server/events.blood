@@ -99,7 +99,7 @@ pub fn encode_events(mut w: std.bytes.Bytes, events: Vec<syncbase.core.Committed
         optional_text(mut w,e.client_event_id)
         write_op(mut w,e.op,0)?
         optional_strings(mut w,e.sync_groups)
-        optional_strings(mut w,e.coalesced_client_event_ids)
+        w.push_byte(0)
         optional_text(mut w,e.partition_id)
         let g = pending.remove(e.seq) ?? EventGroups {}
         strings(mut w,g.after)
@@ -175,7 +175,7 @@ pub fn decode_payload(data: [u8]) -> Vec<History> fails { syncbase.core.Error } 
         let id = maybe_text(mut r)?
         let event = syncbase.core.CommittedEvent.new(seq, move id, read_op(mut r,0)?)
         event.sync_groups = maybe_strings(mut r)?
-        event.coalesced_client_event_ids = maybe_strings(mut r)?
+        let _ = maybe_strings(mut r)?
         event.partition_id = maybe_text(mut r)?
         let after = read_strings(mut r)?
         let removed = read_strings(mut r)?

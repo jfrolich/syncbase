@@ -46,7 +46,7 @@ pub fn SyncbaseEngine.start_job(mut e: SyncbaseEngine, move req: JobRequest) -> 
         .Flush => if start_flush(mut e)? is .Some(j) { e.job = .Some(.Flush(Box.new(move j))) }
         .Compact(n) => if start_compact(mut e,n)? is .Some(j) { e.job = .Some(.Compact(Box.new(move j))) }
         .IndexMerge(force) => if start_merge(mut e,force)? is .Some(j) { e.job = .Some(.Merge(Box.new(move j))) }
-        .Evict(keys,allowed) => if start_evict(e,move keys,move allowed)? is .Some(j) { e.job = .Some(.Evict(Box.new(move j))) }
+        .Evict(keys,allowed) => { let j = start_evict(e,move keys,move allowed)?; e.job = .Some(.Evict(Box.new(move j))) }
     }
     e.job_kind().is_some()
 }

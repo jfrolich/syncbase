@@ -18,7 +18,8 @@ priv fn yjs_schema() -> SchemaDescriptor {
     schema
 }
 
-priv fn write(action: Action) -> MutationOp { MutationOp { key: RowKey { model: "m", id: "1" }, action: action.clone() } }
+priv const ROW: str = "00000000-0000-4000-8000-000000000001"
+priv fn write(action: Action) -> MutationOp { MutationOp { key: RowKey { model: "m", id: ROW }, action: action.clone() } }
 
 layer NoCommands: CommandHost {
     fn lookup(source: u64, key: RowKey) -> Result<Option<RowState>, Error> { .Err(.Corrupt) }
@@ -48,9 +49,9 @@ test "an engine refuses a Yjs client id over 32 bits on every way in, and stores
             .Command("write", .Null)
         ]
         for a in actions {
-            let r1: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local("x", write(a))
+            let r1: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local("x", LocalWrite { op: write(a) })
             assert r1.is_none()
-            let r2: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local_to_overlay("draft", "x", write(a))
+            let r2: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local_to_overlay("draft", "x", LocalWrite { op: write(a) })
             assert r2.is_none()
             let r3: Option<CommittedEvent> = try e.commit_authoritative(.Some("x"), write(a))
             assert r3.is_none()
@@ -60,11 +61,16 @@ test "an engine refuses a Yjs client id over 32 bits on every way in, and stores
         for a in actions[..2] {
             let r5: Option<Vec<AffectedRow>> = try e.hydrate_rows(yjs_row(a)?, .Some(7))
             assert r5.is_none()
+            let r6: Option<Vec<AffectedRow>> = try e.replace_replica(yjs_row(a)?, 7, std.BTreeMap.new<str, u64>(), Coverage {})
+            assert r6.is_none()
+            let page = ServerBatch { head_seq: 1, events: [CommittedEvent.new(1, .None, write(.Delete))] }
+            let r7: Option<Vec<AffectedRow>> = try e.apply_server_page(page, yjs_row(a)?)
+            assert r7.is_none()
         }
         assert e.head_seq() == 0 && e.memtable_len() == 0 && e.pending_mutations().is_empty()
         assert WalStore.read_events(0)?.is_empty()
         // Other codecs are the business of the app, and good updates go in.
-        let _ = e.apply_local("a", write(.CrdtUpdate("own", bad.clone())))?
+        let _ = e.apply_local("a", LocalWrite { op: write(.CrdtUpdate("own", bad.clone())) })?
         let _ = e.apply_server_batch(ServerBatch { head_seq: 1, events: [CommittedEvent.new(1, .Some("a"), write(.CrdtUpdate("doc", yjs_update(false))))] })?
         assert e.head_seq() == 1 && e.memtable_len() == 1
     }
@@ -90,7 +96,7 @@ test "a store in which the Rust version put a large client id opens, compacts an
             let _ = e.flush_l0()?
             let _ = e.compact_all(1)?
             let reads = ReadCaches.new(0)
-            let .Some(row) = e.get_raw_confirmed("m", "1", mut reads)? else { assert false; return }
+            let .Some(row) = e.get_raw_confirmed("m", ROW, mut reads)? else { assert false; return }
             assert row.fields[0].crdt.updates.len() == 3 && row.fields[0].crdt.updates[1].bytes == yjs_update(true)
         }
     }

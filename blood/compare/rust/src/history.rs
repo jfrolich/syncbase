@@ -32,23 +32,28 @@ fn put_json<T: Serialize>(w: &mut BinWriter, x: &T) {
     w.write_bytes(&serde_json::to_vec(x).unwrap());
 }
 
+/// A field with a codec is a CRDT field. The model `p` is loaded in parts.
 pub fn read_schema(r: &mut BinReader<'_>) -> Result<SchemaDescriptor> {
     let mut s = SchemaDescriptor::new();
     for _ in 0..r.read_u32()? {
         let name = r.read_str()?;
         let field = |r: &mut BinReader<'_>| {
-            Ok(FieldSchema {
+            let mut f = FieldSchema {
                 name: r.read_str()?,
                 field_type: FieldType::String,
                 indexed: r.read_bool()?,
                 full_text: r.read_bool()?,
                 lazy: false,
                 crdt_codec: opt(r, |r| r.read_str())?,
-            })
+            };
+            if f.crdt_codec.is_some() {
+                f.field_type = FieldType::Crdt;
+            }
+            Ok(f)
         };
         let fields = (0..r.read_u32()?).map(|_| field(r)).collect::<Result<_>>()?;
         let indexes = (0..r.read_u32()?).map(|_| Ok(IndexSchema { name: r.read_str()?, fields: texts(r)? })).collect::<Result<_>>()?;
-        s.add_model(ModelSchema { name, fields, indexes, load_strategy: LoadStrategy::Instant, allowed_sync_group_prefixes: vec![] });
+        s.add_model(ModelSchema { load_strategy: if name == "p" { LoadStrategy::Partial } else { LoadStrategy::Instant }, name, fields, indexes, allowed_sync_group_prefixes: vec![] });
     }
     Ok(s)
 }

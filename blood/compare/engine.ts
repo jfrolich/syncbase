@@ -1,14 +1,15 @@
-/** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 */
-import { arg, Engine, frame as rowsFrame, keyed, rng, type Rng, row, same, W } from "./shared";
-import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport } from "./histories";
+/** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 [--live no]: without live queries */
+import { arg, Engine, frame as rowsFrame, keyed, rid, rng, type Rng, row, same, W } from "./shared";
+import { misshapen, routed } from "./programs";
+import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, oddPages, reusedImport } from "./histories";
 import { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
-import { misshapen } from "./programs";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
 import type { RowState } from "../../packages/client/src/types";
 
 const rust = new Engine("Rust", arg("rust")), blood = new Engine("Blood", arg("blood"));
 const seeds = Number(arg("seeds", "200"));
+const live = arg("live", "yes") !== "no";
 const counts: Record<string, number> = {};
 function count(name: string, n = 1) { counts[name] = (counts[name] ?? 0) + n; }
 function check(seed: number, kind: string, op: number, bytes: Uint8Array) {
@@ -17,6 +18,9 @@ function check(seed: number, kind: string, op: number, bytes: Uint8Array) {
   if (typeof a === "number" && kind !== "truncated" && kind !== "misshapen") throw Error(`seed ${seed}: invalid ${kind} fixture`);
   count(kind);
 }
+
+/** The id of a local write, seldom one that no row may have. */
+const asked = (r: Rng, id: string) => (r.int(20) ? id : r.pick([id.toUpperCase(), "a", "", id.replaceAll("-", ""), `${"😀".repeat(70)}`, id.replace("-", "0")]));
 
 function mutation(r: Rng, id: string) {
   const base = { model: "m", id };
@@ -27,9 +31,10 @@ function mutation(r: Rng, id: string) {
   return r.pick([
     {...base, op:"put", fields, sync_groups:["g"]}, patch, {...base,op:"delete"}, command,
     {...base, op:"crdtUpdate",field:"body", update:[1,r.int(256)]},
+    {...base, op:"crdtUpdate",field:r.pick(["title","gone"]), update:[1]}, {...base, op:r.pick(["put","patch"]), fields:{body:payload}},
     {...base, op:"crdtCheckpoint",field:"body",checkpoint:[0],covered_seq:r.int(6)},
     {...command,name:"unregistered"}, {...base, op:"batch",ops:[patch, command],sync_groups:["a"]},
-    {...base, op:"batch",ops:[command, {...patch,id:"other"}]},
+    {...base, op:"batch",ops:[command, {...patch,id:asked(r,rid("other"))}]},
   ]);
 }
 
@@ -37,9 +42,9 @@ function overlay(r: Rng) {
   const w = new W().raw(row(r)).u8(16);
   for (let i=0;i<16;i++) {
     const code = i < 2 ? 0 : r.pick([0,0,0,1,1,2,3,4,5]);
-    const id = r.pick(["a","b","c"]), refused = r.int(8)===0;
+    const id = code===5 ? rid(r.pick(["a","b","c"])) : r.pick(["a","b","c"]), refused = r.int(8)===0;
     w.u8(code).u64(r.int(8)).str(id).u8(Number(refused));
-    if (!code) w.str(JSON.stringify(mutation(r,r.pick(["a","b","c"]))));
+    if (!code) w.str(JSON.stringify(routed(r,mutation(r,asked(r,rid(r.pick(["a","b","c"])))),12)));
     count(["push","rebase","clear","drop","reindex","replay"][code]!);
   }
   return w.done();
@@ -63,7 +68,7 @@ function history(seed: number, r: Rng) {
   const engines = [rust,blood];
   const images: Image[][] = [[],[]];
   const opened = engines.map((e) => { e.objects.clear(); return e.instance()!; });
-  const ids = ["a", "b", "c", "😀"], draft = "draft";
+  const ids = ["a", "b", "c", "😀"].map(rid), a = ids[0]!, draft = "draft";
   let head = 0, step = 0;
   const failures = rng(seed^0x5ab313);
   function run(name: string, code: number, input = new W(), fault = -1) {
@@ -95,13 +100,13 @@ function history(seed: number, r: Rng) {
   }
   function send(op: object, eventId: string, fault=-1) {
     const seq = head+1;
-    const event = {seq,clientEventId:eventId,op,partitionId:r.pick(["a","b",undefined]),coalescedClientEventIds:["other"]};
+    const event = {seq,clientEventId:eventId,op,partitionId:r.pick(["p0","p1",undefined])};
     const batch = {events:[event,event,{...event,seq:seq-1}],headSeq:seq,rejected:[{clientEventId:"rejected",reason:"no"}]};
     run("server",2,new W().str(JSON.stringify(batch)),fault);
   }
-  const title = {t:"String",v:`title ${seed}`}, put = {model:"m",id:"a",op:"put",fields:{title}};
+  const title = {t:"String",v:`title ${seed}`}, put = {model:"m",id:a,op:"put",fields:{title}};
   const key = () => new W().str("m").str(r.pick(ids));
-  const local = (id: string) => run("local",1,new W().str(id).str(JSON.stringify(mutation(r,r.pick(ids)))));
+  const local = (id: string) => run("local",1,new W().str(id).str(JSON.stringify(routed(r,mutation(r,asked(r,r.pick(ids))),9))));
   const hydrate = () => rowsFrame(ids.map(id=>keyed("m",id,row(r))));
   if (seed%7===0) {
     run("emptyName",5,new W().str("").u8(0));
@@ -113,15 +118,15 @@ function history(seed: number, r: Rng) {
   run("commit",4,new W().str("commit").str(JSON.stringify(put)));
   local("ack"); local("rejected"); local("keep");
   run("fork",5,new W().str(draft).u8(seed%2));
-  run("draft",6,new W().str(draft).str("draft").str(JSON.stringify(mutation(r,"a"))));
+  run("draft",6,new W().str(draft).str("draft").str(JSON.stringify(mutation(r,a))));
   send(put,"ack",seed%11===0 ? 1+r.int(2) : -1);
   run("hydrate",3,new W().bytes(hydrate()).u64(head),seed%13===0 ? 1+r.int(2) : -1);
   run("promote",7,new W().str(draft));
   run("partial",25,new W().str("slice"));
   run("startFlush",16,new W().u8(0));
-  if (seed%2) run("warm",29,new W().str("m").str("a"));
+  if (seed%2) run("warm",29,new W().str("m").str(a));
   run("step",17,new W().u64(1));
-  send(mutation(r,"a"),"other");
+  send(mutation(r,a),"other");
   if (seed%3===0) run("abandon",18);
   for(let i=0;i<3;i++) run("step",17,new W().u64(r.int(4)));
   run("flush",11,new W(),seed%17===0 ? 1+r.int(4) : -1);
@@ -179,7 +184,7 @@ function history(seed: number, r: Rng) {
 
 function liveHistory(seed: number, r: Rng) {
   const pair = [rust,blood].map(e=>{ e.objects.clear(); return e.instance()!; });
-  const ids = ["a","b","😀","İ"];
+  const ids = ["a","b","😀","İ"].map(rid), [a, b] = ids as [string, string];
   const req = (subId: number, mode: string, spec: object = {}, extra: object = {}) =>
     ({subId,mode,spec:{model:"m",...spec},confirmed:false,overlay:undefined as string|undefined,...extra});
   const tabs = [1,2,3].map(id=>({id, held:new Map<string,RowState>(), results:new Map<number,LiveResult>(),
@@ -189,12 +194,12 @@ function liveHistory(seed: number, r: Rng) {
   function run(name:string, code:number, data:W, changed=false) {
     const label = `seed ${seed} live ${++step} ${name}`;
     const bytes = data.done();
-    const [a,b] = pair.map(x=>x.step(code,bytes));
-    same(label,a,b);
-    if (!(a instanceof Uint8Array)) throw Error(`${label} rejected`);
+    const [got,other] = pair.map(x=>x.step(code,bytes));
+    same(label,got,other);
+    if (!(got instanceof Uint8Array)) throw Error(`${label} rejected`);
     if (changed) same(`${label} state`,pair[0]!.step(0),pair[1]!.step(0));
     count(name);
-    return a;
+    return got;
   }
   function subscribe(n:number,q:ReturnType<typeof req>) {
     run(`subscribe:${q.mode}`,32,tab(n).str(JSON.stringify(q)));
@@ -268,15 +273,15 @@ function liveHistory(seed: number, r: Rng) {
       if (i>50) throw Error(`seed ${seed} live flush stalled`);
     }
   }
-  write(1,"ack",put(r.pick(ids),"edit")); write(2,"reject",put("b","new")); write(3,"ack",put("a"));
-  write(4,"idea",put("a","draft"),"draft"); drain();
-  write(5,"bad",{model:"m",id:"a",op:"command",name:"missing",payload:{t:"Null"}});
-  write(6,"lost",put("a"),"missing");
-  batch([put("a","confirmed")],true);
+  write(1,"ack",put(r.pick(ids),"edit")); write(2,"reject",put(b,"new")); write(3,"ack",put(a));
+  write(4,"idea",put(a,"draft"),"draft"); drain();
+  write(5,"bad",{model:"m",id:a,op:"command",name:"missing",payload:{t:"Null"}});
+  write(6,"lost",put(a),"missing");
+  batch([put(a,"confirmed")],true);
   run("read",40,tab(2).u32(seed).str("m").str(r.pick(ids)));
-  run("release",41,tab(1).str("m").str("a")); tabs[0]!.held.delete("undefined/a");
+  run("release",41,tab(1).str("m").str(a)); tabs[0]!.held.delete(`undefined/${a}`);
   drain();
-  for (let i=0;i<2;i++) { batch([{op:"crdtUpdate",model:"m",id:"a",field:"body",update:[i,r.int(256)]}]); drain(); }
+  for (let i=0;i<2;i++) { batch([{op:"crdtUpdate",model:"m",id:a,field:"body",update:[i,r.int(256)]}]); drain(); }
   subscribe(2,req(9,"rows",{},{confirmed:true}));
   run("holdRows",43,tab(2).u32(9));
   run("remoteRows",45,tab(2).u32(9).str(JSON.stringify({subId:9,ids:["remote"]}))
@@ -288,7 +293,7 @@ function liveHistory(seed: number, r: Rng) {
   run("window",44,tab(2).u32(6).str(JSON.stringify({subId:6,count:seed})));
   run("windowRows",44,tab(1).u32(4).str(JSON.stringify({subId:4,total:9,hasNext:true})));
   drain(false);
-  write(7,"pending",put("new")); drain(false);
+  write(7,"pending",put(rid("new"))); drain(false);
   for (const [n,id] of [[2,5],[2,6],[1,4]] as const) run("goLocal",46,tab(n).u32(id));
   run("first",47,tab(1).u32(4));
   run("unsubscribe",33,tab(3).u32(3)); tabs[2]!.requests.delete(3);
@@ -302,7 +307,7 @@ function liveHistory(seed: number, r: Rng) {
 }
 
 const start = Number(arg("start", "1")), both: [Engine, Engine] = [rust, blood];
-for (const fixed of [cachedReads,failedCommits,keptFooters,lateSaves,loggedCommands,refusedSave,reusedImport,repeatedKey,repeatedResult,unknownInBatch,manyRemote]) fixed(both,count);
+for (const fixed of [cachedReads,failedCommits,keptFooters,lateSaves,loggedCommands,refusedSave,reusedImport,...(live ? [repeatedKey,repeatedResult,unknownInBatch,manyRemote] : [])]) fixed(both,count);
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
   const budget = new W().u8(r.int(12)).u8(seed % 2).u8(32);
@@ -327,23 +332,24 @@ for (let seed = start; seed < start + seeds; seed++) {
   const stages = new W().u8(seed%2).u8(6);
   for (let i=0; i<6; i++) {
     const seq = 3*i+1;
-    const event = (seq: number) => ({seq, op:mutation(r,r.pick(["a","b","c"])),
-      partitionId:r.pick([undefined,"a","b"]), syncGroups:r.pick([undefined,["g"],[]])});
+    const event = (seq: number) => ({seq, op:mutation(r,rid(r.pick(["a","b","c"]))),
+      partitionId:r.pick([undefined,"p0","p1"]), syncGroups:r.pick([undefined,["g"],[]])});
     const first = event(seq);
     const events = [first,event(seq+1),first,event(seq),event(seq+2)];
     stages.str(JSON.stringify({events,headSeq:seq+r.int(5)}));
     count("stagedBatches");
   }
   check(seed,"staging",3,stages.done());
-  const event = {seq:1,clientEventId:"c",op:mutation(r,"a"),partitionId:"p",coalescedClientEventIds:["q"],syncGroups:["g"]};
+  const event = {seq:1,clientEventId:"c",op:mutation(r,rid("a")),partitionId:"p",syncGroups:["g"]};
   const odd = misshapen({events:[event],headSeq:1,rejected:[{clientEventId:"x",reason:"no"}]},r);
   check(seed,"misshapen",3,new W().u8(0).u8(1).str(odd).done());
   check(seed,"overlays",2,overlay(r));
   history(seed,r);
-  liveHistory(seed,r);
+  if (live) liveHistory(seed,r);
   if (seed%4===0) flushCursor(both,count,seed);
   histories(both,count,seed);
-  liveHistories(both,count,seed);
+  oddPages(both,count,seed);
+  if (live) liveHistories(both,count,seed);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));
 

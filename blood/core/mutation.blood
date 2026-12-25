@@ -16,19 +16,92 @@ pub struct CommittedEvent {
     client_event_id: Option<str> = .None
     op: MutationOp
     sync_groups: Option<Vec<str>> = .None
-    coalesced_client_event_ids: Option<Vec<str>> = .None
     partition_id: Option<str> = .None
 }
 pub fn CommittedEvent.new(seq: u64, move client_event_id: Option<str>, move op: MutationOp) -> CommittedEvent {
     CommittedEvent { seq, client_event_id, op }
 }
-pub fn CommittedEvent.confirmed_client_ids(e: CommittedEvent) -> Vec<str> {
-    let ids: Vec<str> = []
-    if e.client_event_id is .Some(id) { ids.push(id.clone()) }
-    if e.coalesced_client_event_ids is .Some(more) { for id in more { ids.push(id.clone()) } }
-    ids
+
+priv fn valid_row_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0u64..36 {
+        let b = id.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') || (!dash && !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f')) { return false }
+    }
+    true
 }
-pub struct PendingMutation { local_seq: u64, client_event_id: str, op: MutationOp }
+/// Why no row may take `op`, a new write, if it may not. Events of the log are not new.
+pub fn write_error(schema: SchemaDescriptor, op: MutationOp) -> Option<str> {
+    if !valid_row_id(op.key.id) {
+        // One spelling only, or one UUID could name two rows.
+        let end: u64 = 0
+        for _ in 0..64 { if end < op.key.id.len() { end += std.text.scalar_len(op.key.id.byte(end)) } }
+        return .Some("invalid row ID '${op.key.id[..end]}': it must be a UUID, lowercase and with dashes")
+    }
+    let name = op.key.model
+    match op.action {
+        .Batch(ops) => {
+            for inner in ops { if write_error(schema,inner) is .Some(why) { return .Some(why) } }
+            .None
+        }
+        // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
+        .CrdtUpdate(field, _) | .CrdtCheckpoint(field, _, _) => {
+            if schema.get_model(name) is .Some(m) && m.fields.any({ f => f.field_type == .Crdt && f.name == field }) { return .None }
+            .Some("invalid CRDT field: '$name.$field' is not one")
+        }
+        // A plain value would replace the document, with every edit in it.
+        .Put(fields) | .Patch(fields) => {
+            let .Some(m) = schema.get_model(name) else { return .None }
+            for f in m.fields {
+                if f.field_type == .Crdt && fields.any({ x => x.0 == f.name }) {
+                    return .Some("invalid write: '$name.${f.name}' is a CRDT field, which takes only CRDT updates")
+                }
+            }
+            .None
+        }
+        .Delete | .Command(_, _) => .None
+    }
+}
+/// A local write that waits for the server.
+pub struct PendingMutation {
+    local_seq: u64, client_event_id: str, op: MutationOp
+    /// The partition it goes to, in a partitioned workspace. Rows of another one never show it.
+    partition: Option<str> = .None
+    /// Rows a command in `op` changed here that `op` does not name.
+    rows: Vec<RowKey> = []
+}
+/// How to find the partition of a write to a model whose writes must name one: the partition the
+/// app named, else that of the row that the write's view shows, else what the row's data gives (a new
+/// row, or one stored without a partition). A write that has none is refused.
+pub struct Route { partition: Option<str> = .None, data_partition: Option<str> = .None }
+/// A local write: `partition` is known already, or `route` finds it.
+pub struct LocalWrite {
+    op: MutationOp
+    partition: Option<str> = .None
+    route: Option<Route> = .None
+    /// The number the write had when it was first applied (a saved write put back): it takes its old
+    /// place among the pending writes. Without one it is new, after all others.
+    local_seq: Option<u64> = .None
+}
+/// The partition of a write that finds a row of partition `shown`, or why it is refused.
+fn LocalWrite.find_partition(w: LocalWrite, shown: Option<str>) -> Result<Option<str>,str> {
+    let .Some(route) = w.route else { return .Ok(w.partition.clone()) }
+    let key = w.op.key
+    if route.partition is .Some(named) {
+        if shown is .Some(held) && w.op.action is .Put(_) && named != held {
+            return .Err("duplicate_id: ${key.model} '${key.id}' already exists in partition '$held'")
+        }
+        return .Ok(.Some(named.clone()))
+    }
+    if shown.is_some() { return .Ok(shown.clone()) }
+    if route.data_partition is .Some(p) { return .Ok(.Some(p.clone())) }
+    .Err("partition_required: a write to '${key.model}' must name its partition: no row '${key.id}' is loaded to take it from")
+}
+/// Whether the row belongs to another partition than `partition`.
+fn RowState.is_foreign(row: RowState, partition: Option<str>) -> bool {
+    if partition is .Some(p) { row.partitioned && row.partition != p } else { false }
+}
 
 pub fn assign_sync_groups(mut row: RowState, seq: u64, groups: Vec<str>) {
     if seq >= row.groups_seq {

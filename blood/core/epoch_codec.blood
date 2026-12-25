@@ -130,12 +130,22 @@ pub fn MutationOp.parse(j: Json) -> MutationOp fails { Error } {
     }
     MutationOp { key, action: read_action(j, tag)?, groups }
 }
+/// A write as a host sends it: a mutation, with beside its fields `route` when it must name its
+/// partition, or the `partition` and `localSeq` it was given when it was first applied.
+pub fn LocalWrite.parse(j: Json) -> LocalWrite fails { Error } {
+    let w = LocalWrite { op: MutationOp.parse(j)?, partition: optional_string(j, "partition")? }
+    if j.lend("route")? is .Some(r) && !(r is .Null) {
+        if !(r is .Object(_)) { fail .Corrupt }
+        w.route = .Some(Route { partition: optional_string(r, "partition")?, data_partition: optional_string(r, "dataPartition")? })
+    }
+    w.local_seq = optional_count(j, "localSeq")?
+    w
+}
 pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
     let s = "{\"seq\":${e.seq},\"clientEventId\":"
     if e.client_event_id is .Some(id) { s.push(std.json.encode(id)) } else { s.push("null") }
     s.push(",\"op\":"); s.push(e.op.to_json())
     if e.sync_groups is .Some(g) { s.push(",\"syncGroups\":${std.json.encode(g)}") }
-    if e.coalesced_client_event_ids is .Some(ids) { s.push(",\"coalescedClientEventIds\":${std.json.encode(ids)}") }
     if e.partition_id is .Some(p) { s.push(",\"partitionId\":${std.json.encode(p)}") }
     s.push("}")
     s
@@ -143,7 +153,28 @@ pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
 pub fn CommittedEvent.parse(j: Json) -> CommittedEvent fails { Error } {
     CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j, "clientEventId")?,
         op: MutationOp.parse(j.need("op")?)?, sync_groups: optional_strings(j, "syncGroups")?,
-        coalesced_client_event_ids: optional_strings(j, "coalescedClientEventIds")?, partition_id: optional_string(j, "partitionId")? }
+        partition_id: optional_string(j, "partitionId")? }
+}
+priv fn optional_count(j: Json, key: str) -> Option<u64> fails { Error } {
+    if j.lend(key)? is .Some(x) && !(x is .Null) { .Some(x.unsigned()?) } else { .None }
+}
+pub fn ServerBatch.parse(j: Json) -> ServerBatch fails { Error } {
+    let b = ServerBatch { head_seq: j.member("headSeq")?.unsigned()?
+        events: j.each("events", false, { e => CommittedEvent.parse(e)? })?
+        rejected: j.each("rejected", true, { x => RejectedEvent { client_event_id: x.string_field("clientEventId")?, reason: x.string_field("reason")? } })?
+        evicted_keys: j.each("evictedKeys", true, { x => Eviction { key: RowKey { model: x.string_field("model")?, id: x.string_field("id")? },
+            partition_id: optional_string(x, "partitionId")?, seq: optional_count(x, "seq")? } })? }
+    if j.lend("sourceFiltered")? is .Some(x) {
+        let .Bool(on) = x else { fail .Corrupt }
+        b.source_filtered = on
+    }
+    if j.lend("partitionSeqs")? is .Some(x) && !(x is .Null) {
+        let .Object(entries) = x else { fail .Corrupt }
+        let seqs = std.BTreeMap.new<str,u64>()
+        for pair in entries { seqs.insert(pair.0.clone(), pair.1.unsigned()?) }
+        b.partition_seqs = .Some(move seqs)
+    }
+    b
 }
 pub struct EpochWalBatch {
     batch_id: str, epoch: u64, batch_num: u64, first_seq: u64, last_seq: u64, events: Vec<CommittedEvent>
