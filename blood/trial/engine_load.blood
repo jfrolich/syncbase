@@ -49,8 +49,7 @@ priv fn copy_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: sy
     try { if code < 30 { engine_operation(mut e,code,mut r,mut w)? } else { replica_operation(mut e,code,mut r,mut w)? }; 0 } catch {
         syncbase.core.ObjectError.Storage | syncbase.core.ObjectError.NotFound => 2
         syncbase.core.ObjectError.Conflict | syncbase.core.ObjectError.Range | syncbase.core.StoreError.Invalid | syncbase.core.StoreError.Transform |
-            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum |
-            syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => 1
+            syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Corrupt | syncbase.core.Error.Checksum => 1
     }
 }
 priv fn short_texts(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } { [r.text()? for _ in 0..r.byte()?.to_u64()] }
@@ -62,7 +61,7 @@ priv fn put_yes(mut w: std.bytes.Bytes, yes: bool) { w.push_byte(if yes { 1 } el
 /// What a replica covers, and rows that a client fetched.
 priv fn replica_operation(mut e: syncbase.core.SyncbaseEngine, code: u32, mut r: syncbase.core.Input, mut w: std.bytes.Bytes)
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.WalStore, syncbase.core.CommandHost, syncbase.core.CrdtHost }
-    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError, syncbase.core.QueryError } {
+    fails { syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     match code {
         210 => write_affected(e.hydrate_partial_rows(syncbase.core.decode_rows(r.blob()?)?)?,mut w)
         211 => {

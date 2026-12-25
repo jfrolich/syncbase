@@ -225,18 +225,14 @@ priv fn RowMergeJob.merge_from(mut j: RowMergeJob, f: u64) -> Option<MergedRow> 
     let r = j.chains[f].take()?
     let (row, doc) = (r.row, r.doc)
     j.stats.rows_in += 1
-    let merged: Option<RowState> = .None
     for i in f + 1..j.chains.len() {
         let same = if j.chains[i].head is .Some(k) { k == key } else { false }
         if !same { continue }
         let other = j.chains[i].take()?
-        let full = std.mem.take(mut merged) ?? row.decode()?
-        full.merge_from(other.row.decode()?)?
+        row = row.view().joined(other.row.view())?
         doc = larger(doc, other.doc)
-        merged = .Some(full)
         j.stats.rows_in += 1
     }
-    if merged is .Some(full) { row = Packed.encode(full) }
     j.last = .Some(key.clone())
     if j.spec.is_expired(key, row)? {
         j.stats.expired_dedups += 1

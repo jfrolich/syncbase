@@ -97,7 +97,7 @@ priv fn layers(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncb
                     let (p, end) = m.key_range(x, lo, hi)
                     while p < end {
                         put_str(mut w, m.keys(x).key(p))
-                        put_ids(mut w, m, m.keys(x).value(p))
+                        put_ids(mut w, m, m.keys(x).value(p).to_set())
                         p = m.keys(x).next(p)
                     }
                 }
@@ -114,13 +114,13 @@ priv fn layers(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) fails { syncb
                 w.push_byte(if stack.contains_key(key) { 1 } else { 0 })
                 w.push_u64_le(stack.len())
             }
-            _ => dump_layer(ls[i], names, fields, mut w)
+            _ => dump_layer(ls[i], names, fields, mut w)?
         }
         w.push_byte(if ls[i].version() != version { 1 } else { 0 })
         w.push_u64_le(ls[i].len())
         w.push_u64_le(ls[i].removed_pending())
     }
-    for l in ls { dump_layer(l, names, fields, mut w) }
+    for l in ls { dump_layer(l, names, fields, mut w)? }
     let models = masks.models.clone()
     models.sort_by { a, b => a.model.cmp(b.model) }
     for m in models {
@@ -146,7 +146,7 @@ priv fn put_field_stats(mut w: std.bytes.Bytes, s: syncbase.core.FieldStats) {
 }
 
 /// All a layer holds, in an order that does not depend on slots.
-priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>, mut w: std.bytes.Bytes) {
+priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>, mut w: std.bytes.Bytes) fails { syncbase.core.Error } {
     let p = l.first()
     while !l.at_end(p) {
         l.key_at(p).encode(mut w)
@@ -166,7 +166,7 @@ priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>,
             let p = keys.first()
             while !keys.at_end(p) {
                 put_str(mut w, keys.key(p))
-                put_ids(mut w, m, keys.value(p))
+                put_ids(mut w, m, keys.value(p).to_set())
                 p = keys.next(p)
             }
         }
@@ -177,10 +177,12 @@ priv fn dump_layer(l: syncbase.core.MemLayer, names: Vec<str>, fields: Vec<str>,
                 if m.text(field, m.slot_at(r.p)) is .Some(doc) {
                     put_str(mut w, m.id_at(r.p))
                     w.push_u32_le(doc.len)
-                    for i in 0..doc.distinct() {
-                        let token = std.bytes.to_str(doc.token(i)) ?? ""
-                        put_str(mut w, token)
-                        w.push_u32_le(doc.tf(token))
+                    // The layer keeps how often a token is there; its lists are above.
+                    if m.row(m.slot_at(r.p)).scalar_field(field)? is .Some(.String(text)) {
+                        for token in syncbase.core.tokenize_full_text(text) {
+                            put_str(mut w, token)
+                            w.push_u32_le(doc.tf(token))
+                        }
                     }
                 }
                 r.p = m.next(r.p)

@@ -57,9 +57,8 @@ pub fn HostTail.close(t: HostTail, mut h: HostLayers) { h.release(t.layer) }
 /// Hold exactly `rows`; those of other models are left out.
 pub fn HostTail.update(mut t: HostTail, mut h: HostLayers, schema: SchemaDescriptor, rows: Vec<TailRow>) fails { Error } {
     let names = SortedMap.new<str, bool>()
-    let twice = false
-    for r in rows { if r.key.model == t.model && names.insert(r.key.id.clone(), true).is_some() { twice = true } }
-    let stale = twice
+    let stale = false
+    for r in rows { if r.key.model == t.model && names.insert(r.key.id.clone(), true).is_some() { stale = true } }
     let gone: Vec<RowKey> = []
     let l = h.get(t.layer)
     let p = l.first()

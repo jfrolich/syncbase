@@ -248,9 +248,7 @@ pub service WalStore {
         WalStore.append([logged_event(e) for e in events])?
     }
     fn read_events(seq: u64) -> Vec<CommittedEvent> fails { ObjectError, Error } {
-        let out: Vec<CommittedEvent> = []
-        for r in WalStore.read_from(seq)? { out.push(CommittedEvent.parse(Json.parse(r.event)?)?) }
-        out
+        [CommittedEvent.parse(Json.parse(r.event)?)? for r in WalStore.read_from(seq)?]
     }
     /// Drop the records up to and including `seq`.
     fn trim_up_to(seq: u64) fails { ObjectError };

@@ -197,7 +197,7 @@ fn filter_in(data: [u8]) -> Option<syncbase.core.SyncFilter> fails { Failure } {
 }
 
 /// `sorted` if the keys are to be ascending, as in what Rust makes of a `Value`.
-priv fn put_key(mut w: std.json.Writer, key: syncbase.core.RowKey, sorted: bool) {
+priv fn put_key(mut w: syncbase.core.JsonWriter, key: syncbase.core.RowKey, sorted: bool) {
     w.begin_object()
     if sorted { w.field_str("id", key.id) }
     w.field_str("model", key.model)
@@ -205,7 +205,7 @@ priv fn put_key(mut w: std.json.Writer, key: syncbase.core.RowKey, sorted: bool)
     w.end_object()
 }
 
-priv fn put_affected(mut w: std.json.Writer, rows: Vec<syncbase.core.AffectedRow>, sorted: bool) {
+priv fn put_affected(mut w: syncbase.core.JsonWriter, rows: Vec<syncbase.core.AffectedRow>, sorted: bool) {
     w.begin_array()
     for r in rows {
         w.begin_object()
@@ -220,13 +220,13 @@ priv fn put_affected(mut w: std.json.Writer, rows: Vec<syncbase.core.AffectedRow
 
 /// `AffectedRow[]`.
 fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> Answer {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     put_affected(mut w, rows, false)
     .Json(w.finish_bytes())
 }
 
 /// Where a pending write goes and the rows it changed, whose names are the last ones in either order.
-priv fn put_place(mut w: std.json.Writer, p: syncbase.core.PendingMutation, sorted: bool) {
+priv fn put_place(mut w: syncbase.core.JsonWriter, p: syncbase.core.PendingMutation, sorted: bool) {
     if p.partition is .Some(name) { w.field_str("partition", name) }
     if !sorted && p.scope_key is .Some(name) { w.field_str("scopeKey", name) }
     if !p.rows.is_empty() {
@@ -239,11 +239,11 @@ priv fn put_place(mut w: std.json.Writer, p: syncbase.core.PendingMutation, sort
 }
 
 /// `error`: why the engine gave the write up, if it did.
-fn put_pending(mut w: std.json.Writer, p: syncbase.core.PendingMutation, error: Option<str> = .None) {
+fn put_pending(mut w: syncbase.core.JsonWriter, p: syncbase.core.PendingMutation, error: Option<str> = .None) {
     w.begin_object()
     w.field_u64("localSeq", p.local_seq)
     w.field_str("clientEventId", p.client_event_id)
-    assert (try w.field_raw("op", p.op.to_json())).is_ok()
+    syncbase.core.put_field(mut w, "op", p.op)
     put_place(mut w, p, false)
     if error is .Some(why) { w.field_str("error", why) }
     w.end_object()
@@ -251,7 +251,7 @@ fn put_pending(mut w: std.json.Writer, p: syncbase.core.PendingMutation, error: 
 
 /// `DroppedWrite[]`.
 fn dropped_json(list: Vec<syncbase.core.DroppedWrite>) -> Answer {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_array()
     for d in list { put_pending(mut w, d.write, .Some(d.error.clone())) }
     w.end_array()
@@ -259,26 +259,26 @@ fn dropped_json(list: Vec<syncbase.core.DroppedWrite>) -> Answer {
 }
 
 fn pending_json(list: [syncbase.core.PendingMutation]) -> Answer {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_array()
     for p in list { put_pending(mut w, p) }
     w.end_array()
     .Json(w.finish_bytes())
 }
 
-priv fn put_pending_sorted(mut w: std.json.Writer, p: syncbase.core.PendingMutation) fails { Failure } {
+priv fn put_pending_sorted(mut w: syncbase.core.JsonWriter, p: syncbase.core.PendingMutation) {
     w.begin_object()
     w.field_str("clientEventId", p.client_event_id)
     w.field_u64("localSeq", p.local_seq)
     w.key("op")
-    put(mut w, parse(p.op.to_json())?)
+    p.op.write_sorted(mut w)
     put_place(mut w, p, true)
     w.end_object()
 }
 
 /// `{"affected", "lacks"}`.
 fn confirmed_json(affected: Vec<syncbase.core.AffectedRow>, lacks: bool) -> Answer {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_object()
     w.key("affected")
     put_affected(mut w, affected, true)
@@ -289,7 +289,7 @@ fn confirmed_json(affected: Vec<syncbase.core.AffectedRow>, lacks: bool) -> Answ
 
 /// `IdClash[]`.
 fn clashes_json(list: Vec<syncbase.core.IdClash>) -> Answer {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_array()
     for c in list {
         w.begin_object()
@@ -304,7 +304,7 @@ fn clashes_json(list: Vec<syncbase.core.IdClash>) -> Answer {
 }
 
 fn partitions_json(seqs: std.BTreeMap<str, u64>) -> Answer {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_object()
     seqs.for_each { name, seq => w.field_u64(name, seq) }
     w.end_object()
@@ -324,7 +324,7 @@ priv fn follow_rows(op: syncbase.core.MutationOp, mut rows: std.BTreeSet<syncbas
 fn next_writes(pending: [syncbase.core.PendingMutation], schema: syncbase.core.SchemaDescriptor, after: u64) -> Answer fails { Failure } {
     let start = std.slice.partition_point(pending, { p => p.local_seq <= after })
     let part = pending[start..std.num.min(pending.len(), start + MAX_MESSAGE_WRITES)]
-    let (w, rows) = (std.json.Writer.new(), std.BTreeSet.new<syncbase.core.RowKey>())
+    let (w, rows) = (syncbase.core.JsonWriter.new(), std.BTreeSet.new<syncbase.core.RowKey>())
     w.begin_object()
     w.key("mutations")
     w.begin_array()
@@ -334,7 +334,9 @@ fn next_writes(pending: [syncbase.core.PendingMutation], schema: syncbase.core.S
         w.field_u64("localSeq", p.local_seq)
         w.key("op")
         let partition: syncbase.core.Json = if p.partition is .Some(name) { .String(name.clone()) } else { .Missing }
-        put_client_op(mut w, parse(p.op.to_json())?, if p.partition.is_some() { .Some(partition) } else { .None })?
+        let op = std.json.Writer.new()
+        put_client_op(mut op, parse(p.op.to_json())?, if p.partition.is_some() { .Some(partition) } else { .None })?
+        w.raw(op.finish())
         w.end_object()
         follow_rows(p.op, mut rows)
         for key in p.rows { let _ = rows.insert(key.clone()) }
@@ -352,14 +354,14 @@ fn next_writes(pending: [syncbase.core.PendingMutation], schema: syncbase.core.S
 }
 
 /// `{"affected", "pending"}`, all keys ascending. `one` if it is of one write.
-fn written_json(pending: Vec<syncbase.core.PendingMutation>, affected: Vec<syncbase.core.AffectedRow>, one: bool) -> Answer fails { Failure } {
-    let w = std.json.Writer.new()
+fn written_json(pending: Vec<syncbase.core.PendingMutation>, affected: Vec<syncbase.core.AffectedRow>, one: bool) -> Answer {
+    let w = syncbase.core.JsonWriter.new()
     w.begin_object()
     w.key("affected")
     put_affected(mut w, affected, true)
     w.key("pending")
     if !one { w.begin_array() }
-    for p in pending { put_pending_sorted(mut w, p)? }
+    for p in pending { put_pending_sorted(mut w, p) }
     if !one { w.end_array() }
     w.end_object()
     .Json(w.finish_bytes())

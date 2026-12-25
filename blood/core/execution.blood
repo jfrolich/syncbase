@@ -77,14 +77,17 @@ fn TailRows.add_all(t: TailRows, mut out: DocSet64) { for i in 0..t.models.len()
 
 /// Add the rows with `key` in `index`; hidden ones too.
 fn TailRows.add_list(t: TailRows, index: str, key: str, mut out: DocSet64) {
-    for i in 0..t.models.len() { if t.models[i].list(index, key) is .Some(s) { out.add_part(TAIL_HIGH | i.to_u32(), s) } }
+    for i in 0..t.models.len() { if t.models[i].list(index, key) is .Some(s) { s.add_part(TAIL_HIGH | i.to_u32(), mut out) } }
 }
 
 /// The same for several keys.
 fn TailRows.add_lists(t: TailRows, index: str, keys: Vec<str>, mut out: DocSet64) {
     for i in 0..t.models.len() {
         let sets: Vec<view DocSet> = []
-        for key in keys { if t.models[i].list(index, key) is .Some(s) { sets.push(move s) } }
+        for key in keys {
+            let .Some(s) = t.models[i].list(index, key) else { continue }
+            if s.many() is .Some(set) { sets.push(move set) } else { s.add_part(TAIL_HIGH | i.to_u32(), mut out) }
+        }
         out.add_parts(TAIL_HIGH | i.to_u32(), sets)
     }
 }

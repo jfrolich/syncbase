@@ -87,7 +87,7 @@ fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: Rea
                 let (sure, maybe) = (DocSet {}, DocSet {})
                 while p < end {
                     let place = classify(keys.key(p), lo, hi)
-                    if place == .Maybe || (place == .Yes && all_maybe) { maybe.union_with(keys.value(p)) } else if place == .Yes { sure.union_with(keys.value(p)) }
+                    if place == .Maybe || (place == .Yes && all_maybe) { keys.value(p).add_to(mut maybe) } else if place == .Yes { keys.value(p).add_to(mut sure) }
                     p = keys.next(p)
                 }
                 out.sure.add_part(TAIL_HIGH | i.to_u32(), sure)
@@ -214,7 +214,7 @@ fn IndexExecution.score(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
         let i: u64 = 0
         for m in 0..t.models.len() {
             let .Some(set) = t.models[m].list(index, term.1) else { continue }
-            let at = set.seek(0)
+            let at = set.first()
             while set.next(mut at) is .Some(slot) {
                 let doc = tail_doc(m, slot)
                 i = gallop(docs, i, doc)
@@ -435,8 +435,8 @@ fn WalkSource.take(mut s: WalkSource, descending: bool, t: TailRows, c: ReadCach
         let p = if descending { keys.prev(s.to) } else { s.p }
         if descending { s.to = p } else { s.p = keys.next(p) }
         let set = keys.value(p)
-        if set.len() > RANGE_INLINE_DOCS { many.union_with(DocSet64.from_part(TAIL_HIGH | s.from.to_u32(), set.to_owned()).intersect(within)); return }
-        let at = set.seek(0)
+        if set.len() > RANGE_INLINE_DOCS { many.union_with(DocSet64.from_part(TAIL_HIGH | s.from.to_u32(), set.to_set()).intersect(within)); return }
+        let at = set.first()
         while set.next(mut at) is .Some(slot) { if within.contains(tail_doc(s.from, slot)) { few.push(tail_doc(s.from, slot)) } }
         return
     }

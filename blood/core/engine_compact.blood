@@ -14,13 +14,11 @@ priv fn start_compact(mut e: SyncbaseEngine, watermark: u64) -> Option<CompactJo
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let newest: u32 = 1
     for s in e.manifest.segments { newest = std.num.max(newest,s.schema_version) }
-    let ids: Vec<str> = []
-    for s in e.manifest.segments { if std.num.max(s.schema_version,1) == newest { ids.push(s.id.clone()) } }
+    let ids = [s.id.clone() for s in e.manifest.segments if std.num.max(s.schema_version,1) == newest]
     if ids.len() < 2 { return .None }
     let prune = if ids.len() == e.manifest.segments.len() { watermark } else { 0 }
     let cache = BlockCache.new(0)
-    let segments: Vec<StoredSegment> = []
-    for id in ids { segments.push(StoredSegment.open_kept(id,e.transformer,e.caches.footers,mut cache)?) }
+    let segments = [StoredSegment.open_kept(id,e.transformer,e.caches.footers,mut cache)? for id in ids]
     let id = engine_object_id("seg-l1",mut e.next_segment_num,e.manifest.generation+1)?
     let options = SegmentOptions { level: 1, schema_version: newest, transformer: e.transformer }
     .Some(CompactJob { remove_ids: move ids, watermark: prune, options, stream: SegmentMerge.new(move segments),

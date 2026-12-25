@@ -1,16 +1,5 @@
 namespace syncbase.core
 
-// serde's persisted tagged representation is distinct from the JSON value
-// exposed to commands. MutationOp uses camelCase tags but snake_case fields.
-priv fn tagged(v: Value) -> str {
-    let tag: str = match v {
-        .Null => return "{\"t\":\"Null\"}"
-        .Bool(_) => "Bool", .I64(_) => "I64", .F64(_) => "F64", .String(_) => "String",
-        .Bytes(_) => "Bytes", .Json(_) => "Json"
-    }
-    let data = match v { .Bytes(b) => std.json.encode(b), .Json(s) => std.json.encode(s), _ => render(v) }
-    "{\"t\":\"$tag\",\"v\":$data}"
-}
 priv fn byte_array(j: Json) -> Vec<u8> fails { Error } {
     let .Array(a) = j else { fail .Corrupt }
     let bytes: Vec<u8> = []
@@ -40,40 +29,75 @@ priv fn untag_as(t: Json, val: Json) -> Value fails { Error } {
     if tag == "F64" && val is .Number(_) { return .F64(js_number(val)) }
     fail .Corrupt
 }
-pub fn MutationOp.to_json(op: MutationOp) -> str {
-    let tag: str = match op.action {
+priv fn Action.tag(a: Action) -> str {
+    match a {
         .Put(_) => "put", .Patch(_) => "patch", .Delete => "delete", .CrdtUpdate(_, _) => "crdtUpdate",
         .CrdtCheckpoint(_, _, _) => "crdtCheckpoint", .Batch(_) => "batch", .Command(_, _) => "command"
     }
-    let s = "{\"op\":\"$tag\""
-    if op.action is .Command(name, _) { s.push(",\"name\":${std.json.encode(name)}") }
-    s.push(",\"model\":${std.json.encode(op.key.model)},\"id\":${std.json.encode(op.key.id)}")
-    match op.action {
-        .Put(fields) | .Patch(fields) => {
-            let map = std.BTreeMap.new<str, str>()
-            for f in fields { map.insert(f.0.clone(), tagged(f.1)) }
-            s.push(",\"fields\":{")
-            let first = true
-            map.for_each { name, text =>
-                if !first { s.push(",") }; first = false
-                s.push(std.json.encode(name)); s.push(":"); s.push(text)
+}
+
+/// The places of the fields, ascending by name; of two with one name only the last.
+priv fn fields_in_order(fields: Vec<(str, Value)>) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..fields.len()]
+    for i in 1..fields.len() { if fields[i - 1].0 >= fields[i].0 { break } } else { return out }
+    out.sort_by { a, b => fields[a].0.cmp(fields[b].0) }
+    [out[i] for i in 0..out.len() if i + 1 == out.len() || fields[out[i + 1]].0 != fields[out[i]].0]
+}
+
+// The stored form: tags in camel case, fields in snake case, and values with their types.
+impl ToJson for MutationOp {
+    fn write_json(x: MutationOp, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("op", x.action.tag())
+        if x.action is .Command(name, _) { w.field_str("name", name) }
+        w.field_str("model", x.key.model)
+        w.field_str("id", x.key.id)
+        match x.action {
+            .Put(fields) | .Patch(fields) => {
+                w.key("fields")
+                w.begin_object()
+                for i in fields_in_order(fields) { put_field(mut w, fields[i].0, fields[i].1) }
+                w.end_object()
             }
-            s.push("}")
+            .CrdtUpdate(f, b) => { w.field_str("field", f); put_field(mut w, "update", b) }
+            .CrdtCheckpoint(f, b, n) => { w.field_str("field", f); put_field(mut w, "checkpoint", b); w.field_u64("covered_seq", n) }
+            .Command(_, v) => put_field(mut w, "payload", v)
+            .Batch(ops) => put_field(mut w, "ops", ops)
+            .Delete => {}
         }
-        .CrdtUpdate(f, b) => s.push(",\"field\":${std.json.encode(f)},\"update\":${std.json.encode(b)}")
-        .CrdtCheckpoint(f, b, n) => s.push(",\"field\":${std.json.encode(f)},\"checkpoint\":${std.json.encode(b)},\"covered_seq\":$n")
-        .Command(_, v) => s.push(",\"payload\":${tagged(v)}")
-        .Batch(ops) => {
-            s.push(",\"ops\":[")
-            for i in 0..ops.len() { if i > 0 { s.push(",") }; s.push(ops[i].to_json()) }
-            s.push("]")
-        }
-        .Delete => {}
+        put_field(mut w, "sync_groups", x.sync_groups())
+        w.end_object()
     }
-    s.push(",\"sync_groups\":")
-    if op.sync_groups() is .Some(g) { s.push(std.json.encode(g)) } else { s.push("null") }
-    s.push("}")
-    s
+}
+pub fn MutationOp.to_json(op: MutationOp) -> str { syncbase.core.to_json(op).into_str() ?? "" }
+/// The same with ascending keys at every depth, as Rust writes it through a `serde_json::Value`.
+pub fn MutationOp.write_sorted(op: MutationOp, mut w: JsonWriter) {
+    w.begin_object()
+    if op.action is .CrdtCheckpoint(_, b, n) { put_field(mut w, "checkpoint", b); w.field_u64("covered_seq", n) }
+    match op.action {
+        .CrdtUpdate(f, _) | .CrdtCheckpoint(f, _, _) => w.field_str("field", f)
+        .Put(fields) | .Patch(fields) => {
+            w.key("fields")
+            w.begin_object()
+            for i in fields_in_order(fields) { put_field(mut w, fields[i].0, fields[i].1) }
+            w.end_object()
+        }
+        _ => {}
+    }
+    w.field_str("id", op.key.id)
+    w.field_str("model", op.key.model)
+    if op.action is .Command(name, _) { w.field_str("name", name) }
+    w.field_str("op", op.action.tag())
+    if op.action is .Batch(ops) {
+        w.key("ops")
+        w.begin_array()
+        for x in ops { x.write_sorted(mut w) }
+        w.end_array()
+    }
+    if op.action is .Command(_, v) { put_field(mut w, "payload", v) }
+    put_field(mut w, "sync_groups", op.sync_groups())
+    if op.action is .CrdtUpdate(_, b) { put_field(mut w, "update", b) }
+    w.end_object()
 }
 priv fn optional_strings(j: Json, key: str) -> Option<Vec<str>> fails { Error } {
     if j.lend(key)? is .Some(x) && !(x is .Null) { .Some(x.strings()?) } else { .None }
@@ -142,35 +166,41 @@ pub fn LocalWrite.parse(j: Json) -> LocalWrite fails { Error } {
     w.local_seq = optional_count(j, "localSeq")?
     w
 }
-pub fn PendingMutation.to_json(p: PendingMutation) -> str {
-    let s = "{\"localSeq\":${p.local_seq},\"clientEventId\":${std.json.encode(p.client_event_id)},\"op\":${p.op.to_json()}"
-    if p.partition is .Some(name) { s.push(",\"partition\":${std.json.encode(name)}") }
-    if p.scope_key is .Some(name) { s.push(",\"scopeKey\":${std.json.encode(name)}") }
-    if !p.rows.is_empty() {
-        s.push(",\"rows\":[")
-        for i in 0..p.rows.len() {
-            if i > 0 { s.push(",") }
-            s.push("{\"model\":${std.json.encode(p.rows[i].model)},\"id\":${std.json.encode(p.rows[i].id)}}")
+impl ToJson for PendingMutation {
+    fn write_json(x: PendingMutation, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_u64("localSeq", x.local_seq)
+        w.field_str("clientEventId", x.client_event_id)
+        put_field(mut w, "op", x.op)
+        if x.partition is .Some(name) { w.field_str("partition", name) }
+        if x.scope_key is .Some(name) { w.field_str("scopeKey", name) }
+        if !x.rows.is_empty() {
+            w.key("rows")
+            w.begin_array()
+            for key in x.rows { w.begin_object(); w.field_str("model", key.model); w.field_str("id", key.id); w.end_object() }
+            w.end_array()
         }
-        s.push("]")
+        w.end_object()
     }
-    s.push("}")
-    s
 }
+pub fn PendingMutation.to_json(p: PendingMutation) -> str { syncbase.core.to_json(p).into_str() ?? "" }
 pub fn PendingMutation.parse(j: Json) -> PendingMutation fails { Error } {
     PendingMutation { local_seq: j.member("localSeq")?.unsigned()?, client_event_id: j.string_field("clientEventId")?, op: MutationOp.parse(j.need("op")?)?,
         partition: optional_string(j, "partition")?, scope_key: optional_string(j, "scopeKey")?,
         rows: j.each("rows", true, { x => RowKey { model: x.string_field("model")?, id: x.string_field("id")? } })? }
 }
-pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
-    let s = "{\"seq\":${e.seq},\"clientEventId\":"
-    if e.client_event_id is .Some(id) { s.push(std.json.encode(id)) } else { s.push("null") }
-    s.push(",\"op\":"); s.push(e.op.to_json())
-    if e.sync_groups is .Some(g) { s.push(",\"syncGroups\":${std.json.encode(g)}") }
-    if e.partition_id is .Some(p) { s.push(",\"partitionId\":${std.json.encode(p)}") }
-    s.push("}")
-    s
+impl ToJson for CommittedEvent {
+    fn write_json(x: CommittedEvent, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_u64("seq", x.seq)
+        put_field(mut w, "clientEventId", x.client_event_id)
+        put_field(mut w, "op", x.op)
+        if x.sync_groups is .Some(g) { put_field(mut w, "syncGroups", g) }
+        if x.partition_id is .Some(p) { w.field_str("partitionId", p) }
+        w.end_object()
+    }
 }
+pub fn CommittedEvent.to_json(e: CommittedEvent) -> str { syncbase.core.to_json(e).into_str() ?? "" }
 pub fn CommittedEvent.parse(j: Json) -> CommittedEvent fails { Error } {
     CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j, "clientEventId")?,
         op: MutationOp.parse(j.need("op")?)?, sync_groups: optional_strings(j, "syncGroups")?,
@@ -200,12 +230,19 @@ pub fn ServerBatch.parse(j: Json) -> ServerBatch fails { Error } {
 pub struct EpochWalBatch {
     batch_id: str, epoch: u64, batch_num: u64, first_seq: u64, last_seq: u64, events: Vec<CommittedEvent>
 }
-pub fn EpochWalBatch.to_json(b: EpochWalBatch) -> str {
-    let s = "{\"batchId\":${std.json.encode(b.batch_id)},\"epoch\":${b.epoch},\"batchNum\":${b.batch_num},\"firstSeq\":${b.first_seq},\"lastSeq\":${b.last_seq},\"events\":["
-    for i in 0..b.events.len() { if i > 0 { s.push(",") }; s.push(b.events[i].to_json()) }
-    s.push("]}")
-    s
+impl ToJson for EpochWalBatch {
+    fn write_json(x: EpochWalBatch, mut w: JsonWriter) {
+        w.begin_object()
+        w.field_str("batchId", x.batch_id)
+        w.field_u64("epoch", x.epoch)
+        w.field_u64("batchNum", x.batch_num)
+        w.field_u64("firstSeq", x.first_seq)
+        w.field_u64("lastSeq", x.last_seq)
+        put_field(mut w, "events", x.events)
+        w.end_object()
+    }
 }
+pub fn EpochWalBatch.to_json(b: EpochWalBatch) -> str { syncbase.core.to_json(b).into_str() ?? "" }
 pub fn EpochWalBatch.from_json(data: [u8]) -> EpochWalBatch fails { Error } {
     let j = Json.parse(data)?
     let events = j.each("events", false, { x => CommittedEvent.parse(x)? })?

@@ -59,8 +59,7 @@ priv fn merge_max(mut m: JsObject<f64>, state: WireValue, name: str) fails { Err
     }
 }
 priv fn encode_counts(m: JsObject<f64>) -> WireValue {
-    let out: Vec<(str, WireValue)> = []
-    for pair in m.entries { out.push((pair.0.clone(), WireValue.number(pair.1))) }
+    let out = [(pair.0.clone(), WireValue.number(pair.1)) for pair in m.entries]
     .Object(move out)
 }
 pub struct PnCounter { p: JsObject<f64> = JsObject<f64> {}, n: JsObject<f64> = JsObject<f64> {} }
@@ -91,8 +90,7 @@ pub fn PnCounter.to_state(c: PnCounter) -> WireValue {
 
 pub struct LwwSet { adds: JsObject<f64> = JsObject<f64> {}, removes: JsObject<f64> = JsObject<f64> {} }
 pub fn LwwSet.values(s: LwwSet) -> Vec<str> {
-    let ids: Vec<str> = []
-    for pair in s.adds.entries { if pair.1 >= count(s.removes, pair.0) { ids.push(pair.0.clone()) } }
+    let ids = [pair.0.clone() for pair in s.adds.entries if pair.1 >= count(s.removes, pair.0)]
     ids.sort_by { a, b => js_str_cmp(a, b) }
     ids
 }
@@ -128,9 +126,7 @@ pub fn FractionalOrder.ordered_ids(s: FractionalOrder) -> Vec<str> {
         let cmp = js_str_cmp(a.1.key, b.1.key)
         if cmp == .Equal { js_str_cmp(a.0, b.0) } else { cmp }
     }
-    let ids: Vec<str> = []
-    for pair in move items { ids.push(move pair.0) }
-    ids
+    [move pair.0 for pair in move items]
 }
 pub fn FractionalOrder.key_of(s: FractionalOrder, id: str) -> Option<str> {
     if s.positions.get(id) is .Some(p) { return .Some(p.key.clone()) }

@@ -140,8 +140,7 @@ priv fn publish_page(mut e: SyncbaseEngine, batch: ServerBatch, mut staged: Stag
     let keys = [x.0.0.clone() for x in gone]
     let rows: Vec<(RowKey,RowState)> = []
     while staged.changes.rows.pop_first() is .Some(pair) { rows.push(move pair) }
-    let touched: Vec<RowKey> = []
-    for row in move publish_rows(mut e,move keys,move rows,.Some((staged.head,move cursors)))? { touched.push(move row.key) }
+    let touched = [move row.key for row in move publish_rows(mut e,move keys,move rows,.Some((staged.head,move cursors)))?]
     for x in move gone { let _ = e.evicted.insert(move x.0,x.1) }
     if e.evicted.len() > EVICTED_KEPT { e.expire_reads() }
     touched

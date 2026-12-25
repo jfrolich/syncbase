@@ -49,10 +49,11 @@ pub fn rust_lowercase(s: str) -> str {
     out
 }
 
-priv fn words(s: str, mut tokens: Vec<str>, count_only: bool) -> (u32, bool) {
+/// Tell `each` where every word of `s` starts and ends, and whether it may have to be made lowercase.
+/// True if `s` ends with a word.
+priv fn words(s: str, each: |u64, u64, bool| -> ()) -> bool {
     let start: u64 = 0
     let i: u64 = 0
-    let count: u32 = 0
     let unicode = false
     let upper = false
     while i <= s.len() {
@@ -65,57 +66,124 @@ priv fn words(s: str, mut tokens: Vec<str>, count_only: bool) -> (u32, bool) {
             i += 1
             continue
         }
-        if i > start {
-            if count != std.u32.MAX { count += 1 }
-            if !count_only {
-                if unicode || upper { tokens.push(rust_lowercase(s[start..i])) }
-                else { tokens.push(s[start..i].clone()) }
-            }
-        }
-        if i == s.len() { return (count, i > start) }
+        if i > start { each(start, i, unicode || upper) }
+        if i == s.len() { return i > start }
         i += std.text.scalar_len(b)
         start = i
         unicode = false
         upper = false
     }
-    (count, false)
+    false
 }
 
 pub fn full_text_len(s: str) -> u32 {
-    let tokens: Vec<str> = []
-    words(s, mut tokens, true).0
+    let n: u64 = 0
+    let _ = words(s, { _, _, _ => n += 1 })
+    std.num.min(n, std.u32.MAX.to_u64()).to_u32()
+}
+
+/// The words in their order, and whether the text ends with one.
+fn split_full_text(s: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let end = words(s, { from, to, changes => out.push(if changes { rust_lowercase(s[from..to]) } else { s[from..to].clone() }) })
+    (out, end)
 }
 
 pub fn tokenize_full_text(s: str) -> Vec<str> {
-    let tokens: Vec<str> = []
-    let _ = words(s, mut tokens, false)
+    let (tokens, _) = split_full_text(s)
     tokens.sort()
     tokens.dedup()
     tokens
 }
 
-pub fn tokenize_full_text_counts(s: str) -> (Vec<(str, u32)>, u32) {
-    let tokens: Vec<str> = []
-    let n = words(s, mut tokens, false).0
-    tokens.sort()
-    let out: Vec<(str, u32)> = []
-    for token in move tokens {
-        if !out.is_empty() && out[out.len()-1].0 == token {
-            let last = out.len()-1
-            if out[last].1 != std.u32.MAX { out[last].1 += 1 }
-        } else { out.push((move token, 1)) }
-    }
-    (move out, n)
+/// Where a token lies, and its first eight bytes as a number that orders as they do.
+@derive(Copy)
+priv struct TokenSpan { head: u64, from: u32, to: u32, count: u32 }
+
+/// The tokens of a text, ascending, each once with its count. They lie in one buffer, since every
+/// write of a row makes them.
+pub struct Tokens {
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv spans: Vec<TokenSpan> = []
+    /// Of the text, repeated ones counted each time.
+    total: u32 = 0
 }
 
+pub fn Tokens.of(s: str) -> Tokens {
+    let t = Tokens { text: std.bytes.Bytes.with_capacity(s.len()) }
+    if std.text.is_ascii(s) {
+        // The text in lowercase holds its words.
+        t.text.push_str(std.text.ascii_lower_str(s))
+        let (n, start) = (t.text.len(), 0u64)
+        for i in 0..n {
+            let b = t.text.view_of()[i]
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+            if i > start { t.push_span(start, i) }
+            start = i + 1
+        }
+        if n > start { t.push_span(start, n) }
+    } else {
+        let _ = words(s, { from, to, changes =>
+            let at = t.text.len()
+            if changes { t.text.push_str(rust_lowercase(s[from..to])) } else { t.text.push_str(s[from..to]) }
+            t.push_span(at, t.text.len())
+        })
+    }
+    t.total = t.spans.len().to_u32()
+    t.sort()
+    let n: u64 = 0
+    for i in 0..t.spans.len() {
+        let x = t.spans[i]
+        if n > 0 && t.order(t.spans[n - 1], x) == .Equal { t.spans[n - 1].count += 1; continue }
+        t.spans[n] = x
+        n += 1
+    }
+    t.spans.truncate(n)
+    t
+}
+
+priv fn Tokens.push_span(mut t: Tokens, from: u64, to: u64) {
+    let text = t.text.view_range(from, to)
+    let head: u64 = 0
+    if text.len >= 8 { head = std.bytes.load_u64_be(text, 0) } else {
+        for b in text { head = head << 8 | b.to_u64() }
+        head <<= (64 - 8 * text.len).to_u32()
+    }
+    t.spans.push(TokenSpan { head, from: from.to_u32(), to: to.to_u32(), count: 1 })
+}
+
+@inline(always)
+priv fn Tokens.order(t: Tokens, a: TokenSpan, b: TokenSpan) -> Ordering {
+    if a.head != b.head { return if a.head < b.head { .Less } else { .Greater } }
+    text_order(t.text.view_range(a.from.to_u64(), a.to.to_u64()), t.text.view_range(b.from.to_u64(), b.to.to_u64()))
+}
+
+priv fn Tokens.sort(mut t: Tokens) {
+    let spans = std.mem.take(mut t.spans)
+    if spans.len() > 32 { spans.sort_by { a, b => t.order(a, b) } } else {
+        // Most texts are short, and `sort_by` calls a function to compare.
+        for i in 1..spans.len() {
+            let (x, k) = (spans[i], i)
+            while k > 0 && t.order(spans[k - 1], x) == .Greater { spans[k] = spans[k - 1]; k -= 1 }
+            spans[k] = x
+        }
+    }
+    t.spans = move spans
+}
+
+/// How many different ones there are.
+pub fn Tokens.len(t: Tokens) -> u64 { t.spans.len() }
+pub fn Tokens.is_empty(t: Tokens) -> bool { t.spans.is_empty() }
+@inline(always)
+pub fn Tokens.get(t: Tokens, i: u64) -> [u8] from { t } { t.text.view_range(t.spans[i].from.to_u64(), t.spans[i].to.to_u64()) }
+pub fn Tokens.count(t: Tokens, i: u64) -> u32 { t.spans[i].count }
+
 pub fn full_text_query_terms(s: str, prefix: bool) -> (Vec<str>, Option<str>) {
-    let tokens: Vec<str> = []
-    let end = words(s, mut tokens, false).1
-    let last: Option<str> = .None
-    if prefix && end { let word: Option<str> = try tokens.pop(); last = move word }
+    let (tokens, end) = split_full_text(s)
+    let last: Option<str> = if prefix && end { tokens.try_pop() } else { .None }
     tokens.sort()
     tokens.dedup()
-    (move tokens, move last)
+    (tokens, last)
 }
 
 pub fn full_text_matches(have: Vec<str>, whole: Vec<str>, prefix: Option<str>) -> bool {

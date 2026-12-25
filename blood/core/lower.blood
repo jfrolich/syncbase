@@ -242,8 +242,7 @@ priv fn Lowered.text(mut l: Lowered, m: ModelSchema, field: Option<str>, query: 
         if list.is_empty() { return .All }
         return if list.len() == 1 { list.try_pop() ?? .All } else { .And(list) }
     }
-    let tokens: Vec<str> = []
-    if words(query, mut tokens, true).0 == 0 { return .All }
+    if full_text_len(query) == 0 { return .All }
     .Residual(if field is .Some(f) { "substring text on $f" } else { "substring text on every field" })
 }
 

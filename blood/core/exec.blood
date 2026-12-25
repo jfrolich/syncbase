@@ -94,8 +94,7 @@ pub fn eval_filter_in<R: Fields>(f: FilterExpr, id: Option<view str>, row: R, mo
                 let .Some(.String(text)) = R.scalar(row, name)? else { return false }
                 return full_text_matches(tokenize_full_text(text), whole, last)
             }
-            let tokens: Vec<str> = []
-            let _ = words(query, mut tokens, false)
+            let (tokens, _) = split_full_text(query)
             if tokens.is_empty() { return true }
             let hay = R.haystack(row, field)?
             tokens.all { t => hay.contains(t) }

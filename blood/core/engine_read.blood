@@ -1,7 +1,7 @@
 namespace syncbase.core
 
 priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks> {
-    if frozen is .Some(f) { return .Some(f.slot[0u64].bases.masks) }
+    if frozen is .Some(f) { return .Some(f.slot[0u64].masks) }
     .None
 }
 
@@ -9,7 +9,7 @@ priv fn frozen_masks(frozen: view Option<Box<Frozen>>) -> Option<view TailMasks>
 // own cache and share the engine under a read lock for the view's lifetime.
 pub fn SyncbaseEngine.confirmed_view(e: view SyncbaseEngine) -> ReadView {
     ReadView { schema: e.schema, manifest: e.manifest, transformer: e.transformer,
-        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.bases.masks), masked_frozen: frozen_masks(e.frozen), whole: true }
+        memtable: mem_stack(e.frozen,e.memtable), masked_active: .Some(e.masks), masked_frozen: frozen_masks(e.frozen), whole: true }
 }
 pub fn SyncbaseEngine.view(e: view SyncbaseEngine) -> ReadView {
     // An empty layer changes no answer.

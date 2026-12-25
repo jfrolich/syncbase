@@ -14,7 +14,8 @@ pub struct SyncbaseEngine {
     crdts: CrdtRegistry = CrdtRegistry.new()
     next_segment_num: u64
     deleted: SortedMap<str,DocSet64>
-    priv bases: FlushedBases = FlushedBases {}
+    /// Of the flushed versions of the rows in the memtable.
+    priv masks: TailMasks = TailMasks.new()
     // Boxed: together they are twice the rest of an engine, and most engines run no job.
     priv frozen: Option<Box<Frozen>> = .None
     priv checkpoint: Option<Box<CheckpointJob>> = .None
@@ -121,5 +122,5 @@ fn SyncbaseEngine.current_cover(e: SyncbaseEngine) -> Stored {
     Stored { coverage: e.manifest.coverage.clone(), partition_seqs: e.manifest.partition_seqs.clone() }
 }
 pub fn SyncbaseEngine.stored_object_keys(e: SyncbaseEngine) -> Vec<str> { engine_objects(e.manifest,false) }
-pub fn SyncbaseEngine.tail_masks(e: SyncbaseEngine) -> view TailMasks { e.bases.masks }
+pub fn SyncbaseEngine.tail_masks(e: SyncbaseEngine) -> view TailMasks { e.masks }
 pub fn SyncbaseEngine.has_frozen_memtable(e: SyncbaseEngine) -> bool { e.frozen.is_some() }

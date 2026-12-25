@@ -5,11 +5,11 @@ priv enum FlushPhase { Rows, File, Seal, Warm, Lists, Publish }
 priv struct FlushJob {
     id: str, index_id: str, phase: FlushPhase = .Rows
     changes: DocChanges
-    // The last row written. A place in the layer would not survive `set_rows_only`, which
-    // builds the layer again with other chunks.
-    cursor: Option<RowKey> = .None
+    // The document of each row written so far, in the order of the layer; `NO_DOC` for none. Their
+    // number is where to go on: a place in the layer would not survive `set_rows_only`, which
+    // builds it again.
+    docs: Vec<u64> = []
     unsorted: u64 = 0
-    ids: std.BTreeMap<RowKey,u64> = std.BTreeMap.new<RowKey,u64>()
     writer: Option<SegmentWriter>, file: Option<PoolWriter> = .None
     written: Vec<str> = []
     segment: Option<(SegmentMeta,SegmentFooter)> = .None
@@ -21,13 +21,16 @@ priv struct FlushJob {
     lists: Vec<ListWarm> = []
 }
 
+priv const NO_DOC: u64 = std.u64.MAX
+priv fn doc_at(j: FlushJob, rank: u64) -> Option<u64> { if j.docs[rank] == NO_DOC { .None } else { .Some(j.docs[rank]) } }
+
 priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
     if e.frozen.is_none() {
         if e.memtable.is_empty() { e.stored = .Some(e.current_cover()); return .None }
         let active = MemLayer.new()
         active.set_rows_only(e.memtable.rows_only(),e.schema)?
         e.frozen = .Some(Box.new(Frozen { mem: std.mem.replace(mut e.memtable,move active),
-            bases: std.mem.replace(mut e.bases,FlushedBases {}), head: e.manifest.head_seq,
+            masks: std.mem.replace(mut e.masks,TailMasks.new()), head: e.manifest.head_seq,
             replay_records: e.manifest.replay.len(), logged: e.replay_logged, stored: e.current_cover() }))
     }
     let .Some(frozen) = e.frozen else { fail .Corrupt }
@@ -41,24 +44,23 @@ priv fn start_flush(mut e: SyncbaseEngine) -> Option<FlushJob> fails { Error } {
 }
 
 priv fn flush_rows(mut j: FlushJob, frozen: Frozen, schema: SchemaDescriptor, transformer: Transformer,
-    mut budget: StepBudget, lookup: |RowKey| -> Result<Option<(RowState,u64)>,Error>) -> bool
+    mut budget: StepBudget, lookup: |RowKey| -> Result<Option<FlushedBase>,Error>) -> bool
     needs { BlockHost, StepClock } fails { Error, StoreError } {
     let .Some(writer) = j.writer.take() else { fail Error.Corrupt }
-    let at = layer_after(frozen.mem,j.cursor)
+    let at = frozen.mem.at_rank(j.docs.len())
     while !frozen.mem.at_end(at) {
         let key = frozen.mem.key_at(at)
         let packed = frozen.mem.row_at(at)
         let row = packed.decode()?
-        let doc: Option<u64> = .None
-        if frozen.bases.entries.get_view(key) is .Some(base) {
-            doc = j.changes.apply(schema,key,base.doc,row)?
-        } else {
-            let .Ok(old) = lookup(key) else { fail Error.Corrupt }
-            doc = j.changes.apply(schema,key,old,row)?
+        let old: Option<(RowState,u64)> = .None
+        if frozen.mem.base_at(at) is .Some(b) { old = .Some((b.row.decode()?,b.doc)) }
+        else if !frozen.mem.is_fresh(at) {
+            let .Ok(found) = lookup(key) else { fail Error.Corrupt }
+            if found is .Some(b) { old = .Some((b.row.decode()?,b.doc)) }
         }
+        let doc = j.changes.apply(schema,key,old,row)?
         writer.push(key,packed,doc)?
-        j.cursor = .Some(key.clone())
-        if doc is .Some(id) { j.ids.insert(move key,id) }
+        j.docs.push(doc ?? NO_DOC)
         at = frozen.mem.next(at)
         if !budget.spend(1) { j.writer = .Some(move writer); return false }
     }

@@ -117,13 +117,7 @@ pub fn assign_sync_groups(mut row: RowState, seq: u64, groups: Vec<str>) {
     }
 }
 pub fn RowState.field_slot(row: RowState, name: str) -> u64 {
-    let lo: u64 = 0
-    let hi = row.fields.len()
-    while lo < hi {
-        let mid = (lo+hi)/2
-        if row.fields[mid].name < name { lo = mid+1 } else { hi = mid }
-    }
-    lo
+    row.fields.view_of().partition_point { f => f.name < name }
 }
 pub fn RowState.set_entry(mut row: RowState, i: u64, move entry: FieldEntry) fails { Error } {
     if i < row.fields.len() && row.fields[i].name == entry.name { row.fields[i] = move entry }

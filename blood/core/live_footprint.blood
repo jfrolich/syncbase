@@ -93,17 +93,13 @@ priv fn fields_read(req: SubscribeRequest, scored: bool) -> Option<Vec<str>> {
 priv fn live_scoring(e: FilterExpr, model: ModelSchema) -> bool {
     match e {
         .Text { field, .. } => {
-            if field is .Some(name) {
-                for f in model.fields { if f.name == name && f.full_text { return true } }
-            }
+            let .Some(name) = field else { return false }
+            model.fields.any { f => f.name == name && f.full_text }
         }
-        .And { clauses } | .Or { clauses } => {
-            for c in clauses { if live_scoring(c,model) { return true } }
-        }
-        .Not { clause } => return live_scoring(clause,model)
-        _ => {}
+        .And { clauses } | .Or { clauses } => clauses.any { c => live_scoring(c,model) }
+        .Not { clause } => live_scoring(clause,model)
+        _ => false
     }
-    false
 }
 priv fn scores_full_text(filter: Option<FilterExpr>, schema: SchemaDescriptor, model: str) -> bool {
     if filter is .Some(e) && schema.get_model(model) is .Some(m) { return live_scoring(e,m) }

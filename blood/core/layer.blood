@@ -6,73 +6,279 @@
 /// does documents. Slots of removed rows are used again.
 namespace syncbase.core
 
-/// What a full-text field of one row says: its length in tokens and its distinct tokens,
-/// ascending, with their counts. The tokens lie in one buffer: a string for each would be
-/// an allocation of its own.
-pub struct TextDoc {
-    len: u32 = 0
-    /// For each token where it ends in `text`, and its count.
-    priv marks: Vec<(u32, u32)> = []
-    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
-}
+/// What a full-text field of one row says: its length in tokens, and how often it has each. The
+/// tokens themselves are the keys of its index, and those of a row can be made from its text again.
+@derive(Copy)
+pub struct TextDoc { len: u32, priv slot: u32, priv of: view TextField }
 
-priv fn TextDoc.of(len: u32, tokens: Vec<(str, u32)>) -> TextDoc {
-    let size: u64 = 0
-    for t in tokens { size += t.0.len() }
-    let d = TextDoc { len, marks: Vec.with_capacity<(u32, u32)>(tokens.len()), text: std.bytes.Bytes.with_capacity(size) }
-    for t in tokens {
-        d.text.push_str(t.0)
-        d.marks.push((d.text.len().to_u32(), t.1))
-    }
-    d
-}
-
-priv fn TextDoc.is_empty(d: TextDoc) -> bool { d.marks.is_empty() }
-
-/// How many distinct tokens it has, and each of them.
-pub fn TextDoc.distinct(d: TextDoc) -> u64 { d.marks.len() }
-pub fn TextDoc.token(d: TextDoc, i: u64) -> [u8] from { d } {
-    d.text.view_range(if i == 0 { 0 } else { d.marks[i - 1].0.to_u64() }, d.marks[i].0.to_u64())
-}
-
-/// How often `token` is in the field.
+/// How often a token that the field has is in it.
 pub fn TextDoc.tf(d: TextDoc, token: str) -> u32 {
-    let (lo, hi) = (0u64, d.marks.len())
+    if d.of.repeats.is_empty() { return 1 }
+    let .Some(p) = d.of.repeats.find(d.slot) else { return 1 }
+    let r = d.of.repeats.value(p).view_of()
+    let (lo, hi) = (0u64, std.bytes.load_u32_le(r, 0).to_u64())
+    let text = 4 + 8 * hi
     while lo < hi {
         let mid = (lo + hi) >> 1
-        match std.bytes.cmp(d.token(mid), token) {
-            .Equal => return d.marks[mid].1
+        let from = if mid == 0 { 0 } else { std.bytes.load_u32_le(r, 8 * mid - 4).to_u64() }
+        match std.bytes.cmp(r[text + from..text + std.bytes.load_u32_le(r, 8 * mid + 4).to_u64()], token) {
+            .Equal => return std.bytes.load_u32_le(r, 8 * mid + 8)
             .Less => lo = mid + 1
             .Greater => hi = mid
         }
     }
-    0
+    1
 }
 
+/// The tokens that are more than once in a field: their number, where each ends in the text at the end
+/// with its count, and that text. None for a field without one, as most short ones are.
+priv fn repeated(tokens: Tokens) -> Option<Vec<u8>> {
+    let n: u64 = 0
+    let size: u64 = 0
+    for i in 0..tokens.len() { if tokens.count(i) > 1 { n += 1; size += tokens.get(i).len() } }
+    if n == 0 { return .None }
+    let w = std.bytes.Bytes.with_capacity(4 + 8 * n + size)
+    w.push_u32_le(n.to_u32())
+    let end: u32 = 0
+    for i in 0..tokens.len() {
+        if tokens.count(i) < 2 { continue }
+        end += tokens.get(i).len().to_u32()
+        w.push_u32_le(end)
+        w.push_u32_le(tokens.count(i))
+    }
+    for i in 0..tokens.len() { if tokens.count(i) > 1 { w.push_bytes(tokens.get(i)) } }
+    .Some(w.into_vec())
+}
+
+/// The slots that hold one key. Most keys are of one row or a few, which need no allocation.
+pub enum SlotList {
+    /// The first `n`, ascending.
+    Few { n: u32, slots: [u32; 5] },
+    Many(DocSet),
+}
+
+pub fn SlotList.of(slot: u32) -> SlotList { .Few { n: 1, slots: [slot, 0, 0, 0, 0] } }
+
+pub fn SlotList.len(l: SlotList) -> u64 { match l { .Few { n, .. } => n.to_u64(), .Many(set) => set.len() } }
+pub fn SlotList.is_empty(l: SlotList) -> bool { match l { .Few { n, .. } => n == 0, .Many(set) => set.is_empty() } }
+
+/// The set, if the slots are many.
+pub fn SlotList.many(l: SlotList) -> Option<view DocSet> { if l is .Many(set) { .Some(set) } else { .None } }
+
+pub fn SlotList.to_set(l: SlotList) -> DocSet {
+    let out = DocSet {}
+    l.add_to(mut out)
+    out
+}
+
+/// Add the slots to `out`.
+pub fn SlotList.add_to(l: SlotList, mut out: DocSet) {
+    match l {
+        .Few { n, slots } => for i in 0..n.to_u64() { let _ = out.insert(slots[i]) }
+        .Many(set) => out.union_with(set)
+    }
+}
+
+/// Add the slots to `out`, below `high`.
+fn SlotList.add_part(l: SlotList, high: u32, mut out: DocSet64) {
+    match l {
+        .Few { n, slots } => for i in 0..n.to_u64() { let _ = out.insert(high.to_u64() << 32 | slots[i].to_u64()) }
+        .Many(set) => out.add_part(high, set)
+    }
+}
+
+pub fn SlotList.intersect_len(l: SlotList, other: DocSet) -> u64 {
+    match l {
+        .Few { n, slots } => {
+            let both: u64 = 0
+            for i in 0..n.to_u64() { if other.contains(slots[i]) { both += 1 } }
+            both
+        }
+        .Many(set) => set.intersect_len(other)
+    }
+}
+
+/// Walks a list in ascending order: `let at = l.first()`, `while l.next(mut at) is .Some(slot)`.
+@derive(Copy)
+pub struct SlotCursor { priv at: u64 = 0, priv set: DocCursor }
+
+pub fn SlotList.first(l: SlotList) -> SlotCursor { SlotCursor { set: if l is .Many(set) { set.seek(0) } else { DocCursor { chunk: 0, at: ContainerCursor {} } } } }
+pub fn SlotList.next(l: SlotList, mut c: SlotCursor) -> Option<u32> {
+    match l {
+        .Few { n, slots } => {
+            if c.at >= n.to_u64() { return .None }
+            c.at += 1
+            .Some(slots[c.at - 1])
+        }
+        .Many(set) => set.next(mut c.set)
+    }
+}
+
+priv fn SlotList.insert(mut l: SlotList, slot: u32) {
+    match l {
+        .Few { n, slots } => {
+            let i: u64 = 0
+            while i < n.to_u64() && slots[i] < slot { i += 1 }
+            if i < n.to_u64() && slots[i] == slot { return }
+            if n < 5 {
+                let more = slots
+                let k = n.to_u64()
+                while k > i { more[k] = more[k - 1]; k -= 1 }
+                more[i] = slot
+                l = .Few { n: n + 1, slots: more }
+            } else {
+                let set = l.to_set()
+                let _ = set.insert(slot)
+                l = .Many(set)
+            }
+        }
+        .Many(_) => l.change(slot, true)
+    }
+}
+
+priv fn SlotList.remove(mut l: SlotList, slot: u32) {
+    match l {
+        .Few { n, slots } => {
+            let left: [u32; 5] = [0, 0, 0, 0, 0]
+            let k: u64 = 0
+            for i in 0..n.to_u64() { if slots[i] != slot { left[k] = slots[i]; k += 1 } }
+            l = .Few { n: k.to_u32(), slots: left }
+        }
+        .Many(_) => l.change(slot, false)
+    }
+}
+
+/// Put a slot in the set of many, or take it out.
+priv fn SlotList.change(mut l: SlotList, slot: u32, add: bool) {
+    if move std.mem.replace(mut l, .Few { n: 0, slots: [0, 0, 0, 0, 0] }) is .Many(set) {
+        let _ = if add { set.insert(slot) } else { set.remove(slot) }
+        l = .Many(set)
+    }
+}
+
+/// Bytes of one buffer of a `TextPool`.
+const TEXT_PIECE: u64 = 65_536
+
+/// Texts in shared buffers. One of its own for each would be a small block, and these cost more than
+/// they hold when another thread frees them, as the job of a flush does.
+priv struct TextPool { pieces: Vec<str> = [], size: u64 = 0 }
+
+/// A text of a pool: its piece in the high half of `at`, and its place there in the low one.
+@derive(Copy)
+priv struct TextAt { at: u32 = 0, len: u32 = 0 }
+
+priv fn TextPool.add(mut p: TextPool, s: str) -> TextAt {
+    let n = p.pieces.len()
+    if n == 0 { p.pieces.push("") } else if p.pieces[n - 1].len() + s.len() >= TEXT_PIECE { p.pieces.push(std.text.with_capacity(std.num.max(TEXT_PIECE, s.len()))) }
+    let piece = p.pieces.len() - 1
+    assert piece < 65_536
+    let at = TextAt { at: (piece << 16 | p.pieces[piece].len()).to_u32(), len: s.len().to_u32() }
+    p.pieces[piece].push(s)
+    p.size += s.len()
+    at
+}
+
+@inline(always)
+priv fn TextPool.text(p: TextPool, t: TextAt) -> view str {
+    let from = (t.at & 0xffff).to_u64()
+    p.pieces[(t.at >> 16).to_u64()][from..from + t.len.to_u64()]
+}
+
+/// Slots of one buffer of a `SlotOrder`.
+const ORDER_SLOTS: u64 = 256
+
+/// The slots of the rows in the order of their ids: a `SortedMap` whose keys lie elsewhere. Its places
+/// are of the same form.
+priv struct SlotOrder { chunks: Vec<Vec<u32>> = [], count: u64 = 0 }
+
+@inline(always)
+priv fn SlotOrder.place(o: SlotOrder, chunk: u64, at: u64) -> Place { if chunk < o.chunks.len() && at == o.chunks[chunk].len() { Place { chunk: chunk + 1, at: 0 } } else { Place { chunk, at } } }
+@inline(always)
+priv fn SlotOrder.slot(o: SlotOrder, p: Place) -> u32 { o.chunks[p.chunk][p.at] }
+priv fn SlotOrder.end(o: SlotOrder) -> Place { Place { chunk: o.chunks.len(), at: 0 } }
+
+/// How many are before `p`, and the place that so many are before.
+priv fn SlotOrder.rank(o: SlotOrder, p: Place) -> u64 {
+    let n = p.at
+    for c in 0..p.chunk { n += o.chunks[c].len() }
+    n
+}
+priv fn SlotOrder.at_rank(o: SlotOrder, rank: u64) -> Place {
+    let (c, left) = (0u64, rank)
+    while c < o.chunks.len() && left >= o.chunks[c].len() { left -= o.chunks[c].len(); c += 1 }
+    if c == o.chunks.len() { o.end() } else { Place { chunk: c, at: left } }
+}
+
+/// Put `slot` at the place that `ModelPostings.search` gave.
+priv fn SlotOrder.insert_at(mut o: SlotOrder, p: Place, slot: u32) {
+    o.count += 1
+    let (c, at) = (p.chunk, p.at)
+    if at == 0 && c > 0 {
+        c -= 1
+        at = o.chunks[c].len()
+    }
+    if c == o.chunks.len() || (at == ORDER_SLOTS && c + 1 == o.chunks.len()) {
+        // Ids that come in order fill their chunks. Most layers of an overlay have few.
+        let next: Vec<u32> = if c == o.chunks.len() { [] } else { Vec.with_capacity(ORDER_SLOTS) }
+        next.push(slot)
+        o.chunks.push(next)
+        return
+    }
+    if o.chunks[c].len() == ORDER_SLOTS {
+        let half = ORDER_SLOTS / 2
+        let next = Vec.with_capacity<u32>(ORDER_SLOTS)
+        for i in half..ORDER_SLOTS { next.push(o.chunks[c][i]) }
+        o.chunks[c].truncate(half)
+        put_at(mut o.chunks, c + 1, next)
+        if at > half {
+            c += 1
+            at -= half
+        }
+    }
+    insert_at(mut o.chunks[c], at, slot)
+}
+
+priv fn SlotOrder.remove_at(mut o: SlotOrder, p: Place) {
+    let c = p.chunk
+    remove_at(mut o.chunks[c], p.at)
+    o.count -= 1
+    let left = o.chunks[c].len()
+    if left == 0 { let _ = o.chunks.try_remove(c) } else if c > 0 && left + o.chunks[c - 1].len() <= ORDER_SLOTS / 2 { o.join(c) } else if c + 1 < o.chunks.len() && left + o.chunks[c + 1].len() <= ORDER_SLOTS / 2 { o.join(c + 1) }
+}
+
+/// Move chunk `c` to the end of the one before.
+priv fn SlotOrder.join(mut o: SlotOrder, c: u64) { if o.chunks.try_remove(c) is .Some(slots) { o.chunks[c - 1].append_copy(slots) } }
+
 /// A slot that is free has no row bytes.
-priv struct LayerSlot { id: str, row: Packed }
+priv struct LayerSlot { id: TextAt, row: Packed }
 
 priv fn no_row() -> Packed { Packed { bytes: [], visible: false, crdts: false } }
 
 /// The keys of one index, each with the slots that hold it.
-priv struct KeyLists { index: str, keys: SortedMap<str, DocSet> }
+priv struct KeyLists { index: str, keys: SortedMap<str, SlotList> }
 
 /// One full-text field of a model.
 priv struct TextField {
     field: str
-    /// By slot; without tokens where the row has none.
-    docs: Vec<TextDoc> = []
+    /// Tokens of each slot; 0 where the row has none.
+    lens: Vec<u32> = []
     /// How many have tokens.
     held: u64 = 0
+    /// By slot, for rows with a token more than once.
+    repeats: SortedMap<u32, Vec<u8>> = SortedMap.new<u32, Vec<u8>>()
     /// The same for the live rows: the share of the layer in the statistics of the index.
     stats: FieldStats = FieldStats {}
 }
 
+/// The live flushed version of a row, and its document.
+pub struct FlushedBase { row: Packed, doc: u64 }
+
 /// The rows of one model in a layer, and their postings.
 pub struct ModelPostings {
     name: str
-    priv ids: SortedMap<str, u32> = SortedMap.new<str, u32>()
+    priv order: SlotOrder = SlotOrder {}
     priv slots: Vec<LayerSlot> = []
+    priv ids: TextPool = TextPool {}
     priv free: Vec<u32> = []
     /// Slots of the rows that are not deleted.
     live: DocSet = DocSet {}
@@ -80,6 +286,10 @@ pub struct ModelPostings {
     dead: DocSet = DocSet {}
     priv lists: Vec<KeyLists> = []
     priv texts: Vec<TextField> = []
+    /// Of the memtable, the slots of rows known to have no live flushed version, and by slot those
+    /// that rows have. Of most rows it is the first, which must cost next to nothing.
+    priv fresh: DocSet = DocSet {}
+    priv bases: SortedMap<u32, FlushedBase> = SortedMap.new<u32, FlushedBase>()
 }
 
 /// Rows of one model by id, from `p` up to but without `end`: `m.id_at(p)`, `p = m.next(p)`.
@@ -89,21 +299,46 @@ pub struct RowRange { p: Place, end: Place }
 pub fn RowRange.is_empty(r: RowRange) -> bool { r.p >= r.end }
 
 pub fn ModelPostings.rows(m: ModelPostings, start: Option<str> = .None, end: Option<str> = .None) -> RowRange {
-    RowRange { p: if start is .Some(s) { m.ids.seek(s) } else { m.ids.first() }, end: if end is .Some(e) { m.ids.seek(e) } else { m.ids.end() } }
+    RowRange { p: if start is .Some(s) { m.search(s).0 } else { Place { chunk: 0, at: 0 } }, end: if end is .Some(e) { m.search(e).0 } else { m.order.end() } }
 }
-pub fn ModelPostings.next(m: ModelPostings, p: Place) -> Place { m.ids.next(p) }
-pub fn ModelPostings.id_at(m: ModelPostings, p: Place) -> view str { m.ids.key(p) }
-pub fn ModelPostings.slot_at(m: ModelPostings, p: Place) -> u32 { m.ids.value(p) }
+pub fn ModelPostings.next(m: ModelPostings, p: Place) -> Place { m.order.place(p.chunk, p.at + 1) }
+pub fn ModelPostings.id_at(m: ModelPostings, p: Place) -> view str { m.id(m.order.slot(p)) }
+pub fn ModelPostings.slot_at(m: ModelPostings, p: Place) -> u32 { m.order.slot(p) }
+
+/// Where row `id` is or would be, and whether it is there.
+priv fn ModelPostings.search(m: ModelPostings, id: [u8]) -> (Place, bool) {
+    let n = m.order.chunks.len()
+    // Ids mostly ascend.
+    if n == 0 || text_order(m.id(m.order.chunks[n - 1][m.order.chunks[n - 1].len() - 1]), id) == .Less { return (Place { chunk: n, at: 0 }, false) }
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if text_order(m.id(m.order.chunks[mid][0]), id) != .Greater { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return (Place { chunk: 0, at: 0 }, false) }
+    let c = lo - 1
+    lo = 0
+    hi = m.order.chunks[c].len()
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        match text_order(m.id(m.order.chunks[c][mid]), id) {
+            .Equal => return (Place { chunk: c, at: mid }, true)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    (m.order.place(c, lo), false)
+}
 
 /// The slot of row `id`.
 pub fn ModelPostings.slot(m: ModelPostings, id: str) -> Option<u32> {
-    let p = m.ids.find_text(id)?
-    .Some(m.slot_at(p))
+    let (p, found) = m.search(id)
+    if found { .Some(m.order.slot(p)) } else { .None }
 }
 
 /// The id and the row of a slot in use.
 @inline(always)
-pub fn ModelPostings.id(m: ModelPostings, slot: u32) -> view str { m.slots[slot.to_u64()].id }
+pub fn ModelPostings.id(m: ModelPostings, slot: u32) -> view str { m.ids.text(m.slots[slot.to_u64()].id) }
 @inline(always)
 pub fn ModelPostings.row(m: ModelPostings, slot: u32) -> view Packed { m.slots[slot.to_u64()].row }
 
@@ -111,10 +346,10 @@ pub fn ModelPostings.row(m: ModelPostings, slot: u32) -> view Packed { m.slots[s
 pub fn ModelPostings.index(m: ModelPostings, index: str) -> Option<u64> { m.lists.find_index { l => l.index == index } }
 
 /// The keys of index number `i`, ascending. Each has a slot.
-pub fn ModelPostings.keys(m: ModelPostings, i: u64) -> view SortedMap<str, DocSet> { m.lists[i].keys }
+pub fn ModelPostings.keys(m: ModelPostings, i: u64) -> view SortedMap<str, SlotList> { m.lists[i].keys }
 
 /// The slots of the live rows that hold `key` in `index`.
-pub fn ModelPostings.list(m: ModelPostings, index: str, key: str) -> Option<view DocSet> {
+pub fn ModelPostings.list(m: ModelPostings, index: str, key: str) -> Option<view SlotList> {
     let i = m.index(index)?
     m.lists[i].keys.get_view(key)
 }
@@ -137,42 +372,51 @@ pub fn ModelPostings.field_stats(m: ModelPostings, field: str) -> Option<FieldSt
 pub fn ModelPostings.text_fields(m: ModelPostings) -> u64 { m.texts.len() }
 pub fn ModelPostings.text_field(m: ModelPostings, i: u64) -> view str { m.texts[i].field }
 
-/// What field number `i` says in the row of `slot`; no tokens if it says nothing.
-@inline(always)
-pub fn ModelPostings.text_at(m: ModelPostings, i: u64, slot: u32) -> Option<view TextDoc> { m.texts[i].docs.get_view(slot.to_u64()) }
-
-pub fn ModelPostings.text(m: ModelPostings, field: str, slot: u32) -> Option<view TextDoc> {
+/// What a full-text field of the row of `slot` says, if it has a token.
+pub fn ModelPostings.text(m: ModelPostings, field: str, slot: u32) -> Option<TextDoc> from { m } {
     let i = m.texts.find_index({ t => t.field == field })?
-    if slot.to_u64() >= m.texts[i].docs.len() || m.texts[i].docs[slot.to_u64()].is_empty() { return .None }
-    m.texts[i].docs.get_view(slot.to_u64())
+    let len = m.texts[i].len(slot)
+    if len == 0 { .None } else { .Some(TextDoc { len, slot, of: m.texts[i] }) }
 }
 
-priv fn ModelPostings.is_unused(m: ModelPostings) -> bool { m.ids.is_empty() && m.dead.is_empty() }
+priv fn TextField.len(t: TextField, slot: u32) -> u32 { if slot.to_u64() < t.lens.len() { t.lens[slot.to_u64()] } else { 0 } }
 
-/// Put a new row at the place where `ids` lacks it.
+priv fn ModelPostings.is_unused(m: ModelPostings) -> bool { m.order.count == 0 && m.dead.is_empty() }
+
+/// Put a new row at the place where the order lacks it.
 priv fn ModelPostings.take_slot(mut m: ModelPostings, p: Place, id: str, move row: Packed) -> u32 {
     let slot = m.free.try_pop() ?? m.slots.len().to_u32()
-    let s = LayerSlot { id: id.clone(), row }
+    let s = LayerSlot { id: m.ids.add(id), row }
     if slot.to_u64() == m.slots.len() { m.slots.push(s) } else { m.slots[slot.to_u64()] = s }
-    m.ids.insert_at(p, id.clone(), slot)
+    m.order.insert_at(p, slot)
     slot
 }
 
 priv fn ModelPostings.release(mut m: ModelPostings, slot: u32) -> Packed {
-    let old = std.mem.replace(mut m.slots[slot.to_u64()], LayerSlot { id: "", row: no_row() })
+    let old = std.mem.replace(mut m.slots[slot.to_u64()], LayerSlot { id: TextAt {}, row: no_row() })
     m.free.push(slot)
+    let _ = m.fresh.remove(slot)
+    m.ids.size -= old.id.len.to_u64()
+    // Write the ids again once most of what the buffers hold is of removed rows.
+    let held: u64 = 0
+    for p in m.ids.pieces { held += p.len() }
+    if held > 4096 && held / 2 > m.ids.size + 4 * m.slots.len() {
+        let ids = TextPool { pieces: [""] }
+        for s in mut m.slots { s.id = ids.add(m.ids.text(s.id)) }
+        m.ids = ids
+    }
     move old.row
 }
 
 priv fn add_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
     let i = lists.find_index({ l => l.index == index }) ?? lists.len()
-    if i == lists.len() { lists.push(KeyLists { index: index.clone(), keys: SortedMap.new<str, DocSet>() }) }
+    if i == lists.len() { lists.push(KeyLists { index: index.clone(), keys: SortedMap.new<str, SlotList>() }) }
     lists[i].add(key, slot)
 }
 
-priv fn KeyLists.add(mut l: KeyLists, key: str, slot: u32) {
+priv fn KeyLists.add(mut l: KeyLists, key: [u8], slot: u32) {
     let (p, found) = l.keys.search_text(key)
-    if found { let _ = l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, key.clone(), DocSet.of(slot)) }
+    if found { l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, std.text.from_utf8_slice(key) ?? "", SlotList.of(slot)) }
 }
 
 priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
@@ -181,9 +425,9 @@ priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
     if lists[i].keys.is_empty() { let _ = lists.try_remove(i) }
 }
 
-priv fn KeyLists.drop(mut l: KeyLists, key: str, slot: u32) {
+priv fn KeyLists.drop(mut l: KeyLists, key: [u8], slot: u32) {
     let .Some(p) = l.keys.find_text(key) else { return }
-    let _ = l.keys.chunks[p.chunk].values[p.at].remove(slot)
+    l.keys.chunks[p.chunk].values[p.at].remove(slot)
     if l.keys.value(p).is_empty() { let _ = l.keys.remove_at(p) }
 }
 
@@ -199,90 +443,80 @@ priv fn ModelPostings.set_plain(mut m: ModelPostings, slot: u32, old: Vec<EntryK
     }
 }
 
-/// Put the full-text fields `new` of a row, each with a token, in the place of those its
-/// slot has. The old ones are the tokens held, so no text is split into words to remove it.
-priv fn ModelPostings.set_text(mut m: ModelPostings, slot: u32, new: Vec<TextTokens>) {
-    for f in new {
-        if !m.texts.any({ t => t.field == f.field }) { m.texts.push(TextField { field: f.field.clone() }) }
-    }
-    let i = m.texts.len()
-    while i > 0 {
-        i -= 1
-        let old = m.texts[i].take(slot)
-        m.texts[i].uncount(old)
-        let index = full_text_index_name(m.texts[i].field)
-        if new.find_index({ f => f.field == m.texts[i].field }) is .Some(n) {
-            m.set_tokens(index, slot, old, new[n].tokens)
-            m.texts[i].put(slot, TextDoc.of(new[n].len, new[n].tokens))
-        } else { m.set_tokens(index, slot, old, []) }
+/// Give a slot the texts of a row. If `counted`, what it had is still in the statistics.
+priv fn ModelPostings.set_text(mut m: ModelPostings, slot: u32, texts: Vec<TextChange>, counted: bool = true) {
+    for x in texts {
+        let i = m.texts.find_index({ t => t.field == x.field }) ?? m.texts.len()
+        if i == m.texts.len() { m.texts.push(TextField { field: x.field.clone() }) }
+        if counted { m.texts[i].uncount(slot) }
+        m.texts[i].put(slot, x.new)
         if m.texts[i].held == 0 { let _ = m.texts.try_remove(i) }
+        m.set_tokens(full_text_index_name(x.field), slot, x.old, x.new)
     }
 }
 
 /// Both lists of tokens ascend: one walk finds what left and what came.
-priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, old: TextDoc, new: Vec<(str, u32)>) {
-    if old.is_empty() && new.is_empty() { return }
+priv fn ModelPostings.set_tokens(mut m: ModelPostings, index: str, slot: u32, old: Tokens, new: Tokens) {
     let l = m.lists.find_index({ l => l.index == index }) ?? m.lists.len()
-    if l == m.lists.len() { m.lists.push(KeyLists { index: index.clone(), keys: SortedMap.new<str, DocSet>() }) }
+    if l == m.lists.len() { m.lists.push(KeyLists { index: index.clone(), keys: SortedMap.new<str, SlotList>() }) }
     let (i, j) = (0u64, 0u64)
-    while i < old.marks.len() || j < new.len() {
-        let order: Ordering = if i == old.marks.len() { .Greater } else if j == new.len() { .Less } else { std.bytes.cmp(old.token(i), new[j].0) }
-        if order == .Less { m.lists[l].drop(std.bytes.to_str(old.token(i)) ?? "", slot) }
-        if order == .Greater { m.lists[l].add(new[j].0, slot) }
+    while i < old.len() || j < new.len() {
+        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { text_order(old.get(i), new.get(j)) }
+        if order == .Less { m.lists[l].drop(old.get(i), slot) }
+        if order == .Greater { m.lists[l].add(new.get(j), slot) }
         if order != .Greater { i += 1 }
         if order != .Less { j += 1 }
     }
     if m.lists[l].keys.is_empty() { let _ = m.lists.try_remove(l) }
 }
 
-priv fn TextField.take(mut t: TextField, slot: u32) -> TextDoc {
-    if slot.to_u64() >= t.docs.len() { return TextDoc {} }
-    let old = std.mem.take(mut t.docs[slot.to_u64()])
-    if !old.is_empty() { t.held -= 1 }
-    old
+/// Take a slot, which keeps what it has, out of the statistics.
+priv fn TextField.uncount(mut t: TextField, slot: u32) {
+    let len = t.len(slot)
+    if len > 0 { t.stats = FieldStats { docs: t.stats.docs.saturating_sub(1), tokens: t.stats.tokens.saturating_sub(len.to_u64()) } }
 }
 
-priv fn TextField.uncount(mut t: TextField, doc: TextDoc) {
-    if doc.is_empty() { return }
-    t.stats = FieldStats { docs: t.stats.docs.saturating_sub(1), tokens: t.stats.tokens.saturating_sub(doc.len.to_u64()) }
-}
-
-priv fn TextField.put(mut t: TextField, slot: u32, move doc: TextDoc) {
-    if doc.is_empty() { return }
-    while t.docs.len() <= slot.to_u64() { t.docs.push(TextDoc {}) }
+/// Set how many tokens a slot has, and which more than once.
+priv fn TextField.put(mut t: TextField, slot: u32, tokens: Tokens) {
+    if t.len(slot) > 0 {
+        t.held -= 1
+        t.lens[slot.to_u64()] = 0
+        if !t.repeats.is_empty() { let _ = t.repeats.remove(slot) }
+    }
+    let len = tokens.total
+    if len == 0 { return }
+    while t.lens.len() <= slot.to_u64() { t.lens.push(0) }
+    t.lens[slot.to_u64()] = len
     t.held += 1
-    t.stats = FieldStats { docs: t.stats.docs + 1, tokens: t.stats.tokens + doc.len.to_u64() }
-    t.docs[slot.to_u64()] = doc
+    t.stats = FieldStats { docs: t.stats.docs + 1, tokens: t.stats.tokens + len.to_u64() }
+    if repeated(tokens) is .Some(r) { let _ = t.repeats.insert(slot, r) }
 }
 
-impl std.Default for TextDoc { fn default() -> TextDoc { TextDoc {} } }
+/// The tokens of a full-text field before a write and after it.
+priv struct TextChange { field: str, old: Tokens, new: Tokens }
 
-/// A full-text field of a row, its length in tokens, and its distinct tokens with their counts.
-priv struct TextTokens { field: str, len: u32, tokens: Vec<(str, u32)> }
-
-/// The full-text fields of a row that have a token.
-priv fn text_docs(schema: SchemaDescriptor, model: str, row: RowState) -> Vec<TextTokens> fails { Error } {
-    let out: Vec<TextTokens> = []
-    if row.is_deleted() { return out }
-    if schema.get_model(model) is .Some(m) {
-        for f in m.fields {
-            if !f.full_text || out.any({ x => x.field == f.name }) { continue }
-            let .Some(.String(text)) = row.scalar_field(f.name)? else { continue }
-            let (tokens, len) = tokenize_full_text_counts(text)
-            if !tokens.is_empty() { out.push(TextTokens { field: f.name.clone(), len, tokens }) }
+/// The full-text fields that differ between two versions of a row and have a token in one of them.
+priv fn text_changes(schema: SchemaDescriptor, model: str, old: Option<view RowState>, new: Option<view RowState>) -> Vec<TextChange> fails { Error } {
+    let out: Vec<TextChange> = []
+    let .Some(m) = schema.get_model(model) else { return out }
+    for i in 0..m.fields.len() {
+        let f = m.fields[i]
+        if !f.full_text { continue }
+        for j in 0..i { if m.fields[j].full_text && m.fields[j].name == f.name { break } } else {
+            if old is .Some(a) && new is .Some(b) && a.same_scalar(b, f.name) { continue }
+            let (was, now) = (tokens_of(old, f.name)?, tokens_of(new, f.name)?)
+            if !was.is_empty() || !now.is_empty() { out.push(TextChange { field: f.name.clone(), old: was, new: now }) }
         }
     }
     out
 }
 
-/// Whether two rows have the same full-text fields.
-priv fn same_full_text(schema: SchemaDescriptor, model: str, a: RowState, b: RowState) -> bool {
-    let .Some(m) = schema.get_model(model) else { return false }
-    for f in m.fields {
-        if f.full_text && !a.same_scalar(b, f.name) { return false }
-    }
-    true
+priv fn tokens_of(row: Option<view RowState>, field: str) -> Tokens fails { Error } {
+    if row is .Some(r) && r.scalar_field(field)? is .Some(.String(text)) { Tokens.of(text) } else { Tokens {} }
 }
+
+/// The row, if it is not deleted: a deleted one is in no list.
+priv fn RowState.if_live(row: RowState) -> Option<view RowState> { if row.is_deleted() { .None } else { .Some(row) } }
 
 /// A layer of rows that changes, with their postings.
 pub struct MemLayer {
@@ -352,7 +586,7 @@ pub fn MemLayer.get(l: MemLayer, key: RowKey) -> Option<view Packed> {
 /// Whether there is a row of `key`, for which this needs no `RowKey`.
 pub fn MemLayer.holds(l: MemLayer, key: KeyRef) -> bool {
     let .Some(i) = l.models.find_index({ m => text_order(m.name, key.model) == .Equal }) else { return false }
-    l.models[i].ids.has_text(key.id)
+    l.models[i].search(key.id).1
 }
 
 // Lends through one vector at a time, as the checker wants it.
@@ -369,7 +603,7 @@ pub fn MemLayer.row(l: MemLayer, key: RowKey) -> Option<RowState> fails { Error 
 
 pub fn MemLayer.contains_key(l: MemLayer, key: RowKey) -> bool {
     let .Some(m) = l.find_model(key.model) else { return false }
-    l.models[m].ids.contains(key.id)
+    l.models[m].search(key.id).1
 }
 
 /// A row of a layer in key order. Good until the next write.
@@ -378,7 +612,7 @@ pub struct LayerPlace { model: u64, at: Place }
 
 priv fn MemLayer.settle(l: MemLayer, p: LayerPlace) -> LayerPlace {
     let q = p
-    while q.model < l.models.len() && l.models[q.model].ids.at_end(q.at) { q = LayerPlace { model: q.model + 1, at: Place { chunk: 0, at: 0 } } }
+    while q.model < l.models.len() && q.at.chunk >= l.models[q.model].order.chunks.len() { q = LayerPlace { model: q.model + 1, at: Place { chunk: 0, at: 0 } } }
     q
 }
 
@@ -389,66 +623,138 @@ pub fn MemLayer.first(l: MemLayer) -> LayerPlace { l.settle(LayerPlace { model: 
 pub fn MemLayer.seek(l: MemLayer, key: RowKey) -> LayerPlace {
     let m = l.lower(key.model)
     let same = m < l.models.len() && l.models[m].name == key.model
-    l.settle(LayerPlace { model: m, at: if same { l.models[m].ids.seek(key.id) } else { Place { chunk: 0, at: 0 } } })
+    l.settle(LayerPlace { model: m, at: if same { l.models[m].search(key.id).0 } else { Place { chunk: 0, at: 0 } } })
 }
 pub fn MemLayer.at_end(l: MemLayer, p: LayerPlace) -> bool { p.model >= l.models.len() }
-pub fn MemLayer.next(l: MemLayer, p: LayerPlace) -> LayerPlace { l.settle(LayerPlace { model: p.model, at: l.models[p.model].ids.next(p.at) }) }
+pub fn MemLayer.next(l: MemLayer, p: LayerPlace) -> LayerPlace { l.settle(LayerPlace { model: p.model, at: l.models[p.model].next(p.at) }) }
 pub fn MemLayer.key_at(l: MemLayer, p: LayerPlace) -> RowKey { RowKey { model: l.models[p.model].name.clone(), id: l.models[p.model].id_at(p.at).to_owned() } }
 pub fn MemLayer.row_at(l: MemLayer, p: LayerPlace) -> view Packed { l.models[p.model].row_of(p.at) }
 priv fn ModelPostings.row_of(m: ModelPostings, p: Place) -> view Packed { m.slots[m.slot_at(p).to_u64()].row }
 
+/// How many rows are before a place, and the place that so many are before. Unlike places these are
+/// good while the layer has the same rows, also if it is built again.
+fn MemLayer.rank(l: MemLayer, p: LayerPlace) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.model { n += l.models[i].order.count }
+    if l.at_end(p) { n } else { n + l.models[p.model].order.rank(p.at) }
+}
+fn MemLayer.at_rank(l: MemLayer, rank: u64) -> LayerPlace {
+    let (m, left) = (0u64, rank)
+    while m < l.models.len() && left >= l.models[m].order.count { left -= l.models[m].order.count; m += 1 }
+    LayerPlace { model: m, at: if m < l.models.len() { l.models[m].order.at_rank(left) } else { Place { chunk: 0, at: 0 } } }
+}
+
 /// Insert or replace a row.
-pub fn MemLayer.upsert(mut l: MemLayer, key: RowKey, row: RowState, schema: SchemaDescriptor) fails { Error } {
-    let old = l.row(key)?
-    l.put(key, old, row, schema)?
+pub fn MemLayer.upsert(mut l: MemLayer, key: RowKey, row: RowState, schema: SchemaDescriptor) fails { Error } { let _ = l.set(key, row, schema)? }
+
+/// A row of a layer: the number of its model, and its slot. Good until rows are removed.
+@derive(Copy)
+struct RowSlot { model: u64, slot: u32 }
+
+/// `upsert`, which tells where the row is.
+fn MemLayer.set(mut l: MemLayer, key: RowKey, row: RowState, schema: SchemaDescriptor) -> RowSlot fails { Error } {
+    let at = l.find_row(key)
+    let old: Option<RowState> = .None
+    if at.found { old = .Some(l.models[at.model].row_of(at.place).decode()?) }
+    l.put_at(at, key, old, row, schema)?
 }
 
 /// Store `row` in the place of `old`, which must be what the layer holds of `key`. For a
 /// writer that changes a row: `let old = l.row(key)?`, change a copy of it, `l.put(..)?`.
-pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: RowState, schema: SchemaDescriptor) fails { Error } {
+pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: RowState, schema: SchemaDescriptor) fails { Error } { let _ = l.put_at(l.find_row(key), key, old, row, schema)? }
+
+/// Where a row is or would be; `model` is that of a model below which its own goes, if there is none.
+@derive(Copy)
+priv struct RowAt { model: u64, place: Place = Place { chunk: 0, at: 0 }, found: bool = false }
+
+priv fn MemLayer.find_row(l: MemLayer, key: RowKey) -> RowAt {
+    let model = l.lower(key.model)
+    if model == l.models.len() || l.models[model].name != key.model { return RowAt { model } }
+    let (place, found) = l.models[model].search(key.id)
+    RowAt { model, place, found }
+}
+
+priv fn MemLayer.put_at(mut l: MemLayer, at: RowAt, key: RowKey, old: Option<RowState>, row: RowState, schema: SchemaDescriptor) -> RowSlot fails { Error } {
     // What can fail comes first, so that a failure changes nothing.
     let (before, after): (Vec<EntryKey>, Vec<EntryKey>) = ([], [])
-    let text: Option<Vec<TextTokens>> = .None
+    let texts: Vec<TextChange> = []
     if !l.rows_only {
-        let same = false
         if old is .Some(o) {
             // A change of other fields keeps the row's words and keys as they are.
             let both = !o.is_deleted() && !row.is_deleted()
             before = plain_entries(schema, key.model, o, if both { .Some(row) } else { .None })?
             after = plain_entries(schema, key.model, row, if both { .Some(o) } else { .None })?
-            same = both && same_full_text(schema, key.model, o, row)
-        } else { after = plain_entries(schema, key.model, row)? }
-        if !same { text = .Some(text_docs(schema, key.model, row)?) }
+            texts = text_changes(schema, key.model, o.if_live(), row.if_live())?
+        } else {
+            after = plain_entries(schema, key.model, row)?
+            texts = text_changes(schema, key.model, .None, row.if_live())?
+        }
     }
     l.touch()
     let i = l.ensure_model(key.model)
-    let (p, _) = l.models[i].ids.search_text(key.id)
     let packed = Packed.encode(row)
     let slot: u32 = 0
-    if old.is_some() {
-        slot = l.models[i].slot_at(p)
+    if at.found {
+        slot = l.models[i].slot_at(at.place)
         l.models[i].slots[slot.to_u64()].row = packed
     } else {
-        slot = l.models[i].take_slot(p, key.id, packed)
+        slot = l.models[i].take_slot(at.place, key.id, packed)
         l.count += 1
     }
-    if l.rows_only { return }
+    if l.rows_only { return RowSlot { model: i, slot } }
     l.models[i].set_plain(slot, before, after)
-    if move text is .Some(t) { l.models[i].set_text(slot, t) }
+    l.models[i].set_text(slot, texts)
     let _ = if row.is_deleted() { l.models[i].live.remove(slot) } else { l.models[i].live.insert(slot) }
+    RowSlot { model: i, slot }
 }
+
+fn MemLayer.slot_of(l: MemLayer, key: RowKey) -> Option<RowSlot> {
+    let at = l.find_row(key)
+    if at.found { .Some(RowSlot { model: at.model, slot: l.models[at.model].slot_at(at.place) }) } else { .None }
+}
+
+/// Whether it is known what is flushed of a row: a version of it, or nothing that lives.
+fn MemLayer.knows_base(l: MemLayer, r: RowSlot) -> bool { l.models[r.model].fresh.contains(r.slot) || l.models[r.model].bases.contains(r.slot) }
+
+/// Remember what is flushed of a row, of which nothing is known.
+fn MemLayer.set_base(mut l: MemLayer, r: RowSlot, move base: Option<FlushedBase>) {
+    if move base is .Some(b) { let _ = l.models[r.model].bases.insert(r.slot, b) } else { let _ = l.models[r.model].fresh.insert(r.slot) }
+}
+
+/// Forget what is flushed of a row.
+fn MemLayer.take_base(mut l: MemLayer, r: RowSlot) -> Option<FlushedBase> {
+    let _ = l.models[r.model].fresh.remove(r.slot)
+    l.models[r.model].bases.remove(r.slot)
+}
+fn MemLayer.forget_bases(mut l: MemLayer) {
+    for m in mut l.models {
+        m.fresh = DocSet {}
+        m.bases.clear()
+    }
+}
+
+/// The flushed version of the row at a place, and whether it is known that there is none.
+fn MemLayer.base_at(l: MemLayer, p: LayerPlace) -> Option<view FlushedBase> {
+    if l.models[p.model].bases.is_empty() { return .None }
+    l.models[p.model].bases.get_view(l.models[p.model].slot_at(p.at))
+}
+fn MemLayer.is_fresh(l: MemLayer, p: LayerPlace) -> bool { l.models[p.model].fresh.contains(l.models[p.model].slot_at(p.at)) }
 
 /// Remove a row and its postings.
 pub fn MemLayer.remove(mut l: MemLayer, key: RowKey, schema: SchemaDescriptor) -> Option<RowState> fails { Error } {
-    let .Some(old) = l.row(key)? else { return .None }
+    let at = l.find_row(key)
+    if !at.found { return .None }
+    let i = at.model
+    let old = l.models[i].row_of(at.place).decode()?
     let before: Vec<EntryKey> = if l.rows_only { [] } else { plain_entries(schema, key.model, old)? }
-    let .Some(i) = l.find_model(key.model) else { return .None }
-    let .Some(slot) = l.models[i].ids.remove(key.id) else { return .None }
+    let texts: Vec<TextChange> = if l.rows_only { [] } else { text_changes(schema, key.model, old.if_live(), .None)? }
+    let slot = l.models[i].slot_at(at.place)
+    l.models[i].order.remove_at(at.place)
     l.touch()
     l.count -= 1
     if !l.rows_only {
         l.models[i].set_plain(slot, before, [])
-        l.models[i].set_text(slot, [])
+        l.models[i].set_text(slot, texts)
         let _ = l.models[i].live.remove(slot)
     }
     let _ = l.models[i].release(slot)
@@ -459,8 +765,11 @@ pub fn MemLayer.remove(mut l: MemLayer, key: RowKey, schema: SchemaDescriptor) -
 /// Remove a row in a time that does not depend on its size. For every read it is gone, and
 /// out of the statistics; its postings stay, hidden, until `reclaim_removed`.
 pub fn MemLayer.remove_deferred(mut l: MemLayer, key: RowKey) -> Option<Packed> {
-    let i = l.find_model(key.model)?
-    let slot = l.models[i].ids.remove(key.id)?
+    let at = l.find_row(key)
+    if !at.found { return .None }
+    let i = at.model
+    let slot = l.models[i].slot_at(at.place)
+    l.models[i].order.remove_at(at.place)
     l.touch()
     l.count -= 1
     if l.rows_only {
@@ -470,16 +779,9 @@ pub fn MemLayer.remove_deferred(mut l: MemLayer, key: RowKey) -> Option<Packed> 
     }
     let _ = l.models[i].live.remove(slot)
     let _ = l.models[i].dead.insert(slot)
-    for t in mut l.models[i].texts { t.hide(slot) }
+    for t in mut l.models[i].texts { t.uncount(slot) }
     l.removed.push((key.model.clone(), slot))
     .Some(l.models[i].slots[slot.to_u64()].row.clone())
-}
-
-/// Take a doc that stays where it is out of the statistics.
-priv fn TextField.hide(mut t: TextField, slot: u32) {
-    if slot.to_u64() >= t.docs.len() { return }
-    let (none, len) = (t.docs[slot.to_u64()].is_empty(), t.docs[slot.to_u64()].len.to_u64())
-    if !none { t.stats = FieldStats { docs: t.stats.docs.saturating_sub(1), tokens: t.stats.tokens.saturating_sub(len) } }
 }
 
 /// How many rows wait for `reclaim_removed`.
@@ -494,23 +796,17 @@ pub fn MemLayer.reclaim_removed(mut l: MemLayer, schema: SchemaDescriptor, max: 
         let slot = l.removed[last].1
         let .Some(i) = l.find_model(l.removed[last].0) else { fail .Corrupt }
         let row = l.models[i].slots[slot.to_u64()].row.decode()?
-        l.models[i].bury(slot, plain_entries(schema, l.removed[last].0, row)?)
+        l.models[i].bury(slot, plain_entries(schema, l.removed[last].0, row)?, text_changes(schema, l.removed[last].0, row.if_live(), .None)?)
         l.removed.truncate(last)
         if l.models[i].is_unused() { let _ = l.models.try_remove(i) }
     }
     l.removed.is_empty()
 }
 
-/// Drop the postings of a dead slot, `plain` and its tokens, and free it.
-priv fn ModelPostings.bury(mut m: ModelPostings, slot: u32, plain: Vec<EntryKey>) {
+/// Drop the postings of a dead slot, `plain` and `texts`, and free it.
+priv fn ModelPostings.bury(mut m: ModelPostings, slot: u32, plain: Vec<EntryKey>, texts: Vec<TextChange>) {
     m.set_plain(slot, plain, [])
-    let i = m.texts.len()
-    while i > 0 {
-        i -= 1
-        let old = m.texts[i].take(slot)
-        m.set_tokens(full_text_index_name(m.texts[i].field), slot, old, [])
-        if m.texts[i].held == 0 { let _ = m.texts.try_remove(i) }
-    }
+    m.set_text(slot, texts, false)
     let _ = m.dead.remove(slot)
     let _ = m.release(slot)
 }
@@ -521,8 +817,10 @@ pub fn MemLayer.reindex(mut l: MemLayer, schema: SchemaDescriptor) fails { Error
     for m in l.models {
         let r = m.rows()
         while !r.is_empty() {
-            let row = m.row(m.slot_at(r.p)).decode()?
-            next.put(RowKey { model: m.name.clone(), id: m.id_at(r.p).to_owned() }, .None, row, schema)?
+            let from = m.slot_at(r.p)
+            let to = next.set(RowKey { model: m.name.clone(), id: m.id_at(r.p).to_owned() }, m.row(from).decode()?, schema)?
+            if m.fresh.contains(from) { let _ = next.models[to.model].fresh.insert(to.slot) }
+            if m.bases.get_cloned(from) is .Some(b) { let _ = next.models[to.model].bases.insert(to.slot, b) }
             r.p = m.next(r.p)
         }
     }
@@ -530,7 +828,7 @@ pub fn MemLayer.reindex(mut l: MemLayer, schema: SchemaDescriptor) fails { Error
     l = next
 }
 
-/// Take the layer apart, to free it in steps: a large one holds many strings.
+/// Take the layer apart, to free it in steps: a large one holds many rows and keys.
 pub fn MemLayer.into_garbage(move l: MemLayer) -> LayerGarbage { LayerGarbage { models: std.mem.take(mut l.models) } }
 
 /// The parts of a layer not freed yet.
@@ -560,7 +858,9 @@ pub fn LayerGarbage.release(mut g: LayerGarbage, max: u64) -> bool {
 
 priv fn ModelPostings.shrink(mut m: ModelPostings, mut left: u64) {
     shorten(mut m.slots, mut left)
-    while left > 0 && m.ids.pop_last().is_some() { left -= 1 }
+    shorten(mut m.order.chunks, mut left)
+    shorten(mut m.ids.pieces, mut left)
+    while left > 0 && m.bases.pop_last().is_some() { left -= 1 }
     while left > 0 && !m.lists.is_empty() {
         let i = m.lists.len() - 1
         while left > 0 && m.lists[i].keys.pop_last().is_some() { left -= 1 }
@@ -568,8 +868,11 @@ priv fn ModelPostings.shrink(mut m: ModelPostings, mut left: u64) {
     }
     while left > 0 && !m.texts.is_empty() {
         let i = m.texts.len() - 1
-        shorten(mut m.texts[i].docs, mut left)
-        if m.texts[i].docs.is_empty() { m.texts.truncate(i) }
+        while left > 0 && m.texts[i].repeats.pop_last().is_some() { left -= 1 }
+        if left > 0 {
+            m.texts.truncate(i)
+            left -= 1
+        }
     }
 }
 

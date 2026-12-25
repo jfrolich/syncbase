@@ -3,6 +3,7 @@ namespace syncbase.core
 // A reload fills an engine of its own beside the rows shown, and then takes their place in one step.
 
 /// The saved data changed while rows were fetched: they may bring one back, so fetch them again.
+@derive(Copy)
 pub struct Stale {}
 
 /// Of the copy that a reload fills.
@@ -96,11 +97,10 @@ pub fn SyncbaseEngine.finish_load(mut e: SyncbaseEngine, move copy: SyncbaseEngi
     e.abandon_job()
     let old = std.mem.replace(mut e.manifest,move copy.manifest)
     e.garbage.push(.Layer(std.mem.replace(mut e.memtable,move copy.memtable).into_garbage()))
-    e.garbage.push(.Bases(move std.mem.replace(mut e.bases,move copy.bases).entries))
+    e.masks = move copy.masks
     if move std.mem.replace(mut e.frozen,move copy.frozen) is .Some(boxed) {
         let f = boxed.take()
         e.garbage.push(.Layer(f.mem.into_garbage()))
-        e.garbage.push(.Bases(move f.bases.entries))
     }
     e.garbage.push(.Segments([s.id.clone() for s in old.segments]))
     for g in move copy.garbage { e.garbage.push(move g) }

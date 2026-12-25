@@ -135,7 +135,7 @@ priv fn read_for(rt: Runtime, user: User, kind: str, query: Vec<(str,str)>, body
         return Answer.of(o)
     }
     match query_of(rt.opts,user,kind,body) {
-        .Ok((mine,body)) => rt.request(mine,.Read(match kind { "aggregate" => .Aggregate, "explain" => .Explain(body.analyze), _ => .Query },body.spec),binary)
+        .Ok((mine,read)) => rt.request(mine,.Read(match kind { "aggregate" => .Aggregate, "explain" => .Explain(read.analyze), _ => .Query },read.spec),binary)
         .Err(answer) => answer
     }
 }

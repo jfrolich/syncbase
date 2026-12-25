@@ -107,10 +107,7 @@ priv fn compound_key(idx: IndexSchema, row: RowState, keys: Vec<(str, str)>, mad
     .Some(move out)
 }
 
-priv fn ModelSchema.is_indexed(m: ModelSchema, name: str) -> bool {
-    for f in m.fields { if f.indexed && f.name == name { return true } }
-    false
-}
+priv fn ModelSchema.is_indexed(m: ModelSchema, name: str) -> bool { m.fields.any { f => f.indexed && f.name == name } }
 
 pub fn ModelSchema.equality_sources(m: ModelSchema, name: str) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
@@ -202,8 +199,5 @@ pub fn SchemaDescriptor.extract_index_keys(s: SchemaDescriptor, model: str, row:
     s.keys(model, row, true, .None)?
 }
 pub fn SchemaDescriptor.extract_index_keys_for(s: SchemaDescriptor, model: str, row: RowState, name: str) -> Vec<str> fails { Error } {
-    let out: Vec<str> = []
-    let keys = s.keys(model, row, true, .Some(name.clone()))?
-    for pair in move keys { out.push(move pair.1) }
-    out
+    [move pair.1 for pair in move s.keys(model, row, true, .Some(name.clone()))?]
 }

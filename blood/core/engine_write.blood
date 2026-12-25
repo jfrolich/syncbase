@@ -17,7 +17,9 @@ priv fn flushed_lookup(m: Manifest, t: Transformer, mut c: ReadCaches, key: RowK
     }
     if move found is .Some(item) {
         let .Ok(row) = try item.row.decode() else { return .Err(.Corrupt) }
-        return .Ok(ResolvedRow { row: .Some(move row), flushed: true, doc: item.doc })
+        let base: Option<FlushedBase> = .None
+        if item.row.visible && item.doc is .Some(doc) { base = .Some(FlushedBase { row: move item.row, doc }) }
+        return .Ok(ResolvedRow { row: .Some(move row), flushed: true, base: move base })
     }
     .Ok(ResolvedRow { row: .None, flushed: true })
 }

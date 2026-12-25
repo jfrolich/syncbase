@@ -204,8 +204,8 @@ pub fn SortedMap.insert<K: std.Ord + std.Clone, V: std.Storable>(mut m: SortedMa
 pub fn SortedMap.remove_at<K, V>(mut m: SortedMap<K, V>, p: Place) -> Option<(K, V)> {
     if m.at_end(p) { return .None }
     let c = p.chunk
-    let k = m.chunks[c].keys.try_remove(p.at)?
-    let v = m.chunks[c].values.try_remove(p.at)?
+    let k = take_at(mut m.chunks[c].keys, p.at)?
+    let v = take_at(mut m.chunks[c].values, p.at)?
     m.count -= 1
     let left = m.chunks[c].keys.len()
     // Join small neighbors, so that the chunks stay few.
@@ -249,12 +249,19 @@ priv fn SortedMap.join<K, V>(mut m: SortedMap<K, V>, c: u64) {
     m.chunks[c - 1].values.append_move(move values)
 }
 
-/// `Vec.insert` calls a function for every item it moves up; a rotation moves them in two loops.
+/// `Vec.insert` calls a function for every item it moves up, and `Vec.try_remove` for every one it
+/// moves down; a rotation moves them in two loops.
 priv fn put_at<T>(mut xs: Vec<T>, i: u64, move x: T) {
     let n = xs.len()
     assert i <= n
     xs.push(move x)
     if i < n { std.slice.rotate(mut xs[..], i, n, n + 1) }
+}
+
+priv fn take_at<T>(mut xs: Vec<T>, i: u64) -> Option<T> {
+    let n = xs.len()
+    if i + 1 < n { std.slice.rotate(mut xs[..], i, i + 1, n) }
+    try xs.pop()
 }
 
 priv fn split_off<T>(mut xs: Vec<T>, at: u64) -> Vec<T> {
