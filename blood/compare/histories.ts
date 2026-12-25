@@ -173,13 +173,14 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     instances = next as typeof instances;
     return true;
   }
-  /** Open what one of the last call's writes left, and perhaps go on from there. */
+  /** Open what one of the last call's writes left, perhaps the store of the other engine, and perhaps go on from there. */
   function crash() {
     same(unlike("write count"), images[0]!.length, images[1]!.length);
-    const at = r.int(images[0]!.length), now = engines.map((e) => new Map(e.objects));
-    const next = engines.map((e, i) => { load(e, images[i]![at]!); return e.instance(opened(transformer)); });
-    same(unlike(`crash after write ${at + 1}`), next[0]?.step(0) ?? -1, next[1]?.step(0) ?? -1);
+    const at = r.int(images[0]!.length), now = engines.map((e) => new Map(e.objects)), other = Number(r.int(3) === 0);
+    const next = engines.map((e, i) => { load(e, images[i ^ other]![at]!); return e.instance(opened(transformer)); });
+    same(unlike(`crash after write ${at + 1}${other ? " of the other" : ""}`), next[0]?.step(0) ?? -1, next[1]?.step(0) ?? -1);
     if (next[0] && next[1]) same(unlike(`cursors after write ${at + 1}`), coverageOf(next[0]), coverageOf(next[1]));
+    if (other) count("wide:crossOpen");
     count(`wide:crash${next[0] ? "" : ":error"}`);
     if (next[0] && r.int(4) === 0) {
       for (const x of instances) x.drop();
@@ -226,7 +227,10 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
     const id = r.pick(ids), event = () => mutation(r, r.pick(ids), ids);
     switch (r.int(38)) {
       case 0: case 1: pending.push(`e${n}`); {
-        const write = new W().str(JSON.stringify(r.int(2) ? mutation(r, id, ids) : routed(r, mutation(r, id, ids), n + 2)));
+        // A batch for a partition can name rows of others.
+        const two = [id, r.pick(ids)].map((x) => ({ model: "m", id: x, op: r.pick(["put", "patch"]), fields: { title: { t: "String", v: "mine" } } }));
+        const op = parted && r.int(4) === 0 ? { model: "m", id, op: "batch", ops: two, partition: r.pick(partitions) } : r.int(2) ? mutation(r, id, ids) : routed(r, mutation(r, id, ids), n + 2);
+        const write = new W().str(JSON.stringify(op));
         const answer = run("local", 1, new W().str(`e${n}`).raw(write.done()));
         return answer === -1 && kind !== "damage" ? run("refusal", 76, write, true) : answer;
       }
@@ -244,10 +248,9 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
         if (r.int(4)) return run("evict", 13, key());
         // A row goes with a pending write that a draft has too.
         pending.push(`e${n}`);
-        run("local", 1, new W().str(`e${n}`).str(JSON.stringify({ model: "m", id, op: "put", fields: { title: { t: "String", v: "x" } } })));
-        run("fork", 5, new W().str("d").u8(1));
-        run("evict", 13, new W().str("m").str(id));
-        return taken();
+        const write = new W().str(`e${n}`).str(JSON.stringify({ model: "m", id, op: "put", fields: { title: { t: "String", v: "x" } } }));
+        const calls: [string, number, W][] = [["local", 1, write], ["fork", 5, new W().str("d").u8(1)], ["evict", 13, new W().str("m").str(id)]];
+        return calls.some((call) => run(...call) === null) ? null : taken();
       }
       case 14: return run("compact", 15, new W().u64(r.int(head + 2)));
       case 15: return run("checkpoint", 12);
