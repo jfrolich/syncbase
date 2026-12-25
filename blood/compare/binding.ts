@@ -67,7 +67,8 @@ function history(seed: number) {
     return r.pick([{ ...base, op: "put", fields, sync_groups: ["g"] }, { ...base, op: "put", fields }, { ...base, op: "patch", fields }, { ...base, op: "delete" }, { ...base, op: "crdtUpdate", field: r.pick(["c", "title"]), update: [1] },
       { ...base, op: "command", name: r.pick(["twin", "twin", "angry", "odd", "gone"]), payload: { t: "Null" } }, ...(depth ? [] : [{ ...base, op: "batch", ops: [op(1), op(1)] }])]);
   }
-  const shaped = (x: unknown) => (given = r.int(15) ? JSON.stringify(x) : misshapen(x, r));
+  // At the last sequence number of all Blood does not predict what a command writes: nothing can follow it.
+  const shaped = (x: unknown) => (given = r.int(15) ? JSON.stringify(x) : misshapen(x, r).replace(/"(seq|headSeq)":18446744073709551615\b/g, '"$1":9'));
   const write = () => shaped(routed(r, op(), n + 2)), some = () => ids.filter(() => r.int(2));
   const rows = (keys = some()) => frame(keys.map((id) => keyed(r.pick(["m", "p"]), id, row(r, partitions))));
   function batch() {
