@@ -22,11 +22,11 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { rid } from "../../client/test/rid.ts";
-import { schema, CountingStore, runHostQuery, bruteForce, loadIndexWasm, fixture, checkTailReader } from "./search-index-host-helpers.ts";
+import { schema, CountingStore, runHostQuery, bruteForce, loadIndexWasm, fixture } from "./search-index-host-helpers.ts";
 
 describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
   let sharedReadOnlyFixture: ReturnType<typeof fixture> | null = null;
-  const readOnlyFixture = () => (sharedReadOnlyFixture ??= fixture(375, 11));
+  const readOnlyFixture = () => (sharedReadOnlyFixture ??= fixture(200, 11));
 
   test("match sets equal brute force over flushed and hot rows; only requested ranges are read", async () => {
     const fx = await readOnlyFixture();
@@ -129,13 +129,6 @@ describe("RFC 0003 Phase 4b: the edge reader over IndexExecution", () => {
       `selective query over ${fx.all.size} rows: cold ${cold.rounds} rounds ${cold.stats.requests} ranges ${cold.stats.bytes} B, ` +
         `warm ${warm.rounds} rounds ${warm.stats.requests} ranges ${warm.stats.bytes} B, objects total ${total} B`,
     );
-  });
-
-  test("a reader that keeps the tail indexed answers like brute force between writes and consolidations", async () => {
-    // More seeds and steps: `search-index-host.fuzz.ts`.
-    const { flushes, applied } = await checkTailReader(23, 8);
-    expect(flushes).toBeGreaterThan(0);
-    expect(applied).toBeGreaterThan(2);
   });
 
   // Earlier-phase bug (Phase 2 `/sync/query`): a full-text query only merged

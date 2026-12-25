@@ -970,7 +970,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     };
     s1._rebindHost(h2.connect());
     // (The host is not settled while its bootstrap waits: give it time instead.)
-    const pause = () => new Promise((r) => setTimeout(r, 50));
+    const pause = () => new Promise((r) => setTimeout(r, 15));
     await pause();
     const x = s1.get(Issue, rid("x"))!;
     x.title = "edited";

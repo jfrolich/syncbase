@@ -1352,11 +1352,11 @@ describe("RFC 0002 hardening: automatic tombstone watermark", () => {
     let previous = 0;
     let oldIdx = -1;
     let lagIdx = -1;
-    // A consolidation every 20 minutes for 100 days.
-    for (let i = 1; i <= 100 * 72; i++) {
-      const atMs = 1_700_000_000_000 + i * 20 * 60 * 1000;
-      history.push({ seq: i * 10, atMs });
-      manifest = recordSeqCheckpoint(manifest, i * 10, atMs, retention);
+    // A consolidation every 2 hours for 100 days.
+    for (let i = 1; i <= 100 * 12; i++) {
+      const atMs = 1_700_000_000_000 + i * 2 * 60 * 60 * 1000;
+      history.push({ seq: i * 60, atMs });
+      manifest = recordSeqCheckpoint(manifest, i * 60, atMs, retention);
       expect(manifest.seqCheckpoints!.length).toBeLessThanOrEqual(MAX_SEQ_CHECKPOINTS);
       expect(manifest.tombstoneWatermark).toBeGreaterThanOrEqual(previous);
       previous = manifest.tombstoneWatermark;

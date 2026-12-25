@@ -1113,12 +1113,12 @@ describe("partitioned workspaces (resolvePartitions): query / aggregate / explai
     expect((await explain(worker, orderFirst, true)).counts.rowsReturned).toBe(4);
     const shapes: QuerySpec[] = [
       orderFirst,
-      { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 3 },
-      { model: "Issue", filter: { type: "text", field: "title", query: "rust" }, sort: [{ field: "_score", direction: "desc" }], limit: 3 },
+      { model: "Issue", sort: [{ field: "estimate", direction: "desc" }], limit: 9 },
+      { model: "Issue", filter: { type: "text", field: "title", query: "rust" }, sort: [{ field: "_score", direction: "desc" }], limit: 5 },
       { model: "Issue", filter: { type: "and", clauses: [{ type: "eq", field: "teamId", value: "eng" }, { type: "eq", field: "status", value: "todo" }] } },
-      { model: "Issue", filter: { type: "range", field: "priority", gte: 1, lt: 9 }, sort: [{ field: "priority", direction: "desc" }, { field: "_id" }], limit: 5 },
+      { model: "Issue", filter: { type: "range", field: "priority", gte: 1, lt: 9 }, sort: [{ field: "priority", direction: "desc" }, { field: "_id" }], limit: 9 },
       { model: "Issue", filter: { type: "prefix", field: "createdAt", prefix: "2026-02" }, select: ["_id", "priority"], limit: 6 },
-      { model: "Issue", filter: { type: "ne", field: "status", value: "done" }, sort: [{ field: "createdAt" }], limit: 7, includeTotal: true },
+      { model: "Issue", filter: { type: "ne", field: "status", value: "done" }, sort: [{ field: "createdAt" }], limit: 9, includeTotal: true },
     ];
     for (const user of ["admin", "eng"]) {
       for (const shape of shapes) {

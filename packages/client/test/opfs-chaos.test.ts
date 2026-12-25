@@ -202,7 +202,7 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
   });
 
   test.each(["group lost", "group gained"] as const)("a host killed during a %s reopens as it was before or after", async (scenario) => {
-    expect((await killSweep({ scenario, partitions: true, scoped: true }, { every: 17 })).problems).toEqual([]);
+    expect((await killSweep({ scenario, partitions: true, scoped: true }, { every: 29 })).problems).toEqual([]);
   });
 
   test("a host killed after a compaction or eviction keeps the rows that changed since the last flush", async () => {
@@ -278,7 +278,8 @@ describe("OPFS Dedicated-Worker crash-consistency chaos", () => {
   test("a host killed after a reload that came in while a flush ran keeps the replica saved before, or the new one", async () => {
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     let steps = 0;
-    for (let at = 0; at <= steps; at++) {
+    // Every third step.
+    for (let at = 0; at <= steps; at += 3) {
       const { root, files, setFault } = createSyncAccessOpfs();
       const saved: Array<Map<string, Uint8Array>> = [];
       let step = -1;

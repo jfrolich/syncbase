@@ -326,7 +326,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
         return new Response(new ReadableStream({ async start(out) {
           for (let i = 0; headSeq > 1 && i < 30; i++) {
             out.enqueue(" ");
-            await Bun.sleep(silent ? 1000 : 8);
+            await Bun.sleep(silent ? 1000 : 4);
             if (req.signal.aborted) return;
           }
           out.enqueue(JSON.stringify({ rows: [], headSeq }));
@@ -337,7 +337,7 @@ describe("WebSocketSyncTransport socket lifecycle", () => {
         if (JSON.parse(String(data)).type === "hello") ws.send(JSON.stringify({ type: "hello_ack", headSeq: 2 }));
       } },
     });
-    const transport = new WebSocketSyncTransport({ baseUrl: server.url.origin, binary: false, handshakeTimeoutMs: 150 });
+    const transport = new WebSocketSyncTransport({ baseUrl: server.url.origin, binary: false, handshakeTimeoutMs: 80 });
     const { host } = createInProcessHost({ wasm, schema: buildSchemaDescriptor([Note]), dbName: "slow-snapshot", transport,
       opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     try {

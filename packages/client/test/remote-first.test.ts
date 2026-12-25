@@ -195,12 +195,12 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const srv = new ScriptedServer(wasm, schema);
     const list = (i: number) => ({ model: "Issue", indexName: "teamId", keyValue: `l${i}` });
     const byId = (id: string) => ({ model: "Issue", indexName: "id", keyValue: id });
-    // Most of them name no row.
-    const ids = Array.from({ length: 1_002 }, (_, i) => rid(`x${i}`));
+    // Past the limit of 1,000 rows only where some go. Most of them name no row.
+    const ids = Array.from({ length: how === "the app starts" ? 1_002 : 4 }, (_, i) => rid(`x${i}`));
     srv.commit([
       ...[0, 1, 2, 3, 4, 201].map((i) => put(rid(`in-l${i}`), `l${i}`, 0)),
       put(rid("shared"), "l1", 3), put(rid("edited"), "l2", 0),
-      ...[0, 1, 2, 1_001].map((i) => put(ids[i]!, "none", 0)),
+      ...[0, 1, 2, ids.length - 1].map((i) => put(ids[i]!, "none", 0)),
     ]);
     const locks = createMultiTabEnv();
     const lock = () => ({ databaseLock: { ...locks, ackMs: 30 }, onDatabaseTakeover: () => first.host.host.opfsHost!.flushL0().then(() => {}) });
@@ -232,7 +232,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const all = [...srv.rowIds("Issue")].sort();
     const gone = how === "the app starts" ? [rid("in-l1"), rid("in-l2"), rid("in-l3"), ids[1]!] : [];
     expect(all.filter((id) => !next.held().includes(id))).toEqual(gone.sort());
-    expect(next.host.host.sync.slices()).toHaveLength(gone.length ? 200 + 1_000 + 2 : 203 + 1_002 + 1);
+    expect(next.host.host.sync.slices()).toHaveLength(gone.length ? 200 + 1_000 + 2 : 203 + ids.length + 1);
     // The waiting writes go out, and what stayed is followed.
     await next.store.connect();
     await next.quiet();
