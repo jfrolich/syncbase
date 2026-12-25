@@ -81,6 +81,8 @@ differs is a bug.
 - Rust finds the footer of a segment by the manifest and checks it against the checksum there. Blood
   mostly uses the copy of both at the end of the segment, so it can open a store whose manifest
   has another checksum by damage. The footer itself is checked in both.
+- A scan skips a segment by the range of keys that the manifest gives for it. With damage to that
+  range it can miss rows that Rust, which looks at the blocks, still finds.
 - Integers at the end of the 64-bit range are checked more strictly.
 
 **Storage**

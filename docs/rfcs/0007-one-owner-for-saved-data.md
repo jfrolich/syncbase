@@ -2,7 +2,7 @@
 
 - **Status:** Implemented.
 - **Date:** 2026-12-24
-- **Packages:** `syncbase-core`, `@syncbase/wasm`, `syncbase-ffi`, `@syncbase/client`, `@syncbase/runtime`, `@syncbase/node`, `@syncbase/cloud`, the Rust sync server, Swift, Kotlin.
+- **Packages:** `syncbase-core`, `@syncbase/wasm`, `syncbase-ffi`, `@syncbase/client`, `@syncbase/runtime`, `@syncbase/node`, `@syncbase/cloud`, the Rust sync server, Swift, Kotlin, and the same parts in Blood (`blood/`).
 - **Related:** [RFC 0004](./0004-main-thread-cache.md), [RFC 0006](./0006-server-commands-and-outbox.md).
 
 The Rust engine becomes the only owner of what a client has saved: the rows, what they cover, and the unsent edits. The browser stops keeping its own version of those facts, and every server answer says which sync groups it covers. This fixes the nine client bugs left open by the last review of RFC 0006.
