@@ -3,6 +3,9 @@ namespace syncbase.server
 pub enum Auth { Dev, Jwt(str) }
 pub struct User { user_id: str, workspace_id: str, sync_groups: Vec<str> }
 
+/// Whether a sync group may have this name: lists of them are joined with commas.
+fn valid_group(name: str) -> bool { name != "" && !name.contains(",") }
+
 fn signed(input: str, secret: str) -> str {
     let tag = std.crypto.hmac_sha256(secret,input)
     "$input.${std.enc.base64_str(tag,.UrlNoPad)}"
@@ -30,6 +33,7 @@ priv fn checked(token: str, secret: str, now: f64) -> User fails { std.Malformed
     let workspace_id = claims.string_field("workspaceId")?
     if user_id == "" || workspace_id == "" { fail syncbase.core.Error.Corrupt }
     let sync_groups = claims.member("syncGroups")?.strings()?
+    if !sync_groups.all({ g => valid_group(g) }) { fail syncbase.core.Error.Corrupt }
     let roles = claims.get("roles")
     if !(roles is .Missing) { let _ = roles.strings()? }
     let exp = claims.get("exp")
@@ -54,6 +58,11 @@ fn first(items: Vec<(str,str)>, key: str) -> Option<str> {
     .None
 }
 
+/// The groups of a user, or those of them that a client asked for (none: public rows only).
+fn narrow(groups: Vec<str>, asked: Option<Vec<str>>) -> Vec<str> {
+    if asked is .Some(list) { [g.clone() for g in list if groups.contains(g)] } else { groups.clone() }
+}
+
 pub fn Auth.authenticate(auth: Auth, headers: Vec<(str,str)>, query: Vec<(str,str)>, now: f64) -> Option<User> {
     if auth is .Jwt(secret) {
         if first(headers,"authorization") is .Some(h) && h.starts_with("Bearer ") {
@@ -71,10 +80,8 @@ pub fn Auth.authenticate(auth: Auth, headers: Vec<(str,str)>, query: Vec<(str,st
     let groups = first(query,"groups")
     if groups is .None { groups = first(headers,"x-groups") }
     if groups is .Some(g) {
-        for part in std.text.split(g,",") {
-            let name = std.text.trim(part)
-            if name != "" { sync_groups.push(name) }
-        }
+        if g != "" { for part in std.text.split(g,",") { sync_groups.push(std.text.trim(part)) } }
     } else { sync_groups.push("user:$id") }
+    if !sync_groups.all({ g => valid_group(g) }) { return .None }
     .Some(User { user_id: id.clone(), workspace_id, sync_groups })
 }

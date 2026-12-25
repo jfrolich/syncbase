@@ -32,20 +32,57 @@ fn Out.op(mut o: Out, op: syncbase.core.MutationOp) {
     if grouped && op.groups is .Some(g) { o.key("syncGroups"); o.texts(g) }
     o.end()
 }
-/// An event as clients get it.
-fn Out.record(mut o: Out, r: History) {
-    let after = r.groups is .Some(g) && !g.after.is_empty()
-    let removed = r.groups is .Some(g) && !g.removed.is_empty()
-    o.object(3 + (if after { 1 } else { 0 }) + (if removed { 1 } else { 0 }))
-    o.key("seq"); o.seq(r.event.seq)
+/// An event up to its op. With `after` the groups of its row follow the op.
+priv fn Out.event(mut o: Out, h: History, after: bool) {
+    o.object(if after { 4 } else { 3 })
+    o.key("seq"); o.seq(h.event.seq)
     o.key("clientEventId")
-    if r.event.client_event_id is .Some(s) { o.text(s) } else { o.null() }
-    o.key("op"); o.op(r.event.op)
-    if after && r.groups is .Some(g) { o.key("syncGroups"); o.texts(g.after) }
-    if removed && r.groups is .Some(g) { o.key("removedSyncGroups"); o.texts(g.removed) }
+    if h.event.client_event_id is .Some(s) { o.text(s) } else { o.null() }
+    o.key("op")
+}
+priv fn Out.end_event(mut o: Out, h: History, after: bool) {
+    if after && h.groups is .Some(g) { o.key("syncGroups"); o.texts(g.after) }
     o.end()
 }
-fn Items.record(mut list: Items, r: History) { list.out.record(r); list.n += 1 }
+/// An event as its writer gets it: whole.
+fn Items.record(mut list: Items, h: History) {
+    let after = h.groups is .Some(g) && !g.after.is_empty()
+    list.n += 1
+    list.out.event(h,after)
+    list.out.op(h.event.op)
+    list.out.end_event(h,after)
+}
+/// The ops of an event for a row that a reader sees.
+priv fn EventGroups.each_op(g: EventGroups, h: History, p: Pick, f: |syncbase.core.MutationOp|) {
+    if p.full {
+        if g.routes[p.route].full is .Some(op) { if op.action is .Batch(ops) { for x in ops { f(x) } } else { f(op) } }
+        return
+    }
+    if h.event.op.action is .Batch(ops) { for x in ops { if x.key == g.routes[p.route].key { f(x) } } } else { f(h.event.op) }
+}
+/// What a reader sees of an event, by `Seen.take`: the picks from `from` up to `to`.
+fn Items.part(mut list: Items, h: History, picks: Vec<Pick>, from: u64, to: u64) {
+    let .Some(g) = h.groups else { return }
+    let (n,own): (u64,bool) = (0,false)
+    for i in from..to {
+        own = own || g.routes[picks[i].route].key == h.event.op.key
+        g.each_op(h,picks[i]) { _op => n += 1 }
+    }
+    let after = own && !g.after.is_empty()
+    let batch = n > 1 || h.event.op.action is .Batch(_)
+    list.n += 1
+    list.out.event(h,after)
+    if batch {
+        list.out.object(4)
+        list.out.key("op"); list.out.text("batch")
+        list.out.key("model"); list.out.text(h.event.op.key.model)
+        list.out.key("id"); list.out.text(h.event.op.key.id)
+        list.out.key("ops"); list.out.list(n)
+    }
+    for i in from..to { g.each_op(h,picks[i]) { op => list.out.op(op) } }
+    if batch { list.out.end_list(); list.out.end() }
+    list.out.end_event(h,after)
+}
 
 /// What a client is told of commits: the answer to its own or to a catch-up, or a live frame.
 struct Batch {
@@ -183,11 +220,22 @@ fn Items.row(mut list: Items, model: str, id: str, row: syncbase.core.RowView) f
     list.out.key("row"); list.out.row(row)?
     list.out.end()
 }
-fn rows_result(rows: Items, head: u64, version: u32, partial: bool, cursor: view Option<syncbase.core.QueryCursor>) -> Out fails { syncbase.core.Error } {
+/// The rows of a bootstrap. `groups` are those that the client asked for and has: it drops the rows of others.
+fn bootstrap_result(rows: Items, head: u64, version: u32, groups: Vec<str>) -> Out {
+    let o = Out.message(rows.out.binary)
+    o.object(4)
+    o.key("rows"); o.items(rows)
+    o.key("headSeq"); o.seq(head)
+    o.key("schemaVersion"); o.seq(version.to_u64())
+    o.key("syncGroups"); o.texts(groups)
+    o.end()
+    o
+}
+fn rows_result(rows: Items, head: u64, version: u32, cursor: view Option<syncbase.core.QueryCursor>) -> Out fails { syncbase.core.Error } {
     let o = Out.message(rows.out.binary)
     o.object(3 + (if cursor.is_some() { 1 } else { 0 }))
     o.key("rows"); o.items(rows)
-    o.key(if partial { "firstSeq" } else { "headSeq" }); o.seq(head)
+    o.key("firstSeq"); o.seq(head)
     o.key("schemaVersion"); o.seq(version.to_u64())
     if cursor is .Some(c) { o.key("nextCursor"); o.cursor(c)? }
     o.end()

@@ -28,9 +28,14 @@ const ROWS: u64 = 20_000;
 /// The modes that start a server for each measurement.
 const RESTARTS: [&str; 3] = ["open", "reopen", "recover"];
 
-fn put(key: &str, n: u64) -> String {
+/// The id of a row, a UUID: 0 for the rows of `fill`, else numbers of whoever writes it.
+fn rid(a: u64, b: u64) -> String {
+    format!("{:08x}-{:04x}-7000-8000-{:012x}", a >> 16, a & 0xffff, b)
+}
+
+fn put(key: &str, id: &str, n: u64) -> String {
     format!(
-        r#"{{"clientEventId":"{key}","op":{{"op":"put","model":"Issue","id":"{key}","syncGroups":["g{}"],"fields":{{"teamId":"t{}","status":"{}","priority":{},"title":"word{} common text of issue {n}"}}}}}}"#,
+        r#"{{"clientEventId":"{key}","op":{{"op":"put","model":"Issue","id":"{id}","syncGroups":["g{}"],"fields":{{"teamId":"t{}","status":"{}","priority":{},"title":"word{} common text of issue {n}"}}}}}}"#,
         n % 4, n % 50, ["open", "done", "later"][n as usize % 3], n % 1000, n % 97
     )
 }
@@ -39,15 +44,15 @@ fn put(key: &str, n: u64) -> String {
 fn request(mode: &str, conn: u64, i: u64) -> (String, String) {
     let n = (conn * 7919 + i * 104_729) % ROWS;
     match mode {
-        "commit" => ("mutate".into(), format!(r#"{{"mutations":[{}]}}"#, put(&format!("c{conn}-{i}"), n))),
+        "commit" => ("mutate".into(), format!(r#"{{"mutations":[{}]}}"#, put(&format!("c{conn}-{i}"), &rid(conn + 1, i), n))),
         "commit100" => {
-            let ops: Vec<String> = (0..100).map(|k| put(&format!("b{conn}-{i}-{k}"), n + k)).collect();
+            let ops: Vec<String> = (0..100).map(|k| put(&format!("b{conn}-{i}-{k}"), &rid(conn + (1 << 32), i * 100 + k), n + k)).collect();
             ("mutate".into(), format!(r#"{{"mutations":[{}]}}"#, ops.join(",")))
         }
         "partial" => (format!("partial?model=Issue&index=teamId&value=t{}", n % 50), "{}".into()),
         "delta" => (format!("delta?lastSeq={}&limit=100", n % (ROWS - 100)), "{}".into()),
         "bootstrap" => ("bootstrap?models=Issue".into(), "{}".into()),
-        "point" => (format!("partial?model=Issue&index=id&value=r{n}"), "{}".into()),
+        "point" => (format!("partial?model=Issue&index=id&value={}", rid(0, n)), "{}".into()),
         "query" | "query0" | "query1" | "query2" => ("query".into(), match mode[5..].parse().unwrap_or(i % 3) {
             0 => format!(r#"{{"model":"Issue","filter":{{"type":"eq","field":"teamId","value":"t{}"}},"sort":[{{"field":"priority","direction":"desc"}}],"limit":20}}"#, n % 50),
             1 => format!(r#"{{"model":"Issue","filter":{{"type":"and","clauses":[{{"type":"eq","field":"status","value":"open"}},{{"type":"range","field":"priority","gte":{},"lt":{}}}]}},"limit":20}}"#, n % 1000, n % 1000 + 20),
@@ -131,8 +136,8 @@ async fn listen(port: u16, client: u64, ready: mpsc::UnboundedSender<bool>) {
     };
     assert!(buf.starts_with(b"HTTP/1.1 101"));
     buf.drain(..end);
-    // A frame with an empty mask. The answer to its `ackId` says that commits arrive from now on.
-    let text = br#"{"type":"hello","lastSeq":999999999,"ackId":1}"#;
+    // A frame with an empty mask. The answer says that commits arrive from now on.
+    let text = br#"{"type":"hello","lastSeq":0}"#;
     s.write_all(&[&[0x81, 0x80 | text.len() as u8, 0, 0, 0, 0], &text[..]].concat()).await.unwrap();
     loop {
         while buf.len() >= 4 {
@@ -145,7 +150,7 @@ async fn listen(port: u16, client: u64, ready: mpsc::UnboundedSender<bool>) {
             if buf.len() < from + n { break }
             let body = &buf[from..from + n];
             let commits = body.windows(9).any(|w| w == b"\"events\":") && !body.windows(11).any(|w| w == b"\"events\":[]");
-            if (commits || body.windows(12).any(|w| w == b"\"subscribed\"")) && ready.send(commits).is_err() { return }
+            if (commits || body.windows(11).any(|w| w == b"\"hello_ack\"")) && ready.send(commits).is_err() { return }
             buf.drain(..from + n);
         }
         if s.read_buf(&mut buf).await.unwrap_or(0) == 0 { return }
@@ -188,7 +193,7 @@ fn start(exe: &str, dir: &Path, name: &str, more: &[&str]) -> (Child, u16) {
 async fn fill(port: u16, rows: u64) {
     let (mut s, mut buf) = (TcpStream::connect(("127.0.0.1", port)).await.unwrap(), Vec::new());
     for from in (0..rows).step_by(1000) {
-        let ops: Vec<String> = (from..from + 1000).map(|n| put(&format!("r{n}"), n)).collect();
+        let ops: Vec<String> = (from..from + 1000).map(|n| put(&format!("r{n}"), &rid(0, n), n)).collect();
         call(&mut s, &mut buf, "mutate", &format!(r#"{{"mutations":[{}]}}"#, ops.join(","))).await;
     }
     admin(port, "settle").await;
@@ -209,7 +214,7 @@ async fn even(port: u16, tail: u64, stamp: usize) {
     admin(port, "flush").await;
     admin(port, "settle").await;
     if tail == 0 { return }
-    let ops: Vec<String> = (0..tail).map(|n| put(&format!("r{}", n * 7), n * 7).replacen("\"r", &format!("\"even{stamp}-"), 1)).collect();
+    let ops: Vec<String> = (0..tail).map(|n| put(&format!("even{stamp}-{n}"), &rid(0, n * 7), n * 7)).collect();
     let (mut s, mut buf) = (TcpStream::connect(("127.0.0.1", port)).await.unwrap(), Vec::new());
     call(&mut s, &mut buf, "mutate", &format!(r#"{{"mutations":[{}]}}"#, ops.join(","))).await;
 }
@@ -277,7 +282,7 @@ async fn main() {
                     let t = Instant::now();
                     let s = start(exes[i].1, &dir, &format!("{}-{mode}", exes[i].0), more);
                     let mut c = TcpStream::connect(("127.0.0.1", s.1)).await.unwrap();
-                    call(&mut c, &mut Vec::new(), "partial?model=Issue&index=id&value=r7", "{}").await;
+                    call(&mut c, &mut Vec::new(), &format!("partial?model=Issue&index=id&value={}", rid(0, 7)), "{}").await;
                     let us = t.elapsed().as_micros() as u64;
                     let ms = cpu(s.0.id());
                     stop(s);

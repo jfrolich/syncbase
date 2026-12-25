@@ -37,12 +37,47 @@ priv fn check(q: syncbase.core.Json) -> str fails { syncbase.core.Error } {
     out.encode()
 }
 
+priv fn audience_json(a: syncbase.server.Audience) -> syncbase.core.Json {
+    .Object([("groups",texts(a.groups)),("hashes",.Array([count(h.to_u64()) for h in a.hashes]))])
+}
+priv fn audience_of(j: syncbase.core.Json) -> syncbase.server.Audience fails { syncbase.core.Error } {
+    let hashes: Vec<u32> = []
+    for h in j.get("hashes").array()? { hashes.push(h.word()?) }
+    syncbase.server.Audience { groups: j.get("groups").strings()?, hashes }
+}
+priv fn op_of(j: syncbase.core.Json) -> syncbase.core.MutationOp fails { syncbase.core.Error } {
+    syncbase.core.CommittedEvent.parse(.Object([("seq",.Number(.I64(1))),("op",j.clone())]))?.op
+}
+priv fn op_json(op: syncbase.core.MutationOp) -> syncbase.core.Json fails { syncbase.core.Error } {
+    syncbase.core.Json.parse(syncbase.core.CommittedEvent.new(1,.None,op.clone()).to_json())?.get("op")
+}
+/// Whom an event is for, as `{ after, routes: [{ model, id, before, after, full }] }`.
+priv fn groups_json(g: syncbase.server.EventGroups) -> syncbase.core.Json fails { syncbase.core.Error } {
+    let routes: Vec<syncbase.core.Json> = []
+    for r in g.routes {
+        let before: syncbase.core.Json = if r.before is .Some(b) { audience_json(b) } else { .Null }
+        let full: syncbase.core.Json = if r.full is .Some(op) { op_json(op)? } else { .Null }
+        routes.push(.Object([("model",.String(r.key.model.clone())),("id",.String(r.key.id.clone())),("before",before),("after",audience_json(r.after)),("full",full)]))
+    }
+    .Object([("after",texts(g.after)),("routes",.Array(routes))])
+}
+priv fn groups_of(j: syncbase.core.Json) -> syncbase.server.EventGroups fails { syncbase.core.Error } {
+    let g = syncbase.server.EventGroups { after: j.get("after").strings()? }
+    for r in j.get("routes").array()? {
+        let before: Option<syncbase.server.Audience> = if r.get("before") is .Object(_) { .Some(audience_of(r.get("before"))?) } else { .None }
+        let full: Option<syncbase.core.MutationOp> = if r.get("full") is .Object(_) { .Some(op_of(r.get("full"))?) } else { .None }
+        let key = syncbase.core.RowKey { model: r.string_field("model")?, id: r.string_field("id")? }
+        g.routes.push(syncbase.server.Route { key, before, after: audience_of(r.get("after"))?, full })
+    }
+    g
+}
+
 // One JSON request per line over one open log, as the Rust twin answers them.
 priv fn step(mut log: syncbase.server.ServerWal, line: [u8]) -> str needs { std.sys.Fs } fails { syncbase.core.Error, syncbase.core.ObjectError } {
     let q = syncbase.core.Json.parse(line)?
     let op = q.string_field("op")?
     if op == "stage" {
-        log.stage_groups(q.get("seq").unsigned()?,syncbase.server.EventGroups { after: q.get("after").strings()?, removed: q.get("removed").strings()? })
+        log.stage_groups(q.get("seq").unsigned()?,groups_of(q.get("groups"))?)
     } else if op == "append" {
         let events: Vec<syncbase.core.CommittedEvent> = []
         for e in q.get("events").array()? { events.push(syncbase.core.CommittedEvent.parse(e)?) }
@@ -51,7 +86,7 @@ priv fn step(mut log: syncbase.server.ServerWal, line: [u8]) -> str needs { std.
     else {
         let items: Vec<str> = []
         for h in log.read_history(q.get("seq").unsigned()?)? {
-            let groups = if h.groups is .Some(g) { ",\"after\":${texts(g.after).encode()},\"removed\":${texts(g.removed).encode()}" } else { "" }
+            let groups = if h.groups is .Some(g) { ",\"groups\":${groups_json(g)?.encode()}" } else { "" }
             items.push("{\"event\":${h.event.to_json()}$groups}")
         }
         return "[${std.text.join(items,",")}]"

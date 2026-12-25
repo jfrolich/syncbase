@@ -114,18 +114,24 @@ priv fn sorted_fields(move entries: Vec<(str,syncbase.core.WireValue)>) -> Vec<(
     fields.for_each { k,x => out.push((k.clone(),x.clone())) }
     out
 }
+/// The names in a `syncGroups` that a client sent.
+fn sync_groups(v: Option<view syncbase.core.WireValue>) -> Option<Vec<str>> fails { InvalidMutation } {
+    let .Some(g) = v else { return .None }
+    if g is .Null || g is .Undefined { return .None }
+    let .Array(items) = g else { fail InvalidMutation { reason: "syncGroups must be an array of strings" } }
+    let list: Vec<str> = []
+    for item in items {
+        if item is .String(s) && valid_group(s) { list.push(s.clone()) } else { fail InvalidMutation { reason: "invalid sync group name" } }
+    }
+    .Some(list)
+}
 /// The op that a client sent.
 pub fn mutation_op(move raw: syncbase.core.WireValue) -> syncbase.core.MutationOp fails { InvalidMutation } {
     let v = members(move raw)
     let op = required(mut v,"op")?
     let key = syncbase.core.RowKey { model: required(mut v,"model")?, id: required(mut v,"id")? }
-    let groups: Option<Vec<str>> = .None
-    if take_member(mut v,"syncGroups") is .Some(g) && !(g is .Null) && !(g is .Undefined) {
-        let .Array(items) = move g else { fail InvalidMutation { reason: "syncGroups must be an array of strings" } }
-        let list: Vec<str> = []
-        for item in move items { let .String(s) = move item else { fail InvalidMutation { reason: "syncGroups must be strings" } }; list.push(s) }
-        groups = .Some(list)
-    }
+    let named = take_member(mut v,"syncGroups")
+    let groups = if named is .Some(g) { sync_groups(.Some(g))? } else { Option<Vec<str>>.None }
     let action: syncbase.core.Action = .Delete
     if op == "put" || op == "patch" {
         let .Some(.Object(entries)) = take_member(mut v,"fields") else { fail InvalidMutation { reason: "$op needs `fields`" } }

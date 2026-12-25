@@ -14,8 +14,11 @@ fn next<T: ?Discard + std.Portable>(c: std.sync.Channel<T>) -> Option<T> {
 
 /// A message of a WebSocket, long ones not yet parsed.
 enum Words { Raw(Vec<u8>), Parsed(syncbase.core.WireValue) }
-/// What a call on a WebSocket's answer needs: the id in it, and whether it is binary.
-struct Ask { id: Option<syncbase.core.WireValue>, binary: bool }
+/// What a call on a WebSocket's answer needs: the id in it, whether it is binary, and what the peer
+/// sees of commits.
+struct Ask { id: Option<syncbase.core.WireValue>, binary: bool, groups: Vec<str> = [], slices: Slices = Slices {} }
+/// Who sent a message on a WebSocket.
+struct Sender { id: u64, user: User, slices: Slices, binary: bool }
 
 /// Work for the request threads.
 linear enum Work {
@@ -23,8 +26,8 @@ linear enum Work {
     Http(http.OffloadJob<http.Outcome>,http.Request)
     /// A commit whose workspace is not open yet.
     Commit(http.OffloadJob<http.Outcome>,Commit,bool)
-    /// A message on a WebSocket that needs the engine, or that is long.
-    Message(u64,User,Words,bool,bool)
+    /// A message on a WebSocket that needs the engine, or that is long, and whether it is binary.
+    Message(Sender,Words,bool)
     /// Open the workspace of a new WebSocket and tell it the head.
     Join(u64,str)
 }
@@ -161,7 +164,7 @@ fn Calls.take(c: Calls, me: u64) -> Option<Work> {
     }
     match move now { .Ok(w) => .Some(move w), .Err(wait) => if wait { next(c.desks[me]) } else { .None } }
 }
-fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Commit(job,_,_) => job.cancel(), .Message(_,_,_,_,_) => {}, .Join(_,_) => {} } }
+fn Work.drop(move w: Work) { match w { .Http(job,_) => job.cancel(), .Commit(job,_,_) => job.cancel(), .Message(_,_,_) => {}, .Join(_,_) => {} } }
 fn Calls.send(c: Calls, move w: Work) {
     // A thread leaves the list here and nowhere else, so its desk is empty.
     c.idle.with { mut i =>
@@ -283,7 +286,8 @@ priv fn answer_http(rt: Runtime, move job: http.OffloadJob<http.Outcome>, req: h
 /// More than the reactor takes connections, each with one request at a time.
 priv const MAX_CALLS: u64 = 65536
 
-priv fn on_words(rt: Runtime, peer: u64, user: User, move words: Words, binary: bool, answer: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn on_words(rt: Runtime, move from: Sender, move words: Words, binary: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let Sender { id: peer, user, slices, binary: answer } = move from
     let msg: syncbase.core.WireValue = .Null
     match move words {
         .Parsed(v) => msg = move v
@@ -292,10 +296,13 @@ priv fn on_words(rt: Runtime, peer: u64, user: User, move words: Words, binary: 
     let kind = kind_of(msg)
     if !needs_engine(kind) { rt.post.send(.Light(peer,msg)); rt.post.send(.Ready(peer,false)); return }
     let ask = Ask { id: if msg.get("id") is .Some(v) { .Some(v.to_owned()) } else { .None }, binary: answer }
-    match dispatch(rt,user,kind,[],move msg,answer) {
+    let live = kind == "mutate" && ask.id.is_none()
+    if live { ask.slices = slices.clone() }
+    match dispatch(rt,user,kind,[],move msg,.Some(slices),answer) {
         .Commit(mutations) => {
+            if live { ask.groups = user.sync_groups.clone() }
             // In this order the peer's next commit cannot overtake this one.
-            rt.commit(Commit { user: user.clone(), mutations },.Peer(peer,ask))
+            rt.commit(Commit { user, mutations },.Peer(peer,ask))
             rt.post.send(.Ready(peer,true))
         }
         .Answer(a) => {
@@ -315,7 +322,7 @@ fn worker(rt: Runtime, me: u64) needs { std.sys.Fs, std.sys.Clock } {
                     if is_query(req) { rt.calls.pace.learn(shape_of(req.body_bytes()),(std.sys.Clock.now()-from)/1000) }
                 }
                 .Commit(job,c,binary) => rt.commit(move c,.Http(move job,binary))
-                .Message(peer,user,words,binary,answer) => on_words(rt,peer,user,move words,binary,answer)
+                .Message(from,words,binary) => on_words(rt,move from,move words,binary)
                 .Join(peer,id) => {
                     let head: Option<u64> = .None
                     if rt.space(id) is .Some(s) { head = .Some(s.with({ x => x.head_for_live() })); let_go(move s) }

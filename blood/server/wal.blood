@@ -26,7 +26,8 @@ pub linear struct ServerWal {
     /// The log as `read_first` found it, until something reads or changes it.
     priv first: Option<Vec<History>> = .None
     priv record: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv pending: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
+    /// Whom the events that are about to come are for, by seq.
+    priv staged: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
     priv saved: Option<syncbase.core.Manifest> = .None
     ids: SavedIds
     /// The ids that were saved when the log was opened.
@@ -61,12 +62,9 @@ fn ServerWal.to_sync(log: ServerWal) -> Option<LogFile> {
     if log.fsync && log.current.is_some() { return .Some(LogFile { path: log.files[log.files.len()-1].1.clone(), number: log.opened }) }
     .None
 }
-pub fn ServerWal.first_seq(log: ServerWal) -> Option<u64> {
-    if log.files.len() == 0 { return .None }
-    .Some(log.files[0].0)
-}
-pub fn ServerWal.stage_groups(mut log: ServerWal, seq: u64, move groups: EventGroups) { log.pending.insert(seq,move groups) }
-pub fn ServerWal.clear_staged(mut log: ServerWal) { log.pending = std.BTreeMap.new<u64,EventGroups>() }
+pub fn ServerWal.stage_groups(mut log: ServerWal, seq: u64, move groups: EventGroups) { log.staged.insert(seq,move groups) }
+/// What was staged, back from the log.
+pub fn ServerWal.take_staged(mut log: ServerWal) -> std.BTreeMap<u64,EventGroups> { std.mem.replace(mut log.staged,std.BTreeMap.new<u64,EventGroups>()) }
 
 fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let pos: u64 = 0
@@ -82,7 +80,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
     log.first = .None
     log.record.clear()
     log.record.push_u64_le(0)
-    encode_events(mut log.record, events, mut log.pending) catch { _ => fail .Storage }
+    encode_events(mut log.record, events, log.staged) catch { _ => fail .Storage }
     let len = log.record.len()-8
     if len > 4294967295 { fail .Storage }
     let crc = std.hash.crc32(log.record.view_of()[8..])

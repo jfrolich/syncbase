@@ -8,11 +8,18 @@ fn Recent.remember(mut r: Recent, move h: History, retain: u64) {
     if r.events.len() > retain && r.events.pop_front() is .Some(old) { r.covered = old.event.seq }
 }
 priv fn Recent.seq_at(r: Recent, i: u64) -> u64 { if r.events.get(i) is .Some(h) { h.event.seq } else { std.u64.MAX } }
+/// How many of the events are not after `seq`.
+priv fn Recent.up_to(r: Recent, seq: u64) -> u64 {
+    let (lo,hi): (u64,u64) = (0,r.events.len())
+    while lo < hi { let mid = (lo+hi)/2; if r.seq_at(mid) <= seq { lo = mid+1 } else { hi = mid } }
+    lo
+}
+/// Whether the events after `after` and up to `head` are all here: a damaged log could lack some.
+priv fn Recent.whole(r: Recent, after: u64, head: u64) -> bool { r.up_to(head)-r.up_to(after) == head-after }
 /// Pass up to `most` events after `after` and up to `head` to `f`, and answer the last one's seq,
 /// or `head` if these were all.
 fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -> ()) -> u64 {
-    let (lo,hi): (u64,u64) = (0,r.events.len())
-    while lo < hi { let mid = (lo+hi)/2; if r.seq_at(mid) <= after { lo = mid+1 } else { hi = mid } }
+    let lo = r.up_to(after)
     let last = after
     for i in lo..std.num.min(lo+most,r.events.len()) {
         let .Some(h) = r.events.get(i) else { return head }
@@ -72,7 +79,6 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     engine.set_block_cache_bytes(opts.cache_bytes/4)
     let replayed = log.with { mut w => try w.read_history(0) }
     let .Ok(events) = move replayed else { fail .Storage }
-    mark_moves(mut events,opts.id_key)
     let head = engine.head_seq()
     let recent = Recent { head, covered: if events.is_empty() { head } else { events[0].event.seq-1 } }
     let known = Known.new(opts.id_key)
@@ -128,96 +134,55 @@ fn Space.durable(s: Space, head: u64) -> bool needs { std.sys.Clock } {
 priv struct Catchup {
     batch: Batch
     groups: Vec<str>
+    slices: Slices
     limit: u64
-    /// Rows that left the caller's groups, and when.
-    lost: std.BTreeMap<syncbase.core.RowKey,u64> = std.BTreeMap.new<syncbase.core.RowKey,u64>()
-    /// Events that may need the whole row, and where they belong in the others' bytes.
-    partial: Vec<(u64,History)> = []
+    /// The seq of the next event.
+    next: u64
+    seen: Seen = Seen {}
+    /// The page is full.
+    full: bool = false
 }
-priv fn Catchup.take(mut c: Catchup, h: History, schema: syncbase.core.SchemaDescriptor) {
-    if h.visible_to(c.groups) {
-        let _ = c.lost.remove(h.event.op.key)
-        if c.limit > 0 && c.batch.events.n >= c.limit { c.batch.delta = .Some((false,true)); return }
-        if h.moved && !(h.event.op.action is .Put(_) && !schema.has_crdts(h.event.op.key.model)) && !h.taken_from(c.groups) {
-            c.batch.events.out.gap()
-            c.batch.events.n += 1
-            c.partial.push((c.batch.events.out.bytes.len(),h.clone()))
-        } else { c.batch.events.record(h) }
-    } else if h.taken_from(c.groups) { c.lost.insert(h.event.op.key.clone(),h.event.seq) }
-}
-priv fn syncbase.core.SchemaDescriptor.has_crdts(s: syncbase.core.SchemaDescriptor, model: str) -> bool {
-    if s.get_model(model) is .Some(m) { m.fields.any { f => f.field_type is .Crdt } } else { false }
+priv fn Catchup.take(mut c: Catchup, h: History) {
+    // Events are missing: a trim got ahead, or the log is damaged.
+    if h.event.seq != c.next { c.seen.blind = true }
+    c.next = h.event.seq+1
+    if c.full || c.seen.blind || !c.seen.take(0,h,c.groups,c.slices) { return }
+    c.batch.events.part(h,c.seen.picks,0,c.seen.picks.len())
+    c.seen.picks.clear()
+    if c.limit > 0 && c.batch.events.n >= c.limit { c.full = true; c.batch.head_seq = h.event.seq }
 }
 
-/// Take the events between a cursor and the durable head, a few at a time so that commits go on.
-/// `false` if the log no longer has them all.
-priv fn Space.events_after(s: Space, after: u64, head: u64, mut out: Catchup, opts: Options) -> bool needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+/// Take the events between a cursor and the head, a few at a time so that commits go on. `false`
+/// if the log no longer has them all.
+priv fn Space.events_after(s: Space, after: u64, head: u64, mut out: Catchup) -> bool needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
     let pos = after
-    while pos < head {
+    while pos < head && !out.full && !out.seen.blind {
         let held = s.recent.read { r =>
             if pos < r.covered { return false }
-            pos = r.each_after(pos,head,64) { h => out.take(h,opts.schema) }
+            if pos == after && !r.whole(pos,head) { out.seen.blind = true; return true }
+            pos = r.each_after(pos,head,64) { h => out.take(h) }
             true
         }
         if held { continue }
         let files = s.log.with { mut w => w.files_after(pos) }
-        if files.is_empty() || files[0].0 > pos+1 { return false }
-        let older = read_files(files,pos)?
-        mark_moves(mut older,opts.id_key)
-        // A trim deletes the oldest files first: what it left must still reach the cursor.
-        let first = s.log.with { mut w => w.first_seq() }
-        if !(first is .Some(seq) && seq <= pos+1) { return false }
-        for h in older { if h.event.seq <= head { out.take(h,opts.schema) } }
+        for h in read_files(files,pos)? { if h.event.seq <= head { out.take(h) } }
+        if out.next <= head { return false }
         pos = head
     }
-    true
+    !out.seen.blind
 }
-/// Give the whole row where an event as logged may have moved it to the caller. The row can be
-/// newer than the event: what changed it since follows. If it is deleted or no longer the caller's,
-/// that follows too, and the event stays as it is.
-priv fn Space.complete(s: Space, mut out: Catchup) needs { std.sys.Fs, std.sys.Clock } fails { syncbase.core.ObjectError } {
-    if out.partial.is_empty() { return }
-    let seen: u64 = 0
-    let allowed = syncbase.core.SyncFilter { sync_groups: out.groups.clone() }
-    let all = Out.new(out.batch.events.out.binary)
-    let from: u64 = 0
-    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
-        for (at,h) in mut out.partial {
-            let g = h.groups.clone() ?? EventGroups {}
-            let key = h.event.op.key.clone()
-            let found = s.look { e,mut c => { let row: Option<Option<syncbase.core.RowState>> = try e.get_raw_confirmed(key.model,key.id,mut c); seen = std.num.max(seen,e.head_seq()); row } }
-            let .Some(row) = move found else { fail .Storage }
-            if move row is .Some(r) && !r.is_deleted() && allowed.allows_sync_groups(r.groups) {
-                h.event.op = full_row(key,r,g.after) catch { _ => fail .Storage }
-            }
-            all.bytes.push_bytes(out.batch.events.out.bytes.view_range(from,at))
-            from = at
-            let one = Out.new(all.binary)
-            one.record(h)
-            all.bytes.push_bytes(one.bytes.view_of())
-        }
+/// The events after `after` and up to `through` for a reader, at most `limit` unless that is 0.
+fn Space.delta(s: Space, after: u64, through: u64, groups: Vec<str>, slices: Slices, limit: u64, binary: bool) -> Batch needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+    let head = std.num.min(s.head(),through)
+    let out = Catchup { batch: Batch.new(binary,head), groups: groups.clone(), slices: slices.clone(), limit, next: after.saturating_add(1) }
+    if after < head && !s.events_after(after,head,mut out)? {
+        let again = Batch.new(binary,head)
+        again.delta = .Some((true,false))
+        return again
     }
-    all.bytes.push_bytes(out.batch.events.out.bytes.view_range(from,out.batch.events.out.bytes.len()))
-    out.batch.events.out = move all
-    if !s.durable(seen) { fail .Storage }
-}
-fn Space.delta(s: Space, after: u64, groups: Vec<str>, limit: u64, binary: bool, opts: Options) -> Batch needs { std.sys.Fs, std.sys.Clock } fails { syncbase.core.ObjectError } {
-    let head = s.head()
-    let out = Catchup { batch: Batch.new(binary,head), groups: groups.clone(), limit }
-    out.batch.delta = .Some((false,false))
-    if after < head {
-        if !s.events_after(after,head,mut out,opts)? {
-            let again = Batch.new(binary,head)
-            again.delta = .Some((true,false))
-            return again
-        }
-        let lost: Vec<(u64,syncbase.core.RowKey)> = []
-        out.lost.for_each { k,n => lost.push((n,k.clone())) }
-        lost.sort_by_key { pair => pair.0 }
-        for pair in move lost { out.batch.evicted.push(pair.1) }
-        s.complete(mut out)?
-    }
-    let Catchup { batch, .. } = move out
+    let Catchup { batch, seen, .. } = move out
+    batch.evicted = seen.evicted()
+    batch.delta = .Some((false,batch.head_seq < head))
     batch
 }
 
@@ -230,15 +195,14 @@ fn bootstrap(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, m
         e.visit_confirmed(model,.Some(filter),mut c) { id,row => if (try rows.row(model,id,row)).is_err() { bad = true } }?
     }
     if bad { fail syncbase.core.Error.Corrupt }
-    let end: Option<syncbase.core.QueryCursor> = .None
-    rows_result(rows,e.head_seq(),version,false,end)?
+    bootstrap_result(rows,e.head_seq(),version,groups)
 }
 
 fn point_result(packed: Option<syncbase.core.Packed>, model: str, id: str, groups: Vec<str>, head: u64, version: u32, binary: bool) -> Out fails { syncbase.core.Error } {
     let rows = Items.new(binary)
     if packed is .Some(row) && row.allows_sync_groups(groups)? { rows.row(model,id,row.view())? }
     let end: Option<syncbase.core.QueryCursor> = .None
-    rows_result(rows,head,version,true,end)?
+    rows_result(rows,head,version,end)?
 }
 
 fn describe(e: syncbase.core.SyncbaseEngine) -> str {

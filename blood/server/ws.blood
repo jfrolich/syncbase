@@ -2,19 +2,32 @@ namespace syncbase.server
 
 /// Bytes that may wait for a peer before it misses commits and is told to catch up instead.
 priv const MOST_UNSENT: u64 = 1048576
+/// Events in one frame: a client applies a frame in one go, which blocks its queries.
+priv const FRAME_EVENTS: u64 = 500
 /// Messages of one peer that may be without an answer.
 priv const MOST_ASKED: u64 = 64
 /// A peer that takes none of its bytes for this long is gone.
 priv const PATIENCE_NS: u64 = 60000000000
 priv const MOST_SOCKETS: u64 = 8192
 
+/// RFC 9110 (section 15.5.22): a 426 names the protocol to upgrade to. The HTTP package writes the
+/// headers that do so only in the answer to an upgrade, which has no text here and ends the
+/// connection.
+priv fn other_version(id: u64) -> http.Outcome {
+    let head = http.ResponseHead.new(426)
+    for (name,value) in [("sec-websocket-version","13"),("upgrade","websocket"),("connection","Upgrade"),("access-control-allow-origin","*")] {
+        let .Ok(h) = try head.with_header(name,value) else { return plain(426,"Unsupported WebSocket version") }
+        head = move h
+    }
+    .Upgrade { head, flight: http.FlightId.new(id) }
+}
 fn handshake(req: http.Request, id: u64) -> http.Outcome {
     // 16 bytes in base64, as RFC 6455 (section 4.2.1) demands.
     let .Some(key) = req.header("sec-websocket-key") else { return plain(400,"Upgrade failed") }
     let .Ok(nonce) = try std.enc.base64_decode_vec(key,.Standard) else { return plain(400,"Upgrade failed") }
     if nonce.len() != 16 { return plain(400,"Upgrade failed") }
     if std.text.ascii_lower_str(req.header("upgrade") ?? "") != "websocket" { return plain(400,"Upgrade failed") }
-    if (req.header("sec-websocket-version") ?? "") != "13" { return other_version() }
+    if (req.header("sec-websocket-version") ?? "") != "13" { return other_version(id) }
     let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),.Standard)
     let head = http.ResponseHead.new(101)
     let .Ok(h) = try head.with_header("upgrade","websocket") else { return plain(400,"Upgrade failed") }
@@ -36,8 +49,7 @@ linear struct Socket {
     /// workspace is open; `missed` is what was published meanwhile.
     joined: Option<u64> = .None
     missed: u64 = 0
-    greeted: bool = false
-    subscriptions: std.BTreeMap<u32,bool> = std.BTreeMap.new<u32,bool>()
+    slices: Slices = Slices {}
     lagged: Option<u64> = .None
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -111,6 +123,15 @@ fn answer_frames(kind: str, ask: Ask, a: Answer) -> Vec<u8> {
     frames.into_vec()
 }
 priv fn Out.id(mut o: Out, ask: Ask) { o.key("id"); if ask.id is .Some(v) { o.wire(v) } else { o.null() } }
+/// The events of a request that its own sender does not see: nothing else tells it of them.
+priv fn Applied.unseen(a: Applied, told: Told, ask: Ask) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in told.first..told.first+told.count {
+        let seen = Seen {}
+        if !seen.take(i,a.records[i],ask.groups,ask.slices) && a.records[i].event.client_event_id is .Some(id) { ids.push(id.clone()) }
+    }
+    ids
+}
 fn commit_frames(ask: Ask, a: Applied, told: Told) -> Vec<u8> {
     let frames = std.bytes.Bytes.new()
     if ask.id is .Some(_) {
@@ -125,7 +146,10 @@ fn commit_frames(ask: Ask, a: Applied, told: Told) -> Vec<u8> {
     }
     // The events arrive as everyone's do; refusals and retries go to the sender alone.
     if !told.rejected.is_empty() { let b = Batch.new(ask.binary,0); b.rejected = told.rejected.clone(); put_frame(mut frames,delta_message(b)) }
-    if !told.acked.is_empty() { let b = Batch.new(ask.binary,0); b.acked = told.acked.clone(); put_frame(mut frames,delta_message(b)) }
+    let b = Batch.new(ask.binary,0)
+    b.acked = told.acked.clone()
+    b.acked.append_move(a.unseen(told,ask))
+    if !b.acked.is_empty() { put_frame(mut frames,delta_message(b)) }
     frames.into_vec()
 }
 
@@ -138,43 +162,68 @@ linear struct Crowd {
     hot: Vec<u64> = []
 }
 
+/// Close a socket once it has what waits for it.
+priv fn end(mut s: Socket, code: u16, reason: str) {
+    let data = std.bytes.Bytes.new()
+    data.push_u16_be(code); data.push_bytes(reason)
+    http.ws_encode_frame_into(mut s.tx,true,8,data.view_of(),.None)
+    s.closing = true
+}
 /// A message that needs neither the engine nor much time.
-priv fn on_light(mut c: Crowd, i: u64, opts: Options, msg: syncbase.core.WireValue) {
+priv fn on_light(mut c: Crowd, i: u64, rt: Runtime, msg: syncbase.core.WireValue) {
     let kind = kind_of(msg)
     if kind == "ping" {
         let entries: Vec<(str,syncbase.core.WireValue)> = [("type",.String("pong"))]
         if msg.get("id") is .Some(id) { entries.push(("id",id.to_owned())) }
         send(mut c.list[i],.Object(entries))
-    } else if kind == "hello" && msg.get("schemaVersion") is .Some(v) && v.as_f64() is .Some(version) && upgrade_required(opts,version,true) is .Some(reason) {
-        send(mut c.list[i],reason)
-        let data = std.bytes.Bytes.new()
-        data.push_u16_be(4426); data.push_bytes("upgrade_required")
-        http.ws_encode_frame_into(mut c.list[i].tx,true,8,data.view_of(),.None)
-        c.list[i].closing = true
     } else if kind == "awareness" {
         if msg.get("frame") is .Some(v) && awareness(c.list[i].user.user_id,c.list[i].client_id,v.to_owned()) is .Some(frame) { broadcast(mut c,i,frame) }
-    } else if kind == "hello" || kind == "subscribe" || kind == "unsubscribe" { on_subscribe(mut c.list[i],kind,msg) }
-}
-priv fn on_subscribe(mut s: Socket, kind: str, msg: syncbase.core.WireValue) {
-    if kind == "hello" && msg.get("lastSeq") is .Some(seq) && seq.as_f64() is .Some(n) { s.last = count_of(n) }
-    if msg.get("subscriptions") is .Some(.Array(items)) {
-        if kind != "unsubscribe" { s.subscriptions = std.BTreeMap.new<u32,bool>() }
-        for item in items {
-            if item.as_f64() is .Some(x) && x.is_finite() {
-                let h = if x >= 9223372036854775808.0 { std.u32.MAX } else if x < -9223372036854775808.0 { 0u32 } else { x.to_i64().to_u32() }
-                if kind == "unsubscribe" { let _ = s.subscriptions.remove(h) } else { s.subscriptions.insert(h,true) }
-            }
+    } else if kind == "hello" { on_hello(mut c.list[i],rt,msg) }
+    else if kind == "subscribe" || kind == "unsubscribe" {
+        subscribe(mut c.list[i],kind != "unsubscribe",msg)
+        if msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
+            send(mut c.list[i],.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
         }
     }
-    if msg.get("ackId") is .Some(ack) && ack.as_f64() is .Some(n) {
-        send(mut s,.Object([("type",.String("subscribed")),("ackId",syncbase.core.WireValue.number(n))]))
-    }
-    if kind == "hello" { s.greeted = true; greet(mut s) }
 }
-/// Commits between the peer's cursor and its joining went to nobody: say so, or it would only
-/// learn of them with the next one.
-priv fn greet(mut s: Socket) {
-    if s.greeted && s.joined is .Some(head) && head > s.last { send_gap(mut s,head) }
+/// Take the subscriptions of a message as the whole set, or out of it.
+priv fn subscribe(mut s: Socket, whole: bool, msg: syncbase.core.WireValue) {
+    if msg.get("subscriptions") is .Some(.Array(items)) {
+        let list: Vec<u32> = []
+        for item in items {
+            if item.as_f64() is .Some(x) && x.is_finite() {
+                list.push(if x >= 9223372036854775808.0 { std.u32.MAX } else if x < -9223372036854775808.0 { 0u32 } else { x.to_i64().to_u32() })
+            }
+        }
+        let named = Slices.of(move list)
+        if whole { s.slices = named } else { s.slices.hashes.retain { h => !named.contains(h) } }
+    }
+}
+/// The first message of a client: what it reads and has. It hears the head up to which it must
+/// catch up, for commits before its joining go to nobody.
+priv fn on_hello(mut s: Socket, rt: Runtime, msg: syncbase.core.WireValue) {
+    subscribe(mut s,true,msg)
+    match (try sync_groups(msg.get("syncGroups"))) {
+        .Ok(asked) => s.user.sync_groups = narrow(s.user.sync_groups,asked)
+        .Err(_) => { end(mut s,1008,"invalid sync group name"); return }
+    }
+    if msg.get("lastSeq") is .Some(seq) && seq.as_f64() is .Some(n) { s.last = count_of(n) }
+    if msg.get("schemaVersion") is .Some(v) && v.as_f64() is .Some(version) && upgrade_required(rt.opts,version,true) is .Some(reason) {
+        send(mut s,reason)
+        end(mut s,4426,"upgrade_required")
+        return
+    }
+    let head = rt.open_head(s.user.workspace_id) ?? 0
+    s.last = std.num.max(s.last,head)
+    let o = Out.message(s.binary)
+    o.object(if msg.get("ackId").is_some() { 5 } else { 4 })
+    o.key("type"); o.text("hello_ack")
+    o.key("headSeq"); o.seq(head)
+    o.key("syncGroups"); o.texts(s.user.sync_groups)
+    o.key("capabilities"); o.texts(["unsupported_command_host"])
+    if msg.get("ackId") is .Some(id) { o.key("ackId"); o.wire(id) }
+    o.end()
+    put_frame(mut s.tx,o)
 }
 
 /// Take a frame; `false` closes the socket.
@@ -198,12 +247,12 @@ priv fn on_frame(mut c: Crowd, i: u64, rt: Runtime, f: http.WsFrame) -> bool {
     if data.len() > 16384 { words = .Raw(data.into_vec()) }
     else {
         let .Ok(msg) = try parse_body(data.view_of(),binary) else { return true }
-        if !needs_engine(kind_of(msg)) { on_light(mut c,i,rt.opts,msg); return true }
+        if !needs_engine(kind_of(msg)) { on_light(mut c,i,rt,msg); return true }
         words = .Parsed(move msg)
     }
     c.list[i].busy = true
     c.list[i].asked += 1
-    rt.calls.send(.Message(c.list[i].id,c.list[i].user.clone(),move words,binary,c.list[i].binary))
+    rt.calls.send(.Message(Sender { id: c.list[i].id, user: c.list[i].user.clone(), slices: c.list[i].slices.clone(), binary: c.list[i].binary },move words,binary))
     true
 }
 
@@ -246,53 +295,44 @@ priv fn pump(mut c: Crowd, i: u64, rt: Runtime, reading: bool, now: u64) -> bool
 struct Published { workspace_id: str, head: u64, records: Vec<History> }
 
 /// A frame of a commit group that a peer got. Most peers get the same.
-priv struct Sent { binary: bool, prev: u64, picks: Vec<u64>, gone: Vec<u64>, frame: std.bytes.Bytes }
+priv struct Sent { binary: bool, prev: u64, head: u64, picks: Vec<Pick>, evicted: Vec<syncbase.core.RowKey>, frame: std.bytes.Bytes }
 priv const MOST_SENT: u64 = 8
 
 priv fn publish(mut s: Socket, p: Published, mut sent: Vec<Sent>) {
     let .Some(joined) = s.joined else { s.missed = std.num.max(s.missed,p.head); return }
     if p.head <= joined { return }
     if s.tx.len() >= MOST_UNSENT || s.lagged.is_some() { s.lagged = .Some(p.head); return }
+    let from: u64 = 0
+    while from < p.records.len() {
+        let to = std.num.min(from+FRAME_EVENTS,p.records.len())
+        publish_part(mut s,p.records,from,to,joined,mut sent)
+        from = to
+    }
+}
+priv fn publish_part(mut s: Socket, records: Vec<History>, from: u64, to: u64, joined: u64, mut sent: Vec<Sent>) {
+    let seen = Seen {}
+    for i in from..to { let _ = seen.take(i,records[i],s.user.sync_groups,s.slices) }
+    if seen.picks.is_empty() && seen.lost.is_empty() { return }
+    let evicted = seen.evicted()
     let prev = std.num.max(s.last,joined)
-    let picks: Vec<u64> = []
-    // Rows that moved out of the peer's groups, unless a later commit here brings them back: the
-    // peer takes the events first, and would then drop them.
-    let gone: Vec<u64> = []
-    for i in 0..p.records.len() {
-        let r = p.records[i]
-        if !r.visible_to(s.user.sync_groups) {
-            if r.taken_from(s.user.sync_groups) { gone.retain { k => p.records[k].event.op.key != r.event.op.key }; gone.push(i) }
-            continue
-        }
-        let subscribed = r.hashes.is_empty() || s.subscriptions.is_empty()
-        for h in r.hashes { if s.subscriptions.get_view(h) is .Some(_) { subscribed = true; break } }
-        if subscribed { if !gone.is_empty() { gone.retain { k => p.records[k].event.op.key != r.event.op.key } }; picks.push(i) }
+    let head = records[to-1].event.seq
+    s.last = std.num.max(prev,head)
+    for x in sent { if x.binary == s.binary && x.prev == prev && x.head == head && x.picks == seen.picks && x.evicted == evicted { s.tx.push_bytes(x.frame.view_of()); return } }
+    let batch = Batch.new(s.binary,head)
+    batch.prev_seq = .Some(prev)
+    let k: u64 = 0
+    while k < seen.picks.len() {
+        let end = k+1
+        while end < seen.picks.len() && seen.picks[end].record == seen.picks[k].record { end += 1 }
+        batch.events.part(records[seen.picks[k].record],seen.picks,k,end)
+        k = end
     }
-    if !picks.is_empty() { s.last = std.num.max(s.last,p.head) } else if gone.is_empty() { return }
-    for x in sent { if x.binary == s.binary && x.prev == prev && x.picks == picks && x.gone == gone { s.tx.push_bytes(x.frame.view_of()); return } }
-    let keys = gone.clone()
-    keys.sort_by_key { k => p.records[k].event.op.key.clone() }
-    let evicted: Vec<syncbase.core.RowKey> = [p.records[k].event.op.key.clone() for k in keys]
+    // In the frame of the events: after those alone the peer would not ask for this group again.
+    batch.evicted = evicted.clone()
     let frame = std.bytes.Bytes.new()
-    if !picks.is_empty() {
-        let batch = Batch.new(s.binary,p.head)
-        batch.prev_seq = .Some(prev)
-        for i in picks { batch.events.record(p.records[i]) }
-        // In one frame: after the events alone the peer would not ask for this group again.
-        batch.evicted = evicted
-        put_frame(mut frame,delta_message(batch))
-    } else {
-        let o = Out.message(s.binary)
-        o.object(4)
-        o.key("type"); o.text("evict")
-        o.key("keys"); o.row_keys(evicted)
-        o.key("seq"); o.seq(p.records[gone[gone.len()-1]].event.seq)
-        o.key("headSeq"); o.seq(p.head)
-        o.end()
-        put_frame(mut frame,o)
-    }
+    put_frame(mut frame,delta_message(batch))
     s.tx.push_bytes(frame.view_of())
-    if sent.len() < MOST_SENT { sent.push(Sent { binary: s.binary, prev, picks, gone, frame }) }
+    if sent.len() < MOST_SENT { sent.push(Sent { binary: s.binary, prev, head, picks: seen.picks, evicted, frame }) }
 }
 
 /// The frame of a peer's presence as others get it: who sent it is not for the peer to say.
@@ -357,10 +397,10 @@ priv fn on_note(mut c: Crowd, rt: Runtime, n: Note) {
     let .Some(i) = c.at.get_cloned(id) else { return }
     match n {
         .Joined(_,head) => {
-            if head is .Some(h) { c.list[i].joined = .Some(std.num.max(h,c.list[i].missed)); greet(mut c.list[i]) }
+            if head is .Some(h) { c.list[i].joined = .Some(std.num.max(h,c.list[i].missed)) }
             else { c.list[i].closing = true }
         }
-        .Light(_,msg) => on_light(mut c,i,rt.opts,msg)
+        .Light(_,msg) => on_light(mut c,i,rt,msg)
         .Ready(_,asked) => { c.list[i].busy = false; if !asked { c.list[i].asked -= 1 } }
         .Frames(_,data) => c.list[i].tx.push_bytes(data)
         .Committed(_,data) => { c.list[i].asked -= 1; c.list[i].tx.push_bytes(data) }
