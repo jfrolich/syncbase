@@ -425,7 +425,7 @@ public final class SyncbaseClient {
         self.session = session
         if let dir = config.storageDirectory {
             // What was left without a user is nobody's.
-            if Self.owner(dir) == nil { try Self.clear(storageDirectory: dir) }
+            if try Self.owner(dir) == nil { try Self.clear(storageDirectory: dir) }
             try Self.claim(dir, for: config.userId)
         }
         let registry = CommandRegistry(commands)
@@ -549,13 +549,14 @@ public final class SyncbaseClient {
         do { try FileManager.default.removeItem(at: dir.appendingPathComponent(name)) } catch CocoaError.fileNoSuchFile {}
     }
 
-    /// The user whose data `dir` holds. The file is there before any row or write.
-    private nonisolated static func owner(_ dir: URL) -> String? {
-        try? String(contentsOf: dir.appendingPathComponent("owner"), encoding: .utf8)
+    /// The user whose data `dir` holds. The file is there before any row or write. Throws when it
+    /// cannot be read, as before the first unlock of an iPhone: the data is somebody's then.
+    private nonisolated static func owner(_ dir: URL) throws -> String? {
+        do { return try String(contentsOf: dir.appendingPathComponent("owner"), encoding: .utf8) } catch CocoaError.fileReadNoSuchFile { return nil }
     }
 
     private nonisolated static func claim(_ dir: URL, for user: String) throws {
-        if let owner = owner(dir) {
+        if let owner = try owner(dir) {
             guard owner == user else { throw SyncbaseError.otherUser }
             return
         }

@@ -206,7 +206,14 @@ final class LiveServerTests: XCTestCase {
             XCTAssertTrue("\(error)".contains("clear"))
         }
         XCTAssertThrowsError(try client(made, "carol", storage: dir), "", assertRefused)
-        XCTAssertEqual(try client(made, name, storage: dir).pendingCount, 1)
+        // The owner cannot be read for a while.
+        let owner = dir.appendingPathComponent("owner").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: owner)
+        XCTAssertThrowsError(try client(made, name, storage: dir))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: owner)
+        let again = try client(made, name, storage: dir)
+        XCTAssertEqual(again.pendingCount, 1)
+        XCTAssertEqual(again.row("Task", task)?["title"]?.stringValue, "unsent")
 
         // Cleared for the refused user, without a client.
         try SyncbaseClient.clear(storageDirectory: dir)
