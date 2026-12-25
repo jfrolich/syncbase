@@ -169,6 +169,11 @@ export class WorkspaceFanout implements FanoutTarget {
     | { status: "lingering"; wake: () => void } = { status: "idle" };
   private _writeQueue: BufferedWrite[] = [];
   private _queuedMutationCount = 0;
+  /**
+   * Connections a commit failed for. Their clients connect again and send every unconfirmed
+   * write in its order, so no later write of the old connection may commit before that.
+   */
+  private readonly _failedSockets = new WeakSet<HibernatableWebSocket>();
 
   // Hot-tail mirror keyed by partitionId (or "" for single-sequencer workspaces).
   private readonly _hotStreams = new Map<string, HotTailStream>();
@@ -1011,8 +1016,14 @@ export class WorkspaceFanout implements FanoutTarget {
           await this.linger();
         }
 
-        const pending = this._writeQueue.splice(0, this._writeQueue.length);
+        const pending = this._writeQueue.splice(0, this._writeQueue.length).filter((item) => {
+          const socket = item.socket ?? item.httpWaiter?.socket;
+          if (!socket || !this._failedSockets.has(socket)) return true;
+          item.httpWaiter?.reject(new Error("an earlier write of the connection failed"));
+          return false;
+        });
         this._queuedMutationCount = 0;
+        if (pending.length === 0) continue;
 
         // Keep each caller's identity and reply channel intact inside the group commit.
         const entries = pending.map(({ userId, syncGroups, mutations, clientSchemaVersion }) => {
@@ -1032,12 +1043,11 @@ export class WorkspaceFanout implements FanoutTarget {
             }
           }
         } catch (err) {
-          const failed = new Set<HibernatableWebSocket>();
           for (const item of pending) {
             item.httpWaiter?.reject(err);
-            if (item.socket) failed.add(item.socket);
-          }
-          for (const socket of failed) {
+            const socket = item.socket ?? item.httpWaiter?.socket;
+            if (!socket || this._failedSockets.has(socket)) continue;
+            this._failedSockets.add(socket);
             try { socket.close(1012, "commit failed"); } catch { /* disconnected */ }
           }
         }

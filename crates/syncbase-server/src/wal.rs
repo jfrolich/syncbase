@@ -243,12 +243,12 @@ pub(crate) fn io(ctx: &Path, e: std::io::Error) -> Error {
     Error::Storage(format!("{}: {e}", ctx.display()))
 }
 
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_path(path: &Path) -> Result<()> {
     #[cfg(test)]
-    tests::SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
-    File::open(dir)
+    tests::SYNCED.with(|s| s.borrow_mut().push(path.to_path_buf()));
+    File::open(path)
         .and_then(|f| f.sync_all())
-        .map_err(|e| io(dir, e))
+        .map_err(|e| io(path, e))
 }
 
 impl ServerWal {
@@ -270,6 +270,12 @@ impl ServerWal {
             }
         }
         list.sort();
+        if fsync {
+            // The process that wrote them may have died before it synced the last.
+            for (_, path) in &list {
+                sync_path(path)?;
+            }
+        }
         let (saved, old) = SavedIds::open(root)?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -349,7 +355,7 @@ impl ServerWal {
         for (_, f) in &files {
             self.inner.sync_job(f).map_err(|e| io(dir, e))?;
         }
-        sync_dir(dir)
+        sync_path(dir)
     }
 
     /// Do what the last step left, once its objects are durable. A manifest that
@@ -360,7 +366,7 @@ impl ServerWal {
             let _writing = self.inner.writing.lock();
             let bytes = self.inner.later.lock().manifest.clone();
             if let Some(bytes) = bytes {
-                self.inner.write_manifest(&bytes)?;
+                self.write_manifest(&bytes)?;
                 self.inner.later.lock().manifest = None;
             }
         }
@@ -370,6 +376,13 @@ impl ServerWal {
         };
         deletes.iter().for_each(|key| delete(key));
         trim.map_or(Ok(()), |seq| self.inner.trim(seq))
+    }
+
+    /// The manifest covers events that may only be in the log's file so far, and their
+    /// client event ids are nowhere else: the log goes to the disk first.
+    fn write_manifest(&self, bytes: &[u8]) -> Result<()> {
+        self.sync()?;
+        self.inner.write_manifest(bytes)
     }
 
     /// The newest event the log holds.
@@ -508,7 +521,7 @@ impl Inner {
             fs::rename(&tmp, path)
         })()
         .map_err(|e| io(path, e))?;
-        path.parent().map_or(Ok(()), sync_dir)
+        path.parent().map_or(Ok(()), sync_path)
     }
 }
 
@@ -987,7 +1000,7 @@ impl WalStore for ServerWal {
                 .write(true)
                 .open(&path)
                 .map_err(|e| io(&path, e))?;
-            sync_dir(&self.inner.dir)?;
+            sync_path(&self.inner.dir)?;
             // A file whose torn tail was cut off can get the same name again.
             if files.list.last().map(|(_, p)| p) != Some(&path) {
                 files.list.push((first.seq, path));
@@ -1068,7 +1081,7 @@ impl WalStore for ServerWal {
         } else {
             drop(later);
             let _writing = self.inner.writing.lock();
-            self.inner.write_manifest(&bytes)?;
+            self.write_manifest(&bytes)?;
             self.inner.later.lock().manifest = None;
         }
         *saved = Some(manifest.clone());
@@ -1082,7 +1095,7 @@ pub(crate) mod tests {
     use std::cell::RefCell;
 
     thread_local! {
-        /// Every directory this thread synced.
+        /// Every directory, and log file on opening, this thread synced.
         pub static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     }
 

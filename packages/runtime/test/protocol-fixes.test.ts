@@ -164,6 +164,44 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     expect((await b).ackedClientEventIds).toEqual(["b"]);
   });
 
+  test.each(["socket message", "submitMutations"])("after a failed write no later write of its connection commits (%s)", async (via) => {
+    const first = Promise.withResolvers<ServerBatch>();
+    const committed: string[] = [];
+    let calls = 0;
+    const fanout = new WorkspaceFanout({}, { commitMultiUserBatch: async (entries) => {
+      if (++calls === 1) return first.promise;
+      committed.push(...entries.flatMap((e) => e.mutations.map((m) => m.clientEventId)));
+      return { headSeq: 0, rejected: [], events: [], requestResults: [] };
+    }, commitBatch: async () => { throw new Error("unexpected"); } });
+    const connect = () => {
+      const { ws } = makeMockSocket();
+      let closed: number | undefined;
+      ws.close = (code) => { closed ??= code; };
+      fanout.acceptClient(ws, { clientId: "c", userId: "u", syncGroups: [], subscriptions: [] });
+      const write = (clientEventId: string) => {
+        const mutations = [{ localSeq: 1, clientEventId, op: { op: "patch" as const, model: "Issue", id: "i", fields: {} } }];
+        if (via === "socket message") return void fanout.onWebSocketMessage(ws, JSON.stringify({ type: "mutate", mutations }));
+        fanout.submitMutations({ userId: "u", syncGroups: [], mutations }, ws).catch(() => {});
+      };
+      return { write, closed: () => closed };
+    };
+    const old = connect(), other = connect();
+    old.write("1");
+    old.write("2");
+    other.write("other");
+    first.reject(new Error("offline"));
+    await Bun.sleep(1);
+    old.write("3");
+    await Bun.sleep(1);
+    expect(old.closed()).toBe(1012);
+    // Its client connects again and sends what was not confirmed, in its order.
+    const again = connect();
+    for (const id of ["1", "2", "3"]) again.write(id);
+    await Bun.sleep(1);
+    expect(committed).toEqual(["other", "1", "2", "3"]);
+    expect(other.closed()).toBeUndefined();
+  });
+
   test("a filtered shard push still signals a missed prefix with the mirror disabled", async () => {
     const fanout = new WorkspaceFanout({}, {
       commitBatch: async () => { throw new Error("unexpected write"); },

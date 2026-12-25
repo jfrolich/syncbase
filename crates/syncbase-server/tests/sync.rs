@@ -603,6 +603,7 @@ fn commit_req(groups: &[&str], muts: Vec<(&str, serde_json::Value)>) -> CommitRe
     CommitRequest {
         user_id: "u".into(),
         sync_groups: groups.iter().map(|g| g.to_string()).collect(),
+        failed: None,
         mutations: muts
             .into_iter()
             .map(|(cid, op)| Mutation {
