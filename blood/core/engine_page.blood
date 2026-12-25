@@ -220,7 +220,7 @@ pub fn SyncbaseEngine.held_elsewhere(e: SyncbaseEngine, keys: Vec<(RowKey,str)>,
 pub fn SyncbaseEngine.take_id_clashes(mut e: SyncbaseEngine) -> Vec<IdClash> {
     let taken = std.mem.replace(mut e.clashes,Clashes {})
     let out: Vec<IdClash> = []
-    while taken.found.pop_first() is .Some(pair) { out.push(IdClash { key: move pair.0, shown: move pair.1.0, hidden: move pair.1.1 }) }
+    taken.found.for_each { key, pair => out.push(IdClash { key: key.clone(), shown: pair.0.clone(), hidden: pair.1.clone() }) }
     out
 }
 /// Pending writes of any view that `evict_rows` or a purge dropped with their row, each reported
