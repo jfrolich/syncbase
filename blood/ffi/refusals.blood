@@ -121,15 +121,37 @@ priv fn aggregate_refusal(a: syncbase.core.AggregateSpec) -> Option<str> {
     .None
 }
 
-/// Why `op` cannot be expanded, if its commands all went well.
-fn write_refusal(op: syncbase.core.MutationOp, e: syncbase.core.SyncbaseEngine, depth: u64 = 0) -> Option<Failure> needs { syncbase.core.CrdtHost } {
-    if depth > 32 { return .Some(.Engine("validation error: mutation nesting too deep")) }
+/// Why the local write `w` is refused, if its commands all went well and `note` has their answers.
+fn local_refusal(w: syncbase.core.LocalWrite, which: syncbase.core.LiveView, mut e: syncbase.core.SyncbaseEngine, note: u64) -> Option<Failure>
+    needs { syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CrdtHost } {
+    let caches = std.mem.replace(mut e.caches, syncbase.core.ReadCaches.new(0))
+    // Without the commands: to run them again would call the app twice.
+    let why = provide { NoCommands } { e.write_refusal(w, which, mut caches) }
+    e.caches = move caches
+    if why is .Some(s) { return .Some(.Engine("validation error: $s")) }
+    if write_refusal(w.op, e) is .Some(f) { return .Some(f) }
+    for op in std.hot.with_box<Note, Vec<syncbase.core.MutationOp>>(note, { n => n.answers.clone() }) {
+        if syncbase.core.write_error(e.schema, op) is .Some(s) { return .Some(.Engine("validation error: $s")) }
+        if !syncbase.core.CrdtHost.accepts_op(e.schema, op) { return .Some(yjs_refusal(.Client)) }
+    }
+    .None
+}
+
+/// Why `op` is refused, if its commands all went well: first what keeps it from being expanded.
+fn write_refusal(op: syncbase.core.MutationOp, e: syncbase.core.SyncbaseEngine) -> Option<Failure> needs { syncbase.core.CrdtHost } {
+    if expansion_refusal(op, e, 0) is .Some(why) { return .Some(.Engine(why)) }
+    if syncbase.core.CrdtHost.accepts_op(e.schema, op) { .None } else { .Some(yjs_refusal(.Client)) }
+}
+
+priv fn expansion_refusal(op: syncbase.core.MutationOp, e: syncbase.core.SyncbaseEngine, depth: u64) -> Option<str> {
+    if depth > 32 { return .Some("validation error: mutation nesting too deep") }
     match op.action {
-        .Command(name, _) => if e.commands.handlers.contains(name) { .None } else { .Some(.Engine("unknown command: $name")) }
+        .Command(name, _) => if e.commands.handlers.contains(name) { .None } else { .Some("unknown command: $name") }
+        // Not by `first`: Blood 0.0.19 does not link a closure that calls the function it is in.
         .Batch(ops) => {
-            for x in ops { if write_refusal(x, e, depth + 1) is .Some(why) { return .Some(why) } }
+            for x in ops { if expansion_refusal(x, e, depth + 1) is .Some(why) { return .Some(why) } }
             .None
         }
-        _ => if syncbase.core.CrdtHost.accepts_op(e.schema, op) { .None } else { .Some(yjs_refusal(.Client)) }
+        _ => .None
     }
 }

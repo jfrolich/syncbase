@@ -31,6 +31,8 @@ fn text_into(mut s: str, data: [u8]) fails { Failure } {
     std.text.push_utf8(mut s, data) catch { _ => fail .Panic("invalid UTF-8 in an argument") }
 }
 
+fn is_text(data: [u8]) -> bool { (try std.bytes.validate_utf8(data)).is_ok() }
+
 /// The contents of `Vec<u8>`.
 fn blob_in(data: [u8]) -> [u8] { data[4..4 + length(data, 0)] }
 
@@ -56,6 +58,45 @@ fn blobs_in(data: [u8]) -> Vec<Vec<u8>> {
 }
 
 fn names_in(data: [u8]) -> Vec<str> fails { Failure } { [text(b)? for b in blobs_in(data)] }
+
+priv fn text_at(data: [u8], mut at: u64) -> str fails { Failure } {
+    let b = blob_in(data[at..])
+    at += 4 + b.len()
+    text(b)?
+}
+
+priv fn slice_at(data: [u8], mut at: u64) -> (str, str, str) fails { Failure } {
+    let model = text_at(data, mut at)?
+    let index = text_at(data, mut at)?
+    (model, index, text_at(data, mut at)?)
+}
+
+/// A `ReplicaSlice`: model, index and key.
+fn slice_in(data: [u8]) -> (str, str, str) fails { Failure } {
+    let at: u64 = 0
+    slice_at(data, mut at)?
+}
+
+fn slices_in(data: [u8]) -> Vec<(str, str, str)> fails { Failure } {
+    let at: u64 = 4
+    [slice_at(data, mut at)? for _ in 0..length(data, 0)]
+}
+
+priv fn push_text(mut w: std.bytes.Bytes, s: str) {
+    w.push_u32_be(s.len().to_u32())
+    w.push_str(s)
+}
+
+fn slices_out(slices: Vec<(str, str, str)>) -> Answer {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(slices.len().to_u32())
+    for x in slices {
+        push_text(mut w, x.0)
+        push_text(mut w, x.1)
+        push_text(mut w, x.2)
+    }
+    .Json(w)
+}
 
 fn path_in(data: [u8]) -> Vec<u32> { [std.bytes.load_u32_be(data, 4 + 4 * i) for i in 0..length(data, 0)] }
 
@@ -97,10 +138,7 @@ fn Answer.send(x: Answer, mut out: [u64]) needs { C, std.Unsafe } {
         .Names(names) => {
             let w = std.bytes.Bytes.new()
             w.push_u32_be(names.len().to_u32())
-            for s in names {
-                w.push_u32_be(s.len().to_u32())
-                w.push_str(s)
-            }
+            for s in names { push_text(mut w, s) }
             send_buffer(mut out, [], w)
         }
     }

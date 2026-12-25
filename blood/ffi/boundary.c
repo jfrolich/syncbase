@@ -22,6 +22,13 @@ struct object {
     struct object *below; // the same
     // The engine's, as the last call left them: 0 and 1 once it is poisoned.
     _Atomic uint64_t head_seq, schema_version;
+    // The engine's too, guarded by `lock`: how many local writes it has, the number of the last one, and
+    // the `MARK_` bits of what else there is to tell.
+    uint64_t pending, last_write;
+    int marks;
+    // The answer of `partitionSeqs`, or none if it is long.
+    uint32_t partitions_len;
+    char partitions[256];
 };
 
 static _Atomic(uint64_t) handlers; // the host's callback table
@@ -105,6 +112,9 @@ static struct object *object_new(uint64_t value, uint32_t client) {
     o->poisoned = 0;
     atomic_init(&o->head_seq, 0);
     atomic_init(&o->schema_version, 1);
+    o->pending = o->last_write = 0;
+    o->marks = 0;
+    o->partitions_len = 0;
     return o;
 }
 uint64_t sbffi_object_new(uint64_t value) { return (uint64_t)(uintptr_t)object_new(value, 0); }
@@ -129,17 +139,26 @@ uint64_t sbffi_object_value(uint64_t p) { return ((struct object *)(uintptr_t)p)
 uint32_t sbffi_object_client(uint64_t p) { return ((struct object *)(uintptr_t)p)->client; }
 void sbffi_object_made(uint64_t p, uint64_t value) { ((struct object *)(uintptr_t)p)->value = value; }
 
-// What an engine's calls tell of it, for `sbffi_number`. The object is locked, or new.
-void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version) {
+// What an engine's calls tell of it, for `sbffi_number` and `sbffi_call_short`. The object is locked, or new.
+void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version, uint64_t pending, uint64_t last_write, int32_t marks) {
     struct object *o = (struct object *)(uintptr_t)p;
     atomic_store_explicit(&o->head_seq, head_seq, memory_order_release);
     atomic_store_explicit(&o->schema_version, schema_version, memory_order_release);
+    o->pending = pending;
+    o->last_write = last_write;
+    o->marks = marks;
+}
+
+void sbffi_object_partitions(uint64_t p, const uint8_t *json, size_t n) {
+    struct object *o = (struct object *)(uintptr_t)p;
+    o->partitions_len = n <= sizeof o->partitions ? (uint32_t)n : 0;
+    if (o->partitions_len) memcpy(o->partitions, json, n);
 }
 
 // A call broke off while it had the lock.
 static void poison(struct object *o) {
     o->poisoned = 1;
-    sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1);
+    sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1, 0, 0, 0);
 }
 
 void sbffi_object_unlock(uint64_t p, int32_t broken) {
@@ -155,6 +174,8 @@ void sbffi_run(uint32_t op, uint64_t object, const uint64_t *n, size_t nn, const
                const uint8_t *c, size_t cn, const uint8_t *d, size_t dn, const uint8_t *e, size_t en, uint64_t *out, size_t outn);
 // The same for the box of a locked engine.
 void sbffi_get(uint64_t value, const uint8_t *model, size_t mn, const uint8_t *id, size_t in, uint64_t *out, size_t outn);
+// Whether that engine is a replica of just these groups.
+void sbffi_covers_groups(uint64_t value, const uint8_t *groups, size_t n, uint64_t *out, size_t outn);
 // The same for the box of a locked document.
 void sbffi_state_vector(uint64_t value, uint64_t *out, size_t outn);
 const char *blood_last_trap_msg(void);
@@ -255,6 +276,52 @@ RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCal
     sbffi_free(object, OP_DROP_ENGINE);
     status->code = 0;
     return out[4] ? (RustBuffer){out[2], out[3], (uint8_t *)(uintptr_t)out[4]} : copied("", 1);
+}
+
+// The calls that clients make after each page, which mostly have nothing to tell: answered from what
+// the last call left, or by a short export. Whatever takes more goes the usual way.
+struct reply sbffi_call_short(uint32_t op, void *object, const struct args *x, RustCallStatus *status) {
+    struct object *o = object;
+    struct reply r = {0, NONE};
+    uint64_t out[5] = {0};
+    if (in_handler()) return sbffi_call(op, object, x, status);
+    pthread_mutex_lock(&o->lock);
+    int done = !o->poisoned;
+    if (done) switch (op) {
+        case OP_PENDING_COUNT: r.n = o->pending; break;
+        case OP_IS_COMPLETE: r.n = (o->marks & MARK_COMPLETE) != 0; break;
+        case OP_TAKE_ID_CLASHES: done = !(o->marks & MARK_CLASHES); break;
+        case OP_TAKE_DROPPED_WRITES: done = !(o->marks & MARK_DROPPED); break;
+        case OP_NEXT_WRITES: done = o->last_write <= x->n[0]; break;
+        case OP_PARTITION_SEQS:
+            done = o->partitions_len != 0;
+            if (done) r.buffer = copied(o->partitions, o->partitions_len);
+            break;
+        case OP_CONFIRM_GROUPS:
+            out[0] = UNSET;
+            sbffi_covers_groups(o->value, BYTES(x->a), out, 1);
+            if (out[0] == UNSET) poison(o);
+            done = out[0] != 0;
+    }
+    pthread_mutex_unlock(&o->lock);
+    if (out[0] == UNSET) return finish(op, object, x, out, status);
+    if (!done) return sbffi_call(op, object, x, status);
+    if (op == OP_TAKE_ID_CLASHES || op == OP_TAKE_DROPPED_WRITES) r.buffer = copied("[]", 2);
+    if (op == OP_CONFIRM_GROUPS) r.buffer = copied("{\"affected\":[],\"lacks\":false}", 29);
+    if (op == OP_NEXT_WRITES) {
+        static const char start[] = "{\"mutations\":[],\"rows\":[],\"through\":";
+        char all[sizeof start + 21], *end = all + sizeof all, *p = end;
+        uint64_t n = x->n[0];
+        *--p = '}';
+        do *--p = (char)('0' + n % 10); while (n /= 10);
+        p -= sizeof start - 1;
+        memcpy(p, start, sizeof start - 1);
+        r.buffer = copied(p, (uint64_t)(end - p));
+    }
+    free(x->a.data);
+    sbffi_free(object, OP_DROP_ENGINE);
+    status->code = 0;
+    return r;
 }
 
 // A new document. Its first call makes the Blood value, so that both enter Blood once.

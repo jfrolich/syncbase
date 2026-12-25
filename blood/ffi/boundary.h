@@ -21,6 +21,7 @@ struct args { RustBuffer a, b, c, d, e; uint64_t n[3]; };
 struct reply { uint64_t n; RustBuffer buffer; };
 
 struct reply sbffi_call(uint32_t op, void *object, const struct args *x, RustCallStatus *status);
+struct reply sbffi_call_short(uint32_t op, void *object, const struct args *x, RustCallStatus *status);
 RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCallStatus *status);
 RustBuffer sbffi_call_state_vector(void *object, RustCallStatus *status);
 void *sbffi_new_document(RustCallStatus *status);

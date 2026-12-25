@@ -25,6 +25,8 @@ SYNCBASE_FFI_RUST=/path/to/rust/libsyncbase_ffi.so cargo test --test compare
 cargo run --release --example bench -- <Rust library> <Blood library>
 ```
 
+`compare` also takes random histories through both libraries: replicas on files that change hands,
+are damaged, run out of room or are left by a kill. `SYNCBASE_FFI_SEEDS` sets how many (200).
 `compare` wants a Rust library that reports panics, so not one of the workspace's release
 profile: build it with `CARGO_PROFILE_RELEASE_PANIC=unwind`. Development builds of either library
 need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB=8192`.
@@ -37,6 +39,7 @@ need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB
    returns. For a method it locks the object, takes its value out of a `std.hot` box and puts it
    back. `get`, which apps call most, and the state vector of a document have shorter
    exports of their own, `sbffi_get` and `sbffi_state_vector`: for them `boundary.c` holds the lock.
+   So has the question whether `confirmGroups` has anything to do (`sbffi_covers_groups`).
 3. `sbffi_call` frees the arguments, lets go of the reference that the host made for the call, and
    writes the status.
 
@@ -45,6 +48,11 @@ a pointer, new documents, and `headSeq` and `schemaVersion`. A new document has 
 first call makes the Blood value. Each call to an engine leaves these two numbers in the
 object's header. They are read there without the lock, so while another thread's call is under way
 they answer what the last call left, where Rust waits for that call to end.
+
+The header also has what clients ask after each page: how many writes are pending and the number of
+the last one, whether the replica is complete, whether there are clashes or dropped writes to take,
+and the text of `partitionSeqs` if it is short. `sbffi_call_short` reads these with the lock, as
+Rust does. It enters Blood only if there is more to tell.
 
 A trap ends only the export. `sbffi_call` then reports status 2 with the trap's text, as Rust
 reports a panic, and the object is lost: an engine answers `Poisoned` from then on, and a document

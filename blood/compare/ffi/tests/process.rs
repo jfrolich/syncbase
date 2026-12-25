@@ -11,11 +11,11 @@ fn schema() -> String {
 }
 
 fn put(id: &str, title: &str, team: &str) -> Json {
-    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
+    json!({ "op": "put", "model": "Issue", "id": rid(id), "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
 }
 
 fn run(what: Json) -> String {
-    json!({ "op": "command", "name": "run", "model": "Issue", "id": "x", "payload": { "t": "Json", "v": what.to_string() } }).to_string()
+    json!({ "op": "command", "name": "run", "model": "Issue", "id": rid("x"), "payload": { "t": "Json", "v": what.to_string() } }).to_string()
 }
 
 fn with_handler(h: Arc<dyn NativeCommandHandler>) -> Arc<SyncbaseNativeEngine> {
@@ -68,7 +68,10 @@ fn buffers_are_freed() {
     let list = format!("[\"{big}\"]");
     let (e, d) = (with_handler(Arc::new(Echoes)), YrsDocument::new());
     d.set_text("t".into(), big.clone());
-    let steps: [(&str, &dyn Fn()); 7] = [
+    let whole = SyncbaseNativeEngine::open(schema(), None).unwrap();
+    whole.replace_replica("[]".into(), 1, format!("{{\"{big}\":1}}"), vec![big.clone()], vec![]).unwrap();
+    let slice = |key: &str| ReplicaSlice { model: "Issue".into(), index: "id".into(), key: key.into() };
+    let steps: [(&str, &dyn Fn()); 12] = [
         ("an argument and an error", &|| assert!(e.query_json(list.clone(), None).is_err())),
         // It has a way of its own through the C part.
         ("the arguments of `get`", &|| assert!(e.get("Issue".into(), big.clone()).unwrap().is_none())),
@@ -76,6 +79,11 @@ fn buffers_are_freed() {
         ("a list and bytes", &|| { let _ = merge_yrs_updates(vec![vec![255; 1 << 20]]).is_err(); }),
         ("an optional argument", &|| assert!(e.query_json("{}".into(), Some(list.clone())).is_err())),
         ("a function's answer", &|| assert_eq!(eval_sync_groups(list.clone(), "{}".into()).unwrap().len(), list.len())),
+        ("groups that are held", &|| assert!(whole.confirm_groups(vec![big.clone()]).unwrap().ends_with("false}"))),
+        ("groups of no replica", &|| assert!(e.confirm_groups(vec![big.clone()]).unwrap().ends_with("true}"))),
+        ("positions", &|| assert_eq!(whole.partition_seqs().unwrap().len(), big.len() + 6)),
+        ("a record", &|| assert_eq!(whole.hydrate_slice(slice(&big), "[]".into()).unwrap(), "[]")),
+        ("a list of records", &|| assert!(whole.replace_replica(list.clone(), 1, "{}".into(), vec![], vec![slice(&big)]).is_err())),
         ("a handler", &|| assert!(shown(&e.try_apply_local("a:1".into(), run(json!(big)))).len() > big.len())),
     ];
     for (what, f) in steps {

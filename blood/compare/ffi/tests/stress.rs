@@ -19,11 +19,11 @@ fn schema() -> String {
 }
 
 fn put(id: &str, title: &str, team: &str) -> Json {
-    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
+    json!({ "op": "put", "model": "Issue", "id": rid(id), "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
 }
 
 fn run(what: Json) -> String {
-    json!({ "op": "command", "name": "run", "model": "Issue", "id": "x", "payload": { "t": "Json", "v": what.to_string() } }).to_string()
+    json!({ "op": "command", "name": "run", "model": "Issue", "id": rid("x"), "payload": { "t": "Json", "v": what.to_string() } }).to_string()
 }
 
 fn with_handler(h: Arc<dyn NativeCommandHandler>) -> Arc<SyncbaseNativeEngine> {
@@ -32,7 +32,7 @@ fn with_handler(h: Arc<dyn NativeCommandHandler>) -> Arc<SyncbaseNativeEngine> {
 }
 
 fn titles(rows: &str) -> BTreeMap<String, String> {
-    serde_json::from_str::<Vec<Json>>(rows).unwrap().iter().map(|r| (r[0]["id"].as_str().unwrap().into(), r[1]["fields"]["title"]["value"]["data"]["v"].as_str().unwrap_or_else(|| panic!("{r}")).into())).collect()
+    serde_json::from_str::<Vec<Json>>(rows).unwrap().iter().map(|r| (name_of(r[0]["id"].as_str().unwrap()), r[1]["fields"]["title"]["value"]["data"]["v"].as_str().unwrap_or_else(|| panic!("{r}")).into())).collect()
 }
 
 #[test]
@@ -53,13 +53,13 @@ fn threads_share_an_engine() {
                 }
                 e.apply_local(format!("c{t}:{i}"), put(&format!("local-{id}"), &id, "mine").to_string()).unwrap();
                 e.apply_local_to_overlay("draft".into(), format!("d{t}:{i}"), put(&format!("draft-{id}"), &id, "draft").to_string()).unwrap();
-                assert!(e.get("Issue".into(), id.clone()).unwrap().unwrap().contains(&format!("title {id}")));
+                assert!(e.get("Issue".into(), rid(&id)).unwrap().unwrap().contains(&format!("title {id}")));
                 let mine = json!({ "model": "Issue", "filter": { "type": "eq", "field": "teamId", "value": { "t": "String", "v": format!("team{t}") } } }).to_string();
                 assert_eq!(e.count_query_json(mine.clone(), None).unwrap(), i as u64 + 1);
                 match i % 10 {
                     3 => { e.flush_l0().unwrap(); }
                     6 if t == 0 => { e.compact_all(0).unwrap(); }
-                    7 => assert!(e.query_json(mine, None).unwrap().contains(&id)),
+                    7 => assert!(e.query_json(mine, None).unwrap().contains(&rid(&id))),
                     8 => { SyncbaseNativeEngine::open(schema(), None).unwrap().head_seq(); }
                     9 => assert!(matches!(e.query_json("{".into(), None), Err(FfiError::InvalidJson { .. }))),
                     _ => {}
@@ -81,6 +81,56 @@ fn threads_share_an_engine() {
         }
     }
 }
+
+/// Bootstraps, lists and pages from some threads while others ask what there is. Each answer is of one
+/// moment: a page moves the head and the position of its partition at once.
+#[test]
+fn threads_share_a_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = schema().replace("\"name\":\"Issue\"", "\"loadStrategy\":\"partial\",\"name\":\"Issue\"");
+    let e = SyncbaseNativeEngine::open(schema.clone(), Some(dir.path().to_str().unwrap().into())).unwrap();
+    let list = |t: usize| ReplicaSlice { model: "Issue".into(), index: "teamId".into(), key: format!("team{t}") };
+    let row = |t: usize, i: usize| json!([[{ "model": "Issue", "id": rid(&format!("t{t}-{i}")) }, { "updated_seq": 1, "sync_groups": ["g"], "deleted_at": null,
+        "fields": { "teamId": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": format!("team{t}") } } } } }]]).to_string();
+    e.replace_replica("[]".into(), 0, "{}".into(), vec!["g".into()], vec![]).unwrap();
+    let (seq, n) = (Mutex::new(0u64), rounds(20));
+    thread::scope(|s| for t in 0..THREADS {
+        let (e, seq, list, row) = (&e, &seq, &list, &row);
+        s.spawn(move || {
+            let mut last = 0;
+            for i in 0..n {
+                assert!(e.hydrate_slice(list(t), row(t, i)).unwrap().contains("deleted"));
+                if t % 2 == 0 {
+                    let mut seq = seq.lock().unwrap();
+                    *seq += 1;
+                    let ev = json!({ "seq": *seq, "clientEventId": format!("c{t}:{i}"), "partitionId": "p", "op": put(&format!("page{t}"), "x", "none") });
+                    e.apply_server_batch(json!({ "events": [ev], "headSeq": *seq, "partitionSeqs": { "p": *seq } }).to_string()).unwrap();
+                    drop(seq);
+                } else {
+                    e.apply_local(format!("w{t}:{i}"), put(&format!("local{t}"), "x", "mine").to_string()).unwrap();
+                    let page: Json = serde_json::from_str(&e.next_writes(0).unwrap()).unwrap();
+                    assert!(page["mutations"].as_array().unwrap().len() as u64 <= e.pending_count().unwrap());
+                }
+                let seqs: Json = serde_json::from_str(&e.partition_seqs().unwrap()).unwrap();
+                let now = seqs["p"].as_u64().unwrap_or(0);
+                assert!(now >= last, "a position went back from {last} to {now}");
+                last = now;
+                assert!(e.is_complete().unwrap());
+                assert_eq!(e.confirm_groups(vec!["g".into()]).unwrap(), "{\"affected\":[],\"lacks\":false}");
+                assert_eq!((e.take_id_clashes().unwrap(), e.take_dropped_writes().unwrap()), ("[]".into(), "[]".into()));
+                assert!(e.held_slices().unwrap().contains(&list(t)));
+            }
+        });
+    });
+    assert_eq!(e.pending_count().unwrap(), (THREADS / 2 * n) as u64);
+    drop(e);
+    let again = SyncbaseNativeEngine::open(schema, Some(dir.path().to_str().unwrap().into())).unwrap();
+    assert_eq!(again.partition_seqs().unwrap(), format!("{{\"p\":{}}}", THREADS / 2 * n));
+    assert_eq!(untitled(&again), THREADS * n);
+}
+
+/// How many rows of the lists there are, which have no title.
+fn untitled(e: &SyncbaseNativeEngine) -> usize { serde_json::from_str::<Vec<Json>>(&e.scan_model("Issue".into()).unwrap()).unwrap().iter().filter(|r| r[1]["fields"]["title"].is_null()).count() }
 
 #[test]
 fn threads_share_a_document() {
@@ -141,7 +191,7 @@ impl NativeCommandHandler for Waits {
     fn apply(&self, _: String, _: String, _: String, _: Option<String>, _: String) -> String {
         self.inside.lock().unwrap().send(()).unwrap();
         self.go.lock().unwrap().recv().unwrap();
-        json!({ "ops": [{ "op": "put", "model": "Issue", "id": "y", "fields": { "title": "late", "teamId": "a" } }] }).to_string()
+        json!({ "ops": [{ "op": "put", "model": "Issue", "id": rid("y"), "fields": { "title": "late", "teamId": "a" } }] }).to_string()
     }
 }
 impl Drop for Waits { fn drop(&mut self) { self.freed.fetch_add(1, Ordering::SeqCst); } }
@@ -157,7 +207,7 @@ fn an_engine_let_go_of_in_use_lives_until_the_call_ends() {
         let writes = s.spawn(|| e.try_apply_local("a:1".into(), run(json!({}))));
         entered.recv().unwrap();
         let before = e.calls();
-        let reads = s.spawn(|| e.try_get("Issue".into(), "y".into()));
+        let reads = s.spawn(|| e.try_get("Issue".into(), rid("y")));
         // A host never frees an object that a call has yet to refer to, however slow its thread is.
         while e.calls() == before { thread::yield_now() }
         thread::sleep(std::time::Duration::from_millis(20));
@@ -167,7 +217,7 @@ fn an_engine_let_go_of_in_use_lives_until_the_call_ends() {
         go.send(()).unwrap();
         (writes.join().unwrap(), reads.join().unwrap())
     });
-    assert!(shown(&writes).contains("\"y\\\""), "{}", shown(&writes));
+    assert!(shown(&writes).contains(&rid("y")), "{}", shown(&writes));
     assert!(shown(&reads).contains("late"), "{}", shown(&reads));
     assert_eq!(freed.load(Ordering::SeqCst), 1);
 }
@@ -212,14 +262,18 @@ fn a_handler_that_throws_breaks_its_engine_only() {
             e.apply_local("a:1".into(), run(json!({ "do": "fine" }))).unwrap();
             let Err(Broken::Panic(why)) = e.try_apply_local("a:2".into(), run(json!({ "do": "throw" }))) else { panic!("no panic") };
             assert!(why.contains("the app broke"), "{why}");
-            assert_eq!(e.get("Issue".into(), "x".into()), Err(FfiError::Poisoned));
+            assert_eq!(e.get("Issue".into(), rid("x")), Err(FfiError::Poisoned));
             assert_eq!((e.head_seq(), e.schema_version()), (0, 1));
+            assert_eq!((e.pending_count(), e.is_complete(), e.held_slices()), (Err(FfiError::Poisoned), Err(FfiError::Poisoned), Err(FfiError::Poisoned)));
+            for r in [e.next_writes(9), e.partition_seqs(), e.take_id_clashes(), e.take_dropped_writes(), e.confirm_groups(vec![])] { assert_eq!(r, Err(FfiError::Poisoned)) }
             shared.apply_local(format!("{t}:{i}"), put(&format!("{t}-{i}"), "x", "a").to_string()).unwrap();
         });
     });
     assert_eq!(titles(&shared.scan_model("Issue".into()).unwrap()).len(), THREADS * n);
     assert_eq!(freed.load(Ordering::SeqCst), (THREADS * n) as u64);
 }
+
+const REFUSED: &str = "Err(Engine { msg: \"a command handler called the engine; handlers must only read their arguments\" })";
 
 /// Calls everything it can reach.
 struct CallsBack { engine: Mutex<Option<Arc<SyncbaseNativeEngine>>>, other: Arc<SyncbaseNativeEngine>, doc: Arc<YrsDocument>, seen: Mutex<Vec<String>> }
@@ -228,8 +282,10 @@ impl NativeCommandHandler for CallsBack {
         let me = self.engine.lock().unwrap().clone().unwrap();
         let mut seen = self.seen.lock().unwrap();
         for e in [&me, &self.other] {
-            seen.push(format!("{:?} {} {}", e.get("Issue".into(), "x".into()), e.head_seq(), e.schema_version()));
+            seen.push(format!("{:?} {} {}", e.get("Issue".into(), rid("x")), e.head_seq(), e.schema_version()));
             seen.push(format!("{:?}", e.apply_local("z:1".into(), put("z", "z", "z").to_string())));
+            let more = [e.pending_count().map(|_| String::new()), e.is_complete().map(|_| String::new()), e.next_writes(9), e.partition_seqs(), e.take_id_clashes(), e.take_dropped_writes(), e.confirm_groups(vec![])];
+            for r in more { assert_eq!(format!("{r:?}"), REFUSED) }
         }
         self.doc.insert_text("t".into(), 0, "in".into());
         seen.push(self.doc.get_text("t".into()));
@@ -249,7 +305,7 @@ fn a_handler_may_call_back_but_not_an_engine() {
     let e = with_handler(h.clone());
     *h.engine.lock().unwrap() = Some(e.clone());
     e.apply_local("a:1".into(), run(json!({}))).unwrap();
-    let refused = "Err(Engine { msg: \"a command handler called the engine; handlers must only read their arguments\" })";
+    let refused = REFUSED;
     let calls = [format!("{refused} 0 1"), refused.to_string(), format!("{refused} 0 1"), refused.to_string()];
     let seen = h.seen.lock().unwrap().clone();
     assert_eq!(seen, [&calls[..], &["in".into(), "".into(), "Ok(\"[\\\"a:c\\\"]\")".into(), refused.into()]].concat());
@@ -272,7 +328,7 @@ fn a_call_that_breaks_off_is_reported() {
             let Err(Broken::Panic(why)) = e.try_query_with_broken_filter(json!({ "model": "Issue" }).to_string()) else { panic!("no panic") };
             assert!(!why.is_empty());
             if t + i == 0 { eprintln!("the engine: {why}") }
-            let after = e.get("Issue".into(), "x".into());
+            let after = e.get("Issue".into(), rid("x"));
             assert!(matches!(after, Ok(Some(_)) | Err(FfiError::Poisoned)), "{after:?}");
             let Err(Broken::Panic(why)) = d.try_insert_with_broken_marks() else { panic!("no panic") };
             assert!(!why.is_empty());

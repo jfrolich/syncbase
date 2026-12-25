@@ -6,6 +6,8 @@ struct Note {
     command: Option<Failure> = .None
     /// Why a command that a command answered cannot be run.
     stray: Option<Failure> = .None
+    /// What the commands of a local write answered: the core may refuse one of these ops.
+    answers: Vec<syncbase.core.MutationOp> = []
     /// The first file that could not be used, and why.
     io: Option<std.sys.IoKind> = .None
     at: str = ""

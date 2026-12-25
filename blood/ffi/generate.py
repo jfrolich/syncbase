@@ -12,11 +12,12 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.join(here, "..", "..")
 header = open(os.path.join(root, "packages/swift/Sources/CSyncbaseFFI/syncbase_ffiFFI.h")).read()
 rust = ctypes.CDLL(os.path.abspath(sys.argv[1]))
-ops = dict(re.findall(r"const ((?:OP|FIRST)_\w+): u32 = (\d+)", open(os.path.join(here, "ops.blood")).read()))
+ops = dict(re.findall(r"const ((?:OP|FIRST|MARK)_\w+): [ui]32 = (\d+)", open(os.path.join(here, "ops.blood")).read()))
 
 flat = re.sub(r"(?m)^#.*$", "", re.sub(r"//.*", "", header))
 found = re.findall(r"(\w+\*?)\s*(?:_Nonnull\s+)?(u?n?i?ffi_\w+)\s*\(([^()]*)\)\s*;", flat)
 CALLS, CHECKS, FUTURES = [], [], []
+SHORT = ["OP_IS_COMPLETE", "OP_PENDING_COUNT", "OP_TAKE_ID_CLASHES", "OP_TAKE_DROPPED_WRITES", "OP_NEXT_WRITES", "OP_PARTITION_SEQS", "OP_CONFIRM_GROUPS"]
 
 
 def params(text):
@@ -80,7 +81,7 @@ for kind, name, args in found:
     if op == "OP_GET":
         CALLS.append(function(kind, name, ps, f"return sbffi_call_get({', '.join(n for _, n in ps)}, status);"))
         continue
-    call = f"sbffi_call({op}, {this}, &(struct args){{{', '.join(fields) or '0'}}}, status)"
+    call = f"{'sbffi_call_short' if op in SHORT else 'sbffi_call'}({op}, {this}, &(struct args){{{', '.join(fields) or '0'}}}, status)"
     back = {"void": "{};", "RustBuffer": "return {}.buffer;", "void*": "return (void *)(uintptr_t){}.n;"}.get(kind, f"return ({kind}){{}}.n;")
     CALLS.append(function(kind, name, ps, back.format(call)))
 

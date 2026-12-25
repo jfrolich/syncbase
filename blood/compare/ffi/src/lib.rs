@@ -168,6 +168,17 @@ pub enum FfiError {
     Poisoned,
 }
 
+impl std::fmt::Display for FfiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FfiError::Engine { msg } => write!(f, "engine error: {msg}"),
+            FfiError::InvalidJson { msg } => write!(f, "invalid JSON: {msg}"),
+            FfiError::Yrs { msg } => write!(f, "yrs error: {msg}"),
+            FfiError::Poisoned => write!(f, "engine lock poisoned"),
+        }
+    }
+}
+
 /// Why a call failed; the hosts throw an internal error for a panic.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Broken {
@@ -263,6 +274,23 @@ impl Packs for Vec<u8> {
     fn unpack(b: &mut &[u8]) -> Self { Bytes::unpack(b).0 }
 }
 
+/// One list of a partial model; a record, so it crosses as its fields in a buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaSlice {
+    pub model: String,
+    pub index: String,
+    pub key: String,
+}
+impl Packs for ReplicaSlice {
+    fn pack(self, out: &mut Vec<u8>) { for s in [self.model, self.index, self.key] { s.pack(out) } }
+    fn unpack(b: &mut &[u8]) -> Self { ReplicaSlice { model: String::unpack(b), index: String::unpack(b), key: String::unpack(b) } }
+}
+impl Crosses for ReplicaSlice {
+    type C = Buffer;
+    fn lower(self, l: &Lib) -> Buffer { lower_with(l, |out| self.pack(out)) }
+    fn lift(l: &Lib, c: Buffer) -> Self { lift_with(l, c, ReplicaSlice::unpack) }
+}
+
 fn lower_with(l: &Lib, f: impl FnOnce(&mut Vec<u8>)) -> Buffer {
     let mut out = Vec::new();
     f(&mut out);
@@ -299,7 +327,7 @@ macro_rules! lists {
         fn lift(l: &Lib, c: Buffer) -> Self { lift_with(l, c, |b| (0..u32::unpack(b)).map(|_| <$t>::unpack(b)).collect()) }
     })* };
 }
-lists!(String, u32, Vec<u8>);
+lists!(String, u32, Vec<u8>, ReplicaSlice);
 impl Crosses for Vec<u8> {
     type C = Buffer;
     fn lower(self, l: &Lib) -> Buffer { lower_with(l, |out| self.pack(out)) }
@@ -444,6 +472,16 @@ impl SyncbaseNativeEngine {
         scan_model / try_scan_model(model: String) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_scan_model";
         search_full_text / try_search_full_text(model: String, field_name: String, query: String, limit: Option<u32>) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_search_full_text";
         set_schema_version / try_set_schema_version(version: u32) -> () = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_set_schema_version";
+        confirm_groups / try_confirm_groups(groups: Vec<String>) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups";
+        held_slices / try_held_slices() -> Vec<ReplicaSlice> = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_held_slices";
+        hydrate_slice / try_hydrate_slice(slice: ReplicaSlice, rows_json: String) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_hydrate_slice";
+        is_complete / try_is_complete() -> bool = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_is_complete";
+        next_writes / try_next_writes(after: u64) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_next_writes";
+        partition_seqs / try_partition_seqs() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_partition_seqs";
+        pending_count / try_pending_count() -> u64 = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_pending_count";
+        replace_replica / try_replace_replica(rows_json: String, head_seq: u64, partitions_json: String, groups: Vec<String>, slices: Vec<ReplicaSlice>) -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_replace_replica";
+        take_dropped_writes / try_take_dropped_writes() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_dropped_writes";
+        take_id_clashes / try_take_id_clashes() -> String = "uniffi_syncbase_ffi_fn_method_syncbasenativeengine_take_id_clashes";
     }
 
     /// The included tests look inside the engine for its views. The interface has no such
@@ -557,6 +595,22 @@ unsafe extern "C" fn apply<const LIB: usize>(handle: u64, name: Buffer, model: B
             unsafe { *status = Status { code: 2, error: text.lower(l) } };
         }
     }
+}
+
+/// The row id, a UUID as new writes must have, that a name of up to 16 bytes stands for in the
+/// tests. Ids sort as their names do.
+pub fn rid(name: &str) -> String {
+    let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(hex.len() <= 32, "{name}");
+    hex.extend(std::iter::repeat_n('0', 32 - hex.len()));
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// The name that a `rid` stands for.
+pub fn name_of(id: &str) -> String {
+    let hex = id.replace('-', "");
+    let bytes = (0..16).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+    String::from_utf8(bytes.filter(|b| *b != 0).collect()).unwrap()
 }
 
 /// `r` for a report.

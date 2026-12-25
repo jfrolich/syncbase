@@ -113,7 +113,7 @@ const parts: Record<string, () => Promise<void>> = {
     await build([path.join(ROOT, "scripts/build-ffi-blood.sh"), process.platform === "darwin" ? "macos" : "linux", lib], ROOT, { BLOOD: blood });
     const env = { ...cargoEnv, SYNCBASE_FFI_LIB: path.join(lib, file), SYNCBASE_FFI_RUST: path.join(unwind.CARGO_TARGET_DIR, "release", file) };
     const cwd = path.join(BLOOD_DIR, "compare/ffi");
-    await compare("ffi compare", ["cargo", "test", "--test", "compare"], cwd, env);
+    await compare("ffi compare", ["cargo", "test", "--test", "compare"], cwd, { ...env, SYNCBASE_FFI_SEEDS: values.seeds });
     await compare("ffi stress", ["cargo", "test", "--test", "stress"], cwd, env);
     await compare("ffi memory", ["cargo", "test", "--test", "process", "--", "--include-ignored", "--test-threads", "1"], cwd, env);
     await compare("tests of crates/syncbase-ffi", ["cargo", "test", "--lib"], cwd, env);

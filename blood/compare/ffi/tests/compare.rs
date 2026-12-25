@@ -6,6 +6,9 @@ use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 use syncbase_ffi_compare::*;
 
+#[path = "compare/replica.rs"]
+mod replica;
+
 fn libs() -> Option<[&'static Lib; 2]> {
     static BOTH: OnceLock<Option<[&'static Lib; 2]>> = OnceLock::new();
     *BOTH.get_or_init(|| {
@@ -59,22 +62,26 @@ fn both(what: &str, f: impl Fn() -> String) {
     same(what, a, b);
 }
 
-/// The generated Swift and Kotlin refuse a library whose checksums are not those they were made with.
+/// The generated Swift and Kotlin refuse a library whose checksums are not those they were made
+/// with. Every function that Swift's header has a checksum for must have a check in Kotlin.
 #[test]
 fn the_checksums_are_those_of_the_packages() {
     let Some(libs) = libs() else { return };
     let kotlin = include_str!("../../../../packages/kotlin/src/main/kotlin/uniffi/syncbase_ffi/syncbase_ffi.kt");
-    let mut found = 0;
+    let checks = include_str!("../../../../packages/swift/Sources/CSyncbaseFFI/syncbase_ffiFFI.h").split(|c: char| !c.is_alphanumeric() && c != '_');
+    let mut left: std::collections::BTreeSet<&str> = checks.filter(|w| w.starts_with("uniffi_syncbase_ffi_checksum_")).collect();
+    // Whatever else changes, there is a way to open an engine.
+    assert!(left.contains("uniffi_syncbase_ffi_checksum_constructor_syncbasenativeengine_open"));
     for line in kotlin.lines() {
         let Some((name, want)) = line.trim().strip_prefix("if (lib.").and_then(|l| l.split_once("() != ")) else { continue };
-        let Some(want) = want.split('.').next().and_then(|n| n.parse::<u16>().ok()) else { continue };
+        let want: u16 = want.split('.').next().unwrap().parse().unwrap();
         for (which, lib) in ["rust", "other"].iter().zip(libs) {
             let f: unsafe extern "C" fn() -> u16 = unsafe { std::mem::transmute(lib.symbol(name.to_string().leak())) };
             assert_eq!(unsafe { f() }, want, "{which}: {name}");
         }
-        found += 1;
+        assert!(left.remove(name), "Kotlin checks {name}, which Swift's header lacks");
     }
-    assert_eq!(found, 47);
+    assert!(left.is_empty(), "Kotlin does not check {left:?}");
 }
 
 fn result<T: std::fmt::Debug>(r: Result<T, FfiError>) -> String { shown(&r.map_err(Broken::Error)) }
@@ -95,7 +102,7 @@ fn schema() -> String {
 }
 
 fn put(id: &str, title: &str, priority: i64, team: &str) -> Json {
-    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": [format!("team:{team}")], "fields": {
+    json!({ "op": "put", "model": "Issue", "id": rid(id), "sync_groups": [format!("team:{team}")], "fields": {
         "title": { "t": "String", "v": title }, "priority": { "t": "I64", "v": priority }, "teamId": { "t": "String", "v": team },
         "tags": { "t": "Json", "v": "{\"b\":1,\"a\":[2.5,\"é\"]}" } } })
 }
@@ -152,9 +159,9 @@ fn engine_calls_answer_the_same_text() {
     let value = |v: &str| json!({ "t": "String", "v": v });
     on("scan_model", &|e| shown(&e.try_scan_model("Issue".into())));
     on("scan_model Nope", &|e| shown(&e.try_scan_model("Nope".into())));
-    on("get", &|e| shown(&e.try_get("Issue".into(), "i03".into())));
-    on("get none", &|e| shown(&e.try_get("Issue".into(), "zz".into())));
-    on("get Nope", &|e| shown(&e.try_get("Nope".into(), "zz".into())));
+    on("get", &|e| shown(&e.try_get("Issue".into(), rid("i03"))));
+    on("get none", &|e| shown(&e.try_get("Issue".into(), rid("zz"))));
+    on("get Nope", &|e| shown(&e.try_get("Nope".into(), rid("zz"))));
     for (index, key) in [("teamId", "eng"), ("teamId", "none"), ("title", "x"), ("nope", "x"), ("team_priority", "eng\u{1f}3"), ("priority", "3")] {
         on(&format!("scan_index {index} {key}"), &|e| shown(&e.try_scan_index("Issue".into(), index.into(), key.into())));
         for (lo, hi, limit, down) in [(None, None, None, false), (Some(key), None, Some(4), true), (None, Some(key), Some(3), false), (Some(key), Some(key), None, false), (Some("a"), Some("b"), Some(0), false)] {
@@ -225,18 +232,18 @@ fn engine_calls_answer_the_same_text() {
     on("query nope", &|e| shown(&e.try_query_in_overlay_json("nope".into(), "{".into(), None)));
     on("filter shape", &|e| shown(&e.try_query_json(q(json!({ "model": "Issue" })), Some("[]".into()))));
 
-    let nested = (0..40).fold(put("n", "n", 1, "eng"), |op, _| json!({ "op": "batch", "model": "Issue", "id": "n", "ops": [op] }));
+    let nested = (0..40).fold(put("n", "n", 1, "eng"), |op, _| json!({ "op": "batch", "model": "Issue", "id": rid("n"), "ops": [op] }));
     for op in [
         put("w1", "one", 1, "eng"),
-        json!({ "op": "patch", "model": "Issue", "id": "i01", "fields": { "priority": { "t": "F64", "v": 2.5 } }, "sync_groups": null }),
-        json!({ "op": "delete", "model": "Issue", "id": "i02" }),
-        json!({ "op": "batch", "model": "Issue", "id": "i03", "ops": [put("i03", "b", 9, "qa"), { "op": "delete", "model": "Issue", "id": "i04" }], "sync_groups": ["z", "a"] }),
-        json!({ "op": "crdtUpdate", "model": "Issue", "id": "i05", "field": "votes", "update": [1, 2, 3] }),
-        json!({ "op": "crdtCheckpoint", "model": "Issue", "id": "i05", "field": "votes", "checkpoint": [1], "covered_seq": 3 }),
-        json!({ "op": "command", "name": "nope", "model": "Issue", "id": "i05", "payload": { "t": "Null" } }),
-        json!({ "op": "batch", "model": "Issue", "id": "i03", "ops": [{ "op": "command", "name": "deep", "model": "Issue", "id": "i05", "payload": { "t": "Null" } }] }),
+        json!({ "op": "patch", "model": "Issue", "id": rid("i01"), "fields": { "priority": { "t": "F64", "v": 2.5 } }, "sync_groups": null }),
+        json!({ "op": "delete", "model": "Issue", "id": rid("i02") }),
+        json!({ "op": "batch", "model": "Issue", "id": rid("i03"), "ops": [put("i03", "b", 9, "qa"), { "op": "delete", "model": "Issue", "id": rid("i04") }], "sync_groups": ["z", "a"] }),
+        json!({ "op": "crdtUpdate", "model": "Issue", "id": rid("i05"), "field": "votes", "update": [1, 2, 3] }),
+        json!({ "op": "crdtCheckpoint", "model": "Issue", "id": rid("i05"), "field": "votes", "checkpoint": [1], "covered_seq": 3 }),
+        json!({ "op": "command", "name": "nope", "model": "Issue", "id": rid("i05"), "payload": { "t": "Null" } }),
+        json!({ "op": "batch", "model": "Issue", "id": rid("i03"), "ops": [{ "op": "command", "name": "deep", "model": "Issue", "id": rid("i05"), "payload": { "t": "Null" } }] }),
         nested,
-        json!({ "op": "put", "model": "Issue", "id": "i03", "fields": {}, "sync_groups": null }),
+        json!({ "op": "put", "model": "Issue", "id": rid("i03"), "fields": {}, "sync_groups": null }),
         json!({ "op": "wat" }),
         json!({}),
     ] {
@@ -254,7 +261,7 @@ fn engine_calls_answer_the_same_text() {
     on("promote nope", &|e| shown(&e.try_promote_overlay("nope".into())));
     on("promote", &|e| shown(&e.try_promote_overlay("draft".into())));
     on("discard", &|e| shown(&e.try_discard_overlay("draft".into())));
-    on("evict", &|e| shown(&e.try_evict_rows(json!([{ "model": "Issue", "id": "i10" }, { "model": "Issue", "id": "none" }]).to_string())));
+    on("evict", &|e| shown(&e.try_evict_rows(json!([{ "model": "Issue", "id": rid("i10") }, { "model": "Issue", "id": rid("none") }]).to_string())));
     on("evict shape", &|e| shown(&e.try_evict_rows("[1]".into())));
     on("purge", &|e| shown(&e.try_purge_unauthorized_rows(vec!["team:eng".into(), "team:qa".into()])));
     on("version", &|e| shown(&e.try_set_schema_version(7)));
@@ -429,13 +436,13 @@ impl NativeCommandHandler for Script {
         let p: Json = serde_json::from_str(&payload).unwrap();
         match p["do"].as_str() {
             Some("say") => p["text"].as_str().unwrap().into(),
-            Some("show") => json!({ "ops": [{ "op": "patch", "model": "Issue", "id": "seen", "fields": { "title": current.unwrap_or("none".into()) + &payload } }] }).to_string(),
+            Some("show") => json!({ "ops": [{ "op": "patch", "model": "Issue", "id": rid("seen"), "fields": { "title": current.unwrap_or("none".into()) + &payload } }] }).to_string(),
             _ => panic!("the app's \"handler\" broke\n"),
         }
     }
 }
 
-fn command(p: Json) -> String { with_lib(libs().unwrap()[0], || engine_op_from_client(json!({ "op": "command", "name": "run", "model": "Issue", "id": "i01", "payload": p }).to_string()).unwrap()) }
+fn command(p: Json) -> String { with_lib(libs().unwrap()[0], || engine_op_from_client(json!({ "op": "command", "name": "run", "model": "Issue", "id": rid("i01"), "payload": p }).to_string()).unwrap()) }
 
 #[test]
 fn handlers_fail_with_the_same_text() {
@@ -452,12 +459,19 @@ fn handlers_fail_with_the_same_text() {
     let say = |s: &str| command(json!({ "do": "say", "text": s }));
     for s in ["", "{", "3", "{}", "{\"error\":\"no\"}", "{\"error\":{\"b\":1,\"a\":2}}", "{\"error\":null}", "{\"ops\":3}", "{\"ops\":[]}", "{\"ops\":[3]}", "{\"ops\":[{\"op\":\"wat\"}]}",
         "{\"ops\":[{\"op\":\"put\",\"model\":\"Issue\",\"id\":\"n\",\"fields\":{\"title\":\"x\"}}]}", "{\"ops\":[{\"op\":\"command\",\"name\":\"up\",\"model\":\"Issue\",\"id\":\"n\",\"payload\":1}]}",
-        "{\"ops\":[{\"op\":\"batch\",\"model\":\"Issue\",\"id\":\"n\",\"ops\":[{\"op\":\"command\",\"name\":\"nope\",\"model\":\"Issue\",\"id\":\"n\",\"payload\":1}]}]}"] {
+        "{\"ops\":[{\"op\":\"batch\",\"model\":\"Issue\",\"id\":\"n\",\"ops\":[{\"op\":\"command\",\"name\":\"nope\",\"model\":\"Issue\",\"id\":\"n\",\"payload\":1}]}]}",
+        // Ops that no new write may be, though commands made them.
+        "{\"ops\":[{\"op\":\"delete\",\"model\":\"Issue\",\"id\":\"n\"},{\"op\":\"patch\",\"model\":\"Issue\",\"id\":\"short\",\"fields\":{}}]}",
+        "{\"ops\":[{\"op\":\"delete\",\"model\":\"Issue\",\"id\":\"n\"},{\"op\":\"patch\",\"model\":\"Issue\",\"id\":\"n\",\"fields\":{\"votes\":1}}]}",
+        "{\"ops\":[{\"op\":\"crdtUpdate\",\"model\":\"Issue\",\"id\":\"n\",\"field\":\"title\",\"update\":[1]}]}",
+        "{\"ops\":[{\"op\":\"crdtUpdate\",\"model\":\"Issue\",\"id\":\"n\",\"field\":\"body\",\"update\":[1,1,128,128,128,128,16,0,4,1,1,97,1,33,0]}]}"] {
+        let s = &s.replace("\"id\":\"n\"", &format!("\"id\":\"{}\"", rid("n")));
         on(&format!("say {s}"), &|e| shown(&e.try_apply_local("me:2".into(), say(s))));
+        on(&format!("say to a draft {s}"), &|e| shown(&e.try_apply_local_to_overlay("draft".into(), "me:2".into(), say(s))));
     }
     on("show", &|e| shown(&e.try_apply_local("me:3".into(), command(json!({ "do": "show", "z": [1, { "b": 2, "a": 1.5 }] })))));
-    on("payload", &|e| shown(&e.try_apply_local("me:3".into(), command(json!({ "do": "show" })).replace("i01", "gone"))));
-    let up = |by: Json| with_lib(l[0], || engine_op_from_client(json!({ "op": "command", "name": "up", "model": "Issue", "id": "i01", "payload": { "by": by } }).to_string()).unwrap());
+    on("payload", &|e| shown(&e.try_apply_local("me:3".into(), command(json!({ "do": "show" })).replace(&rid("i01"), &rid("gone")))));
+    let up = |by: Json| with_lib(l[0], || engine_op_from_client(json!({ "op": "command", "name": "up", "model": "Issue", "id": rid("i01"), "payload": { "by": by } }).to_string()).unwrap());
     on("up", &|e| shown(&e.try_apply_local("me:4".into(), up(json!(3)))));
     on("up by text", &|e| shown(&e.try_apply_local("me:4".into(), up(json!("x")))));
     on("later", &|e| shown(&e.try_apply_local("me:5".into(), up(json!(3)).replace("\"up\"", "\"later\""))));
@@ -465,7 +479,7 @@ fn handlers_fail_with_the_same_text() {
     on("before", &|e| e.scan_model("Issue".into()).unwrap());
     on("throw", &|e| shown(&e.try_apply_local("me:6".into(), command(json!({ "do": "throw" })))));
     on("after a throw", &|e| shown(&e.try_apply_local("me:7".into(), put("p", "p", 1, "eng").to_string())));
-    on("get after a throw", &|e| shown(&e.try_get("Issue".into(), "i01".into())));
+    on("get after a throw", &|e| shown(&e.try_get("Issue".into(), rid("i01"))));
     on("numbers after a throw", &|e| format!("{} {}", e.head_seq(), e.schema_version()));
     finish();
 }
@@ -542,7 +556,7 @@ fn deep_nesting_is_refused_with_the_same_text() {
                 }
             }
             let filter = |kind: &str| (0..n.min(1000)).fold("{\"type\":\"all\"}".to_string(), |f, _| if kind == "not" { format!("{{\"type\":\"not\",\"clause\":{f}}}") } else { format!("{{\"type\":\"and\",\"clauses\":[{f}]}}") });
-            let op = (0..n.min(1000)).fold(put("n", "n", 1, "eng").to_string(), |op, _| format!("{{\"op\":\"batch\",\"model\":\"Issue\",\"id\":\"n\",\"ops\":[{op}]}}"));
+            let op = (0..n.min(1000)).fold(put("n", "n", 1, "eng").to_string(), |op, _| format!("{{\"op\":\"batch\",\"model\":\"Issue\",\"id\":\"{}\",\"ops\":[{op}]}}", rid("n")));
             let nodes = "[{\"kind\":\"element\",\"tag\":\"p\",\"children\":".repeat(n) + "[]" + &"}]".repeat(n);
             for kind in ["not", "and"] {
                 let spec = format!("{{\"model\":\"Issue\",\"filter\":{}}}", filter(kind));

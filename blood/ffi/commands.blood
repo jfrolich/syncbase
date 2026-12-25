@@ -35,8 +35,8 @@ layer App.Foreign: App needs { C, State, Host, std.Unsafe } {
 }
 
 /// Runs the engine's commands by their places in `commands`. The core's errors carry no text,
-/// so why one failed is left in `note`.
-layer AppCommands(commands: view Vec<(str, AppCommand)>, note: u64): syncbase.core.CommandHost needs { App } {
+/// so why one failed is left in `note`; with `keep` also what they answer.
+layer AppCommands(commands: view Vec<(str, AppCommand)>, note: u64, keep: bool): syncbase.core.CommandHost needs { App } {
     fn lookup(source: u64, key: syncbase.core.RowKey) -> Result<Option<syncbase.core.RowState>, syncbase.core.Error> { .Err(.Corrupt) }
     fn execute(handler: u32, key: syncbase.core.RowKey, current: Option<syncbase.core.RowState>, payload: syncbase.core.Value) -> Result<Vec<syncbase.core.MutationOp>, syncbase.core.Error> {
         // Where Rust panics it leaves the engine at once: call the app no more.
@@ -48,6 +48,7 @@ layer AppCommands(commands: view Vec<(str, AppCommand)>, note: u64): syncbase.co
                 for op in ops {
                     if stray_command(op, commands) is .Some(name) { std.hot.with_box_mut<Note, ()>(note, { mut n => n.stray = .Some(.Engine("unknown command: $name")) }) }
                 }
+                if keep { std.hot.with_box_mut<Note, ()>(note, { mut n => n.answers.append_cloned(ops) }) }
                 .Ok(move ops)
             }
             .Err(e) => {

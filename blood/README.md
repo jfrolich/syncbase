@@ -80,6 +80,9 @@ differs is a bug.
 - Some damaged segments that Rust still reads are refused: those that contradict themselves.
 - The rows that no loaded list holds (`uncovered_rows`, `held_slices`, `trim_replica`) are found
   without decoding all of each row. With a damaged segment Rust can fail there and Blood not.
+- Rust finds the footer of a segment by the manifest and checks it against the checksum there. Blood
+  mostly uses the copy of both at the end of the segment, so it can open a store whose manifest
+  has another checksum by damage. The footer itself is checked in both.
 - Integers at the end of the 64-bit range are checked more strictly.
 
 **Storage**
@@ -118,6 +121,8 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - A command handler that throws, or an internal failure, gives an error. A release build of the
   Rust library ends the app. Our Swift package turns what an app's command throws into an error
   itself, so only an app that uses the generated bindings directly sees this.
+- A page of one partition whose `evictedKeys` holds something other than objects is an error of
+  `engineBatchFromServer`. Rust panics there, which ends the app. No server sends that.
 - After an internal failure, a document cannot be used again. Rust would go on with it.
 - `headSeq` and `schemaVersion` do not wait for a call on another thread: they answer what the last
   call that ended left. Rust waits for the call under way.

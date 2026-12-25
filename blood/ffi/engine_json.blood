@@ -161,23 +161,21 @@ fn keys_in(data: [u8]) -> Vec<syncbase.core.RowKey> fails { Failure } {
     } catch { _ => fail json_failure(data) }
 }
 
-fn op_in(data: [u8]) -> syncbase.core.MutationOp fails { Failure } {
+fn write_in(data: [u8]) -> syncbase.core.LocalWrite fails { Failure } {
     let j = parse(data)?
-    syncbase.core.MutationOp.parse(j) catch { _ => fail misshapen() }
+    syncbase.core.LocalWrite.parse(j) catch { _ => fail misshapen() }
 }
 
 fn batch_in(data: [u8]) -> syncbase.core.ServerBatch fails { Failure } {
     let j = parse(data)?
-    let (.Some(events), .Some(head_seq)) = (list_of(member(j, "events")), count_of(member(j, "headSeq"))) else { fail misshapen() }
-    let out = syncbase.core.ServerBatch { head_seq }
-    for e in events { out.events.push(syncbase.core.CommittedEvent.parse(e) catch { _ => fail misshapen() }) }
-    if member(j, "rejected") is .Some(list) {
-        let .Some(items) = list_of(.Some(list)) else { fail misshapen() }
-        for x in items {
-            let (.Some(id), .Some(reason)) = (text_of(member(x, "clientEventId")), text_of(member(x, "reason"))) else { fail misshapen() }
-            out.rejected.push(syncbase.core.RejectedEvent { client_event_id: id.to_owned(), reason: reason.to_owned() })
-        }
-    }
+    syncbase.core.ServerBatch.parse(j) catch { _ => fail misshapen() }
+}
+
+/// A position for each partition.
+fn partitions_in(data: [u8]) -> std.BTreeMap<str, u64> fails { Failure } {
+    let .Object(entries) = parse(data)? else { fail misshapen() }
+    let out = std.BTreeMap.new<str, u64>()
+    for e in entries { out.insert(e.0.clone(), e.1.unsigned() catch { _ => fail misshapen() }) }
     out
 }
 
@@ -198,17 +196,22 @@ fn filter_in(data: [u8]) -> Option<syncbase.core.SyncFilter> fails { Failure } {
     .Some(out)
 }
 
+/// `sorted` if the keys are to be ascending, as in what Rust makes of a `Value`.
+priv fn put_key(mut w: std.json.Writer, key: syncbase.core.RowKey, sorted: bool) {
+    w.begin_object()
+    if sorted { w.field_str("id", key.id) }
+    w.field_str("model", key.model)
+    if !sorted { w.field_str("id", key.id) }
+    w.end_object()
+}
+
 priv fn put_affected(mut w: std.json.Writer, rows: Vec<syncbase.core.AffectedRow>, sorted: bool) {
     w.begin_array()
     for r in rows {
         w.begin_object()
         if sorted { w.field_bool("deleted", r.deleted) }
         w.key("key")
-        w.begin_object()
-        if sorted { w.field_str("id", r.key.id) }
-        w.field_str("model", r.key.model)
-        if !sorted { w.field_str("id", r.key.id) }
-        w.end_object()
+        put_key(mut w, r.key, sorted)
         if !sorted { w.field_bool("deleted", r.deleted) }
         w.end_object()
     }
@@ -222,11 +225,22 @@ fn affected_json(rows: Vec<syncbase.core.AffectedRow>) -> Answer {
     .Json(w.finish_bytes())
 }
 
+/// The partition and the rows of a pending write, which have the last names in either order.
+priv fn put_place(mut w: std.json.Writer, p: syncbase.core.PendingMutation, sorted: bool) {
+    if p.partition is .Some(name) { w.field_str("partition", name) }
+    if p.rows.is_empty() { return }
+    w.key("rows")
+    w.begin_array()
+    for key in p.rows { put_key(mut w, key, sorted) }
+    w.end_array()
+}
+
 fn put_pending(mut w: std.json.Writer, p: syncbase.core.PendingMutation) {
     w.begin_object()
     w.field_u64("localSeq", p.local_seq)
     w.field_str("clientEventId", p.client_event_id)
     assert (try w.field_raw("op", p.op.to_json())).is_ok()
+    put_place(mut w, p, false)
     w.end_object()
 }
 
@@ -244,7 +258,87 @@ priv fn put_pending_sorted(mut w: std.json.Writer, p: syncbase.core.PendingMutat
     w.field_u64("localSeq", p.local_seq)
     w.key("op")
     put(mut w, parse(p.op.to_json())?)
+    put_place(mut w, p, true)
     w.end_object()
+}
+
+/// `{"affected", "lacks"}`.
+fn confirmed_json(affected: Vec<syncbase.core.AffectedRow>, lacks: bool) -> Answer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("affected")
+    put_affected(mut w, affected, true)
+    w.field_bool("lacks", lacks)
+    w.end_object()
+    .Json(w.finish_bytes())
+}
+
+/// `IdClash[]`.
+fn clashes_json(list: Vec<syncbase.core.IdClash>) -> Answer {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for c in list {
+        w.begin_object()
+        w.key("key")
+        put_key(mut w, c.key, false)
+        w.field_str("shown", c.shown)
+        w.field_str("hidden", c.hidden)
+        w.end_object()
+    }
+    w.end_array()
+    .Json(w.finish_bytes())
+}
+
+fn partitions_json(seqs: std.BTreeMap<str, u64>) -> Answer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    seqs.for_each { name, seq => w.field_u64(name, seq) }
+    w.end_object()
+    .Json(w.finish_bytes())
+}
+
+/// A server refuses the writes of a message after this many.
+priv const MAX_MESSAGE_WRITES: u64 = 500
+
+/// The rows that `op` names.
+priv fn follow_rows(op: syncbase.core.MutationOp, mut rows: std.BTreeSet<syncbase.core.RowKey>) {
+    if op.action is .Batch(ops) { for x in ops { follow_rows(x, mut rows) } } else { let _ = rows.insert(op.key.clone()) }
+}
+
+/// `{"mutations", "rows", "through"}`: the next writes to send after the one numbered `after`, with
+/// the rows of partial models that they change.
+fn next_writes(pending: [syncbase.core.PendingMutation], schema: syncbase.core.SchemaDescriptor, after: u64) -> Answer fails { Failure } {
+    let (start, end) = (0u64, pending.len())
+    while start < end {
+        let middle = (start + end) / 2
+        if pending[middle].local_seq <= after { start = middle + 1 } else { end = middle }
+    }
+    let part = pending[start..std.num.min(pending.len(), start + MAX_MESSAGE_WRITES)]
+    let (w, rows) = (std.json.Writer.new(), std.BTreeSet.new<syncbase.core.RowKey>())
+    w.begin_object()
+    w.key("mutations")
+    w.begin_array()
+    for p in part {
+        w.begin_object()
+        w.field_str("clientEventId", p.client_event_id)
+        w.field_u64("localSeq", p.local_seq)
+        w.key("op")
+        let partition: syncbase.core.Json = if p.partition is .Some(name) { .String(name.clone()) } else { .Missing }
+        put_client_op(mut w, parse(p.op.to_json())?, if p.partition.is_some() { .Some(partition) } else { .None })?
+        w.end_object()
+        follow_rows(p.op, mut rows)
+        for key in p.rows { let _ = rows.insert(key.clone()) }
+    }
+    w.end_array()
+    w.key("rows")
+    w.begin_array()
+    for key in rows.to_vec_cloned() {
+        if schema.get_model(key.model) is .Some(m) && m.load_strategy == .Partial { put_key(mut w, key, true) }
+    }
+    w.end_array()
+    w.field_u64("through", if part.is_empty() { after } else { part[part.len() - 1].local_seq })
+    w.end_object()
+    .Json(w.finish_bytes())
 }
 
 /// `{"affected", "pending"}`, all keys ascending. `one` if it is of one write.

@@ -27,6 +27,19 @@ pub fn SyncbaseEngine.tail_view(e: view SyncbaseEngine, which: LiveView) -> Read
 pub fn SyncbaseEngine.get_confirmed(e: view SyncbaseEngine, key: RowKey, mut caches: ReadCaches) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
     get_confirmed_row(mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut caches,key)?
 }
+/// Whether there is no row of `key`, deleted or not, as far as that shows without a file: false
+/// says nothing.
+pub fn SyncbaseEngine.lacks(e: SyncbaseEngine, key: KeyRef, caches: ReadCaches) -> bool {
+    if !e.overlay.materialized.is_empty() || e.frozen is .Some(_) || e.memtable.holds(key) { return false }
+    for s in e.manifest.segments {
+        if s.min_key is .Some(k) && key.compare(KeyRef.of(k)) == .Less { continue }
+        if s.max_key is .Some(k) && key.compare(KeyRef.of(k)) == .Greater { continue }
+        let .Some(f) = caches.footers.segments.get_view(s.id) else { return false }
+        let .Some(b) = f.bloom else { return false }
+        if b.may_contain_ref(key) { return false }
+    }
+    true
+}
 /// Whether nothing but overlays and the active layer can hold `key`, and that layer's row of it.
 pub fn SyncbaseEngine.only_active(e: SyncbaseEngine, key: RowKey) -> bool { e.frozen is .None && !e.manifest.segments.any({ s => s.may_hold(key) }) }
 pub fn SyncbaseEngine.get_active(e: SyncbaseEngine, key: RowKey) -> Option<view Packed> { e.memtable.get(key) }
