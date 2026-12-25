@@ -1,16 +1,9 @@
 namespace syncbase.core
 
 priv fn number_string(n: f64) -> str {
-    if n != n.trunc() || n.abs() >= 1e21 { return float_text(n, false) }
-    if n.abs() < 9223372036854775808.0 { return "${n.to_i64()}" }
-    // Rust casts the integer to i128. In this range every f64 is divisible
-    // by 1024, so recover its exact decimal digits in two u64 limbs.
-    let q = (n.abs()/1024.0).to_u64()
-    let low = (q % 1000000000) * 1024
-    let high = (q / 1000000000) * 1024 + low / 1000000000
-    let s: str = if n < 0.0 { "-$high" } else { "$high" }
-    s.push_u64_pad_start(low % 1000000000, 9, std.text.Char(48))
-    s
+    if n.is_nan() { return "NaN" }
+    if !n.is_finite() { return if n > 0.0 { "Infinity" } else { "-Infinity" } }
+    number_text(n)
 }
 priv fn js_number(j: Json) -> f64 {
     match j {

@@ -172,7 +172,7 @@ for (seed = 1; seed <= seeds; seed++) {
     {...base,op:"crdtUpdate",field:"body",update:[...bits]}, {...base,op:"crdtCheckpoint",field:"body",checkpoint:[...bits],covered_seq:2},
     {...base,op:"batch",ops:[{...base,op:"delete"},{...base,op:"put",fields:{a:tagged}}]}]);
   const batch = utf8(JSON.stringify({batchId:`b${seed}`,batchNum:1,epoch:1,firstSeq:1,lastSeq:1,
-    events:[{seq:1,clientEventId:id,op:walOp,...(seed%2 ? {partitionId:"p",coalescedClientEventIds:[id],syncGroups:["g"]} : {})}]}));
+    events:[{seq:1,clientEventId:id,op:walOp,...(seed%2 ? {partitionId:"p",syncGroups:["g"]} : {})}]}));
   check(18,batch);
   check(18,batch.subarray(0,r.int(batch.length)));
   check(18,utf8(misshapen(JSON.parse(new TextDecoder().decode(batch)),r)));

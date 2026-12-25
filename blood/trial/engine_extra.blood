@@ -77,6 +77,15 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
         }
         68 => syncbase.core.write_blob(mut w,due_name(h.engine))
         69 => write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_rows_frame(r.blob()?,.None)? },mut w)
+        74 => write_affected(provide { syncbase.core.CrdtHost.None } { h.engine.hydrate_partial_rows(syncbase.core.decode_rows(r.blob()?)?)? },mut w)
+        75 => {
+            let models: Vec<str> = []
+            for _ in 0..r.byte()? { models.push(r.text()?) }
+            let slices: Vec<(str,str,str)> = []
+            for _ in 0..r.byte()? { slices.push((r.text()?,r.text()?,r.text()?)) }
+            let keys = h.engine.uncovered_rows(models,slices,mut h.caches) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e }
+            for k in keys { k.encode(mut w) }
+        }
         72 => for k in h.engine.objects_pending_release() { syncbase.core.write_blob(mut w,k) }
         73 => {
             let watermark = r.long()?

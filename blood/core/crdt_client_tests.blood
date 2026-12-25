@@ -18,7 +18,8 @@ priv fn yjs_schema() -> SchemaDescriptor {
     schema
 }
 
-priv fn write(action: Action) -> MutationOp { MutationOp { key: RowKey { model: "m", id: "1" }, action: action.clone() } }
+priv const ROW: str = "00000000-0000-4000-8000-000000000001"
+priv fn write(action: Action) -> MutationOp { MutationOp { key: RowKey { model: "m", id: ROW }, action: action.clone() } }
 
 layer NoCommands: CommandHost {
     fn lookup(source: u64, key: RowKey) -> Result<Option<RowState>, Error> { .Err(.Corrupt) }
@@ -90,7 +91,7 @@ test "a store in which the Rust version put a large client id opens, compacts an
             let _ = e.flush_l0()?
             let _ = e.compact_all(1)?
             let reads = ReadCaches.new(0)
-            let .Some(row) = e.get_raw_confirmed("m", "1", mut reads)? else { assert false; return }
+            let .Some(row) = e.get_raw_confirmed("m", ROW, mut reads)? else { assert false; return }
             assert row.fields[0].crdt.updates.len() == 3 && row.fields[0].crdt.updates[1].bytes == yjs_update(true)
         }
     }

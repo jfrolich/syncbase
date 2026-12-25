@@ -85,9 +85,7 @@ priv fn check_ids(payload: [u8]) -> (u64,u64,u64) fails { syncbase.core.Error } 
 
 /// Keep the ids of an event of the log for when it leaves it.
 fn SavedIds.keep(mut s: SavedIds, e: syncbase.core.CommittedEvent) {
-    let own = e.client_event_id.clone()
-    if own is .Some(id) { s.logged.push((e.seq,id.clone())) }
-    if e.coalesced_client_event_ids is .Some(ids) { for id in ids { if own is .Some(o) && o == id { continue }; s.logged.push((e.seq,id.clone())) } }
+    if e.client_event_id is .Some(id) { s.logged.push((e.seq,id.clone())) }
 }
 
 /// Save the ids of events up to `seq`, which are about to leave the log. After an error the next

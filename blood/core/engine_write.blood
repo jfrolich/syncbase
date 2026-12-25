@@ -40,6 +40,14 @@ priv fn confirmed_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCa
     .Ok(.Some(move state))
 }
 
+/// The row a pending write starts from. As for confirmed ops, what a write other than a put makes
+/// of a row that a replica lacks is incomplete, so hidden.
+priv fn pending_base(mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, key: RowKey, mut broken: Option<ObjectError>) -> Result<Option<RowState>,Error> needs { ObjectStore, BlockHost } {
+    let found = confirmed_base(mem,m,t,mut c,key,mut broken)
+    if m.replica && found is .Ok(.None) { return .Ok(.Some(RowState.absent())) }
+    found
+}
+
 /// Whether each touched row is gone from the optimistic view, or from the overlay `name`.
 priv fn affected_rows(mut e: SyncbaseEngine, name: Option<str>, move touched: Vec<RowKey>) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
@@ -75,11 +83,11 @@ priv fn rebase_one(mut e: SyncbaseEngine, mut ov: OptimisticOverlay, done: std.B
 // place: a closure that names one field of an engine borrows all of it.
 priv fn rebase_over(mut ov: OptimisticOverlay, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
     done: std.BTreeSet<str>, mut broken: Option<ObjectError>) -> Vec<RowKey> needs { ObjectStore, BlockHost, CommandHost } fails { Error } {
-    ov.rebase(done,m.head_seq,schema,commands,{ key => confirmed_base(mem,m,t,mut c,key,mut broken) })?
+    ov.rebase(done,m.head_seq,schema,commands,{ key => pending_base(mem,m,t,mut c,key,mut broken) })?
 }
 priv fn push_over(mut ov: OptimisticOverlay, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
     move id: str, move op: MutationOp, mut broken: Option<ObjectError>) -> (PendingMutation,Vec<RowKey>) needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
-    ov.push_local(move id,move op,m.head_seq,schema,commands,{ key => confirmed_base(mem,m,t,mut c,key,mut broken) })?
+    ov.push_local(move id,move op,m.head_seq,schema,commands,{ key => pending_base(mem,m,t,mut c,key,mut broken) })?
 }
 priv fn stage_batch_over(batch: ServerBatch, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
     unlogged: bool, mut broken: Option<ObjectError>) -> StagedBatch needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
@@ -190,14 +198,14 @@ pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Optio
     ev
 }
 
-priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, frame: Option<[u8]>, head: Option<u64>) -> Vec<AffectedRow>
+priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>, frame: Option<[u8]>, head: Option<u64>, advance: bool = true) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_replay()?
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
     let broken: Option<ObjectError> = .None
     let result = try hydration_over(rows,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,mut broken)
     let .Ok(bases) = move result else { store_failure(broken)?; fail Error.Corrupt }
-    let touched = log_hydration(mut e,rows,frame,head)?
+    let touched = log_hydration(mut e,rows,frame,head,advance)?
     merge_hydrated(mut e,move rows,move bases)?
     run_due_jobs(mut e)?
     after_rebase(mut e,move touched)?
@@ -209,4 +217,10 @@ pub fn SyncbaseEngine.hydrate_rows(mut e: SyncbaseEngine, move rows: Vec<(RowKey
 pub fn SyncbaseEngine.hydrate_rows_frame(mut e: SyncbaseEngine, frame: [u8], head: Option<u64>) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     hydrate_decoded(mut e,decode_rows(frame)?,.Some(frame),head)?
+}
+/// Hydrate rows of a slice, which can be newer than the last event the replica has. The head stays:
+/// it would say that the replica has other events up to there too.
+pub fn SyncbaseEngine.hydrate_partial_rows(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>) -> Vec<AffectedRow>
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
+    hydrate_decoded(mut e,move rows,.None,.None,false)?
 }

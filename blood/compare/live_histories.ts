@@ -1,6 +1,6 @@
 /** Random histories of live queries that `engine.ts` runs beside its own: any query, window and
  * overlay in any order, over failing writes, jobs, incomplete rows and numbers at the edges. */
-import { type Engine, frame, keyed, rng, type Rng, row, same, utf8, W } from "./shared";
+import { type Engine, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 import { misshapen } from "./programs";
 
 export { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch };
@@ -60,7 +60,7 @@ function spec(r: Rng, ids: string[], mode: string, cursor: unknown): Record<stri
 const readAlike = (q: string) => q.replace('"sort":[["a"]]', '"sort":[]');
 
 type Live = NonNullable<ReturnType<Engine["instance"]>>;
-const put = (id: string, fields: object) => ({ op: "put", model: "m", id, fields });
+const put = (id: string, fields: object) => ({ op: "put", model: "m", id: rid(id), fields });
 function connected(e: Engine): Live { e.objects.clear(); const x = e.instance(SCHEMA)!; x.step(30, new W().u32(1).done()); return x; }
 const subscribe = (x: Live, q: string) => x.step(32, new W().u32(1).str(q).done());
 const write = (x: Live, seq: number, op: object) => x.step(36, new W().u32(1).u64(seq).str(`w${seq}`).str("").str(json(op).replace('"NEG"', "-0.0")).done());
@@ -84,7 +84,7 @@ function repeatedKey(engines: [Engine, Engine], count: Count) {
 /** The answer to a batch names the command in it that nobody registered. */
 function unknownInBatch(engines: [Engine, Engine], count: Count) {
   for (const e of engines) {
-    const x = connected(e), base = { model: "m", id: "a" };
+    const x = connected(e), base = { model: "m", id: rid("a") };
     write(x, 1, { ...base, op: "batch", ops: [put("a", {}), { ...base, op: "batch", ops: [{ ...base, op: "command", name: "gone", payload: { t: "Null" } }] }] });
     const error = update(x)?.rejects?.[0]?.error;
     if (error !== "unknown command: gone") throw Error(`${e.name}: a batch with an unknown command answers ${error}`);
@@ -101,7 +101,7 @@ function repeatedResult(engines: [Engine, Engine], count: Count) {
     subscribe(x, json({ subId: 1, mode: "ids", spec: { model: "m", sort: [{ field: "n" }], limit: 1 } }));
     subscribe(x, json({ subId: 2, mode: "aggregate", spec: { model: "m", aggregate: { groups: [], measures: [{ name: "min", kind: "min", field: "n" }] } } }));
     if (update(x)?.results?.length !== 2) throw Error(`${e.name}: no first results`);
-    write(x, 3, { op: "patch", model: "m", id: "a", fields: { n: { t: "F64", v: "NEG" } } } as object);
+    write(x, 3, { op: "patch", model: "m", id: rid("a"), fields: { n: { t: "F64", v: "NEG" } } } as object);
     if (update(x)?.results?.length) throw Error(`${e.name}: a result was sent again for -0`);
     x.drop();
     repeatedNaN(e);
@@ -139,7 +139,7 @@ function manyRemote(engines: [Engine, Engine], count: Count) {
 }
 
 function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
-  const r = rng(seed ^ 0x2545f491), ids = ["a", "b", "c", "d", "e", "😀"], log: string[] = [];
+  const r = rng(seed ^ 0x2545f491), ids = ["a", "b", "c", "d", "e", "😀"].map(rid), log: string[] = [];
   for (const e of engines) e.objects.clear();
   const pair = engines.map((e) => e.instance(SCHEMA)!), tabs = [1, 2, 3], overlays = ["d", "e"], pending: string[] = [];
   const subs = new Map<string, Record<string, unknown>>(), cursors: Record<string, unknown>[] = [];
@@ -180,11 +180,11 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       ...(r.int(4) === 0 ? { scores: [null, 0.1, 1] } : {}), ...(cursors.length && r.int(2) ? { nextCursor: r.pick(cursors) } : {}),
       ...(r.int(4) === 0 ? { aggregate: { groups: [{ columns: { sum: number(r) } }], totalGroups: 1, hasNext: false } } : {}) };
   }
-  const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, row(r))));
+  const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, row(r, []))));
   function server() {
     const many = r.int(150) === 0 ? 4097 : 0; // more keys than are probed
-    const events = many ? [{ seq: ++head, clientEventId: null, op: { op: "batch", model: "m", id: "a", ops: Array.from({ length: many }, (_, i) => ({ op: "put", model: "m", id: `k${i}`, fields: {} })) } }]
-      : Array.from({ length: 1 + r.int(3) }, () => ({ seq: ++head, clientEventId: r.pick([...pending.slice(-3), null]), op: op(), partitionId: r.pick([undefined, "a"]), syncGroups: r.pick([undefined, undefined, ["g"]]) }));
+    const events = many ? [{ seq: ++head, clientEventId: null, op: { op: "batch", model: "m", id: ids[0], ops: Array.from({ length: many }, (_, i) => ({ op: "put", model: "m", id: `k${i}`, fields: {} })) } }]
+      : Array.from({ length: 1 + r.int(3) }, () => ({ seq: ++head, clientEventId: r.pick([...pending.slice(-3), null]), op: op(), partitionId: undefined, syncGroups: r.pick([undefined, undefined, ["g"]]) }));
     if (many) count("live:many");
     run("server", 37, new W().u32(1).str(json({ events, headSeq: head + r.pick([0, 0, 1]), rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no: denied" })) })));
     head = Number(new DataView((pair[0]!.step(0) as Uint8Array).buffer).getBigUint64(0, true));

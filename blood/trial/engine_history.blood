@@ -8,7 +8,7 @@ priv struct EngineHandle {
 priv fn engine_schema() -> syncbase.core.SchemaDescriptor {
     let schema = syncbase.core.SchemaDescriptor.new()
     schema.add_model(syncbase.core.ModelSchema { name: "m", fields: [syncbase.core.FieldSchema {
-        name: "title", field_type: .String, indexed: true, full_text: true }] })
+        name: "title", field_type: .String, indexed: true, full_text: true }, syncbase.core.FieldSchema { name: "body", field_type: .Crdt }] })
     schema
 }
 

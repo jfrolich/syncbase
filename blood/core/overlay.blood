@@ -32,6 +32,7 @@ priv fn commit_pending(mut mem: MemLayer, move staged: std.BTreeMap<RowKey,RowSt
 pub fn OptimisticOverlay.push_local(mut ov: OptimisticOverlay, move client_event_id: str, move op: MutationOp,
     head: u64, schema: SchemaDescriptor, commands: CommandRegistry,
     base: |RowKey| -> Result<Option<RowState>, Error>) -> (PendingMutation,Vec<RowKey>) needs { CommandHost, CrdtHost } fails { Error } {
+    if write_error(schema,op).is_some() { fail .Corrupt }
     let p = PendingMutation { local_seq: ov.next_local_seq, client_event_id, op }
     let keys: Vec<RowKey> = []
     if p.op.action is .Put(_) | .Patch(_) | .Delete {

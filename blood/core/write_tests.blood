@@ -12,6 +12,7 @@ priv fn issues() -> SchemaDescriptor {
 priv fn put(id: str, a: str, b: str, c: str) -> MutationOp {
     MutationOp { key: RowKey { model: "m", id: id.clone() }, action: .Put([("a", .String(a.clone())), ("b", .String(b.clone())), ("c", .String(c.clone()))]), groups: .Some([]) }
 }
+priv fn row_id(n: u64) -> str { "00000000-0000-4000-8000-0000000000${10 + n}" }
 priv fn eq(f: str, v: str) -> FilterExpr { .Eq { field: f.clone(), value: .String(v.clone()) } }
 priv fn row_of(op: MutationOp) -> RowState fails { Error } {
     let row = RowState {}
@@ -84,18 +85,18 @@ test "a count in memory is that of an execution" {
         let c = ReadCaches.new()
         let rows: Vec<(RowKey, RowState)> = []
         for i in 0u64..20 {
-            let op = put("$i", "a${i % 3}", "b${i % 4}", "c${i % 5}")
+            let op = put(row_id(i), "a${i % 3}", "b${i % 4}", "c${i % 5}")
             rows.push((op.key.clone(), row_of(op)?))
         }
         let _ = e.hydrate_rows(rows, .Some(5))?
         let filters: Vec<Option<FilterExpr>> = [
             .None, .Some(eq("a", "a1")), .Some(eq("a", "none")), .Some(.Range { field: "b", gt: .Some(.String("b0")), gte: .None, lt: .None, lte: .Some(.String("b2")) })
-            .Some(.Exists { field: "a" }), .Some(eq("c", "c1")), .Some(.Not { clause: eq("a", "a1") }), .Some(eq("_id", "3"))
+            .Some(.Exists { field: "a" }), .Some(eq("c", "c1")), .Some(.Not { clause: eq("a", "a1") }), .Some(eq("_id", row_id(3)))
         ]
         for round in 0u64..3 {
             // Then with a layer above that hides a row, and with a deleted one.
             if round > 0 {
-                let op = if round == 1 { put("4", "a2", "b9", "c1") } else { MutationOp { key: RowKey { model: "m", id: "7" }, action: .Delete } }
+                let op = if round == 1 { put(row_id(4), "a2", "b9", "c1") } else { MutationOp { key: RowKey { model: "m", id: row_id(7) }, action: .Delete } }
                 let _ = e.apply_local("w$round", op)?
             }
             for f in filters {

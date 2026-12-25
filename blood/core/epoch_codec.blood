@@ -135,7 +135,6 @@ pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
     if e.client_event_id is .Some(id) { s.push(std.json.encode(id)) } else { s.push("null") }
     s.push(",\"op\":"); s.push(e.op.to_json())
     if e.sync_groups is .Some(g) { s.push(",\"syncGroups\":${std.json.encode(g)}") }
-    if e.coalesced_client_event_ids is .Some(ids) { s.push(",\"coalescedClientEventIds\":${std.json.encode(ids)}") }
     if e.partition_id is .Some(p) { s.push(",\"partitionId\":${std.json.encode(p)}") }
     s.push("}")
     s
@@ -143,7 +142,7 @@ pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
 pub fn CommittedEvent.parse(j: Json) -> CommittedEvent fails { Error } {
     CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j, "clientEventId")?,
         op: MutationOp.parse(j.need("op")?)?, sync_groups: optional_strings(j, "syncGroups")?,
-        coalesced_client_event_ids: optional_strings(j, "coalescedClientEventIds")?, partition_id: optional_string(j, "partitionId")? }
+        partition_id: optional_string(j, "partitionId")? }
 }
 pub struct EpochWalBatch {
     batch_id: str, epoch: u64, batch_num: u64, first_seq: u64, last_seq: u64, events: Vec<CommittedEvent>

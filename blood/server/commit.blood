@@ -118,7 +118,6 @@ priv fn plan(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, k
             batch.head_seq += 1
             for id in ids { seen.insert(id.clone()) }
             let ev = syncbase.core.CommittedEvent.new(batch.head_seq,.Some(ids[0].clone()),move op)
-            if ids.len() > 1 { ev.coalesced_client_event_ids = .Some(ids) }
             batch.events.push(ev)
         }
     }
@@ -206,7 +205,7 @@ fn Space.apply(s: Space, mut requests: Vec<Commit>, opts: Options) -> Option<(Ap
         return .None
     }
     for (i,ev) in done.refused {
-        reject(mut answers[plans[i].request],ev.coalesced_client_event_ids.clone() ?? ev.confirmed_client_ids(),"invalid mutation: corrupt data")
+        reject(mut answers[plans[i].request],if ev.client_event_id is .Some(id) { [id.clone()] } else { [] },"invalid mutation: corrupt data")
     }
     s.known.with { mut known => for ev in batch.events { known.add(ev) } }
     let records: Vec<History> = []
