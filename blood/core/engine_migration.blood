@@ -41,8 +41,7 @@ priv fn reindex_keeping_ids(schema: SchemaDescriptor, t: Transformer, footers: F
     needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let index = RebuiltIndex { next: manifest.index.next_doc_id.clone() }
     let cache = BlockCache.new(0)
-    let segments: Vec<StoredSegment> = []
-    for meta in manifest.segments { segments.push(StoredSegment.open_kept(meta.id,t,footers,mut cache)?) }
+    let segments = [StoredSegment.open_kept(meta.id,t,footers,mut cache)? for meta in manifest.segments]
     let stream = SegmentMerge.new(move segments)
     while stream.next(mut cache)? is .Some(item) {
         if item.doc.is_some() { let _ = index.add(schema,item.key,item.row,item.doc)? }

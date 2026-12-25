@@ -137,9 +137,7 @@ priv fn publish_page(mut e: SyncbaseEngine, batch: ServerBatch, mut staged: Stag
     let keys = page_evictions(mut e,batch,mut staged)?
     let rows: Vec<(RowKey,RowState)> = []
     while staged.changes.rows.pop_first() is .Some(pair) { rows.push(move pair) }
-    let touched: Vec<RowKey> = []
-    for row in move publish_rows(mut e,move keys,move rows,.Some((staged.head,move cursors)),.None)? { touched.push(move row.key) }
-    touched
+    [move row.key for row in move publish_rows(mut e,move keys,move rows,.Some((staged.head,move cursors)),.None)?]
 }
 
 priv fn stage_page(mut e: SyncbaseEngine, batch: ServerBatch, atomic: bool) -> StagedBatch

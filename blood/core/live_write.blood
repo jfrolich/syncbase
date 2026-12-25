@@ -142,8 +142,7 @@ pub fn LiveTable.apply_server_page(mut l: LiveTable, mut e: SyncbaseEngine, batc
         }
         finish_before(mut l,mut e,owned,mut c)?
     }
-    let predicted: Vec<RowKey> = []
-    for x in batch.evicted_keys { predicted.push(x.key.clone()) }
+    let predicted = [x.key.clone() for x in batch.evicted_keys]
     let unknown = false
     for ev in batch.events { if !add_predicted(e,ev.op,.Confirmed,mut predicted,mut c) { unknown = true } }
     let keys: Keys = if unknown { .All } else { with_pending(e,move predicted,mut c) }
@@ -175,12 +174,10 @@ pub fn LiveTable.hydrate_rows(mut l: LiveTable, mut e: SyncbaseEngine, move rows
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost, StepClock } fails { Error, ObjectError, StoreError } {
     if l.tabs.is_empty() { return write_hydrated(mut e,move rows,head,mut c)? }
     if e.job_kind().is_some() {
-        let owned: Vec<(RowKey,str)> = []
-        for row in rows { if row.1.partitioned { owned.push((row.0.clone(),row.1.partition.clone())) } }
+        let owned = [(row.0.clone(),row.1.partition.clone()) for row in rows if row.1.partitioned]
         finish_before(mut l,mut e,owned,mut c)?
     }
-    let set: Vec<RowKey> = []
-    for row in rows { set.push(row.0.clone()) }
+    let set = [row.0.clone() for row in rows]
     let keys = with_pending(e,move set,mut c)
     let p = l.probe(e,move keys,mut c)
     let out = write_hydrated(mut e,move rows,head,mut c)?

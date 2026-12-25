@@ -12,8 +12,7 @@ pub fn SyncbaseEngine.replace_replica(mut e: SyncbaseEngine, move rows: Vec<(Row
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
     let clashes = Clashes {}
     let single = clashes.one_per_id(move rows)?
-    let keys: Vec<RowKey> = []
-    for pair in move e.export_confirmed_rows(true)? { keys.push(move pair.0) }
+    let keys = [move pair.0 for pair in move e.export_confirmed_rows(true)?]
     let affected = publish_rows(mut e,move keys,move single,.Some((head,move partitions)),.Some(move coverage))?
     e.clashes.report(move clashes)
     affected

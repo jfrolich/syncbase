@@ -105,8 +105,7 @@ priv fn CompactOptions.drops(o: CompactOptions, row: Packed) -> bool {
 priv struct CompactInputs { segments: Vec<StoredSegment>, version: u32, migrates: bool }
 
 priv fn open_inputs(ids: Vec<str>, opts: CompactOptions, mut cache: BlockCache) -> CompactInputs needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    let segments: Vec<StoredSegment> = []
-    for id in ids { segments.push(StoredSegment.open(id, opts.transformer, mut cache)?) }
+    let segments = [StoredSegment.open(id, opts.transformer, mut cache)? for id in ids]
     let newest: u32 = 1
     for s in segments { newest = std.num.max(newest, s.footer.schema_version) }
     let version = std.num.max(opts.schema_version ?? newest, 1)

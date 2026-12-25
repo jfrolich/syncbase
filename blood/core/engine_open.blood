@@ -23,8 +23,7 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
     needs { ObjectStore, BlockHost, WalStore, CommandHost } fails { Error, ObjectError, StoreError } {
     e.abandon_job()
     e.followup = .None
-    let touched: Vec<RowKey> = []
-    for pair in move e.export_confirmed_rows(true)? { touched.push(move pair.0) }
+    let touched = [move pair.0 for pair in move e.export_confirmed_rows(true)?]
     let next = reset_manifest(e.manifest)?
     let obsolete = engine_objects(e.manifest,true)
     e.manifest = move next

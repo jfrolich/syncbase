@@ -10,8 +10,7 @@ priv fn engine_object_id(prefix: str, mut number: u64, generation: u64) -> str f
 }
 
 priv fn engine_objects(m: Manifest, replay: bool) -> Vec<str> {
-    let keys: Vec<str> = []
-    for s in m.segments { keys.push(s.id.clone()) }
+    let keys = [s.id.clone() for s in m.segments]
     if replay { for r in m.replay { keys.push(r.object.clone()) } }
     for run in m.index.runs { for f in run.files { keys.push(index_object_key(f.id)) } }
     keys

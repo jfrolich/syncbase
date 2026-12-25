@@ -239,8 +239,7 @@ priv fn mark_indexed(mut tabs: Vec<(u32,Tab)>, mut groups: Vec<SubGroup>, which:
         }
         // The next rows need not look at those that will run again.
         if fresh > before {
-            let left: Vec<SubAt> = []
-            for at in x.subs { if !is_marked(tabs[at.tab].1.subs[at.sub]) { left.push(at) } }
+            let left = [at for at in x.subs if !is_marked(tabs[at.tab].1.subs[at.sub])]
             x.subs = move left
         }
     }

@@ -17,16 +17,13 @@ priv fn start_merge(mut e: SyncbaseEngine, force: bool) -> Option<MergeJob> fail
     spec.step_limit = 16*1024
     spec.transformer = e.transformer
     let obsolete: Vec<str> = []
-    for i in run.first..run.end { for f in e.manifest.index.runs[i].files { obsolete.push(f.id.clone()) } }
+    for i in run.first..run.end { for f in e.manifest.index.runs[i].files { obsolete.push(index_object_key(f.id)) } }
     obsolete.sort(); obsolete.dedup()
-    for id in mut obsolete { id = index_object_key(id) }
     .Some(MergeJob { run, merge: IndexMergeJob.new(move spec)?, obsolete })
 }
 
 priv fn merge_round(mut merge: IndexMergeJob, chunks: Vec<Vec<u8>>) -> MergeStep needs { BlockHost } fails { Error, StoreError } {
-    let supplied: Vec<[u8]> = []
-    for b in chunks { supplied.push(b.view_of()) }
-    merge.step(supplied)?
+    merge.step([b.view_of() for b in chunks])?
 }
 
 priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudget) -> Option<JobDone>
