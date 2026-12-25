@@ -15,24 +15,30 @@ priv fn row_version(bytes: [u8]) -> u64 {
     h ^ (h >> 31)
 }
 
+/// A row for the tab, and whether the tab did not hold it.
+priv struct Delivered { hk: (LiveView,RowKey), row: Packed, fresh: bool }
 priv struct Delivery {
     header: UpdateHeader
-    rows: std.BTreeMap<(LiveView,RowKey),Packed> = std.BTreeMap.new<(LiveView,RowKey),Packed>()
-    fresh: std.BTreeSet<(LiveView,RowKey)> = std.BTreeSet.new<(LiveView,RowKey)>()
+    /// In any order until `finish_delivery`. Of two versions of a row the last one goes out.
+    rows: Vec<Delivered> = []
     reruns: u64 = 0, changed: u64 = 0, partial: bool = false
 }
 priv fn deliver_row(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey), move row: Packed) {
     let version = row_version(row.bytes)
-    if t.held.replace(hk.clone(),version) is .Some(v) {
-        if v == version { return }
+    let (p,found) = t.held.search(hk)
+    if found {
+        if t.held.value(p).version == version { return }
+        t.held.chunks[p.chunk].values[p.at].version = version
+        t.held.chunks[p.chunk].values[p.at].update = t.updates
     } else {
-        let n = t.held_counts.get_cloned(hk.0) ?? 0
-        t.held_counts.insert(hk.0.clone(),n+1)
+        t.held.insert_at(p,hk.clone(),Held { version, update: t.updates })
+        if t.held_counts.find_index({ x => x.0 == hk.0 }) is .Some(i) { t.held_counts[i].1 += 1 } else { t.held_counts.push((hk.0.clone(),1)) }
         t.held_order.push_back(hk.clone())
-        let _ = d.fresh.insert(hk.clone())
     }
-    d.rows.insert(move hk,move row)
+    d.rows.push(Delivered { hk: move hk, row: move row, fresh: !found })
 }
+/// Whether this update has a version of the row.
+priv fn is_delivered(t: Tab, hk: (LiveView,RowKey)) -> bool { t.held.get_view(hk) is .Some(h) && h.update == t.updates }
 priv fn remove_held(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey)) {
     forget_held(mut t,hk)
     d.header.removed.push(RemovedRow { view: hk.0.name(), model: move hk.1.model, id: move hk.1.id })
@@ -45,7 +51,7 @@ priv fn prune_rows(mut t: Tab, mut d: Delivery, max: u64) {
     let keep = std.VecDeque.new<(LiveView,RowKey)>()
     while t.held_order.pop_front() is .Some(hk) {
         if !t.held.contains(hk) { continue }
-        if t.held.len() > max && !d.rows.contains(hk) && !t.subs.any({ s =>
+        if t.held.len() > max && !is_delivered(t,hk) && !t.subs.any({ s =>
             holds_rows(s) && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id)
         }) { remove_held(mut t,mut d,move hk) }
         else { keep.push_back(move hk) }
@@ -65,36 +71,48 @@ priv fn remote_live(e: SyncbaseEngine, hk: (LiveView,RowKey), base: RowState, mu
     if move result is .Some(found) && move found is .Some(row) { return .Some(Packed.encode(row)) }
     .None
 }
+@inline(never)
+priv fn lose_row(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, move hk: (LiveView,RowKey), mut caches: ReadCaches) needs { ObjectStore, BlockHost } {
+    // The rows a kept result names stay in the tab, but for one a pending write deleted.
+    if !t.subs.any({ s => keeps_result(s) && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id) }) || deleted_locally(e,hk,mut caches) {
+        remove_held(mut t,mut d,move hk)
+    }
+}
 priv fn expired(clock: Option<u64>) -> bool needs { StepClock } {
     if clock is .Some(id) { return StepClock.expired(id) }
     false
 }
 priv fn touched_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches: ReadCaches, chunk: u64, clock: Option<u64>)
     needs { ObjectStore, BlockHost, CommandHost, StepClock } {
+    if t.touched.len() > 1 { t.touched.sort(); t.touched.dedup() }
     if clock.is_some() && d.reruns > 0 && t.touched.len() > chunk && !t.deferred { d.partial = true }
     t.deferred = d.partial && d.reruns > 0 && !t.touched.is_empty()
     let checked: u64 = 0
-    while !d.partial && t.touched.pop_first() is .Some(hk) {
+    t.touched.reverse()
+    while !d.partial && t.touched.try_pop() is .Some(hk) {
         if checked > 0 && checked % chunk == 0 && expired(clock) {
-            let _ = t.touched.insert(move hk)
+            t.touched.push(move hk)
             d.partial = true
             break
         }
         checked += 1
-        if !t.held.contains(hk) || d.rows.contains(hk) { continue }
-        let now = if t.remote_rows.get_view(hk) is .Some(base) { remote_live(e,hk,base,mut caches) }
+        let .Some(p) = t.held.find(hk) else { continue }
+        t.held.chunks[p.chunk].values[p.at].touched = false
+        if t.held.value(p).update == t.updates { continue }
+        let now = if !t.remote_rows.is_empty() && t.remote_rows.get_view(hk) is .Some(base) { remote_live(e,hk,base,mut caches) }
             else { current_live(e,hk.0,hk.1,mut caches) }
         if move now is .Some(row) { deliver_row(mut t,mut d,move hk,move row) }
-        // The rows a kept result names stay in the tab, but for one a pending write deleted.
-        else if !t.subs.any({ s => keeps_result(s) && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id) }) || deleted_locally(e,hk,mut caches) {
-            remove_held(mut t,mut d,move hk)
-        }
+        else { lose_row(mut t,mut d,e,move hk,mut caches) }
     }
     if !d.partial {
         d.header.applied_local_seq = t.applied
         d.header.rejects = std.mem.take(mut t.rejects)
         d.header.confirmed = std.mem.take(mut t.confirmed)
     }
+    if !t.reads.is_empty() { answer_reads(mut t,mut d,e,mut caches) }
+}
+@inline(never)
+priv fn answer_reads(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches: ReadCaches) needs { ObjectStore, BlockHost } {
     for read in move std.mem.take(mut t.reads) {
         let answer = ReadAnswer { req_id: read.0, found: [] }
         for key in move read.2 {
@@ -121,7 +139,7 @@ priv fn shown_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches: R
         let s = t.subs[i]
         if !keeps_result(s) || s.last.is_some() || s.req.mode != .Rows || s.req.shown.is_none() { continue }
         let rows = member_rows(s)
-        if !rows.any({ hk => d.rows.contains(hk) }) { continue }
+        if !rows.any({ hk => is_delivered(t,hk) }) { continue }
         for hk in move rows { if current_live(e,hk.0,hk.1,mut caches) is .Some(row) { deliver_row(mut t,mut d,move hk,move row) } }
     }
 }
@@ -144,14 +162,23 @@ priv fn finish_delivery(mut t: Tab, move d: Delivery) -> Option<Vec<u8>> fails {
     let moved = d.header.applied_local_seq != t.sent
     t.sent = d.header.applied_local_seq
     let rows: Vec<(RowKey,Packed)> = []
-    while d.rows.pop_first() is .Some(pair) {
-        let hk = move pair.0
-        if pair.1.crdts { held_crdts(mut t,mut d.header,hk,!d.fresh.contains(hk),mut pair.1)? }
+    if d.rows.len() > 1 { d.rows.sort_by({ a,b => std.Ord.cmp(a.hk,b.hk) }) }
+    d.rows.reverse()
+    let fresh = false
+    while d.rows.try_pop() is .Some(x) {
+        fresh = fresh || x.fresh
+        let n = d.rows.len()
+        if n > 0 && d.rows[n-1].hk == x.hk { continue }
+        let held = !fresh
+        fresh = false
+        let hk = move x.hk
+        let row = move x.row
+        if row.crdts { held_crdts(mut t,mut d.header,hk,held,mut row)? }
         else if !t.crdt_held.is_empty() { let _ = t.crdt_held.remove(hk) }
         let n = d.header.row_views.len()
         if n > 0 && d.header.row_views[n-1].view == hk.0.name() { d.header.row_views[n-1].count += 1 }
         else { d.header.row_views.push(RowViewRange { view: hk.0.name(), count: 1 }) }
-        rows.push((move hk.1,move pair.1))
+        rows.push((move hk.1,move row))
     }
     if t.crdt_held.len() > t.held.len() {
         for k in t.crdt_held.keys_cloned() { if !t.held.contains(k) { let _ = t.crdt_held.remove(k) } }

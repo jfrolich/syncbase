@@ -4,7 +4,8 @@ namespace syncbase.core
 // separate until every command, read and primitive has succeeded.
 pub struct StagedRows {
     rows: std.BTreeMap<RowKey,RowState> = std.BTreeMap.new<RowKey,RowState>()
-    bases: std.BTreeMap<RowKey,Option<(RowState,u64)>> = std.BTreeMap.new<RowKey,Option<(RowState,u64)>>()
+    /// What is flushed of rows that are not in memory, in any order.
+    bases: Vec<(RowKey,Option<(RowState,u64)>)> = []
 }
 pub struct ResolvedRow { row: Option<RowState>, flushed: bool = false, doc: Option<u64> = .None }
 priv fn ResolvedRow.indexed_base(x: ResolvedRow) -> Option<(RowState,u64)> {
@@ -23,16 +24,17 @@ priv fn stage_primitive(mut staged: StagedRows, ev: CommittedEvent, schema: Sche
     if !CrdtHost.accepts_op(schema,ev.op) { fail .Corrupt }
     let prior = staged.rows.remove(ev.op.key)
     let first = prior.is_none()
+    let bases = staged.bases.len()
     if first {
         let .Ok(found) = lookup(ev.op.key) else { fail .Corrupt }
-        if found.flushed { staged.bases.insert(ev.op.key.clone(),found.indexed_base()) }
+        if found.flushed { staged.bases.push((ev.op.key.clone(),found.indexed_base())) }
         prior = move found.row
     }
     let row = move prior ?? (if replica { RowState.absent() } else { RowState {} })
     let tied: Option<RowState> = if reaches_seq(row,ev.seq) { .Some(row.clone()) } else { .None }
     let claim = claim_row(mut row,ev,ev.op,replica,mut clashes)
     if claim == .Skipped {
-        if first { let _ = staged.bases.remove(ev.op.key) } else { staged.rows.insert(ev.op.key.clone(),move row) }
+        if first { staged.bases.truncate(bases) } else { staged.rows.insert(ev.op.key.clone(),move row) }
         return
     }
     if claim == .Replaced { tied = .None }
@@ -58,7 +60,7 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDe
             prior = staged.rows.get_cloned(prim.key)
             if prior.is_none() {
                 let .Ok(found) = lookup(prim.key) else { fail .Corrupt }
-                if found.flushed { local.bases.insert(prim.key.clone(),found.indexed_base()) }
+                if found.flushed { local.bases.push((prim.key.clone(),found.indexed_base())) }
                 prior = move found.row
             }
             if prior.is_none() { prior = .Some(if replica { RowState.absent() } else { RowState {} }) }
@@ -72,14 +74,15 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDe
     }
     // Intra-event writes replace at equal sequence. State at the same
     // sequence from outside this event must instead join by the row tie rule.
+    let foreign = std.BTreeSet.new<RowKey>()
     while local.rows.pop_first() is .Some(pair) {
         // The row of another partition stays.
-        if pair.1.is_foreign(ev.partition_id) { let _ = local.bases.remove(pair.0); continue }
+        if pair.1.is_foreign(ev.partition_id) { let _ = foreign.insert(move pair.0); continue }
         if pair.0 == ev.op.key && ev.sync_groups is .Some(groups) { assign_sync_groups(mut pair.1,ev.seq,groups) }
         if tied.get_view(pair.0) is .Some(base) { pair.1.merge_from(base)? }
         staged.rows.insert(move pair.0,move pair.1)
     }
-    while local.bases.pop_first() is .Some(pair) { staged.bases.insert(move pair.0,move pair.1) }
+    for base in move local.bases { if !foreign.contains(base.0) { staged.bases.push(move base) } }
     expanded
 }
 

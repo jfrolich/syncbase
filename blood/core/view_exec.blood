@@ -3,32 +3,24 @@ namespace syncbase.core
 
 /// The flushed versions that rows in memory supersede: their documents and what those count
 /// in the statistics of the index, by model.
-pub struct TailMasks {
-    ids: SortedMap<str, DocSet64> = SortedMap.new<str, DocSet64>()
-    stats: SortedMap<str, SortedMap<str, FieldStats>> = SortedMap.new<str, SortedMap<str, FieldStats>>()
-}
+pub struct TailMasks { models: Vec<ModelMasks> = [] }
+pub struct ModelMasks { model: str, ids: DocSet64 = DocSet64 {}, stats: Vec<(str, FieldStats)> = [] }
 
 pub fn TailMasks.new() -> TailMasks { TailMasks {} }
 
-pub fn TailMasks.clear(mut t: TailMasks) {
-    t.ids.clear()
-    t.stats.clear()
-}
-
 /// Add or take away the flushed document `id`, whose full-text fields have `lens` tokens.
 pub fn TailMasks.apply(mut t: TailMasks, model: str, id: u64, lens: Vec<(str, u32)>, add: bool) {
-    let set = t.ids.remove(model) ?? DocSet64 {}
-    let changed = if add { set.insert(id) } else { set.remove(id) }
-    if !set.is_empty() { let _ = t.ids.insert(model.clone(), set) }
-    if !changed || lens.is_empty() { return }
-    let fields = t.stats.remove(model) ?? SortedMap.new<str, FieldStats>()
+    let i = t.models.find_index({ m => m.model == model }) ?? t.models.len()
+    if i == t.models.len() { t.models.push(ModelMasks { model: model.clone() }) }
+    let changed = if add { t.models[i].ids.insert(id) } else { t.models[i].ids.remove(id) }
+    if !changed { return }
     for f in lens {
-        let s = fields.remove(f.0) ?? FieldStats {}
+        let k = t.models[i].stats.find_index({ s => s.0 == f.0 }) ?? t.models[i].stats.len()
+        if k == t.models[i].stats.len() { t.models[i].stats.push((f.0.clone(), FieldStats {})) }
+        let s = t.models[i].stats[k].1
         let len = f.1.to_u64()
-        s = if add { FieldStats { docs: s.docs + 1, tokens: s.tokens + len } } else { FieldStats { docs: s.docs.saturating_sub(1), tokens: s.tokens.saturating_sub(len) } }
-        if (s != FieldStats {}) { let _ = fields.insert(f.0.clone(), s) }
+        t.models[i].stats[k].1 = if add { FieldStats { docs: s.docs + 1, tokens: s.tokens + len } } else { FieldStats { docs: s.docs.saturating_sub(1), tokens: s.tokens.saturating_sub(len) } }
     }
-    if !fields.is_empty() { let _ = t.stats.insert(model.clone(), fields) }
 }
 
 /// The number of tokens in each full-text field of a row that has one, ascending by field.
@@ -78,8 +70,9 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
 const MOST_VIEWS: u64 = 8
 
 priv fn add_masks(m: TailMasks, model: str, mut ids: DocSet64, mut stats: SortedMap<str, FieldStats>) {
-    if m.ids.get_view(model) is .Some(s) { ids.union_with(s) }
-    if m.stats.get_view(model) is .Some(s) { add_stats(mut stats, s) }
+    let .Some(i) = m.models.find_index({ x => x.model == model }) else { return }
+    ids.union_with(m.models[i].ids)
+    for s in m.models[i].stats { if s.1 != (FieldStats {}) { stats.add(s.0, s.1) } }
 }
 
 priv fn add_stats(mut to: SortedMap<str, FieldStats>, from: SortedMap<str, FieldStats>) {

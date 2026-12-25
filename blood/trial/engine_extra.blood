@@ -48,7 +48,7 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
             let op = engine_op(mut r)?
             if h.engine.op_row_keys(op,v,mut h.caches) is .Some(keys) {
                 w.push_byte(1)
-                for k in keys.to_vec_cloned() { k.encode(mut w) }
+                for k in keys { k.encode(mut w) }
             } else { w.push_byte(0) }
         }
         65 => {
