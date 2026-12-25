@@ -65,7 +65,7 @@ fn main() {
     let on = |name: &str, calls: usize, f: &'static dyn Fn(&SyncbaseNativeEngine, usize)| bench(name, calls, &|| { let e = engine(); Box::new(move |i| f(&e, i)) });
 
     on("headSeq", 20_000, &|e, _| { e.head_seq(); });
-    on("get, a row", 2000, &|e, i| { e.get("Issue".into(), format!("i{:06}", i * 7919 % ROWS)).unwrap().unwrap(); });
+    on("get, a row", 2000, &|e, i| { e.get("Issue".into(), rid(&format!("i{:06}", i * 7919 % ROWS))).unwrap().unwrap(); });
     on("get, no row", 2000, &|e, _| assert!(e.get("Issue".into(), rid("none")).unwrap().is_none()));
     let eq = |field: &str, v: Json| json!({ "type": "eq", "field": field, "value": v });
     let team = eq("teamId", json!({ "t": "String", "v": "team7" }));
@@ -115,6 +115,68 @@ fn main() {
         Box::new(move |_| { let _ = &d; assert_eq!(SyncbaseNativeEngine::open(schema(), Some(at.clone())).unwrap().head_seq(), ROWS as u64); })
     });
 
+    // A replica of a model that apps load by lists: 50 lists of 20 rows, and 200 rows in none.
+    let list = |i: usize| ReplicaSlice { model: "Issue".into(), index: "teamId".into(), key: format!("team{i}") };
+    let rows_of = move |from: usize, n: usize, team: String| json!((from..from + n).map(|i| json!([{ "model": "Issue", "id": rid(&format!("i{i:06}")) }, { "updated_seq": i + 1, "sync_groups": ["g1"], "deleted_at": null, "fields": {
+        "title": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": format!("Fix the login flow number {i}") } } }, "teamId": { "seq": 1, "value": { "kind": "Scalar", "data": { "t": "String", "v": team } } } } }])).collect::<Vec<_>>()).to_string();
+    let partial = || schema().replace("\"name\":\"Issue\"", "\"loadStrategy\":\"partial\",\"name\":\"Issue\"");
+    let replica = move |dir: Option<String>| {
+        let e = SyncbaseNativeEngine::open(partial(), dir).unwrap();
+        e.replace_replica("[]".into(), 5000, "{\"p1\":5000,\"p2\":17}".into(), vec!["g1".into(), "g2".into()], vec![]).unwrap();
+        for i in 0..50 { e.hydrate_slice(list(i), rows_of(i * 20, 20, format!("team{i}"))).unwrap(); }
+        e.hydrate_rows(rows_of(1000, 200, "none".into()), None).unwrap();
+        e
+    };
+    let held = |name: &str, calls: usize, f: &'static dyn Fn(&SyncbaseNativeEngine, usize)| bench(name, calls, &|| {
+        let e = replica(None);
+        for i in 0..20 { let mut w = put("", i); w["id"] = json!(rid(&format!("w{i}"))); w["partition"] = json!("p1"); e.apply_local(format!("me:{i}"), w.to_string()).unwrap(); }
+        Box::new(move |i| f(&e, i))
+    });
+    held("pendingCount", 5000, &|e, _| assert_eq!(e.pending_count().unwrap(), 20));
+    held("isComplete", 5000, &|e, _| assert!(e.is_complete().unwrap()));
+    on("partitionSeqs, none", 5000, &|e, _| { e.partition_seqs().unwrap(); });
+    held("partitionSeqs", 2000, &|e, _| { e.partition_seqs().unwrap(); });
+    held("heldSlices, 50 lists and 200 rows", 20, &|e, _| assert_eq!(e.held_slices().unwrap().len(), 250));
+    held("nextWrites, 20", 100, &|e, _| assert!(e.next_writes(0).unwrap().len() > 3000));
+    held("nextWrites, none", 2000, &|e, _| assert!(e.next_writes(20).unwrap().len() < 60));
+    held("takeIdClashes, none", 2000, &|e, _| { e.take_id_clashes().unwrap(); });
+    held("takeDroppedWrites, none", 2000, &|e, _| { e.take_dropped_writes().unwrap(); });
+    held("confirmGroups, the same", 1000, &|e, _| { e.confirm_groups(vec!["g1".into(), "g2".into()]).unwrap(); });
+    bench("confirmGroups, one gone", 1, &|| Box::new(move |_| { let e = replica(None); e.confirm_groups(vec!["g2".into()]).unwrap(); }));
+    bench("hydrateSlice, 20 rows", 5, &|| {
+        let e = replica(None);
+        let all: Vec<String> = (0..50).map(|i| rows_of(i * 20, 20, format!("team{i}"))).collect();
+        Box::new(move |i| { e.hydrate_slice(list(i % 50), all[i % 50].clone()).unwrap(); })
+    });
+    bench("hydrateSlice, 20 rows, files", 5, &|| {
+        let d = tempfile::tempdir().unwrap();
+        let e = replica(Some(d.path().to_str().unwrap().into()));
+        let all: Vec<String> = (0..50).map(|i| rows_of(i * 20, 20, format!("team{i}"))).collect();
+        Box::new(move |i| { let _ = &d; e.hydrate_slice(list(i % 50), all[i % 50].clone()).unwrap(); })
+    });
+    bench("hydrateRows without a head, 20 rows", 5, &|| { let (e, rows) = (replica(None), rows_of(1000, 20, "none".into())); Box::new(move |_| { e.hydrate_rows(rows.clone(), None).unwrap(); }) });
+    bench("replaceReplica, 1,000 rows", 1, &|| {
+        let (e, rows) = (replica(None), rows_of(0, 1000, "team1".into()));
+        Box::new(move |i| { e.replace_replica(rows.clone(), 5000 + i as u64, "{\"p1\":9}".into(), vec!["g1".into()], vec![list(1)]).unwrap(); })
+    });
+    bench("applyServerBatch, 1 event of a partition", 5, &|| {
+        let e = replica(None);
+        Box::new(move |i| {
+            let seq = 5001 + i;
+            e.apply_server_batch(json!({ "events": [{ "seq": seq, "clientEventId": null, "partitionId": "p1", "op": put("a", i) }], "headSeq": seq, "partitionSeqs": { "p1": seq } }).to_string()).unwrap();
+        })
+    });
+    bench("applyLocal, a put that finds its partition", 50, &|| {
+        let e = replica(None);
+        Box::new(move |i| { let mut w = put(&format!("n{}", i % 50), i); w["route"] = json!({ "partition": null, "dataPartition": "p1" }); e.apply_local(format!("me:{i}"), w.to_string()).unwrap(); })
+    });
+    bench("open, a replica of 50 lists in files", 2, &|| {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().to_str().unwrap().to_string();
+        drop(replica(Some(at.clone())));
+        Box::new(move |_| { let _ = &d; assert!(SyncbaseNativeEngine::open(partial(), Some(at.clone())).unwrap().is_complete().unwrap()); })
+    });
+
     bench("new document", 2000, &|| Box::new(|_| { YrsDocument::new(); }));
     bench("new document and its first letter", 1000, &|| Box::new(|_| { YrsDocument::new().insert_text("t".into(), 0, "x".into()); }));
     bench("encodeStateVector, one client", 2000, &|| { let d = YrsDocument::new(); d.insert_text("t".into(), 0, "x".into()); Box::new(move |_| { d.encode_state_vector(); }) });
@@ -145,6 +207,9 @@ fn main() {
     bench("decodeWireJson", 1000, &|| { let b = encode_wire_json(event.clone()).unwrap(); Box::new(move |_| { decode_wire_json(b.clone()).unwrap(); }) });
     let op = json!({ "op": "put", "model": "Issue", "id": rid("a"), "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] }, "syncGroups": ["g"] }).to_string();
     bench("engineOpFromClient", 1000, &|| { let j = op.clone(); Box::new(move |_| { engine_op_from_client(j.clone()).unwrap(); }) });
+    let page = json!({ "partitionId": "p1", "events": [{ "seq": 7, "clientEventId": "a:1", "op": serde_json::from_str::<Json>(&op).unwrap() }], "headSeq": 7, "evictedKeys": [{ "model": "Issue", "id": rid("b") }] }).to_string();
+    bench("engineBatchFromServer, 1 event of a partition", 1000, &|| { let j = page.clone(); Box::new(move |_| { engine_batch_from_server(j.clone(), 5).unwrap(); }) });
+    bench("clientMutationsFromEngine, 1", 1000, &|| { let j = json!([{ "localSeq": 1, "clientEventId": "a:1", "op": put("a", 1), "partition": "p1" }]).to_string(); Box::new(move |_| { client_mutations_from_engine(j.clone()).unwrap(); }) });
     bench("clientRowsFromEngine, 100 rows", 20, &|| { let j = engine().scan_index("Issue".into(), "teamId".into(), "team7".into()).unwrap(); Box::new(move |_| { client_rows_from_engine(j.clone()).unwrap(); }) });
     bench("evalSyncGroups", 1000, &|| Box::new(|_| { eval_sync_groups("[\"team:{teamId}\"]".into(), "{\"teamId\":\"a\",\"title\":\"b\"}".into()).unwrap(); }));
 }

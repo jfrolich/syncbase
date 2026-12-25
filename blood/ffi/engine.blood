@@ -46,10 +46,20 @@ fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
     free_handler(e.handler)
 }
 
-/// Leave what `boundary.c` answers itself in the header of the object.
-priv fn note_numbers(p: u64, e: syncbase.core.SyncbaseEngine) needs { State } {
-    State.object_note(p, e.head_seq(), e.schema_version().to_u64(), e.pending_mutations().len(), if e.manifest.coverage.groups.is_some() { 1 } else { 0 })
+/// What `boundary.c` answers itself, from the header of the object.
+@derive(Copy)
+priv struct Numbers { head: u64, version: u64, pending: u64, last_write: u64, marks: i32 }
+
+priv fn Numbers.of(e: syncbase.core.SyncbaseEngine) -> Numbers {
+    let writes = e.pending_mutations()
+    let last: u64 = if writes.is_empty() { 0 } else { writes[writes.len() - 1].local_seq }
+    let marks: i32 = if e.manifest.coverage.groups.is_some() { MARK_COMPLETE } else { 0 }
+    if !e.clashes.found.is_empty() { marks += MARK_CLASHES }
+    if !e.dropped.is_empty() { marks += MARK_DROPPED }
+    Numbers { head: e.head_seq(), version: e.schema_version().to_u64(), pending: writes.len(), last_write: last, marks }
 }
+
+priv fn Numbers.note(n: Numbers, p: u64) needs { State } { State.object_note(p, n.head, n.version, n.pending, n.last_write, n.marks) }
 
 fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     if op == OP_OPEN || op == OP_OPEN_WITH_COMMANDS { return open_engine(op, x)? }
@@ -61,7 +71,8 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     // Only commands and files write the note.
     let noted = result.is_err() || cell.one[0].commands.len() > 0 || cell.one[0].stores is .Files(_)
     let panic: Option<Failure> = if noted { finish_note(note) } else { .None }
-    note_numbers(this, cell.one[0].core)
+    Numbers.of(cell.one[0].core).note(this)
+    if op < OP_SCAN_MODEL || op > OP_EXPLAIN_IN_OVERLAY_JSON { note_partitions(this, cell.one[0].core.manifest.partition_seqs) }
     std.hot.box_restore(move lease, move cell)
     State.object_unlock(this, if panic.is_some() { 1 } else { 0 })
     if panic is .Some(f) { fail f }
@@ -94,10 +105,12 @@ priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, st
     let result = try new_engine(x, lock, handled, handler)
     match move result {
         .Ok(e) => {
-            let (head, version) = (e.core.head_seq(), e.core.schema_version().to_u64())
-            let complete: i32 = if e.core.manifest.coverage.groups.is_some() { 1 } else { 0 }
+            let (numbers, seqs) = (Numbers.of(e.core), e.core.manifest.partition_seqs.clone())
             let made = give(EngineCell { one: [move e] }, ENGINE_KEY)?
-            if made is .Number(p) { State.object_note(p, head, version, 0, complete) }
+            if made is .Number(p) {
+                numbers.note(p)
+                note_partitions(p, seqs)
+            }
             made
         }
         .Err(f) => {
@@ -330,6 +343,80 @@ priv fn read_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.c
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { Failure } {
     if op >= OP_QUERY_JSON { return query_engine(e, mut caches, note, op, x)? }
     scan_engine(e, mut caches, note, op, x)?
+}
+
+/// Text in a buffer that may be too short for it. Byte by byte, which for some letters is quicker
+/// than to copy them.
+priv struct Short { n: u64, fits: bool }
+
+@inline(always)
+priv fn Short.byte(mut t: Short, b: u8, mut to: [u8]) {
+    if t.n < to.len() { to[t.n] = b; t.n += 1 } else { t.fits = false }
+}
+
+@inline(always)
+priv fn Short.number(mut t: Short, x: u64, mut to: [u8]) {
+    let (end, rest) = (t.n + 1, x / 10)
+    while rest > 0 { end += 1; rest /= 10 }
+    if end > to.len() { t.fits = false; return }
+    let (at, left) = (end, x)
+    while at > t.n {
+        at -= 1
+        to[at] = '0' + (left % 10).to_u8()
+        left /= 10
+    }
+    t.n = end
+}
+
+/// Leave what `partitions_json` makes of `seqs` in the header, for clients ask for it after each
+/// page. Of many partitions, or names with escapes, nothing is left: then `partitionSeqs` calls `run`.
+priv fn note_partitions(p: u64, seqs: std.BTreeMap<str, u64>) needs { State } {
+    if seqs.is_empty() { State.object_partitions(p, "{}"); return }
+    if seqs.len() > 16 { State.object_partitions(p, ""); return }
+    let (t, to): (Short, [u8; 256]) = (Short { n: 0, fits: true }, [0; 256])
+    seqs.for_each { name, seq =>
+        t.byte(if t.n == 0 { '{' } else { ',' }, mut to)
+        t.byte('"', mut to)
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if b < 32 || b == '"' || b == '\\' { t.fits = false }
+            t.byte(b, mut to)
+        }
+        t.byte('"', mut to)
+        t.byte(':', mut to)
+        t.number(seq, mut to)
+    }
+    t.byte('}', mut to)
+    State.object_partitions(p, to[..if t.fits { t.n } else { 0 }])
+}
+
+/// Whether the replica covers just the groups `a`, so that `confirm_groups` has nothing to do.
+@inline(always)
+fn covers_groups(this: u64, a: [u8]) -> bool {
+    let .Claimed(ticket) = std.hot.try_box_ticket<EngineCell>(this, ENGINE_KEY) else { return false }
+    let (lease, cell) = std.hot.box_open<EngineCell>(move ticket)
+    let same = same_groups(cell.one[0].core, a)
+    std.hot.box_restore(move lease, move cell)
+    same
+}
+
+/// Whether the groups `a` are just those of the replica. Many take the long way.
+priv fn same_groups(e: syncbase.core.SyncbaseEngine, a: [u8]) -> bool {
+    let .Some(held) = e.manifest.coverage.groups else { return false }
+    let n = length(a, 0)
+    if n != held.len() || n > 32 { return false }
+    // As many names, and each of the replica's is among them.
+    let same = true
+    held.for_each { name =>
+        let (at, found): (u64, bool) = (4, false)
+        for _ in 0..n {
+            let b = blob_in(a[at..])
+            if b.len() == name.len() && std.bytes.cmp(b, name) == .Equal { found = true; break }
+            at += 4 + b.len()
+        }
+        if !found { same = false }
+    }
+    same
 }
 
 /// `get`, straight into `out`, whose status this sets unless it fails. Many a small value is made

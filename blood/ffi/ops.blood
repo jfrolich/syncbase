@@ -86,3 +86,8 @@ const OP_HYDRATE_SLICE: u32 = 237
 const OP_CONFIRM_GROUPS: u32 = 238
 const OP_PENDING_COUNT: u32 = 239
 const OP_NEXT_WRITES: u32 = 240
+
+/// What `boundary.c` keeps of an engine: the bits of `marks`.
+const MARK_COMPLETE: i32 = 1
+const MARK_CLASHES: i32 = 2
+const MARK_DROPPED: i32 = 4

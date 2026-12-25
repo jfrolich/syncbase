@@ -181,7 +181,7 @@ fn step(r: &mut Rng, i: usize, head: u64) -> (&'static str, Step) {
         26 | 27 => ("take_dropped_writes", Box::new(|e| shown(&e.try_take_dropped_writes()))),
         28 => { let after = r.below(30) as u64; ("next_writes", Box::new(move |e| shown(&e.try_next_writes(after)))) }
         29 => ("flush_l0", Box::new(|e| shown(&e.try_flush_l0()))),
-        30 => { let to = r.below(head as usize + 1) as u64; ("compact_all", Box::new(move |e| shown(&e.try_compact_all(to)))) }
+        30 => { let to = r.below(head as usize + 1) as u64; ("compact_all", Box::new(move |e| { let _ = e.try_flush_l0(); shown(&e.try_compact_all(to)) })) }
         31 | 32 => { let keys = json!((0..1 + r.below(3)).map(|_| key(r)).collect::<Vec<_>>()).to_string(); ("evict_rows", Box::new(move |e| shown(&e.try_evict_rows(keys.clone())))) }
         _ => { let v = 1 + r.below(2) as u32; ("set_schema_version", Box::new(move |e| shown(&e.try_set_schema_version(v)))) }
     }
@@ -293,6 +293,29 @@ fn malformed_calls_of_a_replica_are_refused_with_the_same_text() {
         }
     }
     on("after".into(), &state);
+    finish();
+}
+
+/// Blood keeps the answer of `partitionSeqs` ready where it is short and simple.
+#[test]
+fn positions_of_odd_partitions_are_the_same() {
+    let Some(l) = libs() else { return };
+    let e = l.map(|l| with_lib(l, || SyncbaseNativeEngine::open(schema(), None).unwrap()));
+    let numbered = |n: usize, name: &str| json!((0..n).map(|i| (format!("{name}{i}"), json!(i))).collect::<serde_json::Map<_, _>>());
+    let last = |n: usize| json!({ ("x".repeat(n)): 7 });
+    for seqs in [json!({}), json!({ "": 0 }), json!({ "a\"b": 1 }), json!({ "a\\b": 1, "é\u{1f98a}": 2 }), json!({ "a\nb": u64::MAX, "z": 10 }), json!({ "p": u64::MAX, "q": 9, "r": 100 }),
+        numbered(16, "p"), numbered(17, "p"), numbered(300, "p"), numbered(16, "a rather long name of a partition"), last(249), last(250), last(251), last(252), last(253), last(1000), json!({ "p": 1 })] {
+        let answers = [0, 1].map(|k| {
+            let made = shown(&e[k].try_replace_replica("[]".into(), 1, seqs.to_string(), vec![], vec![]));
+            assert_eq!(serde_json::from_str::<Json>(&e[k].partition_seqs().unwrap()).unwrap(), seqs);
+            format!("{made} {}", e[k].partition_seqs().unwrap())
+        });
+        same(&format!("{seqs}"), answers[0].clone(), answers[1].clone());
+    }
+    // A purge forgets the positions.
+    let [a, b] = [0, 1].map(|k| format!("{} {}", e[k].purge_unauthorized_rows(vec![]).unwrap(), e[k].partition_seqs().unwrap()));
+    assert!(a.ends_with("{}"), "{a}");
+    same("after a purge", a, b);
     finish();
 }
 
