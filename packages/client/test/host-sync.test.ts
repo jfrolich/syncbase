@@ -1195,6 +1195,68 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     }
   });
 
+  test("after a clear nothing loads until a tab connects: not a reload that waited its turn, nor a new list", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const transport = srv.transport();
+    const h = open(srv, memoryOpfs(), { transport });
+    const a = tab(h, ["g:1"]);
+    await a.connect();
+    await settle(h, [a]);
+    const real = transport.fetchBootstrap.bind(transport), started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    transport.fetchBootstrap = async (...args) => {
+      started.resolve();
+      await release.promise;
+      return real(...args);
+    };
+    const reloads = [a.performRebootstrap(), a.performRebootstrap()].map((r) => r.then(() => "loaded", () => "refused"));
+    await started.promise;
+    const clear = a.clearPersistence();
+    release.resolve();
+    await clear;
+    expect(await Promise.all(reloads)).toEqual(["refused", "refused"]);
+    await expect(a.performRebootstrap()).rejects.toThrow("connect before loading");
+    await expect(h.host.sync.loadPartial([{ model: "Issue", indexName: "status", keyValue: "todo" }])).rejects.toThrow("connect before loading");
+    expect(h.host.opfsHost!.engine!.get("Issue", rid("x"))).toBeUndefined();
+    await a.connect();
+    await settle(h, [a]);
+    expect(h.host.opfsHost!.engine!.get("Issue", rid("x"))).toBeDefined();
+    a.dispose();
+    h.host.dispose();
+  });
+
+  test.each(["pending.sbw1", "manifest.json"])("a clear fails while the browser does not delete %s, and can be tried again", async (file) => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1")]);
+    const opfs = memoryOpfs(), names = () => (opfs as unknown as { keys(): string[] }).keys();
+    let locked = false;
+    const root: typeof opfs = { ...opfs, getDirectoryHandle: async (...args) => {
+      const dir = await opfs.getDirectoryHandle(...args);
+      return { ...dir, removeEntry: async (name, options) => {
+        if (locked && name === file) throw new DOMException("in use", "NoModificationAllowedError");
+        if (!names().some((k) => k.includes(name))) throw new DOMException("none", "NotFoundError");
+        return dir.removeEntry(name, options);
+      } };
+    } };
+    const h = open(srv, root);
+    const a = tab(h, ["g:1"]);
+    await a.connect();
+    await settle(h, [a]);
+    a.disconnect();
+    await a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    await a.flushPersistence();
+    const saved = () => names().some((k) => k.endsWith(file));
+    expect(saved()).toBeTrue();
+    locked = true;
+    await expect(a.clearPersistence()).rejects.toThrow();
+    expect(saved()).toBeTrue();
+    locked = false;
+    await a.clearPersistence();
+    expect(saved()).toBeFalse();
+    a.dispose();
+    h.host.dispose();
+  });
+
   test("a group the server gives later: setSyncGroups asks for it again, and its rows come", async () => {
     const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);

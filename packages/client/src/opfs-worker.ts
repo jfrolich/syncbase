@@ -209,7 +209,15 @@ const MAX_NOTICES = 100;
 /** Rows did not go in: a clear, a lost group or an eviction came after they were asked for. */
 export class StaleReadError extends Error {
   constructor() {
-    super("rows left the replica while others were loading");
+    super("the replica was cleared, replaced or lost a group while rows were loading");
+  }
+}
+
+async function removeFile(dir: OpfsDirectoryHandleLike, name: string, recursive = false): Promise<void> {
+  try {
+    await dir.removeEntry(name, { recursive });
+  } catch (err) {
+    if ((err as { name?: string }).name !== "NotFoundError") throw err;
   }
 }
 
@@ -479,7 +487,7 @@ export class OpfsWorkerHost {
           // Another layout, or a file is missing: a partial replica with a cursor would never
           // be repaired by catch-up, so start empty and let the client bootstrap again.
           objectsOnDisk.clear();
-          await this.wipeConfirmedFiles(dirs);
+          await this.wipeConfirmedFiles(dirs).catch(() => {});
         } else {
           engine = restored.engine;
           if (restored.schemaVersion !== null) savedVersion = restored.schemaVersion;
@@ -743,7 +751,8 @@ export class OpfsWorkerHost {
 
   /**
    * Forget everything saved: the rows, what they cover and the unsent writes (`droppedWrites`).
-   * They leave the engine at once, and a load that runs ends; resolves once the files are gone.
+   * They leave the engine at once, and a load that runs ends; resolves once the files are gone, and
+   * throws when the browser did not delete one (call it again).
    */
   async clear(): Promise<void> {
     const ready = this.requireReady();
@@ -760,6 +769,8 @@ export class OpfsWorkerHost {
       ready.savedManifest = null;
       await this.wipeConfirmedFiles(ready.dirs);
     })]);
+    const error = this._saveErrors.get("writes");
+    if (error !== undefined) throw new Error(`the unsent writes were not deleted: ${error}`);
   }
 
   /**
@@ -1124,11 +1135,10 @@ export class OpfsWorkerHost {
   private async writePending(dirs: OpfsDirs, writes: PendingMutation[]): Promise<void> {
     // One dropped while the file is written may still be in it: the next save reports that one.
     const dropped = this._unsavedDrops.length;
-    if (writes.length === 0) {
-      // Also when the storage is full. The slot that is complete goes last.
-      const slots = ["pending.sbw1.bak", "pending.sbw1"];
-      for (const name of this._torn.has("pending.sbw1") ? slots.reverse() : slots) await dirs.dbDir.removeEntry(name).catch(() => {});
-    } else await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire({ schemaVersion: this._schemaVersion, writes } satisfies SavedPending));
+    // Also when the storage is full. The slot that is complete goes last.
+    const slots = ["pending.sbw1.bak", "pending.sbw1"];
+    if (writes.length === 0) for (const name of this._torn.has("pending.sbw1") ? slots.reverse() : slots) await removeFile(dirs.dbDir, name);
+    else await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire({ schemaVersion: this._schemaVersion, writes } satisfies SavedPending));
     this.reportUnsavedDrops(dropped);
   }
 
@@ -1385,21 +1395,8 @@ export class OpfsWorkerHost {
 
   /** Remove the saved confirmed state (manifest and segments); the offline queue file is kept. */
   private async wipeConfirmedFiles(dirs: OpfsDirs): Promise<void> {
-    try {
-      await dirs.dbDir.removeEntry("manifest.json");
-    } catch {}
-    try {
-      await dirs.dbDir.removeEntry("manifest.json.bak");
-    } catch {}
-    try {
-      await dirs.dbDir.removeEntry("objects", { recursive: true });
-    } catch {}
-    try {
-      await dirs.dbDir.removeEntry("segments", { recursive: true });
-    } catch {}
-    try {
-      dirs.objDir = await dirs.dbDir.getDirectoryHandle("objects", { create: true });
-    } catch {}
+    for (const name of ["manifest.json", "manifest.json.bak", "objects"]) await removeFile(dirs.dbDir, name, true);
+    dirs.objDir = await dirs.dbDir.getDirectoryHandle("objects", { create: true });
   }
 
   /**

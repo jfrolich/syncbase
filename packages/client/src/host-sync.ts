@@ -286,6 +286,8 @@ export class HostSync {
   private _upgradeRequired: UpgradeRequiredInfo | null = null;
   /** Bumped by `clear`. */
   private _clears = 0;
+  /** No tab connected since the last `clear`. */
+  private _cleared = false;
   /** The lists and rows of partial models the server is asked to follow, by `sliceKey`, used longest ago first. Which lists the replica holds whole, the engine says. */
   private readonly _kept = new Map<string, Kept>();
   /** `followWrite` added rows since the connection was last given the set. */
@@ -393,6 +395,7 @@ export class HostSync {
     const tab = this.tab(tabId);
     tab.online = true;
     tab.cleared = false;
+    this._cleared = false;
     const host = await this._deps.ready();
     // A tab of another version of the app than the host's (RFC 0004 section 8.9): its queries
     // and writes name another schema, so it does not sync through this host. An older tab
@@ -469,11 +472,19 @@ export class HostSync {
     this._requestedGroups = null;
     this.purgePending = false;
     this._bootstrapped = false;
+    this._cleared = !this.wantsOnline();
+    // The names of the rooms are the last user's too.
+    this.scopes.left = {};
     const cleared = host.clear();
     this._deps.flushLive();
     this.pushStatus();
     await cleared;
     this.pushStatus();
+  }
+
+  /** Nothing loads after a clear until a tab connects: the app may be signed out. */
+  private checkCleared(): void {
+    if (this._cleared) throw new Error("the saved data was cleared: connect before loading rows");
   }
 
   /** How often the saved data was cleared (`clear`). */
@@ -816,7 +827,13 @@ export class HostSync {
 
   /** Replace the confirmed state with a fresh bootstrap (`store.performRebootstrap()`). */
   rebootstrapNow(): Promise<void> {
-    return this.enqueue(() => this.rebootstrap());
+    // A clear, or lost groups, cancel it while it waits.
+    const signal = this._auth.signal;
+    return this.enqueue(async () => {
+      signal.throwIfAborted();
+      this.checkCleared();
+      await this.rebootstrap(signal);
+    });
   }
 
   // -- transport events (wired by `SharedSyncbaseHost`) ---------------------------
@@ -1789,6 +1806,7 @@ export class HostSync {
       mark();
       return;
     }
+    this.checkCleared();
     // Subscribed first: an event of the slice committed after its rows were read reaches this
     // host live (one committed before is in the rows; one that arrives before the rows merges
     // with them field by field, the newer value winning).

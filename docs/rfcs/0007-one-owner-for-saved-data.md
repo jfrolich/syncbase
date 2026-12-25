@@ -79,6 +79,12 @@ The engine decides whether an answer covers enough, whether the copy lacks a gro
 
 This changes the TypeScript, Bun cluster, Cloud and Rust servers together. Nothing is live, so old clients and saved copies get no upgrade path.
 
+## Every connection repairs in the same way
+
+A connection first says which groups the user has, then brings the copy up to date, and only then delivers live changes. `SyncTransport.connect` gets one function for this, `repair(syncGroups, target?, signal?)`, which a transport calls on every connection, also one it reopens itself. The host used to have a second way for transports that did not call it (`onReconnect`, `repairsOnConnect`, `resync`), which only the tests used. A transport must now name the groups, so one that knows fewer than the client asked for no longer reconnects forever.
+
+`clear` counts as done only when the files are gone. When the browser refuses to delete one, `clearPersistence()` rejects and the app can call it again. Afterwards a load fails until a tab connects.
+
 ## The random tests came first
 
 The simulations before this missed these bugs because they never made the combinations that cause them. They gained five actions (`host-live.fuzz.ts`, "saved data"), and each failed before the redesign:
