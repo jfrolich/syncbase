@@ -337,7 +337,7 @@ class Both:
             query['lastSeq'] = r['headSeq']
 
     def read(self):
-        groups, named = rng.choice(['a', 'c,b', 'a,b,c', 'z']), ask_groups()
+        groups, named, head = rng.choice(['a', 'c,b', 'a,b,c', 'z']), ask_groups(), self.head()
         param = '&syncGroups='+','.join(named['syncGroups']) if named else ''
         query = dict(spec=dict(model='Issue', sort=[dict(field='_id')]), **named)
         count = dict(spec=dict(model='Issue', aggregate=dict(measures=[dict(kind='countAll', name='n')])), **named)
@@ -345,6 +345,8 @@ class Both:
         for method, route, body in [
                 ('POST', 'bootstrap', dict(models=['Team', 'Issue', 'Own'], **named)), ('GET', 'bootstrap?models=Issue'+param, None),
                 ('GET', 'partial?model=Issue&index=team&value=t1'+param, None), ('GET', f'partial?model=Issue&index=id&value={rid("i1")}'+param, None),
+                # With nothing to hear, all, and as much as a page.
+                *(('GET', f'delta?lastSeq={at}'+param, None) for at in (head, 0, f'{max(0, head-9)}&limit=2')),
                 *(('POST', 'partial', dict(s, **named)) for s in slices), ('POST', 'query', query), ('POST', 'aggregate', count)]:
             self.covers(self.ask(method, '/sync/'+route, body, groups), groups, named)
         # A POST names its groups in the body only.
@@ -354,8 +356,7 @@ class Both:
         status, r = self.ask('POST', '/sync/partial-batch', dict(requests=requests, **named), groups)
         have = covered(groups.split(','), named.get('syncGroups'))
         assert status == 200 and [x['syncGroups'] for x in r['results']] == [covered(have, x.get('syncGroups')) for x in requests], (groups, named, requests, r)
-        counts['reads'] += 11
-        head = self.head()
+        counts['reads'] += 14
         self.over_sockets(groups, [dict(type='delta', id=1, lastSeq=max(0, head-30)), dict(type='delta', lastSeq=max(0, head-30)), dict(type='delta', lastSeq=head),
                                    dict(query, type='query', id='q'), dict(count, type='aggregate', id=2), dict(query, type='explain', id=3)])
 
