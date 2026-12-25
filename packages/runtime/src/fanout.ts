@@ -33,6 +33,8 @@ export interface SocketAttachment {
   syncGroups: string[];
   /** Server-granted workspace-wide reads, including groups created after the handshake. */
   allSyncGroups?: boolean;
+  /** When the user's credentials end (`AuthenticatedUser.expiresAt`). */
+  expiresAt?: number;
   subscriptions: number[];
   /** True when the client speaks compact `SBW1` binary WebSocket frames. */
   binary?: boolean;
@@ -266,6 +268,7 @@ export class WorkspaceFanout implements FanoutTarget {
     raw: string | ArrayBuffer | Uint8Array,
   ): Promise<void> {
     const att = this.readAttachment(ws);
+    if (this.closeExpired(ws, att)) return;
     let isBinaryFrame = false;
     let msg:
       | {
@@ -475,6 +478,26 @@ export class WorkspaceFanout implements FanoutTarget {
       }
     }
     return notified;
+  }
+
+  /**
+   * End a user's live connections: their clients drop the rows of every group they had. A room's
+   * client stays away (4403); the workspace's connects again with the groups the app asked for, and
+   * `authenticate` decides which rows come back. Returns how many sockets closed.
+   */
+  disconnectUser(userId: string): number {
+    let closed = 0;
+    for (const ws of this.allSockets()) {
+      const att = this.readAttachment(ws);
+      if (att.userId !== userId) continue;
+      const frame = this.scope
+        ? { type: "scope_revoked", scopeKey: this.scope.key, reason: "access_revoked" }
+        : { type: "revoke", removedGroups: "all" };
+      try { ws.send(att.binary ? encodeWire(frame) : JSON.stringify(frame)); } catch { /* disconnected */ }
+      try { ws.close(4403, "access_revoked"); closed++; } catch { /* disconnected */ }
+      this._sockets.delete(ws);
+    }
+    return closed;
   }
 
   /** Called by the Sequencer DO when new events are committed. */
@@ -1146,11 +1169,18 @@ export class WorkspaceFanout implements FanoutTarget {
     return max;
   }
 
+  /** The sockets whose users may still hear from this workspace. */
   private allSockets(): HibernatableWebSocket[] {
-    if (this._ctx.getWebSockets) {
-      return this._ctx.getWebSockets();
-    }
-    return Array.from(this._sockets);
+    const sockets = this._ctx.getWebSockets?.() ?? Array.from(this._sockets);
+    return sockets.filter((ws) => !this.closeExpired(ws, this.readAttachment(ws)));
+  }
+
+  /** Checked before every frame in either direction, so an idle socket needs no timer and can hibernate. */
+  private closeExpired(ws: HibernatableWebSocket, att: SocketAttachment): boolean {
+    if (att.expiresAt === undefined || att.expiresAt > Date.now()) return false;
+    try { ws.close(4401, "token expired"); } catch { /* already closing */ }
+    this._sockets.delete(ws);
+    return true;
   }
 
   private ensureOverflowTable(): void {

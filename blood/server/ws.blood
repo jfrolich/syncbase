@@ -169,6 +169,20 @@ priv fn end(mut s: Socket, code: u16, reason: str) {
     http.ws_encode_frame_into(mut s.tx,true,8,data.view_of(),.None)
     s.closing = true
 }
+/// Close the sockets whose token has expired. How long until the next one does, an hour at most.
+priv fn expire(mut c: Crowd, wall: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..c.list.len() {
+        let .Some(last) = c.list[i].user.expires_at else { continue }
+        if c.list[i].closing { continue }
+        let left = std.num.min(last,wall/1000000000+3600)*1000000000+1000000000
+        if left <= wall {
+            end(mut c.list[i],4401,"token expired")
+            c.hot.push(c.list[i].id)
+        } else { next = .Some(std.num.min(next ?? std.u64.MAX,left-wall)) }
+    }
+    next
+}
 /// A message that needs neither the engine nor much time.
 priv fn on_light(mut c: Crowd, i: u64, rt: Runtime, msg: syncbase.core.WireValue) {
     let kind = kind_of(msg)
@@ -435,6 +449,8 @@ priv fn enter(mut c: Crowd, mut p: std.sys.Poller, rt: Runtime, move s: Socket) 
     c.list.push(move s)
 }
 
+priv fn wall_ns() -> u64 needs { std.sys.Clock } { std.num.max(0i64,std.sys.Clock.wall().ns).to_u64() }
+
 /// Serve every WebSocket until the server stops, then see out the calls under way.
 fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // Sockets may have come before the bell was there: do not wait at first.
@@ -443,7 +459,8 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
     let end: Option<u64> = .None
     loop {
         let slow = for s in c.list { if s.stuck.is_some() { break true } } else { false }
-        let wait: Option<u64> = if !c.hot.is_empty() { .Some(0) } else if end.is_some() { .Some(10000000) } else if slow { .Some(1000000000) } else { .None }
+        let expiry = expire(mut c,wall_ns())
+        let wait: Option<u64> = if !c.hot.is_empty() { .Some(0) } else if end.is_some() { .Some(10000000) } else if slow { .Some(std.num.min(expiry ?? 1000000000,1000000000u64)) } else { expiry }
         events.clear()
         if (try std.sys.Poll.wait(mut p,mut events,wait)).is_err() { events.clear() }
         let now = std.sys.Clock.now()
@@ -457,6 +474,8 @@ fn attend(rt: Runtime, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll,
             if much { break }
         }
         if slow { for s in c.list { if s.stuck is .Some(t) && now.saturating_sub(t) >= PATIENCE_NS { c.hot.push(s.id) } } }
+        // Before anything more is read from a socket.
+        let _ = expire(mut c,wall_ns())
         let hot = std.mem.replace(mut c.hot,[])
         hot.sort(); hot.dedup()
         for id in hot {

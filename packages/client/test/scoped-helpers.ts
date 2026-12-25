@@ -14,8 +14,8 @@ export class Message extends Model {
   @field() accessor text = "";
 }
 const models = [Session, Message];
-const schema = buildSchemaDescriptor(models);
-const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
+export const schema = buildSchemaDescriptor(models);
+export const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
 export const key = "session:a";
 export const row = { model: "Message", id: rid("m") };
 

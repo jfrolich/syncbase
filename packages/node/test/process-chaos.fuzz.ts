@@ -55,6 +55,7 @@ function startLoadBalancer(backends: () => string[]) {
     async fetch(req, srv) {
       const u = new URL(req.url);
       if (u.pathname === "/sync/ws") {
+        if (!backends().length) return new Response("no live backend", { status: 503 });
         const target = `${pick().replace(/^http/, "ws")}${u.pathname}${u.search}`;
         return srv.upgrade(req, { data: { target, queue: [] } }) ? undefined : new Response("upgrade failed", { status: 400 });
       }

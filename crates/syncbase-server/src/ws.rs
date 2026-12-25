@@ -21,7 +21,8 @@
 //! subscriptions, `delta { batch }` with visible events and `evictedKeys`
 //! together for each commit group that changes the connection's view,
 //! `awareness { frame }` (`kind: "gone"` when a peer's last connection
-//! closes), `upgrade_required` (then close 4426). A connection that falls
+//! closes), `upgrade_required` (then close 4426). When the token expires the
+//! connection closes with 4401. A connection that falls
 //! behind the live stream gets an empty batch whose `prevSeq` is the head, and
 //! `prevSeq` of a batch is never below the head at which the connection joined:
 //! the client catches up through `/sync/delta`.
@@ -29,6 +30,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -323,8 +325,28 @@ async fn run(
     let mut aware = hub.awareness.subscribe();
     // Answers of work done off the loop (commits).
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<Message>>();
+    let expires_at = c.user.expires_at;
+    let expiry = async move {
+        match expires_at {
+            Some(exp) => {
+                let left = (exp as f64 + 1.0) * 1000.0 - now_ms();
+                tokio::time::sleep(Duration::from_millis(left.max(0.0) as u64)).await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(expiry);
     loop {
         let outgoing: Vec<Message> = tokio::select! {
+            () = &mut expiry => {
+                let _ = sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(4401),
+                        reason: "token expired".into(),
+                    })))
+                    .await;
+                break;
+            }
             msg = source.next(), if c.asked < MOST_ASKED => {
                 let parsed = match msg {
                     Some(Ok(Message::Text(t))) => value::parse_json(t.as_bytes()).ok(),
@@ -540,8 +562,12 @@ async fn on_message(
             let ws = ws.clone();
             let out = out.clone();
             let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
+            // Queued here: of two tasks the later may run first, and the client's writes have an order.
+            let commit = ws.commit(req);
             tokio::spawn(async move {
-                let result = ws.commit(req).await;
+                let result = commit.await;
+                // The workspace stays open until its commit is done.
+                drop(ws);
                 let frames = match (result, id) {
                     (Ok(o), Some(id)) => {
                         vec![result_frame(binary, &id, |e| value::mutate_result(e, &o))]

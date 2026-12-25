@@ -42,10 +42,10 @@ final class LiveServerTests: XCTestCase {
         try JSONDecoder().decode(Workspace.self, from: try await Self.post("/new/standalone"))
     }
 
-    private func client(_ made: Workspace, _ user: String, groups: [String]? = ["team:a", "team:b"], storage: URL? = nil, version: UInt32 = 2) throws -> SyncbaseClient {
+    private func client(_ made: Workspace, _ user: String, groups: [String]? = ["team:a", "team:b"], storage: URL? = nil, version: UInt32 = 2, token: (@Sendable () async throws -> String)? = nil) throws -> SyncbaseClient {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: groups, storageDirectory: storage, schemaVersion: version,
-            commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}}]"#
+            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, tokenProvider: token, syncGroups: groups, storageDirectory: storage, schemaVersion: version,
+            commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}},{"name":"ask","model":"Line","op":{"kind":"serverOnly"}}]"#
         ))
         addTeardownBlock { await client.disconnect() }
         return client
@@ -114,7 +114,10 @@ final class LiveServerTests: XCTestCase {
         do {
             let bob = try client(made, "bob", storage: dir)
             XCTAssertNotNil(bob.row("Task", secret), "offline it shows what it saved")
+            let list = bob.liveQuery(SyncbaseQuery("Card").where("list", "todo"))
+            XCTAssertEqual(list.rows.count, 3)
             try await bob.connect()
+            XCTAssertEqual(list.rows.map { $0["title"]?.stringValue }, ["changed"])
             for gone in [bob.row("Task", secret), bob.row("Card", deleted), bob.row("Card", moved)] { XCTAssertNil(gone) }
             for card in [changed, written, paged] { XCTAssertEqual(bob.row("Card", card)?["title"]?.stringValue, "changed") }
             let entered = id()
@@ -300,4 +303,174 @@ final class LiveServerTests: XCTestCase {
         try await until("the page is asked again") { !page.isLoading }
         XCTAssertEqual(page.total, 2)
     }
+
+    func testARoomShowsAnAnswerAsItIsWrittenAndIsFreeOnceClosed() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        for n in 0 ..< 5 { try ann.create("Task", id: id(), fields: ["title": .string("t\(n)")], syncGroups: ["team:a"]) }
+        let chat = id(), other = id(), line = id()
+        try ann.create("Chat", id: chat, fields: ["title": "one"], syncGroups: ["team:a"])
+        try await until("the chat") { bob.row("Chat", chat) != nil }
+
+        let theirs = try ann.openRoom("chat:\(chat)")
+        var mine: SyncbaseClient? = try bob.openRoom("chat:\(chat)")
+        XCTAssertTrue(try bob.openRoom("chat:\(chat)") === mine)
+        let elsewhere = try bob.openRoom("chat:\(other)")
+        XCTAssertThrowsError(try bob.openRoom("nothing:\(chat)"))
+        XCTAssertThrowsError(try bob.create("Line", id: id(), fields: ["chatId": .string(chat)]))
+        try theirs.create("Line", id: line, fields: ["chatId": .string(chat), "text": "?"])
+        var lines: SyncbaseLiveQuery<SyncbaseRow>? = mine!.liveQuery(SyncbaseQuery("Line"))
+        func text() -> String? { lines?.rows.first?["text"]?.stringValue }
+        try await until("the line") { text() == "?" && theirs.pendingCount == 0 }
+        theirs.setAwareness(Data("typing".utf8), channel: "typing")
+        try await until("presence in the room") { mine!.peers(channel: "typing").map(\.userId) == ["ann"] }
+        XCTAssertEqual(bob.peers(channel: "typing"), [])
+
+        try theirs.runCommand("ask", model: "Line", id: line, payload: .object([:]))
+        try await until("the preview") { text() == "Hell" }
+        XCTAssertEqual(mine!.row("Line", line)?["text"], "Hell")
+        XCTAssertEqual(try mine!.rows(SyncbaseQuery("Line").select(["chatId"])).first?["text"], nil)
+        _ = try await Self.post("/\(made.id)/finish")
+        try await until("the answer") { text() == "Hello" && theirs.row("Line", line)?["text"] == "Hello" }
+        XCTAssertEqual(elsewhere.rowCount("Line"), 0)
+
+        // The workspace goes on by its own cursor, below that of the room.
+        for n in 0 ..< 3 { try ann.create("Task", id: id(), fields: ["title": .string("u\(n)")], syncGroups: ["team:a"]) }
+        try await until("the workspace") { bob.rowCount("Task") == 8 }
+
+        weak var freed = mine
+        bob.closeRoom("chat:\(chat)")
+        XCTAssertEqual(mine!.connectionState, .connected)
+        try mine!.update("Line", id: line, fields: ["text": "last"])
+        bob.closeRoom("chat:\(chat)")
+        try await until("the last write") { theirs.row("Line", line)?["text"] == "last" && mine!.connectionState == .disconnected }
+        mine = nil
+        lines = nil
+        try await until("the room is free") { freed == nil }
+        let again = try bob.openRoom("chat:\(chat)")
+        try await until("the room again") { again.row("Line", line)?["text"] == "last" }
+
+        bob.disconnect()
+        XCTAssertEqual(again.connectionState, .disconnected)
+        try theirs.update("Line", id: line, fields: ["text": "while away"])
+        try await bob.connect()
+        try await until("the room after a reconnect") { again.row("Line", line)?["text"] == "while away" }
+    }
+
+    func testARoomIsEmptyOnceAccessEnds() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        let key = "chat:\(id())"
+        let theirs = try ann.openRoom(key), mine = try bob.openRoom(key)
+        try theirs.create("Line", id: id(), fields: ["chatId": .string(String(key.dropFirst(5))), "text": "secret"])
+        try await until("the line") { mine.rowCount("Line") == 1 }
+        _ = try await Self.post("/\(made.id)/close?user=bob&room=\(key)")
+        try await until("access ends") { mine.isRevoked && mine.rowCount("Line") == 0 }
+        XCTAssertThrowsError(try mine.create("Line", id: id(), fields: ["text": "late"]))
+        XCTAssertEqual(bob.connectionState, .connected)
+        XCTAssertFalse(theirs.isRevoked)
+        // Refused at the door this time.
+        let again = try bob.openRoom(key)
+        XCTAssertFalse(again === mine)
+        try await until("the refusal") { again.isRevoked }
+    }
+
+    func testClearForgetsTheRoomsAndTheToken() async throws {
+        actor Backend {
+            var asked = 0
+            func token() -> String {
+                asked += 1
+                return "until:\(Int(Date().timeIntervalSince1970 * 1000) + 3_600_000)"
+            }
+        }
+        let made = try await workspace(), backend = Backend()
+        let ann = try client(made, "ann", token: { await backend.token() }), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        let open = id(), closing = id(), line = id()
+        let stays = try ann.openRoom("chat:\(open)"), goes = try ann.openRoom("chat:\(closing)")
+        let theirs = try bob.openRoom("chat:\(closing)")
+        try stays.create("Line", id: line, fields: ["chatId": .string(open), "text": "saved"])
+        try await until("the rooms") { stays.pendingCount == 0 && stays.connectionState == .connected && goes.connectionState == .connected }
+        ann.disconnect()
+        let unsent = try goes.create("Line", id: id(), fields: ["chatId": .string(closing), "text": "unsent"])
+        // It waits for the answer to its write.
+        ann.closeRoom("chat:\(closing)")
+        try await ann.clear()
+        XCTAssertEqual(goes.rejections.map(\.clientEventId), [unsent])
+        XCTAssertEqual([goes.rowCount("Line"), stays.rowCount("Line")], [0, 0])
+
+        try await ann.connect()
+        try await until("the open room") { stays.row("Line", line)?["text"] == "saved" }
+        let asked = await backend.asked
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(goes.connectionState, .disconnected)
+        try bob.create("Task", id: id(), fields: ["title": "after"], syncGroups: ["team:a"])
+        try await until("a later write") { ann.rowCount("Task") == 1 }
+        XCTAssertEqual(theirs.rowCount("Line"), 0)
+    }
+
+    func testAUserWhoseConnectionsEndedGetsTheRowsBackIfTheServerStillAcceptsThem() async throws {
+        let made = try await workspace(), ann = try client(made, "ann"), bob = try client(made, "bob", groups: nil)
+        try ann.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await bob.connect()
+        for client in [ann, bob] {
+            try await until("the row") { client.rowCount("Task") == 1 }
+            _ = try await Self.post("/\(made.id)/disconnect?user=\(client.config.userId)")
+            try await until("it leaves") { client.rowCount("Task") == 0 }
+            try await until("it comes back") { client.rowCount("Task") == 1 }
+        }
+        _ = try await Self.post("/\(made.id)/disconnect?user=ann&refuse=1")
+        try await until("the refusal") { ann.rowCount("Task") == 0 }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(ann.rowCount("Task"), 0)
+        XCTAssertNotEqual(ann.connectionState, .connected)
+    }
+
+    func testAClientFollowsAServerThatStartedOver() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann")
+        try await ann.connect()
+        for n in 0 ..< 5 { try ann.create("Task", id: id(), fields: ["title": .string("t\(n)")], syncGroups: ["team:a"]) }
+        try await until("the writes") { ann.pendingCount == 0 }
+        _ = try await Self.post("/\(made.id)/reset")
+        try await until("the empty workspace") { ann.connectionState == .connected && ann.rowCount("Task") == 0 }
+        let bob = try client(made, "bob")
+        try await bob.connect()
+        try bob.create("Task", id: id(), fields: ["title": "new"], syncGroups: ["team:a"])
+        try await until("its first write") { ann.rowCount("Task") == 1 }
+    }
+
+    func testAClientGoesOnWithANewToken() async throws {
+        actor Backend {
+            var asked = 0
+            func token() -> String {
+                asked += 1
+                return "until:\(Int(Date().timeIntervalSince1970 * 1000) + (asked == 1 ? 1500 : 3_600_000))"
+            }
+        }
+        let made = try await workspace(), backend = Backend()
+        let ann = try client(made, "ann", token: { await backend.token() })
+        try await ann.connect()
+        let room = try ann.openRoom("chat:\(id())")
+        try await until("the room") { room.connectionState == .connected }
+        var asked = await backend.asked
+        XCTAssertEqual(asked, 1)
+        try await Task.sleep(for: .seconds(1.6))
+        let task = id()
+        try ann.create("Task", id: task, fields: ["title": "later"], syncGroups: ["team:a"])
+        try await until("the write is confirmed") { ann.pendingCount == 0 && ann.connectionState == .connected && room.connectionState == .connected }
+        asked = await backend.asked
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(ann.rejections, [])
+    }
+}
+
+private extension SyncbaseClient {
+    func rowCount(_ model: String) -> Int { (try? rows(SyncbaseQuery(model)).count) ?? -1 }
 }

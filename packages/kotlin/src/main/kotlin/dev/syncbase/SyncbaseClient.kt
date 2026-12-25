@@ -475,7 +475,10 @@ class SyncbaseClient(
                 val lacks = JSONObject(engine.confirmGroups(given)).getBoolean("lacks")
                 changed()
                 if (lost || lacks) bootstrap()
-                catchUp(if (ack.has("headSeq")) ack.getLong("headSeq") else null, vector)
+                // A server that is behind this replica started over: only an answer without a target says so.
+                val head = if (ack.has("headSeq")) ack.getLong("headSeq") else null
+                val startedOver = vector == null && head != null && head < engine.headSeq().toLong()
+                catchUp(if (startedOver) null else head, vector)
             }
             early.forEach { receive(it) }
             this@SyncbaseClient.link = link
@@ -655,7 +658,8 @@ class SyncbaseClient(
             val body = if (hashes.length() > 500) JSONObject().put("subscriptions", hashes) else null
             if (body == null) query["subscriptions"] = hashes.join(",")
             val page = fetch("sync/delta", query, body, wholeMs = ANSWER_MS)
-            if (page.optBoolean("rebootstrapRequired") || (page.optJSONArray("rebootstrapPartitions")?.length() ?: 0) > 0) {
+            val behind = before.isEmpty() && page.optLong("headSeq", from) < from
+            if (behind || page.optBoolean("rebootstrapRequired") || (page.optJSONArray("rebootstrapPartitions")?.length() ?: 0) > 0) {
                 if (replaced || target !== engine) throw IOException("the server asked for a second bootstrap")
                 replaced = true
                 bootstrap()
@@ -698,7 +702,9 @@ class SyncbaseClient(
             "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
             "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
             "revoke" -> granted?.let {
-                val allowed = it - frame.optJSONArray("removedGroups")?.strings().orEmpty().toSet()
+                // "all": the server closes this connection too. The next one asks for the same groups again.
+                val allowed = if (frame.opt("removedGroups") == "all") emptyList()
+                    else it - frame.optJSONArray("removedGroups")?.strings().orEmpty().toSet()
                 granted = allowed
                 replica.withLock { engine.purgeUnauthorizedRows(allowed) }
                 changed()

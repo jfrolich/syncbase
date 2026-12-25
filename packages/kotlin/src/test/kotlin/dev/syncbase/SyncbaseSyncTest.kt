@@ -458,6 +458,11 @@ class SyncbaseSyncTest {
         control("revoke?user=carl&group=team:b")
         until("the rows of a group taken away leave") { bob.count("Task") == 0 }
         assertEquals(2, ann.count("Task"))
+        control("disconnect?user=ann")
+        until("all rows leave") { ann.count("Task") == 0 }
+        until("the server still accepts ann: they come back") { ann.count("Task") == 2 }
+        control("disconnect?user=ann&refuse=1")
+        until("the server refuses ann") { ann.count("Task") == 0 && ann.lastError.value.toString().contains("401") }
     }
 
     @Test
@@ -502,5 +507,20 @@ class SyncbaseSyncTest {
         assertEquals(303, bob.count("Task"))
         assertEquals(ann.partitionSeqs.value, bob.partitionSeqs.value)
         assertEquals(emptyList(), ann.rejections.value + bob.rejections.value)
+    }
+
+    @Test
+    fun aClientFollowsAServerThatStartedOver() = runBlocking {
+        val workspace = Workspace("standalone")
+        val ann = workspace.client("ann")
+        ann.connect()
+        repeat(5) { ann.task("t$it") }
+        until("the writes") { ann.pendingCount.value == 0 }
+        workspace.control("reset")
+        until("the empty workspace") { ann.connectionState.value == SyncbaseConnectionState.CONNECTED && ann.count("Task") == 0 }
+        val bob = workspace.client("bob")
+        bob.connect()
+        bob.task("new")
+        until("its first write") { ann.count("Task") == 1 }
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/wasm-blood",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "description": "Syncbase's Blood engine compiled to WebAssembly, with the API of @syncbase/wasm",
   "license": "Apache-2.0",

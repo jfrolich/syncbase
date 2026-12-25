@@ -228,8 +228,9 @@ export class RoomSequencerDO {
         if (otherFormat) {
           console.warn("room reset: manifest format", format, "expected", MANIFEST_FORMAT_VERSION, id.name);
           await this.deleteObjects(id);
-          // Clients of the old room reconnect, and bootstrap again from the new one.
-          await fanout.fetch("https://fanout/close-all", { method: "POST", headers: { [ROOM_HEADER]: id.name } }).catch(() => null);
+          // Clients of the old room reconnect, and bootstrap again from the new one (4410 of
+          // `/close-all` would keep them away).
+          await fanout.fetch("https://fanout/drop-sockets", { method: "POST", headers: { [ROOM_HEADER]: id.name } }).catch(() => null);
         }
         await storage.deleteAll();
         storage.sql.exec("CREATE TABLE IF NOT EXISTS room_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
@@ -610,8 +611,8 @@ export class RoomFanoutDO {
       return new Response("ok");
     }
     if (url.pathname === "/drop-sockets" && request.method === "POST") {
-      // Test hook (the Worker only routes here with TEST_HOOKS set): 1012 is "service restart".
-      for (const ws of this.ctx.getWebSockets()) ws.close(1012, "dropped for a test");
+      // The room started over, or a test asks: 1012 is "service restart", so clients come back.
+      for (const ws of this.ctx.getWebSockets()) ws.close(1012, "service restart");
       return new Response("ok");
     }
     if (url.pathname === "/stats") {

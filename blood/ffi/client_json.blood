@@ -758,6 +758,7 @@ priv fn put_model(mut w: std.json.Writer, m: view syncbase.core.Json) fails { Fa
     w.end_array()
     put_or(mut w, "loadStrategy", member(m, "loadStrategy"))
     put_or(mut w, "name", member(m, "name"))
+    put_present(mut w, "scope", member(m, "scope"))
     w.end_object()
 }
 

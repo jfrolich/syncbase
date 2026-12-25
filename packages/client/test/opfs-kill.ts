@@ -152,7 +152,7 @@ const LIST = { model: "Issue", indexName: "teamId", keyValue: "eng" };
 const migrations = [{ fromVersion: 1, toVersion: 2, up: (row: any) => row,
   upOp: (op: MutationOp) => op.op === "put" ? { ...op, fields: { ...op.fields, title: `${op.fields.title}+` } } : op }];
 
-export const SCENARIOS = ["first load", "rebootstrap", "group lost", "group gained", "group lost and gained", "migration", "new models",
+export const SCENARIOS = ["first load", "rebootstrap", "server started over", "group lost", "group gained", "group lost and gained", "migration", "new models",
   "clear", "clear in a first load", "clear in a rebootstrap"] as const;
 export interface KillCase {
   scenario: (typeof SCENARIOS)[number];
@@ -164,6 +164,8 @@ export interface KillCase {
 interface World {
   workspace: ScriptedServer;
   scope: ScriptedServer | null;
+  /** The servers before they started over with an empty log. */
+  old?: World;
 }
 
 const put = (model: string, name: string, syncGroups: string[], fields: Record<string, unknown> = {}) =>
@@ -255,25 +257,33 @@ function wrongOnline({ workspace, scope }: World, host: OpfsWorkerHost): string[
 }
 
 /** Why a replica nothing has reached yet is not a state the server had, for the groups and cursors it was saved with. */
-function wrongOffline({ workspace, scope }: World, host: OpfsWorkerHost): string[] {
+function wrongOffline(world: World, host: OpfsWorkerHost): string[] {
   const got = shown(decodeRows(host.engine!.exportConfirmedRows!(false)));
   if (!host.syncGroups) return difference(got, new Map());
+  const of = (rows: Map<string, string>, wrong: typeof wrongWorkspace) =>
+    [world, ...(world.old ? [world.old] : [])].map((w) => wrong(w, host, rows)).sort((a, b) => a.length - b.length)[0]!;
+  return [...of(only(got, (m) => m !== "Message"), wrongWorkspace), ...of(only(got, (m) => m === "Message"), wrongRoom)];
+}
+
+function wrongWorkspace({ workspace }: World, host: OpfsWorkerHost, got: Map<string, string>): string[] {
   const then = fork(workspace, (ev) => ev.seq <= (ev.partitionId ? host.partitionSeqs[ev.partitionId] ?? 0 : host.workspaceCursor), host.syncGroups!);
   const all = shown(then.rows(host.syncGroups!));
   const list = host.engine!.holdsSlice(LIST.model, LIST.indexName, LIST.keyValue);
   const eng = shown(then.partial({ ...LIST, syncGroups: host.syncGroups!, schemaVersion: 1 }).rows);
-  const cursor = host.scopeSeqs[SCOPE];
-  // A lost group sets the room's cursor to 0: its rows, of any earlier moment, stay on screen until the next snapshot.
-  const room = (rows: Map<string, string>) => !scope || cursor === undefined ? difference(rows, new Map())
-    : cursor === 0 ? scope.log.map(({ seq }) => difference(rows, shown(fork(scope, (ev) => ev.seq <= seq).rows([]))).filter((d) => d.startsWith("shows"))).sort((a, b) => a.length - b.length)[0]!
-    : difference(rows, shown(fork(scope, (ev) => ev.seq <= cursor).rows([])));
   return [
     ...difference(only(got, isInstant), only(all, isInstant)),
     ...difference(only(got, isNew), only(all, isNew)).filter((d) => d.startsWith("shows")),
     // Rows of a list whose load had not ended are there without it.
     ...difference(only(got, (m) => m === "Issue"), list ? eng : new Map()).filter((d) => list || !eng.has(d.slice(6))),
-    ...room(only(got, (m) => m === "Message")),
   ];
+}
+
+function wrongRoom({ scope }: World, host: OpfsWorkerHost, got: Map<string, string>): string[] {
+  const cursor = host.scopeSeqs[SCOPE];
+  if (!scope || cursor === undefined) return difference(got, new Map());
+  // A lost group sets the room's cursor to 0: its rows, of any earlier moment, stay on screen until the next snapshot.
+  if (cursor === 0) return scope.log.map(({ seq }) => difference(got, shown(fork(scope, (ev) => ev.seq <= seq).rows([]))).filter((d) => d.startsWith("shows"))).sort((a, b) => a.length - b.length)[0]!;
+  return difference(got, shown(fork(scope, (ev) => ev.seq <= cursor).rows([])));
 }
 
 interface Kill {
@@ -297,7 +307,7 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
     scope = new ScriptedServer(wasm, schema);
     scope.commit([0, 1, 2].map((i) => put("Message", `m${i}`, [], { sessionId: SESSION })));
   }
-  const world = { workspace, scope };
+  const world: World = { workspace, scope };
   const disk = createSyncAccessOpfs();
   const before = open(world, disk.root, 1, models);
   if (!scenario.endsWith("first load")) {
@@ -316,13 +326,23 @@ async function prepare({ scenario, partitions, scoped }: KillCase) {
   // While the app was closed.
   workspace.commit([patch("Team", "g:1-0", "changed"), del("Team", "g:1-1"), put("Team", "new", ["g:1"]), patch("Issue", "g:1-i0", "changed"), del("Issue", "g:1-i1")]);
   scope?.commit([patch("Message", "m0", "changed"), del("Message", "m1")]);
+  if (scenario === "server started over") {
+    world.old = { workspace, scope };
+    world.workspace = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+    world.workspace.commit([put("Session", "session", ["g:1"]), ...["all", "again"].map((t) => put("Team", t, [])), put("Team", "g:1-0", ["g:2"]),
+      ...["g:1-2", "g:1-3"].map((t) => put("Team", t, ["g:1"])), put("Issue", "g:1-i0", ["g:1"], { teamId: "eng" })]);
+    if (scope) {
+      world.scope = new ScriptedServer(wasm, schema);
+      world.scope.commit([put("Message", "m2", [], { sessionId: SESSION })]);
+    }
+  }
   if (scenario.endsWith("rebootstrap")) workspace.trimmedBelow = partitions ? Math.max(...Object.values(workspace.partitionSeqs)) : workspace.seq;
   if (scenario.startsWith("group lost")) workspace.access!.delete("g:2");
   if (scenario.startsWith("group") && scenario.endsWith("gained")) workspace.access!.add("g:3");
   return { world, files: disk.files };
 }
 
-const clone = ({ workspace, scope }: World): World => ({ workspace: fork(workspace), scope: scope && fork(scope) });
+const clone = ({ workspace, scope, old }: World): World => ({ workspace: fork(workspace), scope: scope && fork(scope), ...(old && { old }) });
 
 /**
  * The session under test on a copy of `files`: it opens, syncs, sends the edit, sees a live change,
@@ -383,7 +403,7 @@ async function reopen(kill: Kill, world: World, scenario: KillCase["scenario"]):
     const log = new Set<CommittedEvent>(srv.log.slice(0, n));
     return fork(srv, (ev) => log.has(ev));
   };
-  const then: World = { workspace: cut(world.workspace, kill.logs[0]), scope: world.scope && cut(world.scope, kill.logs[1]) };
+  const then: World = { ...world, workspace: cut(world.workspace, kill.logs[0]), scope: world.scope && cut(world.scope, kill.logs[1]) };
   const problems: string[] = [];
   const offline = async (when: string, files: Map<string, Uint8Array>) => {
     const host = new OpfsWorkerHost(wasm, { getOpfsRoot: async () => createSyncAccessOpfs(new Map(files)).root, idleFlushMs: 0, schemaVersion, migrations });

@@ -259,7 +259,8 @@ export class ScopeSources {
             await snapshot();
             if (!target) return;
           }
-          await catchUp(target?.headSeq);
+          // A server that is behind this replica started over: only an answer without a target says so.
+          await catchUp(target && target.headSeq < cursor() ? undefined : target?.headSeq);
         },
         drained: () => drain(true),
       });
@@ -290,6 +291,11 @@ export class ScopeSources {
       const row = host.engine!.getConfirmed!(model, id);
       if (!row || isRowDeleted(decodeRow(row))) this.remove(this.slot(host, key), true);
     }
+  }
+
+  /** The server ended the user's access: the rooms that are open close until a tab attaches them again. */
+  revokeOpen() {
+    for (const s of this.slots.values()) if (s.transport) this.remove(s, true);
   }
 
   private trim(host: OpfsWorkerHost) {

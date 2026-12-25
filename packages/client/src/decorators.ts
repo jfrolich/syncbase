@@ -262,9 +262,15 @@ export interface ModelOptions<T = any> extends ModelSource {
   loadStrategy?: LoadStrategy;
   indexes?: IndexSchema[];
   allowedSyncGroupPrefixes?: string[];
-  /** Declarative `{field}` sync-group templates (used by SchemaIR extraction & diffing). */
+  /** Declarative form of `syncGroups`: `{field}` is replaced by the row's value. `syncGroups` wins when both are set. */
   syncGroupTemplates?: string[];
   syncGroups?: (instance: T) => string[];
+}
+
+/** The groups that templates give a row, as the engine's `eval_sync_groups` computes them. */
+function templateSyncGroups(templates: readonly string[] = []): ModelMeta["syncGroupsFn"] {
+  if (templates.length === 0) return undefined;
+  return (row) => templates.map((t) => t.replace(/\{([A-Za-z0-9_]+)\}/g, (_, field: string) => String(row[field])));
 }
 
 /**
@@ -291,7 +297,7 @@ export function model<T = any>(options: ModelOptions<T> = {}) {
       indexes: (options.indexes ?? []).map((i) => ({ name: i.name, fields: [...i.fields] })),
       allowedSyncGroupPrefixes: options.allowedSyncGroupPrefixes ?? [],
       syncGroupTemplates: [...(options.syncGroupTemplates ?? [])],
-      syncGroupsFn: options.syncGroups,
+      syncGroupsFn: options.syncGroups ?? templateSyncGroups(options.syncGroupTemplates),
     };
     classMetaMap.set(target, modelMeta);
     // Attach symbol lookup as well for environments inspecting metadata directly.

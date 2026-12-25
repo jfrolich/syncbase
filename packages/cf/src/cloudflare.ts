@@ -118,12 +118,20 @@ export interface CloudflareHost<E> {
   ScopedRoomDO: ObjectClass<E, "SCOPED_ROOM">;
   fetch(request: Request, env: E): Promise<Response>;
   scheduled(event: unknown, env: E): Promise<void>;
+  /**
+   * End what a user's open connections may still see and write, in the workspace and its rooms:
+   * `syncGroups`, or everything without it. Call it after `authenticate` refuses the user (or no
+   * longer gives those groups), or their client connects again with the token it has.
+   */
+  revokeAccess(env: E, access: { workspaceId: string; userId: string; syncGroups?: string[] }): Promise<void>;
 }
 export interface CloudflareBindings {
   SYNCBASE_R2: R2BucketLike;
   SEQUENCER: Namespace<SequencerWorkerClient & SequencerRpcClient & Operations & Pick<WorkspaceSequencer, "commitProjection"> & { compact(): Promise<void> }>;
-  FANOUT: Namespace<Upgrade & FanoutTarget & { submitMutations(entry: CommitBatchEntry): Promise<ServerBatch> }>;
-  SCOPED_ROOM?: Namespace<Upgrade & ScopedRoomClient & Operations>;
+  FANOUT: Namespace<Upgrade & FanoutTarget & { submitMutations(entry: CommitBatchEntry): Promise<ServerBatch>;
+    noteRoom(userId: string, scopeKey: string, expiresAt?: number): void | Promise<void>;
+    revokeUser(userId: string, removedGroups?: string[]): Promise<void> }>;
+  SCOPED_ROOM?: Namespace<Upgrade & ScopedRoomClient & Operations & Pick<ScopedSyncRoom, "revokeUser">>;
   COMPACT_WORKSPACES?: string;
   SYNCBASE_MAX_FILE_BYTES?: string;
 }
@@ -140,7 +148,7 @@ function identity(ctx: State): string {
 
 function upgrade(stub: Upgrade, request: Request, auth: AuthenticatedUser, readOnly = false) {
   const headers = new Headers(request.headers);
-  headers.set("x-sb-attachment", encodeURIComponent(JSON.stringify({ userId: auth.userId, syncGroups: auth.syncGroups,
+  headers.set("x-sb-attachment", encodeURIComponent(JSON.stringify({ userId: auth.userId, syncGroups: auth.syncGroups, expiresAt: auth.expiresAt,
     clientId: new URL(request.url).searchParams.get("clientId") ?? crypto.randomUUID(), subscriptions: [], readOnly })));
   return stub.fetch(new Request(request, { headers }));
 }
@@ -200,9 +208,14 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
   }
   class FanoutDO extends options.DurableObject {
     readonly #fanout: WorkspaceFanout;
+    readonly #sql: State["storage"]["sql"];
+    readonly #room: (scopeKey: string) => Pick<ScopedSyncRoom, "revokeUser">;
     constructor(ctx: State, env: Env) {
       super(ctx, env);
       const id = identity(ctx);
+      this.#sql = ctx.storage.sql;
+      this.#sql.exec("CREATE TABLE IF NOT EXISTS sb_user_rooms (user_id TEXT, scope_key TEXT, expires_at INTEGER, PRIMARY KEY (user_id, scope_key))");
+      this.#room = key => env.SCOPED_ROOM!.getByName(JSON.stringify([id, key]));
       const seq = () => env.SEQUENCER.getByName(id);
       this.#fanout = new WorkspaceFanout(ctx, {
         getHeadSeq: groups => seq().getHeadSeq!(groups),
@@ -214,6 +227,18 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     webSocketClose(ws: HibernatableWebSocket) { this.#fanout.onWebSocketClose(ws); }
     broadcastDelta(...args: Parameters<FanoutTarget["broadcastDelta"]>) { return this.#fanout.broadcastDelta(...args); }
     submitMutations(entry: CommitBatchEntry) { return this.#fanout.submitMutations(entry); }
+    /** A room is an object of its own: `revokeUser` finds the ones a user may be connected to here. */
+    noteRoom(userId: string, scopeKey: string, expiresAt?: number) {
+      this.#sql.exec("DELETE FROM sb_user_rooms WHERE expires_at <= ?", Date.now());
+      this.#sql.exec("INSERT OR REPLACE INTO sb_user_rooms VALUES (?, ?, ?)", userId, scopeKey, expiresAt ?? null);
+    }
+    async revokeUser(userId: string, removedGroups?: string[]) {
+      if (removedGroups) await this.#fanout.revokeSyncGroups(userId, removedGroups);
+      else this.#fanout.disconnectUser(userId);
+      const rooms = this.#sql.exec<{ scope_key: string }>("SELECT scope_key FROM sb_user_rooms WHERE user_id = ?", userId).toArray();
+      await Promise.all(rooms.map(r => this.#room(r.scope_key).revokeUser(userId, removedGroups)));
+      if (!removedGroups) this.#sql.exec("DELETE FROM sb_user_rooms WHERE user_id = ?", userId);
+    }
   }
   class ScopedRoomDO extends options.DurableObject {
     #room!: ScopedSyncRoom;
@@ -238,6 +263,7 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
     webSocketClose(ws: HibernatableWebSocket) { this.#room.onWebSocketClose(ws); }
     alarm() { return this.#alarm.alarm(); }
     isDeleted() { return this.#room.isDeleted(); }
+    revokeUser(userId: string, removedGroups?: string[]) { return this.#room.revokeUser(userId, removedGroups); }
     updateScopeAcl(acl: ScopeAcl) { return this.#alarm.admit(() => this.#room.updateScopeAcl(acl)); }
     submitMutations(entry: CommitBatchEntry) { return this.#room.submitMutations(entry); }
     readScopeHotRows(model?: string) { return this.#room.readScopeHotRows(model); }
@@ -268,10 +294,14 @@ export function createCloudflareSyncbase<Env extends CloudflareBindings>(app: Sy
         getFanout: (e, id) => ({ submitMutations: entry => e.FANOUT.getByName(id).submitMutations(entry) }),
         upgradeToFanout: (req, e, auth) => upgrade(e.FANOUT.getByName(auth.workspaceId), req, auth),
         getScopeRoom: env.SCOPED_ROOM && ((e, id, key) => e.SCOPED_ROOM!.getByName(JSON.stringify([id, key]))),
-        upgradeToScope: (req, e, auth, key, _, readOnly) => upgrade(e.SCOPED_ROOM!.getByName(JSON.stringify([auth.workspaceId, key])), req, auth, readOnly),
+        upgradeToScope: async (req, e, auth, key, _, readOnly) => {
+          await e.FANOUT.getByName(auth.workspaceId).noteRoom(auth.userId, key, auth.expiresAt);
+          return upgrade(e.SCOPED_ROOM!.getByName(JSON.stringify([auth.workspaceId, key])), req, auth, readOnly);
+        },
       });
       return worker.fetch(request, env);
     },
+    revokeAccess: (env: Env, { workspaceId, userId, syncGroups }) => env.FANOUT.getByName(workspaceId).revokeUser(userId, syncGroups),
     async scheduled(_event: unknown, env: Env) {
       for (const name of (env.COMPACT_WORKSPACES ?? "").split(",").map(s => s.trim()).filter(Boolean)) {
         await env.SEQUENCER.getByName(name).compact();

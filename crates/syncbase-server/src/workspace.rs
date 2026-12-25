@@ -625,16 +625,22 @@ impl Workspace {
     // -----------------------------------------------------------------------
 
     /// Commit `req` with the writes of every other request waiting now;
-    /// resolves once its group is durable.
-    pub async fn commit(&self, req: CommitRequest) -> std::result::Result<CommitOutcome, String> {
+    /// resolves once its group is durable. Requests commit in the order of
+    /// the calls, not of the awaits.
+    pub fn commit(
+        &self,
+        req: CommitRequest,
+    ) -> impl std::future::Future<Output = std::result::Result<CommitOutcome, String>> + Send + use<> {
         self.warm(&req);
         let (tx, rx) = oneshot::channel();
-        {
-            let commits = self.commits.lock();
-            let sender = commits.as_ref().ok_or(CLOSED)?;
-            sender.send((req, tx)).map_err(|_| "writer stopped")?;
+        let sent = match self.commits.lock().as_ref() {
+            Some(sender) => sender.send((req, tx)).map_err(|_| "writer stopped"),
+            None => Err(CLOSED),
+        };
+        async move {
+            sent?;
+            rx.await.map_err(|_| "writer stopped".to_string())?
         }
-        rx.await.map_err(|_| "writer stopped".to_string())?
     }
 
     /// Read the rows `req` writes (and forget them): the writer, which reads
@@ -1794,6 +1800,44 @@ mod tests {
             answers += usize::from(text.contains(r#""type":"result""#));
         }
         assert_eq!(ws.head_seq(), 200);
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Writes of one socket commit in the order they came, though each waits for its own answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_writes_of_a_socket_commit_in_their_order() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let root = temp("order");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        let (addr, _task) = crate::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let ws = server.workspace("default").unwrap();
+        let url = format!("ws://{addr}/sync/ws?user=u&groups=a");
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let sent: Vec<String> = (0..50).map(|i| format!("c{i}")).collect();
+        for id in &sent {
+            let text = format!(
+                r#"{{"type":"mutate","id":"{id}","mutations":[{{"clientEventId":"{id}","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
+                rid("1")
+            );
+            socket.feed(Message::Text(text.into())).await.unwrap();
+        }
+        socket.flush().await.unwrap();
+        let mut answers = 0;
+        while answers < sent.len() {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+            let text = frame.unwrap().unwrap().unwrap().into_text().unwrap();
+            answers += usize::from(text.contains(r#""type":"result""#));
+        }
+        let events = ws.delta(0, &[], 100).unwrap().events;
+        let committed: Vec<String> = events
+            .iter()
+            .filter_map(|e| e.event.client_event_id.clone())
+            .collect();
+        assert_eq!(committed, sent);
         server.close();
         let _ = std::fs::remove_dir_all(&root);
     }
