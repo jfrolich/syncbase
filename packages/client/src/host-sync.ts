@@ -510,8 +510,11 @@ export class HostSync {
     }, { asked: groups });
   }
 
-  /** `removed`: only those leave the replica. Without it, every group outside the tabs' union does. `asked`: see `renew`. */
-  private changeGroups(update: () => void, { asked, removed }: { asked?: SyncGroups; removed?: Set<string> }): Promise<number> {
+  /**
+   * `removed`: only those leave the replica; with `"all"` the rows of every group do, and the tabs go
+   * on asking for them. Without it, every group outside the tabs' union leaves. `asked`: see `renew`.
+   */
+  private changeGroups(update: () => void, { asked, removed }: { asked?: SyncGroups; removed?: Set<string> | "all" }): Promise<number> {
     const run = this.groupTransition.then(() => {
       update();
       return this.applyGroups(true, removed);
@@ -525,8 +528,17 @@ export class HostSync {
     });
   }
 
-  /** The server revoked groups: they leave every tab's set, and the replica of tabs that ask for all. */
-  private async revoke(removed: string[]): Promise<void> {
+  /**
+   * The server revoked groups: they leave every tab's set, and the replica of tabs that ask for all.
+   * `"all"`: it ended the user's connections. The rows go, and the next hello names the groups the
+   * user still has. The open rooms stay closed, also when this comes before their own `scope_revoked`.
+   */
+  private async revoke(removed: SyncGroups): Promise<void> {
+    if (removed === "all") {
+      this.scopes.revokeOpen();
+      await this.changeGroups(() => {}, { removed });
+      return;
+    }
     const gone = new Set(removed);
     await this.changeGroups(() => {
       for (const t of this._tabs.values()) {
@@ -866,7 +878,7 @@ export class HostSync {
     this.pushStatus();
   }
 
-  onRevoke(groups: string[]): void {
+  onRevoke(groups: SyncGroups): void {
     void this.revoke(groups).catch((err: unknown) => this.fail(err));
   }
 
@@ -1123,14 +1135,15 @@ export class HostSync {
    * them). The groups the replica was saved with are asked for too, and the server's answer says
    * which of them the user still has (`confirmGroups`).
    */
-  private async applyGroups(revoking = false, removed?: Set<string>) {
+  private async applyGroups(revoking = false, removed?: Set<string> | "all") {
+    const stays = (g: string) => !(removed instanceof Set && removed.has(g));
     const prev = this._requestedGroups ?? this._host?.syncGroups ?? null;
     const union = this.unionGroups();
     const next = union === "all" || prev === null || (revoking && !removed) ? union
       : prev === "all" ? prev
-      : [...new Set([...prev, ...union])].filter(g => !removed?.has(g)).sort();
+      : [...new Set([...prev, ...union])].filter(stays).sort();
     // Of all groups, only those the server took away go.
-    const keeps = next === "all" ? !removed : prev !== null && prev !== "all" && prev.every(g => next.includes(g));
+    const keeps = removed !== "all" && (next === "all" ? !removed : prev !== null && prev !== "all" && prev.every(g => next.includes(g)));
     if (!this.purgePending && this._requestedGroups && keeps && JSON.stringify(next) === JSON.stringify(prev)) return;
     // Invalidate reads before yielding. Even a superseded transition must run
     // its purge: the successor only knows which groups it removed itself.
@@ -1148,8 +1161,9 @@ export class HostSync {
       if (!this.purgePending && (!revoking || keeps)) return 0;
       this.purgePending = true;
       let n = 0;
-      await this.dropping(host, () => { n = host.purge(next === "all" ? (host.syncGroups ?? []).filter(g => !removed?.has(g)) : next); });
-      if (this.hasProvisionalState()) {
+      await this.dropping(host, () => { n = host.purge(removed === "all" ? [] : next === "all" ? (host.syncGroups ?? []).filter(stays) : next); });
+      // The server may refuse the user now: the next hello repairs those rows (`confirmGroups`).
+      if (removed !== "all" && this.hasProvisionalState()) {
         await this.rebootstrap(this._auth.signal, next);
         await this.replayProvisional(host);
       }

@@ -191,6 +191,20 @@ test.each(["revoke", "reconnect"])("a room whose rows went with a lost group loa
   host.host.dispose();
 });
 
+test("a room stays closed after the server ended the user's connections, and the workspace comes back", async () => {
+  const { store, socket, transport, wait, settle, host } = await setup();
+  store.attachScope(key);
+  await wait("live");
+  const { connect } = transport.calls;
+  // The room's own `scope_revoked` can arrive later than this.
+  transport.revoke("all");
+  await wait("revoked");
+  await settle();
+  expect([transport.connected, transport.calls.connect, socket.calls.connect]).toEqual([true, connect + 1, 1]);
+  expect(store.scopeStatus(key).state).toBe("revoked");
+  host.host.dispose();
+});
+
 test("a clear also forgets which rooms the user opened", async () => {
   const root = memoryOpfs();
   const { store, wait, settle, host } = await setup(root);

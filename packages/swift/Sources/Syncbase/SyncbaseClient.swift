@@ -1130,7 +1130,9 @@ public final class SyncbaseClient {
             case "scope_revoked":
                 endAccess()
             case "revoke":
-                if roomKey == nil, let removed = msg["removedGroups"] as? [String], let allowed = granted?.filter({ !removed.contains($0) }) {
+                // `"all"`: the server closes this connection too. The next one asks for the same groups again.
+                let removed = msg["removedGroups"] as? [String], all = msg["removedGroups"] as? String == "all"
+                if roomKey == nil, all || removed != nil, let allowed = granted?.filter({ !all && !removed!.contains($0) }) {
                     granted = allowed
                     changed(Self.affectedModels(try engine.purgeUnauthorizedRows(allowedGroups: allowed)))
                 }

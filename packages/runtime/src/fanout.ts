@@ -482,7 +482,8 @@ export class WorkspaceFanout implements FanoutTarget {
 
   /**
    * End a user's live connections: their clients drop the rows of every group they had. A room's
-   * client stays away (4403); the workspace's connects again, and `authenticate` decides. Returns how many sockets closed.
+   * client stays away (4403); the workspace's connects again with the groups the app asked for, and
+   * `authenticate` decides which rows come back. Returns how many sockets closed.
    */
   disconnectUser(userId: string): number {
     let closed = 0;
@@ -491,7 +492,7 @@ export class WorkspaceFanout implements FanoutTarget {
       if (att.userId !== userId) continue;
       const frame = this.scope
         ? { type: "scope_revoked", scopeKey: this.scope.key, reason: "access_revoked" }
-        : { type: "revoke", removedGroups: att.syncGroups };
+        : { type: "revoke", removedGroups: "all" };
       try { ws.send(att.binary ? encodeWire(frame) : JSON.stringify(frame)); } catch { /* disconnected */ }
       try { ws.close(4403, "access_revoked"); closed++; } catch { /* disconnected */ }
       this._sockets.delete(ws);

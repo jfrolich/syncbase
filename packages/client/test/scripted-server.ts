@@ -402,7 +402,7 @@ export class ScriptedTransport implements SyncTransport {
   private attempts = 0;
   readonly batches = new Set<Listener<ServerBatch>>();
   readonly conn = new Set<Listener<ConnectionState>>();
-  readonly revokes = new Set<Listener<string[]>>();
+  readonly revokes = new Set<Listener<SyncGroups>>();
   /** Calls made, for "no row crosses the main thread" accounting. */
   readonly calls = { bootstrap: 0, delta: 0, partial: 0, connect: 0, sent: 0, query: 0 };
   /** Hold `remoteQuery` answers until `releaseQueries` (a slow server). */
@@ -565,12 +565,19 @@ export class ScriptedTransport implements SyncTransport {
     this.conn.add(l);
     return () => this.conn.delete(l);
   }
-  onRevoke(l: Listener<string[]>) {
+  onRevoke(l: Listener<SyncGroups>) {
     this.revokes.add(l);
     return () => this.revokes.delete(l);
   }
 
-  revoke(groups: string[]): void {
+  /** `"all"`: the server ends the connection, as `disconnectUser` does. */
+  revoke(groups: SyncGroups): void {
+    if (groups === "all") {
+      if (!this.connected && !this.greeted) return;
+      this.server.givenGroups.push([]);
+      for (const l of this.revokes) l(groups);
+      return this.disconnect();
+    }
     for (const g of groups) this.server.access?.delete(g);
     // A closed socket cannot deliver a live revoke frame.
     if (!this.connected && !this.greeted) return;

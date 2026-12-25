@@ -293,6 +293,11 @@ export class ScopeSources {
     }
   }
 
+  /** The server ended the user's access: the rooms that are open close until a tab attaches them again. */
+  revokeOpen() {
+    for (const s of this.slots.values()) if (s.transport) this.remove(s, true);
+  }
+
   private trim(host: OpfsWorkerHost) {
     const keys = Object.keys(host.scopeSeqs);
     if (keys.length <= this.deps.limit()) return;

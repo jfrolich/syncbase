@@ -702,7 +702,9 @@ class SyncbaseClient(
             "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
             "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
             "revoke" -> granted?.let {
-                val allowed = it - frame.optJSONArray("removedGroups")?.strings().orEmpty().toSet()
+                // "all": the server closes this connection too. The next one asks for the same groups again.
+                val allowed = if (frame.opt("removedGroups") == "all") emptyList()
+                    else it - frame.optJSONArray("removedGroups")?.strings().orEmpty().toSet()
                 granted = allowed
                 replica.withLock { engine.purgeUnauthorizedRows(allowed) }
                 changed()

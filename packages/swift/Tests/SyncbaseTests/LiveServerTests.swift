@@ -414,6 +414,24 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(theirs.rowCount("Line"), 0)
     }
 
+    func testAUserWhoseConnectionsEndedGetsTheRowsBackIfTheServerStillAcceptsThem() async throws {
+        let made = try await workspace(), ann = try client(made, "ann"), bob = try client(made, "bob", groups: nil)
+        try ann.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await bob.connect()
+        for client in [ann, bob] {
+            try await until("the row") { client.rowCount("Task") == 1 }
+            _ = try await Self.post("/\(made.id)/disconnect?user=\(client.config.userId)")
+            try await until("it leaves") { client.rowCount("Task") == 0 }
+            try await until("it comes back") { client.rowCount("Task") == 1 }
+        }
+        _ = try await Self.post("/\(made.id)/disconnect?user=ann&refuse=1")
+        try await until("the refusal") { ann.rowCount("Task") == 0 }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(ann.rowCount("Task"), 0)
+        XCTAssertNotEqual(ann.connectionState, .connected)
+    }
+
     func testAClientFollowsAServerThatStartedOver() async throws {
         let made = try await workspace()
         let ann = try client(made, "ann")

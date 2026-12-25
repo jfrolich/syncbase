@@ -294,6 +294,45 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
+  test("a user whose connections the server ended gets the rows back if it still accepts them", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-ended-"));
+    let accepts = true, connects = 0;
+    const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0,
+      authenticate: () => { connects++; return accepts ? { workspaceId: "org", userId: "alice", syncGroups: ["a", "b"] } : null; } });
+    const wasm = await loadSyncbaseWasm() as unknown as RustWasmModule;
+    const hosts = [0, 1].map(() => createInProcessHost({ models: [Memo], wasm, retryBaseDelayMs: 5, opfsOptions: { getOpfsRoot: async () => null } }));
+    const tab = (host: number, syncGroups: string[] | "all") => new SyncedStore({ models: [Memo], userId: "alice", syncGroups,
+      host: { connect: hosts[host]!.connect, dbName: hosts[host]!.dbName, upstream: true, transport: { baseUrl: srv.url } } });
+    const stores = [tab(0, ["a"]), tab(0, ["b"]), tab(1, "all")];
+    const shown = (texts: string) => () => stores.every((s) => s.query(Memo).all().map((m) => m.text).sort().join() === texts);
+    try {
+      for (const store of stores) {
+        void store.preload(store.query(Memo)).catch(() => {});
+        await store.connect();
+      }
+      for (const [text, syncGroups] of [["a", ["a"]], ["b", ["b"]], ["public", []]] as const) await stores[2]!.create(Memo, { text }, { id: rid(text), syncGroups: [...syncGroups] }).save();
+      await until(shown("a,b,public"), "the rows", 1000);
+      expect(srv.fanout.disconnectUser("alice")).toBe(2);
+      await until(shown("public"), "the rows of its groups leave", 1000);
+      await until(shown("a,b,public"), "they come back", 1000);
+      await until(() => stores.every((s) => s.connectionState === "connected"), "both connections", 1000);
+      await stores[2]!.create(Memo, { text: "c" }, { id: rid("c"), syncGroups: ["a"] }).save();
+      await until(shown("a,b,c,public"), "a later write", 1000);
+
+      accepts = false;
+      expect(srv.fanout.disconnectUser("alice")).toBe(2);
+      await until(shown("public"), "the rows of its groups leave", 1000);
+      const before = connects;
+      await until(() => connects > before + 2, "refused connections", 2000);
+      expect(shown("public")()).toBe(true);
+    } finally {
+      for (const store of stores) store.dispose();
+      for (const { host } of hosts) host.dispose();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a client follows a server that started over with an empty workspace", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-reset-"));
     const open = (port = 0) => createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port,

@@ -375,7 +375,8 @@ export interface SyncTransport {
   onCrdtRelay?(listener: (frame: CrdtRelayFrame) => void): () => void;
   /** Needed by a transport that reopens its connection: the host sends waiting writes again after each `connected`. */
   onConnectionState?(listener: (state: ConnectionState) => void): () => void;
-  onRevoke?(listener: (removedGroups: string[]) => void): () => void;
+  /** `"all"`: the server ended this connection, and the next one tells what the user still has. */
+  onRevoke?(listener: (removedGroups: SyncGroups) => void): () => void;
   onUpgradeRequired?(listener: (info: UpgradeRequiredInfo) => void): () => void;
 }
 
@@ -454,7 +455,7 @@ export class WebSocketSyncTransport implements SyncTransport {
   private readonly _awarenessListeners = new Set<(frame: AwarenessFrame) => void>();
   private readonly _crdtRelayListeners = new Set<(frame: CrdtRelayFrame) => void>();
   private readonly _connListeners = new Set<(state: ConnectionState) => void>();
-  private readonly _revokeListeners = new Set<(removedGroups: string[]) => void>();
+  private readonly _revokeListeners = new Set<(removedGroups: SyncGroups) => void>();
   private readonly _upgradeListeners = new Set<(info: UpgradeRequiredInfo) => void>();
 
   private readonly streams = new Set<(frame: StreamRelayFrame) => void>();
@@ -711,7 +712,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       | { type: "delta"; batch: ServerBatch }
       | { type: "awareness"; frame: AwarenessFrame & { payload: number[] | Uint8Array } }
       | { type: "crdtRelay"; frame: CrdtRelayFrame & { update: number[] | Uint8Array } }
-      | { type: "revoke"; removedGroups: string[] }
+      | { type: "revoke"; removedGroups: SyncGroups }
       | { type: "subscribed"; ackId: number }
       | ({ type: "upgrade_required" } & UpgradeRequiredInfo);
     if (ev.data instanceof ArrayBuffer) {
@@ -765,7 +766,7 @@ export class WebSocketSyncTransport implements SyncTransport {
             : new Uint8Array(msg.frame.update),
       };
       for (const l of this._crdtRelayListeners) l(frame);
-    } else if (msg.type === "revoke" && Array.isArray(msg.removedGroups)) {
+    } else if (msg.type === "revoke" && (msg.removedGroups === "all" || Array.isArray(msg.removedGroups))) {
       for (const l of this._revokeListeners) l(msg.removedGroups);
     } else if (msg.type === "upgrade_required") {
       const info: UpgradeRequiredInfo = {
@@ -1064,7 +1065,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     return () => this._connListeners.delete(listener);
   }
 
-  onRevoke(listener: (removedGroups: string[]) => void): () => void {
+  onRevoke(listener: (removedGroups: SyncGroups) => void): () => void {
     this._revokeListeners.add(listener);
     return () => this._revokeListeners.delete(listener);
   }
