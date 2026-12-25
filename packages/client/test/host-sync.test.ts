@@ -510,7 +510,8 @@ describe("CRDT fields on the host (RFC 0004 section 8.6)", () => {
     ]);
     const host = createInProcessHost({ schema: noteSchema, wasm, dbName: "crdt", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
     const tabs = [countingPort(host.connect()), countingPort(host.connect())];
-    const stores = tabs.map((t) => new SyncedStore({ models: [Note], host: { connect: () => t.port, dbName: "crdt", upstream: true } }));
+    const refused: string[] = [];
+    const stores = tabs.map((t) => new SyncedStore({ models: [Note], host: { connect: () => t.port, dbName: "crdt", upstream: true }, onReject: (r) => refused.push(r.error) }));
     const settle = async () => {
       for (let i = 0; i < 3; i++) {
         await host.settled();
@@ -561,6 +562,13 @@ describe("CRDT fields on the host (RFC 0004 section 8.6)", () => {
     const whole = third._peekCrdtState("Note", rid("n1"), "body");
     expect(whole?.updates.length).toBe(2);
     for (const s of stores.slice(0, 2)) expect(s._peekCrdtState("Note", rid("n1"), "body")).toEqual(whole);
+
+    // Typing the host refuses: the app hears of it once, from `onReject`, and not as an error nobody caught.
+    await stores[0]!.clearPersistence();
+    ctrls[1]!.doc.append("b", ".", 7_000, "b-1");
+    await settle();
+    await Bun.sleep(0);
+    expect(refused).toEqual([expect.stringContaining("cleared its saved data")]);
     for (const s of stores) s.dispose();
     host.host.dispose();
   });

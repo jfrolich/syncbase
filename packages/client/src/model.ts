@@ -466,7 +466,8 @@ export abstract class Model {
       ctrl = new CrdtFieldController<TDoc>(cf.codec, (update) => {
         const store = this._store;
         if (store) {
-          void store._commitCrdtUpdate(this, propName, update);
+          // Nobody waits for it: `onReject` tells the app when it is refused.
+          store._commitCrdtUpdate(this, propName, update).catch(() => {});
         }
       });
       this._crdtControllers.set(propName, ctrl);
