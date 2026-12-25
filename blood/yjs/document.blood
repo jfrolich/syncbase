@@ -1165,15 +1165,26 @@ pub fn Doc.encode_diff(d: Doc, data: [u8]) -> Vec<u8> fails { Error } {
     let n = r.num()?
     if n > (data.len() - r.pos) / 2 { fail .Invalid }
     if n == 0 { return d.encode([]) }
-    // One more, as an empty list stands for a peer without anything.
+    // One more, as an empty list stands for a peer without anything. Most documents have few clients.
+    let few: [u64; 16] = [0; 16]
+    if d.order.len() < 16 {
+        d.read_clocks(mut r, n, mut few)?
+        return d.encode(few[..d.order.len() + 1])
+    }
     let remote = Vec.filled<u64>(d.order.len() + 1, 0)
+    d.read_clocks(mut r, n, mut remote)?
+    d.encode(remote)
+}
+
+/// Read a state vector of `n` clients: their clocks in the order of `order`.
+@inline(always)
+priv fn Doc.read_clocks(d: Doc, mut r: Reader, n: u64, mut remote: [u64]) fails { Error } {
     for _ in 0..n {
         let client = r.client()?
         let clock = r.num()?
         let at = d.client_rank(client)
         if at < d.order.len() && (d.order[at] >> 32) == client { remote[at] = clock }
     }
-    d.encode(remote)
 }
 
 /// Whether a block that is not deleted has no units: a mark, or a move.

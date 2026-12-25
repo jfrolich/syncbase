@@ -334,7 +334,8 @@ fn a_call_that_breaks_off_is_reported() {
             assert!(!why.is_empty());
             let after = d.try_encode_diff(vec![0]);
             if t + i == 0 { eprintln!("the document: {why}, then {}", shown(&after)) }
-            assert!(!matches!(after, Err(Broken::Error(_))));
+            // Rust's document goes on, that of Blood says that it cannot.
+            assert!(match &after { Ok(_) => true, Err(Broken::Panic(why)) => why.contains("lost when an earlier call broke off"), _ => false }, "{}", shown(&after));
             shared.apply_local(format!("{t}:{i}"), put(&format!("{t}-{i}"), "x", "a").to_string()).unwrap();
         });
     });

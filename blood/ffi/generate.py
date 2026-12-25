@@ -70,8 +70,9 @@ for kind, name, args in found:
         head = int(op == "OP_HEAD_SEQ")
         CALLS.append(function(kind, name, ps, f"(void)status; {kind} n = ({kind})sbffi_number(ptr, {head}); sbffi_free(ptr, {drop}); return n;"))
         continue
-    if op in ("OP_DOC_NEW", "OP_DOC_ENCODE_STATE_VECTOR"):
-        own = {"OP_DOC_NEW": "sbffi_new_document(status)", "OP_DOC_ENCODE_STATE_VECTOR": "sbffi_call_state_vector(ptr, status)"}[op]
+    if op in ("OP_DOC_NEW", "OP_DOC_ENCODE_STATE_VECTOR", "OP_DOC_ENCODE_DIFF"):
+        vector = ps[1][1] if op == "OP_DOC_ENCODE_DIFF" else "(RustBuffer){0}"
+        own = "sbffi_new_document(status)" if op == "OP_DOC_NEW" else f"sbffi_call_vector({op}, ptr, {vector}, status)"
         CALLS.append(function(kind, name, ps, f"return {own};"))
         continue
     this = "ptr" if any(k == "void*" for k, _ in ps) else "NULL"

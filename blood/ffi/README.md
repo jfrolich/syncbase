@@ -37,8 +37,9 @@ need more than 512 KB of stack for its deepest input: set `SYNCBASE_FFI_STACK_KB
 2. That calls `sbffi_run` (`run.blood`), an export of Blood, which does the work. It enters the
    calling thread into Blood's runtime, whichever thread it is, and sets the point to which a trap
    returns. For a method it locks the object, takes its value out of a `std.hot` box and puts it
-   back. `get`, which apps call most, and the state vector of a document have shorter
-   exports of their own, `sbffi_get` and `sbffi_state_vector`: for them `boundary.c` holds the lock.
+   back. `get`, which apps call most, and the state vector and the diffs of a document have
+   shorter exports of their own, `sbffi_get`, `sbffi_state_vector` and `sbffi_encode_diff`: for them
+   `boundary.c` holds the lock.
    So has the question whether `confirmGroups` has anything to do (`sbffi_covers_groups`).
 3. `sbffi_call` frees the arguments, lets go of the reference that the host made for the call, and
    writes the status.

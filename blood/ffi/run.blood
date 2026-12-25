@@ -50,18 +50,36 @@ pub fn get(this: u64, model: [u8], id: [u8], mut out: [u64]) {
 @export("sbffi_covers_groups")
 pub fn covers(this: u64, groups: [u8], mut out: [u64]) { out[0] = if covers_groups(this, groups) { 1 } else { 0 } }
 
-/// The state vector of a document, which apps ask for with each message to a peer, in the same way.
+/// The state vector of a document, and what a peer lacks, which apps ask for with each message to a
+/// peer, in the same way.
 @export("sbffi_state_vector")
 pub fn state_vector(this: u64, mut out: [u64]) {
-    provide { std.Unsafe } { provide { C } {
-        let .Claimed(ticket) = std.hot.try_box_ticket<syncbase.yjs.YrsDocument>(this, DOC_KEY) else {
-            send_buffer(mut out, [], "an object is not in its place")
-            out[0] = 2
-            return
+    provide { std.Unsafe } { provide { C } { read_document(this, mut out, { d => .Ok(d.encode_state_vector()) }) } }
+}
+
+@export("sbffi_encode_diff")
+pub fn encode_diff(this: u64, vector: [u8], mut out: [u64]) {
+    provide { std.Unsafe } { provide { C } { read_document(this, mut out, { d => try d.encode_diff(blob_in(vector)) }) } }
+}
+
+@inline(always)
+priv fn read_document(this: u64, mut out: [u64], read: |syncbase.yjs.YrsDocument| -> Result<Vec<u8>, syncbase.yjs.Error>) needs { C, std.Unsafe } {
+    let .Claimed(ticket) = std.hot.try_box_ticket<syncbase.yjs.YrsDocument>(this, DOC_KEY) else {
+        send_buffer(mut out, [], "an object is not in its place")
+        out[0] = 2
+        return
+    }
+    let (lease, d) = std.hot.box_open<syncbase.yjs.YrsDocument>(move ticket)
+    match read(d) {
+        .Ok(bytes) => {
+            Answer.Blob(move bytes).send(mut out)
+            out[0] = 0
         }
-        let (lease, d) = std.hot.box_open<syncbase.yjs.YrsDocument>(move ticket)
-        Answer.Blob(d.encode_state_vector()).send(mut out)
-        std.hot.box_restore(move lease, move d)
-        out[0] = 0
-    } }
+        .Err(e) => {
+            let (code, bytes) = yjs_refusal(e).encode()
+            send_buffer(mut out, [], bytes)
+            out[0] = code
+        }
+    }
+    std.hot.box_restore(move lease, move d)
 }
