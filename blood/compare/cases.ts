@@ -63,9 +63,9 @@ function merged(): Merged[] {
   const teams = (i: number) => ["eng", "ops"][i % 2]!, sixty = range(60).map((i) => row(`t${pad(i, 2)}`, i + 1, { team: teams(i), rank: BigInt(i) }, [`g:${teams(i)}`]));
   const ids = { type: "in", field: "_id", values: ["t01", "t02", "t03", "t04", "t05", "t07", "t99", "zz"].map((x) => tagged(x)) };
   return [
-    { name: "distinct_by_resolves_versions_before_grouping_and_pages_after_grouping", model: MAIN, asks: [{ spec: { ...spec, limit: 100_000 }, pages: [["y", "r", "z"]], total: 3 }, { spec: { ...spec, limit: 1 }, pages: [["y"], ["r"], ["z"]], total: 3 }], parts: [
-      { flushed: [], held: [d("x", 10, 100n, 1n, true), d("y", 11, 90n, 1n, true), d("z", 12, 60n, null, true)] },
-      { flushed: [], held: [d("x", 20, 100n, 1n, false), d("runner", 19, 85n, 1n, true), d("r", 21, 80n, 1, true), d("q", 22, 50n, null, true)] },
+    { name: "distinct_by_drops_hidden_rows_before_grouping_and_pages_after_grouping", model: MAIN, asks: [{ spec: { ...spec, limit: 100_000 }, pages: [["y", "r", "z"]], total: 3 }, { spec: { ...spec, limit: 1 }, pages: [["y"], ["r"], ["z"]], total: 3 }], parts: [
+      { flushed: [], held: [d("x", 10, 100n, 1n, false), d("y", 11, 90n, 1n, true), d("z", 12, 60n, null, true)] },
+      { flushed: [], held: [d("x", 20, 100n, 1n, true), d("runner", 19, 85n, 1n, true), d("r", 21, 80n, 1, true), d("q", 22, 50n, null, true)] },
     ] },
     { name: "id_lookups_read_rows_without_the_index: merged", model: MAIN, asks: [
       { spec: { model: "M", filter: ids, sort: [{ field: "rank", direction: "desc" }], limit: 2 }, pages: [["t07", "t99"], ["t05", "t04"], ["t03", "t02"], ["t01"]] },

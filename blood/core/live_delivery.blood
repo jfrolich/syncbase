@@ -38,7 +38,10 @@ priv fn remove_held(mut t: Tab, mut d: Delivery, move hk: (LiveView,RowKey)) {
     d.header.removed.push(RemovedRow { view: hk.0.name(), model: move hk.1.model, id: move hk.1.id })
 }
 priv fn prune_held(mut t: Tab, mut d: Delivery, max: u64) {
-    if t.held.len() <= max && t.held_order.len() <= t.held.len()*2+64 { return }
+    if t.held.len() > max || t.held_order.len() > t.held.len()*2+64 { prune_rows(mut t,mut d,max) }
+}
+@inline(never)
+priv fn prune_rows(mut t: Tab, mut d: Delivery, max: u64) {
     let keep = std.VecDeque.new<(LiveView,RowKey)>()
     while t.held_order.pop_front() is .Some(hk) {
         if !t.held.contains(hk) { continue }
@@ -82,7 +85,8 @@ priv fn touched_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches:
         let now = if t.remote_rows.get_view(hk) is .Some(base) { remote_live(e,hk,base,mut caches) }
             else { current_live(e,hk.0,hk.1,mut caches) }
         if move now is .Some(row) { deliver_row(mut t,mut d,move hk,move row) }
-        else if !t.subs.any({ s => s.remote is .Waiting && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id) }) {
+        // The rows a kept result names stay in the tab, but for one a pending write deleted.
+        else if !t.subs.any({ s => keeps_result(s) && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id) }) || deleted_locally(e,hk,mut caches) {
             remove_held(mut t,mut d,move hk)
         }
     }
@@ -102,25 +106,48 @@ priv fn touched_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches:
         d.header.reads.push(move answer)
     }
 }
+/// Whether a write the server has not confirmed deletes the row. An edit of a row the replica
+/// lacks (cleared, and not loaded again yet) does not.
+priv fn deleted_locally(e: SyncbaseEngine, hk: (LiveView,RowKey), mut caches: ReadCaches) -> bool needs { ObjectStore, BlockHost } {
+    let .Ok(v) = try e.tail_view(hk.0) else { return false }
+    let here = probe_row(v,mut caches,hk.1) is .Some(row) && row.is_tombstone()
+    here && !(probe_row(e.confirmed_view(),mut caches,hk.1) is .Some(row) && row.is_tombstone())
+}
+/// This host sent no row yet of a result that the tab keeps from the host before it, so one that
+/// goes out now takes the others along. The view shows them as of one state, never a commit's row
+/// next to one from before it.
+priv fn shown_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches: ReadCaches) needs { ObjectStore, BlockHost } {
+    for i in 0..t.subs.len() {
+        let s = t.subs[i]
+        if !keeps_result(s) || s.last.is_some() || s.req.mode != .Rows || s.req.shown.is_none() { continue }
+        let rows = member_rows(s)
+        if !rows.any({ hk => d.rows.contains(hk) }) { continue }
+        for hk in move rows { if current_live(e,hk.0,hk.1,mut caches) is .Some(row) { deliver_row(mut t,mut d,move hk,move row) } }
+    }
+}
+/// Send of a row's CRDT fields what the tab lacks, and note what it has now.
+@inline(never)
+priv fn held_crdts(mut t: Tab, mut header: UpdateHeader, hk: (LiveView,RowKey), held: bool, mut packed: Packed) fails { Error } {
+    let old = t.crdt_held.remove(hk)
+    let row = packed.decode()?
+    let fp = crdt_fingerprint(row)
+    if held && old is .Some(prev) {
+        let fields = crdt_delta(prev,fp,mut row)
+        if !fields.is_empty() {
+            packed = Packed.encode(row)
+            header.crdt_deltas.push(CrdtDelta { view: hk.0.name(), model: hk.1.model.clone(), id: hk.1.id.clone(), fields })
+        }
+    }
+    t.crdt_held.insert(hk.clone(),move fp)
+}
 priv fn finish_delivery(mut t: Tab, move d: Delivery) -> Option<Vec<u8>> fails { Error } {
     let moved = d.header.applied_local_seq != t.sent
     t.sent = d.header.applied_local_seq
     let rows: Vec<(RowKey,Packed)> = []
     while d.rows.pop_first() is .Some(pair) {
         let hk = move pair.0
-        let old = t.crdt_held.remove(hk)
-        if pair.1.crdts {
-            let row = pair.1.decode()?
-            let fp = crdt_fingerprint(row)
-            if !d.fresh.contains(hk) && old is .Some(prev) {
-                let fields = crdt_delta(prev,fp,mut row)
-                if !fields.is_empty() {
-                    pair.1 = Packed.encode(row)
-                    d.header.crdt_deltas.push(CrdtDelta { view: hk.0.name(), model: hk.1.model.clone(), id: hk.1.id.clone(), fields })
-                }
-            }
-            t.crdt_held.insert(hk.clone(),move fp)
-        }
+        if pair.1.crdts { held_crdts(mut t,mut d.header,hk,!d.fresh.contains(hk),mut pair.1)? }
+        else if !t.crdt_held.is_empty() { let _ = t.crdt_held.remove(hk) }
         let n = d.header.row_views.len()
         if n > 0 && d.header.row_views[n-1].view == hk.0.name() { d.header.row_views[n-1].count += 1 }
         else { d.header.row_views.push(RowViewRange { view: hk.0.name(), count: 1 }) }

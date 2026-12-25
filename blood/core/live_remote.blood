@@ -17,7 +17,7 @@ priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move res
     let .Some(t) = l.tabs.remove(tab) else { return false }
     let ok = false
     if t.subs.find_index({ s => s.req.sub_id == sub }) is .Some(i) && (try t.subs.remove(i)) is .Ok(s) {
-        let waiting = s.remote is .Waiting
+        let kept = keeps_result(s)
         result.sub_id = sub
         if move rows is .Some(items) {
             if !(s.remote is .Local | .LocalFirst) && !(s.which == .Optimistic && e.has_pending_on_model(s.req.spec.model)) {
@@ -34,15 +34,16 @@ priv fn answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, sub: u32, move res
         } else if s.req.mode != .Get && !(s.which is .Overlay(_)) {
             s.remote = .Window(move result)
             s.window_adj = pending_delta(e,s,mut c)
+            s.uncounted = false
             ok = true
         }
         if ok {
             l.epoch += 1
-            s.dirty = true
-            if waiting { recheck_members(mut t,s) }
+            s.keep = kept
+            s.asked = false
         }
         assert (try t.subs.insert(i,move s)).is_ok()
-        if ok { prune_remote(mut t) }
+        if ok { run_again(mut t,i); prune_remote(mut t) }
     }
     let _ = l.tabs.insert(tab,move t)
     ok
@@ -55,10 +56,10 @@ pub fn LiveTable.remote_answer(mut l: LiveTable, e: SyncbaseEngine, tab: u32, su
 }
 pub fn LiveTable.go_local(mut l: LiveTable, tab: u32, sub: u32) {
     let .Some(t) = l.tabs.remove(tab) else { return }
-    if t.subs.find_index({ s => s.req.sub_id == sub && !(s.remote is .Local) }) is .Some(i) && (try t.subs.remove(i)) is .Ok(s) {
-        if s.remote is .Waiting { recheck_members(mut t,s) }
-        s.remote = .Local; s.dirty = true
-        assert (try t.subs.insert(i,move s)).is_ok()
+    if t.subs.find_index({ s => s.req.sub_id == sub && (s.keep || !(s.remote is .Local)) }) is .Some(i) {
+        t.subs[i].keep = keeps_result(t.subs[i])
+        t.subs[i].remote = .Local
+        run_again(mut t,i)
         prune_remote(mut t)
     }
     let _ = l.tabs.insert(tab,move t)

@@ -42,7 +42,7 @@ pub fn full_text_lens(schema: SchemaDescriptor, model: str, row: RowState) -> Ve
         let len = full_text_len(text)
         if len > 0 { out.push((f.name.clone(), len)) }
     }
-    out.sort_by { a, b => a.0.cmp(b.0) }
+    if out.len() > 1 { out.sort_by { a, b => a.0.cmp(b.0) } }
     out
 }
 

@@ -572,11 +572,14 @@ function tailJson(f: Files, rows: [string, Row][]): Uint8Array {
   return json;
 }
 
-/** The newest live version of each row over all partitions; of two as new, that of the first. */
-function newest(parts: Rows[], m: Model): Truth {
+/** Of each id the live row of the partition whose name sorts first, among those that `groups` may see. */
+function firstNamed(parts: Rows[], names: string[], m: Model, groups: string[] | null): Truth {
   const out = new Map<string, Row>();
-  for (const p of parts) for (const [k, x] of p) if (k[0] === m.name && !x.deleted && !x.incomplete && !(out.has(k) && out.get(k)!.seq >= x.seq)) out.set(k, x);
-  return { model: m, rows: [...out].map(([k, x]) => [k.slice(2), x]) };
+  for (const i of names.map((_, i) => i).sort((a, b) => bytewise(names[a]!, names[b]!))) {
+    const live = [...parts[i]!].filter(([k, x]) => k[0] === m.name && !x.deleted && !x.incomplete).map(([k, x]): [string, Row] => [k.slice(2), x]);
+    for (const [id, x] of visible(live, m, undefined, groups)) if (out.has(id)) tally("rows hidden by another partition"); else out.set(id, x);
+  }
+  return { model: m, rows: [...out] };
 }
 
 /** Pages of a query over the partitions of a workspace, each with the rows a host holds. */
@@ -633,8 +636,8 @@ function partitions(r: Rng) {
     if (x.removed) { to.u32(x.removed.length); for (const k of x.removed) { const [a, id] = split(k); to.str(a).str(id); } }
     to.bytes(x.json);
   };
-  const manifests = stores.map((f) => f.manifest());
-  for (let i = 0; i < n; i++) { w.str(`p${i}`).bytes(manifests[i]!).u32(tails[i]!.length); for (const x of tails[i]!) put(x, w); }
+  const manifests = stores.map((f) => f.manifest()), names = ["p", "p1", "q", "é"].map((x) => ({ x, at: r.next() })).sort((a, b) => a.at - b.at).slice(0, n).map((x) => x.x);
+  for (let i = 0; i < n; i++) { w.str(names[i]!).bytes(manifests[i]!).u32(tails[i]!.length); for (const x of tails[i]!) put(x, w); }
   // What changes a tail after the first page was begun does not change that page.
   const later = new W();
   let changed = false;
@@ -651,7 +654,7 @@ function partitions(r: Rng) {
   const what = `${["query", "count", "aggregate"][kind]} over ${n} partitions ${jsonText(JSON.parse(Buffer.from(jsonBytes(q)).toString()))} for ${groups}, ${shared ? "shared caches" : "no caches"}`;
   const a = ask(what, 2, w.done());
   if (typeof a === "number") throw new Error(`seed ${seed}: ${what} failed (${a})`);
-  const x = new In(a), got: Json[] = [], truth = newest(before, m);
+  const x = new In(a), got: Json[] = [], truth = firstNamed(before, names, m, groups);
   tally(`${["queries", "counts", "aggregates"][kind]} over ${n > 1 ? "several partitions" : "one partition"}`);
   if (changed) tally("tails changed during a query");
   while (x.left) {

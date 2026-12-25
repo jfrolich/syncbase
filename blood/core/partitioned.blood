@@ -4,9 +4,10 @@
 /// Each partition answers the query, in step with the others: a step asks for the ranges of
 /// all at once, partition `i` for `"<i>:<object>"`. Then the pages are merged.
 ///
-/// - Two partitions can have a live version of one row while it moves between them. Then the
-///   newest counts, even if it does not match. So each partition also looks up what the
-///   others matched, and superseded versions are dropped.
+/// - Ids are the app's to keep unique. Where two partitions have a live row with one id that the
+///   caller may see, the row of the partition whose name sorts first counts, even if it does not
+///   match, as in a replica (`Clashes`). So each partition also looks up the ids that the others
+///   matched, and hidden rows are dropped.
 /// - Each partition answers its first `offset + limit` hits. Where one has more of them and
 ///   some were dropped, the page ends at the last hit that every such partition reached: it
 ///   may be short, but its cursor goes on from there.
@@ -32,8 +33,8 @@ priv struct Partition {
     /// Reads every matched row.
     matched: Option<IndexExecution> = .None
     rows: Option<Vec<(RowKey, Packed)>> = .None
-    /// The sequence of its live version of each row that others matched.
-    versions: Option<SortedMap<str, u64>> = .None
+    /// Of the ids that others matched, those it has a live row of that the caller may see.
+    held: Option<SortedMap<str, bool>> = .None
 }
 
 @derive(Copy, Eq)
@@ -196,7 +197,7 @@ priv fn PartitionedExecution.start(mut p: PartitionedExecution, h: HostLayers) f
 priv fn PartitionedExecution.step_part(mut p: PartitionedExecution, i: u64, given: Vec<(BlockRequest, u64)>, bytes: Vec<[u8]>, h: HostLayers, mut need: Vec<BlockRequest>, mut c: ReadCaches) needs { BlockHost } fails { Error, StoreError, QueryError } {
     let counts_rows = p.kind == .Count && p.parts.len() > 1 && p.spec.distinct_by.is_none()
     let versions = p.phase == .Versions
-    let open = if versions { p.parts[i].versions.is_none() } else { p.parts[i].out.is_none() }
+    let open = if versions { p.parts[i].held.is_none() } else { p.parts[i].out.is_none() }
     let (requests, supplied): (Vec<BlockRequest>, Vec<[u8]>) = ([], [])
     let (requests2, supplied2): (Vec<BlockRequest>, Vec<[u8]>) = ([], [])
     let more = p.parts[i].rows.is_none() && p.parts[i].matched.is_some()
@@ -219,7 +220,7 @@ priv fn PartitionedExecution.step_part(mut p: PartitionedExecution, i: u64, give
         match p.parts[i].exec.step(requests, supplied, layers, mut c)? {
             .Need { requests: next } => ask(mut need, i, next)
             .Done { output } => {
-                if versions { p.parts[i].versions = .Some(live_versions(output)) } else if counts_rows {
+                if versions { p.parts[i].held = .Some(seen_ids(output, p.filter)?) } else if counts_rows {
                     if move output is .Rows { rows } { p.parts[i].rows = .Some(rows) }
                     p.parts[i].out = .Some(.Count { n: 0 })
                 } else {
@@ -244,13 +245,18 @@ priv fn PartitionedExecution.step_part(mut p: PartitionedExecution, i: u64, give
 
 priv fn ask(mut need: Vec<BlockRequest>, i: u64, requests: Vec<BlockRequest>) { for r in requests { need.push(BlockRequest { object: "$i:${r.object}", offset: r.offset, len: r.len }) } }
 
-priv fn live_versions(o: QueryOutput) -> SortedMap<str, u64> {
-    let out = SortedMap.new<str, u64>()
-    if o is .Rows { rows } { for r in rows { if r.1.visible { let _ = out.insert(r.0.id.clone(), r.1.updated()) } } }
+priv fn seen_ids(o: QueryOutput, filter: Option<SyncFilter>) -> SortedMap<str, bool> fails { Error } {
+    let out = SortedMap.new<str, bool>()
+    let .Rows { rows } = o else { return out }
+    for r in rows {
+        if !r.1.visible { continue }
+        if filter is .Some(f) && !r.1.allows_sync_groups(f.sync_groups)? { continue }
+        let _ = out.insert(r.0.id.clone(), true)
+    }
     out
 }
 
-/// Have each partition look up its versions of what the others matched.
+/// Have each partition look up its rows of the ids that the others matched.
 priv fn PartitionedExecution.begin_versions(mut p: PartitionedExecution, c: ReadCaches) {
     let all: Vec<Vec<str>> = []
     for x in p.parts {
@@ -263,20 +269,13 @@ priv fn PartitionedExecution.begin_versions(mut p: PartitionedExecution, c: Read
     for i in 0..p.parts.len() {
         let ids: Vec<str> = []
         for j in 0..all.len() { if j != i { ids.append_cloned(all[j]) } }
-        if ids.is_empty() { p.parts[i].versions = .Some(SortedMap.new<str, u64>()) } else { p.parts[i].exec.begin_versions(ids, c) }
+        if ids.is_empty() { p.parts[i].held = .Some(SortedMap.new<str, bool>()) } else { p.parts[i].exec.begin_versions(ids, c) }
     }
 }
 
-/// Whether another partition has a newer live version of a row, or one as new and comes first.
-priv fn PartitionedExecution.is_superseded(p: PartitionedExecution, i: u64, id: str, seq: u64) -> bool {
-    for j in 0..p.parts.len() {
-        if j == i { continue }
-        if p.parts[j].versions is .Some(v) && v.get_view(id) is .Some(s) {
-            let other: u64 = s.to_owned()
-            if other > seq || (other == seq && j < i) { return true }
-        }
-    }
-    false
+/// Whether the row of another partition takes `id` from that of partition `i`.
+priv fn PartitionedExecution.is_hidden(p: PartitionedExecution, i: u64, id: str) -> bool {
+    p.parts.any { x => if x.held is .Some(ids) { ids.contains(id) && x.id < p.parts[i].id } else { false } }
 }
 
 /// The merged result, or `None` when the partitions have to go on.
@@ -286,7 +285,7 @@ priv fn PartitionedExecution.merge(mut p: PartitionedExecution, h: HostLayers, m
         for i in 0..p.parts.len() {
             if std.mem.take(mut p.parts[i].rows) is .Some(rows) {
                 any = true
-                for r in rows { if !p.is_superseded(i, r.0.id, r.1.updated()) { n += 1 } }
+                for r in rows { if !p.is_hidden(i, r.0.id) { n += 1 } }
             }
         }
         if any { p.matched = .Some(n) }
@@ -307,9 +306,9 @@ priv fn PartitionedExecution.merge(mut p: PartitionedExecution, h: HostLayers, m
     let rows: Vec<(RowKey, Packed)> = []
     for i in 0..p.parts.len() {
         let .Some(.Rows { rows: list }) = std.mem.take(mut p.parts[i].out) else { fail StoreError.Invalid }
-        for r in move list { if !p.is_superseded(i, r.0.id, r.1.updated()) { rows.push(r) } }
+        for r in move list { if !p.is_hidden(i, r.0.id) { rows.push(r) } }
     }
-    // At most one version of each is left.
+    // At most one row of each id is left.
     rows.sort_by { a, b => a.0.cmp(b.0) }
     p.matched = .Some(rows.len())
     let .Some(a) = p.spec.aggregate else { fail QueryError.Invalid }
@@ -339,7 +338,7 @@ priv fn PartitionedExecution.merge_pages(mut p: PartitionedExecution, h: HostLay
                 if earlier { bound = .Some((last.sort_values.clone(), last.id.clone())) }
             }
         }
-        for r in move page.rows { if p.is_superseded(i, r.id, r.row.updated()) { matched = matched.saturating_sub(1) } else { rows.push(r) } }
+        for r in move page.rows { if p.is_hidden(i, r.id) { matched = matched.saturating_sub(1) } else { rows.push(r) } }
     }
     rows.sort_by { a, b => compare_sort_tuples(a.sort_values, a.id, b.sort_values, b.id, sort) }
     if p.spec.distinct_by.is_some() {
@@ -354,7 +353,7 @@ priv fn PartitionedExecution.merge_pages(mut p: PartitionedExecution, h: HostLay
     let next: Option<QueryCursor> = .None
     if has_next {
         if !rows.is_empty() { next = .Some(cursor_at(p.spec, rows[rows.len() - 1].sort_values, rows[rows.len() - 1].id, .None)) } else {
-            // All that the partitions reached was superseded or before the offset.
+            // All that the partitions reached was hidden or before the offset.
             let .Some(b) = bound else { fail StoreError.Invalid }
             let after = cursor_at(p.spec, b.0, b.1, .None)
             if offset > 0 {
@@ -392,7 +391,7 @@ priv fn PartitionedExecution.restart(mut p: PartitionedExecution, move after: Qu
         p.parts[i].exec = next
         p.parts[i].out = .None
         if std.mem.take(mut p.parts[i].matched) is .Some(old) { old.close(mut c) }
-        p.parts[i].versions = .None
+        p.parts[i].held = .None
     }
     p.phase = .Match
 }

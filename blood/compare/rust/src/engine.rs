@@ -361,7 +361,7 @@ fn live_operation(
                 tab,
                 seq,
                 &id,
-                json::<MutationOp>(r)?,
+                local_write(r)?,
                 (!overlay.is_empty()).then_some(overlay.as_str()),
             );
             w.write_bool(p.is_some());
@@ -428,6 +428,21 @@ fn live_operation(
                 w.write_u64(n);
             }
         }
+        54 => w.write_bool(l.keep(tab, r.read_u32()?)),
+        55 => l.asked(tab, r.read_u32()?),
+        56 => l.unanswered(tab, r.read_u32()?),
+        57 => {
+            let mut groups = std::collections::BTreeSet::new();
+            for _ in 0..r.read_u8()? {
+                groups.insert(r.read_str()?);
+            }
+            affected(w, l.purge_unauthorized_rows(e, &groups)?);
+        }
+        58 => {
+            let batch = json(r)?;
+            affected(w, l.apply_server_page(e, &batch, decode_rows(&r.read_bytes()?)?)?);
+        }
+        59 => w.write_bool(l.is_waiting(tab, r.read_u32()?)),
         _ => return Err(Error::Validation("live operation".into())),
     }
     Ok(())

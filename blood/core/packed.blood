@@ -167,6 +167,8 @@ pub struct PackedField { name: (u64, u64), seq: u64, crdt: bool, value: (u64, u6
 /// A row's head, with the places of its groups and fields.
 pub struct PackedParts {
     updated: u64, deleted: bool, deleted_at: u64, recreated: u64, groups_seq: u64
+    /// Where the name of its partition is, if it has one.
+    partition: Option<(u64, u64)>
     groups: Vec<(u64, u64)>, fields: Vec<PackedField>
 }
 
@@ -186,7 +188,7 @@ pub fn RowView.parts(p: RowView) -> PackedParts fails { Error } {
         let (s, crdt) = r.any_span()?
         fields.push(PackedField { name: (s.from + 4, s.name_end), seq: s.seq, crdt, value: (s.value, s.end) })
     }
-    PackedParts { updated: h.updated, deleted: (h.flags & 1) != 0, deleted_at: h.deleted_at, recreated: h.recreated, groups_seq: h.groups_seq, groups, fields }
+    PackedParts { updated: h.updated, deleted: (h.flags & 1) != 0, deleted_at: h.deleted_at, recreated: h.recreated, groups_seq: h.groups_seq, partition: if (h.flags & 4) != 0 { .Some(h.partition) } else { .None }, groups, fields }
 }
 
 /// `RowState.merge_from` for packed rows. They are decoded only where a field is a CRDT in one and a scalar

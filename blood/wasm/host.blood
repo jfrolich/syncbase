@@ -19,6 +19,7 @@ extern service Js {
     /// The text left by `command` (0) or `why` (1).
     fn take(which: u32, mut out: [u8]) = "js_take";
     /// The length of the text of the last failure in this call, or -1: 0 of a command, 1 of the objects.
+    /// 2 forgets that of a command.
     fn why(kind: u32) -> i64 = "js_why";
     /// Say why the command that ran last failed.
     fn command_failed(model: [u8], id: [u8], what: [u8]) = "js_command_failed";

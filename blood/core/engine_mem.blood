@@ -1,6 +1,11 @@
 namespace syncbase.core
 
 priv fn before_mem_write(mut e: SyncbaseEngine, key: RowKey) {
+    if e.frozen.is_some() || e.checkpoint.is_some() { note_mem_write(mut e,key) }
+}
+/// What a flush or a checkpoint under way must know of a write to `key`.
+@inline(never)
+priv fn note_mem_write(mut e: SyncbaseEngine, key: RowKey) {
     if e.frozen.take() is .Some(f) {
         if !e.memtable.contains_key(key) && f.view().mem.contains_key(key) { let _ = f.slot[0u64].rewritten.insert(key.clone()) }
         e.frozen = .Some(move f)

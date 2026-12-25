@@ -29,7 +29,7 @@ priv fn live_operation(mut e: syncbase.core.SyncbaseEngine, mut l: syncbase.core
             let id = r.text()?
             let name = r.text()?
             let overlay: Option<str> = if name.is_empty() { .None } else { .Some(move name) }
-            let pending = l.mutate(mut e,tab,seq,id,engine_op(mut r)?,overlay,mut c)
+            let pending = l.mutate(mut e,tab,seq,id,local_write(mut r)?,overlay,mut c)
             w.push_byte(if pending.is_some() { 1 } else { 0 })
         }
         37 => write_affected(l.apply_server_batch(mut e,server_batch(r.blob()?)?,mut c)?,mut w)
@@ -68,6 +68,21 @@ priv fn live_operation(mut e: syncbase.core.SyncbaseEngine, mut l: syncbase.core
             let s = l.stats
             for n in [l.epoch,s.changes,s.subs_at_changes,s.marked,s.reruns,s.changed_results,s.fallbacks] { w.push_u64_le(n) }
         }
+        54 => w.push_byte(if l.keep(tab,r.word()?) { 1 } else { 0 })
+        55 => l.asked(tab,r.word()?)
+        56 => l.unanswered(tab,r.word()?)
+        57 => {
+            let groups: Vec<str> = []
+            for _ in 0..r.byte()? { groups.push(r.text()?) }
+            groups.sort()
+            groups.dedup()
+            write_affected(l.purge_unauthorized_rows(mut e,move groups,mut c)?,mut w)
+        }
+        58 => {
+            let batch = server_batch(r.blob()?)?
+            write_affected(l.apply_server_page(mut e,batch,syncbase.core.decode_rows(r.blob()?)?,mut c)?,mut w)
+        }
+        59 => w.push_byte(if l.is_waiting(tab,r.word()?) { 1 } else { 0 })
         _ => fail syncbase.core.Error.Corrupt
     }
 }

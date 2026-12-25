@@ -67,6 +67,12 @@ priv fn replay_in(mut e: SyncbaseEngine, mut left: Unreplayed, mut cache: ReadCa
 
 priv fn replay_ready(mut e: SyncbaseEngine) -> bool
     needs { ObjectStore, BlockHost, CommandHost } fails { ObjectError, Error } {
+    if e.unreplayed.is_none() { return true }
+    replay_left(mut e)?
+}
+@inline(never)
+priv fn replay_left(mut e: SyncbaseEngine) -> bool
+    needs { ObjectStore, BlockHost, CommandHost } fails { ObjectError, Error } {
     let .Some(left) = e.unreplayed.take() else { return true }
     let cache = std.mem.replace(mut e.caches,ReadCaches.new(0))
     let broken: Option<ObjectError> = .None

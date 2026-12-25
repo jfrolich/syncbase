@@ -10,6 +10,8 @@ pub enum SubMode { Rows, Ids, Count, Aggregate, Get }
 pub struct SubscribeRequest {
     sub_id: u32, spec: QuerySpec, mode: SubMode, overlay: Option<str> = .None,
     confirmed: bool = false, ids: Vec<str> = [], sync_filter: Option<SyncFilter> = .None
+    /// The tab shows a result for it already, from the host before this one: the rows it names.
+    shown: Option<Vec<str>> = .None
 }
 pub fn SubscribeRequest.view(r: SubscribeRequest) -> LiveView {
     if r.overlay is .Some(s) { return .Overlay(s.clone()) }
