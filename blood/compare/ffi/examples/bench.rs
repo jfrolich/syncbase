@@ -17,7 +17,7 @@ fn schema() -> String {
 }
 
 fn put(id: &str, i: usize) -> Json {
-    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": [format!("team:{}", i % 20)], "fields": {
+    json!({ "op": "put", "model": "Issue", "id": rid(id), "sync_groups": [format!("team:{}", i % 20)], "fields": {
         "title": { "t": "String", "v": format!("Fix the login flow number {i} of word{}", i % 97) }, "priority": { "t": "I64", "v": i % 5 }, "teamId": { "t": "String", "v": format!("team{}", i % 100) } } })
 }
 
@@ -66,7 +66,7 @@ fn main() {
 
     on("headSeq", 20_000, &|e, _| { e.head_seq(); });
     on("get, a row", 2000, &|e, i| { e.get("Issue".into(), format!("i{:06}", i * 7919 % ROWS)).unwrap().unwrap(); });
-    on("get, no row", 2000, &|e, _| assert!(e.get("Issue".into(), "none".into()).unwrap().is_none()));
+    on("get, no row", 2000, &|e, _| assert!(e.get("Issue".into(), rid("none")).unwrap().is_none()));
     let eq = |field: &str, v: Json| json!({ "type": "eq", "field": field, "value": v });
     let team = eq("teamId", json!({ "t": "String", "v": "team7" }));
     let page = json!({ "model": "Issue", "filter": team, "sort": [{ "field": "priority", "direction": "desc" }], "limit": 20 }).to_string();
@@ -140,10 +140,10 @@ fn main() {
     bench("xmlInsertNodesJson, 50 blocks", 10, &|| { let nodes = nodes.clone(); Box::new(move |_| { YrsDocument::new().xml_insert_nodes_json("x".into(), vec![], 0, nodes.clone()).unwrap(); }) });
     bench("encodeStateAsUpdate, 50 blocks", 100, &rich(|d, _| { d.encode_state_as_update(); }));
 
-    let event = json!({ "events": [{ "seq": 1, "mutation": { "op": "put", "model": "Issue", "id": "a", "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] } } }], "headSeq": 1 }).to_string();
+    let event = json!({ "events": [{ "seq": 1, "mutation": { "op": "put", "model": "Issue", "id": rid("a"), "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] } } }], "headSeq": 1 }).to_string();
     bench("encodeWireJson", 1000, &|| { let j = event.clone(); Box::new(move |_| { encode_wire_json(j.clone()).unwrap(); }) });
     bench("decodeWireJson", 1000, &|| { let b = encode_wire_json(event.clone()).unwrap(); Box::new(move |_| { decode_wire_json(b.clone()).unwrap(); }) });
-    let op = json!({ "op": "put", "model": "Issue", "id": "a", "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] }, "syncGroups": ["g"] }).to_string();
+    let op = json!({ "op": "put", "model": "Issue", "id": rid("a"), "fields": { "title": "a title", "priority": 3, "tags": ["a", "b"] }, "syncGroups": ["g"] }).to_string();
     bench("engineOpFromClient", 1000, &|| { let j = op.clone(); Box::new(move |_| { engine_op_from_client(j.clone()).unwrap(); }) });
     bench("clientRowsFromEngine, 100 rows", 20, &|| { let j = engine().scan_index("Issue".into(), "teamId".into(), "team7".into()).unwrap(); Box::new(move |_| { client_rows_from_engine(j.clone()).unwrap(); }) });
     bench("evalSyncGroups", 1000, &|| Box::new(|_| { eval_sync_groups("[\"team:{teamId}\"]".into(), "{\"teamId\":\"a\",\"title\":\"b\"}".into()).unwrap(); }));

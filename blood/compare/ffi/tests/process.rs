@@ -11,11 +11,11 @@ fn schema() -> String {
 }
 
 fn put(id: &str, title: &str, team: &str) -> Json {
-    json!({ "op": "put", "model": "Issue", "id": id, "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
+    json!({ "op": "put", "model": "Issue", "id": rid(id), "sync_groups": ["g"], "fields": { "title": { "t": "String", "v": title }, "teamId": { "t": "String", "v": team } } })
 }
 
 fn run(what: Json) -> String {
-    json!({ "op": "command", "name": "run", "model": "Issue", "id": "x", "payload": { "t": "Json", "v": what.to_string() } }).to_string()
+    json!({ "op": "command", "name": "run", "model": "Issue", "id": rid("x"), "payload": { "t": "Json", "v": what.to_string() } }).to_string()
 }
 
 fn with_handler(h: Arc<dyn NativeCommandHandler>) -> Arc<SyncbaseNativeEngine> {
