@@ -24,6 +24,7 @@ import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from 
 import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
+import { asNamed } from "./auth.ts";
 import { requestedSyncGroups, resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
 export { requestedSyncGroups, resolveEffectiveGroups, resolveEffectiveGroups as narrowSyncGroups } from "./sync-groups.ts";
 import { handleFileRequest, isFileRequest, syncPreflight } from "./files.ts";
@@ -232,7 +233,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       const url = new URL(request.url);
       const files = isFileRequest(url.pathname);
       if (files && request.method === "OPTIONS") return syncPreflight();
-      const identity = await config.authenticate(request, env);
+      const identity = asNamed(request, await config.authenticate(request, env));
       if (files) {
         return handleFileRequest(request, url, identity, config.getR2(env), {
           maxFileBytes: config.maxFileBytes,

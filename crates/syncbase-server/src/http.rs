@@ -446,7 +446,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     }
 
     let query = query_pairs(req.uri().query());
-    let user = server.auth().authenticate(|n| header(&req, n), &query);
+    let user = server.auth().authenticate(|n| req.headers().get(n).map(|v| v.as_bytes()), &query);
     let Some(mut user) = user else {
         discard(req);
         return respond(

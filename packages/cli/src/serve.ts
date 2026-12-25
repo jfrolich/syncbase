@@ -17,6 +17,7 @@ import {
   ObjectStoreCapabilityError,
   type ObjectStoreLike,
   createJwtAuthenticator,
+  namedUser,
   probeObjectStoreCapabilities,
 } from "@syncbase/runtime";
 import { type CommandDefinition, MigrationRegistry, type ModelClass, type SchemaDescriptor } from "@syncbase/client";
@@ -421,7 +422,7 @@ export async function loadServeSchema(schemaPath: string): Promise<LoadedServeSc
 export function createDevAuthenticator(): (req: Request) => AuthenticatedUser | null {
   return (req) => {
     const params = new URL(req.url).searchParams;
-    const userId = params.get("user") ?? req.headers.get("x-user");
+    const userId = namedUser(req);
     if (!userId) return null;
     const groups = params.get("groups") ?? req.headers.get("x-groups");
     return {
