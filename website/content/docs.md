@@ -1338,7 +1338,7 @@ The declarative POST routes accept JSON `{ spec: QuerySpec, syncGroups?, analyze
 
 Frames are binary `SBW1` by default (`binary: false` on the transport selects JSON). A server batch carries the committed events in `seq` order and the `clientEventId`s it confirmed or rejected. Clients detect gaps through `prevSeq` and catch up with `/sync/delta`.
 
-When a row leaves the caller's groups, the live socket sends an eviction and catch-up reports the row in `evictedKeys`. An explicit `removedSyncGroups: []` on a committed event means a formerly public row became restricted. If the row becomes public again, the server sends its full state to readers who did not have it.
+When a row leaves the caller's groups, the client must drop it. Catch-up pages name such rows in `evictedKeys`. The live socket names them in the `evictedKeys` of a `delta` frame's batch or in the `keys` of a separate `evict` frame, depending on the server, so a client must read both. An explicit `removedSyncGroups: []` on a committed event means a formerly public row became restricted. If the row becomes public again, the server sends its full state to readers who did not have it.
 
 ## Schema, codegen and migrations
 

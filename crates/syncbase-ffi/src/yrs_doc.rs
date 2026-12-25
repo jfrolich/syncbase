@@ -672,9 +672,11 @@ impl YrsDocument {
         self.lock().doc.client_id().get()
     }
 
-    /// Apply a remote v1 update (idempotent, commutative). What needs updates
-    /// that are not here yet waits for them.
+    /// Apply a remote v1 update (idempotent, commutative).
     pub fn apply_update(&self, update: Vec<u8>) -> FfiResult<()> {
+        // What needs updates that are not here yet waits for them. (Not in the doc
+        // comment: UniFFI counts it into the checksum of the function, and apps
+        // refuse a library whose checksums are not those of their bindings.)
         let mut state = self.lock();
         let state = &mut *state;
         let mut txn = state.doc.transact_mut();

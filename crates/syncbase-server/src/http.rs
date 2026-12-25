@@ -28,7 +28,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -108,7 +108,7 @@ impl Server {
                 self.schema.clone(),
                 self.opts.clone(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(internal)?;
             let entry = (ws, Arc::new(Hub::default()));
             self.workspaces
                 .write()
@@ -494,7 +494,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             };
             return match ws.commit(req).await {
                 Ok(out) => write(binary, StatusCode::OK, |e| value::mutate_result(e, &out)),
-                Err(e) => error(&e, binary, StatusCode::INTERNAL_SERVER_ERROR),
+                Err(e) => error(&internal(e), binary, StatusCode::INTERNAL_SERVER_ERROR),
             };
         }
         "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
@@ -640,7 +640,25 @@ pub fn failure(e: Error) -> Failure {
         | Error::UnknownModel(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, e.to_string())
+    match status {
+        StatusCode::INTERNAL_SERVER_ERROR => (status, internal(e)),
+        _ => (status, e.to_string()),
+    }
+}
+
+/// What a client is told of an error that is not its own. The error, which can
+/// name files, goes to standard error: once per 10 s while it stays the same,
+/// since a workspace that stopped answers every request with it.
+pub(crate) fn internal(e: impl std::fmt::Display) -> String {
+    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    let text = e.to_string();
+    let mut last = LAST.lock();
+    let known = |(t, at): &(String, Instant)| *t == text && at.elapsed() < Duration::from_secs(10);
+    if !last.as_ref().is_some_and(known) {
+        eprintln!("syncbase-server: {text}");
+        *last = Some((text, Instant::now()));
+    }
+    "storage error".into()
 }
 
 fn bad(msg: impl Into<String>) -> Failure {

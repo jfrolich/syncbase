@@ -55,6 +55,9 @@ use crate::http::{self, respond};
 use crate::value::{self, Batch};
 use crate::workspace::{has, sees, Published, Workspace};
 
+/// The version of the protocol that RFC 6455 defines, the only one there is.
+const VERSION: &str = "13";
+
 /// Mutations of one connection that may be without an answer: with that many it
 /// is not read, so that a client cannot queue work without end.
 const MOST_ASKED: usize = 64;
@@ -167,6 +170,26 @@ pub fn upgrade(
             "text/plain",
         );
     };
+    let version = req.headers().get("sec-websocket-version");
+    if version.is_none_or(|v| v != VERSION) {
+        let mut res = respond(
+            StatusCode::UPGRADE_REQUIRED,
+            b"Unsupported WebSocket version".to_vec(),
+            "text/plain",
+        );
+        let h = res.headers_mut();
+        h.insert("sec-websocket-version", HeaderValue::from_static(VERSION));
+        // RFC 9110, section 15.5.22: a 426 names the protocol to upgrade to.
+        h.insert(
+            hyper::header::UPGRADE,
+            HeaderValue::from_static("websocket"),
+        );
+        h.insert(
+            hyper::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        return res;
+    }
     let param = |k: &str| query.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let client_id = param("clientId").unwrap_or_else(|| format!("conn-{}", now_ms()));
     let last_seq = param("lastSeq")
@@ -506,7 +529,7 @@ async fn on_message(
                             binary,
                             &id,
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            &e,
+                            &http::internal(e),
                         )]
                     }
                     // `routeBatchResults`: refusals and acknowledgements go to the
@@ -533,7 +556,10 @@ async fn on_message(
                         }
                         f
                     }
-                    (Err(_), None) => Vec::new(),
+                    (Err(e), None) => {
+                        http::internal(e);
+                        Vec::new()
+                    }
                 };
                 let _ = out.send(frames);
             });
