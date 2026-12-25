@@ -1290,6 +1290,21 @@ impl NativeCommandHandler for AdjustQuarter {
     }
 }
 
+/// Clients open a model's rooms by the `scope` of the lockfile.
+#[test]
+fn the_schema_of_a_lockfile_says_which_models_live_in_rooms() {
+    let scope = json!({ "kind": "session", "parent": "Session", "foreignKey": "sessionId" });
+    let model = |name: &str| json!({ "name": name, "loadStrategy": "partial", "fields": [{ "name": "sessionId", "kind": "string", "indexed": true }] });
+    let mut message = model("Message");
+    message["scope"] = scope.clone();
+    let lock = json!({ "lockfileVersion": 1, "ir": { "models": [message, model("Session")] } });
+    let schema = schema_json_from_lockfile(lock.to_string()).unwrap();
+    let models = &serde_json::from_str::<Json>(&schema).unwrap()["models"];
+    assert_eq!(models["Message"]["scope"], scope);
+    assert_eq!(models["Session"].get("scope"), None);
+    SyncbaseNativeEngine::open(schema, None).unwrap();
+}
+
 fn sheet_engine(handler: Option<Arc<dyn NativeCommandHandler>>) -> Arc<SyncbaseNativeEngine> {
     let lock = include_str!("../../../examples/spreadsheet/syncbase.lock.json");
     let commands: Json = serde_json::from_str::<Json>(lock).unwrap()["ir"]["commands"].clone();

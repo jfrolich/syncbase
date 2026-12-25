@@ -1064,6 +1064,8 @@ token: async () => (await fetch("/api/sync-token")).text(),
 
 The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs share one connection, and the first tab that answers gives the token. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
 
+The Swift client takes the function as `tokenProvider`. The Kotlin client takes a fixed `token` only.
+
 A custom `authenticate` sets the end of a connection with `expiresAt`, in milliseconds since 1970. `createJwtAuthenticator` does this for you. On Cloudflare the server checks the time before each message in or out, so an idle connection can stay open past it but carries nothing.
 
 ### Removing access
@@ -1136,7 +1138,7 @@ Client patches use the ordinary FIFO commit path over HTTP and WebSockets. The o
 
 Only a scoped outbox handler with a live lease can send `streamRelay` previews. Authorized room subscribers opt in with `capabilities: ["stream_relay"]` in `hello`. A preview carries `{ scopeKey, model, id, field, value, baseSeq, attempt, streamSeq }`. The wire field `attempt` carries `job.leaseEpoch`. The TypeScript client requires `baseSeq` to match the confirmed row's room sequence. For each field at that version it accepts only increasing `(attempt, streamSeq)` pairs. The first preview on lease 2 supersedes the seventh on lease 1 even if `job.attempts` is still zero. Use one job per field and row version because lease epochs are local to each job.
 
-Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. Clients without the capability, including Swift, receive durable changes only.
+Any durable change to that row clears all its previews, including a delete or a change inside a multi-row command. Older previews cannot override the new row, even after restart. Previews and their ordering history live only in memory and disappear on detach. The Swift client shows them in a room opened with `openRoom` (see `packages/swift/README.md`). Clients without the capability, including Kotlin, receive durable changes only.
 
 For search, supply `searchProjection.projector` to turn changed rows into `{ upserts, deletes }`, with stable unique document IDs (each a [UUID](#row-ids)), and `searchProjection.sink.emit` to durably enqueue events. The default debounce is 2 seconds. Route a scope consistently to one search partition and deliver events to `SearchProjectionIngestor.applyBatch`. Configure `projectionTargets` as a map from kind to `{ model, scopeIdField }[]` on Node. The cluster's `ingestSearchProjection(workspaceId, partition, events)` routes to the partition owner. Standalone servers take `(partition, events)`. Set `resolveQueryOnlyPartitions` to the authorized partition IDs, such as `["_search"]`, for workspace query, aggregate and explain requests. An empty array returns no results; omitting the resolver returns HTTP 400. Never include search partitions in ordinary workspace sync.
 

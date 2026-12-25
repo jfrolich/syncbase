@@ -72,6 +72,19 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Connect.** `connect()` bootstraps (or catches up a saved replica, with `storageDirectory`), then stays connected and reconnects on its own. `connectionState`, `headSeq`, `pendingCount` (writes the server has not confirmed), `rejections` (writes it refused, which the replica rolled back) and `lastError` report sync. `baseURL` is the root the server serves `sync/*` under; a hosted example's room is `https://examples.syncbase.org/<app>/r/<room>/`.
 
+**Tokens.** Pass `token`, or `tokenProvider`, a function that gets one from your backend. The client calls it for the first connection, and again when the server refuses the token or ends the connection because it expired. An answer may take 10 seconds. With a fixed `token` the client cannot connect again after it expires.
+
+**Rooms.** A model with a `scope` lives in rooms, one for each parent row. Open the room of a chat session when its screen appears and close it when it goes:
+
+```swift
+let room = try client.openRoom("session:\(session.id)")
+let messages = room.liveQuery(Message.self, SyncbaseQuery(Message.self).orderBy("createdAt"))
+// When the screen closes:
+client.closeRoom("session:\(session.id)")
+```
+
+A room is a `SyncbaseClient` of its own: read, write, run commands and show presence through it, not through the workspace's client. It shares the token, and connects and disconnects with the workspace's client. Rows of a room show the text a job streams (`ctx.stream`) until the job commits it. `isRevoked` turns true, and the rows go, when the user loses access or the room is deleted. After the last `closeRoom` the room disconnects once the server answered its writes, and its memory is free when the app lets go of it. A room is not saved to disk: each opening loads its rows again, and writes the server has not answered are lost when the app is killed.
+
 **Sync groups.** The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write.
 
 **Read.** `liveQuery(Model.self, query)` returns a `SyncbaseLiveQuery`: its `items` (typed), `rows` (`SyncbaseRow`), `total`, `hasMore`, `isLoading` and `error` stay current as writes, server batches and loads change its model. It is `useQuery`: keep it in `@State` while it is shown, and set its `query` to change what it shows (a search, a longer page). `row(model, id)`, `get(Model.self, id:)` and `rows(query)` read once and redraw the view that called them on any change.

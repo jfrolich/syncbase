@@ -58,6 +58,9 @@ public struct SyncbaseClientConfig: Sendable {
     public let schemaJSON: String
     public let userId: String
     public let token: String?
+    /// Gets a token from the app's backend: when the client has none yet, and when the server
+    /// refuses the last one or ends the connection because it expired. Used instead of `token`.
+    public let tokenProvider: (@Sendable () async throws -> String)?
     public let syncGroups: [String]
     public let storageDirectory: URL?
     public let schemaVersion: UInt32
@@ -78,6 +81,7 @@ public struct SyncbaseClientConfig: Sendable {
         schemaJSON: String,
         userId: String,
         token: String? = nil,
+        tokenProvider: (@Sendable () async throws -> String)? = nil,
         syncGroups: [String] = [],
         storageDirectory: URL? = nil,
         schemaVersion: UInt32 = 1,
@@ -89,6 +93,7 @@ public struct SyncbaseClientConfig: Sendable {
         self.schemaJSON = schemaJSON
         self.userId = userId
         self.token = token
+        self.tokenProvider = tokenProvider
         self.syncGroups = syncGroups
         self.storageDirectory = storageDirectory
         self.schemaVersion = schemaVersion
@@ -104,6 +109,7 @@ public struct SyncbaseClientConfig: Sendable {
         lockfile: Data,
         userId: String,
         token: String? = nil,
+        tokenProvider: (@Sendable () async throws -> String)? = nil,
         syncGroups: [String] = [],
         storageDirectory: URL? = nil,
         partitionOf: (@Sendable (_ model: String, _ fields: [String: SyncbaseValue], _ syncGroups: [String]) -> String?)? = nil
@@ -121,6 +127,7 @@ public struct SyncbaseClientConfig: Sendable {
             schemaJSON: try schemaJsonFromLockfile(lockfileJson: text),
             userId: userId,
             token: token,
+            tokenProvider: tokenProvider,
             syncGroups: syncGroups,
             storageDirectory: storageDirectory,
             schemaVersion: (lock["schemaVersion"] as? NSNumber)?.uint32Value ?? 1,
@@ -185,6 +192,54 @@ public final class YrsTextDocument {
     public func encodeDiff(remoteStateVector: Data) throws -> Data {
         try doc.encodeDiff(remoteStateVector: remoteStateVector)
     }
+}
+
+/// The token requests carry. The workspace's client and its rooms share one.
+@MainActor
+private final class TokenSource {
+    private var current: String?
+    private let provider: (@Sendable () async throws -> String)?
+    private var asking: Task<String, any Error>?
+
+    init(_ config: SyncbaseClientConfig) {
+        provider = config.tokenProvider
+        current = provider == nil ? config.token : nil
+    }
+
+    func token() async throws -> String? {
+        guard let provider, current == nil else { return current }
+        if let asking { return try await asking.value }
+        let ask = Task { try await provider() }
+        asking = ask
+        let limit = Deadline(after: .seconds(10)) { ask.cancel() }
+        defer {
+            limit.stop()
+            asking = nil
+        }
+        let token = try await ask.value
+        current = token
+        return token
+    }
+
+    /// The server refused `token`. Returns whether the app can give another.
+    func refused(_ token: String?) -> Bool {
+        guard provider != nil else { return false }
+        if current == token { current = nil }
+        return true
+    }
+}
+
+/// The value a running job shows for a field before it commits one.
+private struct Preview {
+    let value: String
+    /// The version of the row it belongs to. Any change of the row ends it.
+    let baseSeq: UInt64
+    let order: (UInt64, UInt64)
+}
+
+private struct RowKey: Hashable {
+    let model: String
+    let id: String
 }
 
 /// A write the server refused: the replica dropped it and shows the server's value again.
@@ -275,6 +330,8 @@ public final class SyncbaseClient {
     private var engine: SyncbaseNativeEngine { engineBox.engine }
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private var socket: (any SyncSocket)?
+    /// The token the open connection was made with.
+    @ObservationIgnored private var socketToken: String?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var initialLoad: Task<Void, Error>?
     @ObservationIgnored private var handshake: Task<Void, Error>?
@@ -301,13 +358,34 @@ public final class SyncbaseClient {
     @ObservationIgnored private var liveQueries: [WeakLiveQuery] = []
     @ObservationIgnored private let instantModels: [String]
     @ObservationIgnored private let partialModels: Set<String>
+    /// The models that this client leaves to its rooms.
+    @ObservationIgnored private let roomModels: Set<String>
     @ObservationIgnored private let indexedFields: [String: Set<String>]
+    @ObservationIgnored private let tokens: TokenSource
+    @ObservationIgnored private let commands: [SyncbaseCommand]
+
+    /// The room this client syncs (`openRoom`): `nil` for the workspace.
+    public let roomKey: String?
+    /// The server ended this user's access to the room, or the room was deleted: its rows are gone.
+    public private(set) var isRevoked = false
+    @ObservationIgnored private var previews: [RowKey: [String: Preview]] = [:]
+    /// What the workspace's client keeps of each open room.
+    @ObservationIgnored private var rooms: [String: (client: SyncbaseClient, uses: Int)] = [:]
+    /// Set in a room: runs when its last write is answered or its access ends.
+    @ObservationIgnored private var settled: (() -> Void)?
 
     /// `commands` are the app's commands ported to Swift (`SyncbaseCommand`):
     /// fixed for the client's life, and registered before a saved replica's
     /// pending commands are replayed.
-    public init(config: SyncbaseClientConfig, commands: [SyncbaseCommand] = [], session: URLSession = .shared) throws {
+    public convenience init(config: SyncbaseClientConfig, commands: [SyncbaseCommand] = [], session: URLSession = .shared) throws {
+        try self.init(config: config, commands: commands, session: session, roomKey: nil, tokens: TokenSource(config))
+    }
+
+    private init(config: SyncbaseClientConfig, commands: [SyncbaseCommand], session: URLSession, roomKey: String?, tokens: TokenSource) throws {
         try Self.validateGroups(config.syncGroups)
+        self.roomKey = roomKey
+        self.tokens = tokens
+        self.commands = commands
         self.config = config
         clientId = UUID().uuidString.lowercased()
         self.session = session
@@ -324,8 +402,10 @@ public final class SyncbaseClient {
             commandLog.warning("command \(c["name"] as? String ?? "?", privacy: .public) has no Swift handler: its writes apply when the server commits them")
         }
         let models = (try? parseJSON(config.schemaJSON) as? [String: Any])?["models"] as? [String: [String: Any]] ?? [:]
-        instantModels = models.filter { ($0.value["loadStrategy"] as? String ?? "instant") == "instant" }.keys.sorted()
-        partialModels = Set(models.filter { $0.value["loadStrategy"] as? String == "partial" }.keys)
+        let synced = models.filter { roomKey != nil || !($0.value["scope"] is [String: Any]) }
+        roomModels = Set(models.keys).subtracting(synced.keys)
+        instantModels = synced.filter { ($0.value["loadStrategy"] as? String ?? "instant") == "instant" }.keys.sorted()
+        partialModels = Set(synced.filter { $0.value["loadStrategy"] as? String == "partial" }.keys)
         indexedFields = models.mapValues { m in
             Set((m["fields"] as? [[String: Any]] ?? []).filter { $0["indexed"] as? Bool == true }.compactMap { $0["name"] as? String })
         }
@@ -347,6 +427,7 @@ public final class SyncbaseClient {
         let attempt = generation
         isDisposed = false
         connectionState = .connecting
+        for room in rooms.values { room.client.stayConnected() }
         let load = Task {
             try await serial { [self] in
                 if try !engine.isComplete() { try await bootstrap() }
@@ -374,12 +455,116 @@ public final class SyncbaseClient {
     }
 
     public func disconnect() {
+        for room in rooms.values { room.client.disconnect() }
         generation += 1
         initialLoad?.cancel()
         initialLoad = nil
         isDisposed = true
         closeSocket()
         connectionState = .disconnected
+    }
+
+    // MARK: - Rooms
+
+    /// Open the room `key` (`"session:<id>"`): the rows of the models whose `scope` has that kind,
+    /// for the parent row with that ID. The room is a client of its own, in memory only. Read, write
+    /// and show presence through it. It connects and disconnects with this client. Each call needs
+    /// one `closeRoom`; calls for an open room return the same client.
+    public func openRoom(_ key: String) throws -> SyncbaseClient {
+        guard roomKey == nil else { throw SyncbaseError.invalidArgument("a room has no rooms") }
+        if let open = rooms[key], !open.client.isRevoked {
+            rooms[key] = (open.client, open.uses + 1)
+            open.client.settled = nil
+            return open.client
+        }
+        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+        var schema = try parseJSON(config.schemaJSON) as? [String: Any] ?? [:]
+        // A bootstrap brings all rows of a room.
+        let models = (schema["models"] as? [String: [String: Any]] ?? [:])
+            .filter { ($0.value["scope"] as? [String: Any])?["kind"] as? String == parts.first }
+            .mapValues { $0.merging(["loadStrategy": "instant"]) { $1 } }
+        guard parts.count == 2, !parts[1].contains("/"), !models.isEmpty else {
+            throw SyncbaseError.invalidArgument("unknown room \(key)")
+        }
+        schema["models"] = models
+        let room = try SyncbaseClient(config: SyncbaseClientConfig(
+            baseURL: config.baseURL, schemaJSON: try jsonString(schema), userId: config.userId, syncGroups: config.syncGroups,
+            schemaVersion: config.schemaVersion, syncGroupTemplates: config.syncGroupTemplates, commandsJSON: config.commandsJSON
+        ), commands: commands, session: session, roomKey: key, tokens: tokens)
+        rooms[key] = (room, (rooms[key]?.uses ?? 0) + 1)
+        if generation > 0, !isDisposed { room.stayConnected() }
+        return room
+    }
+
+    /// Undo one `openRoom`. After the last one the room disconnects, once the server answered its
+    /// writes, and its memory is free when the app lets go of it.
+    public func closeRoom(_ key: String) {
+        guard let open = rooms[key] else { return }
+        rooms[key]!.uses = max(0, open.uses - 1)
+        guard open.uses <= 1 else { return }
+        let end = { [weak self] in
+            guard let self, self.rooms[key]?.client === open.client else { return }
+            self.rooms[key] = nil
+            open.client.settled = nil
+            open.client.disconnect()
+        }
+        if open.client.pendingCount == 0 { end() } else { open.client.settled = end }
+    }
+
+    /// `connect`, again until it works: nobody waits for a room's first connection.
+    private func stayConnected() {
+        guard !isRevoked else { return }
+        Task { [weak self] in
+            var delay = 500
+            while let self {
+                do { return try await self.connect() } catch {
+                    guard !self.isDisposed else { return }
+                    self.connectionState = .reconnecting
+                    let attempt = self.generation
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    guard self.generation == attempt else { return }
+                    delay = min(delay * 2, 16_000)
+                }
+            }
+        }
+    }
+
+    /// The server says that this user may not read the room any more, or that it is deleted.
+    private func endAccess() {
+        guard roomKey != nil, !isRevoked else { return }
+        isRevoked = true
+        disconnect()
+        let keys = instantModels.flatMap { model in
+            ((try? parseJSON(engine.scanModel(model: model)) as? [[Any]]) ?? []).compactMap { $0.first as? [String: Any] }
+        }
+        if let json = try? jsonString(keys) { _ = try? engine.evictRows(keysJson: json) }
+        changed(Set(instantModels))
+        settled?()
+    }
+
+    /// Show what a job has written of a field so far. It goes with the next change of the row.
+    private func receivePreview(_ frame: [String: Any]) {
+        guard let model = frame["model"] as? String, let id = frame["id"] as? String, let field = frame["field"] as? String,
+              let value = frame["value"] as? String, let baseSeq = (frame["baseSeq"] as? NSNumber)?.uint64Value,
+              let attempt = (frame["attempt"] as? NSNumber)?.uint64Value, let seq = (frame["streamSeq"] as? NSNumber)?.uint64Value,
+              version(model, id) == baseSeq
+        else { return }
+        let key = RowKey(model: model, id: id)
+        if let shown = previews[key]?[field], shown.order >= (attempt, seq) { return }
+        previews[key, default: [:]][field] = Preview(value: value, baseSeq: baseSeq, order: (attempt, seq))
+        redraw([model], loaded: true)
+    }
+
+    /// The version of the row shown, pending writes included.
+    private func version(_ model: String, _ id: String) -> UInt64? {
+        guard let raw = try? engine.get(model: model, id: id), let row = try? parseJSON(raw) as? [String: Any] else { return nil }
+        return (row["updated_seq"] as? NSNumber)?.uint64Value
+    }
+
+    private func previewed(_ row: SyncbaseRow, select: [String]? = nil) -> SyncbaseRow {
+        guard let shown = previews[RowKey(model: row.model, id: row.id)] else { return row }
+        let values = shown.filter { select?.contains($0.key) ?? true }.mapValues { SyncbaseValue.string($0.value) }
+        return SyncbaseRow(model: row.model, id: row.id, fields: row.fields.merging(values) { $1 }, crdtUpdates: row.crdtUpdates)
     }
 
     /// Run sync work that changes the replica in order (bootstraps, catch-ups, batches, loads).
@@ -396,14 +581,19 @@ public final class SyncbaseClient {
 
     // MARK: - HTTP
 
-    private func request(_ path: String, query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
-        var components = URLComponents(url: config.baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+    /// The URL of a `sync/` route, in a room that of the room.
+    private func url(_ path: String) -> URL {
+        config.baseURL.appendingPathComponent(roomKey.map { "sync/scopes/\($0)/" } ?? "sync/").appendingPathComponent(path)
+    }
+
+    private func request(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, token: String?) -> URLRequest {
+        var components = URLComponents(url: url(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         var req = URLRequest(url: components.url!)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(String(config.schemaVersion), forHTTPHeaderField: "x-syncbase-schema-version")
         req.setValue(config.userId, forHTTPHeaderField: "x-user")
-        if let token = config.token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.httpMethod = "POST"
             req.httpBody = body
@@ -414,11 +604,17 @@ public final class SyncbaseClient {
 
     /// `idleTimeout`: seconds without a byte before the request fails. `URLSession` restarts it as data arrives.
     private func fetch(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, idleTimeout: TimeInterval? = nil) async throws -> Data {
-        var req = request(path, query: query, body: body)
-        if let idleTimeout { req.timeoutInterval = idleTimeout }
-        let (data, resp) = try await session.data(for: req)
-        try Task.checkCancellation()
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        func send() async throws -> (Data, Int, String?) {
+            let token = try await tokens.token()
+            var req = request(path, query: query, body: body, token: token)
+            if let idleTimeout { req.timeoutInterval = idleTimeout }
+            let (data, resp) = try await session.data(for: req)
+            try Task.checkCancellation()
+            return (data, (resp as? HTTPURLResponse)?.statusCode ?? 0, token)
+        }
+        var (data, status, token) = try await send()
+        if status == 401, tokens.refused(token) { (data, status, token) = try await send() }
+        if status == 403 || status == 410 { endAccess() }
         if status == 426 { throw SyncbaseError.upgradeRequired(String(decoding: data, as: UTF8.self)) }
         guard (200 ..< 300).contains(status) else {
             throw SyncbaseError.http(status: status, path: path, body: String(decoding: data, as: UTF8.self))
@@ -470,12 +666,20 @@ public final class SyncbaseClient {
         headSeq = engine.headSeq()
         partitionSeqs = (try? parseJSON(engine.partitionSeqs()) as? [String: UInt64]) ?? [:]
         pendingCount = (try? Int(engine.pendingCount())) ?? pendingCount
-        revision &+= 1
         let dropped = (try? parseJSON(engine.takeDroppedWrites()) as? [[String: Any]]) ?? []
         for case let cid as String in dropped.map({ $0["clientEventId"] }) {
             rejections.append(SyncbaseRejection(clientEventId: cid, reason: "access to its row ended before the server confirmed it"))
         }
         takeIdClashes()
+        for (key, fields) in previews where fields.values.contains(where: { $0.baseSeq != version(key.model, key.id) }) {
+            previews[key] = nil
+        }
+        redraw(models, loaded: loaded)
+        if pendingCount == 0 { settled?() }
+    }
+
+    private func redraw(_ models: Set<String>, loaded: Bool) {
+        revision &+= 1
         liveQueries.removeAll { $0.query == nil }
         for live in liveQueries {
             if let q = live.query, models.contains(q.model) { q.refresh(loaded: loaded) }
@@ -497,7 +701,7 @@ public final class SyncbaseClient {
         let deadline = handshakeDeadline
         deadline?.pause()
         defer { deadline?.resume() }
-        let body = try await fetch("sync/bootstrap", query: [groupsParam], idleTimeout: 10)
+        let body = try await fetch("bootstrap", query: [groupsParam], idleTimeout: 10)
         // Bootstrap carries instant models only. Fetch the rows of partial ones held here
         // before replacing the replica so a failed read leaves the old one intact.
         let held = Array(slices.union(followed).union(try engine.heldSlices().map(SyncbaseSlice.init)))
@@ -512,7 +716,7 @@ public final class SyncbaseClient {
         let hashes = subscriptions()
         let body = hashes.count > 500 ? Data(try jsonString(["subscriptions": hashes]).utf8) : nil
         let set = URLQueryItem(name: "subscriptions", value: hashes.map(String.init).joined(separator: ","))
-        let work = Task { try await fetch("sync/delta", query: body == nil ? query + [set] : query, body: body) }
+        let work = Task { try await fetch("delta", query: body == nil ? query + [set] : query, body: body) }
         let deadline = Deadline(after: .seconds(10)) { work.cancel() }
         defer { deadline.stop() }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -539,7 +743,8 @@ public final class SyncbaseClient {
             }
             let body = try await fetchDelta(items)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
-            if obj["rebootstrapRequired"] as? Bool == true || !(obj["rebootstrapPartitions"] as? [String] ?? []).isEmpty {
+            let behind = partitionSeqs.isEmpty && (obj["headSeq"] as? NSNumber).map { $0.uint64Value < from } ?? false
+            if behind || obj["rebootstrapRequired"] as? Bool == true || !(obj["rebootstrapPartitions"] as? [String] ?? []).isEmpty {
                 guard !replaced else { throw URLError(.badServerResponse) }
                 replaced = true
                 try await bootstrap()
@@ -572,7 +777,11 @@ public final class SyncbaseClient {
 
     private func openSocket() async throws {
         closeSocket()
-        var components = URLComponents(url: config.baseURL.appendingPathComponent("sync/ws"), resolvingAgainstBaseURL: false)!
+        let attempt = generation
+        let token = try await tokens.token()
+        guard generation == attempt else { throw CancellationError() }
+        socketToken = token
+        var components = URLComponents(url: url("ws"), resolvingAgainstBaseURL: false)!
         components.scheme = components.scheme == "https" ? "wss" : "ws"
         var items = [
             groupsParam,
@@ -581,7 +790,7 @@ public final class SyncbaseClient {
             URLQueryItem(name: "schemaVersion", value: String(config.schemaVersion)),
             URLQueryItem(name: "user", value: config.userId),
         ]
-        if let token = config.token { items.append(URLQueryItem(name: "token", value: token)) }
+        if let token { items.append(URLQueryItem(name: "token", value: token)) }
         components.queryItems = items
         let task = session.webSocketTask(with: components.url!)
         task.maximumMessageSize = 64 << 20
@@ -605,6 +814,8 @@ public final class SyncbaseClient {
             try await work.value
         } catch {
             guard socket === task else { return }
+            refused(task)
+            guard !isRevoked else { return }
             throw error
         }
         guard socket === task, !work.isCancelled else { return }
@@ -612,9 +823,22 @@ public final class SyncbaseClient {
         announceAwareness()
     }
 
+    /// Act on why the server did not open `task` or closed it: the token, or the access to this room.
+    private func refused(_ task: any SyncSocket) {
+        guard let task = task as? URLSessionWebSocketTask else { return }
+        let status = (task.response as? HTTPURLResponse)?.statusCode
+        switch task.closeCode.rawValue {
+        case 4401: _ = tokens.refused(socketToken)
+        case 4403, 4410: endAccess()
+        default:
+            if status == 401 { _ = tokens.refused(socketToken) }
+            if status == 403 || status == 410 { endAccess() }
+        }
+    }
+
     private func repairAndDrain(_ task: any SyncSocket) async throws {
         // A binary hello: the server answers in `SBW1` frames from then on.
-        let hello: [String: Any] = [
+        var hello: [String: Any] = [
             "type": "hello",
             "clientId": clientId,
             "userId": config.userId,
@@ -624,6 +848,7 @@ public final class SyncbaseClient {
             "subscriptions": subscriptions(),
             "schemaVersion": config.schemaVersion,
         ]
+        if roomKey != nil { hello["capabilities"] = ["stream_relay"] }
         try await task.send(.data(try encodeWireJson(json: try jsonString(hello))))
         let probe: [String: Any] = ["type": "subscribe", "subscriptions": subscriptions(), "ackId": 0]
         try await task.send(.data(try encodeWireJson(json: try jsonString(probe))))
@@ -675,8 +900,9 @@ public final class SyncbaseClient {
         }
         try await serial { [self, target, partitions, groups] in
             let lost = partitions.map { !Set(partitionSeqs.keys).isSubset(of: $0.keys) } ?? false
-            // The user may have lost or gained groups since the replica was saved.
-            let confirmed = try parseJSON(try engine.confirmGroups(groups: groups)) as? [String: Any] ?? [:]
+            // The user may have lost or gained groups since the replica was saved. A room is open to the
+            // user or not, whatever groups its rows name.
+            let confirmed = roomKey != nil ? [:] : try parseJSON(try engine.confirmGroups(groups: groups)) as? [String: Any] ?? [:]
             changed(Self.affectedModels(try jsonString(confirmed["affected"] ?? [])))
             if lost || confirmed["lacks"] as? Bool == true { try await bootstrap() }
             try await catchUp(head: target, vector: partitions)
@@ -707,6 +933,11 @@ public final class SyncbaseClient {
         // them now; the next connection asks the ones still here to announce.
         awarenessPeers = [:]
         // Unanswered `subscribe` frames resolve: the next hello carries the set.
+        if !previews.isEmpty {
+            let models = Set(previews.keys.map(\.model))
+            previews = [:]
+            redraw(models, loaded: true)
+        }
         let acks = subAcks
         subAcks = [:]
         for done in acks.values { done.resume() }
@@ -714,6 +945,8 @@ public final class SyncbaseClient {
 
     private func socketClosed(_ task: any SyncSocket, error: any Error) async {
         guard socket === task, !isDisposed else { return }
+        refused(task)
+        guard !isRevoked else { return }
         let attempt = generation
         closeSocket()
         awarenessPeers = awarenessPeers.mapValues { $0.filter { $0.value.connectionId == nil } }
@@ -783,8 +1016,12 @@ public final class SyncbaseClient {
                 if let id = (msg["ackId"] as? NSNumber)?.intValue { subAcks.removeValue(forKey: id)?.resume() }
             case "awareness":
                 if let frame = msg["frame"] as? [String: Any] { receiveAwareness(frame) }
+            case "streamRelay":
+                if let frame = msg["frame"] as? [String: Any] { receivePreview(frame) }
+            case "scope_revoked":
+                endAccess()
             case "revoke":
-                if let removed = msg["removedGroups"] as? [String] {
+                if roomKey == nil, let removed = msg["removedGroups"] as? [String] {
                     let allowed = config.syncGroups.filter { !removed.contains($0) }
                     changed(Self.affectedModels(try engine.purgeUnauthorizedRows(allowedGroups: allowed)))
                 }
@@ -826,7 +1063,7 @@ public final class SyncbaseClient {
             let requests = slices[start ..< min(start + 100, slices.count)].map {
                 ["model": $0.model, "indexName": $0.field, "keyValue": $0.value, "syncGroups": config.syncGroups] as [String: Any]
             }
-            let body = try await fetch("sync/partial-batch", body: Data(try jsonString(["requests": requests]).utf8), idleTimeout: 10)
+            let body = try await fetch("partial-batch", body: Data(try jsonString(["requests": requests]).utf8), idleTimeout: 10)
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
             guard let part = obj?["results"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
             for result in part { results.append(try JSONSerialization.data(withJSONObject: result)) }
@@ -891,7 +1128,7 @@ public final class SyncbaseClient {
             var countSpec = query.limit(1).withTotal()
             countSpec.sortFields = []
             countSpec.select = nil
-            let body = try await fetch("sync/query", body: Data("{\"spec\":\(countSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8))
+            let body = try await fetch("query", body: Data("{\"spec\":\(countSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8))
             let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any] ?? [:]
             return ((obj["total"] as? NSNumber)?.intValue, nil)
         }
@@ -911,14 +1148,14 @@ public final class SyncbaseClient {
             countSpec.sortFields = []
             countSpec.select = nil
             let countReqBody = Data("{\"spec\":\(countSpec.specJSON),\"syncGroups\":\(groupsJSON)}".utf8)
-            async let pageFetch = fetch("sync/query", body: pageReqBody)
-            async let countFetch = fetch("sync/query", body: countReqBody)
+            async let pageFetch = fetch("query", body: pageReqBody)
+            async let countFetch = fetch("query", body: countReqBody)
             let (pageData, countData) = try await (pageFetch, countFetch)
             body = pageData
             let countObj = try JSONSerialization.jsonObject(with: countData) as? [String: Any] ?? [:]
             countTotal = (countObj["total"] as? NSNumber)?.intValue
         } else {
-            body = try await fetch("sync/query", body: pageReqBody)
+            body = try await fetch("query", body: pageReqBody)
             countTotal = nil
         }
 
@@ -942,7 +1179,7 @@ public final class SyncbaseClient {
               let pairs = try? clientRowsFromEngine(rowsJson: "[[{\"model\":\(try jsonString(model)),\"id\":\(try jsonString(id))},\(raw)]]"),
               let obj = (try? parseJSON(pairs) as? [[String: Any]])?.first
         else { return nil }
-        return SyncbaseRow(appRow: obj)
+        return previewed(SyncbaseRow(appRow: obj))
     }
 
     /// A typed row (`nil` when absent or when it does not decode).
@@ -977,7 +1214,10 @@ public final class SyncbaseClient {
         let result = try clientQueryResultFromEngine(resultJson: raw, model: query.model)
         let obj = try parseJSON(result) as? [String: Any] ?? [:]
         return (
-            (obj["rows"] as? [[String: Any]] ?? []).map(SyncbaseRow.init(appRow:)),
+            (obj["rows"] as? [[String: Any]] ?? []).map { obj in
+                let row = SyncbaseRow(appRow: obj)
+                return overlay == nil ? previewed(row, select: query.select) : row
+            },
             (obj["total"] as? NSNumber)?.intValue,
             obj["hasNext"] as? Bool ?? false
         )
@@ -1072,6 +1312,10 @@ public final class SyncbaseClient {
     @discardableResult
     public func write(_ op: [String: Any]) throws -> String {
         try Self.validateGroups(in: op)
+        if isRevoked { throw SyncbaseError.invalidArgument("access to the room ended") }
+        if let model = op["model"] as? String, roomModels.contains(model) {
+            throw SyncbaseError.invalidArgument("\(model) lives in rooms: write it through openRoom")
+        }
         let cid = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocal(clientEventId: cid, opJson: try engineOp(op))
         let affected = (try? parseJSON(res) as? [String: Any])?["affected"] as? [Any] ?? []
