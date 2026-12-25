@@ -178,6 +178,7 @@ void sbffi_get(uint64_t value, const uint8_t *model, size_t mn, const uint8_t *i
 void sbffi_covers_groups(uint64_t value, const uint8_t *groups, size_t n, uint64_t *out, size_t outn);
 // The same for the box of a locked document.
 void sbffi_state_vector(uint64_t value, uint64_t *out, size_t outn);
+void sbffi_encode_diff(uint64_t value, const uint8_t *vector, size_t n, uint64_t *out, size_t outn);
 const char *blood_last_trap_msg(void);
 
 #define UNSET 255
@@ -335,23 +336,25 @@ void *sbffi_new_document(RustCallStatus *status) {
     return o;
 }
 
-// As short as `get`.
-RustBuffer sbffi_call_state_vector(void *object, RustCallStatus *status) {
+// A read of a document that is as short as `get`, with `a` of the arguments or none.
+RustBuffer sbffi_call_vector(uint32_t op, void *object, RustBuffer a, RustCallStatus *status) {
     struct object *o = object;
-    struct args x = {0};
+    struct args x = {.a = a};
     uint64_t out[5] = {UNSET, 0, 0, 0, 0};
     pthread_mutex_lock(&o->lock);
-    if (o->poisoned) {
+    if (o->poisoned || (!o->value && op != OP_DOC_ENCODE_STATE_VECTOR)) {
         pthread_mutex_unlock(&o->lock);
-        return sbffi_call(OP_DOC_ENCODE_STATE_VECTOR, object, &x, status).buffer;
+        return sbffi_call(op, object, &x, status).buffer;
     }
     int empty = !o->value;
     if (!empty) {
-        sbffi_state_vector(o->value, out, 5);
+        if (op == OP_DOC_ENCODE_DIFF) sbffi_encode_diff(o->value, BYTES(a), out, 5);
+        else sbffi_state_vector(o->value, out, 5);
         if (out[0] == UNSET) poison(o);
     }
     pthread_mutex_unlock(&o->lock);
-    if (!empty && out[0]) return finish(OP_DOC_ENCODE_STATE_VECTOR, object, &x, out, status).buffer;
+    if (!empty && out[0]) return finish(op, object, &x, out, status).buffer;
+    free(a.data);
     sbffi_free(object, OP_DROP_DOC);
     status->code = 0;
     // For no clients one byte, which says so.
