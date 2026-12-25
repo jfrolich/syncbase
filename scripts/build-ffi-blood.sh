@@ -92,9 +92,11 @@ case "$TARGET" in
     [[ "$MODE" == --dev ]] || static "$OUT/libsyncbase_ffi.a"
     ;;
   macos)
-    shared "$OUT/libsyncbase_ffi.dylib" "${BLOOD_CC:-clang}" --target macos-arm64
+    static "$OUT/libsyncbase_ffi.a" --target macos-arm64
+    # Blood links a macOS library itself, without `cc.sh`, and would export only its own names.
+    xcrun clang -dynamiclib -arch arm64 -Wl,-dead_strip -Wl,-exported_symbols_list,"$TMP/list" \
+      -install_name @rpath/libsyncbase_ffi.dylib "$TMP/syncbase_ffi.o" -o "$OUT/libsyncbase_ffi.dylib"
     check "$OUT/libsyncbase_ffi.dylib" -gU
-    [[ "$MODE" == --dev ]] || static "$OUT/libsyncbase_ffi.a" --target macos-arm64
     ;;
   ios)
     static "$OUT/ios/libsyncbase_ffi.a" --target ios-arm64
