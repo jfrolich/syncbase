@@ -30,7 +30,7 @@ pub fn SyncbaseEngine.reset_confirmed_state(mut e: SyncbaseEngine) -> Vec<Affect
     e.manifest = move next
     e.memtable.clear()
     e.frozen = .None
-    e.bases = FlushedBases {}
+    e.masks = TailMasks.new()
     e.replay_logged = 0
     e.unreplayed = .None
     e.log_ahead = false
@@ -70,7 +70,8 @@ pub fn SyncbaseEngine.import_segment(mut e: SyncbaseEngine, data: [u8], id: str,
 }
 
 priv fn refresh_all_bases(mut e: SyncbaseEngine) needs { ObjectStore, BlockHost } fails { Error, ObjectError } {
-    e.bases = FlushedBases {}
+    e.memtable.forget_bases()
+    e.masks = TailMasks.new()
     let refresh: Vec<(RowKey,RowState,Option<u64>)> = []
     let broken: Option<ObjectError> = .None
     let at = e.memtable.first()
@@ -78,9 +79,9 @@ priv fn refresh_all_bases(mut e: SyncbaseEngine) needs { ObjectStore, BlockHost 
         let key = e.memtable.key_at(at)
         let .Ok(found) = flushed_lookup(e.manifest,e.transformer,mut e.caches,key,mut broken) else { store_failure(broken)?; fail Error.Corrupt }
         if move found.row is .Some(row) {
-            let doc: Option<u64> = if row.visible() { found.doc } else { .None }
+            let doc: Option<u64> = if found.base is .Some(b) { .Some(b.doc) } else { .None }
             refresh.push((move key,move row,doc))
-        } else { insert_base(mut e.bases,e.schema,move key,.None)? }
+        } else { insert_base(mut e.memtable,mut e.masks,e.schema,key,.None)? }
         at = e.memtable.next(at)
     }
     refresh_memtable(mut e,move refresh)?
@@ -101,7 +102,7 @@ pub fn SyncbaseEngine.compact_all_with_migrations(mut e: SyncbaseEngine, move sc
         let _ = e.named.insert(move name,move ov)
         if result.is_err() { fail Error.Corrupt }
     }
-    relens(mut e.bases,e.schema)?
+    relens(e.memtable,mut e.masks,e.schema)?
     let target = std.num.max(version,1)
     let next = e.manifest.clone()
     next.schema_version = target

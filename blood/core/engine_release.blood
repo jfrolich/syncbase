@@ -1,7 +1,7 @@
 namespace syncbase.core
 
 priv enum Garbage {
-    Layer(LayerGarbage), Bases(SortedMap<RowKey,BaseEntry>), Ids(std.BTreeMap<RowKey,u64>),
+    Layer(LayerGarbage),
     Segments(Vec<str>), CachedBlocks(str),
     // Blocks of a released footer. Its keys share one buffer, so only the work of a step counts them:
     // the steps of both engines then delete the same objects.
@@ -57,14 +57,6 @@ pub fn SyncbaseEngine.reclaim_step(mut e: SyncbaseEngine, max: u64) -> bool need
             }
             .Layer(g) => if !g.release(n) { e.garbage.push(.Layer(move g)) }
             .Footer(blocks) => if blocks > n/4+1 { e.garbage.push(.Footer(blocks-n/4-1)) }
-            .Ids(ids) => {
-                for _ in 0..n { if ids.pop_first().is_none() { break } }
-                if !ids.is_empty() { e.garbage.push(.Ids(move ids)) }
-            }
-            .Bases(bases) => {
-                for _ in 0..n { if bases.pop_last().is_none() { break } }
-                if !bases.is_empty() { e.garbage.push(.Bases(move bases)) }
-            }
         }
         left -= n
     }
@@ -81,16 +73,15 @@ priv fn release_frozen(mut e: SyncbaseEngine, mut j: FlushJob, dropped: Vec<str>
     let f = boxed.take()
     while f.rewritten.pop_first() is .Some(key) {
         if !e.memtable.contains_key(key) { continue }
-        let base: Option<(RowState,u64)> = .None
-        if f.mem.get(key) is .Some(row) && row.visible && j.ids.get_cloned(key) is .Some(id) {
-            base = .Some((row.decode()?,id))
+        let base: Option<FlushedBase> = .None
+        let at = f.mem.seek(key)
+        if f.mem.contains_key(key) && f.mem.row_at(at).visible && doc_at(j,f.mem.rank(at)) is .Some(doc) {
+            base = .Some(FlushedBase { row: f.mem.row_at(at).to_owned(), doc })
         }
-        insert_base(mut e.bases,e.schema,move key,move base)?
+        insert_base(mut e.memtable,mut e.masks,e.schema,key,move base)?
     }
     e.replay_logged = e.replay_logged.saturating_sub(f.logged)
     e.garbage.push(.Layer(f.mem.into_garbage()))
-    e.garbage.push(.Ids(std.mem.replace(mut j.ids,std.BTreeMap.new<RowKey,u64>())))
-    e.garbage.push(.Bases(move f.bases.entries))
     delete_objects(dropped)
     WalStore.trim_up_to(f.head)?
 }

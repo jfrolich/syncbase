@@ -73,19 +73,15 @@ pub fn SegmentMerge.next(mut m: SegmentMerge, mut cache: BlockCache) -> Option<M
     let first = m.cursors[head.input].take()
     m.push_head(head.input, mut cache)?
     let (row, doc) = (first.row, first.doc)
-    let merged: Option<RowState> = .None
     loop {
         let input: u64 = 0
         if m.heads.peek_view() is .Some(top) && top.value.key == head.key { input = top.value.input } else { break }
         let _ = m.heads.pop()
         let other = m.cursors[input].take()
         m.push_head(input, mut cache)?
-        let full = std.mem.take(mut merged) ?? row.decode()?
-        full.merge_from(other.row.decode()?)?
+        row = row.view().joined(other.row.view())?
         doc = larger(doc, other.doc)
-        merged = .Some(full)
     }
-    if merged is .Some(full) { row = Packed.encode(full) }
     .Some(MergedRow { key: head.key, row, doc })
 }
 

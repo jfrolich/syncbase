@@ -24,31 +24,39 @@ priv fn mem_upsert(mut e: SyncbaseEngine, key: RowKey, row: RowState) fails { Er
 priv fn remove_from_memtable(mut e: SyncbaseEngine, keys: Vec<RowKey>) fails { Error } {
     for key in keys {
         before_mem_write(mut e,key)
+        remove_base(mut e.memtable,mut e.masks,e.schema,key)?
         let _ = e.memtable.remove_deferred(key)
-        remove_base(mut e.bases,key)
     }
     if !e.defer_jobs { let _ = e.memtable.reclaim_removed(e.schema,std.u64.MAX)? }
 }
 
 priv fn commit_staged(mut e: SyncbaseEngine, move staged: StagedRows) -> Vec<RowKey> fails { Error } {
     let touched: Vec<RowKey> = []
+    // In the order of the rows, to find each once.
+    let bases = std.mem.take(mut staged.bases)
+    if bases.len() > 1 { bases.sort_by({ a,b => b.0.cmp(a.0) }) }
     while staged.rows.pop_first() is .Some(pair) {
-        mem_upsert(mut e,pair.0,pair.1)?
+        before_mem_write(mut e,pair.0)
+        let at = e.memtable.set(pair.0,pair.1,e.schema)?
+        while !bases.is_empty() && bases[bases.len()-1].0 <= pair.0 {
+            if bases.try_pop() is .Some(item) && item.0 == pair.0 && !e.memtable.knows_base(at) {
+                add_base(mut e.memtable,mut e.masks,e.schema,pair.0,at,move item.1)?
+            }
+        }
         touched.push(move pair.0)
     }
-    commit_bases(mut e.bases,e.schema,move staged.bases)?
     touched
 }
 
 priv fn refresh_memtable(mut e: SyncbaseEngine, move refresh: Vec<(RowKey,RowState,Option<u64>)>) fails { Error } {
     for item in move refresh {
-        let base: Option<(RowState,u64)> = .None
-        if item.2 is .Some(id) { base = .Some((item.1.clone(),id)) }
+        let base: Option<FlushedBase> = .None
+        if item.2 is .Some(doc) { base = .Some(FlushedBase { row: Packed.encode(item.1), doc }) }
         if e.memtable.row(item.0)? is .Some(mem) {
             item.1.merge_from(mem)?
             mem_upsert(mut e,item.0,item.1)?
         }
-        insert_base(mut e.bases,e.schema,move item.0,move base)?
+        insert_base(mut e.memtable,mut e.masks,e.schema,item.0,move base)?
     }
 }
 
@@ -59,13 +67,13 @@ priv fn merge_hydrated(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>,
     for pair in move rows {
         let prior = mem_stack(e.frozen,e.memtable).row(pair.0)?
         if prior.is_none() && bases[i].flushed {
-            if bases[i].row is .Some(old) && old.visible() && bases[i].doc is .Some(id) && !e.bases.entries.contains(pair.0) {
-                insert_base(mut e.bases,e.schema,pair.0.clone(),.Some((old.clone(),id)))?
-            }
-            if !e.bases.entries.contains(pair.0) { insert_base(mut e.bases,e.schema,pair.0.clone(),.None)? }
             prior = bases[i].row.take()
-        }
-        if move prior is .Some(row) {
+            if move prior is .Some(row) {
+                row.merge_from(pair.1)?
+                mem_upsert(mut e,pair.0,row)?
+            } else { mem_upsert(mut e,pair.0,pair.1)? }
+            insert_base(mut e.memtable,mut e.masks,e.schema,pair.0,bases[i].base.take())?
+        } else if move prior is .Some(row) {
             row.merge_from(pair.1)?
             mem_upsert(mut e,pair.0,row)?
         } else { mem_upsert(mut e,pair.0,pair.1)? }

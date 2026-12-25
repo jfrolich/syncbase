@@ -5,13 +5,10 @@ namespace syncbase.core
 pub struct StagedRows {
     rows: std.BTreeMap<RowKey,RowState> = std.BTreeMap.new<RowKey,RowState>()
     /// What is flushed of rows that are not in memory, in any order.
-    bases: Vec<(RowKey,Option<(RowState,u64)>)> = []
+    bases: Vec<(RowKey,Option<FlushedBase>)> = []
 }
-pub struct ResolvedRow { row: Option<RowState>, flushed: bool = false, doc: Option<u64> = .None }
-priv fn ResolvedRow.indexed_base(x: ResolvedRow) -> Option<(RowState,u64)> {
-    if x.doc is .Some(id) && x.row is .Some(r) && r.visible() { return .Some((r.clone(),id)) }
-    .None
-}
+/// A row to write to. If it is not in memory, what is flushed of it, and of a live version the base.
+pub struct ResolvedRow { row: Option<RowState>, flushed: bool = false, base: Option<FlushedBase> = .None }
 priv fn reaches_seq(r: RowState, seq: u64) -> bool {
     if r.updated >= seq || r.recreated >= seq || r.groups_seq >= seq || (r.deleted && r.deleted_at >= seq) { return true }
     for f in r.fields { if f.seq >= seq { return true } }
@@ -27,7 +24,7 @@ priv fn stage_primitive(mut staged: StagedRows, ev: CommittedEvent, schema: Sche
     let bases = staged.bases.len()
     if first {
         let .Ok(found) = lookup(ev.op.key) else { fail .Corrupt }
-        if found.flushed { staged.bases.push((ev.op.key.clone(),found.indexed_base())) }
+        if found.flushed { staged.bases.push((ev.op.key.clone(),found.base.take())) }
         prior = move found.row
     }
     let row = move prior ?? (if replica { RowState.absent() } else { RowState {} })
@@ -60,7 +57,7 @@ priv fn stage_event(mut staged: StagedRows, ev: CommittedEvent, schema: SchemaDe
             prior = staged.rows.get_cloned(prim.key)
             if prior.is_none() {
                 let .Ok(found) = lookup(prim.key) else { fail .Corrupt }
-                if found.flushed { local.bases.push((prim.key.clone(),found.indexed_base())) }
+                if found.flushed { local.bases.push((prim.key.clone(),found.base.take())) }
                 prior = move found.row
             }
             if prior.is_none() { prior = .Some(if replica { RowState.absent() } else { RowState {} }) }

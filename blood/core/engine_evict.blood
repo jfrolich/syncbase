@@ -232,8 +232,8 @@ priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>
         if !e.unlogged { e.replay_logged += rows.len() }
         for pair in rows {
             j.touched.push(pair.0.clone())
-            insert_base(mut e.bases,e.schema,pair.0.clone(),.None)?
             mem_upsert(mut e,pair.0,pair.1)?
+            insert_base(mut e.memtable,mut e.masks,e.schema,pair.0,.None)?
         }
     }
     let rebase = evict_pending(mut e.overlay,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped)

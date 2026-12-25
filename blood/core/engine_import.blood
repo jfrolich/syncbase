@@ -49,7 +49,7 @@ priv fn stage_incoming(bytes: [u8], id: str, level: u8, schema: SchemaDescriptor
             joined = move state
         }
         let base: Option<(RowState,u64)> = .None
-        if found.doc is .Some(doc) && move found.row is .Some(old) && old.visible() { base = .Some((move old,doc)) }
+        if found.base is .Some(b) && move found.row is .Some(old) { base = .Some((move old,b.doc)) }
         let doc = changes.apply(schema,pair.0,base,joined)?
         writer.push(pair.0,pair.1,doc)?
         if buffered(pair.0) { refresh.push((move pair.0,move joined,doc)) }
