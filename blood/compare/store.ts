@@ -102,7 +102,8 @@ function shapes(r: Rng) {
   const manifest = () => loose({
     generation: r.int(5), headSeq: num(), flushedSeq: num(), tombstoneWatermark: num(), schemaVersion: u32(), segments: list(4, segment), index: index(),
     replay: list(3, () => ({ seq: num(), kind: r.pick(["rows", "evict", "checkpoint"]), object: name(), count: num() })), replica: r.next() < 0.5,
-  }, ["schemaVersion", "index", "replay", "replica"]);
+    partitionSeqs: map(num), coverage: loose({ groups: r.pick<Json>([null, list(4, name)]), slices: list(3, () => [name(), name(), name()]) }, r.int(6) ? [] : ["groups", "slices"]),
+  }, ["schemaVersion", "index", "replay", "replica", "partitionSeqs", "coverage"]);
   const v2 = () => loose({
     formatVersion: r.next() < 0.95 ? 2 : r.pick([1, 3]), epoch: num(), flushedSeq: num(), l0: list(3, segment), levels: r.pick<Json>([null, "manifests/x.json", map(name)]),
     tombstoneWatermark: num(), schemaVersion: u32(),
