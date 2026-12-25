@@ -370,10 +370,10 @@ priv fn index_queries(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs 
         let m = r.word()?.to_u64()
         for b in blocks {
             let .Some(l) = b.find(key) else { continue }
-            for i in b.lists[l].first..b.lists[l].end {
+            for i in b.list(l).first..b.list(l).end {
                 syncbase.core.doc_table_rows(b.frames[i].header, b.body(i), { doc => doc % m == 0 }, { doc, id =>
                     w.push_u64_le(doc)
-                    put_str(mut w, id)
+                    syncbase.core.write_blob(mut w, id)
                 })?
             }
         }

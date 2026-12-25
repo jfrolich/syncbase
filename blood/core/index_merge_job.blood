@@ -259,14 +259,15 @@ priv fn IndexMergeJob.absorb(mut j: IndexMergeJob, p: Pending, bytes: [u8]) need
         .Delete { file, block } => {
             let b = j.files[file].footer.read_block(block, bytes, j.files[file].file.object, t)?
             let frame = Frame {}
-            for l in b.lists {
-                if l.key.index != DELETE_INDEX || !l.key.key.is_empty() || !j.spec.models.contains(l.key.model) { continue }
-                let set = j.deleted.remove(l.key.model) ?? DocSet64 {}
+            for k in 0..b.len() {
+                let (key, l) = (b.key(k).key()?, b.list(k))
+                if key.index != DELETE_INDEX || !key.key.is_empty() || !j.spec.models.contains(key.model) { continue }
+                let set = j.deleted.remove(key.model) ?? DocSet64 {}
                 for i in l.first..l.end {
                     frame.decode(.Plain, b.frames[i].header, b.body(i))?
                     for doc in frame.docs { let _ = set.insert(doc) }
                 }
-                j.deleted.insert(l.key.model.clone(), set)
+                j.deleted.insert(key.model, set)
             }
         }
         .Window { chain, first, last } => {
@@ -309,7 +310,7 @@ priv fn IndexMergeJob.has_block(j: IndexMergeJob, i: u64, n: u64) -> bool { j.ch
 /// The key chain `i` goes on with: of its next loaded list, or its next block.
 priv fn IndexMergeJob.chain_key(j: IndexMergeJob, i: u64) -> Option<PostingKey> fails { Error } {
     let n = j.chains[i].next_block
-    if !j.queues[i].is_empty() { .Some(j.queues[i].key().to_owned()) } else if j.has_block(i, n) { .Some(j.footer(i).blocks.at(n).first.key()?) } else { .None }
+    if !j.queues[i].is_empty() { .Some(j.queues[i].key().key()?) } else if j.has_block(i, n) { .Some(j.footer(i).blocks.at(n).first.key()?) } else { .None }
 }
 
 priv fn IndexMergeJob.is_at(j: IndexMergeJob, i: u64, key: PostingKey) -> bool {

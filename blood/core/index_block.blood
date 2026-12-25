@@ -9,14 +9,22 @@ const LIST_START: u8 = 4
 pub struct FrameEntry { header: FrameHeader, priv at: u64 }
 
 /// The part of one list that a block holds: the frames `first..end` of the block.
+@derive(Copy)
 pub struct BlockList {
-    key: PostingKey
     kind: ListKind
     /// The list's postings in the whole file, in the block where the list starts.
     list_count: Option<u64>
     first: u64
     end: u64
 }
+
+/// The same as it is kept. An ordered index has about a list for each document, and a key of its own
+/// for each would take several times the memory of the block.
+@derive(Copy)
+priv struct ListEntry { index: u32, key: u32, key_end: u32, first: u32, end: u32, list_count: Option<u64> }
+
+/// An index of a model with lists in a block.
+priv struct BlockIndex { model: str, index: str, kind: ListKind }
 
 /// A decompressed block of an index file, about 32 KB: a table of its lists, the
 /// headers of all its frames, then their bodies, which stay encoded.
@@ -27,11 +35,17 @@ pub struct BlockList {
 ///              [varint postings in the file], varint frames
 pub struct IndexBlock {
     priv raw: std.bytes.Bytes
-    lists: Vec<BlockList>
-    frames: Vec<FrameEntry>
+    priv indexes: Vec<BlockIndex> = []
+    /// The keys of all lists, one after the other.
+    priv keys: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lists: Vec<ListEntry> = []
+    frames: Vec<FrameEntry> = []
     /// Its size in the file it was read from.
     stored: u64 = 0
 }
+
+/// About the bytes it takes.
+fn IndexBlock.weight(b: IndexBlock) -> u64 { 256 + b.raw.len() + b.keys.len() + 40 * b.lists.len() + 48 * b.frames.len() }
 
 /// A varint count of items of at least `min_size` bytes each.
 priv fn Input.varint_count(mut r: Input, min_size: u64) -> u64 fails { Error } {
@@ -47,44 +61,52 @@ priv fn Input.varint_blob(mut r: Input) -> [u8] fails { Error } {
 
 /// Checks the order of keys and documents and every length; bodies when they are read.
 pub fn IndexBlock.parse(move raw: std.bytes.Bytes) -> IndexBlock fails { Error } {
-    let lists: Vec<BlockList> = []
-    let frames: Vec<FrameEntry> = []
-    IndexBlock.parse_tables(raw, mut lists, mut frames)?
-    IndexBlock { raw, lists, frames }
-}
-
-priv fn IndexBlock.parse_tables(raw: [u8], mut lists: Vec<BlockList>, mut frames: Vec<FrameEntry>) fails { Error } {
-    let r = Input { data: raw }
+    let b = IndexBlock { raw }
+    let r = Input { data: b.raw }
     let n = r.varint_count(6)?
     if n == 0 { fail .Corrupt }
     let value = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    let indexes: Vec<BlockIndex> = []
+    let lists = Vec.with_capacity<ListEntry>(n)
     let total: u64 = 0
     for i in 0..n {
         let flags = r.byte()?
         if flags > 7 || (i == 0 && flags & (SAME_MODEL | SAME_INDEX) != 0) || flags & (SAME_MODEL | SAME_INDEX) == SAME_INDEX { fail .Corrupt }
-        let model = if flags & SAME_MODEL != 0 { lists[i - 1].key.model.clone() } else { utf8(r.varint_blob()?)? }
-        let index = if flags & SAME_INDEX != 0 { lists[i - 1].key.index.clone() } else { utf8(r.varint_blob()?)? }
+        if flags & SAME_INDEX == 0 {
+            let at = indexes.len()
+            let model = if flags & SAME_MODEL != 0 { indexes[at - 1].model.clone() } else { utf8(r.varint_blob()?)? }
+            let index = utf8(r.varint_blob()?)?
+            let kind = ListKind.of(index)
+            indexes.push(BlockIndex { model, index, kind })
+        }
         let shared = r.varint()?
         if shared > value.len() { fail .Corrupt }
+        let rest = r.varint_blob()?
+        let at = indexes.len() - 1
+        // Within an index a key ascends if what it does not share with the one before does.
+        let order: Ordering = if i == 0 { .Greater } else if flags & SAME_INDEX != 0 { text_order(rest, value.view_of()[shared..]) } else { index_order(indexes[at], indexes[lists[i - 1].index.to_u64()]) }
         value.truncate(shared)
-        value.push_bytes(r.varint_blob()?)
-        let key = PostingKey { model, index, key: utf8(value)? }
-        if i > 0 && key <= lists[i - 1].key { fail .Corrupt }
+        value.push_bytes(rest)
+        if order == .Equal && flags & SAME_INDEX == 0 { order = text_order(value, keys.view_range(lists[i - 1].key.to_u64(), keys.len())) }
+        std.bytes.validate_utf8(value) catch { std.Malformed { .. } => fail .Corrupt }
+        if order != .Greater { fail .Corrupt }
         let list_count: Option<u64> = if flags & LIST_START != 0 { .Some(r.varint()?) } else { .None }
         let count = r.varint_count(4)?
         // Every frame counted so far has a header of at least four bytes ahead.
-        if count == 0 || total + count > (raw.len() - r.pos) / 4 { fail .Corrupt }
-        let kind = ListKind.of(key.index)
-        lists.push(BlockList { key, kind, list_count, first: total, end: total + count })
+        if count == 0 || total + count > (b.raw.len() - r.pos) / 4 { fail .Corrupt }
+        let key = keys.len()
+        keys.push_bytes(value)
+        lists.push(ListEntry { index: at.to_u32(), key: key.to_u32(), key_end: keys.len().to_u32(), first: total.to_u32(), end: (total + count).to_u32(), list_count })
         total += count
     }
-    frames.reserve(total)
+    let frames = Vec.with_capacity<FrameEntry>(total)
     let at: u64 = 0
     for l in lists {
         let after: Option<u64> = .None
         let postings: u64 = 0
         for _ in l.first..l.end {
-            let header = r.frame_header(l.kind, after)?
+            let header = r.frame_header(indexes[l.index.to_u64()].kind, after)?
             after = .Some(header.last_doc)
             postings += header.count.to_u64()
             frames.push(FrameEntry { header, at })
@@ -92,22 +114,57 @@ priv fn IndexBlock.parse_tables(raw: [u8], mut lists: Vec<BlockList>, mut frames
         }
         if l.list_count is .Some(c) && c < postings { fail .Corrupt }
     }
-    if at != raw.len() - r.pos { fail .Corrupt }
+    if at != b.raw.len() - r.pos { fail .Corrupt }
     for f in mut frames { f.at += r.pos }
+    b.indexes = indexes
+    b.keys = exact_copy(keys)
+    b.lists = lists
+    b.frames = frames
+    b
+}
+
+priv fn index_order(a: BlockIndex, b: BlockIndex) -> Ordering {
+    let order = text_order(a.model, b.model)
+    if order == .Equal { text_order(a.index, b.index) } else { order }
+}
+
+/// How many lists it holds, or parts of them.
+pub fn IndexBlock.len(b: IndexBlock) -> u64 { b.lists.len() }
+
+pub fn IndexBlock.list(b: IndexBlock, i: u64) -> BlockList {
+    let l = b.lists[i]
+    BlockList { kind: b.indexes[l.index.to_u64()].kind, list_count: l.list_count, first: l.first.to_u64(), end: l.end.to_u64() }
 }
 
 /// The key of list `i`.
-pub fn IndexBlock.key(b: IndexBlock, i: u64) -> view PostingKey { b.lists[i].key }
+@inline
+pub fn IndexBlock.key(b: IndexBlock, i: u64) -> PosRef from { b } {
+    let l = b.lists[i]
+    let x = b.indexes[l.index.to_u64()]
+    PosRef { model: x.model, index: x.index, key: b.keys.view_range(l.key.to_u64(), l.key_end.to_u64()), doc: 0 }
+}
+
+pub fn IndexBlock.is_at(b: IndexBlock, i: u64, key: PostingKey) -> bool { b.key(i).compare_key(PosRef.of(key)) == .Equal }
+
+/// The first list for whose key `before` does not hold; it holds for those that come first.
+fn IndexBlock.count_while(b: IndexBlock, before: |PosRef| -> bool) -> u64 {
+    let (lo, hi): (u64, u64) = (0, b.lists.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if before(b.key(mid)) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
 
 /// The encoded body of frame `i`.
 pub fn IndexBlock.body(b: IndexBlock, i: u64) -> [u8] {
     b.raw.view_range(b.frames[i].at, b.frames[i].at + b.frames[i].header.body_len.to_u64())
 }
 
-/// The position of `key` in `lists`.
+/// The number of the list of `key`.
 pub fn IndexBlock.find(b: IndexBlock, key: PostingKey) -> Option<u64> {
-    let i = b.lists.view_of().partition_point { l => l.key < key }
-    if i < b.lists.len() && b.lists[i].key == key { .Some(i) } else { .None }
+    let i = b.count_while({ k => k.compare_key(PosRef.of(key)) == .Less })
+    if i < b.lists.len() && b.is_at(i, key) { .Some(i) } else { .None }
 }
 
 pub fn IndexBlock.posting_count(b: IndexBlock) -> u64 {
@@ -118,7 +175,7 @@ pub fn IndexBlock.posting_count(b: IndexBlock) -> u64 {
 
 /// The score bound of a block that holds one full-text list only.
 pub fn IndexBlock.bound(b: IndexBlock) -> Option<ScoreBound> {
-    if b.lists.len() != 1 || b.lists[0].kind != .FullText { return .None }
+    if b.lists.len() != 1 || b.indexes[0].kind != .FullText { return .None }
     let bound = b.frames[0].header.bound
     for f in b.frames { bound = bound.widen(f.header.bound) }
     .Some(bound)
@@ -155,7 +212,7 @@ pub fn ListCursor.new(key: PostingKey, blocks: [IndexBlock]) -> ListCursor {
 
 /// Append the part of the list in `b`, the block in slot `slot`.
 pub fn ListCursor.add(mut c: ListCursor, key: PostingKey, slot: u64, b: IndexBlock) {
-    if b.find(key) is .Some(i) { c.add_list(slot, b.lists[i]) }
+    if b.find(key) is .Some(i) { c.add_list(slot, b.list(i)) }
 }
 
 fn ListCursor.add_list(mut c: ListCursor, slot: u64, l: BlockList) { c.parts.push(ListPart { block: slot, next: l.first, end: l.end }) }

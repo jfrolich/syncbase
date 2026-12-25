@@ -18,6 +18,8 @@ pub struct ReadView {
     /// The memtable's rows contain what is flushed of them, as those of an engine do: it adds a row
     /// with its flushed state, and an import or a migration joins the new one.
     whole: bool = false
+    /// Caches that the host lends to all its readers.
+    lent: Option<view ReadCaches> = .None
 }
 
 /// Positions of the segments in read order: the deepest level first, then the oldest.
@@ -58,13 +60,13 @@ pub fn StoredRow.merge_from(mut a: StoredRow, b: RowView, doc: Option<u64>) fail
 }
 
 /// `get_flushed_row_with_doc_id` for a host that keeps the blocks.
-priv fn get_shared_row(manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+priv fn get_shared_row(manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey, lent: Option<view ReadCaches>) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let out: Option<StoredRow> = .None
     for i in ordered_segments(manifest) {
         let s = manifest.segments[i]
         if !s.may_hold(key) { continue }
-        caches.load_segment(s.id, manifest, t)?
-        let .Some(f) = caches.footers.segments.get_view(s.id) else { fail Error.Corrupt }
+        caches.load_segment(s.id, manifest, t, lent)?
+        let .Some(f) = caches.footers.segment(lent, s.id) else { fail Error.Corrupt }
         let .Some(index) = f.block_for(key) else { continue }
         let found = BlockHost.find_row(s.id, index, key)
         if found is .NoBlock {
@@ -80,15 +82,15 @@ priv fn get_shared_row(manifest: Manifest, t: Transformer, mut caches: ReadCache
 
 /// The flushed state of `key`: its versions in all segments joined, and the largest document
 /// id any of them has. While the row is live, that is its document.
-pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    if BlockHost.shares_blocks() { return get_shared_row(manifest, t, mut caches, key)? }
+pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey, lent: Option<view ReadCaches> = .None) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if BlockHost.shares_blocks() { return get_shared_row(manifest, t, mut caches, key, lent)? }
     defer caches.blocks.data.drop_spare()
     let out: Option<StoredRow> = .None
     for i in ordered_segments(manifest) {
         let s = manifest.segments[i]
         if !s.may_hold(key) { continue }
-        caches.load_segment(s.id, manifest, t)?
-        let .Some(f) = caches.footers.segments.get_view(s.id) else { fail Error.Corrupt }
+        caches.load_segment(s.id, manifest, t, lent)?
+        let .Some(f) = caches.footers.segment(lent, s.id) else { fail Error.Corrupt }
         let .Some(index) = f.block_for(key) else { continue }
         let slot = caches.blocks.slot(s.id, f, index, t)?
         let b = caches.blocks.data.slots[slot].block
@@ -116,9 +118,9 @@ fn add_version(mut out: Option<StoredRow>, move next: StoredRow) fails { Error, 
 fn Packed.is_plain(p: Packed) -> bool { !p.crdts && p.bytes[8] & 7 == 0 }
 
 /// The row of `key` without overlays, deleted or not.
-pub fn get_confirmed_row(memtable: MemStack, manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+pub fn get_confirmed_row(memtable: MemStack, manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey, lent: Option<view ReadCaches> = .None) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let held = memtable.get(key)
-    let .Some(flushed) = get_flushed_row_with_doc_id(manifest, t, mut caches, key)? else { return if held is .Some(p) { .Some(p.to_owned()) } else { .None } }
+    let .Some(flushed) = get_flushed_row_with_doc_id(manifest, t, mut caches, key, lent)? else { return if held is .Some(p) { .Some(p.to_owned()) } else { .None } }
     if held is .Some(p) { flushed.merge_from(p.view(), .None)? }
     .Some(move flushed.row)
 }
@@ -140,11 +142,16 @@ priv fn BlockCaches.load_block(mut c: BlockCaches, number: u64, id: str, f: Segm
     c.data.insert(.Main, number, index, f.read_block(index, ObjectStore.get_range(id, e.offset, e.size.to_u64())?, id, t)?)
 }
 
+/// The view for a reader that has these caches beside its own. See `ReadCaches.to_lend`.
+pub fn ReadView.with_lent(v: ReadView, lent: view ReadCaches) -> ReadView {
+    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays: v.overlays.clone(), masked_frozen: v.masked_frozen, masked_active: v.masked_active, whole: v.whole, lent: .Some(lent) }
+}
+
 /// The view with one more overlay on top.
 pub fn ReadView.with_overlay(v: ReadView, overlay: view MemLayer) -> ReadView {
     let overlays: Vec<view MemLayer> = v.overlays.clone()
     overlays.push(move overlay)
-    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays, masked_frozen: v.masked_frozen, masked_active: v.masked_active, whole: v.whole }
+    ReadView { schema: v.schema, manifest: v.manifest, transformer: v.transformer, memtable: v.memtable, overlays, masked_frozen: v.masked_frozen, masked_active: v.masked_active, whole: v.whole, lent: v.lent }
 }
 
 /// The row of `key`, deleted or not. The top overlay that holds it decides alone.
@@ -155,7 +162,7 @@ pub fn ReadView.get_raw(v: ReadView, key: RowKey, mut caches: ReadCaches) -> Opt
         if v.overlays[i].get(key) is .Some(p) { return .Some(p.to_owned()) }
     }
     if v.whole && v.memtable.get(key) is .Some(p) && p.is_plain() { return .Some(p.to_owned()) }
-    get_confirmed_row(v.memtable, v.manifest, v.transformer, mut caches, key)?
+    get_confirmed_row(v.memtable, v.manifest, v.transformer, mut caches, key, v.lent)?
 }
 
 /// The row of `key` if it is live.
@@ -213,8 +220,8 @@ pub fn ReadView.visit_range(v: ReadView, model: str, start: Option<str>, end: Op
         let s = v.manifest.segments[i]
         if s.max_key is .Some(hi) && hi < from { continue }
         if s.min_key is .Some(lo) && lo.model > from.model { continue }
-        caches.load_segment(s.id, v.manifest, v.transformer)?
-        let .Some(f) = caches.footers.segments.get_view(s.id) else { fail Error.Corrupt }
+        caches.load_segment(s.id, v.manifest, v.transformer, v.lent)?
+        let .Some(f) = caches.footers.segment(v.lent, s.id) else { fail Error.Corrupt }
         walks.push(SegmentWalk { segment: i, number: caches.blocks.number(s.id, f.blocks.len()), index: f.seek(from) })
     } }
     // Layers from the bottom up; the first `base` are the memtable.
@@ -229,7 +236,7 @@ pub fn ReadView.visit_range(v: ReadView, model: str, start: Option<str>, end: Op
         for w in mut walks {
             if !w.ready && !w.done {
                 let id = v.manifest.segments[w.segment].id
-                let .Some(f) = caches.footers.segments.get_view(id) else { fail Error.Corrupt }
+                let .Some(f) = caches.footers.segment(v.lent, id) else { fail Error.Corrupt }
                 w.fill(id, f, from, end, v.transformer, mut caches.blocks)?
             }
             if w.ready && (least.is_none() || less(w.id, least)) { least = .Some(w.id.clone()) }
@@ -288,7 +295,7 @@ priv fn layer_walk(l: MemLayer, model: str, start: Option<str>, end: Option<str>
 priv fn ReadCaches.walk_slot(mut c: ReadCaches, w: SegmentWalk, v: ReadView) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     if c.blocks.data.find(w.number, w.index) is .Some(slot) { return slot }
     let id = v.manifest.segments[w.segment].id
-    let .Some(f) = c.footers.segments.get_view(id) else { fail Error.Corrupt }
+    let .Some(f) = c.footers.segment(v.lent, id) else { fail Error.Corrupt }
     c.blocks.load_block(w.number, id, f, w.index, v.transformer)?
 }
 

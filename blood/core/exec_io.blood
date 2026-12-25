@@ -57,8 +57,9 @@ struct Want { kind: WantKind, at: u64, offset: u64, len: u64 }
 
 struct Asked { request: BlockRequest, want: Want, taken: bool = false }
 
-/// What the caller supplied to one step: `wants` ascend, each with its place in `bytes`.
-struct Supply { wants: Vec<(Want, u64)>, bytes: view Vec<[u8]> }
+/// What the caller supplied to one step: `wants` ascend, each with its place in `bytes`. `lent` are
+/// the caches that the host lends, if it does.
+struct Supply { wants: Vec<(Want, u64)>, bytes: view Vec<[u8]>, lent: Option<view ReadCaches> = .None }
 
 fn Supply.get(s: Supply, w: Want) -> Option<[u8]> {
     let i = s.wants.view_of().partition_point { x => x.0 < w }
@@ -217,7 +218,7 @@ fn ExecIo.index_footers(mut io: ExecIo, s: Supply, mut c: ReadCaches) -> bool ne
         let loc = io.files[i].loc
         let w = Want { kind: .IndexFooter, at: i, offset: loc.offset, len: loc.len.to_u64() }
         let given = s.get(w)
-        let pin: Option<u64> = if io.cache.footers { c.footers.index.take_pin(io.files[i].footer_name) } else { .None }
+        let pin: Option<u64> = if io.cache.footers { c.footers.index.take(if s.lent is .Some(b) { .Some(b.footers.index) } else { .None }, io.files[i].footer_name) } else { .None }
         if pin is .Some(slot) {
             // One this execution asked for is no hit, also if another one read it first.
             if !io.files[i].seen { io.stats.footer_cache_hits += 1 }
@@ -243,7 +244,7 @@ fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -
     let given = s.get(w)
     // Made here, since a query reads few of the segments.
     let name: Option<str> = if io.cache.footers { .Some(io.cache.footer_name(io.segments[i].id)) } else { .None }
-    let pin: Option<u64> = if name is .Some(n) { c.footers.segments.take_pin(n) } else { .None }
+    let pin: Option<u64> = if name is .Some(n) { c.footers.segments.take(if s.lent is .Some(b) { .Some(b.footers.segments) } else { .None }, n) } else { .None }
     if pin is .Some(slot) {
         if !io.segments[i].seen { io.stats.footer_cache_hits += 1 }
         io.segments[i].footer = slot
@@ -258,36 +259,49 @@ fn ExecIo.segment_footer(mut io: ExecIo, i: u64, s: Supply, mut c: ReadCaches) -
         return false
     }
     if io.cache.blocks {
-        let blocks = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.blocks.len() } else { 0 }
+        let blocks = if c.segment_footer(s.lent, io.segments[i].footer) is .Some(f) { f.blocks.len() } else { 0 }
         io.segments[i].number = c.blocks.number(io.cache.name(io.segments[i].id), blocks)
     }
     true
+}
+
+/// Whether block `b` of index file `f` came with this step or is pinned.
+fn ExecIo.has_index_block(io: ExecIo, f: u64, b: u64, s: Supply, c: ReadCaches) -> bool fails { Error } {
+    if io.index_blocks.contains((f << 32) | b) { return true }
+    let .Some(footer) = c.index_footer(s.lent, io.files[f].footer) else { fail .Corrupt }
+    let e = footer.blocks.at(b)
+    s.get(Want { kind: .IndexBlock, at: f, offset: e.offset, len: e.size.to_u64() }).is_some()
 }
 
 /// Pin block `b` of index file `f`, whose footer is there. `None` after asking for it.
 fn ExecIo.index_block(mut io: ExecIo, f: u64, b: u64, s: Supply, mut c: ReadCaches) -> Option<u64> needs { BlockHost } fails { Error, StoreError } {
     let key = (f << 32) | b
     if io.index_blocks.find(key) is .Some(p) { return .Some(io.index_blocks.value(p).to_owned()) }
-    let .Some(footer) = c.footers.index.at(io.files[f].footer) else { fail Error.Corrupt }
-    let e = footer.blocks.at(b)
-    let w = Want { kind: .IndexBlock, at: f, offset: e.offset, len: e.size.to_u64() }
     let name: Option<str> = if io.cache.blocks { .Some("$b:${io.files[f].name}") } else { .None }
-    if name is .Some(n) && c.index_blocks.take_pin(n) is .Some(slot) {
+    if name is .Some(n) && c.index_blocks.take(if s.lent is .Some(l) { .Some(l.index_blocks) } else { .None }, n) is .Some(slot) {
         io.stats.block_cache_hits += 1
         let _ = io.index_blocks.insert(key, slot)
         return .Some(slot)
     }
+    let .Some(footer) = c.index_footer(s.lent, io.files[f].footer) else { fail Error.Corrupt }
+    let e = footer.blocks.at(b)
+    let w = Want { kind: .IndexBlock, at: f, offset: e.offset, len: e.size.to_u64() }
     let .Some(bytes) = s.get(w) else {
         io.want(w)
         return .None
     }
+    // The ids of a block that has only those go into a table.
+    if text_order(e.first.index, DOC_INDEX) == .Equal && text_order(e.last.index, DOC_INDEX) == .Equal { name = .None }
     let block = footer.read_block(b, bytes, io.files[f].object, io.transformer)?
-    let most = c.index_blocks.budget
-    let slot = keep(mut c.index_blocks, name, block, w.len, most)
+    let (weight, most) = (block.weight(), c.index_blocks.budget)
+    let slot = keep(mut c.index_blocks, name, block, weight, most)
     c.rebalance()
     let _ = io.index_blocks.insert(key, slot)
     .Some(slot)
 }
+
+/// Let go of block `b` of index file `f`.
+fn ExecIo.drop_index_block(mut io: ExecIo, f: u64, b: u64, mut c: ReadCaches) { if io.index_blocks.remove((f << 32) | b) is .Some(slot) { c.index_blocks.let_go(slot) } }
 
 /// Pin block `b` of segment `i`, whose footer is there. `None` after asking for it.
 fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCaches) -> Option<u64> needs { BlockHost } fails { Error, StoreError } {
@@ -299,7 +313,7 @@ fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCache
         let _ = io.data_blocks.insert(key, slot)
         return .Some(slot)
     }
-    let .Some(footer) = c.footers.segments.at(io.segments[i].footer) else { fail Error.Corrupt }
+    let .Some(footer) = c.segment_footer(s.lent, io.segments[i].footer) else { fail Error.Corrupt }
     let e = footer.blocks.at(b)
     let w = Want { kind: .DataBlock, at: i, offset: e.offset, len: e.size.to_u64() }
     let .Some(bytes) = s.get(w) else {
@@ -348,7 +362,7 @@ fn ExecIo.shared_row(mut io: ExecIo, i: u64, b: u64, key: RowKey, s: Supply, mut
             return found
         }
     }
-    let .Some(footer) = c.footers.segments.at(io.segments[i].footer) else { fail Error.Corrupt }
+    let .Some(footer) = c.segment_footer(s.lent, io.segments[i].footer) else { fail Error.Corrupt }
     let e = footer.blocks.at(b)
     let w = Want { kind: .DataBlock, at: i, offset: e.offset, len: e.size.to_u64() }
     let .Some(bytes) = s.get(w) else {
@@ -365,10 +379,10 @@ fn ExecIo.shared_row(mut io: ExecIo, i: u64, b: u64, key: RowKey, s: Supply, mut
 
 /// Ask for all blocks that may have the row: by the next step the host may have dropped those that
 /// it has now, and then this step would be for nothing.
-fn ExecIo.want_row(mut io: ExecIo, key: RowKey, c: ReadCaches) {
+fn ExecIo.want_row(mut io: ExecIo, key: RowKey, s: Supply, c: ReadCaches) {
     for i in 0..io.segments.len() {
         if io.segments[i].footer == NO_PIN || !lies_between(io.segments[i].min_key, io.segments[i].max_key, key) { continue }
-        let .Some(f) = c.footers.segments.at(io.segments[i].footer) else { continue }
+        let .Some(f) = c.segment_footer(s.lent, io.segments[i].footer) else { continue }
         let .Some(b) = f.block_for(key, io.segments[i].near) else { continue }
         // Those that this execution holds stay.
         if io.data_blocks.find((i << 32) | b) is .Some(p) && io.data_blocks.value(p).to_owned() != NO_PIN { continue }
@@ -411,7 +425,7 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, doc: Option<u64>, s: Supply, mut
                 ready = false
                 continue
             }
-            let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
+            let at: Option<u64> = if c.segment_footer(s.lent, io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
             let .Some(b) = at else { continue }
             io.segments[i].near = b
             let near: Option<u64> = if shared { io.near_block(i, b, mut c) } else { .None }
@@ -455,7 +469,7 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, doc: Option<u64>, s: Supply, mut
         }
     }
     if !ready {
-        if parts > 1 { io.want_row(key, c) }
+        if parts > 1 { io.want_row(key, s, c) }
         return .Unknown
     }
     io.rows_fetched += 1
@@ -488,13 +502,13 @@ fn ExecIo.stored_doc(io: ExecIo, f: Found, c: ReadCaches) -> Option<u64> {
 /// Let go of all slots.
 fn ExecIo.close(mut io: ExecIo, mut c: ReadCaches) {
     for f in mut io.files {
-        if f.footer != NO_PIN { c.footers.index.unpin(f.footer) }
+        c.footers.index.let_go(f.footer)
         f.footer = NO_PIN
     }
     for g in mut io.segments {
-        if g.footer != NO_PIN { c.footers.segments.unpin(g.footer) }
+        c.footers.segments.let_go(g.footer)
         g.footer = NO_PIN
     }
-    while io.index_blocks.pop_last() is .Some(e) { c.index_blocks.unpin(e.1) }
+    while io.index_blocks.pop_last() is .Some(e) { c.index_blocks.let_go(e.1) }
     while io.data_blocks.pop_last() is .Some(e) { if e.1 != NO_PIN { c.blocks.data.unpin(e.1) } }
 }

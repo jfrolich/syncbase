@@ -116,8 +116,8 @@ fn Space.close(move s: Space) needs { std.sys.Fs } {
 fn let_go(move s: std.sync.Shared<Space>) needs { std.sys.Fs } { s.release_with({ move x => x.close() }) }
 
 /// Read the engine with a set of caches, along with any number of other readers.
-fn Space.look<R>(s: Space, f: |syncbase.core.SyncbaseEngine, mut syncbase.core.ReadCaches| -> R from {}) -> R {
-    s.caches.lend { mut c => s.look_with(mut c,f) }
+fn Space.look<R>(s: Space, f: |syncbase.core.SyncbaseEngine, syncbase.core.ReadView, mut syncbase.core.ReadCaches| -> R from {}) -> R {
+    s.caches.lend { mut c,lent => s.look_with(mut c,{ e,mut own => f(e,e.confirmed_view().with_lent(lent),mut own) }) }
 }
 
 /// The same with caches at hand.
@@ -196,13 +196,13 @@ fn Space.delta(s: Space, after: u64, through: u64, groups: Vec<str>, slices: Sli
     batch
 }
 
-fn bootstrap(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches, models: Vec<str>, groups: Vec<str>, version: u32, binary: bool) -> Out
+fn bootstrap(e: syncbase.core.SyncbaseEngine, v: syncbase.core.ReadView, mut c: syncbase.core.ReadCaches, models: Vec<str>, groups: Vec<str>, version: u32, binary: bool) -> Out
     needs { syncbase.core.ObjectStore, syncbase.core.BlockHost } fails { syncbase.core.Error, syncbase.core.ObjectError, syncbase.core.StoreError } {
     let rows = Items.new(binary)
     let bad = false
     for model in models {
         let filter = syncbase.core.SyncFilter { sync_groups: groups.clone() }
-        e.visit_confirmed(model,.Some(filter),mut c) { id,row => if (try rows.row(model,id,row)).is_err() { bad = true } }?
+        e.visit_confirmed(v,model,.Some(filter),mut c) { id,row => if (try rows.row(model,id,row)).is_err() { bad = true } }?
     }
     if bad { fail syncbase.core.Error.Corrupt }
     bootstrap_result(rows,e.head_seq(),version,groups)

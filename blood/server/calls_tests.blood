@@ -108,3 +108,26 @@ test "a thread gets its own caches again, and those that others keep borrowing c
     while free.any({ c => c.home == 8 }) && n < 100 { let _ = take(mut free,9); n += 1 }
     assert n > 3 && n < 40 && take(mut free,7) == 2
 }
+
+/// Read as one that wants `file` would, in a store that has only that one, and tell how many are shared.
+priv fn read_with(c: Caches, generation: u64, file: str) -> u64 {
+    let n: u64 = 0
+    c.lend { mut own,lent =>
+        n = lent.footers.index.len()
+        own.generation = generation
+        own.index_files = [file.clone()]
+        if !lent.footers.index.contains(file) { own.reads.footers.index.insert(file.clone(),syncbase.core.IndexFooter { blocks: syncbase.core.IndexTable.default() }) }
+    }
+    n
+}
+test "what one reader had to read is there for all once nobody reads, without the files that are gone" {
+    let c = Caches.new(2,1 << 20)
+    assert read_with(c,1,"a") == 0 && read_with(c,1,"a") == 1 && read_with(c,1,"b") == 1
+    c.lend { mut own,lent =>
+        assert lent.footers.index.len() == 2 && own.reads.news() == 0
+        // While another reads, a set keeps what it read.
+        assert read_with(c,2,"c") == 2 && lent.footers.index.len() == 2
+    }
+    assert read_with(c,2,"c") == 1
+    c.close()
+}

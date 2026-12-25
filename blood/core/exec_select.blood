@@ -58,7 +58,7 @@ fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: Rea
     match leaf {
         .Key { key, exact } => {
             let ids = DocSet64 {}
-            e.add_key(ListReq.key(key.model, key.index, key.key), c, mut ids)
+            e.add_key(ListReq.key(key.model, key.index, key.key), t, c, mut ids)
             t.add_list(key.index, key.key, mut ids)
             if exact { out.sure = ids } else { out.maybe = ids }
         }
@@ -66,7 +66,7 @@ fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: Rea
             let q = ListReq { range: true, model: e.spec.model.clone(), index: index.clone(), lo: ord_key(lo), hi: ord_key(hi) }
             if e.reqs.find_index({ x => x == q }) is .Some(i) {
                 for x in e.lists[i] {
-                    let .Some(l) = c.lists.at(x.slot) else { continue }
+                    let .Some(l) = c.list(t.lent, x.slot) else { continue }
                     let n = l.entries.len()
                     let (sure, maybe) = (KeyDocs {}, KeyDocs {})
                     for k in 0..n {
@@ -108,7 +108,7 @@ fn IndexExecution.leaf_answer(e: IndexExecution, leaf: Leaf, t: TailRows, c: Rea
 
 /// Which documents match, and their scores.
 fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fails { Error } {
-    let .Some(auth) = c.auth.at(e.auth) else { fail .Corrupt }
+    let .Some(auth) = c.auth_at(t.lent, e.auth) else { fail .Corrupt }
     let gone = auth.deleted.union(e.masked)
     gone.union_with(e.hidden)
     let may: Option<DocSet64> = .None
@@ -124,7 +124,7 @@ fn IndexExecution.evaluate(mut e: IndexExecution, t: TailRows, c: ReadCaches) fa
         t.add_all(mut universe)
         let q = ListReq.whole(e.spec.model, SYNC_GROUP_INDEX)
         if e.reqs.find_index({ x => x == q }) is .Some(i) {
-            for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { l.add_all_to(mut universe) } }
+            for x in e.lists[i] { if c.list(t.lent, x.slot) is .Some(l) { l.add_all_to(mut universe) } }
         }
     }
     let leaves: Vec<DocAnswer> = [e.leaf_answer(l, t, c)? for l in e.lowered.leaves]
@@ -171,7 +171,7 @@ fn IndexExecution.statistics(e: IndexExecution, gone: DocSet64, leaves: Vec<DocA
             df = ids.len() - ids.intersect_len(gone)
         } else {
             let (ids, held) = (DocSet64 {}, DocSet64 {})
-            e.add_key(ListReq.key(e.spec.model, index, token), c, mut ids)
+            e.add_key(ListReq.key(e.spec.model, index, token), t, c, mut ids)
             t.add_list(index, token, mut held)
             df = ids.len() - ids.intersect_len(gone) + held.len() - held.intersect_len(e.hidden)
         }
@@ -198,7 +198,7 @@ fn IndexExecution.score(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
         let q = ListReq.key(e.spec.model, index, term.1)
         if e.reqs.find_index({ x => x == q }) is .Some(r) {
             for x in e.lists[r] {
-                let .Some(l) = c.lists.at(x.slot) else { continue }
+                let .Some(l) = c.list(t.lent, x.slot) else { continue }
                 // Both ascend, and either may be much the longer.
                 let (i, k): (u64, u64) = (0, 0)
                 while k < l.docs.len() {
@@ -266,7 +266,7 @@ fn IndexExecution.count_lists(mut e: IndexExecution, t: TailRows, c: ReadCaches)
         held = flushed.split_off(TAIL_HIGH)
         let counts = SortedMap.new<str, u64>()
         if e.reqs.find_index({ x => x == q }) is .Some(i) {
-            for x in e.lists[i] { if c.lists.at(x.slot) is .Some(l) { for k in 0..l.entries.len() { add_count(mut counts, l.key(k).to_owned(), l.count_in(k, flushed)) } } }
+            for x in e.lists[i] { if c.list(t.lent, x.slot) is .Some(l) { for k in 0..l.entries.len() { add_count(mut counts, l.key(k).to_owned(), l.count_in(k, flushed)) } } }
         }
         if !push_groups(mut fold, a, e.limits, counts, flushed.len())? { return .None }
         if !held.is_empty() {
@@ -424,7 +424,7 @@ fn WalkSource.key(s: WalkSource, descending: bool, t: TailRows, c: ReadCaches) -
         let keys = t.models[s.from].keys(s.index)
         return keys.key(if descending { keys.prev(s.to) } else { s.p })
     }
-    if c.lists.at(s.from) is .Some(l) { l.key(if descending { s.end - 1 } else { s.at }) } else { "" }
+    if c.list(t.lent, s.from) is .Some(l) { l.key(if descending { s.end - 1 } else { s.at }) } else { "" }
 }
 
 /// Pass the first key and add its documents that are in `within`: few to `few`, many to `many`.
@@ -442,12 +442,12 @@ fn WalkSource.take(mut s: WalkSource, descending: bool, t: TailRows, c: ReadCach
     }
     let i = if descending { s.end - 1 } else { s.at }
     if descending { s.end = i } else { s.at = i + 1 }
-    let .Some(l) = c.lists.at(s.from) else { return }
+    let .Some(l) = c.list(t.lent, s.from) else { return }
     if l.entries[i].set != NO_SET {
         many.union_with(l.set(i).intersect(within))
         return
     }
-    for j in l.first_doc(i)..l.entries[i].doc_end { if within.contains(l.docs[j]) { few.push(l.docs[j]) } }
+    for j in l.first_doc(i)..l.end_doc(i) { if within.contains(l.docs[j]) { few.push(l.docs[j]) } }
 }
 
 /// Visit the keys of the walked list in its order, each with its documents that are in
@@ -457,7 +457,7 @@ fn IndexExecution.walk(e: IndexExecution, w: WalkList, within: DocSet64, t: Tail
     let sources: Vec<WalkSource> = []
     if e.walked is .Some(r) {
         for x in e.lists[r] {
-            let .Some(l) = c.lists.at(x.slot) else { continue }
+            let .Some(l) = c.list(t.lent, x.slot) else { continue }
             let at = match w.lo { .Unbounded => 0, .Included(k) => l.lower(k, false), .Excluded(k) => l.lower(k, true) }
             let end = match w.hi { .Unbounded => l.entries.len(), .Included(k) => l.lower(k, true), .Excluded(k) => l.lower(k, false) }
             sources.push(WalkSource { tail: false, from: x.slot, at, end })

@@ -141,5 +141,6 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
 - As many threads as there are cores, at most 8, read the requests and answer the short ones.
   `--threads` is the most that do the rest; they start when they are needed.
-- Of `--cache-mb`, half is for blocks of rows, which all threads of a workspace share, and the rest
-  for caches that each reader has of its own. In Rust all of it is one shared cache.
+- Of `--cache-mb`, half is for blocks of rows and a quarter for footers, index blocks, lists and row
+  ids. All threads of a workspace share these. The rest is for the writer and for what each reader has
+  of its own, until nobody reads and it moves to the shared part. In Rust all of it is one shared cache.

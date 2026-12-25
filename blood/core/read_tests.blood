@@ -30,3 +30,63 @@ test "the first bytes of ids never order them otherwise than the ids do" {
         assert a < b || id_start(a) >= id_start(b)
     } }
 }
+
+/// The ids of a table that was made of `rows`, or `None` if it was refused.
+priv fn table_of(rows: Vec<(u64, str)>) -> Option<DocTable> {
+    let w = TableWriter.new(rows.len())
+    for r in rows { w.push(r.0, r.1) }
+    let t: Option<DocTable> = try w.finish()
+    t
+}
+
+test "a table of row ids finds each one, whether documents or lengths are even or not" {
+    let tables: Vec<Vec<(u64, str)>> = [
+        [(5, "aa"), (6, "ab"), (7, "aa")], [(5, "aa"), (7, "ab"), (8, "b")], [(1, ""), (2, "a"), (3, "é")], [(0, ""), (9, "")], [(std.u64.MAX, "x")], []
+    ]
+    for rows in tables {
+        let .Some(t) = table_of(rows) else { assert false; return }
+        assert t.len() == rows.len()
+        let runs: u64 = 0
+        for i in 0..rows.len() {
+            assert t.find(rows[i].0) == .Some(i) && t.doc(i) == rows[i].0 && t.id(i) == rows[i].1
+            if i == 0 || rows[i - 1].1 >= rows[i].1 { runs += 1 }
+        }
+        assert t.runs.len() == runs && t.find(4).is_none() && t.find(100).is_none()
+    }
+    assert table_of([(2, "a"), (2, "b")]).is_none() && table_of([(2, "a"), (1, "b")]).is_none()
+    // The bytes of both ids are a character, but neither id is.
+    let w = TableWriter.new(2)
+    let e: [u8] = "é"
+    w.push(1, e[..1])
+    w.push(2, e[1..])
+    let refused: Option<DocTable> = try w.finish()
+    assert refused.is_none()
+}
+
+/// Keep the ids of blocks `first..end` in `c`, with ten documents for each.
+priv fn learn(mut c: ReadCaches, first: u64, end: u64) {
+    let slot = c.tables.take_pin("g") ?? keep(mut c.tables, .Some("g"), IdGroup {}, 0, 0)
+    let rows: Vec<(u64, str)> = [(d, "id$d") for d in 10 * first..10 * end]
+    if table_of(rows) is .Some(ids) { c.tables.add_part(slot, IdPart { first, end, lo: 10 * first, hi: 10 * end - 1, ids }, c.tables.budget) }
+    c.tables.unpin(slot)
+}
+
+test "row ids that readers found apart are joined, each block once" {
+    let (all, own) = (ReadCaches.to_lend(1 << 20), ReadCaches.pooled(1 << 20))
+    learn(mut all, 1, 3)
+    learn(mut own, 7, 8)
+    learn(mut own, 2, 4)
+    learn(mut own, 0, 1)
+    assert own.news() > 0
+    all.absorb(mut own)
+    assert own.news() == 0 && all.pinned() == 0
+    let .Some(slot) = all.tables.lend("g") else { assert false; return }
+    let .Some(g) = all.tables.at(slot) else { assert false; return }
+    // Block 3 came with one that was there already, so it is left out.
+    assert [g.has_any(b, b + 1) for b in 0u64..9] == [true, true, true, false, false, false, false, true, false]
+    // Of the others those that follow each other are one part, in which each id is found.
+    assert [g.parts[i].lo for i in g.order] == [0, 70] && g.weight() == all.tables.weight()
+    let t = g.parts[g.order[0]].ids
+    for d in 0u64..30 { assert t.find(d) is .Some(i) && t.id(i) == "id$d" }
+    assert g.count_to(0) == 1 && g.count_to(69) == 1 && g.count_to(70) == 2 && g.parts[g.order[0]].hi == 29
+}
