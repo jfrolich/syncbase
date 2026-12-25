@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "syncbase.core", caps: [] }
         Dep { name: "syncbase.native_store", caps: [.Fs] }
+        Dep { name: "syncbase.wasm_text", caps: [] }
         Dep { name: "syncbase.yjs", caps: [] }
     ]
     ffi: Ffi {

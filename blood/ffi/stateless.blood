@@ -5,10 +5,14 @@ fn stateless(op: u32, x: Given) -> Answer fails { Failure } {
     match op {
         OP_SUBSCRIPTION_HASH => .Number(syncbase.core.subscription_hash(text(x.a)?, text(x.b)?, text(x.c)?).to_u64())
         OP_MERGE_BUILTIN_CRDT => {
-            let (codec, updates) = (syncbase.core.normalize_crdt_codec(text(x.a)?), blobs_in(x.b))
+            let (codec, updates) = (syncbase.core.normalize_crdt_codec(text(x.a)?), [syncbase.yjs.copied(b) for b in blobs_in(x.b)])
             .Blob(syncbase.core.merge_builtin_crdt(codec, updates) catch { _ => fail crdt_refusal(codec, updates) })
         }
-        OP_MERGE_YRS_UPDATES => .Blob(syncbase.yjs.merge_updates_v1(blobs_in(x.a)) catch { e => fail yjs_refusal(e) })
+        OP_MERGE_YRS_UPDATES => {
+            let merged = syncbase.yjs.merge_updates_v1(blobs_in(x.a)) catch { e => fail yjs_refusal(e) }
+            let _ = give_back(x.a.len())
+            .Blob(merged)
+        }
         OP_ENCODE_WIRE_JSON => .Blob(encode_json_wire(x.a)?)
         OP_DECODE_WIRE_JSON => {
             let data = blob_in(x.a)

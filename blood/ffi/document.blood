@@ -16,7 +16,7 @@ fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Uns
         let id = State.random()
         if id == 0 { fail .Panic("the system has no random numbers") }
         let d = syncbase.yjs.YrsDocument.from_update(id, blob_in(x.a)) catch { e => fail yjs_refusal(e) }
-        return give(move d, DOC_KEY)?
+        return give(move d, false, DOC_KEY)?
     }
     let raw = enter(this, false) catch { _ => fail Failure.Panic("the document was lost when an earlier call broke off") }
     if raw == 0 { return first_call(op, this, x)? }
@@ -24,7 +24,7 @@ fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Uns
     let result = try document_call(mut d, op, x)
     std.hot.box_restore(move lease, move d)
     State.object_unlock(this, 0)
-    match move result { .Ok(a) => a, .Err(e) => fail e }
+    move result?
 }
 
 /// A call to a document that `boundary.c` made, which has a client id and no Blood value yet.
@@ -36,7 +36,7 @@ priv fn first_call(op: u32, this: u64, x: Given) -> Answer needs { C, State, std
     State.object_unlock(this, 0)
     // Nobody hears of what the call did, so the document stays as it was.
     if boxed.is_err() { fail .Panic("no room for another object") }
-    match move result { .Ok(a) => a, .Err(e) => fail e }
+    move result?
 }
 
 /// The field that most calls name first.

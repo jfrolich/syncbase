@@ -18,8 +18,14 @@ pub enum Failure {
 
 fn invalid(msg: str) -> Failure { .InvalidJson(msg.clone()) }
 
-/// The status code of `f` and what goes with it.
-fn Failure.encode(f: Failure) -> (u64, Vec<u8>) {
+/// Leave `f` in `out`: the status code and what goes with it.
+fn Failure.send(f: Failure, mut out: [u64]) needs { C, std.Unsafe } {
+    let (code, bytes) = f.encode()
+    send_buffer(mut out, [], bytes)
+    out[0] = code
+}
+
+priv fn Failure.encode(f: Failure) -> (u64, Vec<u8>) {
     let (variant, text): (u32, str) = match f {
         .Engine(s) => (1, s.clone())
         .InvalidJson(s) => (2, s.clone())

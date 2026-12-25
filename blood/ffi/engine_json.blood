@@ -322,11 +322,7 @@ priv fn follow_rows(op: syncbase.core.MutationOp, mut rows: std.BTreeSet<syncbas
 /// `{"mutations", "rows", "through"}`: the next writes to send after the one numbered `after`, with
 /// the rows of partial models that they change.
 fn next_writes(pending: [syncbase.core.PendingMutation], schema: syncbase.core.SchemaDescriptor, after: u64) -> Answer fails { Failure } {
-    let (start, end) = (0u64, pending.len())
-    while start < end {
-        let middle = (start + end) / 2
-        if pending[middle].local_seq <= after { start = middle + 1 } else { end = middle }
-    }
+    let start = std.slice.partition_point(pending, { p => p.local_seq <= after })
     let part = pending[start..std.num.min(pending.len(), start + MAX_MESSAGE_WRITES)]
     let (w, rows) = (std.json.Writer.new(), std.BTreeSet.new<syncbase.core.RowKey>())
     w.begin_object()

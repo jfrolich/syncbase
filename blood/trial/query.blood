@@ -211,9 +211,8 @@ priv fn QueryBench.load(mut r: syncbase.core.Input) -> QueryBench needs { syncba
     let active = read_layer(mut r, schema)?
     let caches = syncbase.core.ReadCaches.new()
     let masks = read_masks(active, .None, manifest, syncbase.core.Transformer {}, schema, mut caches)?
-    let calls: Vec<TimedCall> = []
     let n = r.word()?
-    for _ in 0..n { calls.push(TimedCall { code: r.byte()?, a: r.text()?, b: r.text()? }) }
+    let calls = [TimedCall { code: r.byte()?, a: r.text()?, b: r.text()? } for _ in 0..n]
     QueryBench { schema, manifest, active, masks, caches, calls }
 }
 

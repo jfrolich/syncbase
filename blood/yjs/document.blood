@@ -2,7 +2,7 @@ namespace syncbase.yjs
 
 // All links are slots in `items`, `branches` and `chunks`, of which the first
 // stands for none. The text of all blocks is in `heap`, so that a cut copies
-// none. An item is 64 bytes.
+// none, with the names and keys of the sequences. An item is 64 bytes.
 @derive(Copy)
 pub struct Item {
     id: Id = Id {}
@@ -25,9 +25,12 @@ pub struct Item {
 }
 
 /// The blocks of a type, or the values of one key in it.
+@derive(Copy)
 priv struct Sequence {
-    name: str = ""
-    key: str = ""
+    /// The name of a root and the key, one after the other in `heap`.
+    at: u32 = 0
+    name_len: u32 = 0
+    key_len: u32 = 0
     keyed: bool = false
     /// The type, or 0 for a root.
     owner: u32 = 0
@@ -37,10 +40,11 @@ priv struct Sequence {
     first: u32 = 0
     last: u32 = 0
     /// How many items it has.
-    count: u64 = 0
-    units: u64 = 0
+    count: u32 = 0
+    // Each unit has a byte in the heap at least, which has less than 4 GB.
+    units: u32 = 0
     /// How long its text is in bytes.
-    bytes: u64 = 0
+    bytes: u32 = 0
     /// The first of its chunks, if it is long and somebody looked for a place in it.
     chunks: u32 = 0
 }
@@ -61,6 +65,17 @@ priv struct Queued { key: WaitKey, before: Option<Vec<u8>> }
 @derive(Copy)
 priv struct Range { at: u64, len: u64 }
 
+/// What came before what it needs. Few documents have one, so it is not in `Doc` itself.
+priv struct Backlog {
+    /// Blocks that wait for others, as in the update.
+    waiting: std.BTreeMap<WaitKey, Vec<u8>> = std.BTreeMap.new<WaitKey, Vec<u8>>()
+    /// Deletions of what is not here yet.
+    early: Vec<Deletion> = []
+    ready: Vec<(Id, Vec<u8>)> = []
+    queued: Vec<Queued> = []
+    woken: Vec<WaitKey> = []
+}
+
 /// A document. `YrsDocument` has one.
 pub struct Doc {
     priv client: u64
@@ -73,20 +88,15 @@ pub struct Doc {
     priv made: Vec<u32> = []
     priv unused: Vec<u32> = []
     priv unused_chunks: Vec<u32> = []
-    /// Sequences of owners that have many.
-    priv names: std.BTreeMap<BranchKey, u32> = std.BTreeMap.new<BranchKey, u32>()
+    /// One map, of the sequences of owners that have many, if there are any.
+    priv names: Vec<std.BTreeMap<BranchKey, u32>> = []
     priv clients: Vec<Client> = []
     /// Client ids from low to high, with the place in `clients` in the lower half.
     priv order: Vec<u64> = []
-    /// The place in `clients` of most clients, by the low bits of their ids.
+    /// The place in `clients` of most clients, by the low bits of their ids. Empty while there are few.
     priv guess: Vec<u32> = []
-    /// Blocks that wait for others, as in the update.
-    priv waiting: std.BTreeMap<WaitKey, Vec<u8>> = std.BTreeMap.new<WaitKey, Vec<u8>>()
-    /// Deletions of what is not here yet.
-    priv early: Vec<Deletion> = []
-    priv ready: Vec<(Id, Vec<u8>)> = []
-    priv queued: Vec<Queued> = []
-    priv woken: Vec<WaitKey> = []
+    /// One, while something waits.
+    priv backlog: Vec<Backlog> = []
     priv base: u64 = 0
     priv undo: Vec<Saved> = []
     priv dirty: Vec<u32> = []
@@ -97,14 +107,21 @@ pub struct Doc {
 // One pass over so many blocks costs less than to look for one of them and to
 // move the slots after it.
 priv const BULK: u64 = 16
+// A list with more entries than this in a transaction gives its memory back after it.
+priv const ROOMY: u64 = 64
 // A type with this many sequences has them in `names`.
 priv const MANY: u32 = 16
+// So many clients are found without `guess`.
+priv const FEW: u64 = 4
 // Items in a chunk when it is made. It is cut when it has twice as many.
 priv const CHUNK: u64 = 64
 
 pub fn Doc.new(client: u32) -> Doc {
     let d = Doc { client: client.to_u64() }
+    // Most documents of an app are small: room for one item and one sequence.
+    d.items.reserve(2)
     d.items.push(Item {})
+    d.branches.reserve(2)
     d.branches.push(Sequence {})
     d
 }
@@ -116,6 +133,9 @@ pub fn Item.end(i: Item) -> u64 { i.id.clock() + i.size.to_u64() }
 @inline(always)
 pub fn Item.last(i: Item) -> Id { Id { raw: i.id.raw + i.size.to_u64() - 1 } }
 
+/// How many bytes of the heap a sequence has.
+priv fn Sequence.keeps(q: Sequence) -> u64 { q.name_len.to_u64() + q.key_len.to_u64() }
+
 /// How many bytes of the heap an item keeps.
 priv fn Item.keeps(i: Item) -> u64 { if i.room == 0 { i.len.to_u64() } else { 1u64 << i.room.to_u64() } }
 
@@ -123,8 +143,11 @@ priv fn Item.keeps(i: Item) -> u64 { if i.room == 0 { i.len.to_u64() } else { 1u
 @inline(always)
 pub fn Doc.content(d: Doc, i: Item) -> [u8] { d.heap[i.at.to_u64()..i.at.to_u64() + i.len.to_u64()] }
 
+@inline(always)
 pub fn Doc.save(mut d: Doc, i: u32) {
     if i.to_u64() < d.base && !d.items[i.to_u64()].saved {
+        // Most transactions change one item, and each document keeps this list.
+        if d.undo.cap() == 0 { d.undo.reserve(1) }
         d.undo.push(Saved { slot: i, item: d.items[i.to_u64()] })
         d.items[i.to_u64()].saved = true
     }
@@ -134,7 +157,7 @@ pub fn Doc.save(mut d: Doc, i: u32) {
 priv fn Doc.client_slot(d: Doc, client: u64) -> u64 {
     let n = d.clients.len()
     if n != 0 && d.clients[0].id == client { return 0 }
-    if n <= 4 {
+    if n <= FEW {
         for i in 1..n { if d.clients[i].id == client { return i } }
         return n
     }
@@ -146,13 +169,7 @@ priv fn Doc.client_slot(d: Doc, client: u64) -> u64 {
 
 /// How many clients have a lower id.
 priv fn Doc.client_rank(d: Doc, client: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = d.order.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if (d.order[mid] >> 32) < client { lo = mid + 1 } else { hi = mid }
-    }
-    lo
+    std.slice.partition_point(d.order, { x => (x >> 32) < client })
 }
 
 priv fn Doc.end_of(d: Doc, v: u64) -> u64 {
@@ -166,15 +183,9 @@ pub fn Doc.clock(d: Doc, client: u64) -> u64 { d.end_of(d.client_slot(client)) }
 // Upper bound: the preceding slot contains the queried clock. Client clocks
 // are contiguous, including tombstones and garbage-collected ranges.
 priv fn upper(slots: Vec<u64>, clock: u64) -> u64 {
-    let hi = slots.len()
-    if hi == 0 || (slots[hi - 1] >> 32) <= clock { return hi }
-    let limit = (clock + 1) << 32
-    let lo: u64 = 0
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2
-        if slots[mid] < limit { lo = mid } else { hi = mid }
-    }
-    if slots[lo] < limit { lo + 1 } else { lo }
+    let n = slots.len()
+    if n == 0 || (slots[n - 1] >> 32) <= clock { return n }
+    std.slice.partition_point(slots, { x => (x >> 32) <= clock })
 }
 
 pub fn Doc.lookup(d: Doc, id: Id) -> u32 {
@@ -195,6 +206,8 @@ pub fn Doc.place(mut d: Doc, prev: u32, item: Item) -> u32 fails { Error } {
     let it = item
     d.live += it.len.to_u64()
     if it.kind <= 1 { d.deleted = true }
+    // By half: a document has far more items than all else, and few take it to its end.
+    if d.items.len() == d.items.cap() { d.items.reserve(d.items.len() / 2) }
     let q = it.seq.to_u64()
     if q == 0 { d.items.push(it); return i }
     let next = if prev == 0 { d.branches[q].first } else { d.items[prev.to_u64()].next }
@@ -214,13 +227,19 @@ pub fn Doc.index(mut d: Doc, i: u32) fails { Error } {
     let id = d.items[i.to_u64()].id
     let v = d.client_slot(id.client())
     if v == d.clients.len() {
+        if v == 0 {
+            d.order.reserve(1)
+            d.clients.reserve(1)
+        }
         d.order.insert_copy(d.client_rank(id.client()), (id.client() << 32) | v) catch { NotFound { .. } => fail .Invalid }
         d.clients.push(Client { id: id.client() })
-        if d.guess.len() < 2 * d.clients.len() {
-            d.guess = Vec.filled<u32>(std.num.max(8, 2 * d.guess.len()), 0)
-            for k in 0..v { d.guess[d.clients[k].id & (d.guess.len() - 1)] = k.to_u32() }
+        if v >= FEW {
+            if d.guess.len() < 2 * d.clients.len() {
+                d.guess = Vec.filled<u32>(std.num.max(4 * FEW, 2 * d.guess.len()), 0)
+                for k in 0..v { d.guess[d.clients[k].id & (d.guess.len() - 1)] = k.to_u32() }
+            }
+            d.guess[id.client() & (d.guess.len() - 1)] = v.to_u32()
         }
-        d.guess[id.client() & (d.guess.len() - 1)] = v.to_u32()
     }
     let entry = (id.clock() << 32) | i.to_u64()
     let at = upper(d.clients[v].slots, id.clock())
@@ -356,10 +375,10 @@ pub fn Doc.find(d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u32 {
     while s != 0 {
         if n == MANY {
             let k = BranchKey { owner: d.items[owner.to_u64()].id.raw, name: std.text.from_utf8_lossy(name), keyed, key: std.text.from_utf8_lossy(key) }
-            return d.names.get_cloned(k) ?? 0
+            return if d.names.is_empty() { 0 } else { d.names[0].get_cloned(k) ?? 0 }
         }
         let q = d.branches[s.to_u64()]
-        if q.keyed == keyed && std.bytes.eq(q.key, key) && std.bytes.eq(q.name, name) { return s }
+        if q.keyed == keyed && std.bytes.eq(d.key_of(s), key) && std.bytes.eq(d.name_of(s), name) { return s }
         s = q.sibling
         n += 1
     }
@@ -379,7 +398,7 @@ pub fn Doc.inside(d: Doc, node: u32) -> u32 {
 
 priv fn Doc.branch_key(d: Doc, s: u32) -> BranchKey {
     let q = d.branches[s.to_u64()]
-    BranchKey { owner: d.items[q.owner.to_u64()].id.raw, name: q.name.clone(), keyed: q.keyed, key: q.key.clone() }
+    BranchKey { owner: d.items[q.owner.to_u64()].id.raw, name: std.text.from_utf8_lossy(d.name_of(s)), keyed: q.keyed, key: std.text.from_utf8_lossy(d.key_of(s)) }
 }
 
 /// The sequence of a type, made if there is none.
@@ -388,19 +407,29 @@ pub fn Doc.open(mut d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u
     if found != 0 { return found }
     let sibling = d.items[owner.to_u64()].child
     let nth = if sibling == 0 { 1 } else { d.branches[sibling.to_u64()].nth + 1 }
-    let made = Sequence { name: text(name)?, key: text(key)?, keyed, owner, sibling, nth }
+    let at = d.heap.len()
+    let made = Sequence { at: at.to_u32(), name_len: name.len().to_u32(), key_len: key.len().to_u32(), keyed, owner, sibling, nth }
+    if at + made.keeps() > 0xffff_ffff { fail .Limit }
+    d.heap.push_bytes(name)
+    d.heap.push_bytes(key)
+    d.live += made.keeps()
     let s = d.branches.len().to_u32()
-    if d.unused.len() != 0 {
-        s = d.unused[d.unused.len() - 1]
-        d.unused.truncate(d.unused.len() - 1)
-        d.branches[s.to_u64()] = move made
-    } else { d.branches.push(move made) }
+    if d.unused.try_pop() is .Some(free) {
+        s = free
+        d.branches[s.to_u64()] = made
+    } else {
+        if d.branches.len() == d.branches.cap() { d.branches.reserve(d.branches.len() / 2) }
+        d.branches.push(made)
+    }
     d.items[owner.to_u64()].child = s
     d.made.push(s)
-    if nth >= MANY { d.names.insert(d.branch_key(s), s) }
+    if nth >= MANY {
+        if d.names.is_empty() { d.names.push(std.BTreeMap.new<BranchKey, u32>()) }
+        d.names[0].insert(d.branch_key(s), s)
+    }
     // The first ones go in with the one that makes them many.
     let k = if nth == MANY { sibling } else { 0 }
-    while k != 0 { d.names.insert(d.branch_key(k), k); k = d.branches[k.to_u64()].sibling }
+    while k != 0 { d.names[0].insert(d.branch_key(k), k); k = d.branches[k.to_u64()].sibling }
     s
 }
 
@@ -408,13 +437,14 @@ pub fn Doc.open(mut d: Doc, owner: u32, name: [u8], keyed: bool, key: [u8]) -> u
 priv fn Doc.unname(mut d: Doc, s: u32) {
     let k = s
     while k != 0 && d.branches[s.to_u64()].nth >= MANY {
-        let _ = d.names.remove(d.branch_key(k))
+        let _ = d.names[0].remove(d.branch_key(k))
         k = if d.branches[s.to_u64()].nth == MANY { d.branches[k.to_u64()].sibling } else { 0 }
     }
 }
 
 priv fn Doc.discard(mut d: Doc, s: u32) {
     d.drop_chunks(s)
+    d.live -= d.branches[s.to_u64()].keeps()
     d.branches[s.to_u64()] = Sequence {}
     d.unused.push(s)
 }
@@ -432,8 +462,7 @@ priv fn Seen.add(mut s: Seen, i: u32) {
 
 priv fn Seen.ordinal(s: Seen, i: u32) -> Option<u64> {
     if s.count > 16 { return s.many.get_cloned(i) }
-    for k in 0..s.few.len() { if s.few[k] == i { return .Some(k) } }
-    .None
+    s.few.find_index({ x => x == i })
 }
 
 // YATA: order equal origins by client. An intervening descendant follows its
@@ -583,7 +612,7 @@ priv fn Doc.accept(mut d: Doc, b: Block) -> Id fails { Error } {
     let missing = d.missing(b, clock)
     if missing.present() { return missing }
     d.integrate(b, clock - b.id.clock())?
-    if d.waiting.len() != 0 { d.wake(client, clock, b.end()) }
+    if !d.backlog.is_empty() { d.wake(client, clock, b.end()) }
     missing
 }
 
@@ -596,20 +625,31 @@ priv fn Doc.receive(mut d: Doc, b: Block) fails { Error } {
     if !missing.present() { return }
     // Of the versions of a block that is growing, only keep the longest.
     let key = WaitKey { missing, id: b.id }
-    let before = d.waiting.get_cloned(key)
+    d.keep_backlog()
+    let before = d.backlog[0].waiting.get_cloned(key)
     if before is .Some(old) && again(old, b.id)?.end() >= b.end() { return }
-    d.queued.push(Queued { key, before: move before })
-    d.waiting.insert(key, copied(b.raw))
+    d.backlog[0].queued.push(Queued { key, before: move before })
+    d.backlog[0].waiting.insert(key, copied(b.raw))
+}
+
+priv fn Doc.keep_backlog(mut d: Doc) {
+    if d.backlog.is_empty() {
+        d.backlog.reserve(1)
+        d.backlog.push(Backlog {})
+    }
 }
 
 /// Take up what waited for these clocks.
 pub fn Doc.wake(mut d: Doc, client: u64, clock: u64, end: u64) {
+    if d.backlog.is_empty() { return }
+    let found: Vec<(WaitKey, Vec<u8>)> = []
     let lo = WaitKey { missing: Id.of(client, clock) }
     let hi = WaitKey { missing: Id.of(client, end) }
-    std.BTreeMap.for_each_range<WaitKey, Vec<u8>>(d.waiting, .Included(lo), .Excluded(hi), { k, bytes =>
-        d.ready.push((k.id, bytes.clone()))
-        d.woken.push(k)
-    })
+    std.BTreeMap.for_each_range<WaitKey, Vec<u8>>(d.backlog[0].waiting, .Included(lo), .Excluded(hi), { k, bytes => found.push((k, bytes.clone())) })
+    for x in move found {
+        d.backlog[0].woken.push(x.0)
+        d.backlog[0].ready.push((x.0.id, move x.1))
+    }
 }
 
 priv fn Doc.drain(mut d: Doc, data: [u8]) fails { Error } {
@@ -697,16 +737,14 @@ priv fn Doc.drain_rest(mut d: Doc, mut r: Reader, first: Id, count: u64, more: u
 }
 
 /// Whether something that waited can go on now.
-pub fn Doc.wakes(d: Doc) -> bool { d.ready.len() != 0 }
+pub fn Doc.wakes(d: Doc) -> bool { !d.backlog.is_empty() && !d.backlog[0].ready.is_empty() }
 
 /// Add what waited and can go on now, then delete.
 pub fn Doc.settle(mut d: Doc, mut deletes: Vec<Deletion>) fails { Error } {
-    while d.ready.try_pop() is .Some(next) {
-        d.receive(again(next.1, next.0)?)?
-    }
-    if d.early.len() != 0 {
-        deletes.append_copy(d.early)
-        d.early.truncate(0)
+    if !d.backlog.is_empty() {
+        while d.backlog[0].ready.try_pop() is .Some(next) { d.receive(again(next.1, next.0)?)? }
+        deletes.append_copy(d.backlog[0].early)
+        d.backlog[0].early.truncate(0)
     }
     normalize(mut deletes)
     let n: u64 = 0
@@ -718,7 +756,10 @@ pub fn Doc.settle(mut d: Doc, mut deletes: Vec<Deletion>) fails { Error } {
         while n < deletes.len() && deletes[n].id.client() == client {
             let r = deletes[n]
             // What is not here yet is deleted when it comes, as in Yjs.
-            if r.end > clock { d.early.push(Deletion { id: Id.of(client, std.num.max(r.id.clock(), clock)), end: r.end }) }
+            if r.end > clock {
+                d.keep_backlog()
+                d.backlog[0].early.push(Deletion { id: Id.of(client, std.num.max(r.id.clock(), clock)), end: r.end })
+            }
             n += 1
         }
         if n - start > 4 && deletes[start].id.clock() < clock {
@@ -767,7 +808,7 @@ priv fn Doc.collect(mut d: Doc) {
             child = d.branches[child.to_u64()].sibling
         }
     }
-    d.dirty.truncate(0)
+    clear(mut d.dirty)
     // What was in a deleted type is collected by now, so its sequences can go.
     for s in gone {
         let i = d.branches[s.to_u64()].first
@@ -828,7 +869,7 @@ priv fn Doc.rollback(mut d: Doc, clients: u64) {
         if owner < d.items.len() { d.items[owner].child = d.branches[s.to_u64()].sibling }
         d.discard(s)
     }
-    d.dirty.truncate(0)
+    clear(mut d.dirty)
 }
 
 /// Make room for `add` more bytes after the text of an item. The caller makes the item longer,
@@ -972,6 +1013,11 @@ priv fn Doc.compact(mut d: Doc) {
         if it.room != 0 { heap.resize_u8(at.to_u64() + it.keeps(), 0) }
         d.items[i].at = at
     }
+    for s in 1..d.branches.len() {
+        let q = d.branches[s]
+        d.branches[s].at = heap.len().to_u32()
+        heap.push_bytes(d.heap[q.at.to_u64()..q.at.to_u64() + q.keeps()])
+    }
     d.heap = move heap
 }
 
@@ -980,35 +1026,58 @@ priv struct Before { deleted: bool, live: u64, heap: u64, clients: u64, early: V
 
 pub fn Doc.begin(mut d: Doc) -> Before {
     d.base = d.items.len()
-    let early: Vec<Deletion> = if d.early.len() == 0 { [] } else { d.early.clone() }
+    let early: Vec<Deletion> = if d.backlog.is_empty() { [] } else { d.backlog[0].early.clone() }
     Before { deleted: d.deleted, live: d.live, heap: d.heap.len(), clients: d.clients.len(), early: move early }
 }
 
 pub fn Doc.close(mut d: Doc, move old: Before, good: bool) {
     if good {
-        for key in d.woken { let _ = d.waiting.remove(key) }
         d.count()
         if d.dirty.len() != 0 { d.collect() }
         if d.joins.len() != 0 { d.squash() }
-        if d.heap.len() > 4096 && d.heap.len() / 2 > d.live { d.compact() }
+        let room = d.heap.cap()
+        if room > 4096 && (d.heap.len() / 2 > d.live || room / 3 > d.live) { d.compact() }
     } else {
-        while d.queued.try_pop() is .Some(q) {
-            if q.before is .Some(b) { d.waiting.insert(q.key, b.clone()) } else { let _ = d.waiting.remove(q.key) }
+        for x in mut d.backlog {
+            while x.queued.try_pop() is .Some(q) {
+                if q.before is .Some(b) { x.waiting.insert(q.key, b.clone()) } else { let _ = x.waiting.remove(q.key) }
+            }
+            x.early = old.early.clone()
+            x.ready = []
+            x.woken = []
         }
         for i in d.joins { d.items[i.to_u64()].join = false }
         d.rollback(old.clients)
         d.heap.truncate(old.heap)
         d.live = old.live
         d.deleted = old.deleted
-        d.early = old.early.clone()
-        d.ready.truncate(0)
     }
-    d.queued.truncate(0)
-    d.woken.truncate(0)
-    d.joins.truncate(0)
-    d.undo.truncate(0)
-    d.made.truncate(0)
+    if !d.backlog.is_empty() { d.trim_backlog() }
+    clear(mut d.joins)
+    clear(mut d.undo)
+    clear(mut d.made)
+    // Many items were joined, or taken back.
+    if d.items.cap() > 2 * d.items.len() + ROOMY {
+        let items = Vec.with_capacity<Item>(d.items.len() + d.items.len() / 8)
+        for it in d.items { items.push(it) }
+        d.items = move items
+    }
 }
+
+/// Take out what does not wait any more, and all of it if nothing does.
+priv fn Doc.trim_backlog(mut d: Doc) {
+    for x in mut d.backlog {
+        for key in x.woken { let _ = x.waiting.remove(key) }
+        x.woken = []
+        x.queued = []
+        if !x.waiting.is_empty() || !x.early.is_empty() { return }
+    }
+    d.backlog = []
+}
+
+/// Empty a list of the transaction, and give its memory back if it was long.
+@inline(always)
+priv fn clear<T>(mut list: Vec<T>) { if list.len() > ROOMY { list = [] } else { list.truncate(0) } }
 
 pub fn Doc.apply_update(mut d: Doc, data: [u8]) fails { Error } {
     let old = d.begin()
@@ -1030,8 +1099,8 @@ priv fn Doc.count(mut d: Doc) {
         d.items[i.to_u64()].saved = false
         if now.kind <= 1 { d.join(i) }
         // Text can also have grown.
-        d.branches[s].units = d.branches[s].units + visible(now) - visible(old)
-        d.branches[s].bytes = d.branches[s].bytes + text_len(now) - text_len(old)
+        d.branches[s].units = (d.branches[s].units.to_u64() + visible(now) - visible(old)).to_u32()
+        d.branches[s].bytes = (d.branches[s].bytes.to_u64() + text_len(now) - text_len(old)).to_u32()
         if d.branches[s].chunks == 0 { continue }
         if bulk { d.drop_chunks(now.seq); continue }
         d.chunks[now.chunk.to_u64()].units = d.chunks[now.chunk.to_u64()].units + visible(now) - visible(old)
@@ -1040,8 +1109,8 @@ priv fn Doc.count(mut d: Doc) {
     for k in d.base..d.items.len() {
         let it = d.items[k]
         let s = it.seq.to_u64()
-        d.branches[s].units += visible(it)
-        d.branches[s].bytes += text_len(it)
+        d.branches[s].units += visible(it).to_u32()
+        d.branches[s].bytes += text_len(it).to_u32()
         if it.kind <= 1 { d.join(k.to_u32()) }
         if d.branches[s].chunks == 0 { continue }
         if bulk { d.drop_chunks(it.seq) } else if it.chunk == 0 { d.enter_chunk(k.to_u32()) }
@@ -1060,7 +1129,7 @@ priv fn Doc.write_item(d: Doc, i: Item, skip: u64, mut w: Out) {
     let q = d.branches[i.seq.to_u64()]
     let origin = if skip == 0 { i.origin } else { Id { raw: i.id.raw + skip - 1 } }
     let parent = if origin.present() || i.right.present() { Id {} } else { d.items[q.owner.to_u64()].id }
-    write_head(mut w, i.kind, Head { origin, right: i.right, parent, keyed: q.keyed }, q.name, q.key)
+    write_head(mut w, i.kind, Head { origin, right: i.right, parent, keyed: q.keyed }, d.name_of(i.seq), d.key_of(i.seq))
     let from = if skip == 0 { Cut {} } else { d.cut(i, skip) }
     write_content(mut w, i.kind, d.content(i), from, i.size.to_u64() - skip)
 }
@@ -1134,10 +1203,10 @@ priv fn Doc.encode(d: Doc, remote: [u64]) -> Vec<u8> {
 
 pub fn Doc.encode_state_as_update(d: Doc) -> Vec<u8> fails { Error } {
     let data = d.encode([])
-    if d.waiting.len() == 0 && d.early.len() == 0 { return data }
+    if d.backlog.is_empty() { return data }
     // Each block that waits is an update of its own.
     let parts: Vec<Vec<u8>> = [move data]
-    std.BTreeMap.for_each<WaitKey, Vec<u8>>(d.waiting, { k, bytes =>
+    std.BTreeMap.for_each<WaitKey, Vec<u8>>(d.backlog[0].waiting, { k, bytes =>
         // Damaged input can use clocks twice. The blocks that have a place stay.
         let clock = d.clock(k.id.client())
         let b = again(bytes, k.id)?
@@ -1154,9 +1223,10 @@ pub fn Doc.encode_state_as_update(d: Doc) -> Vec<u8> fails { Error } {
     })
     let w = Out {}
     w.byte(0)
-    write_deletes(d.early, mut w)
+    write_deletes(d.backlog[0].early, mut w)
     parts.push(w.into_vec())
-    merge_updates_v1(parts)?
+    let all: Vec<[u8]> = [p.view_of() for p in parts]
+    merge_updates_v1(all)?
 }
 
 /// What a peer with this state vector lacks. Bytes after the vector are ignored, as in yrs.
@@ -1223,7 +1293,7 @@ pub fn Doc.copy_text(d: Doc, field: str, mut out: [u8]) {
 }
 
 /// The length of the text in bytes.
-pub fn Doc.text_size(d: Doc, field: str) -> u64 { d.branches[d.find(0, field, false, "").to_u64()].bytes }
+pub fn Doc.text_size(d: Doc, field: str) -> u64 { d.branches[d.find(0, field, false, "").to_u64()].bytes.to_u64() }
 
 // What the edits need of the document.
 @inline(always)
@@ -1236,12 +1306,20 @@ pub fn Doc.after(d: Doc, i: u32) -> u32 { d.items[i.to_u64()].next }
 pub fn Doc.shown(d: Doc, i: u32) -> u64 { visible(d.items[i.to_u64()]) }
 pub fn Doc.first_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].first }
 pub fn Doc.last_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].last }
-pub fn Doc.units_of(d: Doc, seq: u32) -> u64 { d.branches[seq.to_u64()].units }
+pub fn Doc.units_of(d: Doc, seq: u32) -> u64 { d.branches[seq.to_u64()].units.to_u64() }
 pub fn Doc.sibling_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].sibling }
 pub fn Doc.owner_of(d: Doc, seq: u32) -> u32 { d.branches[seq.to_u64()].owner }
 pub fn Doc.keyed(d: Doc, seq: u32) -> bool { d.branches[seq.to_u64()].keyed }
-pub fn Doc.key_of(d: Doc, seq: u32) -> view str { d.branches[seq.to_u64()].key }
-pub fn Doc.name_of(d: Doc, seq: u32) -> view str { d.branches[seq.to_u64()].name }
+@inline(always)
+pub fn Doc.name_of(d: Doc, seq: u32) -> [u8] {
+    let q = d.branches[seq.to_u64()]
+    d.heap[q.at.to_u64()..q.at.to_u64() + q.name_len.to_u64()]
+}
+@inline(always)
+pub fn Doc.key_of(d: Doc, seq: u32) -> [u8] {
+    let q = d.branches[seq.to_u64()]
+    d.heap[q.at.to_u64() + q.name_len.to_u64()..q.at.to_u64() + q.keeps()]
+}
 /// 3 for an element, 6 for a text, and 0 for what is no type.
 pub fn Doc.xml_kind(d: Doc, i: u32) -> u8 { let it = d.items[i.to_u64()]; if it.kind == 7 && it.len > 0 { d.heap[it.at.to_u64()] } else { 0 } }
 

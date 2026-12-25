@@ -17,11 +17,7 @@ pub fn run(op: u32, this: u64, n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: 
                 x.send(mut out)
                 out[0] = 0
             }
-            .Err(why) => {
-                let (code, bytes) = why.encode()
-                send_buffer(mut out, [], bytes)
-                out[0] = code
-            }
+            .Err(why) => why.send(mut out)
         }
     } }
 }
@@ -37,12 +33,8 @@ priv fn serve(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Hos
 /// need. `boundary.c` holds the lock and `this` is the box. No row leaves the buffer's address 0.
 @export("sbffi_get")
 pub fn get(this: u64, model: [u8], id: [u8], mut out: [u64]) {
-    provide { std.Unsafe } { provide { C, State, Host, std.sys.SystemFs, App.Foreign, syncbase.core.BlockHost.None } {
-        out[0] = try { get_row(this, model, id, mut out)?; 0u64 } catch { why => {
-            let (code, bytes) = why.encode()
-            send_buffer(mut out, [], bytes)
-            code
-        } }
+    provide { std.Unsafe } { provide { C, State, Host, std.sys.SystemFs, syncbase.core.BlockHost.None } {
+        try { get_row(this, model, id, mut out)?; out[0] = 0 } catch { why => why.send(mut out) }
     } }
 }
 
@@ -71,11 +63,7 @@ priv fn read_document(this: u64, mut out: [u64], read: |syncbase.yjs.YrsDocument
             Answer.Blob(move bytes).send(mut out)
             out[0] = 0
         }
-        .Err(e) => {
-            let (code, bytes) = yjs_refusal(e).encode()
-            send_buffer(mut out, [], bytes)
-            out[0] = code
-        }
+        .Err(e) => yjs_refusal(e).send(mut out)
     }
     std.hot.box_restore(move lease, move d)
 }

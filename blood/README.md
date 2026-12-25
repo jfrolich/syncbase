@@ -14,7 +14,7 @@ engine must land in both, and `bun run test:blood` checks that they still agree.
 | `trial`, `compare`, `server-tests` | | Programs that give both versions the same work |
 
 `wasm-text` is apart from `wasm` because a package that imports functions from JavaScript cannot
-be linked natively, which `blood test` needs.
+be linked natively, which `blood test` needs. `ffi` uses its words for refused queries.
 
 ## Install
 

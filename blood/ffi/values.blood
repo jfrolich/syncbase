@@ -5,6 +5,8 @@ namespace syncbase.ffi
 /// What `sbffi_run` is given besides the object.
 struct Given { n: [u64], a: [u8], b: [u8], c: [u8], d: [u8], e: [u8] }
 
+fn Given.size(x: Given) -> u64 { x.a.len() + x.b.len() + x.c.len() + x.d.len() + x.e.len() }
+
 enum Answer {
     Nothing,
     Number(u64),
@@ -18,6 +20,9 @@ enum Answer {
     Ready(RustBuffer),
     Names(Vec<str>),
 }
+
+/// How long the answers are that can be long.
+fn Answer.size(x: Answer) -> u64 { if x is .Json(b) { b.len() } else { 0 } }
 
 // The hosts encode what they send, so these only trap on bytes that are not from one.
 fn length(data: [u8], at: u64) -> u64 { std.bytes.load_u32_be(data, at).to_u64() }
@@ -47,11 +52,11 @@ fn maybe_owned(data: [u8]) -> Option<str> fails { Failure } {
 fn maybe_u64(data: [u8]) -> Option<u64> { if data[0] == 0 { .None } else { .Some(std.bytes.load_u64_be(data, 1)) } }
 fn maybe_u32(data: [u8]) -> Option<u64> { if data[0] == 0 { .None } else { .Some(length(data, 1)) } }
 
-fn blobs_in(data: [u8]) -> Vec<Vec<u8>> {
-    let (out, at): (Vec<Vec<u8>>, u64) = ([], 4)
+fn blobs_in(data: [u8]) -> Vec<[u8]> {
+    let (out, at): (Vec<[u8]>, u64) = ([], 4)
     for _ in 0..length(data, 0) {
         let b = blob_in(data[at..])
-        out.push(syncbase.yjs.copied(b))
+        out.push(b)
         at += 4 + b.len()
     }
     out

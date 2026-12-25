@@ -24,6 +24,19 @@ pub struct NativeEngine {
     caches: syncbase.core.ReadCaches
     /// Of a load, the engine that it is for, which owns the stores and the handler of both.
     parent: Option<u64> = .None
+    /// Bytes taken in and answered since `give_back` last looked.
+    moved: u64 = 0
+}
+
+/// After so many bytes in and out, an engine that flushes or closes leaves much free memory, which
+/// malloc keeps. To give it back takes a small part of the time that those bytes took. Answers how
+/// many of the bytes still count.
+priv const MUCH: u64 = 524_288
+
+fn give_back(moved: u64) -> u64 {
+    if moved < MUCH { return moved }
+    let _ = std.mem.trim_heap()
+    0
 }
 
 priv fn Stores.dir(root: str, name: str) -> str { if root.is_empty() || root.ends_with("/") { "$root$name" } else { "$root/$name" } }
@@ -41,13 +54,16 @@ priv fn free_handler(handler: Option<u64>) needs { State, Host, std.Unsafe } {
 }
 
 /// The host let go of the engine for the last time. After a trap there is nothing in the box.
-fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
-    let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return }
-    let .Some(e) = cell.one.try_pop() else { return }
+fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } { let _ = give_back(release(raw)) }
+
+priv fn release(raw: u64) -> u64 needs { State, Host, std.Unsafe } {
+    let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return 0 }
+    let .Some(e) = cell.one.try_pop() else { return 0 }
     let _ = std.hot.try_box_drop<Note>(e.note)
-    if e.parent is .Some(p) { State.engine_free(p); return }
+    if e.parent is .Some(p) { State.engine_free(p); return e.moved }
     e.stores.drop_boxes()
     free_handler(e.handler)
+    e.moved
 }
 
 /// What `boundary.c` answers itself, from the header of the object.
@@ -72,6 +88,8 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     let (lease, cell) = take(raw, ENGINE_KEY)?
     let note = cell.one[0].note
     let result = if op == OP_BEGIN_LOAD { try begin_load(mut cell.one[0], this) } else { try with_stores(mut cell.one[0], op, x, move request) }
+    cell.one[0].moved += x.size() + (if result is .Ok(a) { a.size() } else { 0 })
+    if op == OP_FLUSH_L0 || op == OP_COMPACT_ALL { cell.one[0].moved = give_back(cell.one[0].moved) }
     // Only commands and files write the note.
     let noted = result.is_err() || cell.one[0].commands.len() > 0 || cell.one[0].stores is .Files(_)
     let panic: Option<Failure> = if noted { finish_note(note) } else { .None }
@@ -80,7 +98,7 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     std.hot.box_restore(move lease, move cell)
     State.object_unlock(this, if panic.is_some() { 1 } else { 0 })
     if panic is .Some(f) { fail f }
-    match move result { .Ok(a) => a, .Err(f) => fail f }
+    move result?
 }
 
 /// The engine of a load, over the stores of `e`, which is `this`.
@@ -89,7 +107,7 @@ priv fn begin_load(mut e: NativeEngine, this: u64) -> Answer needs { State } fai
     let caches = std.mem.replace(mut core.caches, syncbase.core.ReadCaches.new(0))
     let load = NativeEngine { core, stores: e.stores.clone(), commands: e.commands.clone(), handler: .None, note: new_note()?, caches, parent: .Some(State.object_keep(this)) }
     let (numbers, seqs) = (Numbers.of(load.core), load.core.manifest.partition_seqs.clone())
-    let made = give(EngineCell { one: [move load] }, ENGINE_KEY)?
+    let made = give(EngineCell { one: [move load] }, true, ENGINE_KEY)?
     if made is .Number(p) { numbers.note(p); note_partitions(p, seqs) }
     made
 }
@@ -147,7 +165,10 @@ priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, st
     match move result {
         .Ok(e) => {
             let (numbers, seqs) = (Numbers.of(e.core), e.core.manifest.partition_seqs.clone())
-            let made = give(EngineCell { one: [move e] }, ENGINE_KEY)?
+            // Room for just one: a literal has room for several.
+            let one = Vec.with_capacity<NativeEngine>(1)
+            one.push(move e)
+            let made = give(EngineCell { one }, true, ENGINE_KEY)?
             if made is .Number(p) {
                 numbers.note(p)
                 note_partitions(p, seqs)
@@ -167,7 +188,7 @@ priv fn new_engine(x: Given, lock: Option<[u8]>, handled: Vec<str>, handler: Opt
     let dir = maybe_owned(x.b)?
     let note = new_note()?
     let stores: Stores = if dir is .Some(root) { .Files(root) } else {
-        .Memory(State.object_new(std.hot.box_new_shared<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new())), std.hot.box_new_shared<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new()))
+        .Memory(State.object_new(std.hot.box_new_shared<syncbase.core.MemoryObjects>(syncbase.core.MemoryObjects.new()), 0), std.hot.box_new_shared<syncbase.core.MemoryWal>(syncbase.core.MemoryWal.new()))
     }
     let result = try open_core(move schema, stores, named, note)
     let core = match move result {
@@ -262,9 +283,8 @@ priv fn serve_engine(mut e: syncbase.core.SyncbaseEngine, mut caches: syncbase.c
     }
     if op == OP_HELD_SLICES { return slices_out(e.held_slices(mut caches) catch { _ => fail left(note) }) }
     std.mem.swap(mut e.caches, mut caches)
-    let result = try write_engine(mut e, note, op, x, move request)
-    std.mem.swap(mut e.caches, mut caches)
-    match move result { .Ok(a) => a, .Err(f) => fail f }
+    defer std.mem.swap(mut e.caches, mut caches)
+    write_engine(mut e, note, op, x, move request)?
 }
 
 priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x: Given, move request: Request) -> Answer
@@ -465,24 +485,18 @@ priv fn note_partitions(p: u64, seqs: std.BTreeMap<str, u64>) needs { State } {
 /// `get`, straight into `out`, whose status this sets unless it fails. Many a small value is made
 /// where it stays: to move one that was just written makes the processor wait.
 @inline(always)
-fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
+fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost } fails { Failure } {
     let .Claimed(ticket) = std.hot.try_box_ticket<EngineCell>(raw, ENGINE_KEY) else { fail .Panic("an object is not in its place") }
     let (lease, cell) = std.hot.box_open<EngineCell>(move ticket)
+    defer std.hot.box_restore(move lease, move cell)
     // Apps often ask for a row that is not there: say so before a key is made. Text that is not
     // UTF-8 is no key of a row either way, and refused below.
-    if cell.one[0].core.lacks(syncbase.core.KeyRef { model, id }, cell.one[0].caches) && is_text(model) && is_text(id) {
-        std.hot.box_restore(move lease, move cell)
-        return
-    }
+    if cell.one[0].core.lacks(syncbase.core.KeyRef { model, id }, cell.one[0].caches) && is_text(model) && is_text(id) { return }
     let key = syncbase.core.RowKey { model: "", id: "" }
-    let read = try { text_into(mut key.model, model)?; text_into(mut key.id, id)? }
-    if move read is .Err(f) {
-        std.hot.box_restore(move lease, move cell)
-        fail f
-    }
-    let result = try find_row(mut cell.one[0], key, mut out)
-    std.hot.box_restore(move lease, move cell)
-    if move result is .Err(f) { fail f }
+    text_into(mut key.model, model)?
+    text_into(mut key.id, id)?
+    find_row(mut cell.one[0], key, mut out)?
+    cell.one[0].moved += out[3]
 }
 
 priv fn send_row(row: syncbase.core.Packed, mut out: [u64]) needs { C, std.Unsafe } {
@@ -508,7 +522,7 @@ priv fn get_stored(mut e: NativeEngine, key: syncbase.core.RowKey) -> Option<syn
                 try { e.core.get_confirmed(key, mut e.caches) catch { _ => fail left(e.note) } }
             } } }
             let _ = finish_note(e.note)
-            match move result { .Ok(r) => r, .Err(f) => fail f }
+            move result?
         }
     }
 }
@@ -538,7 +552,8 @@ priv fn scan_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.c
 }
 
 priv fn query_failure(schema: syncbase.core.SchemaDescriptor, q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind) -> Failure {
-    .Engine(query_refusal(q, kind, schema) ?? runaway_refusal(q))
+    // A query without a fault was given up at a limit.
+    .Engine(syncbase.wasm_text.query_refusal(q, kind, schema, syncbase.core.QueryLimits {}, .Limit))
 }
 
 priv fn query_engine(e: view syncbase.core.SyncbaseEngine, mut caches: syncbase.core.ReadCaches, note: u64, op: u32, x: Given) -> Answer

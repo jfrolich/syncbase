@@ -67,20 +67,21 @@ priv fn object_text(e: syncbase.core.ObjectError) -> str needs { Js } {
 pub fn sb_call(root: u64, op: u32, id: u32, args: [u8]) -> i32 {
     provide { Js } {
         let r = syncbase.core.Input.new(args)
-        try { call(root, op, id, mut r)? } catch {
-            Refused { text } => { Js.put(2, text); return 0 }
-            syncbase.core.Error.Eof => { Js.put(2, core_text(.Eof)); return 0 }
-            syncbase.core.Error.InvalidTag => { Js.put(2, core_text(.InvalidTag)); return 0 }
-            syncbase.core.Error.Corrupt => { Js.put(2, why(0) ?? why(1) ?? core_text(.Corrupt)); return 0 }
-            syncbase.core.Error.Checksum => { Js.put(2, core_text(.Checksum)); return 0 }
-            syncbase.core.StoreError.Invalid => { Js.put(2, why(1) ?? "corrupt segment: stored files that do not fit together"); return 0 }
-            syncbase.core.StoreError.Transform => { Js.put(2, "block transform failed"); return 0 }
-            syncbase.core.ObjectError.NotFound => { Js.put(2, object_text(.NotFound)); return 0 }
-            syncbase.core.ObjectError.Conflict => { Js.put(2, object_text(.Conflict)); return 0 }
-            syncbase.core.ObjectError.Range => { Js.put(2, object_text(.Range)); return 0 }
-            syncbase.core.ObjectError.Storage => { Js.put(2, object_text(.Storage)); return 0 }
+        let text: str = try { call(root, op, id, mut r)?; return 1 } catch {
+            Refused { text } => text
+            syncbase.core.Error.Eof => core_text(.Eof)
+            syncbase.core.Error.InvalidTag => core_text(.InvalidTag)
+            syncbase.core.Error.Corrupt => why(0) ?? why(1) ?? core_text(.Corrupt)
+            syncbase.core.Error.Checksum => core_text(.Checksum)
+            syncbase.core.StoreError.Invalid => why(1) ?? "corrupt segment: stored files that do not fit together"
+            syncbase.core.StoreError.Transform => "block transform failed"
+            syncbase.core.ObjectError.NotFound => object_text(.NotFound)
+            syncbase.core.ObjectError.Conflict => object_text(.Conflict)
+            syncbase.core.ObjectError.Range => object_text(.Range)
+            syncbase.core.ObjectError.Storage => object_text(.Storage)
         }
-        1
+        Js.put(2, text)
+        0
     }
 }
 
@@ -88,26 +89,15 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
     fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
     if op < 90 { return stateless_op(op, mut r)? }
     if op == 98 { return open_engine(h, mut r)? }
-    let (held, root) = lease(h)
-    if op == 99 {
-        root.engines.drop(id)
-        std.hot.box_restore(move held, move root)
-        return
-    }
-    if op >= 200 && op < 300 {
+    if op == 99 || (op >= 200 && op < 300) {
         // Nothing here calls back into the module, so all of it stays taken.
+        let (held, root) = lease(h)
+        defer std.hot.box_restore(move held, move root)
+        if op == 99 { root.engines.drop(id); return }
         if root.server.is_empty() { root.server.push(Server {}) }
-        server_op(mut root.server[0], op, id, mut r) catch { e => {
-            std.hot.box_restore(move held, move root)
-            fail e
-        } }
-        std.hot.box_restore(move held, move root)
-        return
+        return server_op(mut root.server[0], op, id, mut r)?
     }
-    let taken = try root.engines.take(id)
-    // A command may call other engines while this one works.
-    std.hot.box_restore(move held, move root)
-    let s = match move taken { .Ok(x) => x, .Err(e) => fail e }
+    let s = take_engine(h, id)?
     let store = s.view().store
     if op == 302 {
         let (held, root) = lease(h)
@@ -116,13 +106,15 @@ priv fn call(h: u64, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js }
         provide { JsObjects(store) } { engine_of(s.take()).discard_load() }
         return
     }
-    provide { JsObjects(store), JsCommands, JsClock, NoLog(0), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } {
-        run_engine(h, mut s.slot[0u64], op, mut r) catch { e => {
-            put_engine(h, id, move s)
-            fail e
-        } }
-    }
-    put_engine(h, id, move s)
+    defer put_engine(h, id, move s)
+    provide { JsObjects(store), JsCommands, JsClock, NoLog(0), syncbase.core.BlockHost.None, syncbase.core.CrdtHost.None } { run_engine(h, mut s.slot[0u64], op, mut r)? }
+}
+
+/// Only the engine: a command may call others while this one works.
+priv fn take_engine(h: u64, id: u32) -> Box<Engine> fails { Refused } {
+    let (held, root) = lease(h)
+    defer std.hot.box_restore(move held, move root)
+    root.engines.take(id)?
 }
 
 priv fn run_engine(h: u64, mut s: Engine, op: u32, mut r: syncbase.core.Input)
@@ -143,17 +135,10 @@ priv fn put_engine(h: u64, id: u32, move s: Box<Engine>) {
 
 priv fn shared_schema(h: u64, data: [u8]) -> syncbase.core.SchemaDescriptor fails { Refused } {
     let (held, root) = lease(h)
+    defer std.hot.box_restore(move held, move root)
     // `==` compares slices byte by byte.
-    if root.schema.is_empty() || !std.bytes.eq(root.schema[0].0, data) {
-        let read = try schema_arg(data)
-        match move read {
-            .Ok(x) => { root.schema = [(data.to_vec(), move x)] }
-            .Err(e) => { std.hot.box_restore(move held, move root); fail e }
-        }
-    }
-    let out = root.schema[0].1.clone()
-    std.hot.box_restore(move held, move root)
-    out
+    if root.schema.is_empty() || !std.bytes.eq(root.schema[0].0, data) { root.schema = [(data.to_vec(), schema_arg(data)?)] }
+    root.schema[0].1.clone()
 }
 
 /// Schema JSON and the number of its store, and the manifest to open, if there is one.

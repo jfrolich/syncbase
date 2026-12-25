@@ -104,8 +104,7 @@ priv fn run_command(c: AppCommand, key: syncbase.core.RowKey, current: Option<sy
                 fail refused(key, json_text(why))
             }
             let .Some(ops) = list_of(member(j, "ops")) else { fail refused(key, "handler returned neither ops nor error") }
-            let out: Vec<syncbase.core.MutationOp> = []
-            for x in ops { out.push(engine_op(key, x)?) }
+            let out = [engine_op(key, x)? for x in ops]
             for op in out {
                 if op.action is .Command(inner, _) { fail .Engine("validation error: command '$name' returned nested command '$inner'") }
             }

@@ -1,125 +1,6 @@
-/// Why the core refuses a query or a write, in the words of Rust's core. The core tells only
-/// that it did, so these repeat its checks, in its order.
+/// Why the core refuses a write, in the words of Rust's core. The core tells only that it did, so
+/// these repeat its checks, in its order. `syncbase.wasm_text` does the same for queries.
 namespace syncbase.ffi
-
-priv fn invalid_query(why: str) -> Option<str> { .Some("invalid query: $why") }
-priv fn over_limit(why: str) -> Option<str> { .Some("query limit exceeded: $why") }
-
-/// The first refusal of `items`.
-priv fn first<T>(items: [T], check: |T| -> Option<str>) -> Option<str> {
-    for x in items { if check(x) is .Some(why) { return .Some(why) } }
-    .None
-}
-
-/// Why `q`, run as `kind`, is refused.
-fn query_refusal(q: syncbase.core.QuerySpec, kind: syncbase.core.QueryKind, schema: syncbase.core.SchemaDescriptor) -> Option<str> {
-    let most = syncbase.core.QueryLimits {}
-    if q.distinct_by is .Some(f) {
-        if f.is_empty() || f == "_score" || q.aggregate.is_some() { return invalid_query("distinctBy requires a field and cannot be combined with aggregation") }
-    }
-    if q.model.is_empty() { return invalid_query("model name must not be empty") }
-    if q.filter is .Some(f) {
-        let clauses: u64 = 0
-        if filter_refusal(f, 0, mut clauses) is .Some(why) { return .Some(why) }
-    }
-    let sorts = q.sort.len() + 1
-    if sorts > most.max_sort_fields { return over_limit("sort fields ($sorts including implicit _id) exceed max_sort_fields (${most.max_sort_fields})") }
-    if q.limit is .Some(n) && (n == 0 || n > most.max_limit) { return over_limit("limit ($n) must be between 1 and ${most.max_limit}") }
-    if q.aggregate is .Some(a) {
-        if !q.sort.is_empty() || q.after.is_some() { return invalid_query("aggregate queries use aggregate.orderBy, not top-level sort or after") }
-        if aggregate_refusal(a) is .Some(why) { return .Some(why) }
-    }
-    let .Some(model) = schema.get_model(q.model) else { return .Some("unknown model: ${q.model}") }
-    if kind == .Query && q.aggregate.is_some() { return invalid_query("use execute_aggregate for queries with an aggregate specification") }
-    if kind == .Aggregate && q.aggregate.is_none() { return invalid_query("aggregate specification is required") }
-    if kind == .Query && q.after is .Some(c) {
-        if c.model != q.model || c.binding_hash != syncbase.core.query_binding_hash(q) { return invalid_query("query cursor does not match query model/filter/sort binding") }
-    }
-    if q.distinct_by is .Some(f) && f != "_id" {
-        if !model.fields.any({ x => x.name == f && x.field_type != .Crdt }) { return invalid_query("invalid distinctBy field: $f") }
-    }
-    .None
-}
-
-/// Why a query that is sound was given up.
-fn runaway_refusal(q: syncbase.core.QuerySpec) -> str {
-    if q.distinct_by.is_some() { return "query limit exceeded: distinctBy exceeds max_distinct_groups" }
-    let most = syncbase.core.QueryLimits {}
-    "query limit exceeded: aggregate group count exceeds max_aggregate_groups (${most.max_aggregate_groups})"
-}
-
-priv fn name_refusal(name: str) -> Option<str> {
-    if !name.is_empty() && !name.contains("\x00") { return .None }
-    let shown = ""
-    syncbase.core.push_debug(mut shown, name)
-    invalid_query("invalid field name: $shown")
-}
-
-priv fn number_refusal(v: syncbase.core.Value) -> Option<str> {
-    if v is .F64(x) { if !x.is_finite() { return invalid_query("query numeric value must be finite") } }
-    .None
-}
-
-priv fn filter_refusal(f: syncbase.core.FilterExpr, depth: u64, mut clauses: u64) -> Option<str> {
-    let most = syncbase.core.QueryLimits {}
-    if depth > most.max_depth { return over_limit("query filter nesting depth exceeds max_depth (${most.max_depth})") }
-    clauses += 1
-    if clauses > most.max_clauses { return over_limit("query filter clause count exceeds max_clauses (${most.max_clauses})") }
-    match f {
-        .All => .None
-        .Eq { field, value } | .Ne { field, value } => if name_refusal(field) is .Some(why) { .Some(why) } else { number_refusal(value) }
-        .In { field, values } | .NotIn { field, values } => {
-            if name_refusal(field) is .Some(why) { return .Some(why) }
-            if values.len() > most.max_membership_values { return over_limit("membership filter has ${values.len()} values, exceeding max_membership_values (${most.max_membership_values})") }
-            first(values.view_of(), { v => number_refusal(v) })
-        }
-        .Range { field, gt, gte, lt, lte } => {
-            if name_refusal(field) is .Some(why) { return .Some(why) }
-            if gt.is_some() && gte.is_some() { return invalid_query("range filter cannot specify both gt and gte") }
-            if lt.is_some() && lte.is_some() { return invalid_query("range filter cannot specify both lt and lte") }
-            if gt.is_none() && gte.is_none() && lt.is_none() && lte.is_none() { return invalid_query("range filter must specify at least one bound") }
-            first([gt.clone(), gte.clone(), lt.clone(), lte.clone()][..], { bound =>
-                let .Some(v) = bound else { return .None }
-                if v is .Null { return invalid_query("range filter bound cannot be null") }
-                number_refusal(v)
-            })
-        }
-        .Exists { field } => name_refusal(field)
-        .Prefix { field, .. } => name_refusal(field)
-        .Text { field, .. } => if field is .Some(name) { name_refusal(name) } else { .None }
-        .And { clauses: list } | .Or { clauses: list } => {
-            for c in list { if filter_refusal(c, depth + 1, mut clauses) is .Some(why) { return .Some(why) } }
-            .None
-        }
-        .Not { clause } => filter_refusal(clause, depth + 1, mut clauses)
-    }
-}
-
-priv fn aggregate_refusal(a: syncbase.core.AggregateSpec) -> Option<str> {
-    let most = syncbase.core.QueryLimits {}
-    if a.groups.len() > most.max_aggregate_keys { return over_limit("aggregate has ${a.groups.len()} group keys, exceeding max_aggregate_keys (${most.max_aggregate_keys})") }
-    if a.measures.is_empty() { return invalid_query("aggregate must have at least one measure") }
-    if a.measures.len() > most.max_aggregate_measures { return over_limit("aggregate has ${a.measures.len()} measures, exceeding max_aggregate_measures (${most.max_aggregate_measures})") }
-    for g in a.groups {
-        if name_refusal(g.name) is .Some(why) { return .Some(why) }
-        if name_refusal(g.field) is .Some(why) { return .Some(why) }
-    }
-    for m in a.measures {
-        if name_refusal(m.name) is .Some(why) { return .Some(why) }
-        if m.kind != .CountAll {
-            let .Some(f) = m.field else { return invalid_query("measure '${m.name}' requires a field") }
-            if name_refusal(f) is .Some(why) { return .Some(why) }
-        }
-        if m.elements && m.kind != .Count && m.kind != .Sum && m.kind != .Avg { return invalid_query("measure '${m.name}': elements/unnest is only valid for count, sum, and avg") }
-    }
-    if a.having is .Some(f) {
-        let clauses: u64 = 0
-        if filter_refusal(f, 0, mut clauses) is .Some(why) { return .Some(why) }
-    }
-    if a.order_by.len() > most.max_sort_fields { return over_limit("aggregate orderBy has ${a.order_by.len()} entries, exceeding max_sort_fields (${most.max_sort_fields})") }
-    if a.limit is .Some(n) && (n == 0 || n > most.max_aggregate_groups) { return over_limit("aggregate limit ($n) must be between 1 and ${most.max_aggregate_groups}") }
-    .None
-}
 
 /// Why the local write `w` is refused, if its commands all went well and `note` has their answers.
 fn local_refusal(w: syncbase.core.LocalWrite, which: syncbase.core.LiveView, mut e: syncbase.core.SyncbaseEngine, note: u64) -> Option<Failure>
@@ -199,7 +80,6 @@ priv fn expansion_refusal(op: syncbase.core.MutationOp, e: syncbase.core.Syncbas
     if depth > 32 { return .Some("validation error: mutation nesting too deep") }
     match op.action {
         .Command(name, _) => if e.commands.handlers.contains(name) { .None } else { .Some("unknown command: $name") }
-        // Not by `first`: Blood 0.0.19 does not link a closure that calls the function it is in.
         .Batch(ops) => {
             for x in ops { if expansion_refusal(x, e, depth + 1) is .Some(why) { return .Some(why) } }
             .None

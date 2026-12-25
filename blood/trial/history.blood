@@ -5,9 +5,7 @@ namespace syncbase.trial
 
 priv fn read_texts(mut r: syncbase.core.Input) -> Vec<str> fails { syncbase.core.Error } {
     let n = r.count(4)?
-    let out: Vec<str> = []
-    for _ in 0..n { out.push(r.text()?) }
-    out
+    [r.text()? for _ in 0..n]
 }
 
 // A field with a codec is a CRDT field. The model `p` is loaded in parts.
@@ -231,8 +229,7 @@ priv fn run_index_merge(move spec: syncbase.core.IndexMergeSpec, interrupt: bool
         let steps: u64 = 0
         while steps < limit {
             steps += 1
-            let supplied: Vec<[u8]> = []
-            for b in read { supplied.push(b.view_of()) }
+            let supplied: Vec<[u8]> = [b.view_of() for b in read]
             let step = job.step(supplied)?
             read.clear()
             match move step {

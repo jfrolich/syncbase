@@ -20,9 +20,8 @@ priv fn add_chunk(mut d: Doc, prev: u32, first: u32) -> u32 {
     let made = Chunk { first, prev, next }
     if d.chunks.len() == 0 { d.chunks.push(Chunk {}) }
     let c = d.chunks.len().to_u32()
-    if d.unused_chunks.len() != 0 {
-        c = d.unused_chunks[d.unused_chunks.len() - 1]
-        d.unused_chunks.truncate(d.unused_chunks.len() - 1)
+    if d.unused_chunks.try_pop() is .Some(free) {
+        c = free
         d.chunks[c.to_u64()] = made
     } else { d.chunks.push(made) }
     if prev != 0 { d.chunks[prev.to_u64()].next = c }

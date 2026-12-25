@@ -408,9 +408,7 @@ priv fn index_queries(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs 
 
 priv fn read_ranges(mut r: syncbase.core.Input) -> Vec<syncbase.core.DocRange> fails { syncbase.core.Error } {
     let n = r.word()?
-    let out: Vec<syncbase.core.DocRange> = []
-    for _ in 0..n { out.push(syncbase.core.DocRange { model: r.text()?, first: r.long()?, last: r.long()? }) }
-    out
+    [syncbase.core.DocRange { model: r.text()?, first: r.long()?, last: r.long()? } for _ in 0..n]
 }
 
 /// Ascending by model, as Rust's map holds them.
@@ -601,8 +599,7 @@ priv fn merge_in_steps(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs
         let ranges: Vec<(u64, u64, u64)> = []
         let (done, outputs) = (false, 0u32)
         while !done && (i == stops || outputs < stop_every) {
-            let supplied: Vec<[u8]> = []
-            for g in ranges { supplied.push(stored[g.0].bytes.view_range(g.1, g.1 + g.2)) }
+            let supplied: Vec<[u8]> = [stored[g.0].bytes.view_range(g.1, g.1 + g.2) for g in ranges]
             let step = job.step(supplied)?
             ranges.clear()
             match move step {
@@ -636,9 +633,7 @@ priv fn merge_in_steps(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs
 /// Files by number.
 priv fn pick_files(mut r: syncbase.core.Input, files: Vec<syncbase.core.MergeFile>) -> Vec<syncbase.core.MergeFile> fails { syncbase.core.Error } {
     let n = r.word()?
-    let out: Vec<syncbase.core.MergeFile> = []
-    for _ in 0..n { out.push(files[r.word()?.to_u64()].clone()) }
-    out
+    [files[r.word()?.to_u64()].clone() for _ in 0..n]
 }
 
 priv fn put_role(mut w: std.bytes.Bytes, s: syncbase.core.CacheRoleStats) { for n in [s.hits, s.misses, s.inserts] { w.push_u64_le(n) } }

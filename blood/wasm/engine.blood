@@ -231,7 +231,7 @@ priv fn apply_page(mut s: Engine, batch: syncbase.core.ServerBatch, completions:
 /// Apply a local write (109), or one to an overlay (140), and say why it is refused.
 priv fn apply_write(mut s: Engine, id: str, data: [u8], overlay: Option<str>)
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.WalStore, syncbase.core.CrdtHost }
-    fails { Refused, syncbase.core.Error, syncbase.core.StoreError, syncbase.core.ObjectError } {
+    fails { Refused, syncbase.core.Error, syncbase.core.ObjectError } {
     let (pending, rows) = s.live.apply_local(mut s.e, id.clone(), write_arg(data)?, mut s.caches, overlay) catch {
         syncbase.core.Error.Corrupt => {
             let last = why(0)
@@ -482,8 +482,7 @@ priv fn rare_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
         }
         135 => put_text(pending_list(s.e.overlay.pending))
         136 => {
-            let ids: Vec<str> = []
-            for p in s.e.overlay.pending { ids.push(p.client_event_id.clone()) }
+            let ids: Vec<str> = [p.client_event_id.clone() for p in s.e.overlay.pending]
             put_json(ids)
         }
         137 => {

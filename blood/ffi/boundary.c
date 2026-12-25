@@ -20,9 +20,15 @@ struct object {
     uint32_t client;      // the client id of such a document
     int poisoned;         // guarded by `lock`
     struct object *below; // the same
-    // The engine's, as the last call left them: 0 and 1 once it is poisoned.
+    int is_engine;
+};
+
+// An app can have thousands of documents, which need none of this.
+struct engine {
+    struct object object;
+    // As the last call left them: 0 and 1 once it is poisoned.
     _Atomic uint64_t head_seq, schema_version;
-    // The engine's too, guarded by `lock`: how many local writes it has, the number of the last one, and
+    // Guarded by `lock`: how many local writes it has, the number of the last one, and
     // the `MARK_` bits of what else there is to tell.
     uint64_t pending, last_write;
     int marks;
@@ -102,22 +108,18 @@ uint32_t sbffi_random(void) {
 
 void sbffi_copy_out(uint8_t *to, uint64_t n, const uint8_t *from) { memcpy(to, from, n); }
 
-static struct object *object_new(uint64_t value, uint32_t client) {
-    struct object *o = malloc(sizeof *o);
+static struct object *object_new(uint64_t value, uint32_t client, int is_engine) {
+    struct object *o = calloc(1, is_engine ? sizeof(struct engine) : sizeof *o);
     if (!o) return NULL;
     atomic_init(&o->refs, 1);
     pthread_mutex_init(&o->lock, NULL);
     o->value = value;
     o->client = client;
-    o->poisoned = 0;
-    atomic_init(&o->head_seq, 0);
-    atomic_init(&o->schema_version, 1);
-    o->pending = o->last_write = 0;
-    o->marks = 0;
-    o->partitions_len = 0;
+    o->is_engine = is_engine;
+    if (is_engine) atomic_init(&((struct engine *)o)->schema_version, 1);
     return o;
 }
-uint64_t sbffi_object_new(uint64_t value) { return (uint64_t)(uintptr_t)object_new(value, 0); }
+uint64_t sbffi_object_new(uint64_t value, int32_t is_engine) { return (uint64_t)(uintptr_t)object_new(value, 0, is_engine); }
 uint64_t sbffi_object_keep(uint64_t p) { return (uint64_t)(uintptr_t)sbffi_clone((void *)(uintptr_t)p); }
 void sbffi_engine_free(uint64_t p) { sbffi_free((void *)(uintptr_t)p, OP_DROP_ENGINE); }
 void sbffi_object_end(uint64_t p) {
@@ -148,7 +150,7 @@ void sbffi_object_made(uint64_t p, uint64_t value) { ((struct object *)(uintptr_
 
 // What an engine's calls tell of it, for `sbffi_number` and `sbffi_call_short`. The object is locked, or new.
 void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version, uint64_t pending, uint64_t last_write, int32_t marks) {
-    struct object *o = (struct object *)(uintptr_t)p;
+    struct engine *o = (struct engine *)(uintptr_t)p;
     atomic_store_explicit(&o->head_seq, head_seq, memory_order_release);
     atomic_store_explicit(&o->schema_version, schema_version, memory_order_release);
     o->pending = pending;
@@ -157,7 +159,7 @@ void sbffi_object_note(uint64_t p, uint64_t head_seq, uint64_t schema_version, u
 }
 
 void sbffi_object_partitions(uint64_t p, const uint8_t *json, size_t n) {
-    struct object *o = (struct object *)(uintptr_t)p;
+    struct engine *o = (struct engine *)(uintptr_t)p;
     o->partitions_len = n <= sizeof o->partitions ? (uint32_t)n : 0;
     if (o->partitions_len) memcpy(o->partitions, json, n);
 }
@@ -165,7 +167,7 @@ void sbffi_object_partitions(uint64_t p, const uint8_t *json, size_t n) {
 // A call broke off while it had the lock.
 static void poison(struct object *o) {
     o->poisoned = 1;
-    sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1, 0, 0, 0);
+    if (o->is_engine) sbffi_object_note((uint64_t)(uintptr_t)o, 0, 1, 0, 0, 0);
 }
 
 void sbffi_object_unlock(uint64_t p, int32_t broken) {
@@ -224,7 +226,7 @@ void sbffi_free(void *object, uint32_t drop_op) {
 // The engine's head sequence, or else its schema version, as the last call that ended left it.
 // Where the engine cannot be locked these are 0 and 1, so also for a command handler of this thread.
 uint64_t sbffi_number(void *object, int head) {
-    struct object *o = object;
+    struct engine *o = object;
     if (in_handler()) return head ? 0 : 1;
     return atomic_load_explicit(head ? &o->head_seq : &o->schema_version, memory_order_acquire);
 }
@@ -296,20 +298,21 @@ RustBuffer sbffi_call_get(void *object, RustBuffer model, RustBuffer id, RustCal
 // The calls that clients make after each page, which mostly have nothing to tell: answered from what
 // the last call left, or by a short export. Whatever takes more goes the usual way.
 struct reply sbffi_call_short(uint32_t op, void *object, const struct args *x, RustCallStatus *status) {
+    struct engine *e = object;
     struct object *o = object;
     struct reply r = {0, NONE};
     if (in_handler()) return sbffi_call(op, object, x, status);
     pthread_mutex_lock(&o->lock);
     int done = !o->poisoned;
     if (done) switch (op) {
-        case OP_PENDING_COUNT: r.n = o->pending; break;
-        case OP_IS_COMPLETE: r.n = (o->marks & MARK_COMPLETE) != 0; break;
-        case OP_TAKE_ID_CLASHES: done = !(o->marks & MARK_CLASHES); break;
-        case OP_TAKE_DROPPED_WRITES: done = !(o->marks & MARK_DROPPED); break;
-        case OP_NEXT_WRITES: done = o->last_write <= x->n[0]; break;
+        case OP_PENDING_COUNT: r.n = e->pending; break;
+        case OP_IS_COMPLETE: r.n = (e->marks & MARK_COMPLETE) != 0; break;
+        case OP_TAKE_ID_CLASHES: done = !(e->marks & MARK_CLASHES); break;
+        case OP_TAKE_DROPPED_WRITES: done = !(e->marks & MARK_DROPPED); break;
+        case OP_NEXT_WRITES: done = e->last_write <= x->n[0]; break;
         case OP_PARTITION_SEQS:
-            done = o->partitions_len != 0;
-            if (done) r.buffer = copied(o->partitions, o->partitions_len);
+            done = e->partitions_len != 0;
+            if (done) r.buffer = copied(e->partitions, e->partitions_len);
             break;
     }
     pthread_mutex_unlock(&o->lock);
@@ -334,7 +337,7 @@ struct reply sbffi_call_short(uint32_t op, void *object, const struct args *x, R
 // A new document. Its first call makes the Blood value, so that both enter Blood once.
 void *sbffi_new_document(RustCallStatus *status) {
     uint32_t client = sbffi_random();
-    void *o = client ? object_new(0, client) : NULL;
+    void *o = client ? object_new(0, client, 0) : NULL;
     if (!o) {
         const char *why = client ? "no memory for another object" : "the system has no random numbers";
         *status = (RustCallStatus){2, copied(why, strlen(why))};

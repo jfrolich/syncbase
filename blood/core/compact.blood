@@ -56,7 +56,8 @@ pub layer CrdtHost.Yjs: CrdtHost {
     fn reads(update: [u8]) -> bool { (try syncbase.yjs.validate_yrs_v1_update(update)).is_ok() }
     fn merge(id: u32, inputs: [Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
         if id != 1 { return .Err(.Corrupt) }
-        let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(inputs) else { return .Ok(.None) }
+        let updates: Vec<[u8]> = [x.view_of() for x in inputs]
+        let .Ok(checkpoint) = try syncbase.yjs.merge_updates_v1(updates) else { return .Ok(.None) }
         .Ok(.Some(move checkpoint))
     }
 }
