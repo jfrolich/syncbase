@@ -1418,7 +1418,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 self.seal_compact_output(j, last)?;
             }
             j.segment = j.outputs.last().cloned();
-            if !budget.check() {
+            if !budget.alone() {
                 return Ok(None);
             }
         }
@@ -1521,7 +1521,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 models.iter().cloned(),
                 self.block_transformer(),
             )?);
-            if !budget.check() {
+            if !budget.alone() {
                 return Ok(None);
             }
         }

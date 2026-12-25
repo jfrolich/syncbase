@@ -32,10 +32,14 @@ fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -
 
 /// One workspace, shared by every thread. Each part has a lock of its own. Who needs several
 /// takes them in the order of the fields, and nobody waits for the network or a sync of the log
-/// under any of them.
+/// under any of them, or for a sync of a job under any but the first.
 struct Space {
     id: str
+    path: str
     objects: str
+    /// Held for a slice of a job and what it leaves to do on the disk.
+    stepping: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    later: std.sync.Mutex<Later> = std.sync.Mutex.new(Later {})
     /// Decoded blocks of rows, for the writer, the jobs and all readers. Their locks are held for a
     /// moment, under any of the others.
     blocks: Blocks
@@ -89,14 +93,16 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     let old = log.with { mut w => std.mem.replace(mut w.old_ids,OldIds {}) }
     known.reserve(old.count)
     old.each(head) { id => known.add_id(id) }
-    log.with { mut w => for h in events { w.ids.keep(h.event) } }
+    log.with { mut w => for h in events { w.keep_id(h.event) } }
     for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
-    Space { id: id.clone(), objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
+    Space { id: id.clone(), path, objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
         known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
         engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
 }
 fn Space.close(move s: Space) needs { std.sys.Fs } {
-    match s { Space { blocks, caches, known, warm, engine, log, syncer, recent, .. } => {
+    match s { Space { stepping, later, blocks, caches, known, warm, engine, log, syncer, recent, .. } => {
+        let _ = stepping.into_inner()
+        let _ = later.into_inner()
         blocks.close()
         caches.close()
         let _ = known.into_inner()

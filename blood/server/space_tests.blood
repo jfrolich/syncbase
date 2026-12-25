@@ -330,6 +330,17 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
             if more.is_none() { failed += 1 }
             if s.log.with({ mut w => w.files_after(0).is_empty() }) { emptied += 1 }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if more.is_none() {
+                // Its objects may not be on the disk: no later slice may publish it.
+                assert s.engine.read({ e => e.job_kind().is_none() })
+                // The next flush takes what this one left, or the next process does.
+                if at % 2 == 0 {
+                    assert repeat(s,"more",opts).is_empty()
+                    force = true
+                    while s.step(opts,mut force) ?? false {}
+                    assert s.log.with({ mut w => w.files_after(0).is_empty() })
+                }
+            }
         }
         // What the log had when it was opened goes the same way.
         for last in [false,true] {
@@ -343,4 +354,38 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
         }
     } } }
     assert failed > 5 && emptied > 40
+}
+
+test "a power loss between a slice of a job and its syncs, or amid them, loses no commit" {
+    let opts = Options { auth: .Dev, wal_fsync: true }
+    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
+    let (flushed,waited): (u64,u64) = (0,0)
+    for cut in 0..14u64 { for seed in 1..5u64 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
+        {
+            let s = Space.open("/d","w",opts)?
+            defer s.close()
+            for id in ["a","b","c"] {
+                assert repeat(s,id,opts).is_empty()
+                assert s.log.with({ mut w => (try w.sync()).is_ok() })
+                let force = true
+                if id == "b" { while s.step(opts,mut force) ?? false {} }
+            }
+            // Every other time the slices are all there is: none of what they leave is done.
+            let force = true
+            for _ in 0..cut-cut%2 { let _ = s.step(opts,mut force) }
+            if cut % 2 == 1 {
+                provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { let _ = s.slice_when_free(opts,mut force) }
+                if s.later.with({ mut l => l.manifest.is_some() }) { waited += 1 }
+            }
+        }
+        std.sim.Disk.crash(seed)
+        let s = Space.open("/d","w",opts)?
+        defer s.close()
+        for id in ["a","b","c"] { assert repeat(s,id,opts)[0] == id }
+        assert s.head() == 3
+        if s.engine.read({ e => e.manifest.flushed_seq }) == 3 { flushed += 1 }
+        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
+        assert std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body).contains(rid(1))
+    } } } }
+    assert flushed > 0 && flushed < 56 && waited > 0
 }
