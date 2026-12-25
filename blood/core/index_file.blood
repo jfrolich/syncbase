@@ -106,9 +106,8 @@ pub fn IndexFooter.read_block(f: IndexFooter, i: u64, stored: [u8], object: str,
     let data = open_block(stored, e.crc, t, .IndexData, object, e.offset, mut space)?
     let raw = if e.compressed { unpack(data)? } else { std.bytes.Bytes.from_vec(copy_bytes(data)) }
     let b = IndexBlock.parse(raw)?
-    let end = b.lists[b.lists.len() - 1]
-    if PosRef.of(b.lists[0].key, b.frames[0].header.first_doc).compare(e.first) != .Equal
-        || PosRef.of(end.key, b.frames[end.end - 1].header.last_doc).compare(e.last) != .Equal || b.posting_count() != e.postings.to_u64() || b.bound() != e.bound { fail .Corrupt }
+    let (first, last) = (PosRef { doc: b.frames[0].header.first_doc, ..b.key(0) }, PosRef { doc: b.frames[b.frames.len() - 1].header.last_doc, ..b.key(b.len() - 1) })
+    if first.compare(e.first) != .Equal || last.compare(e.last) != .Equal || b.posting_count() != e.postings.to_u64() || b.bound() != e.bound { fail .Corrupt }
     b.stored = stored.len()
     b
 }
@@ -135,8 +134,7 @@ pub fn IndexFile.load(f: IndexFile, i: u64) -> IndexBlock needs { BlockHost } fa
 /// The postings of `key` for documents in `lo..=hi`. Reads only blocks and frames that may hold them.
 pub fn IndexFile.read_list(f: IndexFile, key: PostingKey, lo: u64 = 0, hi: u64 = std.u64.MAX) -> Frame needs { BlockHost } fails { Error, StoreError } {
     let (first, end) = f.footer.blocks_for(key, lo, hi)
-    let blocks: Vec<IndexBlock> = []
-    for i in first..end { blocks.push(f.load(i)?) }
+    let blocks: Vec<IndexBlock> = [f.load(i)? for i in first..end]
     let c = ListCursor.new(key, blocks)
     let out = Frame {}
     let next = c.seek(lo, blocks)?
@@ -152,7 +150,7 @@ pub fn IndexFile.list_count(f: IndexFile, key: PostingKey) -> Option<u64> needs 
     let (first, end) = f.footer.blocks_for(key)
     if first == end { return .None }
     let b = f.load(first)?
-    if b.find(key) is .Some(i) { b.lists[i].list_count } else { .None }
+    if b.find(key) is .Some(i) { b.list(i).list_count } else { .None }
 }
 
 /// Every list, in key order. Decodes every block and frame, so any damage is reported.
@@ -162,21 +160,22 @@ pub fn IndexFile.read_all(f: IndexFile) -> Vec<IndexList> needs { BlockHost } fa
     let frame = Frame {}
     for i in 0..f.footer.blocks.len() {
         let b = f.load(i)?
-        for l in b.lists {
+        for k in 0..b.len() {
+            let l = b.list(k)
             let n = out.len()
-            let continues = n > 0 && out[n - 1].key == l.key
+            let continues = n > 0 && b.is_at(k, out[n - 1].key)
             if continues == l.list_count.is_some() { fail .Corrupt }
             if !continues {
                 if n > 0 && count != .Some(out[n - 1].postings.docs.len()) { fail .Corrupt }
                 count = l.list_count
-                out.push(IndexList { key: l.key.clone(), postings: Frame {} })
+                out.push(IndexList { key: b.key(k).key()?, postings: Frame {} })
             }
             let at = out.len() - 1
             for j in l.first..l.end {
                 frame.decode(l.kind, b.frames[j].header, b.body(j))?
                 let have = out[at].postings.docs.len()
                 if have > 0 && out[at].postings.docs[have - 1] >= frame.docs[0] { fail .Corrupt }
-                for k in 0..frame.docs.len() { out[at].postings.push_from(frame, k) }
+                for p in 0..frame.docs.len() { out[at].postings.push_from(frame, p) }
             }
         }
     }

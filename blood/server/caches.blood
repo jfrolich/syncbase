@@ -1,40 +1,76 @@
 namespace syncbase.server
 
-/// The caches of one reader, and the segments they may hold blocks of. Half may go to index blocks and
-/// half to lists, since the blocks of rows are in `Blocks` but for those of scans.
+/// The caches of one reader, and the files that they may hold parts of. Most blocks of rows are in
+/// `Blocks`, and the rest moves to what the readers share, so these are full only for a while.
 struct Cached {
     reads: syncbase.core.ReadCaches
     bytes: u64
     generation: u64 = 0
     segments: Vec<str> = []
+    index_files: Vec<str> = []
     /// The thread it is for, and how many uses in a row were not that thread's.
     home: u64 = 0
     strangers: u64 = 0
 }
-fn Cached.new(bytes: u64) -> Cached { Cached { reads: syncbase.core.ReadCaches.pooled(bytes,2), bytes } }
+fn Cached.new(bytes: u64) -> Cached { Cached { reads: syncbase.core.ReadCaches.pooled(bytes), bytes } }
 
 /// Forget the segments that left the store since these caches were last used.
 fn Cached.settle(mut c: Cached, m: syncbase.core.Manifest) {
     if m.generation == c.generation { return }
     // A read that failed may have left entries pinned.
-    if c.reads.pinned() > 0 { c.reads = syncbase.core.ReadCaches.pooled(c.bytes,2) }
+    if c.reads.pinned() > 0 { c.reads = syncbase.core.ReadCaches.pooled(c.bytes) }
     let live: Vec<str> = [s.id.clone() for s in m.segments]
     for id in c.segments { if !live.contains(id) { let _ = c.reads.forget_segment(id) } }
     c.reads.footers.prune(m)
     c.segments = live
+    c.index_files.clear()
+    for r in m.index.runs { for f in r.files { c.index_files.push(syncbase.core.index_object_key(f.id)) } }
     c.generation = m.generation
 }
 
-/// A set of caches for each of a few readers. More readers than there are sets wait for one.
-struct Caches { free: std.sync.Mutex<Vec<Cached>>, seats: std.sync.Semaphore }
+/// What is not in use: sets of caches for a few readers, and what all of them share.
+priv linear struct Unused {
+    sets: Vec<Cached>
+    lent: std.sync.Shared<syncbase.core.ReadCaches>
+    /// The state of the store whose files these are of.
+    generation: u64 = 0
+}
+/// Move what the readers had to read into the shared caches, if nobody has those. Under load that is
+/// not after every read, but often enough: until then a set keeps what it read.
+priv fn Unused.gather(move u: Unused) -> Unused {
+    let Unused { sets, lent, generation } = move u
+    match lent.try_unwrap() {
+        .Err(again) => Unused { sets, lent: move again, generation }
+        .Ok(all) => {
+            // Since all sets are here, one of them saw the newest state of the store.
+            let last: u64 = 0
+            for i in 1..sets.len() { if sets[i].generation > sets[last].generation { last = i } }
+            let newest = sets[last].generation
+            let stale = newest != generation
+            for c in mut sets {
+                if c.reads.news() == 0 || c.reads.pinned() > 0 { continue }
+                stale = stale || c.generation != newest
+                all.absorb(mut c.reads)
+            }
+            if stale { all.retain_files(sets[last].segments,sets[last].index_files) }
+            Unused { sets, lent: std.sync.Shared.new(move all), generation: newest }
+        }
+    }
+}
+/// A set of caches for each of a few readers, beside those that all share. More readers than there
+/// are sets wait for one.
+struct Caches { idle: std.sync.Mutex<Vec<Unused>>, seats: std.sync.Semaphore }
 /// Others borrow a set this often in a row before it is theirs.
 priv const MOVE_AFTER: u64 = 16
+/// Two thirds of the bytes are shared.
 fn Caches.new(readers: u64, bytes: u64) -> Caches {
-    let free: Vec<Cached> = []
-    for _ in 0..readers { free.push(Cached.new(bytes/readers)) }
-    Caches { free: std.sync.Mutex.new(move free), seats: std.sync.Semaphore.new(readers) }
+    let sets: Vec<Cached> = []
+    for _ in 0..readers { sets.push(Cached.new(bytes/3/readers)) }
+    let one = Vec.new_linear<Unused>()
+    one.push(Unused { sets, lent: std.sync.Shared.new(syncbase.core.ReadCaches.to_lend(bytes/3*2)) })
+    Caches { idle: std.sync.Mutex.new(move one), seats: std.sync.Semaphore.new(readers) }
 }
-fn Caches.close(move c: Caches) { match c { Caches { free, .. } => { let _ = free.into_inner() } } }
+fn Caches.close(move c: Caches) { match c { Caches { idle, .. } => for i in move idle.into_inner() { let Unused { lent, .. } = move i; lent.release() } } }
 /// A thread gets the set it used before, whose blocks its processor may still hold. If it has none,
 /// or another thread borrowed it, the one used last: a lone client then finds its blocks again.
 fn pick(mut free: Vec<Cached>, me: u64) -> Cached {
@@ -46,20 +82,24 @@ fn pick(mut free: Vec<Cached>, me: u64) -> Cached {
     if mine.home == 0 || mine.strangers >= MOVE_AFTER { mine.home = me; mine.strangers = 0 }
     mine
 }
-priv fn Caches.seated<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> R {
+priv fn Caches.seated<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> R {
     let me = std.perf.thread_id()
-    let mine = c.free.with { mut v => pick(mut v,me) }
-    let r = f(mut mine)
+    let (mine,lent) = c.idle.with { mut i => (pick(mut i[0].sets,me),i[0].lent.share()) }
+    let r = lent.with { all => f(mut mine,all) }
     let one: Vec<Cached> = [move mine]
-    c.free.with { mut v => v.append_move(move one) }
+    c.idle.with { mut i =>
+        lent.release()
+        i[0].sets.append_move(move one)
+        if i[0].sets.any({ s => s.reads.news() > 0 }) && i.try_pop() is .Some(all) { i.push(all.gather()) }
+    }
     c.seats.release(1)
     r
 }
 /// The same as `lend` if a set is free.
-fn Caches.try_lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> Option<R> {
+fn Caches.try_lend<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> Option<R> {
     if c.seats.try_acquire(1) { .Some(c.seated(f)) } else { .None }
 }
-fn Caches.lend<R: ?Discard>(c: Caches, f: |mut Cached| -> R from { f }) -> R {
+fn Caches.lend<R: ?Discard>(c: Caches, f: |mut Cached, syncbase.core.ReadCaches| -> R from { f }) -> R {
     c.seats.acquire(1)
     c.seated(f)
 }

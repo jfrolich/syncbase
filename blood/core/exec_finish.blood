@@ -5,102 +5,183 @@ namespace syncbase.core
 /// Find the row ids of `need_ids`: in the tables of ids found before, else in the document
 /// lists of the files that hold them. False after asking for blocks.
 ///
-/// With shared caches every id of a frame that is read is kept, else only those needed.
-fn IndexExecution.resolve_ids(mut e: IndexExecution, s: Supply, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
+/// With shared caches every id of a block that is read is kept, else only those needed.
+fn IndexExecution.resolve_ids(mut e: IndexExecution, s: Supply, t: TailRows, mut c: ReadCaches) -> bool needs { BlockHost } fails { Error, StoreError } {
     let key = PostingKey { model: e.spec.model.clone(), index: DOC_INDEX, key: "" }
     if !e.tables_begun {
         e.tables_begun = true
-        for f in 0..e.io.files.len() {
-            if key < e.io.files[f].min_key || key > e.io.files[f].max_key { continue }
-            let .Some(r) = e.io.files[f].docs else { continue }
-            let slot = if e.io.cache.blocks { c.tables.take_pin(e.table_name(f)) ?? NO_PIN } else { NO_PIN }
-            e.tables.push(IdTable { file: f, lo: r.first, hi: r.last, slot })
-        }
-        e.missing_ids = e.unknown_ids(c)
+        e.find_groups(key, s, mut c)?
+    } else if e.io.cache.blocks {
+        // Another execution may have made one since the last step.
+        for i in 0..e.groups.len() { if e.groups[i].own == NO_PIN { e.groups[i].own = c.tables.take_pin(e.group_name(e.groups[i])) ?? NO_PIN } }
     }
-    if e.missing_ids.is_empty() {
-        e.counts.docs_resolved = e.need_ids.len()
-        return true
+    e.list_tables(t, c)
+    let missing = e.unknown_ids(t, c)
+    if !missing.is_empty() {
+        let runs = e.missing_runs(key, missing, t, c)?
+        let ready = true
+        for r in runs { for b in r.first..r.end { if !e.io.has_index_block(e.groups[r.group].file, b, s, c)? { ready = false } } }
+        if !ready {
+            // What came with this step has to stay until the rest is here.
+            let complete = true
+            for r in runs { for b in r.first..r.end { if e.io.index_block(e.groups[r.group].file, b, s, mut c)?.is_none() { complete = false } } }
+            if !complete { return false }
+        }
+        for r in runs { e.read_run(r, key, missing, s, mut c)? }
+        e.list_tables(t, c)
+        // The files name a document without a row.
+        if !e.unknown_ids(t, c).is_empty() { fail Error.Corrupt }
     }
-    let complete = true
-    let blocks: Vec<Vec<u64>> = [] // slots, by table
-    for x in e.tables {
-        let slots: Vec<u64> = []
-        if e.missing_ids.intersects_range(x.lo, x.hi) {
-            let .Some(footer) = c.footers.index.at(e.io.files[x.file].footer) else { fail Error.Corrupt }
-            let (first, end) = footer.blocks_for(key)
-            let wanted: Vec<u64> = []
-            for b in first..end {
-                let entry = footer.blocks.at(b)
-                let lo = if entry.first.compare_key(PosRef.of(key)) == .Equal { entry.first.doc } else { 0 }
-                let hi = if entry.last.compare_key(PosRef.of(key)) == .Equal { entry.last.doc } else { std.u64.MAX }
-                if e.missing_ids.intersects_range(lo, hi) { wanted.push(b) }
-            }
-            for b in wanted { if e.io.index_block(x.file, b, s, mut c)? is .Some(slot) { slots.push(slot) } else { complete = false } }
-        }
-        blocks.push(slots)
-    }
-    if !complete { return false }
-    for i in 0..e.tables.len() {
-        if blocks[i].is_empty() { continue }
-        let (docs, texts): (Vec<u64>, Vec<str>) = ([], [])
-        for slot in blocks[i] {
-            let .Some(b) = c.index_blocks.at(slot) else { fail Error.Corrupt }
-            let .Some(l) = b.find(key) else { continue }
-            for j in b.lists[l].first..b.lists[l].end {
-                let h = b.frames[j].header
-                if !e.missing_ids.intersects_range(h.first_doc, h.last_doc) { continue }
-                doc_table_rows(h, b.body(j), { d => e.io.cache.blocks || e.missing_ids.contains(d) }, { d, id =>
-                    docs.push(d)
-                    texts.push(id.clone())
-                })?
-            }
-        }
-        // Frames ascend within a file, unless it is damaged.
-        for k in 1..std.num.max(docs.len(), 1) { if docs[k - 1] >= docs[k] { fail Error.Corrupt } }
-        let found = DocTable {}
-        for k in 0..docs.len() { found.push(docs[k], texts[k]) }
-        let old = e.tables[i].slot
-        let name: Option<str> = .None
-        if e.io.cache.blocks {
-            name = .Some(e.table_name(e.tables[i].file))
-            // Others may have found more since.
-            if name is .Some(n) && c.tables.take_pin(n) is .Some(now) {
-                if old != NO_PIN { c.tables.unpin(old) }
-                old = now
-            }
-        }
-        if old != NO_PIN {
-            if c.tables.at(old) is .Some(t) { found = t.merged(found) }
-            c.tables.unpin(old)
-        }
-        let (n, most) = (found.len(), c.tables.budget)
-        e.tables[i].slot = keep(mut c.tables, name, found, n, most)
-    }
-    e.missing_ids = e.unknown_ids(c)
-    // The files name a document without a row.
-    if !e.missing_ids.is_empty() { fail Error.Corrupt }
     e.counts.docs_resolved = e.need_ids.len()
     true
 }
 
-fn IndexExecution.table_name(e: IndexExecution, file: u64) -> str {
-    let out = e.io.files[file].name.clone()
+/// The documents from the first to the last of a block that can be in the list `key`, which it holds
+/// alone or not.
+priv fn list_span(entry: IndexBlockEntry, key: PosRef, all: DocRange) -> (u64, u64, bool) {
+    let (starts, ends) = (entry.first.compare_key(key) == .Equal, entry.last.compare_key(key) == .Equal)
+    (if starts { std.num.max(entry.first.doc, all.first) } else { all.first }, if ends { std.num.min(entry.last.doc, all.last) } else { all.last }, starts && ends)
+}
+
+/// List the groups of blocks that can have ids of `need_ids`, and pin what is known of them.
+priv fn IndexExecution.find_groups(mut e: IndexExecution, key: PostingKey, s: Supply, mut c: ReadCaches) fails { Error } {
+    for f in 0..e.io.files.len() {
+        if key < e.io.files[f].min_key || key > e.io.files[f].max_key { continue }
+        let .Some(r) = e.io.files[f].docs else { continue }
+        let found: Vec<IdBlocks> = []
+        if c.index_footer(s.lent, e.io.files[f].footer) is .Some(footer) {
+            let (first, end) = footer.blocks_for(key, r.first, r.last)
+            while first < end {
+                let next = std.num.min(end, (first / GROUP_BLOCKS + 1) * GROUP_BLOCKS)
+                let (lo, _, _) = list_span(footer.blocks.at(first), PosRef.of(key), r)
+                let (_, hi, _) = list_span(footer.blocks.at(next - 1), PosRef.of(key), r)
+                if e.need_ids.intersects_range(lo, hi) { found.push(IdBlocks { file: f, first, end: next, lo, hi }) }
+                first = next
+            }
+        } else { fail .Corrupt }
+        for g in mut found {
+            if !e.io.cache.blocks { continue }
+            let name = e.group_name(g)
+            g.own = c.tables.take_pin(name) ?? NO_PIN
+            if s.lent is .Some(b) && b.tables.lend(name) is .Some(slot) { g.lent = slot | LENT }
+        }
+        e.groups.append_move(found)
+    }
+}
+
+priv fn IndexExecution.group_name(e: IndexExecution, g: IdBlocks) -> str {
+    let out = std.text.with_capacity(e.io.files[g.file].name.len() + e.spec.model.len() + 24)
+    std.text.push_u64(mut out, g.first / GROUP_BLOCKS)
+    out.push(":")
+    out.push(e.io.files[g.file].name)
     push_name(mut out, e.spec.model)
     out
 }
 
+/// List the tables of the groups that can have ids of `need_ids`, ascending.
+priv fn IndexExecution.list_tables(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
+    let all: Vec<IdTable> = []
+    for g in e.groups { for slot in [g.own, g.lent] {
+        if slot == NO_PIN { continue }
+        let .Some(known) = c.id_group(t.lent, slot) else { continue }
+        let from = g.lo
+        loop {
+            let at = e.need_ids.seek(from)
+            let .Some(doc) = e.need_ids.next(mut at) else { break }
+            let n = known.count_to(doc)
+            if n > 0 {
+                let i = known.order[n - 1]
+                let (lo, hi) = (known.parts[i].lo, known.parts[i].hi)
+                if doc <= hi {
+                    all.push(IdTable { file: g.file, lo, hi, slot: slot | i << PART_SHIFT })
+                    if hi >= g.hi { break }
+                    from = hi + 1
+                    continue
+                }
+            }
+            if n == known.order.len() { break }
+            from = known.parts[known.order[n]].lo
+        }
+    } }
+    all.sort_by { a, b => if a.lo != b.lo { a.lo.cmp(b.lo) } else { b.hi.cmp(a.hi) } }
+    e.tables.clear()
+    for x in all {
+        let n = e.tables.len()
+        // Two readers may have read the same blocks.
+        if n > 0 && e.tables[n - 1].file == x.file && e.tables[n - 1].hi >= x.hi { continue }
+        e.tables.push(IdTable { top: if n > 0 { std.num.max(e.tables[n - 1].top, x.hi) } else { x.hi }, ..x })
+    }
+}
+
+/// Neighboring blocks `first..end` of a group, for documents from `lo` to `hi`.
+@derive(Copy)
+priv struct BlockRun { group: u64, first: u64, end: u64, lo: u64, hi: u64 }
+
+/// The blocks that no table is of and that can have ids of `missing`.
+priv fn IndexExecution.missing_runs(e: IndexExecution, key: PostingKey, missing: DocSet64, t: TailRows, c: ReadCaches) -> Vec<BlockRun> fails { Error } {
+    let out: Vec<BlockRun> = []
+    for i in 0..e.groups.len() {
+        let g = e.groups[i]
+        if !missing.intersects_range(g.lo, g.hi) { continue }
+        let .Some(footer) = c.index_footer(t.lent, e.io.files[g.file].footer) else { fail .Corrupt }
+        let .Some(all) = e.io.files[g.file].docs else { fail .Corrupt }
+        for b in g.first..g.end {
+            if c.has_ids(t.lent, g.own, b) || c.has_ids(t.lent, g.lent, b) { continue }
+            let (lo, hi, _) = list_span(footer.blocks.at(b), PosRef.of(key), all)
+            if !missing.intersects_range(lo, hi) { continue }
+            let n = out.len()
+            if n > 0 && out[n - 1].group == i && out[n - 1].end == b {
+                out[n - 1].end = b + 1
+                out[n - 1].hi = hi
+            } else { out.push(BlockRun { group: i, first: b, end: b + 1, lo, hi }) }
+        }
+    }
+    out
+}
+
+/// Make a table of the ids in blocks that are all at hand. One after the other is decoded, and only one that
+/// has other lists too stays.
+priv fn IndexExecution.read_run(mut e: IndexExecution, r: BlockRun, key: PostingKey, missing: DocSet64, s: Supply, mut c: ReadCaches) needs { BlockHost } fails { Error, StoreError } {
+    let g = e.groups[r.group]
+    let all = e.io.cache.blocks
+    let (out, docs, gaps): (TableWriter, Vec<u64>, Vec<u64>) = (TableWriter.new(0), [], [])
+    for n in r.first..r.end {
+        let .Some(slot) = e.io.index_block(g.file, n, s, mut c)? else { fail Error.Corrupt }
+        let .Some(b) = c.index_block(s.lent, slot) else { fail Error.Corrupt }
+        if n == r.first && all { out = TableWriter.new(b.posting_count() * (r.end - n), 2 * INDEX_BLOCK_BYTES * (r.end - n)) }
+        if b.find(key) is .Some(i) {
+            let l = b.list(i)
+            for j in l.first..l.end {
+                let h = b.frames[j].header
+                if all {
+                    let ids = doc_table_ids(h, b.body(j), mut docs, mut gaps)?
+                    out.push_frame(docs, ids)
+                } else if missing.intersects_range(h.first_doc, h.last_doc) { doc_table_rows(h, b.body(j), { d => missing.contains(d) }, { d, id => out.push(d, id) })? }
+            }
+        }
+        e.io.drop_index_block(g.file, n, mut c)
+    }
+    let part = IdPart { first: r.first, end: r.end, lo: r.lo, hi: r.hi, ids: out.finish()? }
+    if g.own == NO_PIN {
+        g.own = keep(mut c.tables, if all { .Some(e.group_name(g)) } else { .None }, IdGroup {}, 0, 0)
+        e.groups[r.group].own = g.own
+    }
+    let most = if s.lent is .Some(b) { b.tables.budget } else { c.tables.budget }
+    c.tables.add_part(g.own, part, most)
+    c.rebalance()
+}
+
 /// The documents of `need_ids` that no table has.
-fn IndexExecution.unknown_ids(e: IndexExecution, c: ReadCaches) -> DocSet64 {
+fn IndexExecution.unknown_ids(e: IndexExecution, t: TailRows, c: ReadCaches) -> DocSet64 {
     let rest = DocSet64 {}
-    let hints: Vec<u64> = Vec.filled(e.tables.len(), 0)
+    let hint = IdHint {}
     let at = e.need_ids.seek(0)
     while e.need_ids.next(mut at) is .Some(d) {
-        let .Some(p) = e.locate(d, mut hints, c) else { let _ = rest.insert(d); continue }
+        let .Some(p) = e.locate(d, mut hint, t, c) else { let _ = rest.insert(d); continue }
         // A table without gaps has every id up to its last.
         let x = e.tables[p.0]
-        if c.tables.at(x.slot) is .Some(t) && t.is_dense() {
-            let last = std.num.min(x.hi, t.docs[t.len() - 1])
+        if c.table(t.lent, x.slot) is .Some(l) && l.is_dense() {
+            let last = std.num.min(x.hi, l.doc(l.len() - 1))
             if last == std.u64.MAX { break }
             at = e.need_ids.seek(last + 1)
         }
@@ -118,14 +199,14 @@ struct IdPlace {
 const IN_MEMORY: u64 = std.u64.MAX
 
 @inline
-fn IndexExecution.id_place(e: IndexExecution, doc: u64, mut hints: Vec<u64>, c: ReadCaches) -> Option<IdPlace> {
+fn IndexExecution.id_place(e: IndexExecution, doc: u64, mut hint: IdHint, t: TailRows, c: ReadCaches) -> Option<IdPlace> {
     if is_tail(doc) { return .Some(IdPlace { table: IN_MEMORY, pos: doc }) }
-    let (table, pos) = e.locate(doc, mut hints, c)?
+    let (table, pos) = e.locate(doc, mut hint, t, c)?
     .Some(IdPlace { table: e.tables[table].slot, pos })
 }
 
 @inline
-priv fn id_at(p: IdPlace, t: TailRows, c: ReadCaches) -> view str from { t, c } { if p.table == IN_MEMORY { t.id(p.pos) } else { c.doc_id(p.table, p.pos) } }
+priv fn id_at(p: IdPlace, t: TailRows, c: ReadCaches) -> view str from { t, c } { if p.table == IN_MEMORY { t.id(p.pos) } else { c.doc_id(t, p.table, p.pos) } }
 
 /// The first eight bytes of an id as a number that orders as they do.
 @inline
@@ -135,14 +216,6 @@ fn id_start(b: [u8]) -> u64 {
     for i in 0..b.len() { out |= b[i].to_u64() << (56 - 8 * i) }
     out
 }
-/// How many of the first `most` bytes are the same in both.
-@inline
-fn same_start(a: [u8], b: [u8], most: u64) -> u64 {
-    let n = std.num.min(most, std.num.min(a.len(), b.len()))
-    let i: u64 = 0
-    while i < n && a[i] == b[i] { i += 1 }
-    i
-}
 
 /// Prepare documents for a sort by id. To look up two ids for every comparison takes longer, and
 /// many ids begin alike, for instance with the time.
@@ -150,7 +223,7 @@ priv fn mark_starts(mut list: Vec<Known>, t: TailRows, c: ReadCaches) {
     if list.len() < 16 { return }
     let first: [u8] = id_at(list[0].id, t, c)
     let same = first.len()
-    for k in list { same = same_start(first, id_at(k.id, t, c), same) }
+    for k in list { same = std.num.min(same, std.bytes.common_prefix_len(first, id_at(k.id, t, c))) }
     for k in mut list {
         let id: [u8] = id_at(k.id, t, c)
         k.id.start = id_start(id[same..])
@@ -160,7 +233,7 @@ priv fn mark_starts(mut list: Vec<Known>, t: TailRows, c: ReadCaches) {
 /// The order of two row ids. The ids of a table that is one run ascend with their places.
 @inline
 priv fn compare_ids(a: IdPlace, b: IdPlace, t: TailRows, c: ReadCaches) -> Ordering {
-    if a.table == b.table && a.table != IN_MEMORY && c.tables.at(a.table) is .Some(x) && x.runs.len() == 1 { return a.pos.cmp(b.pos) }
+    if a.table == b.table && a.table != IN_MEMORY && c.table(t.lent, a.table) is .Some(x) && x.runs.len() == 1 { return a.pos.cmp(b.pos) }
     if a.start != b.start && a.start != 0 && b.start != 0 { return a.start.cmp(b.start) }
     id_at(a, t, c).cmp(id_at(b, t, c))
 }
@@ -170,9 +243,8 @@ priv fn compare_ids(a: IdPlace, b: IdPlace, t: TailRows, c: ReadCaches) -> Order
 struct Known { doc: u64, id: IdPlace, rank: u32 = 0, score: Option<f64> = .None }
 
 /// The places that lookups of ascending documents have come to.
-struct Hints { ids: Vec<u64>, rank: u64 = 0, score: u64 = 0, row: u64 = 0 }
-
-fn IndexExecution.hints(e: IndexExecution) -> Hints { Hints { ids: Vec.filled(e.tables.len(), 0) } }
+@derive(Copy)
+struct Hints { ids: IdHint = IdHint {}, rank: u64 = 0, score: u64 = 0, row: u64 = 0 }
 
 fn IndexExecution.known(e: IndexExecution, doc: u64, id: IdPlace, mut h: Hints) -> Known {
     let out = Known { doc, id, score: e.score_of(doc, mut h.score) }
@@ -220,7 +292,7 @@ fn IndexExecution.is_after(e: IndexExecution, k: Known, t: TailRows, c: ReadCach
 /// The first `keep` documents of the window that surely match, by what is known.
 fn IndexExecution.rank_known(e: IndexExecution, docs: DocSet64, keep: u64, t: TailRows, c: ReadCaches) -> Vec<Known> {
     let best = Best.new<Known>(keep)
-    let h = e.hints()
+    let h = Hints {}
     let sort = e.known_sort()
     let only_ids = keep > 0 && sort.all({ f => f.field == "_id" })
     let by_id = only_ids && !e.ranked
@@ -229,38 +301,40 @@ fn IndexExecution.rank_known(e: IndexExecution, docs: DocSet64, keep: u64, t: Ta
     if by_id && e.tables_are_apart() {
         // The ids of a run ascend with its documents, so only the first `keep` of a run can be
         // on the page: no other id is read.
-        for x in e.tables {
-            if x.slot == NO_PIN { continue }
-            let .Some(table) = c.tables.at(x.slot) else { continue }
-            for r in 0..table.runs.len() {
-                let end = if r + 1 < table.runs.len() { table.runs[r + 1] } else { table.len() }
-                let (pos, taken) = (table.runs[r], 0u64)
-                let last = std.num.min(table.docs[end - 1], x.hi)
-                at = docs.seek(std.num.max(table.docs[pos], x.lo))
-                let run: Vec<Known> = []
-                while docs.next(mut at) is .Some(d) {
-                    if d > last { break }
-                    let .Some(i) = table.find(d, pos) else { continue }
-                    pos = i
-                    let k = Known { doc: d, id: IdPlace { table: x.slot, pos } }
-                    if descending { run.push(k); continue }
-                    if !e.is_after(k, t, c) { continue }
-                    best.push(k, { a, b => e.compare_known(a, b, t, c) })
-                    taken += 1
-                    if taken == keep { break }
-                }
-                while taken < keep && run.try_pop() is .Some(k) {
-                    if !e.is_after(k, t, c) { continue }
-                    best.push(k, { a, b => e.compare_known(a, b, t, c) })
-                    taken += 1
-                }
+        let runs = e.id_runs(t, c)
+        let taken: u64 = 0
+        for i in 0..runs.len() {
+            let r = runs[if descending { runs.len() - 1 - i } else { i }]
+            // Backwards a run begins where the one after it did.
+            let begins = if descending { i == 0 || runs[runs.len() - i].begins } else { r.begins }
+            if begins { taken = 0 }
+            if taken == keep { continue }
+            let .Some(table) = c.table(t.lent, r.slot) else { continue }
+            let (pos, last) = (r.pos, table.doc(r.end - 1))
+            at = docs.seek(table.doc(pos))
+            let run: Vec<Known> = []
+            while docs.next(mut at) is .Some(d) {
+                if d > last { break }
+                let .Some(i) = table.find(d, pos) else { continue }
+                pos = i
+                let k = Known { doc: d, id: IdPlace { table: r.slot, pos } }
+                if descending { run.push(k); continue }
+                if !e.is_after(k, t, c) { continue }
+                best.push(k, { a, b => e.compare_known(a, b, t, c) })
+                taken += 1
+                if taken == keep { break }
+            }
+            while taken < keep && run.try_pop() is .Some(k) {
+                if !e.is_after(k, t, c) { continue }
+                best.push(k, { a, b => e.compare_known(a, b, t, c) })
+                taken += 1
             }
         }
         at = docs.seek(TAIL_HIGH.to_u64() << 32)
     }
     let last: view str = if only_ids && best.is_full() { id_at(best.items[0].id, t, c) } else { "" }
     while docs.next(mut at) is .Some(d) {
-        let .Some(id) = e.id_place(d, mut h.ids, c) else { continue }
+        let .Some(id) = e.id_place(d, mut h.ids, t, c) else { continue }
         let k = e.known(d, id, mut h)
         // Most come after the last of the best so far, which is quick to see.
         if only_ids && best.is_full() {
@@ -280,10 +354,28 @@ fn IndexExecution.rank_known(e: IndexExecution, docs: DocSet64, keep: u64, t: Ta
 
 /// Whether no document can be in two tables.
 fn IndexExecution.tables_are_apart(e: IndexExecution) -> bool {
-    let ranges: Vec<(u64, u64)> = [(x.lo, x.hi) for x in e.tables]
-    ranges.sort()
-    for i in 1..std.num.max(ranges.len(), 1) { if ranges[i - 1].1 >= ranges[i].0 { return false } }
+    for i in 1..std.num.max(e.tables.len(), 1) { if e.tables[i - 1].top >= e.tables[i].lo { return false } }
     true
+}
+
+/// A part of a run of ascending ids, in one table. `begins` if it is the first of the run.
+@derive(Copy)
+struct IdRun { slot: u64, pos: u64, end: u64, begins: bool }
+
+/// The runs of all tables, by document.
+fn IndexExecution.id_runs(e: IndexExecution, t: TailRows, c: ReadCaches) -> Vec<IdRun> {
+    let out: Vec<IdRun> = []
+    let last: view str = ""
+    for x in e.tables {
+        let .Some(table) = c.table(t.lent, x.slot) else { continue }
+        for r in 0..table.runs.len() {
+            let end = if r + 1 < table.runs.len() { table.runs[r + 1] } else { table.len() }
+            let begins = r > 0 || out.is_empty() || last >= table.id(0)
+            out.push(IdRun { slot: x.slot, pos: table.runs[r], end, begins })
+        }
+        if table.len() > 0 { last = table.id(table.len() - 1) }
+    }
+    out
 }
 
 /// Whether the order of the window takes its rows.
@@ -332,15 +424,14 @@ fn IndexExecution.plan_rows(mut e: IndexExecution, t: TailRows, c: ReadCaches) {
 fn IndexExecution.scan_page(e: IndexExecution, t: TailRows, c: ReadCaches) -> Vec<u64> {
     let limit = e.scan.limit ?? std.u64.MAX
     let out: Vec<u64> = []
-    let h = e.hints()
+    let h = Hints {}
     for docs in e.order {
         if out.len() >= limit { break }
         let part: Vec<(IdPlace, u64)> = []
-        for x in mut h.ids { x = 0 }
         let sorted = true
         let at = docs.seek(0)
         while docs.next(mut at) is .Some(d) {
-            let .Some(id) = e.id_place(d, mut h.ids, c) else { continue }
+            let .Some(id) = e.id_place(d, mut h.ids, t, c) else { continue }
             let n = part.len()
             if sorted && n > 0 && id_at(part[n - 1].0, t, c) > id_at(id, t, c) { sorted = false }
             part.push((id, d))
@@ -393,12 +484,12 @@ fn IndexExecution.check(e: IndexExecution, doc: u64, id: Option<IdPlace>, sure: 
 }
 
 fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> QueryOutput fails { Error, StoreError, QueryError } {
-    let h = e.hints()
+    let h = Hints {}
     if e.spec.distinct_by.is_some() {
         let rows: Vec<ScoredRow> = []
         let at = e.window.seek(0)
         while e.window.next(mut at) is .Some(d) {
-            let .Some(id) = e.id_place(d, mut h.ids, c) else { fail Error.Corrupt }
+            let .Some(id) = e.id_place(d, mut h.ids, t, c) else { fail Error.Corrupt }
             if e.check(d, .Some(id), e.found.sure.contains(d), mut h, t, c)? is .Row(f) { rows.push(e.scored(id_at(id, t, c).to_owned(), e.row(f, t, c)?, e.score_of(d, mut h.score))?) }
         }
         let stats: Option<ScoreStats> = if e.sorts_by_score() { .Some(e.score_stats.clone()) } else { .None }
@@ -408,7 +499,7 @@ fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Q
         .Count | .ScanCount => {
             let n = e.found.sure.len()
             let at = e.found.maybe.seek(0)
-            while e.found.maybe.next(mut at) is .Some(d) { if e.check(d, e.id_place(d, mut h.ids, c), false, mut h, t, c)? is .Row(_) { n += 1 } }
+            while e.found.maybe.next(mut at) is .Some(d) { if e.check(d, e.id_place(d, mut h.ids, t, c), false, mut h, t, c)? is .Row(_) { n += 1 } }
             e.counts.rows_matched = n
             .Count { n }
         }
@@ -432,7 +523,7 @@ fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Q
             let at = e.window.seek(0)
             while e.window.next(mut at) is .Some(d) {
                 let sure = e.found.sure.contains(d)
-                let .Some(id) = e.id_place(d, mut h.ids, c) else { fail Error.Corrupt }
+                let .Some(id) = e.id_place(d, mut h.ids, t, c) else { fail Error.Corrupt }
                 if e.check(d, .Some(id), sure, mut h, t, c)? is .Row(f) {
                     if sorted && !rows.is_empty() && id_at(rows[rows.len() - 1].0, t, c) > id_at(id, t, c) { sorted = false }
                     rows.push((id, f))
@@ -447,10 +538,9 @@ fn IndexExecution.finish(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> Q
 
 /// Pass the rows of a finished scan, in order.
 fn IndexExecution.each_row(e: IndexExecution, t: TailRows, c: ReadCaches, visit: |str, RowView| -> ()) fails { Error } {
-    let h = e.hints()
+    let h = Hints {}
     for d in e.page {
-        for x in mut h.ids { x = 0 }
-        let .Some(id) = e.id_place(d, mut h.ids, c) else { fail .Corrupt }
+        let .Some(id) = e.id_place(d, mut h.ids, t, c) else { fail .Corrupt }
         if e.check(d, .None, true, mut h, t, c)? is .Row(f) {
             let name = id_at(id, t, c).to_owned()
             visit(name, e.row(f, t, c)?)
@@ -462,9 +552,7 @@ fn IndexExecution.each_row(e: IndexExecution, t: TailRows, c: ReadCaches, visit:
 fn IndexExecution.fold(mut e: IndexExecution, rows: Vec<(IdPlace, Found)>, t: TailRows, c: ReadCaches) -> QueryOutput fails { Error, QueryError } {
     e.counts.rows_matched = rows.len()
     if e.raw {
-        let out: Vec<(RowKey, Packed)> = []
-        for r in rows { out.push((RowKey { model: e.spec.model.clone(), id: id_at(r.0, t, c).to_owned() }, e.row(r.1, t, c)?.to_packed())) }
-        return .Rows { rows: out }
+        return .Rows { rows: [(RowKey { model: e.spec.model.clone(), id: id_at(r.0, t, c).to_owned() }, e.row(r.1, t, c)?.to_packed()) for r in rows] }
     }
     let .Some(a) = e.spec.aggregate else { fail QueryError.Invalid }
     let fold = AggregateFold.new()
@@ -498,22 +586,15 @@ fn IndexExecution.finish_distinct(mut e: IndexExecution, move rows: Vec<ScoredRo
 priv fn cut_page<T>(mut rows: Vec<T>, offset: u64, limit: Option<u64>) -> bool {
     let more = rows.len().saturating_sub(offset) > (limit ?? std.u64.MAX)
     if more { rows.truncate(offset + (limit ?? 0)) }
-    drop_first(mut rows, offset)
+    rows.drop_front(offset)
     more
-}
-
-priv fn drop_first<T>(mut rows: Vec<T>, n: u64) {
-    if n == 0 { return }
-    rows.reverse()
-    rows.truncate(rows.len().saturating_sub(n))
-    rows.reverse()
 }
 
 /// A row that competes for the page, with its sort values.
 struct PageRow { values: Vec<Value>, id: IdPlace, row: Found, score: Option<f64> }
 
 fn IndexExecution.finish_page(mut e: IndexExecution, t: TailRows, c: ReadCaches) -> QueryOutput fails { Error, StoreError } {
-    let h = e.hints()
+    let h = Hints {}
     let by_rows = e.needs_window_rows()
     let docs = if e.candidates is .Some(set) { set.union(e.need_ids.intersect(e.found.maybe)) } else { e.window.union(e.need_ids) }
     let offset = e.spec.offset ?? 0
@@ -524,7 +605,7 @@ fn IndexExecution.finish_page(mut e: IndexExecution, t: TailRows, c: ReadCaches)
     let at = docs.seek(0)
     while docs.next(mut at) is .Some(d) {
         let sure = e.found.sure.contains(d)
-        let id = e.id_place(d, mut h.ids, c)
+        let id = e.id_place(d, mut h.ids, t, c)
         let state = e.check(d, id, sure, mut h, t, c)?
         match state {
             .No => {
@@ -604,9 +685,7 @@ fn IndexExecution.finish_direct(mut e: IndexExecution, t: TailRows, c: ReadCache
         if e.mode == .Aggregate {
             e.counts.rows_matched = n
             if e.raw {
-                let rows: Vec<(RowKey, Packed)> = []
-                for r in found { rows.push((RowKey { model: e.spec.model.clone(), id: r.0.clone() }, e.row(r.1, t, c)?.to_packed())) }
-                return .Rows { rows }
+                return .Rows { rows: [(RowKey { model: e.spec.model.clone(), id: r.0.clone() }, e.row(r.1, t, c)?.to_packed()) for r in found] }
             }
             let .Some(a) = e.spec.aggregate else { fail QueryError.Invalid }
             let fold = AggregateFold.new()
@@ -616,8 +695,7 @@ fn IndexExecution.finish_direct(mut e: IndexExecution, t: TailRows, c: ReadCache
             return .Aggregate { result }
         }
     }
-    let rows: Vec<ScoredRow> = []
-    for r in found { rows.push(e.scored(r.0.clone(), e.row(r.1, t, c)?, .None)?) }
+    let rows: Vec<ScoredRow> = [e.scored(r.0.clone(), e.row(r.1, t, c)?, .None)? for r in found]
     if e.spec.distinct_by.is_some() { return e.finish_distinct(rows, .None)? }
     if e.spec.after is .Some(x) { rows.retain { r => compare_sort_tuples(r.sort_values, r.id, x.sort_values, x.last_id, e.spec.sort) == .Greater } }
     rows.sort_by { a, b => compare_sort_tuples(a.sort_values, a.id, b.sort_values, b.id, e.spec.sort) }
@@ -630,8 +708,9 @@ fn IndexExecution.finish_direct(mut e: IndexExecution, t: TailRows, c: ReadCache
 fn IndexExecution.begin_versions(mut e: IndexExecution, ids: Vec<str>, c: ReadCaches) {
     let known = SortedMap.new<str, Found>()
     for i in 0..e.ids.len() { let _ = known.insert(e.ids[i].clone(), e.id_rows[i]) }
-    let hints: Vec<u64> = Vec.filled(e.tables.len(), 0)
-    for i in 0..e.rows.len() { if e.locate(e.row_docs[i], mut hints, c) is .Some((table, pos)) { let _ = known.insert(c.doc_id(e.tables[table].slot, pos).to_owned(), e.rows[i]) } }
+    // Partitions have no caches from the host.
+    let (hint, t) = (IdHint {}, TailRows {})
+    for i in 0..e.rows.len() { if e.locate(e.row_docs[i], mut hint, t, c) is .Some((table, pos)) { let _ = known.insert(c.doc_id(t, e.tables[table].slot, pos).to_owned(), e.rows[i]) } }
     e.ids = ids.clone()
     e.ids.sort()
     e.ids.dedup()

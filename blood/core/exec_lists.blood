@@ -59,7 +59,7 @@ const RANGE_INLINE_DOCS: u64 = 16
 const NO_SET: u32 = 0xffff_ffff
 
 @derive(Copy)
-struct RangeKey { key_end: u64, doc_end: u64, set: u32 }
+struct RangeKey { key_end: u32, doc_end: u32, set: u32 }
 
 /// What one file holds of a list. The keys of a range ascend and share one buffer, since an
 /// ordered index has about a key for each document; so do their documents, but for keys of
@@ -85,10 +85,13 @@ fn FileList.weight(l: FileList) -> u64 {
 }
 
 @inline(always)
-fn FileList.key(l: FileList, i: u64) -> view str { l.keys[(if i == 0 { 0 } else { l.entries[i - 1].key_end })..l.entries[i].key_end] }
+fn FileList.key(l: FileList, i: u64) -> view str { l.keys[(if i == 0 { 0 } else { l.entries[i - 1].key_end.to_u64() })..l.entries[i].key_end.to_u64()] }
 
 @inline(always)
-fn FileList.first_doc(l: FileList, i: u64) -> u64 { if i == 0 { 0 } else { l.entries[i - 1].doc_end } }
+fn FileList.first_doc(l: FileList, i: u64) -> u64 { if i == 0 { 0 } else { l.entries[i - 1].doc_end.to_u64() } }
+
+@inline(always)
+fn FileList.end_doc(l: FileList, i: u64) -> u64 { l.entries[i].doc_end.to_u64() }
 
 @inline(always)
 fn FileList.set(l: FileList, i: u64) -> view DocSet64 { l.sets[l.entries[i].set.to_u64()] }
@@ -98,7 +101,7 @@ fn FileList.set(l: FileList, i: u64) -> view DocSet64 { l.sets[l.entries[i].set.
 struct KeyDocs { priv docs: Vec<u64> = [], priv sets: Vec<u64> = [] }
 /// Take in key number `i` of `l`.
 fn KeyDocs.take(mut d: KeyDocs, l: FileList, i: u64) {
-    if l.entries[i].set != NO_SET { d.sets.push(i) } else { for j in l.first_doc(i)..l.entries[i].doc_end { d.docs.push(l.docs[j]) } }
+    if l.entries[i].set != NO_SET { d.sets.push(i) } else { for j in l.first_doc(i)..l.end_doc(i) { d.docs.push(l.docs[j]) } }
 }
 /// Add the documents to `out`; all keys were of `l`.
 fn KeyDocs.add_to(move d: KeyDocs, l: FileList, mut out: DocSet64) {
@@ -121,7 +124,7 @@ fn FileList.add_all_to(l: FileList, mut out: DocSet64) {
 fn FileList.count_in(l: FileList, i: u64, s: DocSet64) -> u64 {
     if l.entries[i].set != NO_SET { return l.set(i).intersect_len(s) }
     let n: u64 = 0
-    for j in l.first_doc(i)..l.entries[i].doc_end { if s.contains(l.docs[j]) { n += 1 } }
+    for j in l.first_doc(i)..l.end_doc(i) { if s.contains(l.docs[j]) { n += 1 } }
     n
 }
 
@@ -141,7 +144,7 @@ fn FileList.push_docs(mut l: FileList, key: str, ids: Vec<u64>) {
     let n = l.entries.len()
     if n == 0 || l.key(n - 1) != key {
         l.keys.push(key)
-        l.entries.push(RangeKey { key_end: l.keys.len(), doc_end: l.docs.len(), set: NO_SET })
+        l.entries.push(RangeKey { key_end: l.keys.len().to_u32(), doc_end: l.docs.len().to_u32(), set: NO_SET })
         n += 1
     }
     let set = l.entries[n - 1].set
@@ -149,14 +152,14 @@ fn FileList.push_docs(mut l: FileList, key: str, ids: Vec<u64>) {
         let first = l.first_doc(n - 1)
         if l.docs.len() - first + ids.len() <= RANGE_INLINE_DOCS && (l.docs.len() == first || l.docs[l.docs.len() - 1] < ids[0]) {
             for d in ids { l.docs.push(d) }
-            l.entries[n - 1].doc_end = l.docs.len()
+            l.entries[n - 1].doc_end = l.docs.len().to_u32()
             return
         }
         // Too many for the common vector, or a damaged file names them out of order.
         let s = DocSet64 {}
         for j in first..l.docs.len() { let _ = s.insert(l.docs[j]) }
         l.docs.truncate(first)
-        l.entries[n - 1].doc_end = first
+        l.entries[n - 1].doc_end = first.to_u32()
         set = l.sets.len().to_u32()
         l.entries[n - 1].set = set
         l.sets.push(s)
@@ -168,84 +171,261 @@ fn FileList.push_docs(mut l: FileList, key: str, ids: Vec<u64>) {
 fn FileList.add_block(mut l: FileList, q: ListReq, b: IndexBlock, mut f: Frame) fails { Error } {
     if !q.range {
         let .Some(i) = b.find(q.posting_key()) else { return }
-        let kind = b.lists[i].kind
-        for j in b.lists[i].first..b.lists[i].end {
-            f.decode(kind, b.frames[j].header, b.body(j))?
+        let part = b.list(i)
+        if part.kind is .FullText && part.list_count is .Some(n) {
+            // All blocks of the list are here before it is taken in, so a damaged count cannot ask for much.
+            let most = std.num.min(n, b.posting_count())
+            l.docs.reserve(most)
+            l.tfs.reserve(most)
+            l.len_codes.reserve(most)
+        }
+        for j in part.first..part.end {
+            f.decode(part.kind, b.frames[j].header, b.body(j))?
             for d in f.docs { let _ = l.ids.insert(d) }
-            if kind is .FullText {
-                l.docs.append_cloned(f.docs)
-                l.tfs.append_cloned(f.tfs)
-                l.len_codes.append_cloned(f.len_codes)
+            if part.kind is .FullText {
+                l.docs.append_copy(f.docs)
+                l.tfs.append_copy(f.tfs)
+                l.len_codes.append_copy(f.len_codes)
             }
         }
         return
     }
     let r = q.posting_range()
     let ids: Vec<u64> = []
-    for i in b.lists.view_of().partition_point({ x => r.is_below(PosRef.of(x.key)) })..b.lists.len() {
-        if r.is_above(PosRef.of(b.lists[i].key)) { break }
+    for i in b.count_while({ k => r.is_below(k) })..b.len() {
+        let key = b.key(i)
+        if r.is_above(key) { break }
         ids.clear()
-        for j in b.lists[i].first..b.lists[i].end {
-            f.decode(b.lists[i].kind, b.frames[j].header, b.body(j))?
-            ids.append_cloned(f.docs)
+        let part = b.list(i)
+        for j in part.first..part.end {
+            f.decode(part.kind, b.frames[j].header, b.body(j))?
+            ids.append_copy(f.docs)
         }
-        l.push_docs(b.lists[i].key.key, ids)
+        l.push_docs(utf8(key.key)?, ids)
     }
 }
 
-/// The row ids of documents of one model in one index file, ascending by document.
+/// The row ids of documents of one model in one index file, ascending by document. Most tables have
+/// every document from the first to the last and ids of one length, and then hold little but the ids.
 pub struct DocTable {
+    priv count: u64 = 0
+    priv first: u64 = 0
+    /// Empty if there is no gap.
     priv docs: Vec<u64> = []
-    priv ends: Vec<u64> = []
+    /// The length of every id, or 0, and then `ends` tells. With it each id in `text` has a byte with its
+    /// length before it, as in a frame, so that a frame is added as a whole.
+    priv width: u64 = 0
+    priv ends: Vec<u32> = []
     priv text: str = ""
     /// Where runs of ascending row ids start. A flush numbers its rows in the order of their
     /// ids, so there are few.
     priv runs: Vec<u64> = []
 }
 
-fn DocTable.len(t: DocTable) -> u64 { t.docs.len() }
+fn DocTable.len(t: DocTable) -> u64 { t.count }
 
 @inline(always)
-fn DocTable.id(t: DocTable, i: u64) -> view str { t.text[(if i == 0 { 0 } else { t.ends[i - 1] })..t.ends[i]] }
+fn DocTable.doc(t: DocTable, i: u64) -> u64 { if t.docs.is_empty() { t.first + i } else { t.docs[i] } }
+
+@inline(always)
+fn DocTable.id(t: DocTable, i: u64) -> view str {
+    if t.width > 0 { t.text[i * (t.width + 1) + 1..(i + 1) * (t.width + 1)] } else { t.text[(if i == 0 { 0 } else { t.ends[i - 1].to_u64() })..t.ends[i].to_u64()] }
+}
 
 /// Whether it holds every document from its first to its last.
 @inline(always)
-fn DocTable.is_dense(t: DocTable) -> bool { t.docs.len() > 0 && t.docs[t.docs.len() - 1] - t.docs[0] == t.docs.len() - 1 }
+fn DocTable.is_dense(t: DocTable) -> bool { t.docs.is_empty() }
 
 /// Where `doc` is, looking from position `from` on.
 @inline(always)
 fn DocTable.find(t: DocTable, doc: u64, from: u64 = 0) -> Option<u64> {
-    let n = t.docs.len()
-    if n == 0 || doc < t.docs[0] || doc > t.docs[n - 1] { return .None }
-    if t.is_dense() { return .Some(doc - t.docs[0]) }
+    if t.docs.is_empty() { return if doc >= t.first && doc - t.first < t.count { .Some(doc - t.first) } else { .None } }
     let i = gallop(t.docs, from, doc)
-    if i < n && t.docs[i] == doc { .Some(i) } else { .None }
+    if i < t.count && t.docs[i] == doc { .Some(i) } else { .None }
 }
 
-/// Add a document above all others; the last one again is left out.
-fn DocTable.push(mut t: DocTable, doc: u64, id: str) {
-    let n = t.docs.len()
-    if n > 0 && t.docs[n - 1] == doc { return }
-    if n == 0 || t.id(n - 1) >= id { t.runs.push(n) }
-    t.docs.push(doc)
-    t.text.push(id)
-    t.ends.push(t.text.len())
+/// About the bytes it takes.
+fn DocTable.weight(t: DocTable) -> u64 { 256 + t.text.len() + 4 * t.ends.len() + 8 * (t.docs.len() + t.runs.len()) }
+
+/// Makes a table. What is wrong with a document is told at the end.
+struct TableWriter {
+    priv damaged: bool = false
+    priv t: DocTable = DocTable {}
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many documents to make room for, and bytes at most.
+    priv room: u64
+    priv most: u64
 }
 
-/// Both tables in one. For a document in both, `a` counts.
-fn DocTable.merged(a: DocTable, b: DocTable) -> DocTable {
-    let out = DocTable { docs: Vec.with_capacity<u64>(a.len() + b.len()), ends: Vec.with_capacity<u64>(a.len() + b.len()) }
-    let (i, j): (u64, u64) = (0, 0)
-    while i < a.len() || j < b.len() {
-        if j == b.len() || (i < a.len() && a.docs[i] <= b.docs[j]) {
-            out.push(a.docs[i], a.id(i))
-            i += 1
-        } else {
-            out.push(b.docs[j], b.id(j))
-            j += 1
-        }
+/// For about `room` documents. Mostly their ids are as long as the first one, and then nothing grows.
+fn TableWriter.new(room: u64, most: u64 = std.u64.MAX) -> TableWriter { TableWriter { room, most } }
+
+/// Add documents above all others, which ascend.
+priv fn TableWriter.push_docs(mut w: TableWriter, docs: Vec<u64>) {
+    let (n, m) = (w.t.count, docs.len())
+    if n == 0 { w.t.first = docs[0] } else if docs[0] <= w.t.doc(n - 1) {
+        w.damaged = true
+        return
     }
-    out
+    w.t.count = n + m
+    if w.t.docs.is_empty() {
+        if docs[m - 1] - w.t.first == n + m - 1 { return }
+        w.t.docs = Vec.with_capacity(std.num.max(w.room, n + m))
+        for i in 0..n { w.t.docs.push(w.t.first + i) }
+    }
+    w.t.docs.append_copy(docs)
+}
+
+/// Whether all of `ids`, as they follow the documents of a frame, are as long as those so far.
+priv fn TableWriter.are_even(w: TableWriter, ids: [u8], n: u64) -> bool {
+    if ids.is_empty() || (w.t.count > 0 && w.t.width != ids[0].to_u64()) { return false }
+    let step = ids[0].to_u64() + 1
+    if step == 1 || step > 128 || ids.len() != n * step { return false }
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] != ids[0] { return false }
+        i += step
+    }
+    true
+}
+
+/// Add the documents `docs`, which ascend above all others, with `ids` as in a frame.
+fn TableWriter.push_frame(mut w: TableWriter, docs: Vec<u64>, ids: [u8]) {
+    let (n, m) = (w.t.count, docs.len())
+    if !w.are_even(ids, m) {
+        let r = Input { data: ids }
+        for d in docs {
+            let .Ok(id) = try r.varint_blob() else { w.damaged = true; return }
+            w.push(d, id)
+        }
+        if r.pos != ids.len() { w.damaged = true }
+        return
+    }
+    let width = ids[0].to_u64()
+    if n == 0 {
+        w.t.width = width
+        w.text = std.bytes.Bytes.with_capacity(std.num.min(w.room.saturating_mul(width + 1), w.most))
+    }
+    w.push_docs(docs)
+    if n == 0 || text_order(w.text.view_range(w.text.len() - width, w.text.len()), ids[1..1 + width]) != .Less { w.t.runs.push(n) }
+    let last = ids[1..1 + width]
+    for i in 1..m {
+        let at = i * (width + 1) + 1
+        let id = ids[at..at + width]
+        if text_order(last, id) != .Less { w.t.runs.push(n + i) }
+        last = id
+    }
+    w.text.push_bytes(ids)
+}
+
+/// Whether an id starts within a character. The text of all ids may be one even so.
+priv fn starts_within(id: [u8]) -> bool { id.len() > 0 && id[0] & 192 == 128 }
+
+/// Add a document above all others.
+fn TableWriter.push(mut w: TableWriter, doc: u64, id: [u8]) {
+    let n = w.t.count
+    if n == 0 {
+        if id.len() < 128 { w.t.width = id.len() }
+        w.text = std.bytes.Bytes.with_capacity(std.num.min(w.room.saturating_mul(id.len() + 1), w.most))
+    } else if w.t.width != id.len() && w.t.width > 0 {
+        // From here on without the bytes that tell the length.
+        let step = w.t.width + 1
+        let text = std.bytes.Bytes.with_capacity(w.text.cap())
+        w.t.ends = Vec.with_capacity(std.num.max(w.room, n + 1))
+        for i in 0..n {
+            let old = w.text.view_range(i * step + 1, (i + 1) * step)
+            if starts_within(old) { w.damaged = true }
+            text.push_bytes(old)
+            w.t.ends.push(text.len().to_u32())
+        }
+        w.text = move text
+        w.t.width = 0
+    }
+    let last = if w.t.width > 0 { w.t.width } else if n < 2 { w.text.len() } else { (w.t.ends[n - 1] - w.t.ends[n - 2]).to_u64() }
+    if n == 0 || text_order(w.text.view_range(w.text.len() - last, w.text.len()), id) != .Less { w.t.runs.push(n) }
+    if w.t.width > 0 { w.text.push_byte(id.len().to_u8()) } else if starts_within(id) { w.damaged = true }
+    w.text.push_bytes(id)
+    if w.t.width == 0 { w.t.ends.push(w.text.len().to_u32()) }
+    w.push_docs([doc])
+}
+
+/// Add all of a table above all others.
+fn TableWriter.push_table(mut w: TableWriter, t: DocTable) {
+    if t.width == 0 || t.count == 0 || (w.t.count > 0 && w.t.width != t.width) { for i in 0..t.count { w.push(t.doc(i), t.id(i)) } } else { w.push_frame([t.doc(i) for i in 0..t.count], t.text) }
+}
+
+fn TableWriter.finish(move w: TableWriter) -> DocTable fails { Error } {
+    let TableWriter { t, text, damaged, .. } = move w
+    if damaged { fail .Corrupt }
+    if text.cap() - text.len() > text.len() / 8 { text = exact_copy(text) }
+    t.text = text.into_str() catch { std.Malformed { .. } => fail .Corrupt }
+    t
+}
+
+/// The blocks of a list of row ids are kept in groups of this many, so that a query of many documents
+/// looks few up by name and one of a few does not read them all.
+const GROUP_BLOCKS: u64 = 64
+
+/// The ids in the blocks `first..end`, for documents from `lo` to `hi`.
+struct IdPart { first: u64, end: u64, lo: u64, hi: u64, ids: DocTable }
+
+/// What is known of a group. While more than one execution has it, parts are only added, so that each can
+/// keep the place of one. No two have the same block.
+pub struct IdGroup {
+    priv parts: Vec<IdPart> = []
+    /// Their places, ascending by document.
+    priv order: Vec<u64> = []
+}
+
+fn IdGroup.weight(g: IdGroup) -> u64 {
+    let n: u64 = 0
+    for p in g.parts { n += p.ids.weight() }
+    n
+}
+/// Whether it has one of the blocks `first..end`.
+fn IdGroup.has_any(g: IdGroup, first: u64, end: u64) -> bool { g.parts.any { p => p.first < end && first < p.end } }
+
+/// How many parts begin at or before `doc`.
+fn IdGroup.count_to(g: IdGroup, doc: u64) -> u64 { g.order.view_of().partition_point { i => g.parts[i].lo <= doc } }
+
+/// Whether the part after place `at` in the order begins where that one ends.
+priv fn IdGroup.goes_on(g: IdGroup, at: u64) -> bool { at + 1 < g.order.len() && g.parts[g.order[at]].end == g.parts[g.order[at + 1]].first }
+
+/// Make one part of those that follow each other. In time a group has one table, which is found at once.
+priv fn IdGroup.join(mut g: IdGroup) {
+    let out: Vec<IdPart> = []
+    let at: u64 = 0
+    while at < g.order.len() {
+        let (from, room) = (at, g.parts[g.order[at]].ids.len())
+        while g.goes_on(at) {
+            at += 1
+            room += g.parts[g.order[at]].ids.len()
+        }
+        at += 1
+        let w = TableWriter.new(room)
+        for i in from..at { w.push_table(g.parts[g.order[i]].ids) }
+        // Of a damaged file they stay apart.
+        let .Ok(ids) = try w.finish() else { return }
+        let (first, last) = (g.order[from], g.order[at - 1])
+        out.push(IdPart { first: g.parts[first].first, end: g.parts[last].end, lo: g.parts[first].lo, hi: g.parts[last].hi, ids })
+    }
+    g.order = [i for i in 0..out.len()]
+    g.parts = out
+}
+
+/// Add a part to the group in a pinned slot, unless that has some of it. A group above `most` is not kept.
+fn PinCache.add_part(mut c: PinCache<IdGroup>, slot: u64, move p: IdPart, most: u64) {
+    let .Some(g) = std.mem.take(mut c.table[0].slots[slot].value) else { return }
+    if !g.has_any(p.first, p.end) {
+        assert (try g.order.insert(g.count_to(p.lo), g.parts.len())).is_ok()
+        g.parts.push(move p)
+        // Each time at least a third of the parts go, so that an id is not copied often.
+        let n = g.parts.len()
+        if n > 1 && c.table[0].slots[slot].pins == 1 && 3 * [i for i in 0..n if g.goes_on(i)].len() >= n { g.join() }
+    }
+    let weight = g.weight()
+    c.table[0].slots[slot].value = .Some(move g)
+    c.reweigh(slot, weight, most)
 }
 
 /// The first position at or after `from` whose document is not below `doc`: near ones first,

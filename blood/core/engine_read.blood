@@ -80,10 +80,10 @@ pub fn SyncbaseEngine.scan_model(e: SyncbaseEngine, model: str, filter: Option<S
     e.scan_range(model,.None,.None,.None,filter,mut caches,which)?
 }
 /// Pass the id of every visible row of a model without overlays to `visit`, ascending, and the row.
-pub fn SyncbaseEngine.visit_confirmed(e: SyncbaseEngine, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches, visit: |str, RowView| -> ())
+pub fn SyncbaseEngine.visit_confirmed(e: SyncbaseEngine, v: ReadView, model: str, filter: Option<SyncFilter>, mut caches: ReadCaches, visit: |str, RowView| -> ())
     needs { ObjectStore, BlockHost } fails { Error, ObjectError, StoreError } {
     let plain = if e.frozen is .Some(f) { f.view().rewritten.is_empty() } else { true }
-    if plain { e.confirmed_view().visit_range(model,.None,.None,.None,filter,mut caches,visit)?; return }
+    if plain { v.visit_range(model,.None,.None,.None,filter,mut caches,visit)?; return }
     for pair in e.scan_model(model,filter,mut caches,.Confirmed)? { visit(pair.0.id,pair.1.view()) }
 }
 

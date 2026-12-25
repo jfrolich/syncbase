@@ -26,8 +26,8 @@ pub fn FooterCache.keep_segment(mut c: FooterCache, key: str, move f: SegmentFoo
 
 /// Take in the footers `c` does not have.
 pub fn FooterCache.absorb(mut c: FooterCache, move other: FooterCache) {
-    while other.index.pop_first() is .Some(e) { if !c.index.contains(e.0) { c.index.insert(move e.0, move e.1) } }
-    while other.segments.pop_first() is .Some(e) { if !c.segments.contains(e.0) { c.keep_segment(e.0, move e.1) } }
+    c.index.absorb(mut other.index)
+    c.segments.absorb(mut other.segments)
 }
 
 /// Keep only the footers of the objects that `live` names.
@@ -85,12 +85,12 @@ pub fn BlockCaches.forget_segment(mut c: BlockCaches, key: str, max: u64 = std.u
     true
 }
 
-/// Budget of decoded index blocks, in stored bytes.
+/// Budget of decoded index blocks.
 pub const INDEX_BLOCK_CACHE_BYTES: u64 = 16_777_216
 /// Budget of decoded lists, in about their bytes. What a caller may see has as much again.
 pub const LIST_CACHE_BYTES: u64 = 8_388_608
-/// Most row ids kept by document: about 14 MB of 16 bytes each.
-pub const DOC_ROW_CACHE_ENTRIES: u64 = 524_288
+/// Budget of row ids by document: about 580,000 UUIDs.
+pub const DOC_ROW_CACHE_BYTES: u64 = 20_971_520
 
 /// The caches of one engine, or of a host for all its stores.
 pub struct ReadCaches {
@@ -99,10 +99,10 @@ pub struct ReadCaches {
     priv index_blocks: PinCache<IndexBlock>
     priv lists: PinCache<FileList>
     priv auth: PinCache<FlushedAuth>
-    priv tables: PinCache<DocTable> = PinCache { budget: DOC_ROW_CACHE_ENTRIES }
+    priv tables: PinCache<IdGroup> = PinCache { budget: DOC_ROW_CACHE_BYTES }
     /// One, once a view has an overlay.
     priv versions: Vec<FlushedVersions> = []
-    /// The budget of index blocks, lists and data blocks together, if they share one.
+    /// The budget of index blocks, lists, row ids and data blocks together, if they share one.
     priv pool: Option<u64> = .None
 }
 
@@ -115,16 +115,123 @@ pub fn ReadCaches.with_budgets(data_bytes: u64, index_block_bytes: u64, list_byt
     }
 }
 
-/// One budget: up to one of `parts` each for index blocks and lists, and the rest for data blocks.
-pub fn ReadCaches.pooled(bytes: u64, parts: u64 = 4) -> ReadCaches {
-    let c = ReadCaches.with_budgets(bytes, bytes / parts, bytes / parts)
+/// One budget: up to a quarter each for index blocks, lists and row ids, and the rest for data blocks.
+pub fn ReadCaches.pooled(bytes: u64) -> ReadCaches {
+    let c = ReadCaches.with_budgets(bytes, bytes / 4, bytes / 4)
+    c.tables = PinCache.new<IdGroup>(std.num.min(DOC_ROW_CACHE_BYTES, bytes / 4))
     c.pool = .Some(bytes)
     c
 }
 
 /// Give data blocks what the other caches leave of the pool.
 fn ReadCaches.rebalance(mut c: ReadCaches) {
-    if c.pool is .Some(all) { c.blocks.data.set_budget(all.saturating_sub(c.index_blocks.weight() + c.lists.weight() + c.auth.weight())) }
+    if c.pool is .Some(all) { c.blocks.data.set_budget(all.saturating_sub(c.index_blocks.weight() + c.lists.weight() + c.auth.weight() + c.tables.weight())) }
+}
+
+/// Caches that a host lends to all its readers at once, each of which has some of its own too. They do
+/// not change while they are lent: a reader keeps what it misses in its own, and the host moves
+/// that over when nobody reads. They have no blocks of rows, which such a host shares otherwise.
+pub fn ReadCaches.to_lend(bytes: u64) -> ReadCaches {
+    let c = ReadCaches.with_budgets(0, bytes / 4, bytes / 4)
+    c.auth = PinCache.new<FlushedAuth>(bytes / 8)
+    c.tables = PinCache.new<IdGroup>(bytes / 8 * 3)
+    c
+}
+
+/// A slot of the lent caches has this bit, and so has `NO_PIN`.
+const LENT: u64 = 0x4000_0000_0000_0000
+
+/// Pin the entry `k`, or find it in what is lent.
+fn PinCache.take<V>(mut c: PinCache<V>, lent: Option<view PinCache<V>>, k: str) -> Option<u64> {
+    if c.take_pin(k) is .Some(slot) { return .Some(slot) }
+    .Some(lent?.lend(k)? | LENT)
+}
+/// Unpin a slot of `take`. What is lent has no pins.
+fn PinCache.let_go<V>(mut c: PinCache<V>, slot: u64) { if slot & LENT == 0 { c.unpin(slot) } }
+
+/// Above the slot of a group of row ids, which of its tables.
+const PART_SHIFT: u64 = 40
+const PARTS: u64 = 0xf_ffff << PART_SHIFT
+
+@inline(always)
+fn ReadCaches.id_group(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64) -> Option<view IdGroup> from { c, lent } {
+    if slot & LENT == 0 { return c.tables.at(slot) }
+    if lent is .Some(b) { b.tables.at(slot ^ LENT) } else { .None }
+}
+@inline(always)
+fn ReadCaches.table(c: ReadCaches, lent: Option<view ReadCaches>, at: u64) -> Option<view DocTable> from { c, lent } {
+    if c.id_group(lent, at & ~PARTS) is .Some(g) { .Some(g.parts[(at & PARTS) >> PART_SHIFT].ids) } else { .None }
+}
+/// Whether the group in `slot`, if there is one, has the ids of block `b`.
+fn ReadCaches.has_ids(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64, b: u64) -> bool {
+    if slot == NO_PIN { return false }
+    if c.id_group(lent, slot) is .Some(g) { g.has_any(b, b + 1) } else { false }
+}
+@inline(always)
+fn ReadCaches.list(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64) -> Option<view FileList> from { c, lent } {
+    if slot & LENT == 0 { return c.lists.at(slot) }
+    if lent is .Some(b) { b.lists.at(slot ^ LENT) } else { .None }
+}
+fn ReadCaches.auth_at(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64) -> Option<view FlushedAuth> from { c, lent } {
+    if slot & LENT == 0 { return c.auth.at(slot) }
+    if lent is .Some(b) { b.auth.at(slot ^ LENT) } else { .None }
+}
+fn ReadCaches.index_block(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64) -> Option<view IndexBlock> from { c, lent } {
+    if slot & LENT == 0 { return c.index_blocks.at(slot) }
+    if lent is .Some(b) { b.index_blocks.at(slot ^ LENT) } else { .None }
+}
+fn ReadCaches.index_footer(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64) -> Option<view IndexFooter> from { c, lent } {
+    if slot & LENT == 0 { return c.footers.index.at(slot) }
+    if lent is .Some(b) { b.footers.index.at(slot ^ LENT) } else { .None }
+}
+@inline
+fn ReadCaches.segment_footer(c: ReadCaches, lent: Option<view ReadCaches>, slot: u64) -> Option<view SegmentFooter> from { c, lent } {
+    if slot & LENT == 0 { return c.footers.segments.at(slot) }
+    if lent is .Some(b) { b.footers.segments.at(slot ^ LENT) } else { .None }
+}
+/// The footer of the segment `id` if it is there.
+fn FooterCache.segment(c: FooterCache, lent: Option<view ReadCaches>, id: str) -> Option<view SegmentFooter> from { c, lent } {
+    if lent is .Some(b) && b.footers.segments.peek(id) is .Some(f) { return .Some(f) }
+    c.segments.peek(id)
+}
+
+/// About the bytes of what a reader had to read, but for blocks of rows; 0 if it found all.
+pub fn ReadCaches.news(c: ReadCaches) -> u64 {
+    4096 * c.footers.index.len() + c.footers.segments.weight() + c.index_blocks.weight() + c.lists.weight() + c.auth.weight() + c.tables.weight()
+}
+
+/// Move that over from `own`, in which nothing is pinned. Nobody has these caches now.
+pub fn ReadCaches.absorb(mut c: ReadCaches, mut own: ReadCaches) {
+    c.footers.absorb(std.mem.replace(mut own.footers, FooterCache {}))
+    c.index_blocks.absorb(mut own.index_blocks)
+    c.lists.absorb(mut own.lists)
+    c.auth.absorb(mut own.auth)
+    while own.tables.pop_first() is .Some(e) {
+        if c.tables.take_pin(e.0) is .Some(slot) {
+            for p in move e.1.parts { c.tables.add_part(slot, move p, c.tables.budget) }
+            c.tables.unpin(slot)
+        } else {
+            let w = e.1.weight()
+            c.tables.insert(move e.0, move e.1, w)
+        }
+    }
+    own.rebalance()
+}
+
+priv fn names_any(files: Vec<str>, k: str) -> bool {
+    for f in files { if k.contains(f) { return true } }
+    false
+}
+
+/// Drop what is of other files than these segments and index files, and whom may see what of them.
+pub fn ReadCaches.retain_files(mut c: ReadCaches, segments: Vec<str>, index_files: Vec<str>) {
+    c.footers.segments.retain { k => segments.contains(k) }
+    c.footers.index.retain { k => index_files.contains(k) }
+    // The others have the name of the file within their own.
+    c.index_blocks.retain { k => names_any(index_files, k) }
+    c.lists.retain { k => names_any(index_files, k) }
+    c.tables.retain { k => names_any(index_files, k) }
+    c.auth.clear()
 }
 
 /// Take in a decoded value and answer its pinned slot. Without a name, or if it is too heavy
@@ -144,12 +251,12 @@ pub fn ReadCaches.clear(mut c: ReadCaches) {
     c.versions.clear()
 }
 
-/// Keep the footer of a segment just written, so that no read has to fetch it.
 /// How much executions have not let go of; for tests.
 pub fn ReadCaches.pinned(c: ReadCaches) -> u64 {
     c.footers.index.pinned() + c.footers.segments.pinned() + c.index_blocks.pinned() + c.lists.pinned() + c.tables.pinned() + c.auth.pinned() + c.blocks.data.pinned()
 }
 
+/// Keep the footer of a segment just written, so that no read has to fetch it.
 pub fn ReadCaches.keep_segment(mut c: ReadCaches, id: str, move footer: SegmentFooter) { c.footers.keep_segment(id, move footer) }
 
 /// The same for an index file.
@@ -162,9 +269,9 @@ pub fn ReadCaches.forget_segment(mut c: ReadCaches, id: str, max: u64 = std.u64.
     c.blocks.forget_segment(id, max)
 }
 
-/// Read the footer of the segment `id` if it is not here.
-pub fn ReadCaches.load_segment(mut c: ReadCaches, id: str, manifest: Manifest, t: Transformer) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    if c.footers.segments.contains(id) { return }
+/// Read the footer of the segment `id` if it is not here, nor in `lent`.
+pub fn ReadCaches.load_segment(mut c: ReadCaches, id: str, manifest: Manifest, t: Transformer, lent: Option<view ReadCaches> = .None) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+    if c.footers.segment(lent, id).is_some() { return }
     c.footers.keep_segment(id, read_segment_footer(id, t)?)
     c.footers.prune(manifest)
 }

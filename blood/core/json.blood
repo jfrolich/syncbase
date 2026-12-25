@@ -115,9 +115,7 @@ pub fn Json.array(j: Json, optional: bool = false) -> Vec<Json> fails { Error } 
 }
 pub fn Json.strings(j: Json) -> Vec<str> fails { Error } {
     let .Array(items) = j else { fail .Corrupt }
-    let result: Vec<str> = []
-    for item in items { result.push(item.text()?) }
-    result
+    [item.text()? for item in items]
 }
 pub fn Json.encode(j: Json) -> str {
     match j {

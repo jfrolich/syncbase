@@ -200,18 +200,25 @@ pub fn Frame.decode(mut f: Frame, kind: ListKind, h: FrameHeader, body: [u8]) fa
     if r.pos != body.len() { fail .Corrupt }
 }
 
-/// Pass `found` the row id of each document of a `__doc` frame that `want` accepts, in
-/// document order. The frame is checked as `Frame.decode` checks it, but only the row
-/// ids passed on are checked to be UTF-8.
-pub fn doc_table_rows(h: FrameHeader, body: [u8], want: |u64| -> bool, found: |u64, str| -> ()) fails { Error } {
+/// Read the documents of a `__doc` frame into `docs`. Answers what follows: the length and the bytes of
+/// each row id.
+fn doc_table_ids(h: FrameHeader, body: [u8], mut docs: Vec<u64>, mut gaps: Vec<u64>) -> [u8] from { body } fails { Error } {
     let r = Input { data: body }
+    r.frame_docs(h, mut docs, mut gaps)?
+    body[r.pos..]
+}
+
+/// Pass `found` the row id of each document of a `__doc` frame that `want` accepts, in
+/// document order. The frame is checked as `Frame.decode` checks it, but whether the ids are
+/// UTF-8 is for the caller to check.
+pub fn doc_table_rows(h: FrameHeader, body: [u8], want: |u64| -> bool, found: |u64, [u8]| -> ()) fails { Error } {
     let docs = Vec.with_capacity<u64>(FRAME_CAPACITY)
     let gaps = Vec.with_capacity<u64>(FRAME_CAPACITY)
-    r.frame_docs(h, mut docs, mut gaps)?
+    let r = Input { data: doc_table_ids(h, body, mut docs, mut gaps)? }
     for doc in docs {
         let len = r.varint()?
         let id = r.take(len)?
-        if want(doc) { found(doc, utf8(id)?) }
+        if want(doc) { found(doc, id) }
     }
-    if r.pos != body.len() { fail .Corrupt }
+    if r.pos != r.data.len() { fail .Corrupt }
 }

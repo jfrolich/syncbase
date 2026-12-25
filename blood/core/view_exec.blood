@@ -56,7 +56,7 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
     let at = cache.views.find_index({ x => x.0 == model && x.1 == versions }) ?? cache.views.len()
     if at == cache.views.len() {
         let add = v.overlay_masks(model, mut cache, mut caches)?
-        if cache.views.len() >= MOST_VIEWS { drop_first(mut cache.views, 1) }
+        if cache.views.len() >= MOST_VIEWS { cache.views.drop_front(1) }
         cache.views.push((model.clone(), versions, add))
         at = cache.views.len() - 1
     }
@@ -135,7 +135,7 @@ pub fn ReadView.layers(v: ReadView) -> Vec<view MemLayer> {
 
 /// Run an execution of this view to its end.
 priv fn ReadView.finish(v: ReadView, mut e: IndexExecution, mut caches: ReadCaches) -> QueryOutput needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError, QueryError } {
-    let out = e.run(v.layers(), mut caches)?
+    let out = e.run(v.layers(), mut caches, v.lent)?
     caches.footers.prune(v.manifest)
     out
 }
@@ -253,7 +253,7 @@ pub fn ReadView.scan_frame(v: ReadView, s: ScanSpec, filter: Option<SyncFilter>,
         defer e.close(mut caches)
         e.lend = true
         let _ = v.finish(mut e, mut caches)?
-        e.each_row(tail_rows(v.layers(), s.model), caches, { id, row =>
+        e.each_row(tail_rows(v.layers(), s.model, v.lent), caches, { id, row =>
             write_blob(mut w, s.model)
             write_blob(mut w, id)
             w.push_bytes(row.bytes)

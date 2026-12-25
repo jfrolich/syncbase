@@ -40,7 +40,7 @@ pub fn BlockQueue.push(mut q: BlockQueue, move b: IndexBlock) { q.blocks.push(b)
 /// Whether the last decoded block ends in the list of `key`, which may then go on.
 fn BlockQueue.may_go_on(q: BlockQueue, key: PostingKey) -> bool {
     let n = q.blocks.len()
-    n > 0 && q.blocks[n - 1].lists[q.blocks[n - 1].lists.len() - 1].key == key
+    n > 0 && q.blocks[n - 1].is_at(q.blocks[n - 1].len() - 1, key)
 }
 
 pub fn BlockQueue.is_empty(q: BlockQueue) -> bool { q.blocks.is_empty() }
@@ -53,23 +53,23 @@ pub fn BlockQueue.stored_bytes(q: BlockQueue) -> u64 {
 }
 
 /// The key of the next list. The queue must not be empty.
-pub fn BlockQueue.key(q: BlockQueue) -> view PostingKey { q.blocks[0].key(q.list) }
+pub fn BlockQueue.key(q: BlockQueue) -> PosRef from { q } { q.blocks[0].key(q.list) }
 
-pub fn BlockQueue.is_at(q: BlockQueue, key: PostingKey) -> bool { !q.is_empty() && q.key() == key }
+pub fn BlockQueue.is_at(q: BlockQueue, key: PostingKey) -> bool { !q.is_empty() && q.blocks[0].is_at(q.list, key) }
 
 /// The place of the list of `key` in block `i` of a queue that is at it: a list goes on
 /// only as the first of the blocks after the one it starts in.
 priv fn BlockQueue.list_in(q: BlockQueue, i: u64, key: PostingKey) -> Option<u64> {
     let l = if i == 0 { q.list } else { 0 }
-    if i < q.blocks.len() && l < q.blocks[i].lists.len() && q.blocks[i].lists[l].key == key { .Some(l) } else { .None }
+    if i < q.blocks.len() && l < q.blocks[i].len() && q.blocks[i].is_at(l, key) { .Some(l) } else { .None }
 }
 
 /// Skip every list up to and including that of `key`.
 pub fn BlockQueue.skip_to(mut q: BlockQueue, key: PostingKey) {
     let used: u64 = 0
     while used < q.blocks.len() {
-        while q.list < q.blocks[used].lists.len() && q.blocks[used].lists[q.list].key <= key { q.list += 1 }
-        if q.list < q.blocks[used].lists.len() { break }
+        while q.list < q.blocks[used].len() && q.blocks[used].key(q.list).compare_key(PosRef.of(key)) != .Greater { q.list += 1 }
+        if q.list < q.blocks[used].len() { break }
         used += 1
         q.list = 0
     }
@@ -103,7 +103,7 @@ priv fn merge_deletes(key: PostingKey, inputs: Vec<BlockQueue>, keep_deletes: Op
         for n in 0..q.blocks.len() {
             let .Some(l) = q.list_in(n, key) else { break }
             let b = q.blocks[n]
-            for i in b.lists[l].first..b.lists[l].end {
+            for i in b.list(l).first..b.list(l).end {
                 frame.decode(.Plain, b.frames[i].header, b.body(i))?
                 stats.frames_decoded += 1
                 for doc in frame.docs { let _ = union.insert(doc) }
@@ -126,7 +126,7 @@ priv fn concat_lists(key: PostingKey, inputs: Vec<BlockQueue>, gone: DocSet64, m
         for n in 0..q.blocks.len() {
             let .Some(l) = q.list_in(n, key) else { break }
             let b = q.blocks[n]
-            for i in b.lists[l].first..b.lists[l].end {
+            for i in b.list(l).first..b.list(l).end {
                 let h = b.frames[i].header
                 if full || h.first_doc < next { fail StoreError.Invalid }
                 full = h.last_doc == std.u64.MAX
@@ -167,7 +167,7 @@ priv fn interleave_lists(key: PostingKey, inputs: Vec<BlockQueue>, gone: DocSet6
         let c = ListCursor { kind: ListKind.of(key.index) }
         for n in 0..inputs[i].blocks.len() {
             let .Some(l) = inputs[i].list_in(n, key) else { break }
-            c.add_list(n, inputs[i].blocks[n].lists[l])
+            c.add_list(n, inputs[i].blocks[n].list(l))
         }
         let first = c.next(inputs[i].blocks)?
         if first is .Some(doc) {
@@ -202,7 +202,7 @@ pub fn merge_index_files(inputs: Vec<IndexFile>, deleted: std.BTreeMap<str, DocS
                 next[i] += 1
             }
         }
-        let .Some(key) = first_key(queues) else { break }
+        let .Some(key) = first_key(queues)? else { break }
         for i in 0..inputs.len() {
             if !queues[i].is_at(key) { continue }
             // Up to the block with the next key, so that damage in it is found first, as in Rust.
@@ -223,13 +223,13 @@ pub fn merge_index_files(inputs: Vec<IndexFile>, deleted: std.BTreeMap<str, DocS
     MergedFiles { files, stats }
 }
 
-priv fn first_key(queues: Vec<BlockQueue>) -> Option<PostingKey> {
+priv fn first_key(queues: Vec<BlockQueue>) -> Option<PostingKey> fails { Error } {
     let best: Option<u64> = .None
     for i in 0..queues.len() {
         if queues[i].is_empty() { continue }
-        let less = if best is .Some(b) { queues[i].key() < queues[b].key() } else { true }
+        let less = if best is .Some(b) { queues[i].key().compare_key(queues[b].key()) == .Less } else { true }
         if less { best = .Some(i) }
     }
     let i = best?
-    .Some(queues[i].key().to_owned())
+    .Some(queues[i].key().key()?)
 }

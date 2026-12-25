@@ -297,7 +297,7 @@ pub fn DocChanges.apply(mut c: DocChanges, schema: SchemaDescriptor, key: RowKey
         c.delete(m, o.1)
         if before is .Some(b) { count_doc(mut c.models[m].stats, b.field_lens, false) }
     }
-    let .Some(e) = entries else { return .None }
+    let e = entries ?? return .None
     let doc = c.models[m].next ?? 0
     if doc == std.u64.MAX { fail StoreError.Invalid }
     c.models[m].next = .Some(doc + 1)
@@ -357,7 +357,7 @@ pub fn DocChanges.file_writer(mut c: DocChanges, id: str, schema: SchemaDescript
 
 /// `file_writer` in one go.
 pub fn DocChanges.build_file(mut c: DocChanges, id: str, schema: SchemaDescriptor, transformer: Transformer = Transformer {}) -> Option<IndexOutput> needs { BlockHost } fails { StoreError } {
-    let .Some(w) = c.file_writer(id, schema, transformer)? else { return .None }
+    let w = c.file_writer(id, schema, transformer)? ?? return .None
     let _ = w.write_while({ _ => true })?
     .Some(w.finish()?)
 }

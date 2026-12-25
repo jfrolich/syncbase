@@ -3,7 +3,13 @@
 /// the slot the value stays, even if the cache has dropped the entry since.
 namespace syncbase.core
 
-priv struct PinSlot<V> { value: Option<V> = .None, weight: u64 = 0, stamp: u64 = 0, pins: u32 = 0, name: Option<str> = .None }
+priv struct PinSlot<V> { value: Option<V> = .None, weight: u64 = 0, stamp: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64), pins: u32 = 0, name: Option<str> = .None }
+
+priv fn PinSlot.used<V>(s: PinSlot<V>) -> u64 { s.stamp.load(.Relaxed) }
+priv fn PinSlot.touch<V>(s: PinSlot<V>, now: u64) {
+    // Written once, since readers at once would take the line from each other.
+    if s.used() != now { s.stamp.store(now, .Relaxed) }
+}
 
 /// Entries by name within a budget of weight. Over it, those used longest ago go first, down
 /// to 7/8 of it, so that the next inserts do not each look for some. Those being read stay.
@@ -56,8 +62,17 @@ pub fn PinCache.at<V>(c: PinCache<V>, slot: u64) -> Option<view V> {
 /// Find an entry to read it, and pin its slot.
 pub fn PinCache.take_pin<V>(mut c: PinCache<V>, k: str) -> Option<u64> {
     let slot = c.find(k)?
-    c.table[0].slots[slot].stamp = c.tick()
+    c.table[0].slots[slot].stamp = std.sync.Atomic.new(c.tick())
     c.table[0].slots[slot].pins += 1
+    .Some(slot)
+}
+
+/// The slot of an entry for one of several readers at once, among whom nothing is pinned: the cache
+/// does not change while they have it.
+pub fn PinCache.lend<V>(c: PinCache<V>, k: str) -> Option<u64> {
+    let slot = c.find(k)?
+    // As late as any so far.
+    c.table[0].slots[slot].touch(c.table[0].clock)
     .Some(slot)
 }
 
@@ -87,7 +102,7 @@ pub fn PinCache.add<V>(mut c: PinCache<V>, move v: V) -> u64 { c.put(PinSlot { v
 /// Take in an entry in the place of any that has its name. Answers its pinned slot.
 pub fn PinCache.insert_pinned<V>(mut c: PinCache<V>, move k: str, move v: V, weight: u64 = 0) -> u64 {
     let stamp = c.tick()
-    let slot = c.put(PinSlot { value: .Some(move v), weight, stamp, pins: 1, name: .Some(k.clone()) })
+    let slot = c.put(PinSlot { value: .Some(move v), weight, stamp: std.sync.Atomic.new(stamp), pins: 1, name: .Some(k.clone()) })
     c.table[0].weight += weight
     if c.table[0].names.insert(move k, slot.to_u32()) is .Some(old) { c.unname(old.to_u64()) }
     if c.table[0].weight > c.budget { c.evict() }
@@ -97,6 +112,14 @@ pub fn PinCache.insert_pinned<V>(mut c: PinCache<V>, move k: str, move v: V, wei
 pub fn PinCache.insert<V>(mut c: PinCache<V>, move k: str, move v: V, weight: u64 = 0) {
     let slot = c.insert_pinned(move k, move v, weight)
     c.unpin(slot)
+}
+
+/// Set the weight of a pinned entry that has grown. One heavier than `most` loses its name.
+pub fn PinCache.reweigh<V>(mut c: PinCache<V>, slot: u64, weight: u64, most: u64) {
+    if c.table[0].slots[slot].name.is_none() { return }
+    c.table[0].weight = c.table[0].weight - c.table[0].slots[slot].weight + weight
+    c.table[0].slots[slot].weight = weight
+    if c.table[0].slots[slot].weight > most { c.drop(slot) } else if c.table[0].weight > c.budget { c.evict() }
 }
 
 pub fn PinCache.unpin<V>(mut c: PinCache<V>, slot: u64) {
@@ -129,7 +152,7 @@ pub fn PinCache.remove<V: std.Storable>(mut c: PinCache<V>, k: str) -> Option<V>
 }
 
 priv fn PinCache.evict<V>(mut c: PinCache<V>) {
-    let used: Vec<(u64, u64)> = [(s.stamp, s.weight) for s in c.table[0].slots if s.name.is_some() && s.pins == 0]
+    let used: Vec<(u64, u64)> = [(c.table[0].slots[i].used(), c.table[0].slots[i].weight) for i in 0..c.table[0].slots.len() if c.table[0].slots[i].name.is_some() && c.table[0].slots[i].pins == 0]
     used.sort()
     let (left, last): (u64, u64) = (c.table[0].weight, 0)
     for u in used {
@@ -137,7 +160,7 @@ priv fn PinCache.evict<V>(mut c: PinCache<V>) {
         left -= u.1
         last = u.0
     }
-    for i in 0..c.table[0].slots.len() { if c.table[0].slots[i].pins == 0 && c.table[0].slots[i].stamp <= last { c.drop(i) } }
+    for i in 0..c.table[0].slots.len() { if c.table[0].slots[i].pins == 0 && c.table[0].slots[i].used() <= last { c.drop(i) } }
 }
 
 priv fn PinCache.drop<V>(mut c: PinCache<V>, slot: u64) {
@@ -166,5 +189,18 @@ pub fn PinCache.pop_first<V: std.Storable>(mut c: PinCache<V>) -> Option<(str, V
     .None
 }
 
+/// Take the entries of `from` that are not here, and drop the others. Nothing in it is pinned.
+pub fn PinCache.absorb<V: std.Storable>(mut c: PinCache<V>, mut from: PinCache<V>) {
+    while from.len() > 0 {
+        let before = from.weight()
+        let .Some(e) = from.pop_first() else { return }
+        if !c.contains(e.0) { c.insert(move e.0, move e.1, before - from.weight()) }
+    }
+}
+
 /// How many slots are pinned; for tests.
-pub fn PinCache.pinned<V>(c: PinCache<V>) -> u64 { if c.table.is_empty() { 0 } else { c.table[0].slots.count { s => s.pins > 0 } } }
+pub fn PinCache.pinned<V>(c: PinCache<V>) -> u64 {
+    let n: u64 = 0
+    if !c.table.is_empty() { for i in 0..c.table[0].slots.len() { if c.table[0].slots[i].pins > 0 { n += 1 } } }
+    n
+}
