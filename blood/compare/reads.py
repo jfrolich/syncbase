@@ -38,7 +38,7 @@ def history(seed, directory):
     kind, words = rng.randrange(3), 'x'*rng.choice([10, 300, 3000])
     args = ['--flush-rows', '1000000', '--compact-l0', str(rng.choice([4, 100, 100])), '--delta-retain', '500']
     servers = [Server(opts.rust, directory/'rust', *args, descriptor=SCHEMA)]
-    servers += [Server(opts.blood, directory/f'blood{mb}', *args, '--cache-mb', mb, descriptor=SCHEMA) for mb in ('0', '1', '256')]
+    servers += [Server(opts.blood, directory/f'blood{mb}', *args, '--cache-mb', mb, descriptor=SCHEMA) for mb in ('0', '1', str(rng.choice([4, 8, 16])), '256')]
     head = 0
     for step in range(rng.randint(4, 14)):
         ops = []
