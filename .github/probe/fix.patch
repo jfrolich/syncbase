@@ -1,0 +1,1068 @@
+diff --git a/blood/core/engine_compact.blood b/blood/core/engine_compact.blood
+index 8c9a892f..0fa4b3d8 100644
+--- a/blood/core/engine_compact.blood
++++ b/blood/core/engine_compact.blood
+@@ -54,7 +54,7 @@ priv fn compact_walk(mut e: SyncbaseEngine, mut j: CompactJob, mut budget: StepB
+     if !budget.check() { j.writer = .Some(move writer); return false }
+     if writer.row_count() > 0 || j.outputs.is_empty() { seal_compact_output(mut j,move writer)? }
+     j.sealed = true
+-    budget.check()
++    budget.alone()
+ }
+ 
+ priv fn compact_manifest(mut e: SyncbaseEngine, mut j: CompactJob) needs { WalStore } fails { ObjectError } {
+diff --git a/blood/core/engine_merge.blood b/blood/core/engine_merge.blood
+index 0f9d0333..f81a0137 100644
+--- a/blood/core/engine_merge.blood
++++ b/blood/core/engine_merge.blood
+@@ -55,7 +55,7 @@ priv fn step_merge(mut e: SyncbaseEngine, mut j: MergeJob, mut budget: StepBudge
+         models.sort()
+         models.dedup()
+         j.deleted = .Some(load_delete_sets(runs,models,e.transformer)?)
+-        if !budget.check() { return .None }
++        if !budget.alone() { return .None }
+     }
+     let next = e.manifest.clone()
+     next.generation += 1
+diff --git a/blood/native-store/files.blood b/blood/native-store/files.blood
+index 350c7687..4c6fce73 100644
+--- a/blood/native-store/files.blood
++++ b/blood/native-store/files.blood
+@@ -68,6 +68,18 @@ fn publish(root: str, path: str, move staged: (str, std.os.Fd)) needs { std.sys.
+     }
+     sync_dir(root)?
+ }
++/// Write a file that nothing names yet. `sync_file` and `sync_dir` make it durable.
++pub fn write_unsynced(path: str, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
++    let fd = std.sys.Fs.open(path, .Truncate) catch { _ => fail .Storage }
++    let written = try std.sys.Fs.write_all(fd, data)
++    std.sys.Fs.close_quiet(move fd)
++    if written.is_err() { std.sys.Fs.remove(path) ?? (); fail .Storage }
++}
++pub fn sync_file(path: str) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
++    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail .Storage }
++    defer std.sys.Fs.close_quiet(move fd)
++    std.sys.Fs.sync(fd, .Stable) catch { _ => fail .Storage }
++}
+ pub fn replace(root: str, name: str, data: [u8]) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+     let path = "$root/$name"
+     publish(root, path, stage(path, data) catch { _ => fail .Storage })?
+diff --git a/blood/native-store/objects.blood b/blood/native-store/objects.blood
+index 39776ee0..84034626 100644
+--- a/blood/native-store/objects.blood
++++ b/blood/native-store/objects.blood
+@@ -1,6 +1,6 @@
+ namespace syncbase.native_store
+ 
+-fn encode(key: [u8]) -> str {
++pub fn encode(key: [u8]) -> str {
+     if key.len() == 0 { return "%" }
+     let out = ""
+     for b in key {
+diff --git a/blood/server/ids.blood b/blood/server/ids.blood
+index 403db10f..2a987de6 100644
+--- a/blood/server/ids.blood
++++ b/blood/server/ids.blood
+@@ -15,8 +15,6 @@ struct SavedIds {
+     priv dir: str
+     /// Oldest first; the last takes the next record.
+     priv files: Vec<IdFile> = []
+-    /// Those of the events in the log, by seq.
+-    priv logged: Vec<(u64,str)> = []
+ }
+ 
+ /// The ids that a workspace had saved when it opened: the files, and where their records are.
+@@ -83,23 +81,16 @@ priv fn check_ids(payload: [u8]) -> (u64,u64,u64) fails { syncbase.core.Error }
+     (seq,count,at)
+ }
+ 
+-/// Keep the ids of an event of the log for when it leaves it.
+-fn SavedIds.keep(mut s: SavedIds, e: syncbase.core.CommittedEvent) {
+-    if e.client_event_id is .Some(id) { s.logged.push((e.seq,id.clone())) }
+-}
+-
+-/// Save the ids of events up to `seq`, which are about to leave the log. After an error the next
+-/// call saves them.
+-fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+-    let n: u64 = 0
+-    while n < s.logged.len() && s.logged[n].0 <= seq { n += 1 }
++/// Save the ids of the next events, in order. After an error they can be saved again.
++fn SavedIds.save(mut s: SavedIds, ids: Vec<(u64,str)>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
++    let n = ids.len()
+     if n == 0 { return }
+     let record = std.bytes.Bytes.new()
+     record.push_u64_le(0)
+     record.push_byte(IDS_VERSION)
+-    syncbase.core.write_varint(mut record,s.logged[n-1].0)
++    syncbase.core.write_varint(mut record,ids[n-1].0)
+     syncbase.core.write_varint(mut record,n)
+-    for i in 0..n { syncbase.core.write_blob(mut record,s.logged[i].1) }
++    for i in 0..n { syncbase.core.write_blob(mut record,ids[i].1) }
+     let len = record.len()-8
+     if len > 4294967295 { fail .Storage }
+     let crc = std.hash.crc32(record.view_of()[8..])
+@@ -108,7 +99,7 @@ fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbas
+     if s.files.is_empty() || s.files[s.files.len()-1].count >= FILE_IDS {
+         let _ = syncbase.native_store.open(s.dir)?
+         let name = ""
+-        name.push_u64_pad_start(s.logged[0].0,20,std.text.Char(48))
++        name.push_u64_pad_start(ids[0].0,20,std.text.Char(48))
+         let path = "${s.dir}/$name.ids"
+         std.sys.Fs.close_quiet(std.sys.Fs.open(path,.Truncate) catch { _ => fail .Storage })
+         syncbase.native_store.sync_dir(s.dir)?
+@@ -126,8 +117,6 @@ fn SavedIds.save(mut s: SavedIds, seq: u64) needs { std.sys.Fs } fails { syncbas
+     }
+     s.files[last].end += record.len()
+     s.files[last].count += n
+-    let i: u64 = 0
+-    s.logged.retain { _ => i += 1; i > n }
+     let count: u64 = 0
+     for f in s.files { count += f.count }
+     while count-s.files[0].count >= MOST_IDS {
+diff --git a/blood/server/jobs.blood b/blood/server/jobs.blood
+index 8a25329b..2c6afbae 100644
+--- a/blood/server/jobs.blood
++++ b/blood/server/jobs.blood
+@@ -1,5 +1,68 @@
+ namespace syncbase.server
+ 
++/// What a slice of a job has yet to do on the disk. It runs with the engine in hand, where every
++/// commit and read would wait for a sync: this is done once the engine is free again, in the order
++/// of the fields, and before the next slice.
++struct Later {
++    /// Objects written and not synced. No manifest names them.
++    files: Vec<str> = []
++    manifest: Option<Vec<u8>> = .None
++    /// Objects that the manifest no longer names.
++    deletes: Vec<str> = []
++    trim: Option<u64> = .None
++}
++layer LaterObjects(later: std.sync.Mutex<Later>, root: str): syncbase.core.ObjectStore needs { std.sys.Fs, syncbase.core.ObjectStore } {
++    fn put(key: str, data: [u8]) fails { syncbase.core.ObjectError } {
++        syncbase.native_store.write_unsynced("$root/${syncbase.native_store.encode(key)}",data)?
++        // A new object may take the name of one that is still to go.
++        later.with { mut l => l.deletes.retain { k => k != key }; l.files.push(key.clone()) }
++    }
++    fn delete(key: str) fails { syncbase.core.ObjectError } {
++        later.with { mut l => l.files.retain { k => k != key }; l.deletes.push(key.clone()) }
++    }
++    ..
++}
++layer LaterWal(later: std.sync.Mutex<Later>, log: std.sync.Mutex<ServerWal>, root: str): syncbase.core.WalStore needs { std.sys.Fs, syncbase.core.WalStore } {
++    fn save_manifest(m: syncbase.core.Manifest) fails { syncbase.core.ObjectError } {
++        if !log.with({ mut w => w.differs(m) }) { return }
++        // Those that this slice wrote; the manifest may name them.
++        sync_objects(later,root)?
++        let bytes = syncbase.core.to_json(m).view_of().to_vec()
++        later.with { mut l => l.manifest = .Some(bytes.clone()) }
++        log.with { mut w => w.saves_later(m) }
++    }
++    fn trim_up_to(seq: u64) fails { syncbase.core.ObjectError } { later.with { mut l => l.trim = .Some(seq) } }
++    ..
++}
++/// Make the objects written so far durable. After an error they may not be.
++priv fn sync_objects(later: std.sync.Mutex<Later>, root: str) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
++    let files = later.with { mut l => std.mem.take(mut l.files) }
++    if files.is_empty() { return }
++    for key in files { syncbase.native_store.sync_file("$root/${syncbase.native_store.encode(key)}")? }
++    syncbase.native_store.sync_dir(root)?
++}
++/// Do what the last slice left on the disk, while commits and reads go on. A job whose objects
++/// cannot be synced is given up. A manifest that cannot be saved stays for the next call: until
++/// then the one on the disk has its objects, and the log every event since.
++priv fn Space.finish_slice(s: Space) needs { std.sys.Fs, syncbase.core.ObjectStore } fails { syncbase.core.ObjectError } {
++    let synced = try sync_objects(s.later,s.objects)
++    if synced.is_err() { provide { LaterObjects(s.later,s.objects) } { s.engine.write { mut e => e.abandon_job() } } }
++    if s.later.with({ mut l => l.manifest.clone() }) is .Some(bytes) {
++        syncbase.native_store.replace(s.path,"manifest.json",bytes)?
++        s.later.with { mut l => l.manifest = .None }
++    }
++    let (deletes,trim) = s.later.with { mut l => (std.mem.take(mut l.deletes),std.mem.replace(mut l.trim,.None)) }
++    for key in deletes { syncbase.core.ObjectStore.delete(key) ?? () }
++    if trim is .Some(seq) && s.log.with({ mut w => w.take_leaving(seq) }) is .Some((ids,leaving)) {
++        let saved = try ids.save(leaving)
++        s.log.with { mut w => w.put_back(move ids,move leaving,saved.is_ok()) }
++        if saved.is_err() { fail .Storage }
++        let removed = s.log.with { mut w => try w.remove_up_to(seq) }
++        if removed.is_err() { fail .Storage }
++    }
++    if synced.is_err() { fail .Storage }
++}
++
+ /// Ends a slice at its end, or from its middle on once the writer wants the engine.
+ layer Deadline(urgent: std.sync.Atomic<bool>, middle: u64): syncbase.core.StepClock needs { std.sys.Clock } {
+     fn expired(id: u64) -> bool {
+@@ -33,9 +96,9 @@ priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut
+     let now = std.sys.Clock.now()
+     let end = now+std.num.min((std.u64.MAX-now)/1000,std.num.max(opts.job_step_us,1u64))*1000
+     let budget = syncbase.core.StepBudget.timed(end)
+-    provide { EngineWal(s.log), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline(s.urgent,if whole { end } else { now+(end-now)/2 }) } {
++    provide { EngineWal(s.log) } { provide { LaterWal(s.later,s.log,s.objects), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline(s.urgent,if whole { end } else { now+(end-now)/2 }) } {
+         let _ = e.step_job(mut budget)?
+-    }
++    } }
+     if e.manifest.generation != generation {
+         let left: Vec<str> = [g.id.clone() for g in e.manifest.segments]
+         for id in before { if !left.contains(id) { s.blocks.forget(id) } }
+@@ -47,17 +110,27 @@ priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut
+ /// Run a slice of a job, once the writer has had the engine if it wants it. `None` if it failed:
+ /// the engine is as before and the next commit tries again.
+ fn Space.step(s: Space, opts: Options, mut force: bool) -> Option<bool> needs { std.sys.Clock, std.sys.Fs } {
++    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
++        s.stepping.with { mut _one =>
++            // Only a slice that failed left anything.
++            if (try s.finish_slice()).is_err() { return .None }
++            let more = s.slice_when_free(opts,mut force)
++            if (try s.finish_slice()).is_err() { return .None }
++            more
++        }
++    }
++}
++fn Space.slice_when_free(s: Space, opts: Options, mut force: bool) -> Option<bool> needs { std.sys.Clock, std.sys.Fs, syncbase.core.ObjectStore, syncbase.core.BlockHost } {
+     let until = std.sys.Clock.now()+4000*std.num.min(opts.job_step_us,1000000u64)
+     let late = false
+     while !late && (s.urgent.load(.Acquire) || s.engine.wanted()) {
+         std.sys.Clock.sleep(std.time.Duration { ns: 20000 })
+         late = std.sys.Clock.now() >= until
+     }
+-    let more = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
++    provide { LaterObjects(s.later,s.objects) } {
+         s.engine.write { mut e =>
+             let result: Option<bool> = try slice(s,mut e,opts,mut force,late)
+             result
+         }
+     }
+-    more
+ }
+diff --git a/blood/server/space.blood b/blood/server/space.blood
+index b5b6fc7c..33cae103 100644
+--- a/blood/server/space.blood
++++ b/blood/server/space.blood
+@@ -32,10 +32,14 @@ fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -
+ 
+ /// One workspace, shared by every thread. Each part has a lock of its own. Who needs several
+ /// takes them in the order of the fields, and nobody waits for the network or a sync of the log
+-/// under any of them.
++/// under any of them, or for a sync of a job under any but the first.
+ struct Space {
+     id: str
++    path: str
+     objects: str
++    /// Held for a slice of a job and what it leaves to do on the disk.
++    stepping: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
++    later: std.sync.Mutex<Later> = std.sync.Mutex.new(Later {})
+     /// Decoded blocks of rows, for the writer, the jobs and all readers. Their locks are held for a
+     /// moment, under any of the others.
+     blocks: Blocks
+@@ -89,14 +93,16 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
+     let old = log.with { mut w => std.mem.replace(mut w.old_ids,OldIds {}) }
+     known.reserve(old.count)
+     old.each(head) { id => known.add_id(id) }
+-    log.with { mut w => for h in events { w.ids.keep(h.event) } }
++    log.with { mut w => for h in events { w.keep_id(h.event) } }
+     for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
+-    Space { id: id.clone(), objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
++    Space { id: id.clone(), path, objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
+         known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
+         engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
+ }
+ fn Space.close(move s: Space) needs { std.sys.Fs } {
+-    match s { Space { blocks, caches, known, warm, engine, log, syncer, recent, .. } => {
++    match s { Space { stepping, later, blocks, caches, known, warm, engine, log, syncer, recent, .. } => {
++        let _ = stepping.into_inner()
++        let _ = later.into_inner()
+         blocks.close()
+         caches.close()
+         let _ = known.into_inner()
+diff --git a/blood/server/space_tests.blood b/blood/server/space_tests.blood
+index 478d75d2..c231d847 100644
+--- a/blood/server/space_tests.blood
++++ b/blood/server/space_tests.blood
+@@ -330,6 +330,17 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
+             if more.is_none() { failed += 1 }
+             if s.log.with({ mut w => w.files_after(0).is_empty() }) { emptied += 1 }
+             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
++            if more.is_none() {
++                // Its objects may not be on the disk: no later slice may publish it.
++                assert s.engine.read({ e => e.job_kind().is_none() })
++                // The next flush takes what this one left, or the next process does.
++                if at % 2 == 0 {
++                    assert repeat(s,"more",opts).is_empty()
++                    force = true
++                    while s.step(opts,mut force) ?? false {}
++                    assert s.log.with({ mut w => w.files_after(0).is_empty() })
++                }
++            }
+         }
+         // What the log had when it was opened goes the same way.
+         for last in [false,true] {
+@@ -344,3 +355,38 @@ test "a commit repeated after a flush and a restart is acknowledged, whichever w
+     } } }
+     assert failed > 5 && emptied > 40
+ }
++
++test "a power loss between a slice of a job and its syncs, or amid them, loses no commit" {
++    let opts = Options { auth: .Dev, wal_fsync: true }
++    opts.schema.add_model(syncbase.core.ModelSchema { name: "m" })
++    let (flushed,waited): (u64,u64) = (0,0)
++    for cut in 0..14u64 { for seed in 1..5u64 { provide { std.sim.SimDisk, std.sys.Clock.Live } { provide { std.sys.SimFs } {
++        {
++            let s = Space.open("/d","w",opts)?
++            defer s.close()
++            for id in ["a","b","c"] {
++                assert repeat(s,id,opts).is_empty()
++                assert s.log.with({ mut w => (try w.sync()).is_ok() })
++                let force = true
++                if id == "b" { while s.step(opts,mut force) ?? false {} }
++            }
++            // Every other time the slices are all there is: none of what they leave is done.
++            let force = true
++            for i in 0..cut {
++                if i+1 == cut && cut % 2 == 1 {
++                    provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { let _ = s.slice_when_free(opts,mut force) }
++                    if s.later.with({ mut l => l.manifest.is_some() }) { waited += 1 }
++                } else { let _ = s.step(opts,mut force) }
++            }
++        }
++        std.sim.Disk.crash(seed)
++        let s = Space.open("/d","w",opts)?
++        defer s.close()
++        for id in ["a","b","c"] { assert repeat(s,id,opts) == [id.clone()] }
++        assert s.head() == 3
++        if s.engine.read({ e => e.manifest.flushed_seq }) == 3 { flushed += 1 }
++        let user = User { user_id: "a", workspace_id: "w", sync_groups: [] }
++        assert std.text.from_utf8_lossy(read_call(s,user,.Bootstrap(["m"]),false,opts).body).contains(rid(1))
++    } } } }
++    assert flushed > 0 && flushed < 56 && waited > 0
++}
+diff --git a/blood/server/wal.blood b/blood/server/wal.blood
+index d75009c1..6dfbedff 100644
+--- a/blood/server/wal.blood
++++ b/blood/server/wal.blood
+@@ -29,7 +29,9 @@ pub linear struct ServerWal {
+     /// Whom the events that are about to come are for, by seq.
+     priv staged: std.BTreeMap<u64,EventGroups> = std.BTreeMap.new<u64,EventGroups>()
+     priv saved: Option<syncbase.core.Manifest> = .None
+-    ids: SavedIds
++    priv ids: SavedIds
++    /// The ids of the events in the log, by seq.
++    priv logged: Vec<(u64,str)> = []
+     /// The ids that were saved when the log was opened.
+     old_ids: OldIds
+ }
+@@ -125,7 +127,7 @@ pub fn ServerWal.append(mut log: ServerWal, events: Vec<syncbase.core.CommittedE
+     log.torn = false
+     log.used = end
+     log.last = std.num.max(log.last,events[events.len()-1].seq)
+-    for e in events { log.ids.keep(e) }
++    for e in events { log.keep_id(e) }
+ }
+ 
+ priv fn scan(path: str, last: bool, cut: bool, after: u64, mut out: Vec<History>) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+@@ -201,14 +203,46 @@ fn read_files(files: Vec<(u64,str)>, after: u64) -> Vec<History> needs { std.sys
+ /// The newest event the log holds.
+ fn ServerWal.last_seq(log: ServerWal) -> u64 { log.last }
+ 
++/// Keep the id of an event of the log for when it leaves it.
++fn ServerWal.keep_id(mut log: ServerWal, e: syncbase.core.CommittedEvent) {
++    if e.client_event_id is .Some(id) { log.logged.push((e.seq,id.clone())) }
++}
++/// How many of the oldest files hold only events up to `seq`, and the last event of those.
++priv fn ServerWal.covered(log: ServerWal, seq: u64) -> (u64,u64) {
++    if log.last > 0 && log.last <= seq { return (log.files.len(),log.last) }
++    let (n,last): (u64,u64) = (0,0)
++    while n+1 < log.files.len() && (seq == std.u64.MAX || log.files[n+1].0 <= seq+1) { n += 1; last = log.files[n].0.saturating_sub(1) }
++    (n,last)
++}
++/// Take the ids of the events that a trim up to `seq` takes from the log, and the files for them,
++/// to save them without the lock of the log. None if nothing goes.
++fn ServerWal.take_leaving(mut log: ServerWal, seq: u64) -> Option<(SavedIds,Vec<(u64,str)>)> {
++    let (n,last) = log.covered(seq)
++    if n == 0 { return .None }
++    let leaving: Vec<(u64,str)> = []
++    let left: Vec<(u64,str)> = []
++    for pair in move std.mem.take(mut log.logged) { if pair.0 <= last { leaving.push(move pair) } else { left.push(move pair) } }
++    log.logged = left
++    .Some((std.mem.replace(mut log.ids,SavedIds { dir: "" }),leaving))
++}
++/// Give back what `take_leaving` took, with the ids unless they were saved.
++fn ServerWal.put_back(mut log: ServerWal, move ids: SavedIds, move leaving: Vec<(u64,str)>, saved: bool) {
++    log.ids = move ids
++    if saved { return }
++    for pair in move std.mem.take(mut log.logged) { leaving.push(move pair) }
++    log.logged = move leaving
++}
+ pub fn ServerWal.trim_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+-    // The oldest files that hold only events up to `seq`, and the last event of those.
+-    let (covered,last): (u64,u64) = (0,0)
+-    if log.last > 0 && log.last <= seq { covered = log.files.len(); last = log.last }
+-    else { while covered+1 < log.files.len() && (seq == std.u64.MAX || log.files[covered+1].0 <= seq+1) { covered += 1; last = log.files[covered].0.saturating_sub(1) } }
+-    if covered == 0 { return }
++    let .Some((ids,leaving)) = log.take_leaving(seq) else { return }
+     // From the log to the files of ids: a crash leaves them in one or the other.
+-    log.ids.save(last)?
++    let saved = try ids.save(leaving)
++    log.put_back(move ids,move leaving,saved.is_ok())
++    if saved.is_err() { fail .Storage }
++    log.remove_up_to(seq)?
++}
++/// Delete the files that hold only events up to `seq`, whose ids are saved.
++fn ServerWal.remove_up_to(mut log: ServerWal, seq: u64) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
++    let covered = log.covered(seq).0
+     let removed: u64 = 0
+     defer {
+         log.first = .None
+@@ -233,9 +267,12 @@ priv fn same(a: syncbase.core.Manifest, b: syncbase.core.Manifest) -> bool {
+         a.schema_version == b.schema_version && a.replica == b.replica && a.replay == b.replay &&
+         a.segments == b.segments && a.index == b.index
+ }
++/// Whether `m` has to be saved. The log gives the head after a restart: a commit alone saves nothing.
++fn ServerWal.differs(log: ServerWal, m: syncbase.core.Manifest) -> bool { if log.saved is .Some(old) { !same(old,m) } else { true } }
++/// `Later` has the manifest.
++fn ServerWal.saves_later(mut log: ServerWal, m: syncbase.core.Manifest) { log.saved = .Some(m.clone()) }
+ pub fn ServerWal.save_manifest(mut log: ServerWal, m: syncbase.core.Manifest) needs { std.sys.Fs } fails { syncbase.core.ObjectError } {
+-    // The log gives the head after a restart: a commit alone saves nothing.
+-    if log.saved is .Some(old) && same(old,m) { return }
++    if !log.differs(m) { return }
+     provide { syncbase.native_store.FsWalStore(log.root.clone()) } { syncbase.core.WalStore.save_manifest(m)? }
+     log.saved = .Some(m.clone())
+ }
+diff --git a/crates/syncbase-core/src/engine_jobs.rs b/crates/syncbase-core/src/engine_jobs.rs
+index 65d90175..b11548ac 100644
+--- a/crates/syncbase-core/src/engine_jobs.rs
++++ b/crates/syncbase-core/src/engine_jobs.rs
+@@ -1404,7 +1404,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
+                 self.seal_compact_output(j, last)?;
+             }
+             j.segment = j.outputs.last().cloned();
+-            if !budget.check() {
++            if !budget.alone() {
+                 return Ok(None);
+             }
+         }
+@@ -1507,7 +1507,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
+                 models.iter().cloned(),
+                 self.block_transformer(),
+             )?);
+-            if !budget.check() {
++            if !budget.alone() {
+                 return Ok(None);
+             }
+         }
+diff --git a/crates/syncbase-core/src/storage.rs b/crates/syncbase-core/src/storage.rs
+index d5850828..7f475bdd 100644
+--- a/crates/syncbase-core/src/storage.rs
++++ b/crates/syncbase-core/src/storage.rs
+@@ -845,6 +845,18 @@ mod fs {
+         fn path(&self, key: &str) -> PathBuf {
+             self.root.join(encode_key(key))
+         }
++
++        /// Write a new object that nothing names yet. It is durable once the
++        /// caller has synced the file and the directory.
++        pub fn put_unsynced(&self, key: &str, data: &[u8]) -> Result<File> {
++            let path = self.path(key);
++            File::create(&path)
++                .and_then(|mut f| f.write_all(data).map(|()| f))
++                .map_err(|e| {
++                    let _ = fs::remove_file(&path);
++                    io_err(key, e)
++                })
++        }
+     }
+ 
+     impl ObjectStore for FsObjectStore {
+diff --git a/crates/syncbase-server/src/lib.rs b/crates/syncbase-server/src/lib.rs
+index 5fefeefc..54abd0a3 100644
+--- a/crates/syncbase-server/src/lib.rs
++++ b/crates/syncbase-server/src/lib.rs
+@@ -14,6 +14,7 @@ pub mod emit;
+ pub mod http;
+ mod ids;
+ mod net;
++mod objects;
+ pub mod schema;
+ pub mod value;
+ pub mod wal;
+diff --git a/crates/syncbase-server/src/objects.rs b/crates/syncbase-server/src/objects.rs
+new file mode 100644
+index 00000000..7a9fbd08
+--- /dev/null
++++ b/crates/syncbase-server/src/objects.rs
+@@ -0,0 +1,62 @@
++//! The segment and index files of a workspace: an [`ObjectStore`] whose syncs and
++//! deletes the job thread does without the engine's lock ([`ServerWal`] keeps
++//! them until then, since their order with the manifest matters).
++
++use std::path::Path;
++use std::sync::Arc;
++
++use syncbase_core::{FsObjectStore, ObjectStore, Result};
++
++use crate::wal::ServerWal;
++
++#[derive(Clone)]
++pub struct ServerObjects {
++    fs: Arc<FsObjectStore>,
++    wal: ServerWal,
++}
++
++impl ServerObjects {
++    pub fn open(root: &Path, wal: ServerWal) -> Result<Self> {
++        let fs = Arc::new(FsObjectStore::open(root.join("objects"))?);
++        Ok(Self { fs, wal })
++    }
++
++    /// [`ServerWal::finish_step`].
++    pub(crate) fn finish_step(&self) -> Result<()> {
++        self.wal.finish_step(|key| {
++            let _ = self.fs.delete(key);
++        })
++    }
++}
++
++impl ObjectStore for ServerObjects {
++    /// Durable once a manifest that names it is saved.
++    fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
++        self.wal
++            .sync_later(key, self.fs.put_unsynced(key, &data)?);
++        Ok(())
++    }
++
++    fn get(&self, key: &str) -> Result<Vec<u8>> {
++        self.fs.get(key)
++    }
++
++    fn get_range(&self, key: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
++        self.fs.get_range(key, offset, len)
++    }
++
++    fn len(&self, key: &str) -> Result<u64> {
++        self.fs.len(key)
++    }
++
++    fn delete(&self, key: &str) -> Result<()> {
++        if self.wal.delete_later(key) {
++            return Ok(());
++        }
++        self.fs.delete(key)
++    }
++
++    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
++        self.fs.list_prefix(prefix)
++    }
++}
+diff --git a/crates/syncbase-server/src/wal.rs b/crates/syncbase-server/src/wal.rs
+index e17d38d7..2b69d693 100644
+--- a/crates/syncbase-server/src/wal.rs
++++ b/crates/syncbase-server/src/wal.rs
+@@ -90,21 +90,43 @@ pub struct ServerWal {
+ 
+ struct Inner {
+     dir: PathBuf,
++    objects: PathBuf,
+     manifest_path: PathBuf,
+     /// `fdatasync` in [`ServerWal::sync`] (`--wal-fsync`).
+     fsync: bool,
+     /// [`ROTATE_BYTES`].
+     rotate: u64,
+     files: Mutex<Files>,
++    /// Taken before `ids`, and never by an append: a save syncs.
++    saved_ids: Mutex<SavedIds>,
+     ids: Mutex<Ids>,
+     /// Groups of events about to be appended, by seq ([`ServerWal::stage_groups`]).
+     pending: Mutex<HashMap<u64, EventGroups>>,
+-    /// The manifest as last written to disk (`head_seq` aside).
++    /// The manifest as last written to disk, or as [`Later`] has it (`head_seq` aside).
+     saved: Mutex<Option<Manifest>>,
++    /// Held while the manifest is written.
++    writing: Mutex<()>,
++    later: Mutex<Later>,
+     #[cfg(test)]
+     faults: Faults,
+ }
+ 
++/// What a step of a job has yet to do on the disk. It runs under the engine's
++/// lock, where every commit and read would wait for a sync: the job thread does
++/// these when it has let go of the lock, in the order of the fields, and before
++/// the next step.
++#[derive(Default)]
++struct Later {
++    /// A step runs.
++    step: bool,
++    /// Objects written and not synced. No manifest names them.
++    files: Vec<(String, File)>,
++    manifest: Option<Vec<u8>>,
++    /// Objects that the manifest no longer names.
++    deletes: Vec<String>,
++    trim: Option<u64>,
++}
++
+ fn broken() -> Error {
+     Error::Storage("the log could not be synced; restart the server".into())
+ }
+@@ -119,6 +141,10 @@ pub(crate) struct Faults {
+     pub sync: std::sync::atomic::AtomicBool,
+     /// A sync waits while a test holds this.
+     pub hold: Mutex<()>,
++    /// The same for the syncs of jobs.
++    pub hold_jobs: Mutex<()>,
++    /// The sync of a job that fails, counted down from here (0: none).
++    pub job_sync: std::sync::atomic::AtomicUsize,
+ }
+ 
+ impl Inner {
+@@ -151,6 +177,21 @@ impl Inner {
+         f.sync_data().map_err(|e| io(&self.dir, e))
+     }
+ 
++    /// `fsync` a file that a job wrote.
++    fn sync_job(&self, f: &File) -> std::io::Result<()> {
++        #[cfg(test)]
++        {
++            let _held = self.faults.hold_jobs.lock();
++            let left = &self.faults.job_sync;
++            let n = left.load(std::sync::atomic::Ordering::SeqCst);
++            left.store(n.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
++            if n == 1 {
++                return Err(ErrorKind::Other.into());
++            }
++        }
++        f.sync_all()
++    }
++
+     /// Zero-fill `f` from `from` to the next [`PREALLOC_BYTES`] boundary at or
+     /// past `end`; returns the new end (the next `fdatasync` makes its size durable).
+     fn zero_fill(&self, f: &File, from: u64, end: u64) -> std::io::Result<u64> {
+@@ -168,7 +209,6 @@ impl Inner {
+ 
+ /// The client event ids of the workspace's commits.
+ struct Ids {
+-    saved: SavedIds,
+     /// What was saved when the log was opened ([`ServerWal::saved_ids`]).
+     old: Vec<(u64, String)>,
+     /// Those of the events in the WAL, by seq.
+@@ -228,6 +268,7 @@ impl ServerWal {
+         Ok(Self {
+             inner: Arc::new(Inner {
+                 dir,
++                objects: root.join("objects"),
+                 manifest_path: root.join("manifest.json"),
+                 fsync,
+                 rotate: ROTATE_BYTES,
+@@ -235,13 +276,15 @@ impl ServerWal {
+                     list,
+                     ..Files::default()
+                 }),
++                saved_ids: Mutex::new(saved),
+                 ids: Mutex::new(Ids {
+-                    saved,
+                     old,
+                     logged: VecDeque::new(),
+                 }),
+                 pending: Mutex::new(HashMap::new()),
+                 saved: Mutex::new(None),
++                writing: Mutex::new(()),
++                later: Mutex::new(Later::default()),
+                 #[cfg(test)]
+                 faults: Faults::default(),
+             }),
+@@ -267,6 +310,62 @@ impl ServerWal {
+         Ok(())
+     }
+ 
++    /// Whether a step of a job runs, which leaves its work on the disk for
++    /// [`Self::sync_objects`] and [`Self::finish_step`].
++    pub(crate) fn set_step(&self, runs: bool) {
++        self.inner.later.lock().step = runs;
++    }
++
++    /// Whether an object is to be deleted later.
++    pub(crate) fn delete_later(&self, key: &str) -> bool {
++        let mut later = self.inner.later.lock();
++        later.files.retain(|(k, _)| k != key);
++        if later.step {
++            later.deletes.push(key.to_string());
++        }
++        later.step
++    }
++
++    pub(crate) fn sync_later(&self, key: &str, f: File) {
++        let mut later = self.inner.later.lock();
++        // A new object may take the name of one that is still to go.
++        later.deletes.retain(|k| k != key);
++        later.files.push((key.to_string(), f));
++    }
++
++    /// Make the objects written so far durable. After an error they may not be.
++    pub(crate) fn sync_objects(&self) -> Result<()> {
++        let files = std::mem::take(&mut self.inner.later.lock().files);
++        if files.is_empty() {
++            return Ok(());
++        }
++        let dir = &self.inner.objects;
++        for (_, f) in &files {
++            self.inner.sync_job(f).map_err(|e| io(dir, e))?;
++        }
++        sync_dir(dir)
++    }
++
++    /// Do what the last step left, once its objects are durable. A manifest that
++    /// cannot be saved stays for the next call: until then the one on the disk
++    /// has its objects, and the log every event since.
++    pub(crate) fn finish_step(&self, delete: impl Fn(&str)) -> Result<()> {
++        {
++            let _writing = self.inner.writing.lock();
++            let bytes = self.inner.later.lock().manifest.clone();
++            if let Some(bytes) = bytes {
++                self.inner.write_manifest(&bytes)?;
++                self.inner.later.lock().manifest = None;
++            }
++        }
++        let (deletes, trim) = {
++            let mut later = self.inner.later.lock();
++            (std::mem::take(&mut later.deletes), later.trim.take())
++        };
++        deletes.iter().for_each(|key| delete(key));
++        trim.map_or(Ok(()), |seq| self.inner.trim(seq))
++    }
++
+     /// The newest event the log holds.
+     pub fn last_seq(&self) -> u64 {
+         self.inner.files.lock().last_seq
+@@ -345,14 +444,66 @@ impl Ids {
+             self.logged.push_back((ev.seq, id.clone()));
+         }
+     }
++}
+ 
++impl Inner {
+     /// Save the ids of events up to `seq`, which are about to leave the WAL.
+-    fn save(&mut self, seq: u64) -> Result<()> {
+-        let n = self.logged.partition_point(|(s, _)| *s <= seq);
+-        self.saved.save(&self.logged.make_contiguous()[..n])?;
+-        self.logged.drain(..n);
++    fn save_ids(&self, seq: u64) -> Result<()> {
++        let mut saved = self.saved_ids.lock();
++        let leaving: Vec<_> = {
++            let logged = &mut self.ids.lock().logged;
++            let n = logged.partition_point(|(s, _)| *s <= seq);
++            logged.drain(..n).collect()
++        };
++        let result = saved.save(&leaving);
++        if result.is_err() {
++            let logged = &mut self.ids.lock().logged;
++            leaving.into_iter().rev().for_each(|id| logged.push_front(id));
++        }
++        result
++    }
++
++    /// Delete the files that hold only events up to `seq`. Appends and syncs go
++    /// on meanwhile.
++    fn trim(&self, seq: u64) -> Result<()> {
++        let (n, last) = self.files.lock().covered(seq);
++        if n == 0 {
++            return Ok(());
++        }
++        self.save_ids(last)?;
++        let mut files = self.files.lock();
++        // The open file may have got a newer event since.
++        let (n, _) = files.covered(seq);
++        for _ in 0..n {
++            let path = &files.list[0].1;
++            match fs::remove_file(path) {
++                Ok(()) => {}
++                Err(e) if e.kind() == ErrorKind::NotFound => {}
++                Err(e) => return Err(io(path, e)),
++            }
++            files.list.remove(0);
++            if files.list.is_empty() {
++                files.current = None;
++                files.current_len = 0;
++                files.allocated = 0;
++                files.torn = false;
++            }
++        }
+         Ok(())
+     }
++
++    fn write_manifest(&self, bytes: &[u8]) -> Result<()> {
++        let path = &self.manifest_path;
++        let tmp = path.with_extension("json.tmp");
++        (|| -> std::io::Result<()> {
++            let mut f = File::create(&tmp)?;
++            f.write_all(bytes)?;
++            self.sync_job(&f)?;
++            fs::rename(&tmp, path)
++        })()
++        .map_err(|e| io(path, e))?;
++        path.parent().map_or(Ok(()), sync_dir)
++    }
+ }
+ 
+ impl Files {
+@@ -870,29 +1021,13 @@ impl WalStore for ServerWal {
+     }
+ 
+     fn trim_up_to(&self, seq: u64) -> Result<()> {
+-        let (n, last) = self.inner.files.lock().covered(seq);
+-        if n == 0 {
++        let mut later = self.inner.later.lock();
++        if later.step {
++            later.trim = Some(seq);
+             return Ok(());
+         }
+-        // Nothing appends meanwhile (the engine does either), and syncs go on.
+-        self.inner.ids.lock().save(last)?;
+-        let mut files = self.inner.files.lock();
+-        for _ in 0..n {
+-            let path = &files.list[0].1;
+-            match fs::remove_file(path) {
+-                Ok(()) => {}
+-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+-                Err(e) => return Err(io(path, e)),
+-            }
+-            files.list.remove(0);
+-            if files.list.is_empty() {
+-                files.current = None;
+-                files.current_len = 0;
+-                files.allocated = 0;
+-                files.torn = false;
+-            }
+-        }
+-        Ok(())
++        drop(later);
++        self.inner.trim(seq)
+     }
+ 
+     fn load_manifest(&self) -> Result<Manifest> {
+@@ -917,19 +1052,18 @@ impl WalStore for ServerWal {
+         if saved.as_ref() == Some(manifest) {
+             return Ok(());
+         }
+-        let path = &self.inner.manifest_path;
+-        let tmp = path.with_extension("json.tmp");
+         let bytes =
+             serde_json::to_vec(manifest).map_err(|e| Error::Serialization(e.to_string()))?;
+-        (|| -> std::io::Result<()> {
+-            let mut f = File::create(&tmp)?;
+-            f.write_all(&bytes)?;
+-            f.sync_all()?;
+-            fs::rename(&tmp, path)
+-        })()
+-        .map_err(|e| io(path, e))?;
+-        if let Some(parent) = path.parent() {
+-            sync_dir(parent)?;
++        // It may name them.
++        self.sync_objects()?;
++        let mut later = self.inner.later.lock();
++        if later.step {
++            later.manifest = Some(bytes);
++        } else {
++            drop(later);
++            let _writing = self.inner.writing.lock();
++            self.inner.write_manifest(&bytes)?;
++            self.inner.later.lock().manifest = None;
+         }
+         *saved = Some(manifest.clone());
+         Ok(())
+diff --git a/crates/syncbase-server/src/workspace.rs b/crates/syncbase-server/src/workspace.rs
+index dc7a938c..a32c8d98 100644
+--- a/crates/syncbase-server/src/workspace.rs
++++ b/crates/syncbase-server/src/workspace.rs
+@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
+ 
+ use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+ use syncbase_core::{
+-    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue, FsObjectStore,
++    subscription_hash, AggregateResult, CommittedEvent, Error, FieldValue,
+     IndexExplain, JobRequest, JobStep, ModelSchema, MutationOp, QueryResult,
+     QuerySpec, RejectedEvent, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, StepBudget,
+     SyncFilter, SyncbaseEngine, Value,
+@@ -45,9 +45,10 @@ use tokio::sync::{broadcast, oneshot, watch};
+ 
+ use crate::auth::Auth;
+ use crate::ids::MOST_IDS;
++use crate::objects::ServerObjects;
+ use crate::wal::{sync_dir, Audience, EventGroups, Route, ServerWal};
+ 
+-pub type Engine = SyncbaseEngine<FsObjectStore, ServerWal>;
++pub type Engine = SyncbaseEngine<ServerObjects, ServerWal>;
+ 
+ /// Commit groups a live connection may fall behind before it is told to catch up.
+ const LIVE_BACKLOG: usize = 1024;
+@@ -335,6 +336,7 @@ struct History {
+ pub struct Workspace {
+     engine: RwLock<Engine>,
+     wal: ServerWal,
++    objects: ServerObjects,
+     schema: SchemaDescriptor,
+     opts: Options,
+     commits: Mutex<Option<mpsc::Sender<(CommitRequest, Reply)>>>,
+@@ -359,13 +361,13 @@ impl Workspace {
+     /// and job threads.
+     pub fn open(dir: &Path, schema: SchemaDescriptor, opts: Options) -> Result<Arc<Self>> {
+         let wal = ServerWal::open(dir, opts.wal_fsync)?;
+-        let objects = FsObjectStore::open(dir.join("objects"))?;
++        let objects = ServerObjects::open(dir, wal.clone())?;
+         // Whoever made these may have died before it synced them.
+         sync_dir(dir)?;
+         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+             sync_dir(parent)?;
+         }
+-        let mut engine = SyncbaseEngine::open(schema.clone(), objects, wal.clone())?;
++        let mut engine = SyncbaseEngine::open(schema.clone(), objects.clone(), wal.clone())?;
+         engine.set_defer_jobs(true);
+         engine.set_block_cache_bytes(opts.cache_bytes);
+         // Client retries stay idempotent across a restart, and `/sync/delta`
+@@ -398,6 +400,7 @@ impl Workspace {
+         let ws = Arc::new(Self {
+             engine: RwLock::new(engine),
+             wal,
++            objects,
+             schema,
+             opts,
+             commits: Mutex::new(Some(tx)),
+@@ -1106,6 +1109,19 @@ impl Workspace {
+         false
+     }
+ 
++    /// Do what the last step of a job left to do on the disk, while commits and
++    /// reads go on. A job whose objects cannot be synced is given up.
++    fn finish_step(&self) -> Result<()> {
++        let synced = self.wal.sync_objects();
++        if synced.is_err() {
++            let mut engine = self.engine.write();
++            self.wal.set_step(true);
++            engine.abandon_job();
++            self.wal.set_step(false);
++        }
++        synced.and(self.objects.finish_step())
++    }
++
+     fn job_loop(&self) {
+         loop {
+             let force_flush = {
+@@ -1131,11 +1147,21 @@ impl Workspace {
+                     self.jobs.lock().error = Some(e.to_string());
+                     break;
+                 }
++                if let Err(e) = self.finish_step() {
++                    self.jobs.lock().error = Some(e.to_string());
++                    break;
++                }
+                 let waited_out = self.yield_to_writer();
+                 let mut engine = self.engine.write();
+                 if engine.job_kind().is_none() {
+                     let Some(req) = self.next_job(&engine, force) else {
++                        self.wal.set_step(true);
+                         engine.reclaim_step(usize::MAX);
++                        self.wal.set_step(false);
++                        drop(engine);
++                        if let Err(e) = self.finish_step() {
++                            self.jobs.lock().error = Some(e.to_string());
++                        }
+                         break;
+                     };
+                     if req == JobRequest::Flush {
+@@ -1161,8 +1187,10 @@ impl Workspace {
+                     now >= deadline
+                         || (now >= preempt_from && self.writer_wants_engine.load(Ordering::Acquire))
+                 };
++                self.wal.set_step(true);
+                 let step = engine.step_job(&mut StepBudget::timed(&expired));
+                 engine.reclaim_step(256);
++                self.wal.set_step(false);
+                 // Hand the lock to whoever waits (readers, the writer) rather than take it again.
+                 RwLockWriteGuard::unlock_fair(engine);
+                 if let Err(e) = step {
+@@ -1550,6 +1578,68 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&root);
+     }
+ 
++    /// The disk takes as long as it wants over a flush: that is no wait for others.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn commits_and_reads_go_on_while_a_job_syncs() {
++        let root = temp("slow-job");
++        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
++        ws.commit(put("1")).await.unwrap();
++        let held = ws.wal.faults().hold_jobs.lock();
++        let flush = {
++            let ws = ws.clone();
++            std::thread::spawn(move || ws.flush())
++        };
++        while ws.engine.read().job_kind().is_none() {
++            std::thread::yield_now();
++        }
++        for id in ["2", "3", "4"] {
++            let commit = ws.commit(put(id));
++            let done = tokio::time::timeout(Duration::from_secs(5), commit).await;
++            done.expect("not held up").unwrap();
++            assert_eq!(rows(&ws).unwrap().to_string(), id);
++        }
++        assert!(!flush.is_finished());
++        drop(held);
++        flush.join().unwrap().unwrap();
++        ws.close();
++        let _ = std::fs::remove_dir_all(&root);
++    }
++
++    #[tokio::test]
++    async fn a_flush_loses_nothing_whichever_of_its_syncs_fails() {
++        let root = temp("job-sync");
++        let mut failed = 0;
++        for at in 1..8 {
++            let _ = std::fs::remove_dir_all(&root);
++            let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
++            ws.commit(put("1")).await.unwrap();
++            ws.flush().unwrap();
++            ws.commit(put("2")).await.unwrap();
++            ws.wal.faults().job_sync.store(at, Ordering::SeqCst);
++            failed += usize::from(ws.flush().is_err());
++            ws.wal.faults().job_sync.store(0, Ordering::SeqCst);
++            // Its objects may not be on the disk: no later step may publish it.
++            assert!(ws.engine.read().job_kind().is_none(), "{at}");
++            ws.settle().unwrap();
++            // As a crash finds it: what the log lost, a manifest has.
++            let copy = temp("job-sync-copy");
++            let run = std::process::Command::new("cp").arg("-r").args([&root, &copy]).status();
++            assert!(run.unwrap().success());
++            let after = Workspace::open(&copy, schema(), Options::default()).unwrap();
++            assert_eq!(rows(&after).unwrap(), 2, "{at}");
++            after.close();
++            ws.commit(put("3")).await.unwrap();
++            ws.flush().unwrap();
++            ws.close();
++            let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
++            assert_eq!(rows(&ws).unwrap(), 3, "{at}");
++            ws.close();
++            let _ = std::fs::remove_dir_all(&copy);
++        }
++        assert!(failed >= 3, "{failed}");
++        let _ = std::fs::remove_dir_all(&root);
++    }
++
+     #[tokio::test]
+     async fn reads_wait_for_the_sync_of_what_they_saw() {
+         use crate::http;
+@@ -1817,6 +1907,20 @@ mod tests {
+         let ws = open();
+         known(&ws, &["1", "2", "3", "4"]).await;
+         assert_eq!(ws.head_seq(), 4);
++
++        // The ids that could not be saved go with those of the next flush.
++        let (ids, away) = (root.join("ids"), root.join("away"));
++        std::fs::rename(&ids, &away).unwrap();
++        std::fs::write(&ids, "").unwrap();
++        ws.commit(put("5")).await.unwrap();
++        ws.flush().unwrap_err();
++        std::fs::remove_file(&ids).unwrap();
++        std::fs::rename(&away, &ids).unwrap();
++        ws.commit(put("6")).await.unwrap();
++        ws.flush().unwrap();
++        ws.close();
++        let ws = open();
++        known(&ws, &["1", "2", "3", "4", "5", "6"]).await;
+         ws.close();
+         let _ = std::fs::remove_dir_all(&root);
+     }

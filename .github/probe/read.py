@@ -1,11 +1,11 @@
 # For each run: the slowest commit, and the syncs while it waited. A sync by "jobs" is one under the engine's lock.
 import sys, glob, re, collections
 def kind(p):
-    if '/wal' in p and p.endswith('.wal'): return 'log'
+    if p.endswith(('.wal','/wal')): return 'log'
     return 'job'
 rows=[]
 for f in sorted(glob.glob(sys.argv[1]+'/*.out')):
-    commits=[tuple(map(int,l.split()[1:3])) for l in open(f,errors='replace') if l.startswith('COMMIT ')]
+    commits=[(int(a),int(b)) for a,b in re.findall(r'COMMIT (\d{16}) (\d+)\n',open(f,errors='replace').read())]
     if not commits: print('no commits', f); continue
     syncs=[]
     for l in open(f[:-4]+'.sync'):
