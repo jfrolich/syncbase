@@ -45,6 +45,7 @@ fn caller(groups: &[&str], mutations: Vec<Mutation>) -> CommitRequest {
         user_id: "u".into(),
         sync_groups: groups.iter().map(|g| g.to_string()).collect(),
         failed: None,
+        answered: true,
         mutations,
     }
 }

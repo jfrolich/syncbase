@@ -124,10 +124,12 @@ pub struct CommitRequest {
     pub user_id: String,
     pub sync_groups: Vec<String>,
     pub mutations: Vec<Mutation>,
-    /// The connection that sends its writes one after the other, set when a commit of it
-    /// failed. Its client connects again and sends every unconfirmed write in its order, so
-    /// no later write of the old connection may commit before that.
+    /// Of the connection it came on, set when a commit of one that is not `answered` failed.
+    /// The client connects again and sends every unconfirmed write in its order, so no later
+    /// write of the old connection may commit before that.
     pub failed: Option<Arc<AtomicBool>>,
+    /// The client waits for the answer, so a failure does not end the connection.
+    pub answered: bool,
 }
 
 /// A committed event as clients get it: the event (a row that moved into
@@ -698,7 +700,7 @@ impl Workspace {
                 continue;
             }
             let (requests, replies): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-            let connections: Vec<_> = requests.iter().filter_map(|r| r.failed.clone()).collect();
+            let connections: Vec<_> = requests.iter().filter(|r| !r.answered).filter_map(|r| r.failed.clone()).collect();
             self.writer_wants_engine.store(true, Ordering::Release);
             let before = self.wal.last_seq();
             let result = self.commit_group(requests, &mut dedup);
@@ -1539,6 +1541,7 @@ mod tests {
                 op: Ok(op),
             }],
             failed: None,
+            answered: true,
         }
     }
 
@@ -1647,13 +1650,19 @@ mod tests {
         let root = temp("failed-write");
         let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
         let failed = Some(Arc::new(AtomicBool::new(false)));
-        let of = |id| CommitRequest { failed: failed.clone(), ..put(id) };
+        let of = |id, answered| CommitRequest { failed: failed.clone(), answered, ..put(id) };
+        // One that is answered tells the client itself: the next ones go on.
         *ws.wal.faults().room.lock() = Some(20);
-        ws.commit(of("1")).await.unwrap_err();
+        ws.commit(of("1", true)).await.unwrap_err();
         *ws.wal.faults().room.lock() = None;
-        ws.commit(of("2")).await.unwrap_err();
-        ws.commit(put("3")).await.unwrap();
-        assert_eq!(rows(&ws).unwrap(), 1);
+        ws.commit(of("1", false)).await.unwrap();
+        *ws.wal.faults().room.lock() = Some(20);
+        ws.commit(of("2", false)).await.unwrap_err();
+        *ws.wal.faults().room.lock() = None;
+        ws.commit(of("3", false)).await.unwrap_err();
+        ws.commit(of("4", true)).await.unwrap_err();
+        ws.commit(put("5")).await.unwrap();
+        assert_eq!(rows(&ws).unwrap(), 2);
         ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1670,17 +1679,29 @@ mod tests {
         let ws = server.workspace("default").unwrap();
         let url = format!("ws://{addr}/sync/ws?user=u&groups=a");
         let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let write = |id: &str, ask: &str| {
+            let text = format!(
+                r#"{{"type":"mutate"{ask},"mutations":[{{"clientEventId":"c{id}","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
+                rid(id)
+            );
+            Message::Text(text.into())
+        };
         *ws.wal.faults().room.lock() = Some(20);
-        let text = format!(
-            r#"{{"type":"mutate","mutations":[{{"clientEventId":"c","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
-            rid("1")
-        );
-        socket.send(Message::Text(text.into())).await.unwrap();
+        socket.send(write("1", "")).await.unwrap();
+        while *ws.wal.faults().room.lock() != Some(0) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        *ws.wal.faults().room.lock() = None;
+        // On its way before the client reads of the close. One with an `id` does not commit either.
+        socket.send(write("2", r#","id":2"#)).await.unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
         let Message::Close(Some(close)) = frame.unwrap().unwrap().unwrap() else {
             panic!("not closed")
         };
         assert_eq!(u16::from(close.code), 1012);
+        while let Some(Ok(_)) = socket.next().await {}
+        ws.commit(put("3")).await.unwrap();
+        assert_eq!(rows(&ws).unwrap(), 1);
         server.close();
         let _ = std::fs::remove_dir_all(&root);
     }

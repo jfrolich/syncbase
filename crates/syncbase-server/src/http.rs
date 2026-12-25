@@ -918,5 +918,6 @@ pub fn commit_request(user: &User, body: &WireValue) -> Result<CommitRequest, St
         sync_groups: user.sync_groups.clone(),
         mutations,
         failed: None,
+        answered: true,
     })
 }

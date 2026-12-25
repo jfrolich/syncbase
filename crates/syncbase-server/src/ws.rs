@@ -562,9 +562,8 @@ async fn on_message(
                 }
             };
             c.asked += 1;
-            if id.is_none() {
-                req.failed = Some(c.failed.clone());
-            }
+            req.failed = Some(c.failed.clone());
+            req.answered = id.is_some();
             let ws = ws.clone();
             let out = out.clone();
             let (sender_groups, subscriptions) = (c.user.sync_groups.clone(), c.subscriptions.clone());
