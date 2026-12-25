@@ -939,6 +939,7 @@ impl Workspace {
                 let primitives = match registry.expand(&op, head + 1, &lookup) {
                     Ok(ops) => ops,
                     Err(e) => {
+                        let e = refused(e)?;
                         reject(out, format!("invalid mutation: {e}"));
                         continue;
                     }
@@ -1486,6 +1487,38 @@ mod tests {
         *ws.wal.faults().room.lock() = None;
         let again = ws.commit(put("2")).await.unwrap();
         assert_eq!((again.events.len(), again.head_seq), (1, 2));
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_batch_over_a_row_that_cannot_be_read_fails_and_is_not_rejected() {
+        let root = temp("unread");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        ws.flush().unwrap();
+        ws.close();
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        let (objects, away) = (root.join("objects"), root.join("away"));
+        std::fs::rename(&objects, &away).unwrap();
+        std::fs::create_dir(&objects).unwrap();
+        let batch = || {
+            let mut req = put("1");
+            let one = req.mutations[0].op.clone().unwrap();
+            req.mutations[0].client_event_id = "batch".into();
+            req.mutations[0].op = Ok(MutationOp::Batch {
+                model: "M".into(),
+                id: rid("1"),
+                ops: vec![one],
+                sync_groups: None,
+            });
+            req
+        };
+        // A rejected mutation is one that its client drops.
+        ws.commit(batch()).await.unwrap_err();
+        std::fs::remove_dir(&objects).unwrap();
+        std::fs::rename(&away, &objects).unwrap();
+        assert_eq!(ws.commit(batch()).await.unwrap().events.len(), 1);
         ws.close();
         let _ = std::fs::remove_dir_all(&root);
     }
