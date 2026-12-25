@@ -1,0 +1,22 @@
+name: Write stall probe
+on:
+  push:
+    branches: [write-stall-probe]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-blood
+      - run: bash .github/probe/bins.sh
+      - run: mkdir -p out && cd blood && blood build server --release --lto full -o ../out/server && blood build compare/server-probe --release -o ../out/server-probe
+      - run: |
+          export SYNCBASE_SERVER=$PWD/out/server SYNCBASE_SERVER_PROBE=$PWD/out/server-probe
+          echo "== rust"; bash .github/probe/run.sh rust 60 rust
+          echo "== blood"; bash .github/probe/run.sh blood 60 blood
