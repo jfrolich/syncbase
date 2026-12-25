@@ -1,5 +1,6 @@
 //! The API that the tests of `crates/syncbase-server` use, over a server process.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -65,8 +66,36 @@ pub mod schema {
 
 pub mod wal {
     use super::*;
-    pub use real::wal::{EventGroups, EVENTS_MAGIC, PREALLOC_BYTES};
-    use syncbase_core::{Manifest, WalStore};
+    pub use real::wal::{Audience, EventGroups, Route, EVENTS_MAGIC, PREALLOC_BYTES};
+    use syncbase_core::{Manifest, RowKey, WalStore};
+
+    fn to_json(g: &EventGroups) -> Json {
+        let audience = |a: &Audience| json!({"groups": a.groups, "hashes": a.hashes});
+        let routes: Vec<Json> = g
+            .routes
+            .iter()
+            .map(|r| {
+                json!({"model": r.key.model, "id": r.key.id, "before": r.before.as_ref().map(audience),
+                       "after": audience(&r.after), "full": r.full})
+            })
+            .collect();
+        json!({"after": g.after, "routes": routes})
+    }
+
+    fn from_json(v: &Json) -> EventGroups {
+        use serde_json::from_value;
+        let audience = |a: &Json| Audience {
+            groups: from_value(a["groups"].clone()).unwrap(),
+            hashes: from_value(a["hashes"].clone()).unwrap(),
+        };
+        let routes = v["routes"].as_array().unwrap().iter().map(|r| Route {
+            key: RowKey::new(r["model"].as_str().unwrap(), r["id"].as_str().unwrap()),
+            before: r["before"].is_object().then(|| audience(&r["before"])),
+            after: audience(&r["after"]),
+            full: from_value(r["full"].clone()).unwrap(),
+        });
+        EventGroups { after: from_value(v["after"].clone()).unwrap(), routes: routes.collect() }
+    }
 
     /// A log held open by one process, asked over its standard input.
     pub struct ServerWal(Mutex<(Child, ChildStdin, BufReader<ChildStdout>)>);
@@ -90,8 +119,8 @@ pub mod wal {
             p.2.read_line(&mut line).map_err(failed)?;
             let mut answer: Json = serde_json::from_str(&line).map_err(failed)?;
             match answer.get("error") {
-                // Blood's storage errors carry no text; the one text a test wants is that of a refused record.
-                Some(e) if e == "" => Err(failed("corrupt WAL record at an unnamed place")),
+                // Blood's storage errors carry no text; these are the two that a test wants.
+                Some(e) if e == "" => Err(failed("corrupt WAL record at an unnamed place, or of another version")),
                 Some(e) => Err(failed(e)),
                 None => Ok(answer["ok"].take()),
             }
@@ -99,7 +128,7 @@ pub mod wal {
 
         pub fn stage_groups(&self, groups: impl IntoIterator<Item = (u64, EventGroups)>) {
             for (seq, g) in groups {
-                self.ask(json!({"op": "stage", "seq": seq, "after": g.after, "removed": g.removed})).unwrap();
+                self.ask(json!({"op": "stage", "seq": seq, "groups": to_json(&g)})).unwrap();
             }
         }
 
@@ -110,14 +139,12 @@ pub mod wal {
         #[allow(clippy::type_complexity)]
         pub fn read_history(&self, after: u64) -> Result<Vec<(CommittedEvent, Option<EventGroups>)>> {
             let list = self.ask(json!({"op": "read", "seq": after}))?;
-            let strings = |v: &Json| serde_json::from_value(v.clone()).unwrap();
             Ok(list
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|x| {
-                    let groups = (!x["after"].is_null())
-                        .then(|| EventGroups { after: strings(&x["after"]), removed: strings(&x["removed"]) });
+                    let groups = x["groups"].is_object().then(|| from_json(&x["groups"]));
                     (serde_json::from_value(x["event"].clone()).unwrap(), groups)
                 })
                 .collect())
@@ -304,8 +331,8 @@ fn number(v: &WireValue, key: &str) -> u64 {
 fn record(v: &WireValue) -> Arc<workspace::Record> {
     let id = v.get("clientEventId").and_then(WireValue::as_str).map(String::from);
     let op = value::mutation_op(v.get("op").unwrap()).unwrap();
-    let groups = wal::EventGroups { after: strings(v.get("syncGroups")), removed: strings(v.get("removedSyncGroups")) };
-    Arc::new(workspace::Record::new(CommittedEvent::new(number(v, "seq"), id, op), groups, Vec::new()))
+    let groups = wal::EventGroups { after: strings(v.get("syncGroups")), routes: Vec::new() };
+    Arc::new(workspace::Record::new(CommittedEvent::new(number(v, "seq"), id, op), groups))
 }
 
 pub mod workspace {
@@ -350,10 +377,10 @@ impl Workspace {
                 let id = m.client_event_id;
                 let op = m.op.map_or(json!({}), |op| {
                     let mut e = emit::Json::default();
-                    value::record(&mut e, &workspace::Record::new(CommittedEvent::new(1, None, op), Default::default(), Vec::new()));
+                    value::record(&mut e, &workspace::Record::new(CommittedEvent::new(1, None, op), Default::default()));
                     serde_json::from_slice::<Json>(&e.finish()).unwrap()["op"].take()
                 });
-                json!({"clientEventId": id, "coalescedClientEventIds": m.coalesced_client_event_ids, "op": op})
+                json!({"clientEventId": id, "op": op})
             })
             .collect();
         let body = json!({ "mutations": mutations }).to_string();
@@ -414,7 +441,19 @@ impl Workspace {
     }
 
     pub fn delta(&self, after: u64, groups: &[String], limit: usize) -> Result<workspace::Delta> {
-        let v = self.ask(groups, "/sync/delta", &json!({"lastSeq": after, "limit": limit}))?;
+        self.delta_for(after, groups, limit, &HashSet::new(), u64::MAX)
+    }
+
+    pub fn delta_for(
+        &self,
+        after: u64,
+        groups: &[String],
+        limit: usize,
+        subscriptions: &HashSet<u32>,
+        through: u64,
+    ) -> Result<workspace::Delta> {
+        let path = format!("/sync/delta?through=%7B%22headSeq%22:{through}%7D");
+        let v = self.ask(groups, &path, &json!({"lastSeq": after, "limit": limit, "subscriptions": subscriptions}))?;
         let truth = |k: &str| v.get(k) == Some(&WireValue::Bool(true));
         Ok(workspace::Delta {
             events: items(v.get("events")).iter().map(record).collect(),
@@ -425,7 +464,6 @@ impl Workspace {
                 .iter()
                 .map(|k| serde_json::from_slice(&value::to_json(k)).unwrap())
                 .collect(),
-            read_head: 0,
         })
     }
 

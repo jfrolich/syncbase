@@ -4,7 +4,7 @@ use syncbase_core::{
 };
 use syncbase_server::{
     auth, http, value,
-    wal::{EventGroups, ServerWal},
+    wal::{Audience, EventGroups, Route, ServerWal},
     Options, Server,
 };
 
@@ -89,7 +89,7 @@ fn run(
                         event.seq,
                         EventGroups {
                             after: vec!["g".into()],
-                            removed: vec![],
+                            routes: vec![],
                         },
                     )]);
                     log.append(std::slice::from_ref(&event))?;
@@ -106,14 +106,38 @@ fn run(
     }
 }
 
+/// Whom an event is for, as `{ after, routes: [{ model, id, before, after, full }] }`.
+fn groups_json(g: EventGroups) -> serde_json::Value {
+    use serde_json::json;
+    let audience = |a: &Audience| json!({"groups": a.groups, "hashes": a.hashes});
+    let routes: Vec<_> = g.routes.iter().map(|r| {
+        json!({"model": r.key.model, "id": r.key.id, "before": r.before.as_ref().map(audience), "after": audience(&r.after), "full": r.full})
+    }).collect();
+    json!({"after": g.after, "routes": routes})
+}
+
+fn groups_of(v: &serde_json::Value) -> EventGroups {
+    use serde_json::{from_value, Value};
+    let audience = |a: &Value| Audience {
+        groups: from_value(a["groups"].clone()).unwrap(),
+        hashes: from_value(a["hashes"].clone()).unwrap(),
+    };
+    let routes = v["routes"].as_array().unwrap().iter().map(|r| Route {
+        key: from_value(serde_json::json!({"model": r["model"], "id": r["id"]})).unwrap(),
+        before: r["before"].is_object().then(|| audience(&r["before"])),
+        after: audience(&r["after"]),
+        full: from_value(r["full"].clone()).unwrap(),
+    }).collect();
+    EventGroups { after: from_value(v["after"].clone()).unwrap(), routes }
+}
+
 /// Answers one JSON request per line over one open log.
 fn log_session(log: ServerWal) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use serde_json::{from_value, json, Value};
     let step = |q: Value| -> syncbase_core::Result<Value> {
         match q["op"].as_str().unwrap() {
             "stage" => {
-                let list = |k: &str| from_value(q[k].clone()).unwrap();
-                log.stage_groups([(q["seq"].as_u64().unwrap(), EventGroups { after: list("after"), removed: list("removed") })]);
+                log.stage_groups([(q["seq"].as_u64().unwrap(), groups_of(&q["groups"]))]);
             }
             "append" => log.append(&from_value::<Vec<CommittedEvent>>(q["events"].clone()).unwrap())?,
             "sync" => log.sync()?,
@@ -122,7 +146,7 @@ fn log_session(log: ServerWal) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
                 return Ok(all
                     .into_iter()
                     .map(|(event, g)| match g {
-                        Some(g) => json!({"event": event, "after": g.after, "removed": g.removed}),
+                        Some(g) => json!({"event": event, "groups": groups_json(g)}),
                         None => json!({ "event": event }),
                     })
                     .collect());

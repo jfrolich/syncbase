@@ -11,7 +11,7 @@ test "group recovery, zero fill, torn tail and fresh file on reopen" {
         {
             let log = ServerWal.open(root,true)?
             defer log.close()
-            log.stage_groups(1, EventGroups { after: ["a"], removed: ["b"] })
+            log.stage_groups(1, EventGroups { after: ["a"], routes: [Route { key: e.op.key.clone(), before: .Some(Audience { groups: ["b"], hashes: [7] }), after: Audience { groups: ["a"] }, full: .Some(e.op.clone()) }] })
             log.append([e.clone()])?
             log.sync()?
             assert std.sys.Fs.stat(path)?.len == PREALLOC_BYTES
@@ -25,12 +25,12 @@ test "group recovery, zero fill, torn tail and fresh file on reopen" {
         defer log.close()
         let events = log.read_history(0)?
         assert events.len() == 1 && events[0].event.to_json() == e.to_json()
-        assert events[0].groups is .Some(g) && g.after == ["a"] && g.removed == ["b"]
+        assert events[0].groups is .Some(g) && g.after == ["a"] && g.routes.len() == 1 && g.routes[0].key == e.op.key && g.routes[0].full.is_some() && g.routes[0].before is .Some(b) && b.groups == ["b"] && b.hashes == [7]
         assert std.sys.Fs.stat(path)?.len == n
         e.seq = 2
         log.append([e])?
         log.trim_up_to(1)?
-        assert log.first_seq() is .Some(2)
+        assert log.files_after(0)[0].0 == 2
         assert log.read_history(0)?.len() == 1
     }
 }

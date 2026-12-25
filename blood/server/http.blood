@@ -58,12 +58,6 @@ pub fn query_pairs(data: [u8]) -> Vec<(str,str)> {
 priv fn response(status: u16, move bytes: Vec<u8>, mime: str) -> http.Outcome {
     .Reply(http.Response.bytes(status,move bytes).with_content_type(mime).with_header("access-control-allow-origin","*"))
 }
-/// RFC 9110 (section 15.5.22): a 426 names the protocol to upgrade to.
-fn other_version() -> http.Outcome {
-    .Reply(http.Response.bytes(426,syncbase.core.copy_bytes("Unsupported WebSocket version")).with_content_type("text/plain")
-        .with_header("access-control-allow-origin","*").with_header("sec-websocket-version","13")
-        .with_header("upgrade","websocket").with_header("connection","Upgrade"))
-}
 fn plain(status: u16, text: str) -> http.Outcome { response(status,syncbase.core.copy_bytes(text),"text/plain") }
 fn send_body(status: u16, move body: Vec<u8>, binary: bool) -> http.Outcome { response(status,move body,if binary { BINARY_MIME } else { "application/json" }) }
 fn reply(status: u16, v: syncbase.core.WireValue, binary: bool) -> http.Outcome { send_body(status,emit(v,binary),binary) }
@@ -99,6 +93,19 @@ priv fn outdated(opts: Options, req: http.Request, query: Vec<(str,str)>) -> Opt
 }
 priv fn wants_binary(req: http.Request) -> bool { (req.header("accept") ?? "").contains(BINARY_MIME) }
 
+/// Who asks, with the groups that a GET request names in its query, or why it is refused.
+enum Caller { User(User), Refused(http.Outcome) }
+priv fn caller(opts: Options, req: http.Request, query: Vec<(str,str)>) -> Caller needs { std.sys.Clock } {
+    let .Some(user) = who(opts,req) else { return .Refused(plain(401,"Unauthorized")) }
+    if first(query,"syncGroups") is .Some(list) {
+        let asked = std.text.split(list,",")
+        if list != "" && asked.any({ g => g == "" }) { return .Refused(send_answer(Answer.refuse(400,"invalid sync group name"),wants_binary(req))) }
+        if req.method() is .Get { user.sync_groups = narrow(user.sync_groups,.Some(asked)) }
+    }
+    if outdated(opts,req,query) is .Some(reason) { return .Refused(reply(426,reason,wants_binary(req))) }
+    .User(user)
+}
+
 /// Answer a request on a thread that may wait.
 fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.Clock } {
     let get = req.method() is .Get
@@ -111,19 +118,21 @@ fn route(rt: Runtime, req: http.Request) -> Routed needs { std.sys.Fs, std.sys.C
         return .Done(reply(200,.Object([("result",.String(result))]),binary))
     }
     if !path.starts_with("/sync/") { return .Done(plain(404,"Not Found")) }
-    let .Some(user) = who(rt.opts,req) else { return .Done(plain(401,"Unauthorized")) }
     let query = query_pairs(req.query())
-    if outdated(rt.opts,req,query) is .Some(reason) { return .Done(reply(426,reason,binary)) }
+    let user = match caller(rt.opts,req,query) { .User(u) => move u, .Refused(out) => return .Done(move out) }
     let is_bin = (req.header("content-type") ?? "").contains(BINARY_MIME)
     let body: syncbase.core.WireValue = .Object([])
     if req.body_bytes().len() > 0 {
         let .Ok(parsed) = try parse_body(req.body_bytes(),is_bin) else { return .Done(reply(400,.Object([("error",.String("invalid request body"))]),binary)) }
         body = move parsed
     }
+    let groups = match (try sync_groups(body.get("syncGroups"))) { .Ok(asked) => narrow(user.sync_groups,asked), .Err(e) => return .Done(send_answer(Answer.refuse(400,e.reason),binary)) }
     let read = path == "/sync/delta" || path == "/sync/bootstrap" || path == "/sync/partial"
     let write = path == "/sync/query" || path == "/sync/aggregate" || path == "/sync/explain" || path == "/sync/mutate" || path == "/sync/partial-batch"
     if !(post && (read || write)) && !(get && read) { return .Done(plain(404,"Not Found")) }
-    match dispatch(rt,user,path[6..].clone(),query,move body,binary) {
+    // What a user may write does not depend on what a client reads.
+    if path != "/sync/mutate" { user.sync_groups = groups }
+    match dispatch(rt,user,path[6..].clone(),query,move body,.None,binary) {
         .Commit(mutations) => .Commit(user,mutations,binary)
         .Answer(a) => .Done(send_answer(move a,binary))
     }
@@ -144,6 +153,7 @@ fn read_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { std
     }
     if path == "/sync/delta" {
         let query = query_pairs(req.query())
+        if first(query,"subscriptions").is_some() || first(query,"through").is_some() { return .None }
         let after = (try std.num.parse_f64(first(query,"lastSeq")?)).ok()?
         if !after.is_finite() || after < 0.0 { return .None }
         return answer_here(rt,req,query,{ s,_,binary => s.nothing_after(count_of(after),binary) })
@@ -161,8 +171,7 @@ fn query_here(rt: Runtime, req: http.Request) -> Option<http.Outcome> needs { st
     })
 }
 priv fn answer_here(rt: Runtime, req: http.Request, query: Vec<(str,str)>, f: |Space,User,bool| -> Option<Out>) -> Option<http.Outcome> needs { std.sys.Fs, std.sys.Clock } {
-    let user = who(rt.opts,req)?
-    if outdated(rt.opts,req,query).is_some() { return .None }
+    let user = match caller(rt.opts,req,query) { .User(u) => move u, .Refused(_) => return .None }
     let space = rt.spaces.find(user.workspace_id)?
     let binary = wants_binary(req)
     let o = space.with { s => f(s,user,binary) }
@@ -199,12 +208,11 @@ layer Routes(rt: Runtime, front: u64): http.Exchange needs { std.sys.Clock, std.
         let path = std.text.from_utf8_lossy(req.path())
         if !(req.method() is .Get) || (path != "/health" && path != "/sync/ws") { return plain(404,"Not Found") }
         if path == "/health" { return response(200,syncbase.core.copy_bytes("{\"ok\":true}"),"application/json") }
-        let .Some(user) = who(rt.opts,req) else { return plain(401,"Unauthorized") }
         let query = query_pairs(req.query())
-        if outdated(rt.opts,req,query) is .Some(reason) { return reply(426,reason,wants_binary(req)) }
+        let user = match caller(rt.opts,req,query) { .User(u) => move u, .Refused(out) => return move out }
         let id = meta.conn_id.raw()
         let upgrade = handshake(req,id)
-        if upgrade is .Upgrade { .. } {
+        if upgrade is .Upgrade { head, .. } && head.status == 101 {
             let client_id = first(query,"clientId") ?? "conn-${std.sys.Clock.wall().ns/1000000}"
             let last = count_of(std.num.parse_f64(first(query,"lastSeq") ?? "") ?? 0.0)
             pending.with { mut map =>

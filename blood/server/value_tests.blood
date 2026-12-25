@@ -32,7 +32,7 @@ test "an answer is written in SBW1 as its value would be" {
     let texts: Vec<Vec<u8>> = []
     for binary in [false,true] {
         let b = Batch.new(binary,9)
-        b.events.record(History { event: event.clone(), groups: .Some(EventGroups { after: ["g"], removed: ["h"] }) })
+        b.events.record(History { event: event.clone(), groups: .Some(EventGroups { after: ["g"] }) })
         b.events.record(History { event: event.clone() })
         b.rejected = [("r","no")]
         b.evicted = [syncbase.core.RowKey { model: "M", id: "2" }]

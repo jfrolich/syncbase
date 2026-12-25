@@ -54,6 +54,8 @@ const LIVE_BACKLOG: usize = 1024;
 /// Requests of at most this many mutations read their rows before they queue
 /// for the writer (a bulk load's are new rows: the writer's look-up is cheap).
 const WARM_MUTATIONS: usize = 64;
+/// Why a commit fails that comes while the server stops: no fault of the storage.
+pub(crate) const CLOSED: &str = "workspace is closed";
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -626,7 +628,7 @@ impl Workspace {
         let (tx, rx) = oneshot::channel();
         {
             let commits = self.commits.lock();
-            let sender = commits.as_ref().ok_or("workspace is closed")?;
+            let sender = commits.as_ref().ok_or(CLOSED)?;
             sender.send((req, tx)).map_err(|_| "writer stopped")?;
         }
         rx.await.map_err(|_| "writer stopped".to_string())?
@@ -937,6 +939,7 @@ impl Workspace {
                 let primitives = match registry.expand(&op, head + 1, &lookup) {
                     Ok(ops) => ops,
                     Err(e) => {
+                        let e = refused(e)?;
                         reject(out, format!("invalid mutation: {e}"));
                         continue;
                     }
@@ -1489,6 +1492,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_over_a_row_that_cannot_be_read_fails_and_is_not_rejected() {
+        let root = temp("unread");
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        ws.commit(put("1")).await.unwrap();
+        ws.flush().unwrap();
+        ws.close();
+        let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
+        let (objects, away) = (root.join("objects"), root.join("away"));
+        std::fs::rename(&objects, &away).unwrap();
+        std::fs::create_dir(&objects).unwrap();
+        let batch = || {
+            let mut req = put("1");
+            let one = req.mutations[0].op.clone().unwrap();
+            req.mutations[0].client_event_id = "batch".into();
+            req.mutations[0].op = Ok(MutationOp::Batch {
+                model: "M".into(),
+                id: rid("1"),
+                ops: vec![one],
+                sync_groups: None,
+            });
+            req
+        };
+        // A rejected mutation is one that its client drops.
+        ws.commit(batch()).await.unwrap_err();
+        std::fs::remove_dir(&objects).unwrap();
+        std::fs::rename(&away, &objects).unwrap();
+        assert_eq!(ws.commit(batch()).await.unwrap().events.len(), 1);
+        ws.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn after_a_failed_sync_a_workspace_answers_nothing_until_it_is_opened_again() {
         let root = temp("sync");
         let ws = Workspace::open(&root, schema(), Options::default()).unwrap();
@@ -1663,6 +1698,34 @@ mod tests {
             answers += usize::from(text.contains(r#""type":"result""#));
         }
         assert_eq!(ws.head_seq(), 200);
+        server.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A commit that comes while the server stops is refused, and is no storage error to report.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_commit_during_shutdown_is_refused_without_a_report() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = temp("closed");
+        let server = crate::Server::new(root.clone(), schema(), Options::default());
+        let (addr, _task) = crate::start(server.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        server.workspace("default").unwrap().close();
+        let body = format!(
+            r#"{{"mutations":[{{"clientEventId":"c","op":{{"op":"put","model":"M","id":"{}","fields":{{}}}}}}]}}"#,
+            rid("1")
+        );
+        let head = "POST /sync/mutate?user=u HTTP/1.1\r\nhost: x\r\nconnection: close";
+        let request = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 500"), "{answer}");
+        let last = crate::http::REPORTED.lock();
+        assert!(last.as_ref().is_none_or(|(text, _)| text != CLOSED));
+        drop(last);
         server.close();
         let _ = std::fs::remove_dir_all(&root);
     }

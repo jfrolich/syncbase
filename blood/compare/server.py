@@ -53,7 +53,54 @@ def mixed_event(seq):
                dict(op="command", name="c", payload=dict(t="Bytes", v=data), **row)]
     choices.append(dict(op="batch", ops=rng.sample(choices, 2), **row))
     return json.dumps(dict(seq=seq, clientEventId=str(seq), op=choices[(seq-1)%7],
-                           syncGroups=["g"], partitionId="p", coalescedClientEventIds=["a", "b"]))
+                           syncGroups=["g"], partitionId="p"))
+
+
+def audience():
+    return dict(groups=rng.sample(["a", "b", "🎲"], rng.randrange(3)), hashes=[rng.randrange(1 << 32) for _ in range(rng.randrange(4))])
+
+
+def told():
+    """Whom an event is for."""
+    row = dict(op="put", model="m", id="1", fields=dict(a=dict(t="I64", v=5)), sync_groups=["a"])
+    routes = [dict(model="m", id=str(i), before=rng.choice([None, audience()]), after=audience(), full=rng.choice([
+        None, row, dict(op="batch", model="m", id="1", ops=[row], sync_groups=None)])) for i in range(rng.randrange(4))]
+    return dict(after=audience()["groups"], routes=routes)
+
+
+def ask(exe, d, *requests):
+    """What a log says to each request, held open by one process."""
+    p = subprocess.run([exe, "log", d, "", "1"], input="".join(json.dumps(r)+"\n" for r in requests).encode(), capture_output=True, timeout=20)
+    return p.returncode, [json.loads(x) for x in p.stdout.splitlines()]
+
+
+def routes(root):
+    """The groups of events go into the log and out of it, whichever server wrote them."""
+    dirs, history = [root / f"routes{i}" for i in range(2)], []
+    read = dict(op="read", seq=0)
+    for seq in range(1, 200):
+        e, g = json.loads(mixed_event(seq)), told()
+        history.append(dict(event=e, groups=g))
+        for i, exe in enumerate((blood, rust)[::1 if seq % 2 else -1]):
+            assert ask(exe, dirs[i], dict(op="stage", seq=seq, groups=g), dict(op="append", events=[e])) == (0, [dict(ok=None)]*2)
+        logs = [{p.name: p.read_bytes() for p in (d/"wal").iterdir()} for d in dirs]
+        assert logs[0] == logs[1], (seq, g)
+        counts["routes"] += len(g["routes"])
+    for i, exe in enumerate((blood, rust)):
+        code, (answer,) = ask(exe, dirs[i], read)
+        assert code == 0 and answer["ok"] == history
+    # Another form of the log is not for this version: it is refused, and kept.
+    for name, version in [("one", 1), ("three", 3), ("five", 5)]:
+        payload = b"SBE" + bytes([version, 0])
+        old = root / name / "wal"
+        old.mkdir(parents=True)
+        data = len(payload).to_bytes(4, "little") + zlib.crc32(payload).to_bytes(4, "little") + payload
+        (old / "1.wal").write_bytes(data)
+        for exe in (blood, rust):
+            answers = ask(exe, old.parent, read)[1]
+            assert not answers or "error" in answers[0], (exe, answers)
+            assert (old / "1.wal").read_bytes() == data
+            counts["refused forms"] += 1
 
 
 def stores(root):
@@ -118,6 +165,9 @@ def tokens(root):
         claims = json.dumps(dict(exp=exp,sub='u',syncGroups=['a'],workspaceId='w'))
         token = invoke(blood, 'sign', root, claims)
         assert compare('verify',root,token.decode()) == valid
+    for groups, valid in [([], b"1"), (["a", "b c"], b"1"), (["a", ""], b"0"), (["a,b"], b"0"), ([","], b"0"), ("a", b"0"), (None, b"0")]:
+        token = invoke(blood, "sign", root, json.dumps(dict(sub="u", workspaceId="w", syncGroups=groups))).decode()
+        assert compare("verify", root, token) == valid, groups
     for alg in ["HS256", "none", "HS512", "RS256", None]:
         for exp in [41, 42, 43, None, "42", False]:
             body = dict(sub="a", workspaceId="w", syncGroups=["g"], exp=exp)
@@ -306,6 +356,7 @@ with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     bench = "--bench" in sys.argv
     stores(root)
+    routes(root)
     tokens(root)
     codecs(root)
     if bench:

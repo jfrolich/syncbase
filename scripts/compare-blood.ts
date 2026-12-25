@@ -90,6 +90,7 @@ const parts: Record<string, () => Promise<void>> = {
     const [rustServer, rustProbe] = [path.join(CARGO, "release/syncbase-server"), path.join(CARGO, "release/syncbase-server-probe")];
     const temp = { TMPDIR: OUT };
     await compare("server workspace", ["python3", "compare/workspace.py", server, rustServer, ...bench], BLOOD_DIR, temp);
+    for (const seed of ["1", "2", "3"]) await compare(`server audiences ${seed}`, ["python3", "compare/audiences.py", server, rustServer, "--seed", seed], BLOOD_DIR, temp);
     await compare("server faults", ["python3", "compare/faults.py", server, rustServer], BLOOD_DIR, temp);
     await compare("server parts", ["python3", "compare/server.py", probe, rustProbe, ...bench], BLOOD_DIR);
     await compare("tests of crates/syncbase-server", ["cargo", "test", "--no-fail-fast", "--", "--test-threads", "4"], path.join(BLOOD_DIR, "server-tests"), {

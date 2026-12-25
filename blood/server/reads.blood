@@ -51,12 +51,7 @@ pub fn read_body(body: syncbase.core.WireValue) -> ReadBody fails { syncbase.cor
         else if body.get("spec") is .Some(s) { query_spec(s)? } else { fail .Corrupt }
     if spec.model == "" { fail .Corrupt }
     let read = ReadBody { spec }
-    if body.get("syncGroups") is .Some(g) && !(g is .Null) && !(g is .Undefined) {
-        let .Array(items) = g else { fail .Corrupt }
-        let list: Vec<str> = []
-        for item in items { let .String(s) = item else { fail .Corrupt }; list.push(s.clone()) }
-        read.sync_groups = .Some(list)
-    }
+    read.sync_groups = sync_groups(body.get("syncGroups")) catch { _ => fail .Corrupt }
     if body.get("analyze") is .Some(a) && !(a is .Undefined) {
         let .Bool(b) = a else { fail .Corrupt }
         read.analyze = b

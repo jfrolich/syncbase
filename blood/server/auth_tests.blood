@@ -13,5 +13,11 @@ test "HS256 exact signature, algorithm, expiry and query fallback" {
     assert verify_token(signed("$header.$payload","key"),"key",0.0) is .None
     let auth = Auth.Jwt("key")
     assert auth.authenticate([("authorization","Bearer ")],[("token",token)],0.0) is .Some(_)
-    assert Auth.Dev.authenticate([("x-user","a")],[("user","b"),("groups"," x, ,y")],0.0) is .Some(d) && d.user_id == "b" && d.sync_groups == ["x","y"]
+    assert Auth.Dev.authenticate([("x-user","a")],[("user","b"),("groups"," x,y")],0.0) is .Some(d) && d.user_id == "b" && d.sync_groups == ["x","y"]
+    assert Auth.Dev.authenticate([],[("user","b"),("groups","")],0.0) is .Some(d) && d.sync_groups.is_empty()
+    assert Auth.Dev.authenticate([],[("user","b"),("groups","x, ,y")],0.0) is .None
+    for name in ["","a,b"] {
+        let bad = syncbase.core.Json.parse("{\"sub\":\"u\",\"syncGroups\":[\"$name\"],\"workspaceId\":\"w\"}")?
+        assert verify_token(sign_token(bad,"key"),"key",0.0) is .None
+    }
 }

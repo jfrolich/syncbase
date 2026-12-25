@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 
+from rows import path as route_path, rid, with_names, with_rids
 
 blood, rust = sys.argv[1:3]
 probe = Path(rust).with_name('syncbase-server-probe')
@@ -57,13 +58,13 @@ def running(exe, directory, *args, descriptor=schema):
 def call(port, route, body=None, groups='a,b', workspace='default', conn=None):
     c = conn or http.client.HTTPConnection('127.0.0.1', port, timeout=8)
     try:
-        c.request('POST', route if route.startswith('/') else '/sync/' + route,
-                  json.dumps(body or {}), {'x-user': 'client', 'x-groups': groups,
+        c.request('POST', route if route.startswith('/') else '/sync/' + route_path(route),
+                  json.dumps(with_rids(body or {})), {'x-user': 'client', 'x-groups': groups,
                                           'x-workspace': workspace, 'content-type': 'application/json'})
         r = c.getresponse()
         raw = r.read()
         assert r.status == 200, (route, r.status, raw[:500])
-        return json.loads(raw)
+        return with_names(json.loads(raw))
     finally:
         if not conn:
             c.close()
@@ -93,7 +94,9 @@ def contract(exe, d):
         assert write(first, mutation('2', 'b', groups=['b']))['headSeq'] == 2
         assert write(first)['ackedClientEventIds'] == ['1']
         assert write(mutation('3', 'a', 'patch'), groups='b')['rejected']
-        assert write(mutation('4', 'a', 'patch', ['b']))['events'][0]['op']['op'] == 'put'
+        # Its writer gets the event as it is, and who gains the row all of it.
+        assert write(mutation('4', 'a', 'patch', ['b']))['events'][0]['op']['op'] == 'patch'
+        assert request('delta', dict(lastSeq=2), groups='b')['events'][0]['op']['op'] == 'put'
         assert request('delta', groups='a')['evictedKeys'] == [dict(model='Team', id='a')]
         assert request('delta', {'limit': 1})['hasMore']
         assert request('bootstrap', groups='a')['rows'] == []
@@ -131,11 +134,6 @@ def ids(port):
     return keys
 
 
-def says_gap(frame, after):
-    batch = frame.get('batch', {})
-    return frame['type'] == 'delta' and not batch['events'] and batch['headSeq'] == 0 and batch['prevSeq'] > after
-
-
 @contextlib.contextmanager
 def peer(port, name, groups, after=0, token='', status=101, binary=False, version=1, ping=True):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as s, s.makefile('rb') as f:
@@ -150,7 +148,7 @@ def peer(port, name, groups, after=0, token='', status=101, binary=False, versio
             pass
 
         def send(**msg):
-            raw = json.dumps(msg).encode()
+            raw = json.dumps(with_rids(msg)).encode()
             if binary:
                 raw = subprocess.check_output([probe,'bin',root,raw,'1'])
             n = len(raw)
@@ -170,21 +168,22 @@ def peer(port, name, groups, after=0, token='', status=101, binary=False, versio
                 path.write_bytes(raw)
                 raw = subprocess.check_output([probe,'unwire',path,'','1'])
                 counts['binary_ws'] += 1
-            return json.loads(raw)
+            return with_names(json.loads(raw))
 
         send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=version)
         if not ping:
             yield send, recv
             return
+        frame = recv()
+        while frame['type'] == 'awareness':
+            frame = recv()
+        assert frame['type'] == 'hello_ack' and frame['capabilities'] == ['unsupported_command_host'], frame
         send(type='ping')
         frame = recv()
         # A disconnect in the preceding scope can be noticed after the
         # watcher upgrades. Never consume a delta here, even on reconnect.
         while name == 'watch' and frame['type'] == 'awareness':
             assert frame['frame']['kind'] == 'gone' and frame['frame']['userId'] in ('a','b')
-            frame = recv()
-        # At once if the cursor is behind the head.
-        if says_gap(frame, after):
             frame = recv()
         assert frame['type'] == 'pong', frame
         yield send, recv
@@ -203,7 +202,7 @@ def authentication(exe, directory):
         c = http.client.HTTPConnection('127.0.0.1',port,timeout=5)
         for token, status in [('',401), (sign(1),401), (sign(4000000000),200)]:
             headers = {'x-user':'u1', 'x-groups':'a', 'authorization':'Bearer '+token}
-            c.request('POST','/sync/mutate',json.dumps(dict(mutations=[mutation('c1','t1',groups=['a'])])),headers)
+            c.request('POST','/sync/mutate',json.dumps(with_rids(dict(mutations=[mutation('c1','t1',groups=['a'])]))),headers)
             r = c.getresponse()
             assert r.status == status, (r.status, r.read())
             r.read()
@@ -321,7 +320,7 @@ def reads(exe, directory):
 def wire(exe, directory):
     section = Path('../crates/syncbase-server/tests/server.rs').read_text().split('async fn http_contract_in_json_and_sbw1')[1]
     def fixture(name):
-        return re.search(r'let '+name+r' = br#"(.*?)"#;',section,re.S)[1].encode()
+        return json.dumps(with_rids(json.loads(re.search(r'let '+name+r' = b?r#"(.*?)"#\s*[;.]',section,re.S)[1]))).encode()
 
     def binary(json_bytes):
         return subprocess.check_output([probe,'bin',directory,json_bytes,'1'])
@@ -353,7 +352,7 @@ def wire(exe, directory):
             assert subprocess.check_output([probe,'unwire',path,'','1']) == raw
             if route == 'query':
                 q = json.loads(raw)
-                assert q['total'] == 2 and q['hasNext'] and q['hits'][0]['id'] == 'i2' and q['nextCursor']
+                assert q['total'] == 2 and q['hasNext'] and q['hits'][0]['id'] == rid('i2') and q['nextCursor']
         assert b'requires spec.aggregate' in post('aggregate',b'{"spec":{"model":"Issue"}}',status=400)
         post('query',b'{"model":"Nope"}',status=400)
         post('explain',b'{"spec":{"model":"Issue"},"analyze":"yes"}',status=400)
@@ -363,10 +362,11 @@ def wire(exe, directory):
             dict(op='patch',fields=[]),dict(op='sum'),dict(op='batch',ops=[{}]),
             dict(op='crdtUpdate',field='doc',update=[256]),dict(op='crdtUpdate')])
         ops = [dict(clientEventId=f'bad{i}',op=op) for i,op in enumerate(invalid)]
+        # Older clients name the ids of writes that they put into one.
         ops[0]['coalescedClientEventIds'] = ['bad0','extra']
         ops.insert(3, mutation('valid','valid',groups=['a']))
-        batch = json.loads(post('mutate',json.dumps(dict(mutations=ops)).encode()))
-        assert len(batch['rejected']) == len(invalid)+1
+        batch = json.loads(post('mutate',json.dumps(with_rids(dict(mutations=ops))).encode()))
+        assert len(batch['rejected']) == len(invalid)
         assert batch['headSeq'] == 3 and batch['events'][0]['clientEventId'] == 'valid'
         c.close()
     return responses
@@ -437,7 +437,7 @@ def history(exe, other, directory):
         delta(1,[2,3,4,5])
         moved = call(port,'delta',dict(lastSeq=5),'b')['events'][0]
         assert moved['op']['op'] == 'put' and moved['op']['fields']['title'] == 'r1'
-        assert moved['removedSyncGroups'] == ['a']
+        assert moved['syncGroups'] == ['b']
     with running(other,directory,'--delta-retain','2') as (_,port):
         delta(0,[1,2,3,4,5])
         delta(0,[6],'b',False)
@@ -477,8 +477,8 @@ def live(exe, directory):
             call(port, 'mutate', dict(mutations=[mutation('m3','x1','patch')]))
             assert receiver()['batch']['prevSeq'] == 2 and sender()['batch']['headSeq'] == 3
             send(type='mutate', mutations=[mutation('m4','x1','patch',['b'])])
-            evict = receiver()
-            assert evict['type'] == 'evict' and evict['seq'] == 4 and evict['keys'][0]['id'] == 'x1'
+            b = receiver()['batch']
+            assert (b['events'],b['headSeq'],b['evictedKeys']) == ([],4,[dict(model='Team',id='x1')])
             assert sender()['batch']['events'][0]['op']['op'] == 'put'
             reply(type='mutate', mutations=[mutation('m5','x4',groups=['b'])])
             b = receiver()['batch']
@@ -498,8 +498,9 @@ def live(exe, directory):
             assert [e['op']['id'] for e in receiver()['batch']['events']] == ['y2']
             reply(type='query',id=1,spec=dict(model='Issue',sort=[dict(field='_id')]))
             assert [hit['id'] for hit in receiver()['result']['hits']] == ['y1','y2']
+            # For its slices, of which the row that left was none.
             reply(type='delta',lastSeq=0)
-            assert receiver()['batch']['evictedKeys'] == [dict(model='Team',id='x1')]
+            assert [e['op']['id'] for e in receiver()['batch']['events']] == ['y1','y2']
             reply(type='mutate',id='w1',mutations=[issue('z1','t-a')])
             event,result = sorted([receiver(),receiver()],key=lambda x:x['type'])
             assert result['result']['headSeq'] == 8 and event['batch']['events'][0]['op']['id'] == 'z1'
@@ -518,7 +519,7 @@ def live(exe, directory):
                 heard = []
                 while len(heard) < 32:
                     batch = recv()['batch']
-                    # The server announced the head when the peer said hello.
+                    # The server named the head when the peer said hello.
                     assert batch['prevSeq'] == (pushed if heard else pushed+1), batch
                     for e in batch['events']:
                         cursor += 1
@@ -654,11 +655,11 @@ async def benchmark(port, mode):
     def request(i):
         if mode == 'commit' or (mode == 'mixed' and i%2 == 0):
             key = mode+str(i)
-            body = json.dumps(dict(mutations=[mutation(key,key,groups=['a'])])).encode()
+            body = json.dumps(with_rids(dict(mutations=[mutation(key,key,groups=['a'])]))).encode()
             route, check = 'mutate', b'"clientEventId":"'+key.encode()+b'"'
         else:
             key = str(i%128)
-            route, body, check = 'partial?model=Team&index=id&value='+key, b'{}', b'"id":"'+key.encode()+b'"'
+            route, body, check = 'partial?model=Team&index=id&value='+rid(key), b'{}', b'"id":"'+rid(key).encode()+b'"'
         return (f'POST /sync/{route} HTTP/1.1\r\nHost: x\r\nx-user: bench\r\nx-groups: a\r\n'
                 f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n'.encode()+body, check)
 

@@ -130,8 +130,8 @@ fn read_call(s: Space, user: User, call: Call, binary: bool, opts: Options) -> A
     if s.failed.load(.Acquire) { return error_answer() }
     let head: u64 = 0
     let value: Option<Out> = match call {
-        .Delta(after,limit) => {
-            let batch: Option<Batch> = try s.delta(after,user.sync_groups,limit,binary,opts)
+        .Delta(after,limit,slices,through) => {
+            let batch: Option<Batch> = try s.delta(after,through,user.sync_groups,slices,limit,binary)
             if batch is .Some(b) { let o = Out.message(binary); o.batch(b); .Some(o) } else { .None }
         }
         .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {

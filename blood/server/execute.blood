@@ -18,7 +18,7 @@ priv fn execute(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches
     if kind != "partial" { return query_result(x,head,binary)? }
     let rows = Items.new(binary)
     for h in x.hits { if h.row is .Some(row) { rows.row(spec.model,h.id,row.view())? } }
-    rows_result(rows,head,version,true,x.next_cursor)?
+    rows_result(rows,head,version,x.next_cursor)?
 }
 
 fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32, binary: bool) -> Answer needs { std.sys.Fs, std.sys.Clock } {

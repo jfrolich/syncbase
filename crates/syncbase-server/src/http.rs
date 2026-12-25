@@ -50,7 +50,7 @@ use crate::auth::{Auth, User};
 use crate::emit::{self, Emit, Json, Sbw1};
 use crate::net::Door;
 use crate::value;
-use crate::workspace::{apart, CommitRequest, Delta, Mutation, Options, Workspace};
+use crate::workspace::{apart, CommitRequest, Delta, Mutation, Options, Workspace, CLOSED};
 use crate::ws::{self, Hub};
 
 pub const BINARY_MIME: &str = "application/x-syncbase-bin";
@@ -686,15 +686,18 @@ pub fn failure(e: Error) -> Failure {
     }
 }
 
+/// The error that went to standard error last, and when.
+pub(crate) static REPORTED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
 /// What a client is told of an error that is not its own. The error, which can
 /// name files, goes to standard error: once per 10 s while it stays the same,
-/// since a workspace that stopped answers every request with it.
+/// since a workspace that stopped answers every request with it. That the
+/// server stops is no error.
 pub(crate) fn internal(e: impl std::fmt::Display) -> String {
-    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
     let text = e.to_string();
-    let mut last = LAST.lock();
+    let mut last = REPORTED.lock();
     let known = |(t, at): &(String, Instant)| *t == text && at.elapsed() < Duration::from_secs(10);
-    if !last.as_ref().is_some_and(known) {
+    if text != CLOSED && !last.as_ref().is_some_and(known) {
         eprintln!("syncbase-server: {text}");
         *last = Some((text, Instant::now()));
     }
