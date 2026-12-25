@@ -22,7 +22,8 @@ cargo test --lib            # the crate's own tests.rs, unchanged
 cargo test --test stress    # threads, handlers that throw, objects let go of in use
 cargo test --test process   # memory that is not given back
 SYNCBASE_FFI_RUST=/path/to/rust/libsyncbase_ffi.so cargo test --test compare
-cargo run --release --example bench -- <Rust library> <Blood library>
+cargo run --release --example bench -- <Rust library> <Blood library>      # speed
+cargo run --release --example memory -- <Rust library> <Blood library>     # memory, each in its own process
 ```
 
 `compare` also takes random histories through both libraries: replicas on files that change hands,

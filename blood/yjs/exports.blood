@@ -23,14 +23,15 @@ priv fn path_input(data: [u8]) -> Vec<u32> fails { Error } {
 priv fn run(mut d: Doc, op: u32, index: u32, len: u32, data: [u8]) -> Vec<u8> fails { Error } {
     match op {
         0 => {
-            let inputs: Vec<Vec<u8>> = []
+            let inputs: Vec<[u8]> = []
             let pos: u64 = 0
             while pos < data.len() {
                 if data.len() - pos < 4 { fail .Invalid }
                 let n = std.bytes.load_u32_le(data, pos).to_u64()
                 pos += 4
                 if n > data.len() - pos { fail .Invalid }
-                inputs.push(copied(data[pos..pos + n]))
+                let input = data[pos..pos + n]
+                inputs.push(input)
                 pos += n
             }
             merge_updates_v1(inputs)?

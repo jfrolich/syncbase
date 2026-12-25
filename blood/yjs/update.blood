@@ -113,14 +113,14 @@ priv fn sort_parts(mut parts: Vec<Part>) {
     parts = move out
 }
 
-pub fn merge_updates_v1(inputs: [Vec<u8>]) -> Vec<u8> fails { Error } {
+pub fn merge_updates_v1(inputs: [[u8]]) -> Vec<u8> fails { Error } {
     let parts: Vec<Part> = []
     let deletes: Vec<Deletion> = []
     let total: u64 = 0
     let sorted = true
     let last: u64 = 0
     for input in 0..inputs.len() {
-        let data = inputs[input].view_of()
+        let data = inputs[input]
         if data.len() > 4_294_967_295 { fail .Limit }
         total += data.len()
         let r = Reader { data }

@@ -16,7 +16,7 @@ fn on_document(op: u32, this: u64, x: Given) -> Answer needs { C, State, std.Uns
         let id = State.random()
         if id == 0 { fail .Panic("the system has no random numbers") }
         let d = syncbase.yjs.YrsDocument.from_update(id, blob_in(x.a)) catch { e => fail yjs_refusal(e) }
-        return give(move d, DOC_KEY)?
+        return give(move d, false, DOC_KEY)?
     }
     let raw = enter(this, false) catch { _ => fail Failure.Panic("the document was lost when an earlier call broke off") }
     if raw == 0 { return first_call(op, this, x)? }

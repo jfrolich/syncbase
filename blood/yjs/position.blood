@@ -144,7 +144,7 @@ pub fn Doc.xml_resolve_relative_position_json(mut d: Doc, field: str, json: str)
         if i == 0 || d.item(i).seq == 0 { return .None }
         let s = d.item(i).seq
         node = d.owner_of(s)
-        if node == 0 && d.name_of(s) != field { return .None }
+        if node == 0 && !std.bytes.eq(d.name_of(s), field) { return .None }
         if visible(d.item(i)) > 0 {
             index = id.raw - d.item(i).id.raw
             if before { index += 1 }
@@ -166,7 +166,7 @@ pub fn Doc.xml_resolve_relative_position_json(mut d: Doc, field: str, json: str)
         if s == 0 || d.keyed(s) { return .None }
         path.push(units_before(mut d, node))
         node = d.owner_of(s)
-        if node == 0 && d.name_of(s) != field { return .None }
+        if node == 0 && !std.bytes.eq(d.name_of(s), field) { return .None }
     }
     let w = std.bytes.Bytes.with_capacity(64)
     w.push_str("{\"path\":[")

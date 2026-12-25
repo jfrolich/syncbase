@@ -22,6 +22,19 @@ pub struct NativeEngine {
     note: u64
     /// The caches of `core`, which has them itself only while it changes: a read borrows both.
     caches: syncbase.core.ReadCaches
+    /// Bytes taken in and answered since `give_back` last looked.
+    moved: u64 = 0
+}
+
+/// After so many bytes in and out, an engine that flushes or closes leaves much free memory, which
+/// malloc keeps. To give it back takes a small part of the time that those bytes took. Answers how
+/// many of the bytes still count.
+priv const MUCH: u64 = 524_288
+
+fn give_back(moved: u64) -> u64 {
+    if moved < MUCH { return moved }
+    let _ = std.mem.trim_heap()
+    0
 }
 
 priv fn Stores.dir(root: str, name: str) -> str { if root.is_empty() || root.ends_with("/") { "$root$name" } else { "$root/$name" } }
@@ -38,12 +51,15 @@ priv fn free_handler(handler: Option<u64>) needs { State, Host, std.Unsafe } {
 }
 
 /// The host let go of the engine for the last time. After a trap there is nothing in the box.
-fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } {
-    let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return }
-    let .Some(e) = cell.one.try_pop() else { return }
+fn drop_engine(raw: u64) needs { State, Host, std.Unsafe } { let _ = give_back(release(raw)) }
+
+priv fn release(raw: u64) -> u64 needs { State, Host, std.Unsafe } {
+    let .Some(cell) = std.hot.try_box_into_inner<EngineCell>(raw) else { return 0 }
+    let .Some(e) = cell.one.try_pop() else { return 0 }
     e.stores.drop_boxes()
     let _ = std.hot.try_box_drop<Note>(e.note)
     free_handler(e.handler)
+    e.moved
 }
 
 /// What `boundary.c` answers itself, from the header of the object.
@@ -68,6 +84,8 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
     let (lease, cell) = take(raw, ENGINE_KEY)?
     let note = cell.one[0].note
     let result = try with_stores(mut cell.one[0], op, x, move request)
+    cell.one[0].moved += x.size() + (if result is .Ok(a) { a.size() } else { 0 })
+    if op == OP_FLUSH_L0 || op == OP_COMPACT_ALL { cell.one[0].moved = give_back(cell.one[0].moved) }
     // Only commands and files write the note.
     let noted = result.is_err() || cell.one[0].commands.len() > 0 || cell.one[0].stores is .Files(_)
     let panic: Option<Failure> = if noted { finish_note(note) } else { .None }
@@ -106,7 +124,10 @@ priv fn open_engine(op: u32, x: Given) -> Answer needs { App, C, State, Host, st
     match move result {
         .Ok(e) => {
             let (numbers, seqs) = (Numbers.of(e.core), e.core.manifest.partition_seqs.clone())
-            let made = give(EngineCell { one: [move e] }, ENGINE_KEY)?
+            // Room for just one: a literal has room for several.
+            let one = Vec.with_capacity<NativeEngine>(1)
+            one.push(move e)
+            let made = give(EngineCell { one }, true, ENGINE_KEY)?
             if made is .Number(p) {
                 numbers.note(p)
                 note_partitions(p, seqs)
@@ -439,6 +460,7 @@ fn get_row(raw: u64, model: [u8], id: [u8], mut out: [u64]) needs { App, C, Stat
         fail f
     }
     let result = try find_row(mut cell.one[0], key, mut out)
+    cell.one[0].moved += out[3]
     std.hot.box_restore(move lease, move cell)
     if move result is .Err(f) { fail f }
 }

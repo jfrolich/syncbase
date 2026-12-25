@@ -4,7 +4,12 @@ namespace syncbase.yjs
 /// pointer, because the holder of it moves it out and back at each call.
 pub struct YrsDocument { priv doc: Vec<Doc> }
 
-pub fn YrsDocument.new(client: u32) -> YrsDocument { YrsDocument { doc: [Doc.new(client)] } }
+pub fn YrsDocument.new(client: u32) -> YrsDocument {
+    // Room for just one: a literal has room for several.
+    let doc = Vec.with_capacity<Doc>(1)
+    doc.push(Doc.new(client))
+    YrsDocument { doc }
+}
 
 pub fn YrsDocument.from_update(client: u32, data: [u8]) -> YrsDocument fails { Error } {
     let d = YrsDocument.new(client)

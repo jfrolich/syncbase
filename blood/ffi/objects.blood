@@ -22,9 +22,9 @@ fn take<T: std.Storable>(raw: u64, key: std.hot.BoxKey<T>) -> (std.hot.BoxLease<
 }
 
 /// A new object for the host.
-fn give<T: std.Portable + std.Storable>(move value: T, key: std.hot.BoxKey<T>) -> Answer needs { State } fails { Failure } {
+fn give<T: std.Portable + std.Storable>(move value: T, engine: bool, key: std.hot.BoxKey<T>) -> Answer needs { State } fails { Failure } {
     let .Ok(raw) = std.hot.try_box_new_shared_with_key<T>(move value, key) else { fail Failure.Panic("no room for another object") }
-    let p = State.object_new(raw)
+    let p = State.object_new(raw, if engine { 1 } else { 0 })
     if p == 0 { fail Failure.Panic("no memory for another object") }
     .Number(p)
 }

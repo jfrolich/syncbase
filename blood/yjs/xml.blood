@@ -95,7 +95,7 @@ priv fn push_element_attrs(d: Doc, element: u32, mut out: std.bytes.Bytes) fails
     out.push_byte('{')
     for n in 0..found.len() {
         if n != 0 { out.push_byte(',') }
-        std.json.push_str(mut out, d.key_of(found[n]))
+        std.json.push_str_bytes(mut out, d.key_of(found[n]))
         out.push_byte(':')
         let it = d.item(d.last_of(found[n]))
         push_value(mut out, it.kind, d.content(it), it.size.to_u64())?
