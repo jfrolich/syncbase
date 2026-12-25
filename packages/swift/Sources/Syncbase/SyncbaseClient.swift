@@ -282,6 +282,9 @@ public enum SyncbaseError: Error, CustomStringConvertible {
     case command(String)
     /// An argument the client cannot use, such as a malformed fractional key.
     case invalidArgument(String)
+    /// The data saved in `storageDirectory` is another user's: `SyncbaseClient.clear(storageDirectory:)`
+    /// first deletes it.
+    case otherUser
 
     public var description: String {
         switch self {
@@ -289,6 +292,7 @@ public enum SyncbaseError: Error, CustomStringConvertible {
         case let .upgradeRequired(reason): "upgrade required: \(reason)"
         case let .command(reason): reason
         case let .invalidArgument(reason): reason
+        case .otherUser: "the saved data is another user's: delete it with SyncbaseClient.clear(storageDirectory:) before this user opens it"
         }
     }
 }
@@ -304,6 +308,14 @@ private struct ShortAnswer: Error, CustomStringConvertible {
 private final class EngineBox: @unchecked Sendable {
     let engine: SyncbaseNativeEngine
     init(_ engine: SyncbaseNativeEngine) { self.engine = engine }
+}
+
+private extension URLComponents {
+    /// `queryItems` leaves "+" as it is, which servers read as a space.
+    mutating func setQuery(_ items: [URLQueryItem]) {
+        queryItems = items
+        percentEncodedQuery = percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    }
 }
 
 private struct WeakLiveQuery {
@@ -404,12 +416,18 @@ public final class SyncbaseClient {
 
     private init(config: SyncbaseClientConfig, commands: [SyncbaseCommand], session: URLSession, roomKey: String?, tokens: TokenSource) throws {
         try Self.validateGroups(config.syncGroups ?? [])
+        if config.userId.isEmpty { throw SyncbaseError.invalidArgument("a client needs the ID of its user") }
         self.roomKey = roomKey
         self.tokens = tokens
         self.commands = commands
         self.config = config
         clientId = UUID().uuidString.lowercased()
         self.session = session
+        if let dir = config.storageDirectory {
+            // What was left without a user is nobody's.
+            if Self.owner(dir) == nil { try Self.clear(storageDirectory: dir) }
+            try Self.claim(dir, for: config.userId)
+        }
         let registry = CommandRegistry(commands)
         engineBox = EngineBox(try SyncbaseNativeEngine.openWithCommands(
             schemaJson: config.schemaJSON,
@@ -446,6 +464,7 @@ public final class SyncbaseClient {
     /// replica's head), then stay connected over the WebSocket.
     public func connect() async throws {
         disconnect()
+        if cleared, let dir = config.storageDirectory { try Self.claim(dir, for: config.userId) }
         cleared = false
         let attempt = generation
         isDisposed = false
@@ -502,11 +521,13 @@ public final class SyncbaseClient {
 
     /// Forget everything saved, for example when the user signs out: the rows, the unsent writes,
     /// which `rejections` reports, those of the open rooms, and the token from `tokenProvider`.
-    /// The client is offline after it, and nothing loads until `connect()`.
+    /// The client is offline after it, and loads and writes nothing until `connect()`. Another user
+    /// may open the `storageDirectory` now.
     public func clear() async throws {
         disconnect()
         cleared = true
         tokens.forget()
+        if let dir = config.storageDirectory { try Self.remove("owner", in: dir) }
         for room in rooms.values { try await room.client.clear() }
         let box = engineBox
         try await Task.detached { try box.engine.clear() }.value
@@ -515,6 +536,36 @@ public final class SyncbaseClient {
         windows = []
         for live in liveQueries { live.query?.forget() }
         changed(partialModels.union(instantModels), loaded: true)
+    }
+
+    /// Delete everything a client saved in `storageDirectory`, whoever's it is, so that any user may
+    /// open it. No client may use the directory.
+    public nonisolated static func clear(storageDirectory: URL) throws {
+        // Rows without an owner count as deleted, so the owner goes first.
+        for name in ["owner", "wal", "objects"] { try remove(name, in: storageDirectory) }
+    }
+
+    private nonisolated static func remove(_ name: String, in dir: URL) throws {
+        do { try FileManager.default.removeItem(at: dir.appendingPathComponent(name)) } catch CocoaError.fileNoSuchFile {}
+    }
+
+    /// The user whose data `dir` holds. The file is there before any row or write.
+    private nonisolated static func owner(_ dir: URL) -> String? {
+        try? String(contentsOf: dir.appendingPathComponent("owner"), encoding: .utf8)
+    }
+
+    private nonisolated static func claim(_ dir: URL, for user: String) throws {
+        if let owner = owner(dir) {
+            guard owner == user else { throw SyncbaseError.otherUser }
+            return
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let new = dir.appendingPathComponent("owner.new")
+        try Data(user.utf8).write(to: new)
+        let file = try FileHandle(forUpdating: new)
+        try file.synchronize()
+        try file.close()
+        try FileManager.default.moveItem(at: new, to: dir.appendingPathComponent("owner"))
     }
 
     // MARK: - Rooms
@@ -639,13 +690,16 @@ public final class SyncbaseClient {
         config.baseURL.appendingPathComponent(roomKey.map { "sync/scopes/\($0)/" } ?? "sync/").appendingPathComponent(path)
     }
 
+    private static let headerCharacters = CharacterSet(charactersIn: "!" ... "~").subtracting(CharacterSet(charactersIn: "%"))
+
     private func request(_ path: String, query: [URLQueryItem] = [], body: Data? = nil, token: String?) -> URLRequest {
         var components = URLComponents(url: url(path), resolvingAgainstBaseURL: false)!
-        if !query.isEmpty { components.queryItems = query }
+        if !query.isEmpty { components.setQuery(query) }
         var req = URLRequest(url: components.url!)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(String(config.schemaVersion), forHTTPHeaderField: "x-syncbase-schema-version")
-        req.setValue(config.userId, forHTTPHeaderField: "x-user")
+        // Bytes outside "!" to "~", and "%", are written "%XX".
+        req.setValue(config.userId.addingPercentEncoding(withAllowedCharacters: Self.headerCharacters), forHTTPHeaderField: "x-user")
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.httpMethod = "POST"
@@ -890,7 +944,7 @@ public final class SyncbaseClient {
             URLQueryItem(name: "user", value: config.userId),
         ]
         if let token { items.append(URLQueryItem(name: "token", value: token)) }
-        components.queryItems = items
+        components.setQuery(items)
         let task = session.webSocketTask(with: components.url!)
         task.maximumMessageSize = 64 << 20
         task.resume()
@@ -1454,6 +1508,7 @@ public final class SyncbaseClient {
     @discardableResult
     public func write(_ op: [String: Any]) throws -> String {
         try Self.validateGroups(in: op)
+        try checkWritable()
         if isRevoked { throw SyncbaseError.invalidArgument("access to the room ended") }
         if let model = op["model"] as? String, roomModels.contains(model) {
             throw SyncbaseError.invalidArgument("\(model) lives in rooms: write it through openRoom")
@@ -1464,6 +1519,11 @@ public final class SyncbaseClient {
         changed(Self.affectedModels((try? jsonString(affected)) ?? "[]"))
         Task { await sendPending() }
         return cid
+    }
+
+    /// After a clear a write would be nobody's.
+    private func checkWritable() throws {
+        if cleared { throw SyncbaseError.invalidArgument("the replica was cleared: connect before writing") }
     }
 
     /// The pending writes after the one numbered `after` (0: from the first), one message of them:
@@ -1651,6 +1711,7 @@ public final class SyncbaseClient {
     /// Apply an engine `MutationOp` (`sync_groups`, `{"t", "v"}` values) and send it.
     @discardableResult
     public func mutate(opJSON: String) async throws -> String {
+        try checkWritable()
         let eventId = "\(clientId):\(UUID().uuidString.lowercased())"
         let res = try engine.applyLocal(clientEventId: eventId, opJson: opJSON)
         changed(Set(instantModels).union(partialModels))
@@ -1718,6 +1779,7 @@ public final class SyncbaseClient {
 
     @discardableResult
     public func promoteOverlay(name: String) async throws -> String {
+        try checkWritable()
         let res = try engine.promoteOverlay(name: name)
         changed(Set(instantModels).union(partialModels))
         await sendPending()

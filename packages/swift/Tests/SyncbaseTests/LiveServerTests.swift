@@ -191,6 +191,44 @@ final class LiveServerTests: XCTestCase {
         XCTAssertEqual(updated.row("Task", task)?["title"]?.stringValue, "saved")
     }
 
+    func testWhatAClientSavedIsOnlyForItsUserUntilItIsCleared() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let made = try await workspace(), name = "zoë+1 100%", task = id()
+        let zoe = try client(made, name, storage: dir)
+        try await zoe.connect()
+        try zoe.create("Task", id: task, fields: ["title": "saved"], syncGroups: ["team:a"])
+        try await until("confirmed") { zoe.pendingCount == 0 }
+        zoe.disconnect()
+        try zoe.update("Task", id: task, fields: ["title": "unsent"])
+        func assertRefused(_ error: any Error) {
+            guard case SyncbaseError.otherUser = error else { return XCTFail("\(error)") }
+            XCTAssertTrue("\(error)".contains("clear"))
+        }
+        XCTAssertThrowsError(try client(made, "carol", storage: dir), "", assertRefused)
+        XCTAssertEqual(try client(made, name, storage: dir).pendingCount, 1)
+
+        // Cleared for the refused user, without a client.
+        try SyncbaseClient.clear(storageDirectory: dir)
+        let carol = try client(made, "carol", storage: dir)
+        XCTAssertEqual([carol.rowCount("Task"), carol.pendingCount], [0, 0])
+        try await carol.connect()
+        XCTAssertEqual(carol.row("Task", task)?["title"]?.stringValue, "saved")
+
+        // Cleared by the client itself: it saves nothing before it connects, and not once the next user came.
+        try await carol.clear()
+        func write(_ client: SyncbaseClient) throws { try client.create("Task", id: id(), fields: ["title": "t"], syncGroups: ["team:a"]) }
+        XCTAssertThrowsError(try write(carol))
+        try write(try client(made, "dan", storage: dir))
+        do { try await carol.connect(); XCTFail("connected") } catch { assertRefused(error) }
+        XCTAssertThrowsError(try write(carol))
+        XCTAssertEqual(try client(made, "dan", storage: dir).pendingCount, 1)
+
+        // The app was killed after it deleted the owner, before the rest.
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("owner"))
+        XCTAssertEqual(try client(made, "eve", storage: dir).pendingCount, 0)
+    }
+
     func testAnAnswerThatCoversFewerGroupsThanTheConnectionIsNotUsed() async throws {
         let made = try await workspace()
         let ann = try client(made, "ann"), bob = try client(made, "bob")
