@@ -216,7 +216,7 @@ Give the store and the worker entry the lockfile and they take the schema and `s
 ```ts
 import lockfile from "./syncbase.lock.json";
 
-createBrowserSyncbase({ models: MODELS, lockfile, worker, baseUrl });
+createBrowserSyncbase({ models: MODELS, lockfile, worker, baseUrl, userId });
 serveSyncbaseHost({ models: MODELS, lockfile, commands });   // syncbase.worker.ts
 ```
 
@@ -344,7 +344,7 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | `worker` | `(kind, name) => Worker \| SharedWorker` | Constructs the worker entry, a module that calls `serveSyncbaseHost`. Required. See the [Quickstart](#4-create-a-store-and-connect). |
 | `baseUrl` | `string` | The sync server. Required. |
 | `token` | `string \| (() => string \| Promise<string>)` | The client's JWT, or a function that gets one from your backend. See [Token renewal](#token-renewal). |
-| `userId` | `string` | Acting user id. |
+| `userId` | `string` | The ID of the signed-in user. Required: the local copy belongs to this user, and the server refuses a token of another one. An app without sign-in passes one fixed ID. See [Sign out and switch users](#sign-out-and-switch-users). |
 | `syncGroups` | `string[] \| "all"` | Groups this client subscribes to. Must be a subset of what its token grants. Without any, the client gets public rows only. `"all"` asks for every group the user has. For a Syncbase Cloud admin that includes groups that appear later. A tab that asks for `"all"` keeps every row, whatever groups the other tabs name. A user who gets a group while connected gets its rows on the next connection; `setSyncGroups("all")` makes one now. |
 | `lockfile` | `syncbase.lock.json` | The schema lockfile. The store takes its schema and `schemaVersion` from it; give the worker entry the same one. |
 | `dbName` | `string` | Name of the saved local copy and of the shared worker (default `syncbase-<userId>`). |
@@ -378,16 +378,17 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 | --- | --- | --- |
 | `models` | `ModelClass[]` | All model classes. Required. |
 | `host` | engine host | From `createInProcessHost(...)`. Required. |
-| `lockfile`, `userId`, `clientId`, `syncGroups`, `schemaVersion`, `maxCachedModels`, `dehydrateAfterMs`, `onUpgradeRequired`, `onReject` | | As above. `clientId` is a stable id for this replica, generated if omitted. |
+| `userId` | `string` | As above. Required. |
+| `lockfile`, `clientId`, `syncGroups`, `schemaVersion`, `maxCachedModels`, `dehydrateAfterMs`, `onUpgradeRequired`, `onReject` | | As above. `clientId` is a stable id for this replica, generated if omitted. |
 
 ### Methods
 
 | Method | Description |
 | --- | --- |
-| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. |
+| `connect(): Promise<void>` | Open the saved local copy, then load or catch up and stay live. Reconnects with backoff. Offline with a saved copy it resolves too. Rejects with a `SavedDataError` when the copy is [another user's](#sign-out-and-switch-users). |
 | `disconnect()` / `dispose()` | Close the connection / release everything. |
 | `restoreLocal(): Promise<boolean>` | Open the saved local copy without touching the network. `true` when an earlier visit left one, so the app can render from it while `connect()` catches up. `connect()` calls it itself. |
-| `flushPersistence()` / `clearPersistence()` | Force a write to disk (rejects when the browser could not save) / wipe local data, unsent edits and [drafts](#overlays) included. A wipe also takes every tab offline: nothing loads until the app calls `connect()`, and a load asked for before that fails. It rejects when the browser does not delete a file or save that the data was wiped; call it again. A `connect()` that is still loading starts over. The other tabs may still show the user who signed out, so their writes are refused (`onReject`) until each calls `connect()`. This also holds for a tab that never connected, and for one that finds a new host after the wipe. |
+| `flushPersistence()` / `clearPersistence()` | Force a write to disk (rejects when the browser could not save) / wipe local data, unsent edits and [drafts](#overlays) included, whoever's they are. See [Sign out and switch users](#sign-out-and-switch-users). |
 | `create(Model, fields?, { id?, syncGroups? })` | New unsaved instance bound to the store. Call `save()`. |
 | `get(Model, id)` | Synchronous lookup. Returns `undefined` if not loaded. |
 | `getSuspense(Model, id)` | Like `get`, but loads by id and throws the promise for `<Suspense>`. |
@@ -409,6 +410,22 @@ Returns `{ store, mode, dispose }` for a browser tab. The host runs in the app's
 `connectionState` (`"disconnected" | "connecting" | "connected"`), `pendingCount`, `headSeq`, `syncGroups`, `upgradeRequired`, `hostSyncStatus` (the host's cursors and error, `storageError`, `clearId` (names the last wipe of the local data), plus up to 100 each of `idClashes` and `droppedWrites`). Reading them inside `useQuery` or `useReactive` re-renders on change.
 
 `hostSyncStatus.storageError` is set while the browser does not save, for example because its storage is full. Edits still apply and still reach the server, but an edit the server has not confirmed is lost if the app closes. The next save that succeeds writes everything and clears the field.
+
+### Sign out and switch users
+
+The local copy belongs to the user whose store opened it first. A store with another `userId` gets nothing of it, online or offline: `connect()` and `restoreLocal()` reject with a `SavedDataError` whose `code` is `"other-user"`, its queries stay pending, and its writes are refused. This holds for a second tab, and for the next start of the app. The default `dbName` contains the `userId`, so each user of a browser has a copy; with one `dbName` for all users, the next one is refused until the copy is wiped. Wipe it when a user signs out:
+
+```ts
+await store.clearPersistence();
+store.dispose();
+// Next user: a new store with their userId.
+```
+
+A refused store may call it too, for example after the app asked whether to delete the last user's unsent edits. Await it before you make the store of the next user.
+
+A wipe takes every tab offline, and deletes edits that were not sent. Nothing loads until a tab calls `connect()`, and the user of that tab then owns the new copy. A `connect()` or load that another tab started before the wipe rejects with the code `"cleared"`. Other tabs of the last user go empty once the next user owns the copy, and their writes are refused (`onReject`). While nobody does, such a tab can call `connect()` to go on.
+
+`clearPersistence()` rejects when the browser does not delete a file or save that the data was wiped. Call it again.
 
 ## Files
 
@@ -1056,6 +1073,8 @@ Or from the CLI: `syncbase token --secret $JWT_SECRET --user alice --workspace a
 
 The token is sent as `Authorization: Bearer <jwt>` or `?token=<jwt>` on the WebSocket URL.
 
+**The token must be of the user the client names.** Clients send their `userId` with every request to `/sync/`: as `?user=<id>`, or else in the header `x-user`, where every UTF-8 byte outside `!` to `~`, and `%`, is written as `%XX`. All servers answer 401 when the token is of someone else, so a browser that kept the last user's session cannot fill this user's copy or send their edits. This also checks the user that your own `authenticate` returns: its `userId` must be the one your client passes. A request that names nobody is accepted. Tabs share one connection, so the server sees the token of the tab that gave it; the browser compares the `userId` of every other tab.
+
 ### Token renewal
 
 A connection ends when its token's `exp` passes: the server closes the WebSocket with code 4401, and writes sent after that are not committed. Give the TypeScript client a function to go on with a new token:
@@ -1064,7 +1083,7 @@ A connection ends when its token's `exp` passes: the server closes the WebSocket
 token: async () => (await fetch("/api/sync-token")).text(),
 ```
 
-The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs share one connection, and the first tab that answers gives the token. After `clearPersistence()` only tabs that called `connect()` since are asked, because another tab may still have the session of the user who signed out. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
+The client calls it when a connection opens and when the server answers 401. An answer may take 10 seconds. With `createBrowserSyncbase` all tabs of a user share one connection, and the first tab that answers gives the token. After `clearPersistence()` only tabs that called `connect()` since are asked. Writes made in between wait and are sent on the new connection. With a fixed `token` string, the client keeps its rows and unsent writes but cannot connect again.
 
 The Swift client takes the function as `tokenProvider`. The Kotlin client takes a fixed `token` only.
 

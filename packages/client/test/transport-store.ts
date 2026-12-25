@@ -32,7 +32,7 @@ export function transportStore(opts: {
     ...(commands ? { commands } : {}),
     opfsOptions: { getOpfsRoot: async () => null },
   });
-  const store = new SyncedStore({ models, host, ...rest });
+  const store = new SyncedStore({ userId: "u", models, host, ...rest });
   for (const model of models) void store.preload(store.query(model)).catch(() => {});
   const dispose = store.dispose.bind(store);
   store.dispose = () => {

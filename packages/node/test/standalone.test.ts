@@ -8,12 +8,13 @@ import {
   type RustWasmModule,
   SyncedStore,
   WebSocketSyncTransport,
+  buildSchemaDescriptor,
   createInProcessHost,
   field,
   model,
 } from "@syncbase/client";
 import { transportStore } from "../../client/test/transport-store.ts";
-import { createJwtAuthenticator, signSyncbaseToken } from "@syncbase/runtime";
+import { createJwtAuthenticator, createSyncbaseWorker, signSyncbaseToken } from "@syncbase/runtime";
 import { createStandaloneSyncbaseServer } from "../src/index.ts";
 import { startCluster, until } from "./cluster-suite.ts";
 import { rid } from "../../client/test/rid.ts";
@@ -237,7 +238,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
     const asked: string[] = [];
     const tab = (name: string, until: number) => new SyncedStore({
       models: [Memo], userId: "alice", syncGroups: ["g"],
-      host: { connect: shared.connect, dbName: shared.dbName, upstream: true, transport: { baseUrl: srv.url, userId: "alice", token: async () => {
+      host: { connect: shared.connect, dbName: shared.dbName, upstream: true, transport: { baseUrl: srv.url, token: async () => {
         asked.push(name);
         return `alice:${until}`;
       } } },
@@ -260,7 +261,7 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
-  test("after a clear, only a tab that connected since gives a token", async () => {
+  test("after a clear, only the user who connected since gives a token", async () => {
     const secret = "s";
     const auth = createJwtAuthenticator<undefined>({ getSecret: () => secret });
     const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-users-"));
@@ -271,25 +272,95 @@ describe("@syncbase/node standalone self-hosted server", () => {
       return user;
     } });
     const shared = createInProcessHost({ models: [Memo], wasm: await loadSyncbaseWasm() as unknown as RustWasmModule, opfsOptions: { getOpfsRoot: async () => null } });
-    const user = { first: "alice", second: "alice" };
-    const tab = (name: "first" | "second") => new SyncedStore({ models: [Memo], syncGroups: "all",
+    const tab = (userId: string) => new SyncedStore({ userId, models: [Memo], syncGroups: "all",
       host: { connect: shared.connect, dbName: shared.dbName, upstream: true, transport: { baseUrl: srv.url, token: () =>
-        signSyncbaseToken({ sub: user[name], workspaceId: "org", syncGroups: [user[name]], exp: Math.floor(Date.now() / 1000) + 3600 }, secret) } } });
-    const first = tab("first"), second = tab("second");
+        signSyncbaseToken({ sub: userId, workspaceId: "org", syncGroups: [userId], exp: Math.floor(Date.now() / 1000) + 3600 }, secret) } } });
+    const first = tab("alice"), second = tab("alice"), next = tab("bob");
     try {
       await first.connect();
       await second.connect();
       await second.clearPersistence();
       // Alice's session goes on in the first tab, which would answer first.
-      user.second = "bob";
       seen.clear();
-      await second.connect();
+      await next.connect();
       expect([...seen]).toEqual(["bob"]);
     } finally {
+      next.dispose();
       first.dispose();
       second.dispose();
       shared.host.dispose();
       srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the next user of a browser gets nothing of the last one, whose unsent edits go out as nobody else", async () => {
+    const auth = createJwtAuthenticator<undefined>({ getSecret: () => "s" });
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-next-user-"));
+    const srv = await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0, authenticate: (req) => auth(req, undefined) });
+    const shared = createInProcessHost({ models: [Memo], wasm: await loadSyncbaseWasm() as unknown as RustWasmModule, opfsOptions: { getOpfsRoot: async () => null } });
+    const tab = (userId: string) => new SyncedStore({ userId, models: [Memo], syncGroups: "all",
+      host: { connect: shared.connect, dbName: shared.dbName, upstream: true, transport: { baseUrl: srv.url, token: () =>
+        signSyncbaseToken({ sub: userId, workspaceId: "org", syncGroups: [userId, "team"] }, "s") } } });
+    const shown = (s: SyncedStore) => s.query(Memo).all().map((m) => m.text).sort().join();
+    const alice = tab("alice"), idle = tab("alice"), bob = tab("bob");
+    const write = (s: SyncedStore, text: string, group: string) => s.create(Memo, { text }, { id: rid(text), syncGroups: [group] }).save().then(() => "saved", String);
+    try {
+      await alice.connect();
+      for (const s of [alice, idle]) await s.preload(s.query(Memo));
+      for (const group of ["alice", "team"]) await write(alice, `alice's in ${group}`, group);
+      await until(() => alice.pendingCount === 0 && shown(idle) === "alice's in alice,alice's in team", "the commits", 1000);
+      // While she is online, and with an unsent edit of hers, both in a group he has too.
+      await expect(bob.connect()).rejects.toThrow("clearPersistence()");
+      alice.disconnect();
+      expect(await write(alice, "unsent", "team")).toBe("saved");
+      await expect(bob.connect()).rejects.toThrow("clearPersistence()");
+      expect(await write(bob, "too early", "team")).toContain("clearPersistence()");
+
+      await bob.clearPersistence();
+      await bob.connect();
+      await bob.preload(bob.query(Memo));
+      expect(await write(idle, "late", "team")).toContain("clearPersistence()");
+      await write(bob, "bob's in team", "team");
+      await until(() => bob.pendingCount === 0, "bob's commit", 1000);
+      await shared.settled();
+      expect([bob, alice, idle].map(shown)).toEqual(["alice's in team,bob's in team", "", ""]);
+    } finally {
+      for (const s of [alice, idle, bob]) s.dispose();
+      shared.host.dispose();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["standalone", "cluster", "worker"])("%s refuses a token for another user than the request names", async (route) => {
+    const zoe = "zoë 1%", dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-named-"));
+    // An app's own `authenticate`, which looks at the token alone.
+    const authenticate = (req: Request) => req.headers.get("authorization") === "Bearer t" || req.url.includes("token=t")
+      ? { workspaceId: "org", userId: zoe, syncGroups: ["g"] } : null;
+    const worker = createSyncbaseWorker<unknown>({ schema: buildSchemaDescriptor([Memo]), authenticate: async (req) => authenticate(req), getR2: () => { throw new Error("accepted"); },
+      getSequencer: () => { throw new Error("accepted"); }, upgradeToFanout: async () => new Response("accepted") });
+    const server = route === "standalone" ? await createStandaloneSyncbaseServer({ workspaceId: "org", models: [Memo], dataDir: dir, port: 0, authenticate })
+      : route === "cluster" ? await startCluster("follower", { authenticate }) : null;
+    const url = !server ? "http://worker" : "url" in server ? server.url : server.replicas[0]!.url;
+    const status = async (query: string, user?: string) => {
+      const request = new Request(`${url}/sync/bootstrap${query}`, { headers: { authorization: "Bearer t", ...(user !== undefined && { "x-user": user }) } });
+      return server ? (await fetch(request)).status : worker.fetch(request, {}).then((r) => r.status, () => 200);
+    };
+    try {
+      const name = encodeURIComponent(zoe);
+      for (const [query, user] of [["", undefined], ["", name], [`?user=${name}`, undefined], [`?user=${name}`, "other"]] as const) expect([query, user, await status(query, user)]).not.toContain(401);
+      for (const [query, user] of [["", "other"], ["", ""], ["", "%"], ["?user=other", undefined], ["?user=", undefined], ["?user=other", name]] as const) expect([query, user, await status(query, user)]).toContain(401);
+      if (!server) return;
+      const as = (userId: string) => new WebSocketSyncTransport({ baseUrl: url, token: "t", userId, autoReconnect: false });
+      const connect = (t: WebSocketSyncTransport) => t.connect({ clientId: "c", userId: t.userId!, syncGroups: ["g"], subscriptions: [], lastSeq: 0 });
+      await expect(connect(as("other"))).rejects.toThrow();
+      const own = as(zoe);
+      expect((await own.fetchBootstrap(["g"])).rows).toEqual([]);
+      await connect(own);
+      await own.disconnect();
+    } finally {
+      if (server) await server.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

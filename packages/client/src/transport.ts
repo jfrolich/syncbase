@@ -192,7 +192,7 @@ class TokenSource {
 function httpAuthHeaders(token?: string, userId?: string): Record<string, string> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
-  if (userId) headers["x-user"] = userId;
+  if (userId) headers["x-user"] = encodeURIComponent(userId);
   return headers;
 }
 
@@ -200,7 +200,8 @@ function httpAuthHeaders(token?: string, userId?: string): Record<string, string
 export class SyncbaseFiles {
   private readonly url: string;
   private readonly token: TokenSource;
-  private readonly userId?: string;
+  /** Whose transfers these are. */
+  userId?: string;
 
   constructor(options: { baseUrl: string; token?: AuthToken; userId?: string }) {
     this.url = `${options.baseUrl.replace(/\/+$/, "")}/sync/files`;
@@ -302,6 +303,8 @@ async function fetchWhileReceiving(url: string, init: RequestInit, idleMs: numbe
  */
 export interface SyncTransport {
   readonly files?: SyncbaseFiles;
+  /** Whose saved data it fills: set by the host before it loads anything. The server refuses the token of another user. */
+  userId?: string;
   connect(params: {
     /**
      * Brings the replica up to date. Every connection must run it before live traffic and writes,
@@ -433,7 +436,6 @@ export class WebSocketSyncTransport implements SyncTransport {
   readonly files: SyncbaseFiles;
   private readonly _baseUrl: string;
   private readonly _token: TokenSource;
-  private readonly _userId?: string;
   private readonly _useBinary: boolean;
   private readonly _autoReconnect: boolean;
   private readonly _reconnectBaseDelayMs: number;
@@ -483,13 +485,20 @@ export class WebSocketSyncTransport implements SyncTransport {
     this._baseUrl = options.baseUrl.replace(/\/+$/, "") + prefix;
     this.scopeKey = decodeURIComponent(prefix.split("/").pop()!);
     this._token = new TokenSource(options.token);
-    this._userId = options.userId;
     this._schemaVersion = options.schemaVersion ?? 1;
     this._useBinary = options.binary ?? true;
     this._autoReconnect = options.autoReconnect ?? true;
     this._reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 250;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000;
     this.maxHandshakeBytes = options.maxHandshakeBytes ?? 1024 * 1024;
+  }
+
+  get userId(): string | undefined {
+    return this.files.userId;
+  }
+
+  set userId(userId: string | undefined) {
+    this.files.userId = userId;
   }
 
   private runDeadline(): void {
@@ -574,9 +583,8 @@ export class WebSocketSyncTransport implements SyncTransport {
     if (params.partitionSeqs && Object.keys(params.partitionSeqs).length > 0) {
       url.searchParams.set("partitionSeqs", JSON.stringify(params.partitionSeqs));
     }
-    if (this._userId || params.userId) {
-      url.searchParams.set("user", this._userId ?? params.userId);
-    }
+    const userId = this.userId ?? params.userId;
+    if (userId) url.searchParams.set("user", userId);
     if (token) {
       url.searchParams.set("token", token);
     }
@@ -1110,7 +1118,7 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   private authHeaders(token?: string, schemaVersion?: number): Record<string, string> {
     const h: Record<string, string> = {
-      ...httpAuthHeaders(token, this._userId),
+      ...httpAuthHeaders(token, this.userId),
       "x-syncbase-schema-version": String(schemaVersion ?? this._schemaVersion),
     };
     if (this._useBinary) h.accept = `${SYNCBASE_BINARY_MIME}, application/json`;

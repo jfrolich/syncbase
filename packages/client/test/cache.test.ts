@@ -56,7 +56,7 @@ function setup(opts: { maxCachedModels?: number; liveUpdateBudgetMs?: number } =
     ...(opts.liveUpdateBudgetMs !== undefined ? { liveUpdateBudgetMs: opts.liveUpdateBudgetMs } : {}),
   });
   const store = new SyncedStore({
-    models: [Issue, Doc],
+    userId: "u", models: [Issue, Doc],
     host,
     ...(opts.maxCachedModels !== undefined ? { maxCachedModels: opts.maxCachedModels } : {}),
   });

@@ -72,7 +72,7 @@ function memoryOpfs(): OpfsDirectoryHandleLike {
 describe("explicit client state machines", () => {
   test("Model lifecycle: new -> persisted -> deleted, and hydration resets it", async () => {
     const host = createInProcessHost({ models: [Note], wasm, opfsOptions: { getOpfsRoot: async () => null } });
-    const store = new SyncedStore({ models: [Note], host });
+    const store = new SyncedStore({ userId: "u", models: [Note], host });
     const note = store.create(Note, { title: "a" });
     expect(note.lifecycle).toBe("new");
     expect(note.isNew).toBe(true);
@@ -107,7 +107,7 @@ describe("explicit client state machines", () => {
     const reply = (rpcId: number, result: { ok: true; result: unknown } | { ok: false; error: string }) => {
       for (const l of listeners) l({ data: encodeWire({ type: "rpcResult", rpcId, ...result }) });
     };
-    const store = new SyncedStore({ models: [Note], host: { connect: () => port } });
+    const store = new SyncedStore({ userId: "u", models: [Note], host: { connect: () => port } });
     const inits = () => posted.filter((m) => m.type === "init");
 
     const first = Promise.allSettled([store.restoreLocal(), store.restoreLocal()]);
@@ -477,7 +477,7 @@ describe("SyncedStore sync lifecycle", () => {
     const opfs = memoryOpfs();
     const opfsOptions = { getOpfsRoot: async () => opfs, idleFlushMs: 0 };
     const seedHost = createInProcessHost({ models: [Note], wasm, opfsOptions });
-    const seed = new SyncedStore({ models: [Note], host: seedHost });
+    const seed = new SyncedStore({ userId: "u", models: [Note], host: seedHost });
     const draft = seed.create(Note, { title: "offline draft" }, { id: rid("n1") });
     await draft.save();
     await seed.flushPersistence();
@@ -506,7 +506,7 @@ describe("SyncedStore sync lifecycle", () => {
       onAwareness: () => () => {},
     };
     const host = createInProcessHost({ models: [Note], wasm, transport, opfsOptions });
-    const store = new SyncedStore({ models: [Note], host });
+    const store = new SyncedStore({ userId: "u", models: [Note], host });
     await Promise.all([store.connect(), store.connect()]);
     expect(bootstraps).toBe(1);
     expect(store.pendingCount).toBe(1);

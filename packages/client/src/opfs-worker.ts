@@ -46,8 +46,16 @@ export interface OpfsDirectoryHandleLike {
   keys?(): AsyncIterable<string>;
 }
 
+/** Whose data the replica is, and as of which clear (`OWNER_FILE`). */
+interface Owner {
+  clearId: string;
+  userId: string | null;
+}
+
 /** What `pending.sbw1` holds. */
 interface SavedPending {
+  /** The clear the writes were made after: those of an earlier one are not read. */
+  clearId: string;
   schemaVersion: number;
   writes: PendingMutation[];
 }
@@ -206,8 +214,20 @@ export interface DroppedWrite {
 
 const MAX_NOTICES = 100;
 
-/** Holds `clearId`. */
-const CLEAR_FILE = "clear";
+/** Holds the `Owner`. */
+const OWNER_FILE = "owner.json";
+
+/**
+ * The saved data is not this tab's to use. `"other-user"`: it belongs to another `userId`, whose
+ * rows and unsent writes this tab must not see or send: call `clearPersistence()` to forget them, then
+ * `connect()`. `"cleared"`: another tab cleared it (the user may have signed out), so the app
+ * decides who goes on: call `connect()` again, or open a store for the new user.
+ */
+export class SavedDataError extends Error {
+  constructor(readonly code: "other-user" | "cleared") {
+    super(code === "cleared" ? "the app cleared its saved data: connect this tab again" : "the saved data is another user's: call clearPersistence() first");
+  }
+}
 
 /** Rows did not go in: a clear, a lost group or a reload came after they were asked for. */
 export class StaleReadError extends Error {
@@ -390,12 +410,61 @@ export class OpfsWorkerHost {
   // pending.sbw1 and the last durable manifest and its objects intact until then.
   private provisional = false;
   private _clearId = "";
+  private _userId: string | null = null;
+  /** `OWNER_FILE` as last written or read (`null`: neither, or the write failed). */
+  private _savedOwner: string | null = null;
+  private _ownerSave: Promise<void> = Promise.resolve();
   /**
    * Names the last clear of the saved data (`""`: never cleared), saved beside it: a tab that has
    * not connected since names another one, and may still show what the clear forgot.
    */
   get clearId(): string {
     return this._clearId;
+  }
+
+  /** The user whose data this is (`null`: nobody's since the last clear). */
+  get userId(): string | null {
+    return this._userId;
+  }
+
+  /** The data is `userId`'s from now on, when it is nobody's; whether it is theirs. */
+  claim(userId: string): boolean {
+    return (this._userId ??= userId) === userId;
+  }
+
+  /** Save whose data this is: before any row or write of it, which count only with it. */
+  private saveOwner({ dbDir }: OpfsDirs): Promise<void> {
+    const save = this._ownerSave.catch(() => {}).then(async () => {
+      const owner = JSON.stringify({ clearId: this._clearId, userId: this._userId } satisfies Owner);
+      if (owner === this._savedOwner) return;
+      this._savedOwner = null;
+      await this.writeCrashSafeOpfsFile(dbDir, OWNER_FILE, new TextEncoder().encode(owner));
+      this._savedOwner = owner;
+    });
+    this._ownerSave = save;
+    save.catch(() => {});
+    return save;
+  }
+
+  private async readOwner(dbDir: OpfsDirectoryHandleLike): Promise<void> {
+    for (const name of [OWNER_FILE, `${OWNER_FILE}.bak`]) {
+      const bytes = await this.readOpfsFile(dbDir, name);
+      try {
+        const text = new TextDecoder().decode(bytes!);
+        const { clearId, userId } = JSON.parse(text) as Owner;
+        this._clearId = clearId;
+        this._userId = userId;
+        this._savedOwner = text;
+        return;
+      } catch {
+        this._torn.add(OWNER_FILE);
+      }
+    }
+  }
+
+  /** Whether a file saved after the clear `clearId` is of the user whose data this is. */
+  private isOwned(clearId: string | undefined): boolean {
+    return this._userId !== null && clearId === this._clearId;
   }
   private heldWrites: PendingMutation[] = [];
 
@@ -495,6 +564,7 @@ export class OpfsWorkerHost {
       let migrated = false;
       if (dirs) {
         const tRestore = this._trace?.now() ?? 0;
+        await this.readOwner(dirs.dbDir);
         const restored = await this.restoreFromOpfs(schemaJson, dirs, objectsOnDisk);
         this._trace?.add("open.restore", tRestore, { n: objectsOnDisk.size });
         if (restored === null) {
@@ -513,8 +583,6 @@ export class OpfsWorkerHost {
         // so none of them is a candidate.
         files = new Set(objectsOnDisk.values());
         this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(files));
-        const cleared = await this.readOpfsFile(dirs.dbDir, CLEAR_FILE);
-        if (cleared) this._clearId = new TextDecoder().decode(cleared);
         const saved = await this.readPending(dirs.dbDir);
         if (saved) {
           writes = saved.writes;
@@ -767,13 +835,14 @@ export class OpfsWorkerHost {
   }
 
   /**
-   * Forget everything saved: the rows, what they cover, the drafts and the unsent writes
-   * (`droppedWrites`). They leave the engine at once, and a load that runs ends; resolves once the
+   * Forget everything saved: the rows, what they cover, the drafts, the unsent writes
+   * (`droppedWrites`) and whose they were. They leave the engine at once, and a load that runs ends; resolves once the
    * files are gone, and throws when the browser did not delete one, or save `clearId` (call it again).
    */
   async clear(clearId: string): Promise<void> {
     const ready = this.requireReady();
     this._clearId = clearId;
+    this._userId = null;
     ready.engine.clear();
     this.provisional = false;
     this.heldWrites = [];
@@ -785,12 +854,10 @@ export class OpfsWorkerHost {
       ready.objectsOnDisk.clear();
       ready.files.clear();
       ready.savedManifest = null;
-      const { dbDir } = ready.dirs;
-      const name = () => this.writeOpfsFile(dbDir, CLEAR_FILE, new TextEncoder().encode(clearId));
       // First: a clear that a kill interrupts still counts. A full storage has room for it after.
-      const named = await name().then(() => true, () => false);
+      const named = await this.saveOwner(ready.dirs).then(() => true, () => false);
       await this.wipeConfirmedFiles(ready.dirs);
-      if (!named) await name();
+      if (!named) await this.saveOwner(ready.dirs);
     })]);
     const error = this._saveErrors.get("writes");
     if (error !== undefined) throw new Error(`the unsent writes were not deleted: ${error}`);
@@ -1161,7 +1228,11 @@ export class OpfsWorkerHost {
     // Also when the storage is full. The slot that is complete goes last.
     const slots = ["pending.sbw1.bak", "pending.sbw1"];
     if (writes.length === 0) for (const name of this._torn.has("pending.sbw1") ? slots.reverse() : slots) await removeFile(dirs.dbDir, name);
-    else await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire({ schemaVersion: this._schemaVersion, writes } satisfies SavedPending));
+    else {
+      const bytes = encodeWire({ clearId: this._clearId, schemaVersion: this._schemaVersion, writes } satisfies SavedPending);
+      await this.saveOwner(dirs);
+      await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", bytes);
+    }
     this.reportUnsavedDrops(dropped);
   }
 
@@ -1181,7 +1252,8 @@ export class OpfsWorkerHost {
       try {
         if (!bytes?.length) throw new Error("no file");
         const saved = decodeWire<SavedPending>(bytes);
-        if (Array.isArray(saved.writes)) return saved;
+        if (!this.isOwned(saved.clearId)) await removeFile(dbDir, name);
+        else if (Array.isArray(saved.writes)) return saved;
       } catch {
         // Try backup slot
       }
@@ -1368,6 +1440,7 @@ export class OpfsWorkerHost {
       if (!manifestBytes || manifestBytes.length === 0) continue;
       let manifest: {
         format?: number;
+        clearId?: string;
         engine?: unknown;
         files?: Record<string, string>;
         schemaVersion?: number;
@@ -1378,7 +1451,7 @@ export class OpfsWorkerHost {
       } catch {
         continue;
       }
-      if (manifest.format !== OPFS_FORMAT || !manifest.engine || !manifest.files || !this._wasm.WasmEngine.openStored) {
+      if (manifest.format !== OPFS_FORMAT || !this.isOwned(manifest.clearId) || !manifest.engine || !manifest.files || !this._wasm.WasmEngine.openStored) {
         continue;
       }
       const keys = Object.keys(manifest.files);
@@ -1452,13 +1525,16 @@ export class OpfsWorkerHost {
     const json = engine.storedManifestJson!();
     if (json === undefined) return false;
     const stored = JSON.parse(json) as unknown;
+    const clearId = this._clearId;
     const keys = this.storedKeys(ready);
     const missing = keys.filter((k) => !objectsOnDisk.has(k)).map((k) => [k, engine.exportObject!(k)] as const);
     try {
+      await this.saveOwner(dirs);
       for (const [key, bytes] of missing) await this.writeObject(ready, key, bytes);
       const named = Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!]));
       const manifest = JSON.stringify({
         format: OPFS_FORMAT,
+        clearId,
         engine: stored,
         files: named,
         schemaVersion: this._schemaVersion,

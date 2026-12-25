@@ -201,7 +201,7 @@ describe("engine host live queries: protocol", () => {
     await h.settled();
     expect(defaultPending(engine)).toEqual(["set", "silent"]);
     expect(prioOf(tab.row("Issue", rid("i")) ?? null)).toBe(7);
-    await h.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
+    await h.host.sync.connect("tab", { userId: "", clientId: "c", syncGroups: [], schemaVersion: 1 });
     server.commit([{ op: put(4) }]);
     transport.ack("set");
     transport.ack("silent");

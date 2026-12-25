@@ -62,13 +62,27 @@ Rooms have their own cursors. A purge can take rows of a room whose events are l
 
 The engine writes its pending edits through its storage, on every platform. The browser's `livePending` map goes, and `pending.sbw1` becomes a copy of the engine's list. The file is still saved before the manifest, so a restart does not send an edit again that the saved rows already contain. The file stays because the browser's storage is asynchronous and the engine's calls are not.
 
-`clear` drops the edits and the drafts in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too: an app calls it when the user signs out, or the next user of the same folder would send the edits.
+`clear` drops the edits and the drafts in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too.
 
-In the browser another tab may still show the user who signed out. Every clear has an ID. It is saved beside the replica, so a new host knows it too, and each tab sends the one its screen is as of with every write. The host refuses a write with another ID, and reports it as rejected, until that tab connects again. The tab that cleared may write at once, because the app decided whose tab it is. A host that found nothing on disk has no ID and refuses nothing, so a new host without a clear still gets the writes a tab made before it.
+In the browser another tab may still show the user who signed out. Every clear has an ID. It is saved beside the replica, so a new host knows it too, and each tab sends the one its screen is as of with every write. The host refuses a write with another ID, and reports it as rejected, until that tab connects again. A host that found nothing on disk has no ID and refuses nothing, so a new host without a clear still gets the writes a tab made before it.
 
-The same goes for the token. The tabs share one connection, and the first tab that answers gives its token. After a clear the host forgets the token it has and asks only the tabs that connected since, or the next user's connection would open with the token of the last one. Swift asks its `tokenProvider` again after `clear()`, and clears the open rooms too.
+Swift asks its `tokenProvider` again after `clear()`, and clears the open rooms too.
 
 An edit belongs to the schema version it was made under. The browser migrates saved edits, or drops them when it cannot. The native clients have no migrations, so the engine drops them when the version changes. It gives a reason with every edit it drops, which all clients report.
+
+## Saved data belongs to one user
+
+An app that forgot to clear at sign-out showed the last user's rows to the next one, and sent the last user's unsent edits with the next user's token. The clients could not notice, because `userId` was optional and nothing recorded it. **It is now required, and saved with the data.**
+
+The first user to open an empty replica owns it. In the browser the host saves the owner and the ID of the last clear in `owner.json`, before any row or edit. The manifest and `pending.sbw1` name that clear, and files of another clear, or without an owner, count as deleted. So a kill in the middle of a clear cannot give rows to the wrong user.
+
+Every tab names its user to the host. The host refuses one that is not the owner with `SavedDataError`, and gives it no rows, results, presence or status. It never asks that tab for a token. Only `clearPersistence()` works there. After a clear the next user to connect is the owner. A load or a `connect()` from before the clear fails and does not go on for that user, and tabs the last user left open go empty.
+
+The server checks the same thing once more. Each request names the user, and all servers refuse a token of someone else, also after a custom `authenticate`. The tabs share one connection, so the server never sees the token of a tab that joins it. That tab is checked by the host alone, on the ID the app gives. An app that passes the wrong ID with the right token is refused on its first request.
+
+Swift and Kotlin save the user in the file `owner` in the storage folder. A client of another user does not open: it throws, and the app calls the static `SyncbaseClient.clear` for the folder. `clear()` on a client deletes the file first, and a folder without it is emptied before use. After it the client loads and writes nothing until `connect()`, which fails once another user has the folder.
+
+Data that version 0.0.3 saved names no owner. The clients delete it and load again, and edits it had not sent are lost.
 
 ## Every answer says which groups it covers
 
@@ -109,6 +123,6 @@ The simulations before this missed these bugs because they never made the combin
 4. Give the user a group later that the app asked for before.
 5. Commit an instant row and a partial row together, and check that no view shows only one.
 
-A later review found that the test server ignored subscriptions, which hid the missed changes of a list. It now sends only what a client subscribed to, through the filter of the real server. A sixth action hands the device to its next user: a clear with drafts and unsent writes around it, a tab that never connected, and a new host.
+A later review found that the test server ignored subscriptions, which hid the missed changes of a list. It now sends only what a client subscribed to, through the filter of the real server. A sixth action hands the device to its next user: a clear with drafts and unsent writes around it, a tab that never connected, a new host, and tabs of the last user that stay open.
 
 The kill test (`opfs-kill.fuzz.ts`) also stops the client at every storage write during a clear, an app update and the reload from a server that started over.

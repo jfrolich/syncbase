@@ -668,7 +668,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
     const host = createInProcessHost({ models: [IssueModel], wasm, transport, opfsOptions: { getOpfsRoot: async () => null } });
     const store = new SyncedStore({
-      models: [IssueModel],
+      userId: "u", models: [IssueModel],
       host,
       syncGroups: ["team:eng"],
     });

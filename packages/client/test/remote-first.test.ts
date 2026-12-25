@@ -66,7 +66,7 @@ function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, opfsOpti
     retryBaseDelayMs: 15,
     opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0, ...opfsOptions },
   });
-  const store = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups });
+  const store = new SyncedStore({ userId: "u", models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups });
   const quiet = async () => {
     for (let i = 0; i < 3; i++) {
       await host.settled();
@@ -155,7 +155,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
   test("closing a list frees this tab's memory only: its rows stay on every other screen, and it opens again without a fetch", async () => {
     const { srv, transport, host, store, quiet, held, close } = setup(12);
     await store.connect();
-    const other = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
+    const other = new SyncedStore({ userId: "u", models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
     await other.connect();
     const list = store.where(Issue, "teamId", "eng", { pageSize: 50 });
     const stop = autorun(() => void list.current);

@@ -101,7 +101,7 @@ async function run(rows: number) {
     return heapSize();
   };
   const heap0 = liveHeap();
-  const store = new SyncedStore({ models: [Issue], host: { connect: () => port, dbName: "bench" } });
+  const store = new SyncedStore({ userId: "bench", models: [Issue], host: { connect: () => port, dbName: "bench" } });
   const cache = () => store.cache!;
   const counters = () => ({ decoded: cache().client.rowsDecoded, created: cache().stats.modelsCreated, hydrated: cache().stats.modelsHydrated });
   const delta = (a: ReturnType<typeof counters>) => {
@@ -260,7 +260,7 @@ async function runLoad(rows: number) {
   await readyP;
   const teams = Array.from({ length: 20 }, (_, i) => `team:t${i}`);
   const t0 = performance.now();
-  const store = new SyncedStore({ models: [Issue, Note], host: { connect: () => port, dbName: "bench-boot", upstream: true }, syncGroups: teams });
+  const store = new SyncedStore({ userId: "bench", models: [Issue, Note], host: { connect: () => port, dbName: "bench-boot", upstream: true }, syncGroups: teams });
   const top = store.query(Issue).orderBy("priority").orderBy("title").limit(50);
   let firstScreen = 0;
   let screens = 0;

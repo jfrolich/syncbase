@@ -210,7 +210,7 @@ function open(world: World, root: OpfsDirectoryHandleLike, schemaVersion: number
     },
     opfsOptions: { getOpfsRoot: async () => root, idleFlushMs: 0, autoFlushThreshold: 2, compactAtSegments: 3 },
   });
-  const store = new SyncedStore({ models, schemaVersion, host: { connect: host.connect, dbName: DB, upstream: true }, syncGroups: ["g:1", "g:2", "g:3"] });
+  const store = new SyncedStore({ userId: "u", models, schemaVersion, host: { connect: host.connect, dbName: DB, upstream: true }, syncGroups: ["g:1", "g:2", "g:3"] });
   const settle = async () => {
     for (let i = 0; i < 3; i++) {
       await host.settled();

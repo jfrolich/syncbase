@@ -446,7 +446,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
 
     // v1: a confirmed row (as a bootstrap brings it) and an offline edit of a v1 tab.
     const v1 = open(1, { schema: schemaIRToDescriptor(ir1) });
-    const tabV1 = v1.connectClient();
+    const tabV1 = v1.connectClient("u");
     await tabV1.sync();
     const confirmed = {
       key: { model: "Todo", id: rid("t1") },
@@ -474,7 +474,7 @@ describe("Production end-to-end schema migrations (SchemaIR + Rust WASM + R2 + E
 
     // v2: the host migrates the replica as it opens it.
     const v2 = open(2, { models: [TodoV2], migrations: ir2.migrations });
-    const store = new SyncedStore({ models: [TodoV2], host: v2, schemaVersion: 2 });
+    const store = new SyncedStore({ userId: "u", models: [TodoV2], host: v2, schemaVersion: 2 });
     const todo = (await store.load(TodoV2, rid("t1")))!;
     expect(v2.host.opfsHost!.openedReplica).toEqual({ savedVersion: 1, outcome: "migrated" });
     expect(todo.title).toBe("Offline v1 edit");

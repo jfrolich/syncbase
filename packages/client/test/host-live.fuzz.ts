@@ -837,13 +837,16 @@ class CacheWorld extends World {
   /** Schema version of the host and its stores (`reopen` moves it on). */
   schemaVersion = 1;
 
+  /** Who uses the tabs opened from now on. */
+  user = "u";
+
   /** Store `i` (a tab) on the current host, replacing the one there was. */
   makeStore(i: number): SyncedStore {
     const port = this.connectStore(i);
     // The same user's tab after a reopen: the groups it had.
     const prev = this.stores[i];
     const store = new SyncedStore({
-      models: this.models,
+      userId: this.user, models: this.models,
       syncGroups: prev ? prev.syncGroups : this.firstGroups,
       host: { connect: () => port, dbName: "live-diff", upstream: this.host.upstream },
       maxCachedModels: this.maxCached,
@@ -1758,7 +1761,8 @@ class SyncWorld extends CacheWorld {
    * Offline, tabs write and draft, one of them new and never connected. The app clears its data (or
    * not), the host may change, and all of them go on. Once they connect, the server has no write
    * from before the clear, nor one a tab other than the one that cleared made before it connected;
-   * without a clear it gets them all.
+   * without a clear it gets them all. The tab that cleared may go on as another user: the tabs of
+   * the last one then show none of the rows of the next.
    */
   private async nextUser(): Promise<void> {
     const r = this.r7;
@@ -1768,10 +1772,13 @@ class SyncWorld extends CacheWorld {
     const title = `last user ${this.log.length}`;
     const write = (si: number, as = title, id = r.pick(IDS)) => void this.apiWrite(si, { op: "put", model: "Issue", id, fields: { ...fieldsOf(r), title: as }, syncGroups: [] } as MutationOp).catch(() => {});
     const fresh = r.int(this.stores.length);
-    for (const m of this.mounts) if (m.store === fresh) m.stop?.();
-    this.mounts = this.mounts.filter((m) => m.store !== fresh);
-    this.stores[fresh]!.dispose();
-    this.makeStore(fresh);
+    const replace = (si: number) => {
+      for (const m of this.mounts) if (m.store === si) m.stop?.();
+      this.mounts = this.mounts.filter((m) => m.store !== si);
+      this.stores[si]!.dispose();
+      this.makeStore(si);
+    };
+    replace(fresh);
     await this.stores[fresh]!.restoreLocal();
     // A new row: of another, access may have ended, and a write to it is dropped.
     write(r.int(this.stores.length), title, rid(`user ${this.log.length}`));
@@ -1782,6 +1789,11 @@ class SyncWorld extends CacheWorld {
     if (r.chance(0.5)) await this.settleAll();
     const clears = r.chance(0.8), clearing = r.int(this.stores.length);
     if (clears) await this.clearSaved(this.stores[clearing]!);
+    const other = clears && r.chance(0.5);
+    if (other) {
+      this.user = `u${this.log.length}`;
+      replace(clearing);
+    }
     if (r.chance(0.5)) await this.settleAll();
     if (r.chance(0.5)) {
       this.noteRebind(this.stores.map((_, i) => i));
@@ -1789,7 +1801,7 @@ class SyncWorld extends CacheWorld {
       for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
       if (r.chance(0.5)) await this.settleAll();
     }
-    for (let i = 0; i < this.stores.length; i++) write(i, i === clearing ? `${title}, next` : title);
+    for (let i = 0; i < this.stores.length; i++) write(i, ...(i === clearing ? [`${title}, next`, rid(`next ${this.log.length}`)] : [title]));
     void drafting.promoteOverlay(OVERLAY).catch(() => {});
     await this.settleAll();
     await this.online();
@@ -1800,6 +1812,17 @@ class SyncWorld extends CacheWorld {
     const got = this.srv.log.filter((e) => (e.op as { fields?: { title?: unknown } }).fields?.title === title).length;
     if (clears) expect(got, "writes of the last user the server got").toBe(0);
     else expect(got, "writes the server got").toBeGreaterThan(0);
+    if (other) {
+      expect(this.srv.log.some((e) => (e.op as { fields?: { title?: unknown } }).fields?.title === `${title}, next`), "the server got the next user's write").toBe(true);
+      for (let i = 0; i < this.stores.length; i++) {
+        if (i === clearing) continue;
+        await expect(this.stores[i]!.connect(), "a tab of the last user").rejects.toMatchObject({ code: "other-user" });
+        for (const id of IDS) expect(this.stores[i]!.get(Issue, id), `Issue ${id} in a tab of the last user`).toBeUndefined();
+        for (const m of this.mounts) if (m.stop && m.store === i) expect(JSON.stringify(m.values.at(-1)), `${m.label} in a tab of the last user`).not.toMatch(/[1-9]/);
+        replace(i);
+      }
+      await this.online();
+    }
     for (const m of this.mounts) m.checked = m.values.length - 1;
     this.mountPairs(r.int(this.stores.length));
   }
@@ -2129,7 +2152,7 @@ class SyncWorld extends CacheWorld {
         this.noteRebind(this.stores.map((_, i) => i));
         this.host.host.dispose();
         // A replica cleared as `clearOpfs(keepPending)` does.
-        for (const k of [...this.opfsKeys()]) if (!k.endsWith("pending.sbw1")) this.opfsDelete(k);
+        for (const k of [...this.opfsKeys()]) if (!/(pending.sbw1|owner.json)$/.test(k)) this.opfsDelete(k);
         this.locallyEvicted.clear();
         await this.open();
         for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));

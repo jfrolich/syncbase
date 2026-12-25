@@ -358,7 +358,7 @@
       </figure>
 
       <div class="grid cells cells-3">
-        <div class="cell reveal"><span class="label">Closing the app</span><h3 class="h-card">Pending edits are saved on the device</h3><p>The local copy and the list of pending edits are written to the device's own storage. Close the tab in the tunnel and reopen it later: the edits are still there and are sent when the connection returns.</p></div>
+        <div class="cell reveal"><span class="label">Closing the app</span><h3 class="h-card">Pending edits are saved on the device</h3><p>The local copy and the list of pending edits are written to the device's own storage. Close the tab in the tunnel and reopen it later: the edits are still there and are sent when the connection returns. They belong to the signed-in user: another user on the same device never sees or sends them.</p></div>
         <div class="cell reveal"><span class="label">A refused edit</span><h3 class="h-card">If the server says no, the screen goes back</h3><p>When the sequencer refuses an edit, for example because Bob may not change that issue, the edit is dropped at the next rebase and his screen shows the confirmed value again.</p></div>
         <div class="cell reveal"><span class="label">Pending commands</span><h3 class="h-card">Commands are run again, not copied</h3><p>A pending “add one vote” is run again on top of the new data. If the count moved from 7 to 12 while Bob was away, his vote makes it 13, not 8.</p></div>
       </div>

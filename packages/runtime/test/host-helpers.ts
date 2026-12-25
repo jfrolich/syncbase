@@ -123,7 +123,7 @@ export function hostStore(opts: HostStoreOptions) {
     opfsOptions: { getOpfsRoot: async () => opts.opfs ?? null, idleFlushMs: 0 },
   });
   const store = new SyncedStore({
-    models: opts.models,
+    userId: "u", models: opts.models,
     host,
     ...(opts.clientId ? { clientId: opts.clientId } : {}),
     ...(opts.userId ? { userId: opts.userId } : {}),
