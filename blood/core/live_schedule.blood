@@ -40,7 +40,7 @@ priv fn schedule(t: Tab) -> Vec<u64> {
     let tail: Vec<u64> = []
     for i in 0..t.subs.len() {
         let s = t.subs[i]
-        if !s.dirty || s.remote is .Waiting { continue }
+        if !s.dirty || keeps_result(s) { continue }
         if s.last.is_none() { first.push(i) }
         else if t.resume_after is .Some(last) && s.req.sub_id <= last { tail.push(i) }
         else { head.push(i) }
@@ -61,12 +61,15 @@ priv fn rerun(mut t: Tab, i: u64, mut d: Delivery, e: SyncbaseEngine, mut c: Rea
         _ => run_subscription(e,s.req,mut c)
     }
     let result = move pair.0
-    if s.remote is .LocalFirst && s.last.is_none() && result.ids.is_empty() && result.error.is_none() { return }
+    // Nothing to show before the server's first answer: the tab keeps waiting.
+    if s.remote is .LocalFirst && !shows(s) && result.ids.is_empty() && result.error.is_none() { return }
+    if is_short(s,result) { t.subs[i].keep = true; return }
     let members = std.BTreeSet.new<str>()
     for id in result.ids { let _ = members.insert(id.clone()) }
     let rows = holds_rows(s)
     let which = s.which.clone()
     let same = s.last is .Some(prev) && same_result(prev,result)
+    t.subs[i].lost = false
     t.subs[i].members = move members
     if rows {
         for item in move pair.1 { deliver_row(mut t,mut d,(which.clone(),move item.0),move item.1) }
@@ -88,6 +91,7 @@ pub fn LiveTable.take_update_within(mut l: LiveTable, e: SyncbaseEngine, tab: u3
         rerun(mut t,i,mut d,e,mut c)
     }
     touched_rows(mut t,mut d,e,mut c,l.chunk,clock)
+    shown_rows(mut t,mut d,e,mut c)
     prune_held(mut t,mut d,l.max_held)
     l.stats.reruns += d.reruns
     l.stats.changed_results += d.changed

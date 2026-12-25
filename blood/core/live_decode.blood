@@ -9,6 +9,7 @@ pub fn SubscribeRequest.from_json(data: [u8]) -> SubscribeRequest fails { Error 
         spec: QuerySpec.of(j.member("spec")?)?, overlay: optional_string(j,"overlay")? }
     if !(j.member("confirmed")? is .Missing) { req.confirmed = j.boolean("confirmed")? }
     if !(j.member("ids")? is .Missing) { req.ids = j.member("ids")?.strings()? }
+    req.shown = optional_strings(j,"shown")?
     let f = j.member("syncFilter")?
     if !f.is_absent() {
         let groups = f.member("syncGroups")?.strings()?

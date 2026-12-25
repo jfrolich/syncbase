@@ -128,6 +128,9 @@ priv struct SubGroup {
     which: LiveView, model: str, loose: Vec<SubsReading> = []
     fields: Vec<(str,std.BTreeMap<str,Vec<SubAt>>)> = []
 }
+/// Whether a change need not look at the subscription: it runs anyway. A kept result may end with
+/// the change, and a window's count follows every one.
+priv fn is_marked(s: Sub) -> bool { s.dirty && !keeps_result(s) && !counts_window(s) }
 /// The index of the subscriptions not marked yet. Without `by_value` all are `loose`: for a few rows,
 /// comparing each key costs less than a map of them.
 priv fn index_subs(tabs: Vec<(u32,Tab)>, by_value: bool) -> Vec<SubGroup> {
@@ -135,7 +138,7 @@ priv fn index_subs(tabs: Vec<(u32,Tab)>, by_value: bool) -> Vec<SubGroup> {
     for i in 0..tabs.len() {
         for k in 0..tabs[i].1.subs.len() {
             let s = tabs[i].1.subs[k]
-            if s.dirty && !counts_window(s) { continue }
+            if is_marked(s) { continue }
             let at = SubAt { tab: i, sub: k }
             let g = groups.find_index({ x => x.model == s.req.spec.model && x.which == s.which }) ?? groups.len()
             if g == groups.len() { groups.push(SubGroup { which: s.which.clone(), model: s.req.spec.model.clone() }) }
@@ -179,14 +182,16 @@ priv fn SubGroup.keyed(g: SubGroup, key: RowKey, known: bool, old: Option<Packed
     }
     out
 }
-priv fn mark_models(mut l: LiveTable, move models: std.BTreeSet<str>, affected: Vec<AffectedRow>) -> u64 {
+priv fn mark_models(mut l: LiveTable, move models: std.BTreeSet<str>, affected: Vec<AffectedRow>, kind: Change) -> u64 {
     for a in affected { let _ = models.insert(a.key.model.clone()) }
     l.epoch += 1; l.stats.fallbacks += 1
     let marked: u64 = 0
+    let some: Option<std.BTreeSet<str>> = .Some(models.clone())
     for tab in l.tabs.keys_cloned() {
         let .Some(t) = l.tabs.remove(tab) else { continue }
         for s in mut t.subs { if models.contains(s.req.spec.model) { s.dirty = true; marked += 1 } }
         for hk in move t.held.keys_cloned() { if models.contains(hk.1.model) { let _ = t.touched.insert(move hk) } }
+        if kind == .Local { run_kept(mut t,some) }
         let _ = l.tabs.insert(tab,move t)
     }
     marked
@@ -196,19 +201,26 @@ priv fn misses_key(s: Sub, key: RowKey, old: Option<Packed>, now: Option<Packed>
     if s.scored { return false }
     !(live_bucket(old,key,pair.0) is .Some(v) && v == pair.1) && !(live_bucket(now,key,pair.0) is .Some(v) && v == pair.1)
 }
-priv fn mark_sub(mut s: Sub, id: str, known: bool, old: Option<RowState>, now: Option<RowState>,
+/// Mark subscription `i` if the change affects it; whether it was not marked before.
+priv fn mark_sub(mut t: Tab, i: u64, id: str, known: bool, old: Option<RowState>, now: Option<RowState>,
     kind: Change, schema: SchemaDescriptor, affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) -> bool {
-    if s.dirty && !counts_window(s) { return false }
+    if is_marked(t.subs[i]) { return false }
+    let s = t.subs[i]
     let dirty = true
+    let entered: i64 = 0
+    let uncounted = false
     if known {
         let delta = affected(s,id,old,now,schema)
         dirty = delta.0
         let unheld = if old is .Some(r) { r.incomplete } else { true }
-        if kind != .Held && counts_window(s) && !(kind == .Server && unheld) { s.window_adj += delta.1 }
+        if delta.1 != 0 && kind != .Held && counts_window(s) { if kind == .Server && unheld { uncounted = true } else { entered = delta.1 } }
     }
-    if !dirty || s.dirty { return false }
-    s.dirty = true
-    true
+    if entered != 0 { t.subs[i].window_adj += entered }
+    if uncounted { t.subs[i].uncounted = true }
+    if !dirty { return false }
+    let fresh = !t.subs[i].dirty
+    if kind == .Local { t.subs[i].asked = false; run_again(mut t,i) } else { t.subs[i].dirty = true }
+    fresh
 }
 priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes: Vec<AffectedRow>, kind: Change, mut c: ReadCaches,
     affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) needs { ObjectStore, BlockHost } {
@@ -216,8 +228,18 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
     let subs = l.subscription_count()
     let marked: u64 = 0
     match move p.keys {
-        .All => { l.invalidate_all(); marked = subs }
-        .Models(models) => marked = mark_models(mut l,move models,changes)
+        .All => {
+            l.invalidate_all()
+            if kind == .Local {
+                for tab in l.tabs.keys_cloned() {
+                    let .Some(t) = l.tabs.remove(tab) else { continue }
+                    run_kept(mut t,.None)
+                    let _ = l.tabs.insert(tab,move t)
+                }
+            }
+            marked = subs
+        }
+        .Models(models) => marked = mark_models(mut l,move models,changes,kind)
         .Known(keys) => {
             for a in changes { let _ = keys.insert(a.key.clone()) }
             for v in move live_views(l) { if !p.views.contains(v) { p.views.push(move v) } }
@@ -253,20 +275,20 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
                         for at in x.subs {
                             if known && misses_key(tabs[at.tab].1.subs[at.sub],key,old,now) { continue }
                             let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
-                            if mark_sub(mut tabs[at.tab].1.subs[at.sub],key.id,known,both.0,both.1,kind,e.schema,affected) { marked += 1 }
+                            if mark_sub(mut tabs[at.tab].1,at.sub,key.id,known,both.0,both.1,kind,e.schema,affected) { marked += 1 }
                             rows = .Some(move both)
                         }
                         // The next rows need not look at those that will run again.
                         if marked > before {
                             let left: Vec<SubAt> = []
-                            for at in x.subs { if !tabs[at.tab].1.subs[at.sub].dirty || counts_window(tabs[at.tab].1.subs[at.sub]) { left.push(at) } }
+                            for at in x.subs { if !is_marked(tabs[at.tab].1.subs[at.sub]) { left.push(at) } }
                             x.subs = move left
                         }
                     }
                     for at in keyed {
                         if known && is_untouched(tabs[at.tab].1.subs[at.sub].reads,changed) { continue }
                         let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
-                        if mark_sub(mut tabs[at.tab].1.subs[at.sub],key.id,known,both.0,both.1,kind,e.schema,affected) { marked += 1 }
+                        if mark_sub(mut tabs[at.tab].1,at.sub,key.id,known,both.0,both.1,kind,e.schema,affected) { marked += 1 }
                         rows = .Some(move both)
                     }
                 }

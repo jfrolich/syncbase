@@ -1,7 +1,7 @@
 /** Random histories of live queries that `engine.ts` runs beside its own: any query, window and
  * overlay in any order, over failing writes, jobs, incomplete rows and numbers at the edges. */
 import { type Engine, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
-import { misshapen } from "./programs";
+import { misshapen, routed } from "./programs";
 
 export { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch };
 
@@ -21,7 +21,7 @@ const SCHEMA = (() => {
 function plain(answer: Uint8Array | number, at: number): Uint8Array | number {
   if (typeof answer === "number" || answer.length <= at) return answer;
   const n = new DataView(answer.buffer, answer.byteOffset).getUint32(at, true), header = JSON.parse(new TextDecoder().decode(answer.subarray(at + 4, at + 4 + n)));
-  for (const x of [...(header.results ?? []), ...(header.rejects ?? [])]) if (x.error !== undefined && !/^(overlay not found|unknown command|no:)/.test(x.error)) x.error = "failed";
+  for (const x of [...(header.results ?? []), ...(header.rejects ?? [])]) if (x.error !== undefined && !/^(overlay not found|unknown command|no:|validation error: (invalid (row ID|CRDT field|write)|duplicate_id|partition_required))/.test(x.error)) x.error = "failed";
   return new W().raw(answer.subarray(0, at)).str(json(header)).raw(answer.subarray(at + 4 + n)).done();
 }
 
@@ -144,7 +144,11 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
   const pair = engines.map((e) => e.instance(SCHEMA)!), tabs = [1, 2, 3], overlays = ["d", "e"], pending: string[] = [];
   const subs = new Map<string, Record<string, unknown>>(), cursors: Record<string, unknown>[] = [];
   let head = 0, writes = 0;
-  const tab = () => new W().u32(r.pick(tabs)), sub = () => 1 + r.int(5);
+  const tab = () => new W().u32(r.pick(tabs)), sub = () => 1 + r.int(5), partitions = ["p0", "p1", "p2"], cursor: Record<string, number> = {};
+  // Rust drops rows past the bound in the order of a hash set if it sends all rows of a shown result.
+  const bounded = r.int(2) === 1;
+  /** The tab and number of a query, mostly of one that runs. */
+  const target = () => { const known = [...subs.keys()], [t, id] = known.length && r.int(6) ? r.pick(known).split("/").map(Number) : [r.pick(tabs), sub()]; return { t: t!, id: id!, w: new W().u32(t!).u32(id!) }; };
   function run(name: string, code: number, input: W, at = -1) {
     log.push(name);
     const data = input.done(), fault = at < 0 && r.int(12) === 0 ? r.int(4) : -1, late = r.int(2) === 1;
@@ -155,7 +159,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       try { return plain(x.step(code, data), at < 0 ? Infinity : at); } finally { delete e.fault; }
     });
     same(`live history ${seed} ${name} after ${log.slice(-14).join(" ")}\n  ${new TextDecoder().decode(data).slice(0, 700)}`, got[0], got[1]);
-    count(`live:${name}${typeof got[0] === "number" ? ":error" : ""}`);
+    count(`live:${name}${typeof got[0] === "number" ? ":error" : (name === "waits" || name === "keep") && got[0]![0] ? ":yes" : ""}`);
     return got[0]!;
   }
   function op(depth = 0): object {
@@ -175,34 +179,65 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
     return answer[0] === 1;
   }
   function result(id: number) {
-    const some = () => ids.filter(() => r.int(3) === 0);
     return { subId: id, ids: some(), ...(r.int(2) ? { total: r.int(9) } : {}), ...(r.int(2) ? { hasNext: true } : {}), ...(r.int(2) ? { count: r.int(9) } : {}),
       ...(r.int(4) === 0 ? { scores: [null, 0.1, 1] } : {}), ...(cursors.length && r.int(2) ? { nextCursor: r.pick(cursors) } : {}),
       ...(r.int(4) === 0 ? { aggregate: { groups: [{ columns: { sum: number(r) } }], totalGroups: 1, hasNext: false } } : {}) };
   }
+  const some = () => ids.filter(() => r.int(3) === 0);
   const rows = () => frame(ids.filter(() => r.int(2)).map((id) => keyed(r.int(6) ? "m" : "p", id, row(r))));
+  /** A page with the cursors of partitions, rows that leave the reader's audience, or rows read whole. */
+  function page(events: { seq: number; partitionId?: string; op: { model: string; id: string } }[], rejected: object[]) {
+    let partitionSeqs: Record<string, number> | undefined;
+    if (r.int(2)) {
+      partitionSeqs = {};
+      for (const e of events) {
+        const pid = (e.partitionId ??= r.pick(partitions));
+        e.seq = Math.max(1, (cursor[pid] ?? 0) + r.pick([1, 1, 1, 2, 0]));
+        partitionSeqs[pid] = Math.max(partitionSeqs[pid] ?? 0, e.seq);
+        if (r.int(20)) cursor[pid] = partitionSeqs[pid]!;
+      }
+      if (r.int(4) === 0) { const pid = r.pick(partitions); partitionSeqs[pid] = cursor[pid] = Math.max(partitionSeqs[pid] ?? 0, cursor[pid] ?? 0) + r.int(3); }
+    }
+    const evictedKeys = r.int(2) ? undefined : some().slice(0, 2).map((id) => ({ model: r.int(6) ? "m" : "p", id, partitionId: partitionSeqs && r.int(6) ? r.pick(Object.keys(partitionSeqs)) : undefined }));
+    const read = (r.int(10) ? events : [...events, { op: { model: "m", id: r.pick(ids) } }]).filter(() => r.int(2)).map((e) => keyed(e.op.model, e.op.id, row(r)));
+    run("page", 58, new W().u32(1).str(json({ events, headSeq: head, rejected, partitionSeqs, evictedKeys, sourceFiltered: r.int(6) ? undefined : true })).bytes(frame(r.int(2) ? [] : read)));
+  }
+  /** A tab on a new host: it asks again for what it showed, and keeps that until something as new comes. */
+  function rebound(t: number) {
+    run("reconnect", 30, new W().u32(t));
+    for (const [key, q] of subs) {
+      if (Number(key[0]) !== t || r.int(5) === 0) continue;
+      const w = new W().u32(t).u32(q.subId as number);
+      run("subscribe", 32, new W().u32(t).str(json({ ...q, ...(bounded ? {} : { shown: some() }) })));
+      if (r.int(3)) run("keep", 54, w);
+      if (r.int(3) === 0) run("hold", 43, w);
+      if (r.int(3) === 0) run("asked", 55, w);
+    }
+  }
   function server() {
     const many = r.int(150) === 0 ? 4097 : 0; // more keys than are probed
     const events = many ? [{ seq: ++head, clientEventId: null, op: { op: "batch", model: "m", id: ids[0], ops: Array.from({ length: many }, (_, i) => ({ op: "put", model: "m", id: `k${i}`, fields: {} })) } }]
       : Array.from({ length: 1 + r.int(3) }, () => ({ seq: ++head, clientEventId: r.pick([...pending.slice(-3), null]), op: op(), partitionId: r.pick([undefined, "p0", "p1"]), syncGroups: r.pick([undefined, undefined, ["g"]]) }));
     if (many) count("live:many");
-    run("server", 37, new W().u32(1).str(json({ events, headSeq: head + r.pick([0, 0, 1]), rejected: r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no: denied" })) })));
+    const rejected = r.int(3) ? [] : pending.slice(-1).map((clientEventId) => ({ clientEventId, reason: "no: denied" }));
+    if (many || r.int(3)) run("server", 37, new W().u32(1).str(json({ events, headSeq: head + r.pick([0, 0, 1]), rejected })));
+    else page(events as { seq: number; partitionId?: string; op: { model: string; id: string } }[], rejected);
     head = Number(new DataView((pair[0]!.step(0) as Uint8Array).buffer).getBigUint64(0, true));
   }
   for (const t of tabs) run("connect", 30, new W().u32(t));
-  if (r.int(2)) run("bound", 42, new W().u32(1).u32(1 + r.int(4)).u32(1 + r.int(3)));
+  if (bounded) run("bound", 42, new W().u32(1).u32(1 + r.int(4)).u32(1 + r.int(3)));
   for (let i = 0, n = 30 + r.int(40); i < n; i++) {
-    switch (r.int(24)) {
+    switch (r.int(31)) {
       case 0: case 1: case 2: case 3: {
         const t = r.pick(tabs), mode = r.pick(["rows", "rows", "ids", "count", "aggregate", "get"]);
         const q = { subId: sub(), mode, spec: spec(r, ids, mode, cursors.at(-1)), ...(mode === "get" ? { ids: ids.filter(() => r.int(3) === 0) } : {}), ...(r.int(4) === 0 ? { confirmed: true } : {}),
-          ...(r.int(4) === 0 ? { overlay: r.pick(overlays) } : {}), ...(r.int(5) === 0 ? { syncFilter: { syncGroups: ["g"], subscriptions: [] } } : {}) };
+          ...(r.int(4) === 0 ? { overlay: r.pick(overlays) } : {}), ...(r.int(5) === 0 ? { syncFilter: { syncGroups: ["g"], subscriptions: [] } } : {}), ...(!bounded && r.int(5) === 0 ? { shown: some() } : {}) };
         const bad = r.int(12) === 0;
         const answer = run(bad ? "subscribe~" : "subscribe", 32, new W().u32(t).str(bad ? readAlike(misshapen(q, r)) : json(q)));
         if (!bad && answer instanceof Uint8Array) subs.set(`${t}/${q.subId}`, q);
         break;
       }
-      case 4: case 5: case 6: pending.push(`w${writes}`); run("mutate", 36, tab().u64(++writes).str(r.int(9) ? pending.at(-1)! : pending[0]!).str(r.int(4) ? "" : r.pick(overlays)).str(json(op()))); break;
+      case 4: case 5: case 6: pending.push(`w${writes}`); run("mutate", 36, tab().u64(++writes).str(r.int(9) ? pending.at(-1)! : pending[0]!).str(r.int(4) ? "" : r.pick(overlays)).str(json(routed(r, op(), writes + 2)))); break;
       case 7: case 8: case 9: server(); break;
       case 10: run("hydrate", 38, tab().bytes(rows())); break;
       case 11: run("evict", 39, tab().str("m").str(r.pick(ids))); break;
@@ -212,13 +247,19 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       case 16: { const name = r.pick(overlays); r.int(2) ? run("discard", 50, tab().str(name)) : run("promote", 51, tab().str(name)); break; }
       case 17: run("read", 40, tab().u32(i).str("m").str(r.pick(ids))); break;
       case 18: run("release", 41, tab().str("m").str(r.pick(ids))); break;
-      case 19: { const t = r.pick(tabs), id = sub(); run("hold", 43, new W().u32(t).u32(id)); if (r.int(2)) run("remote", 45, new W().u32(t).u32(id).str(json(result(id))).bytes(rows())); break; }
-      case 20: { const id = sub(); run("window", 44, tab().u32(id).str(r.int(9) ? json(result(id)) : misshapen(result(id), r))); break; }
-      case 21: r.int(2) ? run("goLocal", 46, tab().u32(sub())) : run("localFirst", 47, tab().u32(sub())); break;
+      case 19: case 24: { const { t, id, w } = target(); run("hold", 43, w); if (r.int(2)) run("remote", 45, new W().u32(t).u32(id).str(json(result(id))).bytes(rows())); break; }
+      case 20: case 25: { const { id, w } = target(); run("window", 44, w.str(r.int(9) ? json(result(id)) : misshapen(result(id), r))); break; }
+      case 21: r.int(2) ? run("goLocal", 46, target().w) : run("localFirst", 47, target().w); break;
+      case 26: { const { w } = target(); run("asked", 55, w); if (r.int(2)) { server(); take(r.pick(tabs)); run("waits", 59, w); } break; }
+      case 27: run("unanswered", 56, target().w); break;
+      case 28: run("keep", 54, target().w); break;
+      case 29: { const groups = r.pick([["g"], ["g", "g:1"], ["h", "g:2"], ["g", "h", "g:1", "g:2", "u:é"], []]), w = tab().u8(groups.length); for (const g of groups) w.str(g); run("purge", 57, w); break; }
+      case 30: rebound(r.pick(tabs)); break;
       case 22: r.int(3) ? run("unsubscribe", 33, tab().u32(sub())) : r.int(3) ? run("invalidate", 48, tab()) : run("reconnect", 30, tab()); break;
       default: run("stats", 53, tab());
     }
     if (r.int(2)) take(r.pick(tabs));
+    if (subs.size && r.int(4) === 0) run("waits", 59, target().w);
     if (i % 8 === 0) same(`live history ${seed} state after ${log.slice(-12).join(" ")}`, pair[0]!.step(0), pair[1]!.step(0));
   }
   for (const t of tabs) for (let i = 0; take(t); i++) if (i > 200) throw Error(`live history ${seed}: no end of updates`);

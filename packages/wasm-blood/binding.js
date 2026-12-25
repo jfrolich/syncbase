@@ -435,8 +435,8 @@ export class WasmEngine extends Handle {
     start(); addStr(name); addStr(client_event_id); addStr(op_json);
     return this.__run(140);
   }
-  applyServerBatch(batch_json) {
-    start(); addStr(batch_json);
+  applyServerBatch(batch_json, completions) {
+    start(); addStr(batch_json); addOpt(completions, addBytes);
     return this.__run(110);
   }
   beginHydrate(rows, head_seq) {
@@ -557,6 +557,10 @@ export class WasmEngine extends Handle {
     start();
     return this.__run(138);
   }
+  liveAsked(tab, sub_id) {
+    start(); addU32(tab); addU32(sub_id);
+    this.__run(186);
+  }
   liveConnect(tab) {
     start(); addU32(tab);
     this.__run(170);
@@ -580,6 +584,10 @@ export class WasmEngine extends Handle {
   liveHoldRemote(tab, sub_id) {
     start(); addU32(tab); addU32(sub_id);
     return this.__run(174);
+  }
+  liveKeep(tab, sub_id) {
+    start(); addU32(tab); addU32(sub_id);
+    return this.__run(185);
   }
   liveLocalFirst(tab, sub_id) {
     start(); addU32(tab); addU32(sub_id);
@@ -620,6 +628,10 @@ export class WasmEngine extends Handle {
   liveTakeUpdate(tab, budget_ms) {
     start(); addU32(tab); addOpt(budget_ms, addF64);
     return this.__run(182);
+  }
+  liveUnanswered(tab, sub_id) {
+    start(); addU32(tab); addU32(sub_id);
+    this.__run(187);
   }
   liveUnsubscribe(tab, sub_id) {
     start(); addU32(tab); addU32(sub_id);
@@ -787,9 +799,21 @@ export class WasmEngine extends Handle {
     start();
     return this.__run(101);
   }
+  takeDroppedWrites() {
+    start();
+    return this.__run(148);
+  }
+  takeIdClashes() {
+    start();
+    return this.__run(147);
+  }
   takeJobAffected() {
     start();
     return this.__run(123);
+  }
+  uncoveredRows(models_json, slices_json) {
+    start(); addStr(models_json); addStr(slices_json);
+    return this.__run(149);
   }
 }
 

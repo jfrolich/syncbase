@@ -82,7 +82,8 @@ priv fn touched_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches:
         let now = if t.remote_rows.get_view(hk) is .Some(base) { remote_live(e,hk,base,mut caches) }
             else { current_live(e,hk.0,hk.1,mut caches) }
         if move now is .Some(row) { deliver_row(mut t,mut d,move hk,move row) }
-        else if !t.subs.any({ s => s.remote is .Waiting && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id) }) {
+        // The rows a kept result names stay in the tab, but for one a pending write deleted.
+        else if !t.subs.any({ s => keeps_result(s) && s.which == hk.0 && s.req.spec.model == hk.1.model && s.members.contains(hk.1.id) }) || deleted_locally(e,hk,mut caches) {
             remove_held(mut t,mut d,move hk)
         }
     }
@@ -100,6 +101,25 @@ priv fn touched_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches:
             }
         }
         d.header.reads.push(move answer)
+    }
+}
+/// Whether a write the server has not confirmed deletes the row. An edit of a row the replica
+/// lacks (cleared, and not loaded again yet) does not.
+priv fn deleted_locally(e: SyncbaseEngine, hk: (LiveView,RowKey), mut caches: ReadCaches) -> bool needs { ObjectStore, BlockHost } {
+    let .Ok(v) = try e.tail_view(hk.0) else { return false }
+    let here = probe_row(v,mut caches,hk.1) is .Some(row) && row.is_tombstone()
+    here && !(probe_row(e.confirmed_view(),mut caches,hk.1) is .Some(row) && row.is_tombstone())
+}
+/// This host sent no row yet of a result that the tab keeps from the host before it, so one that
+/// goes out now takes the others along. The view shows them as of one state, never a commit's row
+/// next to one from before it.
+priv fn shown_rows(mut t: Tab, mut d: Delivery, e: SyncbaseEngine, mut caches: ReadCaches) needs { ObjectStore, BlockHost } {
+    for i in 0..t.subs.len() {
+        let s = t.subs[i]
+        if !keeps_result(s) || s.last.is_some() || s.req.mode != .Rows || s.req.shown.is_none() { continue }
+        let rows = member_rows(s)
+        if !rows.any({ hk => d.rows.contains(hk) }) { continue }
+        for hk in move rows { if current_live(e,hk.0,hk.1,mut caches) is .Some(row) { deliver_row(mut t,mut d,move hk,move row) } }
     }
 }
 priv fn finish_delivery(mut t: Tab, move d: Delivery) -> Option<Vec<u8>> fails { Error } {

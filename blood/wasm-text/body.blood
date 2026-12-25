@@ -451,7 +451,7 @@ priv fn Body.row(mut b: Body, p: syncbase.core.Packed, row: syncbase.core.Packed
     let data = p.bytes.view_of()
     // Only a CRDT has more than its bytes to write.
     let decoded: Option<syncbase.core.RowState> = if p.crdts { try p.decode() } else { .None }
-    b.object(6)
+    b.object(if row.partition.is_some() { 7 } else { 6 })
     b.key("fields")
     b.object(row.fields.len())
     for i in order {
@@ -475,6 +475,7 @@ priv fn Body.row(mut b: Body, p: syncbase.core.Packed, row: syncbase.core.Packed
     for g in row.groups { b.item(); b.text(data[g.0..g.1]) }
     b.end(']')
     b.count("updatedSeq", row.updated)
+    if row.partition is .Some(at) { b.key("partition"); b.text(data[at.0..at.1]) }
     b.end('}')
 }
 

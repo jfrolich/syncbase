@@ -44,6 +44,9 @@ priv fn live_op(mut s: Engine, op: u32, mut r: syncbase.core.Input)
             put_flag(s.live.window_answer(s.e, tab, sub, facts, mut s.caches))
         }
         178 => s.live.go_local(tab, r.word()?)
+        185 => put_flag(s.live.keep(tab, r.word()?))
+        186 => s.live.asked(tab, r.word()?)
+        187 => s.live.unanswered(tab, r.word()?)
         179 => {
             let which = live_view(arg_opt_text(mut r)?)
             s.live.release(tab, which, keys_arg(arg(mut r)?)?)
@@ -81,16 +84,15 @@ priv fn live_mutate(mut s: Engine, tab: u32, mut r: syncbase.core.Input)
     needs { Js, syncbase.core.ObjectStore, syncbase.core.BlockHost, syncbase.core.CommandHost, syncbase.core.CrdtHost } fails { Refused, syncbase.core.Error } {
     let seq = r.long()?
     let id = arg_text(mut r)?
-    let change = op_arg(arg(mut r)?)?
+    let change = write_arg(arg(mut r)?)?
     let overlay = arg_opt_text(mut r)?
-    let unknown = unknown_command(s.e, change)
     if s.live.mutate(mut s.e, tab, seq, id, change, overlay, mut s.caches) is .Some(p) {
         put_text(pending_json(p))
         return
     }
     put_none()
-    // A re-send answers nothing too, and leaves no reject that asks for the reason.
-    if unknown is .Some(name) { let _ = s.rejects.insert(id, "unknown command: $name") } else if why(0) is .Some(text) { let _ = s.rejects.insert(id, text) }
+    // Only JS knows why a command failed. A re-send runs none and leaves no reject.
+    if why(0) is .Some(text) { let _ = s.rejects.insert(id, text) }
 }
 
 priv fn has_failed(s: Engine, tab: u32) -> bool {
