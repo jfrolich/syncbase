@@ -21,3 +21,30 @@ test "HS256 exact signature, algorithm, expiry and query fallback" {
         assert verify_token(sign_token(bad,"key"),"key",0.0) is .None
     }
 }
+
+test "a token is refused for another user than the request names, and x-user is percent-encoded" {
+    let token = sign_token(syncbase.core.Json.parse("{\"sub\":\"z\u{e9} %/\",\"syncGroups\":[],\"workspaceId\":\"w\"}")?,"key")
+    let auth = Auth.Jwt("key")
+    let bearer = ("authorization","Bearer $token")
+    let same = "z\u{e9} %/"
+    // The query parameter came decoded, and the header does not count beside it.
+    let cases: Vec<(Option<str>,Option<str>,bool)> = [(.None,.None,true),(.Some("z%C3%A9%20%25/"),.None,true),(.Some("z%c3%a9 %25%2f"),.None,true),
+        (.None,.Some(same.clone()),true),(.Some("other"),.Some(same.clone()),true),(.Some("%"),.Some(same.clone()),true),
+        (.Some("other"),.None,false),(.Some(""),.None,false),(.Some("z%C3%A9%20%25/ "),.None,false),
+        (.Some("z%C3%20%25/"),.None,false),(.Some("z%C3%A9%20%/"),.None,false),(.Some("z\u{e9}%20%25/"),.None,false),(.Some("z%C3%A9%20%2"),.None,false),
+        (.None,.Some("other"),false),(.None,.Some(""),false),(.None,.Some("z%C3%A9%20%25/"),false),(.Some("z%C3%A9%20%25/"),.Some("other"),false)]
+    for (head,param,ok) in cases {
+        let headers: Vec<(str,str)> = [bearer.clone()]
+        let params: Vec<(str,str)> = []
+        if head is .Some(h) { headers.push(("x-user",h.clone())) }
+        if param is .Some(q) { params.push(("user",q.clone())) }
+        assert auth.authenticate(headers,params,0.0).is_some() == ok
+        // The token of a WebSocket is in the query.
+        params.push(("token",token.clone()))
+        let _ = headers.try_remove(0)
+        assert auth.authenticate(headers,params,0.0).is_some() == ok
+    }
+    assert Auth.Dev.authenticate([("x-user","z%C3%A9%20%25/")],[],0.0) is .Some(u) && u.user_id == same && u.sync_groups == ["user:$same"]
+    assert Auth.Dev.authenticate([("x-user","")],[],0.0) is .Some(u) && u.user_id == ""
+    for bad in ["%","%C3","a%zz","\u{e9}"] { assert Auth.Dev.authenticate([("x-user",bad.clone())],[],0.0) is .None }
+}
