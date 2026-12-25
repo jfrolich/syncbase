@@ -82,7 +82,7 @@ fn on_engine(op: u32, this: u64, x: Given) -> Answer needs { App, C, State, Host
 priv fn with_stores(mut e: NativeEngine, op: u32, x: Given, move request: Request) -> Answer needs { App, C, State, Host, std.Unsafe, std.sys.Fs, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Failure } {
     let (commands, note) = (std.mem.take(mut e.commands), e.note)
     defer { e.commands = move commands }
-    provide { AppCommands(commands, note, op == OP_APPLY_LOCAL || op == OP_APPLY_LOCAL_TO_OVERLAY) } {
+    provide { AppCommands(commands, note, op == OP_APPLY_LOCAL || op == OP_APPLY_LOCAL_TO_OVERLAY || op == OP_PROMOTE_OVERLAY) } {
         match e.stores {
             .Memory(objects, wal) => {
                 provide { syncbase.core.ObjectStore.Memory(objects), syncbase.core.WalStore.Memory(wal) } { serve_engine(mut e.core, mut e.caches, note, op, x, move request)? }
@@ -306,7 +306,7 @@ priv fn change_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x
         OP_PROMOTE_OVERLAY => {
             let name = text(x.a)?
             if !e.named.contains(name) { fail no_overlay(name) }
-            let done = e.promote_overlay(name) catch { _ => fail left(note) }
+            let done = e.promote_overlay(name) catch { _ => fail left(note, promotion_refusal(name, e, note)) }
             written_json(done.0, done.1, false)?
         }
         OP_DISCARD_OVERLAY => {

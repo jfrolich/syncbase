@@ -48,7 +48,7 @@ layer AppCommands(commands: view Vec<(str, AppCommand)>, note: u64, keep: bool):
                 for op in ops {
                     if stray_command(op, commands) is .Some(name) { std.hot.with_box_mut<Note, ()>(note, { mut n => n.stray = .Some(.Engine("unknown command: $name")) }) }
                 }
-                if keep { std.hot.with_box_mut<Note, ()>(note, { mut n => n.answers.append_cloned(ops) }) }
+                if keep { std.hot.with_box_mut<Note, ()>(note, { mut n => n.answers.push(ops.clone()) }) }
                 .Ok(move ops)
             }
             .Err(e) => {

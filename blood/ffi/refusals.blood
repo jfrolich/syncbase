@@ -128,15 +128,60 @@ fn local_refusal(w: syncbase.core.LocalWrite, which: syncbase.core.LiveView, mut
     // Without the commands: to run them again would call the app twice.
     let why = provide { NoCommands } { e.write_refusal(w, which, mut caches) }
     e.caches = move caches
-    if why is .Some(s) { return .Some(refused_for(s)) }
-    if write_refusal(w.op, e) is .Some(f) { return .Some(f) }
-    // The core does not get to the updates in a batch that has a command.
-    if syncbase.core.crdt_error(e.schema, w.op) is .Some(s) { return .Some(refused_for(s)) }
-    for op in std.hot.with_box<Note, Vec<syncbase.core.MutationOp>>(note, { n => n.answers.clone() }) {
-        if syncbase.core.write_error(e.schema, op) is .Some(s) { return .Some(.Engine("validation error: $s")) }
-        if syncbase.core.crdt_error(e.schema, op) is .Some(s) { return .Some(refused_for(s)) }
+    if why is .Some(s) { .Some(refused_for(s)) } else { op_refusal(w.op, e, note) }
+}
+
+/// Why the draft `name` cannot be promoted: the first refusal of a write that the main view lacks.
+fn promotion_refusal(name: str, e: syncbase.core.SyncbaseEngine, note: u64) -> Option<Failure> needs { syncbase.core.CrdtHost } {
+    let .Some(draft) = e.named.get_view(name) else { return .None }
+    for p in draft.pending {
+        if e.overlay.pending.any({ q => q.client_event_id == p.client_event_id }) { continue }
+        if op_refusal(p.op, e, note) is .Some(f) { return .Some(f) }
     }
     .None
+}
+
+priv fn op_refusal(op: syncbase.core.MutationOp, e: syncbase.core.SyncbaseEngine, note: u64) -> Option<Failure> needs { syncbase.core.CrdtHost } {
+    if expansion_refusal(op, e, 0) is .Some(s) { return .Some(.Engine(s)) }
+    let answers = std.hot.with_box<Note, Vec<Vec<syncbase.core.MutationOp>>>(note, { n => n.answers.clone() })
+    // The writes before it may have run too: its own commands are the last.
+    for start in 0..answers.len() + 1 {
+        let at = start
+        skip_answers(op, answers, mut at)
+        if at != answers.len() { continue }
+        at = start
+        return if part_refusal(op, answers, mut at, e.schema) is .Some(s) { .Some(refused_for(s)) } else { .None }
+    }
+    .None
+}
+
+/// Move `at` past the answers of the commands in `op`, and of those in what they answered.
+priv fn skip_answers(op: syncbase.core.MutationOp, answers: Vec<Vec<syncbase.core.MutationOp>>, mut at: u64) {
+    match op.action {
+        .Command(_, _) => {
+            at += 1
+            if at > answers.len() { return }
+            for x in answers[at - 1] { skip_answers(x, answers, mut at) }
+        }
+        .Batch(ops) => for x in ops { skip_answers(x, answers, mut at) }
+        _ => {}
+    }
+}
+
+/// The first refusal among the writes that `op` comes down to, in their order. `at` is the answer of its first command.
+priv fn part_refusal(op: syncbase.core.MutationOp, answers: Vec<Vec<syncbase.core.MutationOp>>, mut at: u64, schema: syncbase.core.SchemaDescriptor) -> Option<str> needs { syncbase.core.CrdtHost } {
+    match op.action {
+        .Command(_, _) => {
+            at += 1
+            for x in answers[at - 1] { if part_refusal(x, answers, mut at, schema) is .Some(why) { return .Some(why) } }
+            .None
+        }
+        .Batch(ops) => {
+            for x in ops { if part_refusal(x, answers, mut at, schema) is .Some(why) { return .Some(why) } }
+            .None
+        }
+        _ => if syncbase.core.write_error(schema, op) is .Some(why) { .Some(why) } else { syncbase.core.crdt_error(schema, op) }
+    }
 }
 
 /// A client id over 32 bits has an error of its own; the core says it in the server's words.
