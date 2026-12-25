@@ -48,11 +48,11 @@ const put = (id: string, teamId: string, prio: number, title = `t-${id}`): { op:
   op: { op: "put", model: "Issue", id, fields: { teamId, title, prio }, syncGroups: ["g:1"] } as MutationOp,
 });
 
-function setup(rows = 30, opfs = memoryOpfs()) {
+function setup(rows = 30, opfs = memoryOpfs(), opfsOptions: OpfsWorkerHostOptions = {}) {
   const srv = new ScriptedServer(wasm, schema);
   srv.commit([{ op: { op: "put", model: "Team", id: "eng", fields: { name: "Eng" }, syncGroups: ["g:1"] } as MutationOp }]);
   srv.commit(Array.from({ length: rows }, (_, i) => put(rid(`i${String(i).padStart(3, "0")}`), i % 3 === 0 ? "des" : "eng", i % 4)));
-  return { srv, opfs, ...open(srv, opfs) };
+  return { srv, opfs, ...open(srv, opfs, opfsOptions) };
 }
 
 /** A host on `opfs` (a new session of the app when the replica was saved there) and its tab. */
@@ -1009,15 +1009,17 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   }, 60_000);
 
-  test.each(["two seconds", "an own edit"])("a view the server does not answer after a rebootstrap shows what the replica has after %s", async (after) => {
+  test.each(["two seconds", "an own edit"])("a view the server does not answer after a rebootstrap shows what the replica has after %s, then the answer at once", async (after) => {
     // The two seconds, at once.
     const timeout = globalThis.setTimeout;
     let waits: Array<() => void> = [];
     globalThis.setTimeout = ((run: () => void, ms?: number, ...rest: unknown[]) =>
       ms === 2_000 ? (waits.push(run), 0) : (timeout as (...args: unknown[]) => unknown)(run, ms, ...rest)) as typeof setTimeout;
     try {
-      const { srv, transport, store, quiet, held, close } = setup(60);
+      const { srv, transport, store, quiet, held, close } = setup(60, undefined, { ingestDirectBytes: 0, ingestSlice: 1, stepBudgetMs: 0 });
       await store.connect();
+      // Its answer, with no rows, comes first, and updates the views while the other one goes in.
+      const none = watch(() => store.query(Issue).where("teamId", "none").limit(10).page({ suspend: true }).items.length);
       const view = watch(engView(store));
       // Queries that never end: neither does `settled`.
       const turn = async () => { for (let i = 0; i < 20; i++) await Bun.sleep(0); };
@@ -1040,11 +1042,14 @@ describe("views of partial models never download their slice (RFC 0004 section 6
       if (after === "an own edit") expect(now[0]).toBe(`${rid("mine")}:-1:mine`);
       expect(now.filter((row) => row.startsWith(gone))).toEqual([]);
       expect(now).toHaveLength(Math.min(10, held("eng").length + (after === "an own edit" ? 1 : 0)));
+      const asked = view.values.length;
       transport.releaseQueries();
       await quiet();
+      if (after === "two seconds") expect(view.values.slice(asked)).toEqual([serverEng(srv)]);
       srv.process();
       await quiet();
       expect(view.values.at(-1)).toEqual(serverEng(srv));
+      none.stop();
       view.stop();
       close();
     } finally {

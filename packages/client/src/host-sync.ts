@@ -651,12 +651,12 @@ export class HostSync {
       const newest = rows.reduce((n, r) => Math.max(n, r.row.updatedSeq ?? 0), 0);
       const behind = synced && (partitioned ? rows.length > 0 : newest > head || (headSeq > head && host.liveWrites().length > 0));
       if (!behind && rows.length === 0) return;
-      const merge = async () => {
+      // Also an answer alone: a large one goes in in several steps, and a view that runs on the replica would show each.
+      await this.oneChange(host, async () => {
         if (behind) await this.catchUp(host, partitioned && !partitionSeqs ? undefined : { headSeq: Math.max(headSeq, newest), partitionSeqs }, undefined, false);
         if (token !== this.readToken) return;
         if (rows.length > 0) await this.write(() => host.hydrateRows(this.encodeParts(rows)));
-      };
-      await (behind ? this.oneChange(host, merge) : merge());
+      });
     });
   }
 
