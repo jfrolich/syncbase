@@ -103,3 +103,9 @@ function* numberTexts(): Generator<[number, Uint8Array]> {
   for (const kind of ["increment", "append", "set", "setAdd", "setRemove"]) for (const t of texts) for (const value of [t, [t], [[t]], [null], [t, t]])
     yield [15, new W().str(schema(kind, "int")).str('{"n":1}').str(JSON.stringify({ value })).done()];
 }
+
+/** A local write that names its partition, looks for it, or had a number before. */
+export function routed(r: Rng, op: object, seqs: number): object {
+  const name = () => r.pick(["p0", "p1", "p2", null, undefined]);
+  return { ...op, ...(r.int(4) ? {} : { partition: name() }), ...(r.int(3) ? {} : { route: r.int(8) ? { partition: name(), dataPartition: name() } : null }), ...(r.int(4) ? {} : { localSeq: r.int(seqs) }) };
+}

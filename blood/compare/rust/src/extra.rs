@@ -1,6 +1,6 @@
 //! Engine calls that hosts make less often; see `trial/engine_extra.blood`.
 use crate::{
-    engine::{affected, Engine},
+    engine::{affected, local_write, Engine},
     store::json,
     BinReader, BinWriter,
 };
@@ -135,6 +135,15 @@ pub fn operation(
             for k in e.uncovered_rows(&models, &slices)? {
                 k.encode(w);
             }
+        }
+        76 => {
+            let done = e.apply_local("refused", local_write(r)?);
+            let known = ["invalid row ID", "invalid CRDT field", "invalid write", "duplicate_id", "partition_required"];
+            w.write_str(match &done {
+                Err(Error::Validation(why)) if known.iter().any(|k| why.starts_with(k)) => why,
+                _ => "",
+            });
+            w.write_bool(done.is_ok());
         }
         72 => {
             for k in e.objects_pending_release() {

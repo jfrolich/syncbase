@@ -154,7 +154,7 @@ priv fn evict_pending(mut ov: OptimisticOverlay, keys: std.BTreeSet<RowKey>, all
     mut touched: Vec<RowKey>) -> bool {
     let rebase = replacing
     keys.for_each { key => if ov.materialized.contains_key(key) { touched.push(key.clone()); rebase = true } }
-    if !replacing && ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }) != 0 { rebase = true }
+    if !replacing && ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }).len() != 0 { rebase = true }
     rebase || ov.pending.any({ p => op_has_command(p.op) })
 }
 

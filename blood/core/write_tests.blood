@@ -97,7 +97,7 @@ test "a count in memory is that of an execution" {
             // Then with a layer above that hides a row, and with a deleted one.
             if round > 0 {
                 let op = if round == 1 { put(row_id(4), "a2", "b9", "c1") } else { MutationOp { key: RowKey { model: "m", id: row_id(7) }, action: .Delete } }
-                let _ = e.apply_local("w$round", op)?
+                let _ = e.apply_local("w$round", LocalWrite { op })?
             }
             for f in filters {
                 let q = QuerySpec { model: "m", filter: f.clone() }

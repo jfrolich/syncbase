@@ -1,8 +1,8 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 [--live no]: without live queries */
 import { arg, Engine, frame as rowsFrame, keyed, rid, rng, type Rng, row, same, W } from "./shared";
+import { misshapen, routed } from "./programs";
 import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport } from "./histories";
 import { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
-import { misshapen } from "./programs";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
 import type { RowState } from "../../packages/client/src/types";
@@ -39,12 +39,12 @@ function mutation(r: Rng, id: string) {
 }
 
 function overlay(r: Rng) {
-  const w = new W().raw(row(r, [])).u8(16);
+  const w = new W().raw(row(r)).u8(16);
   for (let i=0;i<16;i++) {
     const code = i < 2 ? 0 : r.pick([0,0,0,1,1,2,3,4,5]);
     const id = code===5 ? rid(r.pick(["a","b","c"])) : r.pick(["a","b","c"]), refused = r.int(8)===0;
     w.u8(code).u64(r.int(8)).str(id).u8(Number(refused));
-    if (!code) w.str(JSON.stringify(mutation(r,asked(r,rid(r.pick(["a","b","c"]))))));
+    if (!code) w.str(JSON.stringify(routed(r,mutation(r,asked(r,rid(r.pick(["a","b","c"])))),12)));
     count(["push","rebase","clear","drop","reindex","replay"][code]!);
   }
   return w.done();
@@ -106,7 +106,7 @@ function history(seed: number, r: Rng) {
   }
   const title = {t:"String",v:`title ${seed}`}, put = {model:"m",id:a,op:"put",fields:{title}};
   const key = () => new W().str("m").str(r.pick(ids));
-  const local = (id: string) => run("local",1,new W().str(id).str(JSON.stringify(mutation(r,asked(r,r.pick(ids))))));
+  const local = (id: string) => run("local",1,new W().str(id).str(JSON.stringify(routed(r,mutation(r,asked(r,r.pick(ids))),9))));
   const hydrate = () => rowsFrame(ids.map(id=>keyed("m",id,row(r, []))));
   if (seed%7===0) {
     run("emptyName",5,new W().str("").u8(0));

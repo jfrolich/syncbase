@@ -49,9 +49,9 @@ test "an engine refuses a Yjs client id over 32 bits on every way in, and stores
             .Command("write", .Null)
         ]
         for a in actions {
-            let r1: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local("x", write(a))
+            let r1: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local("x", LocalWrite { op: write(a) })
             assert r1.is_none()
-            let r2: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local_to_overlay("draft", "x", write(a))
+            let r2: Option<(PendingMutation, Vec<AffectedRow>)> = try e.apply_local_to_overlay("draft", "x", LocalWrite { op: write(a) })
             assert r2.is_none()
             let r3: Option<CommittedEvent> = try e.commit_authoritative(.Some("x"), write(a))
             assert r3.is_none()
@@ -65,7 +65,7 @@ test "an engine refuses a Yjs client id over 32 bits on every way in, and stores
         assert e.head_seq() == 0 && e.memtable_len() == 0 && e.pending_mutations().is_empty()
         assert WalStore.read_events(0)?.is_empty()
         // Other codecs are the business of the app, and good updates go in.
-        let _ = e.apply_local("a", write(.CrdtUpdate("own", bad.clone())))?
+        let _ = e.apply_local("a", LocalWrite { op: write(.CrdtUpdate("own", bad.clone())) })?
         let _ = e.apply_server_batch(ServerBatch { head_seq: 1, events: [CommittedEvent.new(1, .Some("a"), write(.CrdtUpdate("doc", yjs_update(false))))] })?
         assert e.head_seq() == 1 && e.memtable_len() == 1
     }

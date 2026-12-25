@@ -130,6 +130,17 @@ pub fn MutationOp.parse(j: Json) -> MutationOp fails { Error } {
     }
     MutationOp { key, action: read_action(j, tag)?, groups }
 }
+/// A write as a host sends it: a mutation, with beside its fields `route` when it must name its
+/// partition, or the `partition` and `localSeq` it was given when it was first applied.
+pub fn LocalWrite.parse(j: Json) -> LocalWrite fails { Error } {
+    let w = LocalWrite { op: MutationOp.parse(j)?, partition: optional_string(j, "partition")? }
+    if j.lend("route")? is .Some(r) && !(r is .Null) {
+        if !(r is .Object(_)) { fail .Corrupt }
+        w.route = .Some(Route { partition: optional_string(r, "partition")?, data_partition: optional_string(r, "dataPartition")? })
+    }
+    if j.lend("localSeq")? is .Some(n) && !(n is .Null) { w.local_seq = .Some(n.unsigned()?) }
+    w
+}
 pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
     let s = "{\"seq\":${e.seq},\"clientEventId\":"
     if e.client_event_id is .Some(id) { s.push(std.json.encode(id)) } else { s.push("null") }

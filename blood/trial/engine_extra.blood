@@ -86,6 +86,13 @@ priv fn extra_operation(mut h: EngineHandle, code: u32, mut r: syncbase.core.Inp
             let keys = h.engine.uncovered_rows(models,slices,mut h.caches) catch { syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => fail syncbase.core.Error.Corrupt, e => fail e }
             for k in keys { k.encode(mut w) }
         }
+        // Why a write is refused, and whether it is.
+        76 => {
+            let write = local_write(mut r)?
+            syncbase.core.write_blob(mut w,h.engine.write_refusal(write,.Optimistic,mut h.caches) ?? "")
+            let done: Option<(syncbase.core.PendingMutation,Vec<syncbase.core.AffectedRow>)> = provide { syncbase.core.CrdtHost.None } { try h.engine.apply_local("refused",move write) }
+            w.push_byte(if done.is_some() { 1 } else { 0 })
+        }
         72 => for k in h.engine.objects_pending_release() { syncbase.core.write_blob(mut w,k) }
         73 => {
             let watermark = r.long()?

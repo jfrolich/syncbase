@@ -1,5 +1,6 @@
 /** Histories of whole engines that `engine.ts` runs beside its own: calls that hosts make less
  * often, failing stores, crashes, damage, and rows enough for several chunks and files. */
+import { routed } from "./programs";
 import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
 export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport };
@@ -118,8 +119,11 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   }
   function state(what: string) {
     const s = instances.map((x) => x.step(0));
+    // Blood also refuses such a segment only when it reads the rows.
+    if (kind === "damage" && log.some((x) => /^(reopen|stored)~(seg|imp)/.test(x)) && s[0] instanceof Uint8Array && s[1] === -1) { count("wide:stricter"); return false; }
     same(unlike(`state ${what}`), s[0], s[1]);
     if (s[0] instanceof Uint8Array) head = Math.min(1e9, Number(new DataView(s[0].buffer).getBigUint64(0, true)));
+    return true;
   }
   const load = (e: Engine, image: Map<string, Uint8Array>) => { e.objects.clear(); for (const [k, v] of image) e.objects.set(k, v); };
   const key = () => new W().str(r.int(5) ? "m" : "p").str(r.pick(ids));
@@ -178,7 +182,11 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   function step() {
     const id = r.pick(ids), event = () => mutation(r, r.pick(ids), ids);
     switch (r.int(32)) {
-      case 0: case 1: pending.push(`e${n}`); return run("local", 1, new W().str(`e${n}`).str(JSON.stringify(mutation(r, id, ids))));
+      case 0: case 1: pending.push(`e${n}`); {
+        const write = new W().str(JSON.stringify(r.int(2) ? mutation(r, id, ids) : routed(r, mutation(r, id, ids), n + 2)));
+        const answer = run("local", 1, new W().str(`e${n}`).raw(write.done()));
+        return answer === -1 && kind !== "damage" ? run("refusal", 76, write, true) : answer;
+      }
       case 2: case 3: case 4: case 5: { // gaps, repeats, disorder, and a head above or below the events
         const events = Array.from({ length: r.int(5) }, (_, i) => ({ seq: Math.max(0, head + 1 + i + r.pick([0, 0, 0, 1, 5, -1, -3])), clientEventId: r.pick([...pending.slice(-3), null, "zz"]), op: event(),
           partitionId: undefined, syncGroups: r.pick([undefined, ["g"], ["q"]]) }));
@@ -205,7 +213,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
       case 25: return run(...r.pick<[string, number, W?]>([["abandon", 18], ["finish", 19], ["reclaim", 21, new W().u32(r.pick(kind === "wide" ? [0, 10000000] : [0, 1, 100, 100000])) /* what one unit frees of a layer differs */], ["defer", 20, new W().u8(r.int(2))]]));
       case 26: return r.int(3) ? run("purge", 22, new W().str("g")) : run("reset", 14);
       case 27: return run(...r.pick<[string, number, W]>([["replica", 9, new W().u8(r.int(2))], ["unlogged", 61, new W().u8(Number(r.int(4) === 0))]]));
-      case 28: return run(...r.pick<[string, number, W]>([["fork", 5, new W().str("d").u8(r.int(2))], ["draft", 6, new W().str("d").str(`d${n}`).str(JSON.stringify(event()))], ["promote", 7, new W().str("d")]]));
+      case 28: return run(...r.pick<[string, number, W]>([["fork", 5, new W().str("d").u8(r.int(2))], ["draft", 6, new W().str("d").str(`d${n}`).str(JSON.stringify(r.int(2) ? event() : routed(r, event(), n + 2)))], ["promote", 7, new W().str("d")]]));
       case 29:
         run("tailRows", 63, view(), true);
         run("opKeys", 64, view().str(JSON.stringify(event())), true);
@@ -222,7 +230,7 @@ function histories(engines: [Engine, Engine], count: Count, seed: number) {
   for (const steps = 14 + r.int(26); n < steps; n++) {
     images[0] = []; images[1] = [];
     if (step() === null) break;
-    state("");
+    if (!state("")) break;
     if (images[0].length) { crash(); state("crash"); }
     if (n % 6 === 5 && kind !== "damage" && kind !== "reads" && kind !== "faults") run("check", 28, new W(), true);
   }

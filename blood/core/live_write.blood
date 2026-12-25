@@ -32,7 +32,7 @@ priv fn write_local(mut e: SyncbaseEngine, move cid: str, move op: MutationOp, o
     needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error, ObjectError } {
     std.mem.swap(mut c,mut e.caches)
     defer std.mem.swap(mut c,mut e.caches)
-    if overlay is .Some(name) { e.apply_local_to_overlay(name,move cid,move op)? } else { e.apply_local(move cid,move op)? }
+    if overlay is .Some(name) { e.apply_local_to_overlay(name,move cid,LocalWrite { op })? } else { e.apply_local(move cid,LocalWrite { op })? }
 }
 priv fn write_batch(mut e: SyncbaseEngine, batch: ServerBatch, mut c: ReadCaches) -> Vec<AffectedRow>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
