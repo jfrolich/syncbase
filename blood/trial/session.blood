@@ -399,9 +399,7 @@ priv fn Given.spoil(mut g: Given, fault: u8) {
 }
 
 priv fn Given.views(g: Given) -> Vec<[u8]> {
-    let out: Vec<[u8]> = []
-    for i in 0..g.bytes.len() { out.push(move g.bytes[i][..]) }
-    out
+    [b.view_of() for b in g.bytes]
 }
 
 priv fn put_requests(mut w: std.bytes.Bytes, requests: Vec<syncbase.core.BlockRequest>) {
