@@ -302,7 +302,10 @@ priv fn write_engine(mut e: syncbase.core.SyncbaseEngine, note: u64, op: u32, x:
             .Nothing
         }
         .Load(copy) => {
-            let _ = e.finish_load(copy.take()) catch { syncbase.core.Stale {} => fail .Stale, _ => fail left(note) }
+            let _ = e.finish_load(copy.take()) catch {
+                syncbase.core.Stale {} => fail .Stale
+                _ => fail if e.must_reopen() { log_ahead() } else { left(note) }
+            }
             .Nothing
         }
         .Keys(keys) => affected_json(e.evict_rows(move keys) catch { _ => fail left(note) })

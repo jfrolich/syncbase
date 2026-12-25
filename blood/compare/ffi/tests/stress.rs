@@ -76,8 +76,8 @@ fn threads_share_an_engine() {
         if let Some(at) = at {
             let again = SyncbaseNativeEngine::open(schema(), Some(at)).unwrap();
             assert_eq!(again.head_seq(), (THREADS * n) as u64);
-            // Local writes are the host's to keep.
-            assert_eq!(titles(&again.scan_model("Issue".into()).unwrap()).len(), THREADS * n);
+            // The writes that no server answered are saved too.
+            assert_eq!(titles(&again.scan_model("Issue".into()).unwrap()).len(), 3 * THREADS * n);
         }
     }
 }
