@@ -437,6 +437,7 @@ priv fn footer_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) n
         s.known.drop(id)
         return
     }
+    defer s.known.put(id, move k)
     if op == 222 { put_count(k.index.len() + k.segments.len()) }
     if op == 223 {
         drop_store(mut s.footers, k.store)
@@ -444,10 +445,7 @@ priv fn footer_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) n
         k.segments.clear()
     }
     if op == 224 {
-        let keys = strings_arg(arg(mut r)?, "keys") catch { e => {
-            s.known.put(id, move k)
-            fail e
-        } }
+        let keys = strings_arg(arg(mut r)?, "keys")?
         let live = std.BTreeSet.new<str>()
         for x in keys { live.insert(stored_name(k.store, x)) }
         drop_footers(mut s.footers, k.store, live)
@@ -456,7 +454,6 @@ priv fn footer_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) n
         k.index = kept
         for x in k.segments.keys_cloned() { if !live.contains(stored_name(k.store, x)) { let _ = k.segments.remove(x) } }
     }
-    s.known.put(id, move k)
 }
 
 // Merges and rebuilds.
@@ -468,8 +465,7 @@ priv fn put_requests(requests: Vec<syncbase.core.BlockRequest>) needs { Js } {
 
 priv fn IndexMerge.advance(mut m: IndexMerge, move given: Supplied) -> syncbase.core.MergeStep needs { syncbase.core.BlockHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
     let blobs = in_order("index merge", given, m.asked)?
-    let views: Vec<[u8]> = []
-    for b in blobs { views.push(b.view_of()) }
+    let views: Vec<[u8]> = [b.view_of() for b in blobs]
     m.job.step(views)?
 }
 
@@ -515,15 +511,10 @@ priv fn index_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Inp
     }
     let given = supplied_arg(mut r)?
     let m = s.index_merges.take(id)?
-    if m.failed {
-        s.index_merges.put(id, move m)
-        fail invalid_arg("index merge already failed")
-    }
+    defer s.index_merges.put(id, move m)
+    if m.failed { fail invalid_arg("index merge already failed") }
     m.failed = true
-    let next = m.advance(given) catch { e => {
-        s.index_merges.put(id, move m)
-        fail e
-    } }
+    let next = m.advance(given)?
     m.failed = false
     m.asked = []
     match move next {
@@ -541,7 +532,6 @@ priv fn index_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Inp
             put_json(stats)
         }
     }
-    s.index_merges.put(id, move m)
 }
 
 priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.BlockHost, syncbase.core.CrdtHost } fails { Refused, syncbase.core.Error, syncbase.core.StoreError } {
@@ -554,15 +544,10 @@ priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
     if op == 253 { put_json(s.row_merges.at(id)?.job.io); return }
     let given = supplied_arg(mut r)?
     let m = s.row_merges.take(id)?
-    if m.failed {
-        s.row_merges.put(id, move m)
-        fail invalid_arg("row merge already failed")
-    }
+    defer s.row_merges.put(id, move m)
+    if m.failed { fail invalid_arg("row merge already failed") }
     m.failed = true
-    let next = try { m.job.step(in_order("row merge", given, m.asked)?)? } catch { e => {
-        s.row_merges.put(id, move m)
-        fail e
-    } }
+    let next = m.job.step(in_order("row merge", given, m.asked)?)?
     m.failed = false
     m.asked = []
     match move next {
@@ -580,7 +565,6 @@ priv fn row_merge_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
             put_json(stats)
         }
     }
-    s.row_merges.put(id, move m)
 }
 
 priv fn RunBuilder.add_rows(mut b: RunBuilder, rows: Vec<RowArg>) fails { Refused, syncbase.core.Error } {
@@ -612,20 +596,15 @@ priv fn builder_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) 
     }
     let data = arg(mut r)?
     let b = s.builders.take(id)?
-    try {
-        if op == 262 {
-            let rows = row_args(data, true) catch { _ => fail bad_json("rows") }
-            b.add_rows(rows)?
-        } else if b.job.take_file(syncbase.core.utf8(data)?, b.schema)? is .Some(f) {
-            b.runs += 1
-            put_json(f.meta)
-            put_bytes(f.bytes)
-        } else { put_none() }
-    } catch { e => {
-        s.builders.put(id, move b)
-        fail e
-    } }
-    s.builders.put(id, move b)
+    defer s.builders.put(id, move b)
+    if op == 262 {
+        let rows = row_args(data, true) catch { _ => fail bad_json("rows") }
+        b.add_rows(rows)?
+    } else if b.job.take_file(syncbase.core.utf8(data)?, b.schema)? is .Some(f) {
+        b.runs += 1
+        put_json(f.meta)
+        put_bytes(f.bytes)
+    } else { put_none() }
 }
 
 // Tails and executions.
@@ -643,18 +622,13 @@ priv fn tail_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input) nee
         s.tails.drop(id)
         return
     }
-    try {
-        if op == 232 { t.tail.update(mut s.layers, t.schema, tail_arg(arg(mut r)?)?)? } else {
-            let rows = tail_arg(arg(mut r)?, "upserts")?
-            let removed = arg(mut r)?
-            let keys: Vec<syncbase.core.RowKey> = if is_blank(removed) { [] } else { keys_arg(removed, "removed")? }
-            t.tail.apply(mut s.layers, t.schema, rows, keys)?
-        }
-    } catch { e => {
-        s.tails.put(id, move t)
-        fail e
-    } }
-    s.tails.put(id, move t)
+    defer s.tails.put(id, move t)
+    if op == 232 { t.tail.update(mut s.layers, t.schema, tail_arg(arg(mut r)?)?)? } else {
+        let rows = tail_arg(arg(mut r)?, "upserts")?
+        let removed = arg(mut r)?
+        let keys: Vec<syncbase.core.RowKey> = if is_blank(removed) { [] } else { keys_arg(removed, "removed")? }
+        t.tail.apply(mut s.layers, t.schema, rows, keys)?
+    }
 }
 
 priv fn new_execution(mut s: Server, mut r: syncbase.core.Input) -> Execution fails { Refused, syncbase.core.Error } {
@@ -777,14 +751,10 @@ priv fn step_execution(mut s: Server, mut x: Execution, given: Supplied) needs {
     x.failed = true
     if x.p.parts.is_empty() { fail invalid_arg("partitioned execution has no partitions") }
     x.check_supply(given)?
-    let views: Vec<[u8]> = []
-    for b in given.blobs { views.push(b.view_of()) }
+    let views: Vec<[u8]> = [b.view_of() for b in given.blobs]
     let c = take_caches(mut s, mut x)
-    let step = x.p.step(given.requests, views, s.layers, mut c.c) catch { e => {
-        give_caches(mut s, mut x, move c)
-        fail e
-    } }
-    give_caches(mut s, mut x, move c)
+    defer give_caches(mut s, mut x, move c)
+    let step = x.p.step(given.requests, views, s.layers, mut c.c)?
     x.failed = false
     match move step {
         .Need { requests } => put_requests(requests)

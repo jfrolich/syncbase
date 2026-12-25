@@ -53,10 +53,8 @@ priv fn object_read(store: u32, key: str, offset: u64, len: u64) -> Vec<u8> need
 priv fn object_keys(store: u32, prefix: str) -> Vec<str> needs { Js } fails { syncbase.core.ObjectError } {
     let n = object_call(4, store, prefix, [])?
     if n == 0 { return [] }
-    let out = std.bytes.Bytes.zeroed(n)
-    let dst = out.slice_mut(0, n)
-    Js.take(0, mut dst)
-    let r = syncbase.core.Input.new(out)
+    let left = taken(0, n)
+    let r = syncbase.core.Input.new(left)
     let keys: Vec<str> = []
     while r.remaining() > 0 { keys.push(r.text() catch { _ => fail .Storage }) }
     keys.sort()
@@ -112,25 +110,25 @@ layer JsCommands: syncbase.core.CommandHost needs { Js } {
         let row: Vec<u8> = if current is .Some(r) { syncbase.core.encode_row(r) } else { [] }
         let n = Js.command(handler, key.model, key.id, if current.is_some() { 1 } else { 0 }, row, syncbase.core.to_json(payload))
         if n < 0 { return .Err(.Corrupt) }
-        let len = n.to_u64()
-        let out = std.bytes.Bytes.zeroed(len)
-        let dst = out.slice_mut(0, len)
-        Js.take(0, mut dst)
-        let ops = try command_ops(out)
+        let ops = try command_ops(taken(0, n.to_u64()))
         if ops.is_err() { Js.command_failed(key.model, key.id, "the ops it returned are not valid JSON") }
         ops
     }
+}
+
+/// The `len` bytes that JS left for `Js.take`.
+priv fn taken(which: u32, len: u64) -> std.bytes.Bytes needs { Js } {
+    let out = std.bytes.Bytes.zeroed(len)
+    let dst = out.slice_mut(0, len)
+    Js.take(which, mut dst)
+    out
 }
 
 /// The text JS kept of a failure in this call.
 priv fn why(kind: u32) -> Option<str> needs { Js } {
     let n = Js.why(kind)
     if n < 0 { return .None }
-    let len = n.to_u64()
-    let out = std.bytes.Bytes.zeroed(len)
-    let dst = out.slice_mut(0, len)
-    Js.take(1, mut dst)
-    try syncbase.core.utf8(out)
+    try syncbase.core.utf8(taken(1, n.to_u64()))
 }
 
 priv fn put_text(s: str) needs { Js } { Js.put(0, s) }
