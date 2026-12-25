@@ -101,13 +101,13 @@ fn ExecIo.mark_segments(mut io: ExecIo, model: str) {
 }
 /// Shorten `first` to what `id` begins with too.
 priv fn keep_same(mut first: Option<Vec<u8>>, id: [u8]) {
-    if first is .Some(f) { first = .Some(copy_bytes(id[..same_start(f, id, f.len())])) } else { first = .Some(copy_bytes(id)) }
+    if first is .Some(f) { first = .Some(copy_bytes(id[..std.bytes.common_prefix_len(f, id)])) } else { first = .Some(copy_bytes(id)) }
 }
 /// The bytes of an id to compare with the ends of the segments, if they tell anything.
 priv fn ExecIo.start_of(io: ExecIo, id: str) -> Option<u64> {
     let common = io.common?
     let bytes: [u8] = id
-    if same_start(common, bytes, common.len()) < common.len() { return .None }
+    if std.bytes.common_prefix_len(common, bytes) < common.len() { return .None }
     .Some(id_start(bytes[common.len()..]))
 }
 @inline

@@ -216,14 +216,6 @@ fn id_start(b: [u8]) -> u64 {
     for i in 0..b.len() { out |= b[i].to_u64() << (56 - 8 * i) }
     out
 }
-/// How many of the first `most` bytes are the same in both.
-@inline
-fn same_start(a: [u8], b: [u8], most: u64) -> u64 {
-    let n = std.num.min(most, std.num.min(a.len(), b.len()))
-    let i: u64 = 0
-    while i < n && a[i] == b[i] { i += 1 }
-    i
-}
 
 /// Prepare documents for a sort by id. To look up two ids for every comparison takes longer, and
 /// many ids begin alike, for instance with the time.
@@ -231,7 +223,7 @@ priv fn mark_starts(mut list: Vec<Known>, t: TailRows, c: ReadCaches) {
     if list.len() < 16 { return }
     let first: [u8] = id_at(list[0].id, t, c)
     let same = first.len()
-    for k in list { same = same_start(first, id_at(k.id, t, c), same) }
+    for k in list { same = std.num.min(same, std.bytes.common_prefix_len(first, id_at(k.id, t, c))) }
     for k in mut list {
         let id: [u8] = id_at(k.id, t, c)
         k.id.start = id_start(id[same..])
@@ -251,6 +243,7 @@ priv fn compare_ids(a: IdPlace, b: IdPlace, t: TailRows, c: ReadCaches) -> Order
 struct Known { doc: u64, id: IdPlace, rank: u32 = 0, score: Option<f64> = .None }
 
 /// The places that lookups of ascending documents have come to.
+@derive(Copy)
 struct Hints { ids: IdHint = IdHint {}, rank: u64 = 0, score: u64 = 0, row: u64 = 0 }
 
 fn IndexExecution.known(e: IndexExecution, doc: u64, id: IdPlace, mut h: Hints) -> Known {
@@ -559,9 +552,7 @@ fn IndexExecution.each_row(e: IndexExecution, t: TailRows, c: ReadCaches, visit:
 fn IndexExecution.fold(mut e: IndexExecution, rows: Vec<(IdPlace, Found)>, t: TailRows, c: ReadCaches) -> QueryOutput fails { Error, QueryError } {
     e.counts.rows_matched = rows.len()
     if e.raw {
-        let out: Vec<(RowKey, Packed)> = []
-        for r in rows { out.push((RowKey { model: e.spec.model.clone(), id: id_at(r.0, t, c).to_owned() }, e.row(r.1, t, c)?.to_packed())) }
-        return .Rows { rows: out }
+        return .Rows { rows: [(RowKey { model: e.spec.model.clone(), id: id_at(r.0, t, c).to_owned() }, e.row(r.1, t, c)?.to_packed()) for r in rows] }
     }
     let .Some(a) = e.spec.aggregate else { fail QueryError.Invalid }
     let fold = AggregateFold.new()
@@ -595,15 +586,8 @@ fn IndexExecution.finish_distinct(mut e: IndexExecution, move rows: Vec<ScoredRo
 priv fn cut_page<T>(mut rows: Vec<T>, offset: u64, limit: Option<u64>) -> bool {
     let more = rows.len().saturating_sub(offset) > (limit ?? std.u64.MAX)
     if more { rows.truncate(offset + (limit ?? 0)) }
-    drop_first(mut rows, offset)
+    rows.drop_front(offset)
     more
-}
-
-priv fn drop_first<T>(mut rows: Vec<T>, n: u64) {
-    if n == 0 { return }
-    rows.reverse()
-    rows.truncate(rows.len().saturating_sub(n))
-    rows.reverse()
 }
 
 /// A row that competes for the page, with its sort values.
@@ -701,9 +685,7 @@ fn IndexExecution.finish_direct(mut e: IndexExecution, t: TailRows, c: ReadCache
         if e.mode == .Aggregate {
             e.counts.rows_matched = n
             if e.raw {
-                let rows: Vec<(RowKey, Packed)> = []
-                for r in found { rows.push((RowKey { model: e.spec.model.clone(), id: r.0.clone() }, e.row(r.1, t, c)?.to_packed())) }
-                return .Rows { rows }
+                return .Rows { rows: [(RowKey { model: e.spec.model.clone(), id: r.0.clone() }, e.row(r.1, t, c)?.to_packed()) for r in found] }
             }
             let .Some(a) = e.spec.aggregate else { fail QueryError.Invalid }
             let fold = AggregateFold.new()
@@ -713,8 +695,7 @@ fn IndexExecution.finish_direct(mut e: IndexExecution, t: TailRows, c: ReadCache
             return .Aggregate { result }
         }
     }
-    let rows: Vec<ScoredRow> = []
-    for r in found { rows.push(e.scored(r.0.clone(), e.row(r.1, t, c)?, .None)?) }
+    let rows: Vec<ScoredRow> = [e.scored(r.0.clone(), e.row(r.1, t, c)?, .None)? for r in found]
     if e.spec.distinct_by.is_some() { return e.finish_distinct(rows, .None)? }
     if e.spec.after is .Some(x) { rows.retain { r => compare_sort_tuples(r.sort_values, r.id, x.sort_values, x.last_id, e.spec.sort) == .Greater } }
     rows.sort_by { a, b => compare_sort_tuples(a.sort_values, a.id, b.sort_values, b.id, e.spec.sort) }

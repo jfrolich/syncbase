@@ -60,10 +60,7 @@ pub fn Block.find(b: Block, key: RowKey) -> BlockRow {
 pub fn StoredSegment.get(s: StoredSegment, key: RowKey, mut cache: BlockCache, role: CacheRole = .Main) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let .Some(i) = s.footer.block_for(key) else { return .None }
     let slot = s.slot(i, mut cache, role)?
-    let b = cache.slots[slot].block
-    let pos = b.lower(key)
-    if pos == b.rows.len() || b.compare(pos, key) != .Equal { return .None }
-    .Some(StoredRow { row: b.row(pos).to_packed(), doc: b.rows[pos].doc })
+    if cache.slots[slot].block.find(key) is .Row(row) { .Some(row) } else { .None }
 }
 
 /// The rows of `model` with ids from `start` up to but without `end`.

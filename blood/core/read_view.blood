@@ -105,7 +105,7 @@ pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut cache
 }
 
 /// Join another version of a row to those before.
-fn add_version(mut out: Option<StoredRow>, move next: StoredRow) fails { Error, StoreError } {
+fn add_version(mut out: Option<StoredRow>, move next: StoredRow) fails { Error } {
     if std.mem.take(mut out) is .Some(row) {
         row.merge_from(next.row.view(), next.doc)?
         out = .Some(move row)

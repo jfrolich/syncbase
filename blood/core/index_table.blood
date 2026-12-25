@@ -22,7 +22,6 @@ pub fn PosRef.compare(a: PosRef, b: PosRef) -> Ordering {
 }
 
 /// What the footer of an index file says of one block.
-@derive(Copy)
 pub struct IndexBlockEntry {
     first: PosRef
     last: PosRef

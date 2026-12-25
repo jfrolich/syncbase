@@ -134,8 +134,7 @@ pub fn IndexFile.load(f: IndexFile, i: u64) -> IndexBlock needs { BlockHost } fa
 /// The postings of `key` for documents in `lo..=hi`. Reads only blocks and frames that may hold them.
 pub fn IndexFile.read_list(f: IndexFile, key: PostingKey, lo: u64 = 0, hi: u64 = std.u64.MAX) -> Frame needs { BlockHost } fails { Error, StoreError } {
     let (first, end) = f.footer.blocks_for(key, lo, hi)
-    let blocks: Vec<IndexBlock> = []
-    for i in first..end { blocks.push(f.load(i)?) }
+    let blocks: Vec<IndexBlock> = [f.load(i)? for i in first..end]
     let c = ListCursor.new(key, blocks)
     let out = Frame {}
     let next = c.seek(lo, blocks)?

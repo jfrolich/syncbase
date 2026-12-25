@@ -56,7 +56,7 @@ fn ReadView.tail(v: ReadView, model: str, mut caches: ReadCaches) -> Tail needs 
     let at = cache.views.find_index({ x => x.0 == model && x.1 == versions }) ?? cache.views.len()
     if at == cache.views.len() {
         let add = v.overlay_masks(model, mut cache, mut caches)?
-        if cache.views.len() >= MOST_VIEWS { drop_first(mut cache.views, 1) }
+        if cache.views.len() >= MOST_VIEWS { cache.views.drop_front(1) }
         cache.views.push((model.clone(), versions, add))
         at = cache.views.len() - 1
     }

@@ -57,8 +57,7 @@ pub fn SegmentFooter.decode(data: [u8]) -> SegmentFooter fails { Error } {
     let n = r.count(36)?
     let blocks = r.block_table(n)?
     let groups = r.count(4)?
-    let sync_groups: Vec<str> = []
-    for _ in 0..groups { sync_groups.push(r.text()?) }
+    let sync_groups: Vec<str> = [r.text()? for _ in 0..groups]
     let schema_version = r.word()?
     let bloom: Option<Bloom> = if r.flag()? { .Some(r.bloom()?) } else { .None }
     SegmentFooter { min_seq, max_seq, row_count, blocks, sync_groups, schema_version, bloom }

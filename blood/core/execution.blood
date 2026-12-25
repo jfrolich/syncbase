@@ -566,7 +566,7 @@ fn IndexExecution.find_rows(mut e: IndexExecution, s: Supply, t: TailRows, mut c
         let slot = e.tables[table].slot
         if sorted {
             let id: [u8] = c.doc_id(t, slot, pos)
-            same = if places.is_empty() { id.len() } else { same_start(c.doc_id(t, places[0].slot, places[0].pos), id, same) }
+            same = if places.is_empty() { id.len() } else { std.num.min(same, std.bytes.common_prefix_len(c.doc_id(t, places[0].slot, places[0].pos), id)) }
         }
         places.push(RowPlace { slot, pos, row: i })
     }

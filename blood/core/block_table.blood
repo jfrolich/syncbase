@@ -50,7 +50,6 @@ fn text_order(a: [u8], b: [u8]) -> Ordering {
 }
 
 /// What the footer of a segment says of one block.
-@derive(Copy)
 pub struct Entry {
     first: KeyRef
     last: KeyRef
