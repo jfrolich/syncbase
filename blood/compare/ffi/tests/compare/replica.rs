@@ -536,8 +536,12 @@ fn both_open(what: &str, dir: &Path, seed: u64) -> bool {
     let copies = [room(), room()];
     copies.iter().for_each(|c| copy_dir(dir, c.path()));
     let l = libs().unwrap();
-    // Which checksum is wrong only Rust says.
+    // Which checksum is wrong, and which bytes a file lacks, only Rust says.
     let same = |what: &str, rust: String, other: String| {
+        let rust: String = rust.split("corrupt segment: range ").enumerate().map(|(i, t)| if i == 0 { t.to_string() } else {
+            let (file, rest) = t.split_once(" out of bounds for ").unwrap().1.split_once(" (len ").unwrap();
+            format!("corrupt segment: range out of bounds for {file}{}", rest.split_once(')').unwrap().1)
+        }).collect();
         let rust = rust.split("checksum mismatch: expected ").enumerate().map(|(i, t)| if i == 0 { t.to_string() } else { format!("corrupt segment: stored data cannot be read{}", t.split_once(", got 0x").unwrap().1.trim_start_matches(|c: char| c.is_ascii_hexdigit())) }).collect();
         same(what, rust, other)
     };
