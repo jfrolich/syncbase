@@ -29,6 +29,7 @@ parser.add_argument('--slow', type=float, default=1, help='longer waits, for a s
 opts = parser.parse_args()
 sys.argv = sys.argv[:1]+[opts.blood, opts.rust]
 from faults import Peer, Server  # noqa: E402
+from rows import path as route_path, rid, with_names, with_rids  # noqa: E402
 
 GONE = (OSError, IndexError, http.client.HTTPException, AssertionError, ValueError)
 SPACES = ['w0', 'w1', 'w2']
@@ -106,7 +107,7 @@ class Writer(threading.Thread):
         if not self.ws:
             self.conn = c
         try:
-            c.request('POST', '/sync/'+route, json.dumps(body), {
+            c.request('POST', '/sync/'+route_path(route), json.dumps(with_rids(body)), {
                 'x-user': f'u{self.n}', 'x-groups': 'a,b,c', 'x-workspace': self.space, 'content-type': 'application/json'})
             if route == 'mutate' and self.rng.random() < .01:
                 counts['answers not read'] += 1
@@ -121,7 +122,7 @@ class Writer(threading.Thread):
             raise Wrong(route, r.status, raw[:300])
         if r.status != 200:
             raise OSError(r.status)
-        return json.loads(raw)
+        return with_names(json.loads(raw))
 
     def commit(self, mutations):
         """Until the server says what became of it: over kills, a retry has the same id."""
@@ -147,7 +148,8 @@ class Writer(threading.Thread):
     def change(self):
         shared = self.rng.random() < .2
         out, after = [], {}
-        for _ in range(self.rng.choice([1, 1, 1, 2, 5])):
+        many = self.rng.random() < .004
+        for _ in range(600 if many else self.rng.choice([1, 1, 1, 2, 5])):
             model = self.rng.choice(['Team', 'Issue'])
             key = (model, ('shared' if shared else f'{self.n}')+f'-{self.rng.randrange(12)}')
             old = after.get(key, self.rows.get(key))
@@ -157,7 +159,7 @@ class Writer(threading.Thread):
             op = dict(model=model, id=key[1])
             text = f'{cid} '+'x'*self.rng.choice([0, 10, 300])
             fields = dict(name=text) if model == 'Team' else dict(
-                title=text, teamId=f't{self.n}', status=self.rng.choice(['open', 'done']), priority=self.rng.randrange(100))
+                title=text, teamId=f't{self.n}', status=self.rng.choice(['open', 'done']), priority=self.rng.choice([7, 7.5, self.rng.randrange(100)]))
             public = hash(key[1][-1]) % 5 == 0  # these never have groups
             groups = [] if public else sorted(self.rng.sample(GROUPS, self.rng.choice([1, 1, 2])))
             kind = self.rng.random()
@@ -177,6 +179,12 @@ class Writer(threading.Thread):
                 op.update(op='put', fields=fields, syncGroups=groups)
                 after[key] = (fields, groups)
             out.append(dict(clientEventId=cid, op=op))
+        if 1 < len(after) == len(out) and self.rng.random() < .5:
+            # The same ops as one event, named by one of its rows.
+            first = self.rng.choice(out)['op']
+            out = [dict(clientEventId=out[0]['clientEventId'], op=dict(op='batch', model=first['model'], id=first['id'], ops=[m['op'] for m in out]))]
+            counts['batches'] += 1
+        counts['large commits'] += many
         r = self.commit(out)
         if not r:
             return
@@ -237,6 +245,24 @@ class Writer(threading.Thread):
             Now.stop.set()
 
 
+def slice_of(model, index, value):
+    h = 0x811c9dc5
+    for b in f'{model}\x1f{index}\x1f{value}'.encode():
+        h = ((h ^ b)*0x01000193) & 0xffffffff
+    return h & 0x3fffffff
+
+
+# What a listener can read of the rows: a subscription and the rows that it is for.
+SLICES = [
+    (slice_of('Team', '*', ''), lambda k, f: k[0] == 'Team'),
+    (slice_of('Issue', 'status', 'open'), lambda k, f: k[0] == 'Issue' and f.get('status') == 'open'),
+    (slice_of('Issue', 'team_status', 't3\x1fdone'), lambda k, f: k[0] == 'Issue' and (f.get('teamId'), f.get('status')) == ('t3', 'done')),
+    (slice_of('Issue', 'teamId', 't1'), lambda k, f: k[0] == 'Issue' and f.get('teamId') == 't1'),
+    (slice_of('Issue', 'priority', '7'), lambda k, f: k[0] == 'Issue' and f.get('priority') == 7),
+]
+MARK = (slice_of('Team', 'id', rid('mark')), lambda k, f: k == ('Team', 'mark'))
+
+
 class WsWriter(Peer):
     def __init__(self, server, n, space):
         super().__init__(server, f'u{n}&workspace={space}', groups='a,b,c', timeout=20*opts.slow, after=1 << 50)
@@ -248,105 +274,132 @@ class Listener(threading.Thread):
         super().__init__(daemon=True)
         self.n, self.rng, self.space = n, rng, SPACES[n % len(SPACES)]
         self.groups = rng.choice(['a', 'b', 'a,b', 'c', 'a,b,c'])
+        # Some ask for a part of the groups they have, and for a part of the rows.
+        self.has = rng.choice([self.groups, 'a,b,c'])
+        self.slices = [] if n % 3 == 0 else [MARK, *rng.sample(SLICES, rng.randint(1, 3))]
         self.rows, self.cursor, self.heard = None, 0, None
         self.past = collections.defaultdict(lambda: collections.deque(maxlen=8))  # what became of each row
         self.trail = collections.deque(maxlen=16)  # what the listener did, and when
-        self.latest = set()  # the rows of the last events: rows can leave before there were any
 
     def did(self, what):
         self.trail.append((round(time.time()-start, 1), *what))
 
     def http(self, route, body):
         self.did(('asks', route))
-        return self.server.call(route, body, groups=self.groups, workspace=self.space, timeout=20*opts.slow)
+        return self.server.call(route, dict(body, syncGroups=self.groups.split(',')), groups=self.has, workspace=self.space, timeout=20*opts.slow)
+
+    def sees(self, key, fields):
+        return not self.slices or any(f(key, fields) for _, f in self.slices)
 
     def load(self):
         r = self.http('bootstrap', dict(models=['Team', 'Issue']))
-        self.rows = {(x['key']['model'], x['key']['id']): [x['row']['updatedSeq'], *row_of(x['row'])] for x in r['rows'] if x['row']['deletedAt'] is None}
+        self.rows = {(x['key']['model'], x['key']['id']): [x['row']['updatedSeq'], *row_of(x['row'])] for x in r['rows'] if x['row']['deletedAt'] is None and self.sees((x['key']['model'], x['key']['id']), row_of(x['row'])[0])}
         self.cursor = r['headSeq']
         self.did(('loaded', self.cursor))
         for k, v in self.rows.items():
             self.past[k].append(('loaded', v[0]))
         counts['listeners loaded'] += 1
 
-    def take(self, events, evicted, seq, delta=False):
+    def take(self, events, evicted, seq):
         note(self.space, events)
         last = 0
         for e in events:
             check(e['seq'] > last, 'order', last, e['seq'])
             last = e['seq']
             check(last > self.cursor, self.space, 'listener', self.n, 'at', self.cursor, 'heard', last, 'again')
-            op, key = e['op'], (e['op']['model'], e['op']['id'])
-            if key[1] == 'mark':
-                self.heard = op['fields'].get('name') or op['fields'].get('title')
-            groups = sorted(e.get('syncGroups') or op.get('syncGroups') or [])
-            old = self.rows.get(key)
-            self.past[key].append((op['op'], last, groups))
-            if op['op'] == 'delete':
-                self.rows.pop(key, None)
-            elif op['op'] == 'put':
-                self.rows[key] = [last, op['fields'], groups]
-            else:
-                fine = op['op'] == 'patch' and (key[1].startswith('shared') or old)
-                if not fine and op['op'] == 'patch' and delta:
-                    # The row has left again since: what follows must say so, or the copies differ.
-                    counts['parts of rows that left again'] += 1
-                    fine = True
-                if not fine:
-                    check(False, self.space, 'listener', self.n, 'of', self.groups, 'has no row for', e, list(self.past[key]), list(self.trail), self.cursor, history(self.space, key))
-                self.rows[key] = [last, {**(old[1] if old else {}), **op['fields']}, groups]
+            batch = e['op']['op'] == 'batch'
+            for op in e['op']['ops'] if batch else [e['op']]:
+                self.apply(e, op, batch)
             counts['events heard'] += 1
         for k in evicted:
             k = (k['model'], k['id'])
             self.past[k].append(('evicted', seq, self.rows.get(k, [None])[0]))
-            if k in self.rows and self.rows[k][0] < seq:
-                del self.rows[k]
+            # Only what this listener has can leave it.
+            # A row can come and go between two pages.
+            if self.rows.pop(k, None):
                 counts['rows evicted'] += 1
 
-    def catch_up(self):
+    def apply(self, e, op, batch):
+        key, seq = (op['model'], op['id']), e['seq']
+        if key[1] == 'mark':
+            self.heard = op['fields'].get('name') or op['fields'].get('title')
+        old = self.rows.get(key)
+        groups = sorted(op.get('syncGroups') or (old[2] if old else [])) if batch else sorted(e.get('syncGroups') or [])
+        self.past[key].append((op['op'], seq, groups))
+        if op['op'] == 'delete':
+            self.rows.pop(key, None)
+        elif op['op'] == 'put':
+            self.rows[key] = [seq, op['fields'], groups]
+        else:
+            # The first write of a shared row can be a patch.
+            if op['op'] != 'patch' or not (key[1].startswith('shared') or old):
+                check(False, self.space, 'listener', self.n, 'of', self.groups, 'has no row for', e, list(self.past[key]), list(self.trail), self.cursor, history(self.space, key))
+            self.rows[key] = [seq, {**(old[1] if old else {}), **op['fields']}, groups]
+
+    def catch_up(self, through=None):
+        route = 'delta' if through is None else f'delta?through=%7B%22headSeq%22:{through}%7D'
         while True:
-            r = self.http('delta', dict(lastSeq=self.cursor, limit=self.rng.choice([0, 0, 7])))
+            r = self.http(route, dict(lastSeq=self.cursor, limit=self.rng.choice([0, 0, 7]), subscriptions=[h for h, _ in self.slices]))
             if r['rebootstrapRequired']:
                 counts['too old to catch up'] += 1
                 return self.load()
             check(r['headSeq'] >= self.cursor, self.space, 'head', r['headSeq'], 'after', self.cursor)
+            check(through is None or r['headSeq'] <= through, self.space, 'head', r['headSeq'], 'past', through)
             self.did(('delta', self.cursor, r['headSeq'], len(r['events']), r['hasMore']))
-            self.take(r['events'], r.get('evictedKeys') or [], r['headSeq']+1, True)
+            self.take(r['events'], r.get('evictedKeys') or [], r['headSeq'])
             counts['catch-ups'] += 1
+            self.cursor = r['headSeq']
             if not r['hasMore']:
-                self.cursor = r['headSeq']
                 return
-            self.cursor = r['events'][-1]['seq']
 
     def session(self):
         self.server = Now.server
         if self.rows is None or self.rng.random() < .1:
             self.load()
         self.did(('joins', Path(self.server.exe).name, self.cursor))
-        with Peer(self.server, f'l{self.n}&workspace={self.space}', after=self.cursor, groups=self.groups, timeout=.5) as p:
-            p.send(type='hello', subscriptions=[], lastSeq=self.cursor, schemaVersion=1, ackId=1)
+        with Peer(self.server, f'l{self.n}&workspace={self.space}', after=self.cursor, groups=self.has, timeout=.5) as p:
+            p.send(type='hello', subscriptions=[h for h, _ in self.slices], syncGroups=self.groups.split(','), lastSeq=self.cursor, schemaVersion=1, ackId=1)
+            p.s.settimeout(20*opts.slow)
+            # Until then the server knows neither the slices nor the groups; the catch-up covers it.
+            if not (m := p.until('hello_ack')):
+                return
+            check(m['syncGroups'] == self.groups.split(','), m)
+            if m['headSeq'] > self.cursor:
+                self.did(('behind', m['headSeq']))
+                self.catch_up(self.rng.choice([None, m['headSeq']]))
+            p.s.settimeout(.5)
             end = time.time()+self.rng.choice([.2, 1, 5])
             while (time.time() < end or Now.quiet.is_set()) and not Now.stop.is_set():
                 if p.f.peek(1) == b'':
                     return
                 p.s.settimeout(20*opts.slow)
                 m = p.recv()
+                if m and self.slices and not Now.quiet.is_set() and self.rng.random() < .01:
+                    # Other slices, whose rows come from a bootstrap, as in a client.
+                    self.slices = [MARK, *self.rng.sample(SLICES, self.rng.randint(1, 3))]
+                    p.send(type='subscribe', subscriptions=[h for h, _ in self.slices], ackId=2)
+                    if not p.until('subscribed'):
+                        self.rows = None
+                        return
+                    self.rows = None
+                    self.load()
+                    counts['slices changed'] += 1
+                    m = dict(type='')
                 p.s.settimeout(.5)
                 if m is None or m['type'] == 'close':
                     return
-                if m['type'] == 'evict':
-                    if m['headSeq'] >= self.cursor:
-                        self.take([], m['keys'], m['seq'])
-                    continue
+                check(m['type'] != 'evict', m)
                 if m['type'] != 'delta':
                     continue
                 b = m['batch']
+                check(len(b['events']) <= 500, 'a frame of', len(b['events']), 'events')
+                counts['full frames'] += len(b['events']) == 500
                 if b['prevSeq'] > self.cursor:
                     counts['gaps'] += 1
                     self.did(('gap', b['prevSeq'], b['headSeq']))
                     self.catch_up()
                 elif b['headSeq'] > self.cursor:
-                    self.take(b['events'], b.get('evictedKeys') or [], b['headSeq']+1)
+                    self.take(b['events'], b.get('evictedKeys') or [], b['headSeq'])
                     self.cursor = b['headSeq']
                     counts['live batches'] += 1
                 else:
@@ -391,7 +444,8 @@ def where(thread):
 def history(space, key):
     """The last events of a row as the server has them."""
     r = Now.server.call('delta', dict(lastSeq=0), workspace=space, groups='a,b,c', timeout=60)
-    return [(e['seq'], e['op']['op'], e.get('syncGroups'), e.get('removedSyncGroups')) for e in r['events'] if (e['op']['model'], e['op']['id']) == key][-6:]
+    ops = [(e, op) for e in r['events'] for op in (e['op']['ops'] if e['op']['op'] == 'batch' else [e['op']])]
+    return [(e['seq'], op['op'], e.get('syncGroups'), op.get('syncGroups')) for e, op in ops if (op['model'], op['id']) == key][-6:]
 
 
 def settle(server, listeners):
@@ -408,6 +462,7 @@ def settle(server, listeners):
     for l in listeners:
         while not Now.stop.is_set():
             rows = live(server.call('bootstrap', dict(models=['Team', 'Issue']), groups=l.groups, workspace=l.space)['rows'])
+            rows = {k: v for k, v in rows.items() if l.sees(k, v[0])}
             got = {k: (v[1], v[2]) for k, v in list((l.rows or {}).items())}
             if got == rows:
                 break

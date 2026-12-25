@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+from rows import path as route_path, with_names, with_rids
+
 sys.argv, wanted = sys.argv[:3], sys.argv[3:]
 SCHEMA = re.search(r'const SCHEMA: &str = r#"(.*?)"#;', Path('../crates/syncbase-server/tests/sync.rs').read_text(), re.S)[1]
 
@@ -52,7 +54,7 @@ class Server:
     def raw(self, route, body, kind='application/json', groups='a,b', workspace='default', timeout=10, method='POST'):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
-            c.request(method, route if route.startswith('/') else '/sync/'+route, body,
+            c.request(method, route if route.startswith('/') else '/sync/'+route_path(route), body,
                       {'x-user': 'u', 'x-groups': groups, 'x-workspace': workspace, 'content-type': kind})
             r = c.getresponse()
             return r.status, r.read()
@@ -60,9 +62,9 @@ class Server:
             c.close()
 
     def call(self, route, body=None, **kw):
-        status, raw = self.raw(route, json.dumps(body or {}), **kw)
+        status, raw = self.raw(route, json.dumps(with_rids(body or {})), **kw)
         assert status == 200, (route, status, raw[:300])
-        return json.loads(raw)
+        return with_names(json.loads(raw))
 
     def put(self, key, workspace='default', **fields):
         op = dict(op='put', model='Team', id=key, fields=dict(name='team '+key, **fields), syncGroups=['a'])
@@ -106,7 +108,7 @@ class Peer:
         self.s.sendall(bytes([(128 if fin else 0)+op])+size+bytes(4)+raw)
 
     def send(self, **msg):
-        self.frame(json.dumps(msg).encode())
+        self.frame(json.dumps(with_rids(msg)).encode())
 
     def recv(self):
         head = self.f.read(2)
@@ -116,7 +118,7 @@ class Peer:
         if n >= 126:
             n = int.from_bytes(self.f.read(2 if n == 126 else 8), 'big')
         raw = self.f.read(n)
-        return dict(type='close') if op == 136 else dict(type='pong') if op == 138 else json.loads(raw)
+        return dict(type='close') if op == 136 else dict(type='pong') if op == 138 else with_names(json.loads(raw))
 
     def until(self, kind):
         while (m := self.recv()) and m['type'] != kind:
@@ -159,13 +161,13 @@ def odd_values_do_not_stop_a_workspace(exe, d, probe):
             op = dict(op='put', model='Team', id='deep', fields=dict(name='x'), syncGroups=['a'])
             for _ in range(depth):
                 op = dict(op='batch', model='Team', id='deep', ops=[op])
-            status, raw = s.raw('mutate', json.dumps(dict(mutations=[dict(clientEventId=f'deep{depth}', op=op)])))
+            status, raw = s.raw('mutate', json.dumps(with_rids(dict(mutations=[dict(clientEventId=f'deep{depth}', op=op)]))))
             b = json.loads(raw)
             answers.append((depth, status, len(b.get('events', [])), len(b.get('rejected', []))))
         # NaN and infinity only exist in SBW1: patch the bytes of 1.5.
         for name, bits in [('nan', b'\0\0\0\0\0\0\xf8\x7f'), ('inf', b'\0\0\0\0\0\0\xf0\x7f')]:
             op = dict(op='put', model='Issue', id=name, fields=dict(priority=1.5, title='t'), syncGroups=['a'])
-            raw = subprocess.check_output([probe, 'bin', '/tmp', json.dumps(dict(mutations=[dict(clientEventId=name, op=op)])), '1'])
+            raw = subprocess.check_output([probe, 'bin', '/tmp', json.dumps(with_rids(dict(mutations=[dict(clientEventId=name, op=op)]))), '1'])
             assert raw.count(struct.pack('<d', 1.5)) == 1
             status, _ = s.raw('mutate', raw.replace(struct.pack('<d', 1.5), bits), 'application/x-syncbase-bin')
             answers.append((name, status))
@@ -206,7 +208,7 @@ def jobs_go_on_under_steady_writes(exe, d, probe):
             conn = http.client.HTTPConnection('127.0.0.1', s.port, timeout=20)
             while time.time() < stop:
                 op = dict(op='put', model='Team', id=f'{c}-{n}', fields=dict(name='x'), syncGroups=['a'])
-                conn.request('POST', '/sync/mutate', json.dumps(dict(mutations=[dict(clientEventId=f'{c}-{n}', op=op)])),
+                conn.request('POST', '/sync/mutate', json.dumps(with_rids(dict(mutations=[dict(clientEventId=f'{c}-{n}', op=op)]))),
                              {'x-user': 'u', 'x-groups': 'a', 'content-type': 'application/json'})
                 r = conn.getresponse()
                 r.read()
@@ -271,7 +273,7 @@ def many_clients_at_once_are_served(exe, d, probe):
 
 @case
 def a_connection_misses_nothing_while_it_joins(exe, d, probe):
-    """Every commit reaches a new connection live or shows up as a gap or in its catch-up."""
+    """Every commit reaches a new connection live, or in its catch-up to the head that it is told."""
     with Server(exe, d) as s:
         stop = threading.Event()
         def work(c):
@@ -287,18 +289,19 @@ def a_connection_misses_nothing_while_it_joins(exe, d, probe):
                 after = s.call('delta', dict(lastSeq=1 << 50))['headSeq']
                 with Peer(s, after=after) as p:
                     p.send(type='hello', subscriptions=[], lastSeq=after, schemaVersion=1)
-                    cursor, gap = after, False
-                    seen = set()
+                    head = p.recv()
+                    assert head['type'] == 'hello_ack' and head['headSeq'] >= after, head
+                    cursor = head['headSeq']
+                    seen = {e['seq'] for e in s.call('delta?through=%7B%22headSeq%22:'+str(cursor)+'%7D', dict(lastSeq=after))['events']}
+                    gap = False
                     for _ in range(3):
                         m = p.recv()
                         assert m['type'] == 'delta'
                         b = m['batch']
-                        if b['prevSeq'] > cursor:
-                            gap = True
-                            break
+                        gap = gap or b['prevSeq'] > cursor
                         seen |= {e['seq'] for e in b['events']}
                         cursor = max(cursor, b['headSeq'])
-                    if not gap and seen != set(range(after+1, cursor+1)):
+                    if gap or seen != set(range(after+1, cursor+1)):
                         lost += 1
             stop.set()
             for t in tasks:
@@ -333,11 +336,11 @@ def a_row_that_comes_back_is_not_evicted(exe, d, probe):
         s.call('mutate', dict(mutations=[move('x', 'a', 1), move('y', 'a', 2)]))
         with Peer(s, after=2) as p:
             p.send(type='hello', subscriptions=[], lastSeq=2, schemaVersion=1, ackId=1)
-            p.until('subscribed')
+            p.until('hello_ack')
             s.call('mutate', dict(mutations=[move('x', 'b', 3), move('x', 'a', 4), move('y', 'b', 5)]))
             batch = p.recv()['batch']
             assert [e['seq'] for e in batch['events']] == [4]
-            keys = [k['id'] for k in batch.get('evictedKeys') or [dict(id='in another frame'), *p.until('evict')['keys']]]
+            keys = [k['id'] for k in batch.get('evictedKeys') or []]
     return expect(keys == ['y'], keys)
 
 
@@ -449,14 +452,14 @@ def a_commit_repeated_after_a_flush_and_a_restart_is_known(exe, d, probe):
     """Whichever version wrote the ids: the log that had them is gone."""
     def send(s, key):
         op = dict(op='put', model='Team', id=key, fields=dict(name=key), syncGroups=['a'])
-        r = s.call('mutate', dict(mutations=[dict(clientEventId='e'+key, coalescedClientEventIds=['f'+key], op=op)]))
+        r = s.call('mutate', dict(mutations=[dict(clientEventId='e'+key, op=op)]))
         return r['headSeq'], len(r['events']), r.get('ackedClientEventIds')
     others = [x for x in sys.argv[1:3] if x != exe]
     for n, x in enumerate([exe, *others, exe], 1):
         with Server(x, d) as s:
             for old in range(1, n):
                 got = send(s, str(old))
-                assert got == (n-1, 0, [f'e{old}', f'f{old}']), (Path(x).name, n, old, got)
+                assert got == (n-1, 0, [f'e{old}']), (Path(x).name, n, old, got)
             assert send(s, str(n)) == (n, 1, None)
             assert s.call('/_admin/flush')['result'] == 'ok'
             assert not list((d/'ws-default'/'wal').iterdir())
