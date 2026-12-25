@@ -3,7 +3,7 @@
 import { misshapen, routed } from "./programs";
 import { type Engine, files, frame, keyed, rid, rng, type Rng, row, same, utf8, W } from "./shared";
 
-export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, oddPages, refusedSave, reusedImport };
+export { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, oddPages, refusedSave, refusedLoads, reusedImport };
 
 type Count = (name: string, n?: number) => void;
 type Input = Uint8Array | W;
@@ -400,6 +400,49 @@ function oddPages(engines: [Engine, Engine], count: Count, seed: number) {
   });
   for (let i = 0; i < 3; i++) same(`odd page ${seed} ${new TextDecoder().decode(odd.slice(4))} ${["answer", "state", "cursors"][i]}`, answers[0]![i], answers[1]![i]);
   count(typeof answers[0]![0] === "number" ? "oddPage:error" : "oddPage");
+}
+
+/** The server takes rows of p0 away at 5, and then an answer with rows of these IDs arrives: only an
+ * older version from p0 stays out, also when p1 has a row of the same ID. */
+function lateAnswers(engines: [Engine, Engine], count: Count) {
+  const rows = ["p0", "p1", undefined].flatMap((partition) => [4, 5, 6].map((seq) => ({ id: rid(`${partition}-${seq}`), partition, seq })));
+  const states = engines.map((e) => {
+    e.objects.clear();
+    const x = e.instance()!, evictedKeys = rows.map(({ id }) => ({ model: "m", id, partitionId: "p0", seq: 5 }));
+    x.step(2, json({ events: [], headSeq: 6, rejected: [], partitionSeqs: { p0: 5 }, evictedKeys }).done());
+    x.step(210, new W().bytes(frame(rows.map(({ id, partition, seq }) => {
+      const w = new W().u64(seq).u8(partition ? 4 : 0);
+      if (partition) w.str(partition);
+      return keyed("m", id, w.u64(seq).u64(0).u32(0).u32(1).str("title").u64(seq).u8(0).u8(4).str("late").done());
+    }))).done());
+    const state = x.step(0) as Uint8Array, text = Buffer.from(state).toString("latin1");
+    for (const { id, partition, seq } of rows) if (text.includes(id) !== (partition === "p1" || seq >= 5)) throw Error(`a late row of ${partition} at ${seq} is ${text.includes(id) ? "" : "not "}there`);
+    x.drop();
+    return state;
+  });
+  same("late answers", states[0], states[1]);
+  count("lateAnswers");
+}
+
+/** A load that is given up, or refused because the app took a row away, leaves no files. */
+function refusedLoads(engines: [Engine, Engine], count: Count) {
+  for (const refused of [false, true]) for (const e of engines) {
+    e.objects.clear();
+    const x = e.instance()!, rows = (...ids: string[]) => new W().bytes(frame(ids.map((id) => titled(1, id, "t"))));
+    x.step(3, rows("a", "b").u64(1).done());
+    x.step(200);
+    const before = new Set(e.objects.keys());
+    x.step(510, rows("a", "c").done());
+    x.step(311);
+    const added = [...e.objects.keys()].filter((key) => !before.has(key));
+    if (!added.length) throw Error("a flushed load has no files");
+    if (refused) x.step(13, new W().str("m").str("a").done());
+    if ((typeof x.step(refused ? 201 : 203) === "number") !== refused) throw Error(`a load was ${refused ? "not " : ""}refused`);
+    const left = added.filter((key) => e.objects.has(key));
+    if (left.length) throw Error(`a load that was ${refused ? "refused" : "given up"} leaves ${left}`);
+    x.drop();
+    count("refusedLoads");
+  }
 }
 
 /** A flush stopped at any row while the frozen layer is rebuilt: ascending ids split its chunks

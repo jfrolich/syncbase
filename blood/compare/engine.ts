@@ -1,7 +1,7 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 [--live no]: without live queries */
 import { arg, Engine, frame as rowsFrame, keyed, rid, rng, type Rng, row, same, W } from "./shared";
 import { misshapen, routed } from "./programs";
-import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, oddPages, reusedImport } from "./histories";
+import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateAnswers, lateSaves, loggedCommands, refusedSave, oddPages, refusedLoads, reusedImport } from "./histories";
 import { liveHistories, manyRemote, manyWritten, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
@@ -307,7 +307,7 @@ function liveHistory(seed: number, r: Rng) {
 }
 
 const start = Number(arg("start", "1")), both: [Engine, Engine] = [rust, blood];
-for (const fixed of [cachedReads,failedCommits,keptFooters,lateSaves,loggedCommands,refusedSave,reusedImport,...(live ? [repeatedKey,repeatedResult,unknownInBatch,manyRemote,manyWritten] : [])]) fixed(both,count);
+for (const fixed of [cachedReads,failedCommits,keptFooters,lateAnswers,lateSaves,loggedCommands,refusedLoads,refusedSave,reusedImport,...(live ? [repeatedKey,repeatedResult,unknownInBatch,manyRemote,manyWritten] : [])]) fixed(both,count);
 for (let seed = start; seed < start + seeds; seed++) {
   const r = rng(seed);
   const budget = new W().u8(r.int(12)).u8(seed % 2).u8(32);

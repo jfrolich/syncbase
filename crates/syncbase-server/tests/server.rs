@@ -255,11 +255,14 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
         )),
     )
     .await;
-    assert!(both.0.unwrap().rejected.is_empty());
-    assert!(both.1.unwrap().rejected.is_empty());
+    let (put, patch) = (both.0.unwrap(), both.1.unwrap());
+    assert!(put.rejected.is_empty());
+    assert!(patch.rejected.is_empty());
+    // Over HTTP (`blood/server-tests`) the patch can arrive first. The later write wins.
+    let last = if put.events[0].event.seq < patch.events[0].event.seq { "done" } else { "open" };
     assert_eq!(
         field(&ws, "i9", "status"),
-        Some(syncbase_core::Value::String("done".into()))
+        Some(syncbase_core::Value::String(last.into()))
     );
     ws.close();
 }
