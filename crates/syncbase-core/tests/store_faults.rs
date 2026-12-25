@@ -150,7 +150,8 @@ fn a_reload_whose_save_reported_a_failure_can_be_opened_and_tried_again() {
             let mut load = e.begin_load(SharedWal::default());
             let mut row = RowState::default();
             syncbase_core::mutation::apply_primitive_op(&mut row, 5, &put("b", "new")).unwrap();
-            load.load_snapshot(vec![(RowKey::new("Issue", rid("b")), row)], 5, Default::default(), Default::default()).unwrap();
+            load.complete(Default::default(), 5, Default::default()).unwrap();
+            load.hydrate_partial_rows(vec![(RowKey::new("Issue", rid("b")), row)]).unwrap();
             load
         };
         let fault = if lands { &disk.wal.0.save_lands_then_fails } else { &disk.wal.0.save_fails };
@@ -238,7 +239,7 @@ fn a_write_that_failed_but_is_in_the_log_blocks_writes_until_the_store_is_opened
         };
         e.apply_server_batch(&batch).expect_err("its number is taken");
         let mut load = e.begin_load(SharedWal::default());
-        load.load_snapshot(Vec::new(), 9, Default::default(), Default::default()).unwrap();
+        load.complete(Default::default(), 9, Default::default()).unwrap();
         e.finish_load(load).expect_err("the log would add to it");
         // Local writes, reads and jobs go on.
         e.apply_local("l1", put("d", "four")).unwrap();

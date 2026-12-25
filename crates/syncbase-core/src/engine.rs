@@ -17,7 +17,7 @@ use crate::index::{index_object_key, DeleteSets};
 use crate::layer::{
     get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, MemStack, ReadView, SegmentFooters,
 };
-use crate::manifest::{Coverage, IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta, SliceKey};
+use crate::manifest::{Coverage, Cursors, IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta, SliceKey};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
     CommandRegistry, CommittedEvent, CrdtMerger, DroppedWrite, LocalWrite, MutationOp, PendingMutation,
@@ -140,12 +140,9 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     dropped: Vec<DroppedWrite>,
     /// Grows when what was fetched before may no longer go in ([`Self::read_token`]).
     token: u64,
-    /// `token` at the last clear, purge or reload: what a load started before it fetched may be
-    /// of other groups ([`Self::check_load`]).
-    cancelled_at: u64,
-    /// Rows the server took away since `token` changed, each with the partition and position that
-    /// says so: an answer from before may still bring one ([`Self::taken`]).
-    evicted: BTreeMap<RowKey, (Option<String>, u64)>,
+    /// Rows the server took away since `token` changed, each by the partition that says so, with its
+    /// position: an answer from before may still bring one ([`Self::taken`]).
+    evicted: BTreeMap<(RowKey, Option<String>), u64>,
     /// What the segments cover, without the memtable. `None`: a page moved rows from them to the
     /// memtable, so only the next flush makes them a whole replica again.
     stored: Option<jobs::Stored>,
@@ -209,8 +206,6 @@ const CHECKPOINT_SLACK: usize = 1024;
 const LOAD_NUMBERS: u64 = 1 << 20;
 /// Rows the server took away that an engine remembers for the answers on their way.
 const EVICTED_KEPT: usize = 10_000;
-/// Rows of one step of [`SyncbaseEngine::load_snapshot`].
-const LOAD_ROWS: usize = 500;
 
 /// Whether a user with the sync groups `allowed` may not read a row of `groups`.
 fn unauthorized(groups: &BTreeSet<String>, allowed: &BTreeSet<String>) -> bool {
@@ -290,7 +285,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             clashes: Clashes::default(),
             dropped: Vec::new(),
             token: 0,
-            cancelled_at: 0,
             evicted: BTreeMap::new(),
             stored: None,
             load: None,
@@ -830,7 +824,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             done_client_ids.insert(rej.client_event_id.clone());
         }
 
+        // The unlogged host follows each source itself (`Coverage::cursors`): its events are new.
         let filtered = self.unlogged && batch.source_filtered;
+        let vector = batch.partition_seqs.as_ref().filter(|_| !filtered);
         if atomic { self.finish_jobs()?; }
         let mut clashes = Clashes::default();
         let mut partitions = self.manifest.partition_seqs.clone();
@@ -842,7 +838,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut new_events = Vec::new();
         for ev in &batch.events {
             done_client_ids.extend(ev.client_event_id.clone());
-            if let Some(vector) = &batch.partition_seqs {
+            if let Some(vector) = vector {
                 let pid = ev.partition_id.as_ref().ok_or_else(|| Error::Validation("missing event partition".into()))?;
                 if vector.get(pid).is_none_or(|seq| *seq < ev.seq) {
                     return Err(Error::Validation("event outside covered prefix".into()));
@@ -851,8 +847,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 if ev.seq <= *cursor { continue; }
                 *cursor = ev.seq;
             } else if ev.seq <= head && !filtered {
-                // The unlogged host already filters by source cursor. The
-                // aggregate head never participates in a source's field clocks.
                 continue;
             }
             let expanded = stage_event(
@@ -900,21 +894,17 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             }
             let mut keys = BTreeSet::new();
             let mut evicted = Vec::new();
-            let mut advanced = Vec::new();
-            if let Some(vector) = &batch.partition_seqs {
-                for (pid, seq) in vector {
-                    let old = self.manifest.partition_seqs.get(pid).copied().unwrap_or(0);
-                    if *seq > old { advanced.push(pid); }
-                    partitions.insert(pid.clone(), old.max(*seq));
-                }
+            for (pid, seq) in vector.into_iter().flatten() {
+                let end = partitions.entry(pid.clone()).or_default();
+                *end = *seq.max(end);
             }
+            let cursors = &self.manifest.coverage.cursors;
+            let (workspace, held) = if filtered { (cursors.workspace, &cursors.partitions) } else { (self.manifest.head_seq, &self.manifest.partition_seqs) };
+            let position = |pid: &String| held.get(pid).copied().unwrap_or(0);
+            let advanced: Vec<&String> = batch.partition_seqs.iter().flatten().filter(|(pid, seq)| **seq > position(pid)).map(|(pid, _)| pid).collect();
             for eviction in &batch.evicted_keys {
                 let key = &eviction.key;
-                let (owner, after, through) = if filtered {
-                    // OPFS keeps source cursors outside the engine and already
-                    // checked this interval against the corresponding cursor.
-                    (eviction.partition_id.as_ref(), 0, eviction.seq)
-                } else if let Some(vector) = &batch.partition_seqs {
+                let (owner, after, through) = if let Some(vector) = &batch.partition_seqs {
                     let pid = match (&eviction.partition_id, advanced.as_slice()) {
                         (Some(pid), _) => pid,
                         (None, []) => continue,
@@ -922,9 +912,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                         _ => return Err(Error::Validation("ambiguous eviction partition".into())),
                     };
                     let through = vector.get(pid).ok_or_else(|| Error::Validation("missing eviction partition".into()))?;
-                    (Some(pid), self.manifest.partition_seqs.get(pid).copied().unwrap_or(0), *through)
+                    (Some(pid), position(pid), *through)
                 } else {
-                    (None, self.manifest.head_seq, batch.head_seq)
+                    (None, workspace, batch.head_seq)
                 };
                 let seq = eviction.seq;
                 if seq > through { return Err(Error::Validation("eviction outside covered prefix".into())); }
@@ -942,7 +932,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 }
                 keys.insert(key.clone());
                 staged.remove(key);
-                evicted.push((key.clone(), (owner.cloned(), seq)));
+                evicted.push(((key.clone(), owner.cloned()), seq));
             }
             let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)))?;
             self.evicted.extend(evicted);
@@ -1944,33 +1934,31 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(())
     }
 
-    /// Merge the rows of the list `slice`, which the replica holds whole from here on.
-    pub fn hydrate_slice(&mut self, slice: SliceKey, rows: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
-        let affected = self.hydrate_partial_rows(rows)?;
-        // `id` names a row, no list.
-        if slice.1 != "id" {
-            self.cover_slice(slice)?;
-        }
-        Ok(affected)
-    }
-
-    /// The replica holds the list `slice` whole; it is the one used last.
+    /// The replica holds the list `slice` whole, once its rows are in; it is the one used last.
     pub fn cover_slice(&mut self, slice: SliceKey) -> Result<()> {
-        self.update_coverage(|c| {
-            c.slices.retain(|s| s != &slice);
-            c.slices.push(slice);
+        self.change_manifest(|m| {
+            m.coverage.slices.retain(|s| s != &slice);
+            m.coverage.slices.push(slice);
         })
     }
 
-    /// Change what the replica covers. `Coverage::groups` changes with [`Self::complete`] and
-    /// [`Self::confirm_groups`] only.
-    pub fn update_coverage(&mut self, change: impl FnOnce(&mut Coverage)) -> Result<()> {
+    /// How far the rows follow each source, for a client that filters events itself.
+    pub fn set_cursors(&mut self, cursors: Cursors) -> Result<()> {
+        self.change_manifest(|m| m.coverage.cursors = cursors)
+    }
+
+    /// What the client keeps beside its rows.
+    pub fn set_note(&mut self, note: String) -> Result<()> {
+        self.change_manifest(|m| m.coverage.note = note)
+    }
+
+    fn change_manifest(&mut self, change: impl FnOnce(&mut Manifest)) -> Result<()> {
         if self.unlogged {
-            change(&mut self.manifest.coverage);
+            change(&mut self.manifest);
             return Ok(());
         }
         let mut next = self.manifest.clone();
-        change(&mut next.coverage);
+        change(&mut next);
         self.save_manifest(&next)?;
         self.manifest = next;
         Ok(())
@@ -2010,27 +1998,28 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.instant_models().filter(|m| !self.manifest.coverage.instant.contains(*m)).collect()
     }
 
-    /// Every row of a bootstrap of `groups` is in: the only way a replica becomes complete.
-    pub fn complete(&mut self, groups: BTreeSet<String>) -> Result<()> {
+    /// Every row of a bootstrap of `groups` is in (or is on its way into the copy of a load, which
+    /// nobody reads), as of `head` and `partitions`: the only way a replica becomes complete.
+    pub fn complete(&mut self, groups: BTreeSet<String>, head: u64, partitions: BTreeMap<String, u64>) -> Result<()> {
         let instant = self.instant_models().cloned().collect();
-        self.update_coverage(|c| {
-            c.groups = Some(groups);
-            c.instant = instant;
+        self.change_manifest(|m| {
+            m.head_seq = m.head_seq.max(head);
+            m.partition_seqs = partitions;
+            m.coverage.groups = Some(groups);
+            m.coverage.instant = instant;
         })
     }
 
-    /// The server's hello said which sync groups the user has (`given`) of those the client asked
-    /// for: the rows of all others go. Returns [`Self::lacks_groups`].
-    pub fn confirm_groups(&mut self, asked: &BTreeSet<String>, given: &BTreeSet<String>) -> Result<(Vec<AffectedRow>, bool)> {
-        let lacks = self.lacks_groups(asked, given);
+    /// The server's hello said which of the sync groups asked for the user has (`given`): the rows of
+    /// all others go. Returns [`Self::lacks_groups`].
+    pub fn confirm_groups(&mut self, given: &BTreeSet<String>) -> Result<(Vec<AffectedRow>, bool)> {
+        let lacks = self.lacks_groups(given);
         Ok((if self.outlives(given)? { self.purge_unauthorized_rows(given)? } else { Vec::new() }, lacks))
     }
 
-    /// Whether the client must bootstrap: the replica is not complete, or lacks a group it asked for
-    /// and may read. One that asks for none asks for all it may read.
-    pub fn lacks_groups(&self, asked: &BTreeSet<String>, given: &BTreeSet<String>) -> bool {
-        let held = &self.manifest.coverage.groups;
-        !self.is_complete() || given.iter().any(|g| (asked.is_empty() || asked.contains(g)) && !held.iter().any(|h| h.contains(g)))
+    /// Whether the client must bootstrap to hold `groups`: the replica is not complete, or lacks one.
+    pub fn lacks_groups(&self, groups: &BTreeSet<String>) -> bool {
+        !self.is_complete() || !self.manifest.coverage.groups.as_ref().is_some_and(|held| groups.is_subset(held))
     }
 
     /// Whether the replica holds what a user with the groups `given` may not read. Also with no
@@ -2074,7 +2063,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         allowed_sync_groups: &BTreeSet<String>,
     ) -> Result<Vec<AffectedRow>> {
         self.finish_jobs()?;
-        self.cancel_loads();
         let mut keys = BTreeSet::new();
         // Rows the user may still read, whatever group a pending write shows them in.
         let mut kept = BTreeSet::new();
@@ -2176,9 +2164,9 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.token
     }
 
-    /// Whether rows fetched since `token` may go in: `Stale` after a clear, a purge or a reload, or
-    /// when the server took away more rows than the engine remembers. Those it remembers stay out
-    /// by themselves ([`Self::taken`]).
+    /// Whether rows fetched since `token` may go in, and a load begun then may finish: `Stale` after
+    /// a clear, a purge, an eviction by the app or another load, or when the server took away more
+    /// rows than the engine remembers. Those it remembers stay out by themselves ([`Self::taken`]).
     pub fn check_read(&self, token: u64) -> Result<()> {
         if token == self.token { Ok(()) } else { Err(Error::Stale) }
     }
@@ -2186,18 +2174,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// Whether `row` is an answer's version of a row from before the server took it away. The event
     /// that did changed the row, so a version from after it, of another list or back again, is as new.
     pub(crate) fn taken(&self, key: &RowKey, row: &RowState) -> bool {
-        self.evicted.get(key).is_some_and(|(owner, seq)| row.updated_seq < *seq && !foreign(row, owner.as_ref()))
-    }
-
-    /// [`Self::check_read`] for a load, which follows the server's evictions itself: only a clear, a
-    /// purge or another load stops it.
-    pub fn check_load(&self, token: u64) -> Result<()> {
-        if token >= self.cancelled_at { Ok(()) } else { Err(Error::Stale) }
-    }
-
-    fn cancel_loads(&mut self) {
-        self.expire_reads();
-        self.cancelled_at = self.token;
+        self.evicted.range((key.clone(), None)..).take_while(|((k, _), _)| k == key)
+            .any(|((_, owner), seq)| row.updated_seq < *seq && !foreign(row, owner.as_ref()))
     }
 
     fn expire_reads(&mut self) {
@@ -2205,9 +2183,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.evicted.clear();
     }
 
-    /// Forget everything saved: the rows, what they cover and the pending writes, which
-    /// [`Self::take_dropped_writes`] reports. Drafts keep theirs.
+    /// Forget everything saved: the rows, what they cover, the drafts and the pending writes. Only
+    /// the last [`Self::take_dropped_writes`] reports: a draft was not to be sent yet.
     pub fn clear(&mut self) -> Result<Vec<AffectedRow>> {
+        self.named_overlays.clear();
         self.drop_pending("the app cleared its saved data before the server confirmed the write")?;
         self.reset_confirmed_state()
     }
@@ -2264,7 +2243,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             clashes: Clashes::default(),
             dropped: Vec::new(),
             token: 0,
-            cancelled_at: 0,
             evicted: BTreeMap::new(),
             stored: None,
             load: Some(Load { token: self.read_token(), settled: Settled::default() }),
@@ -2273,11 +2251,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
     /// Show the rows of `copy` instead of this engine's, in one step and one manifest save. Pending
     /// writes and drafts stay, without those the copy's pages settled, which are returned.
-    /// `Stale` when a clear, a purge or another load came in between.
+    /// `Stale` when what it fetched may not go in any more ([`Self::check_read`]).
     pub fn finish_load(&mut self, mut copy: Self) -> Result<Settled> {
         let Load { token, settled } = copy.load.take().ok_or(Error::Stale)?;
         let done = settled.confirmed.iter().chain(settled.rejected.iter().map(|r| &r.client_event_id)).cloned().collect();
-        if let Err(e) = self.check_load(token).and_then(|()| self.publish_load(&mut copy, &done)) {
+        if let Err(e) = self.check_read(token).and_then(|()| self.publish_load(&mut copy, &done)) {
             copy.discard_load();
             return Err(e);
         }
@@ -2305,7 +2283,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         self.stored = copy.stored;
         self.next_segment_num = self.next_segment_num.max(copy.next_segment_num);
         self.clashes.report(copy.clashes);
-        self.cancel_loads();
+        self.expire_reads();
         self.rebase_default_overlay(&done)?;
         self.rebase_named_overlays_settling(&done)?;
         self.run_due_jobs()?;
@@ -2352,21 +2330,6 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         delete_objects(&self.objects, &self.objects_pending_release());
     }
 
-    /// Put a bootstrap in the copy of a load, a step at a time.
-    pub fn load_snapshot(&mut self, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>, groups: BTreeSet<String>) -> Result<()> {
-        let mut rows = rows.into_iter();
-        loop {
-            let step: Vec<_> = rows.by_ref().take(LOAD_ROWS).collect();
-            if step.is_empty() {
-                break;
-            }
-            self.hydrate_decoded(step, None, Some(head), false)?;
-        }
-        self.manifest.head_seq = self.manifest.head_seq.max(head);
-        self.manifest.partition_seqs = partitions;
-        self.complete(groups)
-    }
-
     /// Drop all confirmed state (segments, memtable, hot WAL) and reset
     /// `head_seq`/`flushed_seq` to 0, keeping the schema version. Pending
     /// optimistic mutations are kept and replayed onto the empty base.
@@ -2375,7 +2338,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         // is dropped with the memtable.
         self.abandon_job();
         self.followup = None;
-        self.cancel_loads();
+        self.expire_reads();
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         for (k, _) in self.export_confirmed_rows(true)? {
             touched.insert(k);
@@ -4268,8 +4231,13 @@ mod tests {
     fn reload(e: &mut MemEngine, rows: Vec<(RowKey, RowState)>, head: u64, partitions: &[(&str, u64)]) {
         let mut copy = e.begin_load(MemoryWalStore::new());
         let partitions = partitions.iter().map(|(p, seq)| (p.to_string(), *seq)).collect();
-        copy.load_snapshot(rows, head, partitions, BTreeSet::new()).unwrap();
+        fill(&mut copy, rows, head, partitions, BTreeSet::new());
         e.finish_load(copy).unwrap();
+    }
+
+    fn fill(copy: &mut MemEngine, rows: Vec<(RowKey, RowState)>, head: u64, partitions: BTreeMap<String, u64>, groups: BTreeSet<String>) {
+        copy.complete(groups, head, partitions).unwrap();
+        copy.hydrate_partial_rows(rows).unwrap();
     }
 
     fn title(e: &MemEngine, id: &str) -> Option<String> {
@@ -4298,7 +4266,7 @@ mod tests {
             e.apply_local("mine", patch("new", "mine")).unwrap();
             e.create_overlay("draft", true).unwrap();
             let mut copy = e.begin_load(MemoryWalStore::new());
-            copy.load_snapshot(vec![row_of("both", 2, "first"), row_of("new", 3, "theirs")], 4, BTreeMap::new(), BTreeSet::new()).unwrap();
+            fill(&mut copy, vec![row_of("both", 2, "first"), row_of("new", 3, "theirs")], 4, BTreeMap::new(), BTreeSet::new());
             copy.flush_l0().unwrap();
             // The copy catches up, with the event of an edit made here; meanwhile the app goes on.
             copy.apply_server_batch(&batch_of(5, vec![event(5, Some("sent"), patch("both", "sent"))])).unwrap();
@@ -4328,14 +4296,14 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_or_a_purge_ends_a_load_and_what_was_fetched_before_it() {
+    fn a_clear_a_purge_or_an_eviction_by_the_app_ends_a_load_and_what_was_fetched_before_it() {
         type Step = fn(&mut MemEngine);
         // What it does, and whether a load may go on after it.
         let steps: [(Step, bool); 6] = [
             (|e| drop(e.clear().unwrap()), false),
             (|e| drop(e.purge_unauthorized_rows(&BTreeSet::new()).unwrap()), false),
             (|e| reload(e, vec![], 3, &[]), false),
-            (|e| drop(e.evict_rows(&[RowKey::new("Todo", rid("gone"))]).unwrap()), true),
+            (|e| drop(e.evict_rows(&[RowKey::new("Todo", rid("gone"))]).unwrap()), false),
             // The server takes away a row this client does not hold, but may be fetching.
             (|e| {
                 let mut page = batch_of(2, vec![]);
@@ -4348,11 +4316,12 @@ mod tests {
             let mut e = replica_engine();
             e.apply_server_batch(&batch_of(1, vec![CommittedEvent::new(1, None, put("t1", "a", &["g"]))])).unwrap();
             let (token, mut copy) = (e.read_token(), e.begin_load(MemoryWalStore::new()));
-            copy.load_snapshot(vec![row_of("new", 1, "new")], 1, BTreeMap::new(), BTreeSet::new()).unwrap();
+            fill(&mut copy, vec![row_of("new", 1, "new")], 1, BTreeMap::new(), BTreeSet::new());
             copy.flush_l0().unwrap();
+            e.create_overlay("draft", true).unwrap();
             step(&mut e);
+            assert_eq!(e.list_overlays().is_empty(), i == 0, "a clear ends the drafts too, step {i}");
             assert_eq!(e.check_read(token).is_ok(), goes_on, "read, step {i}");
-            assert_eq!(e.check_load(token).is_ok(), goes_on, "load, step {i}");
             assert_eq!(e.finish_load(copy).is_ok(), goes_on, "step {i}");
             assert_eq!(title(&e, "new").is_some(), goes_on, "step {i}");
             assert!(goes_on || !e.objects().list_prefix("").unwrap().iter().any(|k| !e.stored_object_keys().contains(k) && k.starts_with("seg")), "step {i}");
@@ -4385,14 +4354,22 @@ mod tests {
             assert_eq!(title(&e, "p"), None);
             e.hydrate_partial_rows(vec![row("p", 3, Some("B"))]).unwrap();
             assert!(title(&e, "p").is_some(), "another partition's positions say nothing of it");
+            // Two partitions with a row of one ID: what one says of its own holds for both answers.
+            page.evicted_keys = vec![take("two", Some("A"), 10), take("two", Some("B"), 900)];
+            page.partition_seqs = Some([("A".to_string(), 10), ("B".to_string(), 900)].into());
+            e.apply_server_batch(&page).unwrap();
+            for (seq, pid, stays_out) in [(9, "A", true), (899, "B", true), (901, "B", false)] {
+                e.hydrate_partial_rows(vec![row("two", seq, Some(pid))]).unwrap();
+                assert_eq!(title(&e, "two").is_none(), stays_out, "{pid} {seq}");
+            }
             // Too many to remember: fetch again.
-            page.evicted_keys = (0..=EVICTED_KEPT).map(|i| take(&format!("x{i}"), Some("A"), 10)).collect();
-            page.partition_seqs = Some([("A".to_string(), 10)].into());
+            page.evicted_keys = (0..=EVICTED_KEPT).map(|i| take(&format!("x{i}"), Some("A"), 11)).collect();
+            page.partition_seqs = Some([("A".to_string(), 11)].into());
             let mut copy = e.begin_load(MemoryWalStore::new());
-            copy.load_snapshot(vec![], 9, BTreeMap::new(), BTreeSet::new()).unwrap();
+            fill(&mut copy, vec![], 9, BTreeMap::new(), BTreeSet::new());
             e.apply_server_batch(&page).unwrap();
             assert!(e.check_read(token).is_err());
-            e.finish_load(copy).unwrap();
+            assert!(matches!(e.finish_load(copy), Err(Error::Stale)));
         }
     }
 
@@ -4402,9 +4379,9 @@ mod tests {
         let mut e = replica_engine();
         e.set_unlogged(true);
         e.hydrate_rows(&[row_of("a", 1, "a")], Some(1)).unwrap();
-        e.complete(["g".to_string(), "h".into()].into()).unwrap();
+        e.complete(["g".to_string(), "h".into()].into(), 1, BTreeMap::new()).unwrap();
         assert_eq!(covers(&e), None, "its rows are in memory only");
-        let advance = |e: &mut MemEngine, seq| e.update_coverage(|c| c.cursors.workspace = seq).unwrap();
+        let advance = |e: &mut MemEngine, workspace| e.set_cursors(Cursors { workspace, ..Cursors::default() }).unwrap();
         advance(&mut e, 1);
         e.start_job(JobRequest::Flush).unwrap();
         // An event during the flush is not in the segment it writes.
@@ -4442,34 +4419,31 @@ mod tests {
         let slice = |index: &str, key: &str| ("Todo".to_string(), index.to_string(), key.to_string());
         let groups = |names: &[&str]| names.iter().map(|g| g.to_string()).collect::<BTreeSet<_>>();
         let mut e = replica_engine();
-        let asked = groups(&["a", "b", "c"]);
-        assert!(e.confirm_groups(&asked, &groups(&[])).unwrap().1, "nothing was loaded yet");
-        // `id` names a row, not a list.
+        assert!(e.confirm_groups(&groups(&[])).unwrap().1, "nothing was loaded yet");
         let rows = vec![row("x", 1, "t1", "a"), row("y", 2, "t1", "b")];
         let mut copy = e.begin_load(MemoryWalStore::new());
-        copy.load_snapshot(rows, 5, BTreeMap::from([("p".into(), 5)]), groups(&["a", "b"])).unwrap();
-        copy.hydrate_slice(slice("teamId", "t1"), Vec::new()).unwrap();
-        copy.hydrate_slice(slice("id", &rid("w")), vec![row("w", 3, "t3", "a")]).unwrap();
+        fill(&mut copy, rows, 5, BTreeMap::from([("p".into(), 5)]), groups(&["a", "b"]));
+        copy.cover_slice(slice("teamId", "t1")).unwrap();
+        copy.hydrate_partial_rows(vec![row("w", 3, "t3", "a")]).unwrap();
         e.finish_load(copy).unwrap();
-        e.hydrate_slice(slice("teamId", "t2"), vec![row("z", 9, "t2", "a")]).unwrap();
+        e.hydrate_partial_rows(vec![row("z", 9, "t2", "a")]).unwrap();
+        e.cover_slice(slice("teamId", "t2")).unwrap();
         assert_eq!(e.head_seq(), 5, "events up to the list's newest row are still to come");
         let mut e = reopen(e);
         let held = [slice("teamId", "t1"), slice("teamId", "t2"), slice("id", &rid("w"))];
         assert_eq!(e.held_slices().unwrap(), held);
 
-        let (gone, lacks) = e.confirm_groups(&asked, &groups(&["a", "b"])).unwrap();
+        let (gone, lacks) = e.confirm_groups(&groups(&["a", "b"])).unwrap();
         assert!(gone.is_empty() && !lacks && e.manifest().partition_seqs["p"] == 5);
         // A server may send a row of a group it did not name: it goes with the next hello.
         e.hydrate_rows(&[row("v", 4, "t1", "c")], None).unwrap();
-        let (gone, lacks) = e.confirm_groups(&asked, &groups(&["a", "b"])).unwrap();
+        let (gone, lacks) = e.confirm_groups(&groups(&["a", "b"])).unwrap();
         assert!(gone.iter().map(|r| r.key.id.clone()).eq([rid("v")]) && !lacks);
-        let (gone, lacks) = e.confirm_groups(&asked, &groups(&["a"])).unwrap();
+        let (gone, lacks) = e.confirm_groups(&groups(&["a"])).unwrap();
         assert_eq!(gone.iter().map(|r| r.key.id.clone()).collect::<Vec<_>>(), [rid("y")]);
         assert!(!lacks);
         let mut e = reopen(e);
-        assert!(e.confirm_groups(&asked, &groups(&["a", "b"])).unwrap().1, "the rows of b are gone");
-        assert!(e.confirm_groups(&groups(&[]), &groups(&["a", "b"])).unwrap().1, "none asked for is all");
-        assert!(!e.confirm_groups(&groups(&[]), &groups(&["a"])).unwrap().1);
+        assert!(e.confirm_groups(&groups(&["a", "b"])).unwrap().1, "the rows of b are gone");
 
         e.trim_replica(1, 1).unwrap();
         // `t1` was loaded first, so it goes; of the rows left in no list `w` changed last.
@@ -4478,14 +4452,14 @@ mod tests {
         let mut e = reopen(e);
         assert_eq!(e.held_slices().unwrap(), held[1..]);
         e.set_schema_version(e.schema_version()).unwrap();
-        assert!(!e.confirm_groups(&asked, &groups(&["a"])).unwrap().1);
+        assert!(!e.confirm_groups(&groups(&["a"])).unwrap().1);
         e.apply_local("p1", put("t1", "of the old schema", &["a"])).unwrap();
         e.set_schema_version(e.schema_version()).unwrap();
         assert_eq!(e.pending_mutations().len(), 1);
         e.set_schema_version(7).unwrap();
         assert!(e.pending_mutations().is_empty() && e.get("Todo", &rid("t1")).unwrap().is_none());
         assert_eq!(e.take_dropped_writes()[0].write.client_event_id, "p1");
-        assert!(reopen(e).confirm_groups(&asked, &groups(&["a"])).unwrap().1, "the rows are of another schema");
+        assert!(reopen(e).confirm_groups(&groups(&["a"])).unwrap().1, "the rows are of another schema");
     }
 
     fn from_partition(pid: &str, seq: u64, ops: Vec<MutationOp>) -> ServerBatch {

@@ -2,6 +2,28 @@ import Foundation
 import XCTest
 @testable import Syncbase
 
+/// A real socket whose first answer waits for `answer`.
+private final class SlowSocket: SyncSocket, @unchecked Sendable {
+    let task: URLSessionWebSocketTask
+    let asked = XCTestExpectation(description: "the hello went out")
+    let (gate, answer) = AsyncStream<Void>.makeStream()
+
+    init(_ task: URLSessionWebSocketTask) {
+        self.task = task
+        task.resume()
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws { try await task.send(message) }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        asked.fulfill()
+        for await _ in gate {}
+        return try await task.receive()
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) { task.cancel(with: closeCode, reason: reason) }
+}
+
 /// Clients against the real servers of `scripts/native-test-server.ts`, which `scripts/test-swift.sh` starts.
 @MainActor
 final class LiveServerTests: XCTestCase {
@@ -20,9 +42,9 @@ final class LiveServerTests: XCTestCase {
         try JSONDecoder().decode(Workspace.self, from: try await Self.post("/new/standalone"))
     }
 
-    private func client(_ made: Workspace, _ user: String, storage: URL? = nil, version: UInt32 = 2) throws -> SyncbaseClient {
+    private func client(_ made: Workspace, _ user: String, groups: [String]? = ["team:a", "team:b"], storage: URL? = nil, version: UInt32 = 2) throws -> SyncbaseClient {
         let client = try SyncbaseClient(config: SyncbaseClientConfig(
-            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: ["team:a", "team:b"], storageDirectory: storage, schemaVersion: version,
+            baseURL: URL(string: made.url)!, schemaJSON: made.schemaJson, userId: user, syncGroups: groups, storageDirectory: storage, schemaVersion: version,
             commandsJSON: #"[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}}]"#
         ))
         addTeardownBlock { await client.disconnect() }
@@ -143,10 +165,12 @@ final class LiveServerTests: XCTestCase {
         try await bob.loadSlice(todo)
         bob.disconnect()
         let unsent = try bob.update("Task", id: task, fields: ["title": "unsent"])
+        try bob.createOverlay(name: "draft", fromOptimistic: true)
         let load = Task { try await bob.loadSlice(SyncbaseSlice(model: "Card", field: "list", value: "other")) }
         try await bob.clear()
         if case .success = await load.result { XCTFail("rows loaded into a cleared replica") }
         XCTAssertEqual(bob.rejections.map(\.clientEventId), [unsent])
+        XCTAssertEqual(try bob.listOverlays(), [], "the draft held the unsent edit")
         XCTAssertNil(bob.row("Task", task))
 
         // The next user of the device, on the same directory.
@@ -190,6 +214,42 @@ final class LiveServerTests: XCTestCase {
         try? await bob.connect()
         try await until("it connects again by itself") { bob.connectionState == .connected && bob.lastError == nil }
         XCTAssertNotNil(bob.row("Task", missed))
+    }
+
+    func testAListLoadedWhileTheServerAnswersTheHelloIsFollowed() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), bob = try client(made, "bob")
+        try await ann.connect()
+        try await bob.connect()
+        bob.disconnect()
+        let url = made.url.replacingOccurrences(of: "http", with: "ws") + "/sync/ws?clientId=slow&schemaVersion=2&user=bob"
+        let socket = SlowSocket(URLSession.shared.webSocketTask(with: URL(string: url)!))
+        let opening = Task { try await bob.openSocket(socket) }
+        await fulfillment(of: [socket.asked], timeout: 5)
+        let load = Task { try await bob.loadSlice(SyncbaseSlice(model: "Card", field: "list", value: "todo")) }
+        try await Task.sleep(for: .milliseconds(100))
+        socket.answer.finish()
+        try await opening.value
+        try await load.value
+        let card = id()
+        try ann.create("Card", id: card, fields: ["title": "later", "list": "todo"], syncGroups: ["team:a"])
+        try await until("the later row") { bob.row("Card", card) != nil }
+    }
+
+    func testAClientThatNamesNoGroupsSyncsAllTheUserHas() async throws {
+        let made = try await workspace()
+        let ann = try client(made, "ann"), every = try client(made, "bob", groups: nil), open = try client(made, "carl", groups: [])
+        let shown = id(), later = id()
+        try ann.create("Task", id: shown, fields: ["title": "for everyone"], syncGroups: [])
+        try ann.create("Task", id: id(), fields: ["title": "a"], syncGroups: ["team:a"])
+        try await ann.connect()
+        try await until("confirmed") { ann.pendingCount == 0 }
+        try await every.connect()
+        try await open.connect()
+        try ann.create("Task", id: later, fields: ["title": "b"], syncGroups: ["team:b"])
+        try await until("the later row") { every.row("Task", later) != nil }
+        XCTAssertEqual(try every.rows(SyncbaseQuery("Task")).count, 3)
+        XCTAssertEqual(try open.rows(SyncbaseQuery("Task")).map(\.id), [shown])
     }
 
     func testLoadingAListTwiceWaitsForItsRowsBothTimes() async throws {

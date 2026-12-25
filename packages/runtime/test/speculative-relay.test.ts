@@ -196,12 +196,12 @@ function makeClient(server: { current: Owner; r2: R2BucketLike }, userId: string
     updateSubscriptions: async () => {},
     fetchBootstrap: async (groups) => {
       const seq = server.current.sequencer;
-      const hot = await seq.withDurableSnapshot(() => seq.readHotRows(groups));
-      const boot = await new EdgeSegmentReader(server.r2, codec).readBootstrap(WS, groups, hot);
+      const hot = await seq.withDurableSnapshot(() => seq.readHotRows(groups as string[]));
+      const boot = await new EdgeSegmentReader(server.r2, codec).readBootstrap(WS, groups as string[], hot);
       return { rows: boot.rows, headSeq: boot.headSeq };
     },
     fetchPartial: async () => ({ rows: [], firstSeq: 0 }),
-    fetchDelta: (lastSeq, groups, opts) => server.current.sequencer.readDelta(lastSeq, groups, opts),
+    fetchDelta: (lastSeq, groups, opts) => server.current.sequencer.readDelta(lastSeq, groups as string[], opts),
     sendAwareness: () => {},
     onServerBatch: (l) => {
       batchListeners.add(l);

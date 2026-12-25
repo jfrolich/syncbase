@@ -193,7 +193,7 @@ export function SyncbaseDevTools({ defaultOpen = false }: SyncbaseDevToolsProps)
         <Row label="Head Seq" value={`#${diag.headSeq} (schema v${diag.schemaVersion})`} />
         <Row label="Pending" value={String(diag.pendingCount)} />
         <Row label="Subs" value={String(diag.activeSubscriptions)} />
-        <Row label="Groups" value={diag.syncGroups.join(", ") || "—"} />
+        <Row label="Groups" value={(diag.syncGroups === "all" ? "all" : diag.syncGroups.join(", ")) || "—"} />
 
         <div style={{ borderTop: "1px solid rgba(148,163,184,0.18)", paddingTop: 6 }}>
           <div style={{ color: "#94a3b8", marginBottom: 4 }}>Hydrated Models</div>

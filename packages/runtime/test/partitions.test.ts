@@ -65,15 +65,15 @@ async function workspace(resolver: PartitionResolver) {
   const { transport, emit } = emittingTransport();
   let online = true;
   transport.connect = async params => {
-    await params.repair!(params.syncGroups, await server.getHeadSeq(groups));
+    await params.repair!(params.syncGroups as string[], await server.getHeadSeq(groups));
     await params.drained!();
   };
   transport.fetchBootstrap = async allowed => {
-    const boot = await reader.readBootstrap("ws", groups, allowed, await server.readHotRows(allowed));
+    const boot = await reader.readBootstrap("ws", groups, allowed as string[], await server.readHotRows(allowed as string[]));
     return { ...boot, rows: boot.rows.filter(r => r.key.model === "Task") };
   };
-  transport.fetchPartial = req => reader.readPartial({ ...req, workspaceId: "ws", partitionIds: groups, schema, tail: (m, pids) => server.readTail(m, pids) });
-  transport.fetchDelta = (after, allowed, opts) => server.readDelta(after, allowed, opts);
+  transport.fetchPartial = req => reader.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", partitionIds: groups, schema, tail: (m, pids) => server.readTail(m, pids) });
+  transport.fetchDelta = (after, allowed, opts) => server.readDelta(after, allowed as string[], opts);
   transport.sendMutations = async mutations => {
     if (!online) return false;
     received.push(...mutations);

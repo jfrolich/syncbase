@@ -10,12 +10,14 @@
  */
 
 import type { AwarenessFrame, CrdtRelayFrame, MutationOp, PendingMutation, RowKey, RowState, SchemaDescriptor, ServerBatch } from "./types.ts";
-import type { StreamRelayFrame } from "./types.ts";
+import type { StreamRelayFrame, SyncHead } from "./types.ts";
 import type { WebSocketSyncTransportOptions } from "./transport.ts";
 import {
   type ConnectionState,
   type SyncTransport,
+  type AnswerHead,
   RemoteQueryError,
+  type SyncGroups,
   UpgradeRequiredError,
   type UpgradeRequiredInfo,
   WebSocketSyncTransport,
@@ -36,7 +38,7 @@ import { HostSync, type HostSyncStatus, type HostSyncTabParams, type SliceKey, t
 export type HostSyncRequest =
   | { kind: "attachScope" | "detachScope"; scopeKey: string }
   | { kind: "connect"; params: HostSyncTabParams }
-  | { kind: "setSyncGroups"; syncGroups: string[] }
+  | { kind: "setSyncGroups"; syncGroups: SyncGroups }
   | { kind: "loadPartial"; slices: SliceKey[] }
   | { kind: "rebootstrap" }
   | { kind: "status" };
@@ -54,8 +56,8 @@ export type HostEngineRequest =
   /** Evict rows (a stepped job); with `atSeq`, rows whose confirmed state is newer stay. Answers with how many changed. */
   | { type: "evictRows"; keys: RowKey[]; atSeq?: number }
   | { type: "flushL0" }
-  /** Clear the replica and the pending writes. */
-  | { type: "clearOpfs" }
+  /** Clear the replica, the drafts and the pending writes; `clearId` names this clear from then on. */
+  | { type: "clearOpfs"; clearId: string }
   /** Planner report (`ExplainReport` in wire form) for a wire `QuerySpec` (`toWireQuerySpec`). */
   | { type: "explain"; specJson: string; overlay?: string; analyze: boolean };
 
@@ -70,7 +72,7 @@ export type RemoteMethod = "remoteQuery" | "remoteAggregate" | "remoteExplain";
  * of the build before could not take: a message removed or renamed, a field whose meaning
  * changed, a new message the other side must answer.
  */
-export const HOST_PROTOCOL = 3;
+export const HOST_PROTOCOL = 4;
 
 const CLEARED = "the app cleared its saved data: connect this tab again before it writes";
 
@@ -672,7 +674,6 @@ export class SharedSyncbaseHost {
       // Releases wait behind queries and writes, as they always did (priority 1).
       const urgent = msg.msgs.filter((m) => m.kind !== "release");
       if (urgent.length > 0) tab.liveAsked = true;
-      const clears = this._sync.clearsSeen(tabId);
       const releases = msg.msgs.filter((m) => m.kind === "release");
       const run = (priority: 0 | 1, msgs: LiveTabMessage[]) =>
         msgs.length === 0
@@ -681,7 +682,7 @@ export class SharedSyncbaseHost {
               for (const m of msgs) {
                 const arrived = this.trace.now();
                 try {
-                  await this.handleLive(tab, m, clears);
+                  await this.handleLive(tab, m);
                 } catch (err) {
                   const subId = m.kind === "subscribe" ? m.req.subId : undefined;
                   tab.port.postMessage({ type: "liveError", ...(subId !== undefined ? { subId } : {}), error: err instanceof Error ? err.message : String(err) });
@@ -696,7 +697,8 @@ export class SharedSyncbaseHost {
 
     if (msg.type === "engine") {
       try {
-        const host = await this.ensureOpfsHost();
+        // A clear takes effect before the next message of its tab.
+        const host = this._opfsHost ?? await this.ensureOpfsHost();
         // Jobs (flushes, evictions) queue their steps themselves: one awaited inside a queued
         // task would hold the queue. Without live tabs other requests run unqueued.
         const background = msg.req.type !== "init" && msg.req.type !== "syncState" && msg.req.type !== "explain";
@@ -791,7 +793,7 @@ export class SharedSyncbaseHost {
         return flushed;
       }
       case "clearOpfs":
-        return this._sync.clear(tab.id);
+        return this._sync.clear(req.clearId);
       case "explain":
         return host.explain(req.specJson, req.analyze, req.overlay);
     }
@@ -821,7 +823,7 @@ export class SharedSyncbaseHost {
     return engine;
   }
 
-  private async handleLive(tab: TabSession, msg: LiveTabMessage, clears: number): Promise<void> {
+  private async handleLive(tab: TabSession, msg: LiveTabMessage): Promise<void> {
     const engine = await this.liveEngine();
     // A connect that arrived while the engine opened decides now whether a bootstrap holds queries.
     this._sync.preparePending(this._opfsHost);
@@ -830,9 +832,11 @@ export class SharedSyncbaseHost {
       this._liveTabs++;
       engine.liveConnect!(tab.liveTab);
       // Before any update: whether acknowledged writes survive this host (RFC 0004 section 6.7).
-      tab.port.postMessage({ type: "liveHost", durable: this._opfsHost?.durable ?? false });
+      tab.port.postMessage({ type: "liveHost", durable: this._opfsHost!.durable, clearId: this._opfsHost!.clearId });
     }
     const t = tab.liveTab;
+    // The tab may still show what the last clear forgot: another user's rows.
+    const stale = "clearId" in msg && msg.clearId !== undefined && (msg.clearId === null || (this._opfsHost!.clearId !== "" && msg.clearId !== this._opfsHost!.clearId));
     switch (msg.kind) {
       case "subscribe":
         if (this._loadingModels.has(msg.req.spec.model)) {
@@ -862,7 +866,7 @@ export class SharedSyncbaseHost {
         return;
       case "mutate": {
         tab.lastMutateSeq = Math.max(tab.lastMutateSeq ?? 0, msg.localSeq);
-        if (msg.overlay === undefined && clears !== this._sync.clears) {
+        if (stale) {
           engine.liveReject!(t, BigInt(msg.localSeq), msg.clientEventId, CLEARED);
           return;
         }
@@ -870,7 +874,7 @@ export class SharedSyncbaseHost {
           t,
           BigInt(msg.localSeq),
           msg.clientEventId,
-          this._opfsHost!.engineOp(engine, msg.op, this._opfsHost!.syncGroups ?? this._sync.sliceGroups(), msg),
+          this._opfsHost!.engineOp(engine, msg.op, this._opfsHost!.syncGroups ?? [], msg),
           msg.overlay ?? null,
         );
         // A write of the default view is the host's until the server settles it: saved in
@@ -886,9 +890,9 @@ export class SharedSyncbaseHost {
         return;
       }
       case "overlay":
+        if (stale && msg.action !== "discard") throw new Error(CLEARED);
         if (msg.action === "create") engine.createOverlay!(msg.name, msg.fromOptimistic ?? false);
         else if (msg.action === "discard") engine.discardOverlay!(msg.name);
-        else if (clears !== this._sync.clears) throw new Error(CLEARED);
         else {
           const promoted = JSON.parse(engine.promoteOverlay!(msg.name)) as { pending: Array<{ clientEventId: string; op: Record<string, any>; rows?: RowKey[] }> };
           // The draft's writes joined the default view's queue: the host's to save and send.
@@ -1051,7 +1055,7 @@ export class SharedSyncbaseHost {
       this.trace.add("remote.answer", t0, { n: answer.rows.length });
       if (!current()) return;
       const counts = req.mode === "count" || answer.facts.total !== undefined;
-      await this._sync.hydrateAnswer(token, answer.rows, answer.headSeq, counts ? req.spec.model : undefined);
+      await this._sync.hydrateAnswer(token, answer, counts ? req.spec.model : undefined);
       await this._queue.run(0, async () => {
         const engine = host.engine;
         if (!current() || token !== this._sync.readToken || !engine || this._sync.sliceLoaded(host, w.slice)) return;
@@ -1686,22 +1690,23 @@ async function remoteAnswer(
   covering: <T extends { syncGroups?: string[] }>(answer: T) => T,
   req: LiveSubscribeRequest,
   schemaVersion: number | undefined,
-  syncGroups: string[],
+  syncGroups: SyncGroups,
   signal: AbortSignal,
   pending = 0,
   base?: PageEnd,
-): Promise<{ facts: WindowFacts; page?: PageEnd; resultJson?: string; rows: Array<{ key: RowKey; row: RowState }>; headSeq: number; whole?: boolean }> {
+): Promise<{ facts: WindowFacts; page?: PageEnd; resultJson?: string; rows: Array<{ key: RowKey; row: RowState }>; whole?: boolean } & SyncHead> {
   const { select: _select, ...spec } = req.spec;
   const checked = <T extends { syncGroups?: string[] }>(answer: T): T => {
     signal.throwIfAborted();
     return covering(answer);
   };
+  const head = ({ headSeq, partitionSeqs }: AnswerHead): SyncHead => ({ headSeq, partitionSeqs });
   // The rows of the replica's groups: the answer the replica would give if it held them all.
   const opts = { syncGroups, signal };
   if (req.mode === "count") {
     // The server refuses `limit: 0`: one row, and its total.
     const r = checked(await transport.remoteQuery!({ ...spec, limit: 1, includeTotal: true }, schemaVersion, opts));
-    return { facts: { count: r.total ?? 0 }, rows: [], headSeq: r.headSeq };
+    return { facts: { count: r.total ?? 0 }, rows: [], ...head(r) };
   }
   if (req.mode === "aggregate") {
     const r = checked(await transport.remoteAggregate!(spec, schemaVersion, opts));
@@ -1710,7 +1715,7 @@ async function remoteAnswer(
       totalGroups: r.totalGroups,
       hasNext: r.hasNext,
     };
-    return { facts: { aggregate }, rows: [], headSeq: r.headSeq };
+    return { facts: { aggregate }, rows: [], ...head(r) };
   }
   // Spare rows move up when rows leave the page, before the server was asked for the next ones.
   const wanted = spec.limit == null || byScore(req) ? spec.limit
@@ -1728,10 +1733,10 @@ async function remoteAnswer(
   const whole =
     !spec.distinctBy && !r.hasNext && !asked.after && !spec.offset && req.slice !== undefined && f?.type === "eq" && f.field === req.slice.indexName && String(f.value) === req.slice.keyValue;
   const page = r.hasNext && r.nextCursor ? { next: r.nextCursor, rows: (base?.rows ?? 0) + r.hits.length } : undefined;
-  if (!byScore(req)) return { facts, ...(page ? { page } : {}), rows, headSeq: r.headSeq, whole };
+  if (!byScore(req)) return { facts, ...(page ? { page } : {}), rows, ...head(r), whole };
   const scores = r.hits.map((h) => h.score ?? null);
   const result = { ...facts, subId: req.subId, ids: r.hits.map((h) => h.id), ...(scores.some((x) => x !== null) ? { scores } : {}) };
-  return { facts, resultJson: JSON.stringify(result), rows, headSeq: r.headSeq };
+  return { facts, resultJson: JSON.stringify(result), rows, ...head(r) };
 }
 
 function decodeTabMsg(data: unknown): SharedTabMessage | null {

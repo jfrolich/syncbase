@@ -119,15 +119,15 @@ export interface RustWasmEngineInstance {
   beginLoad(): RustWasmEngineInstance;
   finishLoad(copy: RustWasmEngineInstance): void;
   discardLoad(): void;
-  /** Forget the rows, what they cover and the pending writes (`takeDroppedWrites`). */
+  /** Forget the rows, what they cover, the drafts and the pending writes (`takeDroppedWrites`). */
   clear(): void;
   /**
    * Taken before rows are fetched. `checkRead`: they may go in (without the ones the server took
-   * away meanwhile, which the engine leaves out). `checkLoad`: no clear, lost group or load since.
+   * away meanwhile, which the engine leaves out), as no clear, lost group, eviction by the app or
+   * load came since.
    */
   readToken(): bigint;
   checkRead(token: bigint): boolean;
-  checkLoad(token: bigint): boolean;
   /** What the rows cover, saved with them (JSON `Coverage` of the engine): all of it, or a part. */
   coverage(): string;
   restoreCoverage(coverageJson: string): void;
@@ -139,10 +139,10 @@ export interface RustWasmEngineInstance {
   /** The instant models of the schema, and those of them not held whole. */
   instantModels(): string;
   missingModels(): string;
-  /** The hello named the groups `given` of those `asked` for: the rows of others go. Whether the host must bootstrap. */
-  confirmGroups(askedJson: string, givenJson: string): boolean;
-  /** Whether the host must bootstrap to hold the groups `asked` of those it is `given`. */
-  lacksGroups(askedJson: string, givenJson: string): boolean;
+  /** The hello named the groups `given` of those asked for: the rows of others go. Whether the host must bootstrap. */
+  confirmGroups(givenJson: string): boolean;
+  /** Whether the host must bootstrap to hold these groups. */
+  lacksGroups(groupsJson: string): boolean;
   /** Whether an answer for the groups `given` covers all that the replica holds. */
   coversGroups(givenJson: string): boolean;
   cursors(): string;

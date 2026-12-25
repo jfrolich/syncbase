@@ -1043,10 +1043,10 @@ fn a_waiting_write_into_a_group_the_user_lacks_does_not_make_a_connect_run_the_v
         *sync_groups = vec!["g:2".into()];
     }
     w.live.apply_local(&mut w.host, "mine", op).unwrap();
-    w.live.apply_unpredicted(&mut w.host, |e| e.complete(["g:1".to_string()].into())).unwrap();
+    w.live.apply_unpredicted(&mut w.host, |e| e.complete(["g:1".to_string()].into(), 0, Default::default())).unwrap();
     w.take();
     assert!(w.live.hold_remote(0, 1));
-    w.live.confirm_groups(&mut w.host, &["g:1".to_string()].into(), &["g:1".to_string()].into()).unwrap();
+    w.live.confirm_groups(&mut w.host, &["g:1".to_string()].into()).unwrap();
     assert!(w.live.is_waiting(0, 1));
     assert_eq!(w.host.pending_mutations().len(), 1);
 }

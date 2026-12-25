@@ -487,7 +487,7 @@ describe("SyncedStore sync lifecycle", () => {
     let bootstraps = 0;
     const sent: number[] = [];
     const transport: SyncTransport = {
-      connect: async ({ repair, syncGroups }) => repair?.(syncGroups),
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[]),
       disconnect() {},
       async sendMutations(m) {
         sent.push(m.length);

@@ -31,9 +31,9 @@ An app update that adds an instant model leaves that model out of `instant`. The
 
 ```rust
 let mut copy = engine.begin_load(wal);
-copy.hydrate_rows(&rows, None)?; // many small steps, with the calls of any engine
-copy.complete(groups)?;          // the only call that marks a copy complete
-engine.finish_load(copy)?;       // one step, one manifest
+copy.hydrate_rows(&rows, None)?;             // many small steps, with the calls of any engine
+copy.complete(groups, head, partitions)?;    // the only call that marks a copy complete
+engine.finish_load(copy)?;                   // one step, one manifest
 ```
 
 The copy is an engine of its own, so loading needs no second set of calls. When a clear, a lost group or another load came in between, `finish_load` returns `Stale`, and the client starts over. A clear also takes the client offline, in the browser every tab. Nothing loads until the app connects, so rows of the old session cannot come back.
@@ -48,9 +48,11 @@ A reload holds both copies until the swap. It did not cost more memory in the me
 
 ## A late answer cannot bring rows back
 
-A client takes a token before it fetches a list and passes it back with the rows. The engine refuses the rows as `Stale` when a purge, a reload or a clear happened in between, and the client fetches again. This replaces the epoch checks in `host-sync.ts` and gives Swift the check it lacks.
+A client takes a token before it fetches a list and passes it back with the rows. The engine refuses the rows as `Stale` when a purge, a reload, a clear or an eviction by the app (`evictRows`) happened in between, and the client fetches again. The same rule decides whether a load may finish. This replaces the epoch checks in `host-sync.ts` and gives Swift the check it lacks.
 
-One row that leaves is not a reason to fetch again, because on a busy server the list would then never load. The server says for each row at which event it left (`seq` in `evictedKeys`). The engine remembers that, and leaves an older version of the row out of any answer that arrives later. It remembers 10,000 rows. When more leave, it forgets them all and the running fetches start over.
+One row that leaves is not a reason to fetch again, because on a busy server the list would then never load. The server says for each row at which event it left (`seq` in `evictedKeys`). The engine remembers that per partition, because two partitions may use one ID, and leaves an older version of the row out of any answer that arrives later. It remembers 10,000 of them. When more leave, it forgets them all and the running fetches start over.
+
+A catch-up can miss the changes of a list too. The server leaves out events of lists the client had not subscribed to when it asked, and the page still moves the cursor past them. A list that loads meanwhile would then lack a change made after its rows were read. So the client never catches up further than it must. For a query it stops at the position of the query's answer, and after a hello at the position the hello names. When the server names no position, the client asks again for a page whose subscriptions changed on the way.
 
 Rooms have their own cursors. A purge can take rows of a room whose events are long past, so it sets the cursor of every room to 0, and each open room loads a new snapshot.
 
@@ -58,9 +60,9 @@ Rooms have their own cursors. A purge can take rows of a room whose events are l
 
 The engine writes its pending edits through its storage, on every platform. The browser's `livePending` map goes, and `pending.sbw1` becomes a copy of the engine's list. The file is still saved before the manifest, so a restart does not send an edit again that the saved rows already contain. The file stays because the browser's storage is asynchronous and the engine's calls are not.
 
-`clear` drops the edits in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too: an app calls it when the user signs out, or the next user of the same folder would send the edits.
+`clear` drops the edits and the drafts in the engine and removes the file in the same save queue, so a save that is already running cannot bring the file back. Swift and Kotlin edits survive a killed app, so both clients have `clear()` too: an app calls it when the user signs out, or the next user of the same folder would send the edits.
 
-In the browser another tab may still show the user who signed out. The host refuses its writes, and reports each as rejected, until that tab connects again.
+In the browser another tab may still show the user who signed out. Every clear has an ID. It is saved beside the replica, so a new host knows it too, and each tab sends the one its screen is as of with every write. The host refuses a write with another ID, and reports it as rejected, until that tab connects again. The tab that cleared may write at once, because the app decided whose tab it is. A host that found nothing on disk has no ID and refuses nothing, so a new host without a clear still gets the writes a tab made before it.
 
 An edit belongs to the schema version it was made under. The browser migrates saved edits, or drops them when it cannot. The native clients have no migrations, so the engine drops them when the version changes. It gives a reason with every edit it drops, which all clients report.
 
@@ -75,9 +77,13 @@ Every other answer is only compared with that hello:
 | all groups of the hello, or more | uses the rows |
 | fewer groups | throws the answer away and reconnects, with the usual backoff |
 
-So one wrong answer costs a reconnect and removes nothing, and access that really ended is handled by the next hello. The app does not see it: a load that got such an answer waits for the new connection and asks again. The reconnect also stops the open socket from sending rows of a lost group. `setSyncGroups` reconnects when the copy lacks a requested group, so a group granted later loads at once. A tab that connects does not: one that asks for a group the user lacks would drop the connection of every tab.
+So one wrong answer costs a reconnect and removes nothing, and access that really ended is handled by the next hello. The app does not see it: a load that got such an answer waits for the connection being made and asks again. Only after the app disconnected does the load fail, with an error that says to connect. The reconnect also stops the open socket from sending rows of a lost group. `setSyncGroups` reconnects when the copy lacks a requested group, so a group granted later loads at once. A tab that connects does not: one that asks for a group the user lacks would drop the connection of every tab.
 
-A client that names no group asks for all the user may read. It keeps asking that way, and does not fill in the groups it holds, so it also gets the first row of a new group. It loads again when the hello names a group its copy lacks.
+A client asks for groups by name, or for `"all"` the user may read, which leaves the field out of the request. An empty list means public rows only, for every caller. A client of `"all"` keeps asking that way, and does not fill in the groups it holds, so an admin also gets the first row of a new group. It loads again when the hello names a group its copy lacks.
+
+A user of `"all"` who gets a group while connected gets its rows with the next hello. Until then an answer may already bring some of them, and these do not follow changes. `setSyncGroups("all")` connects again at once.
+
+An answer must name the same groups whatever it reads. Syncbase Cloud asked only the partition of a query for its groups, so an admin's client took that shorter list for a loss of access. It now asks every partition, except when the request names groups.
 
 The engine decides whether an answer covers enough, whether the copy lacks a group, and which models a bootstrap holds whole. The clients ask it. The browser keeps one list of groups itself: the ones its tabs asked for.
 
@@ -98,5 +104,7 @@ The simulations before this missed these bugs because they never made the combin
 3. Change access between any two answers, including for a single answer.
 4. Give the user a group later that the app asked for before.
 5. Commit an instant row and a partial row together, and check that no view shows only one.
+
+A later review found that the test server ignored subscriptions, which hid the missed changes of a list. It now sends only what a client subscribed to, through the filter of the real server. A sixth action hands the device to its next user: a clear with drafts and unsent writes around it, a tab that never connected, and a new host.
 
 The kill test (`opfs-kill.fuzz.ts`) also stops the client at every storage write during a clear and an app update.

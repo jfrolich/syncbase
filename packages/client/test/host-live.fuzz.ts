@@ -54,6 +54,7 @@ import {
   type QuerySpec,
   type RowState,
   type RustWasmModule,
+  type SyncGroups,
   type SharedPortLike,
   Model,
   buildSchemaDescriptor,
@@ -596,8 +597,8 @@ class World {
     expect(new Set(pend).size, `${ctx} a pending write twice`).toBe(pend.length);
     for (const cid of pend) expect(this.sentBy.has(cid), `${ctx} pending ${cid} no tab sent`).toBe(true);
     for (const [ti, t] of this.tabs.entries()) {
-      // Overlay actions on a missing (or existing) overlay fail; nothing else may.
-      expect(t.errors.filter((m) => !/overlay/i.test(m)), `${ctx} tab ${ti} errors`).toEqual([]);
+      // Overlay actions on a missing (or existing) overlay fail, and all of a tab that did not connect since a clear; nothing else may.
+      expect(t.errors.filter((m) => !/overlay|cleared its saved data/i.test(m)), `${ctx} tab ${ti} errors`).toEqual([]);
       for (const subId of t.subscriptions()) {
         const req = t.request(subId)!;
         const { slice: _slice, ...asked } = req;
@@ -831,7 +832,7 @@ class CacheWorld extends World {
   }
 
   /** The groups a tab opens with. */
-  firstGroups: string[] = [];
+  firstGroups: SyncGroups = [];
 
   /** Schema version of the host and its stores (`reopen` moves it on). */
   schemaVersion = 1;
@@ -1354,10 +1355,12 @@ const accessCovered = new Map<AccessAction, number>();
  * What a seed about `saved` data adds to one with access, from another stream: what the client saves
  * and what it says that covers, against everything that may come in between. The app clears it at
  * any point of a load, a reload, a save or an edit; an update brings a new instant model or makes
- * a partial one instant; access changes between any two answers, also for one answer; and access
- * comes back without a reconnect. Its pairs are also read by one view.
+ * a partial one instant; access changes between any two answers, also for one answer; access
+ * comes back without a reconnect; and the device goes to its next user, with drafts, unsent writes, a
+ * tab that never connected and a new host around it. Its pairs are also read by one view. In every
+ * second seed the tabs ask for all groups instead of naming them.
  */
-const SAVED_ACTIONS = ["clear", "update", "accessBetween", "lapse", "granted"] as const;
+const SAVED_ACTIONS = ["clear", "update", "accessBetween", "lapse", "granted", "nextUser"] as const;
 type SavedAction = (typeof SAVED_ACTIONS)[number];
 const savedCovered = new Map<SavedAction, number>();
 const PAIR = ["pair-a", "pair-b"].map(rid);
@@ -1407,8 +1410,8 @@ interface CommentRow {
   issueId?: string;
   groups: readonly string[];
 }
-const commentRow = (put: MutationOp | null): CommentRow | null =>
-  put?.op === "put" ? { issueId: put.fields.issueId as string | undefined, groups: put.syncGroups ?? [] } : null;
+const commentRow = (row: RowState | null): CommentRow | null =>
+  row && { issueId: row.fields.issueId?.value as string | undefined, groups: row.syncGroups };
 const isPending = (json: string) => json === '"error: [object Promise]"';
 
 class SyncWorld extends CacheWorld {
@@ -1451,7 +1454,7 @@ class SyncWorld extends CacheWorld {
     this.r7 = rng(seed ^ 0x3c6ef372);
     if (aboutSaved) {
       this.models = [Issue, Comment, PartialTag];
-      this.firstGroups = ["g:1", "g:2"];
+      this.firstGroups = seed % 2 === 0 ? "all" : ["g:1", "g:2"];
     }
     this.r6 = rng(seed ^ 0x6c62272e);
     this.r3 = rng(seed ^ 0x2545f491);
@@ -1680,12 +1683,7 @@ class SyncWorld extends CacheWorld {
       case "clear": {
         await this.settleAll();
         const clear = async () => {
-          // Its waiting writes go with it, sent or not.
-          for (const cid of defaultPending(this.wasmEngine)) this.dropped.add(cid);
-          await store.clearPersistence();
-          for (const cid of this.lastPending.keys()) this.dropped.add(cid);
-          this.lastPending.clear();
-          this.locallyEvicted.clear();
+          await this.clearSaved(store);
           for (const st of this.stores) if ((st as unknown as { _hostOnline: boolean })._hostOnline) this.inFlight.push(st.connect().catch(() => {}));
         };
         const during = r.pick(["load", "reload", "save", "edit", "list", "nothing"]);
@@ -1702,6 +1700,9 @@ class SyncWorld extends CacheWorld {
         if (r.chance(0.3)) await this.reopen(false);
         break;
       }
+      case "nextUser":
+        await this.nextUser();
+        break;
       case "update":
         await this.reopen(true, () => {
           this.commitTags();
@@ -1739,6 +1740,65 @@ class SyncWorld extends CacheWorld {
       }
     }
     return action;
+  }
+
+  private async clearSaved(store: SyncedStore): Promise<void> {
+    // Its waiting writes go with it, sent or not.
+    for (const cid of defaultPending(this.wasmEngine)) this.dropped.add(cid);
+    await store.clearPersistence();
+    for (const cid of this.lastPending.keys()) this.dropped.add(cid);
+    this.lastPending.clear();
+    this.locallyEvicted.clear();
+  }
+
+  /**
+   * Offline, tabs write and draft, one of them new and never connected. The app clears its data (or
+   * not), the host may change, and all of them go on. Once they connect, the server has no write
+   * from before the clear, nor one a tab other than the one that cleared made before it connected;
+   * without a clear it gets them all.
+   */
+  private async nextUser(): Promise<void> {
+    const r = this.r7;
+    await this.settleAll();
+    this.srv.down = true;
+    this.transport!.drop();
+    const title = `last user ${this.log.length}`;
+    const write = (si: number, as = title, id = r.pick(IDS)) => void this.apiWrite(si, { op: "put", model: "Issue", id, fields: { ...fieldsOf(r), title: as }, syncGroups: [] } as MutationOp).catch(() => {});
+    const fresh = r.int(this.stores.length);
+    for (const m of this.mounts) if (m.store === fresh) m.stop?.();
+    this.mounts = this.mounts.filter((m) => m.store !== fresh);
+    this.stores[fresh]!.dispose();
+    this.makeStore(fresh);
+    await this.stores[fresh]!.restoreLocal();
+    // A new row: of another, access may have ended, and a write to it is dropped.
+    write(r.int(this.stores.length), title, rid(`user ${this.log.length}`));
+    const drafting = r.pick(this.stores);
+    if (!drafting.listOverlays().includes(OVERLAY)) drafting.createOverlay(OVERLAY, { fromOptimistic: r.chance(0.5) });
+    void drafting.applyLocalToOverlay(OVERLAY, { op: "put", model: "Issue", id: r.pick(IDS), fields: { ...fieldsOf(r), title }, syncGroups: [] } as MutationOp).catch(() => {});
+    write(fresh);
+    if (r.chance(0.5)) await this.settleAll();
+    const clears = r.chance(0.8), clearing = r.int(this.stores.length);
+    if (clears) await this.clearSaved(this.stores[clearing]!);
+    if (r.chance(0.5)) await this.settleAll();
+    if (r.chance(0.5)) {
+      this.noteRebind(this.stores.map((_, i) => i));
+      await this.hostOp(r.pick(["hostKill", "leaderChange"]));
+      for (let i = 0; i < this.stores.length; i++) this.stores[i]!._rebindHost(this.connectStore(i));
+      if (r.chance(0.5)) await this.settleAll();
+    }
+    for (let i = 0; i < this.stores.length; i++) write(i, i === clearing ? `${title}, next` : title);
+    void drafting.promoteOverlay(OVERLAY).catch(() => {});
+    await this.settleAll();
+    await this.online();
+    for (let i = 0; i < 3; i++) {
+      this.srv.process(() => "commit");
+      await this.settleAll();
+    }
+    const got = this.srv.log.filter((e) => (e.op as { fields?: { title?: unknown } }).fields?.title === title).length;
+    if (clears) expect(got, "writes of the last user the server got").toBe(0);
+    else expect(got, "writes the server got").toBeGreaterThan(0);
+    for (const m of this.mounts) m.checked = m.values.length - 1;
+    this.mountPairs(r.int(this.stores.length));
   }
 
   /** The user's groups change on the server. */
@@ -1882,7 +1942,7 @@ class SyncWorld extends CacheWorld {
     expect(defaultPending(this.wasmEngine), "reopen: pending writes survive the migration").toEqual(pendingBefore);
     syncStats.reopens++;
     for (let i = 0; i < this.tabCount; i++) this.makeStore(i);
-    if (groups) for (const st of this.stores) void st.setSyncGroups(groups.filter((g) => st.syncGroups.includes(g))).catch(() => {});
+    if (groups) for (const st of this.stores) void st.setSyncGroups(st.syncGroups === "all" ? "all" : groups.filter((g) => st.syncGroups.includes(g))).catch(() => {});
     await Promise.all(this.stores.map((st) => st.connect().catch(() => {})));
     if (this.withAccess) this.mountPairs(this.r6.int(this.stores.length));
     for (let i = 0; i < 2; i++) this.mount(this.r2.int(this.stores.length));
@@ -2138,8 +2198,8 @@ class SyncWorld extends CacheWorld {
     const setSyncGroups = store.setSyncGroups.bind(store);
     store.setSyncGroups = (groups) => {
       const done = setSyncGroups(groups);
-      const asked = new Set(this.stores.flatMap((st) => st.syncGroups));
-      this.since.groups.push((this.srv.givenGroups.at(-1) ?? []).filter((g) => asked.has(g)));
+      const asked = new Set<string>(this.stores.flatMap((st) => st.syncGroups));
+      this.since.groups.push((this.srv.givenGroups.at(-1) ?? []).filter((g) => asked.has("all") || asked.has(g)));
       return done;
     };
     const client = store.cache!.client;
@@ -2201,6 +2261,8 @@ class SyncWorld extends CacheWorld {
     const online = this.stores.some((st) => (st as unknown as { _hostOnline: boolean })._hostOnline);
     const pending = (JSON.parse(this.wasmEngine.pendingMutations!()) as unknown[]).length;
     if (!online || !this.host.host.caughtUp || !this.isQuiet(pending)) return shown;
+    // An answer for all groups has the rows of one the user got since the hello, and the connection does not follow them.
+    if (this.firstGroups === "all" && [...this.srv.access ?? []].some((g) => !this.transport!.groups.includes(g))) return shown;
     syncStats.windowChecks++;
     const want = this.serverAnswer(req);
     const pick = (r: LiveResult | undefined) => JSON.stringify(req.mode === "count" ? r?.count ?? null : [r?.ids ?? [], r?.total, r?.hasNext ?? false]);
@@ -2470,11 +2532,11 @@ class SyncWorld extends CacheWorld {
     const shown = (id: string, c: CommentRow) => inList(c) && (c.groups.length === 0 || c.groups.some((g) => kept.includes(g))) && !takenOut(id);
     return (this.srv.partitions ?? [undefined]).every((partition) => {
       const rows = new Set([...comments].filter(([id, c]) => this.srv.partitionOf({ model: "Comment", id }) === partition && shown(id, c)).map(([id]) => id));
-      return rows.size === 0 || this.srv.log.slice(log).some((ev) => {
-        if (ev.key.model !== "Comment" || ev.partitionId !== partition) return false;
-        const c = commentRow(ev.whole);
-        if (c && shown(ev.key.id, c)) rows.add(ev.key.id);
-        else rows.delete(ev.key.id);
+      return rows.size === 0 || this.srv.log.slice(log).some(({ op, partitionId }, i) => {
+        if (op.model !== "Comment" || partitionId !== partition) return false;
+        const c = commentRow(this.srv.rowAfter[log + i]!);
+        if (c && shown(op.id, c)) rows.add(op.id);
+        else rows.delete(op.id);
         return rows.size === 0;
       });
     });
@@ -2511,7 +2573,7 @@ class SyncWorld extends CacheWorld {
     this.since = {
       ...this.since,
       log: this.srv.log.length,
-      comments: new Map(this.srv.rowIds("Comment").map((id) => [id, commentRow(this.srv.wholeRow({ model: "Comment", id }))!])),
+      comments: new Map(this.srv.rowIds("Comment").map((id) => [id, commentRow(this.srv.row({ model: "Comment", id }))!])),
       writes: this.since.writes.filter((w) => waiting.has(w.id)),
     };
   }
@@ -2580,7 +2642,7 @@ class SyncWorld extends CacheWorld {
     const groups = sync.status(this.host.host.opfsHost).syncGroups;
     if (this.withAccess) expect([...groups].sort(), `${ctx}: groups the replica holds, and those the server gave this connection`).toEqual([...this.transport!.groups].sort());
     const slices = new Set(sync.slices().filter((sl) => sl.model === "Comment" && sl.indexName === "issueId").map((sl) => sl.keyValue));
-    const server = new Map(this.srv.rows(groups).map((x) => [rowKey(x.key.model, x.key.id), x.row]));
+    const server = new Map(this.srv.rows(groups as string[]).map((x) => [rowKey(x.key.model, x.key.id), x.row]));
     const issueId = (row: RowState) => String((row.fields.issueId as { value?: unknown } | undefined)?.value ?? "");
     const instant = new Set(Object.values(buildSchemaDescriptor(this.models).models).flatMap((m) => m.loadStrategy === "instant" ? [m.name] : []));
     const compared = (k: string, row: RowState) => {
@@ -2599,6 +2661,9 @@ class SyncWorld extends CacheWorld {
     }
     for (const [k, row] of host) {
       if (!instant.has(k.split("\u0000")[0]!)) continue;
+      // An answer for all groups may bring rows of one the user got since the hello: the next hello
+      // names it, and until then the client does not follow its rows.
+      if (this.firstGroups === "all" && row.syncGroups.length > 0 && !row.syncGroups.some((g) => groups.includes(g))) continue;
       expect(server.has(k), `${ctx}: host has ${k.replace("\u0000", "/")}, the server does not show it (groups ${groups})`).toBe(true);
       void row;
     }

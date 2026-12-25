@@ -653,7 +653,7 @@ describe("Write throughput scaling (#1 single-sequencer batching/offload, #3 par
     const seenDeltaPartitionSeqs: Array<PartitionCursorMap | undefined> = [];
 
     const makeTransport = (partitionSeqs: PartitionCursorMap): SyncTransport => ({
-      connect: async ({ repair, syncGroups }) => repair?.(syncGroups, { headSeq: 0, partitionSeqs }),
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[], { headSeq: 0, partitionSeqs }),
       disconnect() {},
       async sendMutations() {},
       async updateSubscriptions() {},

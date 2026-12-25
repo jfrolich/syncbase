@@ -338,8 +338,8 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       updateSubscriptions: async () => {},
       fetchBootstrap: async (groups) => {
         const edge = new EdgeSegmentReader(r2);
-        const hot = sequencer.readHotRows(groups);
-        const boot = await edge.readBootstrap("ws-sim", groups, hot);
+        const hot = sequencer.readHotRows(groups as string[]);
+        const boot = await edge.readBootstrap("ws-sim", groups as string[], hot);
         // Never stamp a headSeq read AFTER an async await (would skip concurrent commits).
         // boot.headSeq is the R2 manifest's flushedSeq; any hot WAL events > boot.headSeq
         // are safely caught up via delta.
@@ -347,7 +347,7 @@ async function runSingleSequencerSimulation(seed: number, wasm: any): Promise<vo
       },
       fetchPartial: async () => ({ rows: [], firstSeq: sequencer.manifest.headSeq }),
       fetchDelta: async (lastSeq, groups, opts) => {
-        return sequencer.readDelta(lastSeq, groups, opts);
+        return sequencer.readDelta(lastSeq, groups as string[], opts);
       },
       sendAwareness: () => {},
       onServerBatch: (l) => {
@@ -727,7 +727,7 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
   };
   link.transport.connect = async (params) => {
     open = true;
-    await params.repair!(params.syncGroups, await sharded.getHeadSeq(mine));
+    await params.repair!(params.syncGroups as string[], await sharded.getHeadSeq(mine));
     await params.drained!();
     onState("connected");
   };
@@ -736,10 +736,10 @@ async function runPartitionedSimulation(seed: number, wasm: any): Promise<void> 
     onState("disconnected");
   };
   link.transport.fetchBootstrap = async (allowed) =>
-    new PartitionedEdgeSegmentReader(r2).readBootstrap("ws-part-sim", mine, allowed, await sharded.readHotRows(allowed));
-  link.transport.fetchPartial = (req) => new PartitionedEdgeSegmentReader(r2).readPartial({ ...req, workspaceId: "ws-part-sim",
+    new PartitionedEdgeSegmentReader(r2).readBootstrap("ws-part-sim", mine, allowed as string[], await sharded.readHotRows(allowed as string[]));
+  link.transport.fetchPartial = (req) => new PartitionedEdgeSegmentReader(r2).readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws-part-sim",
     partitionIds: mine, schema: simSchema, tail: (m, pids) => sharded.readTail(m, pids) });
-  link.transport.fetchDelta = (after, allowed, opts) => sharded.readDelta(after, allowed, opts);
+  link.transport.fetchDelta = (after, allowed, opts) => sharded.readDelta(after, allowed as string[], opts);
   // As the fan-out does: each batch says how far the source was before it, whatever the client got.
   const sent: PartitionCursorMap = {};
   const deliver = (batch: ServerBatch, { drop = 0, twice = 0 } = {}) => {

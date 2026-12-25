@@ -206,6 +206,9 @@ export interface DroppedWrite {
 
 const MAX_NOTICES = 100;
 
+/** Holds `clearId`. */
+const CLEAR_FILE = "clear";
+
 /** Rows did not go in: a clear, a lost group or a reload came after they were asked for. */
 export class StaleReadError extends Error {
   constructor() {
@@ -285,6 +288,7 @@ export class OpfsWorkerHost {
   private readonly _getOpfsRoot: () => Promise<OpfsDirectoryHandleLike | null>;
   private _state: OpfsWorkerHostState = { status: "uninitialized" };
   private _initInFlight: Promise<{
+    clearId: string;
     headSeq: number;
     opfs: boolean;
     alreadyWarm: boolean;
@@ -385,6 +389,14 @@ export class OpfsWorkerHost {
   // A speculative prefix may disappear on failover. Keep its original writes in
   // pending.sbw1 and the last durable manifest and its objects intact until then.
   private provisional = false;
+  private _clearId = "";
+  /**
+   * Names the last clear of the saved data (`""`: never cleared), saved beside it: a tab that has
+   * not connected since names another one, and may still show what the clear forgot.
+   */
+  get clearId(): string {
+    return this._clearId;
+  }
   private heldWrites: PendingMutation[] = [];
 
   setProvisional(active: boolean, held: PendingMutation[]) {
@@ -429,7 +441,7 @@ export class OpfsWorkerHost {
     const models = this.scopeModels(key).map(m => [m.name, m.scope!.foreignKey]);
     const token = ready.engine.readToken();
     return this.serialized(async () => {
-      if (!ready.engine.checkLoad(token)) throw new StaleReadError();
+      if (!ready.engine.checkRead(token)) throw new StaleReadError();
       ready.engine.replaceScopeConfirmed!(JSON.stringify(models), parseScopeKey(key).id, rows);
       this.setCursors(c => { c.scopes[key] = cursor; });
       this.afterWrite(ready);
@@ -443,6 +455,7 @@ export class OpfsWorkerHost {
    * answers with the open engine's cursor).
    */
   async init(schemaJson: string, dbName: string): Promise<{
+    clearId: string;
     headSeq: number;
     opfs: boolean;
     alreadyWarm: boolean;
@@ -451,6 +464,7 @@ export class OpfsWorkerHost {
   }> {
     if (this._state.status === "ready") {
       return {
+        clearId: this._clearId,
         headSeq: Number(this._state.engine.headSeq()),
         opfs: this._state.dirs !== null,
         alreadyWarm: true,
@@ -499,6 +513,8 @@ export class OpfsWorkerHost {
         // so none of them is a candidate.
         files = new Set(objectsOnDisk.values());
         this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(files));
+        const cleared = await this.readOpfsFile(dirs.dbDir, CLEAR_FILE);
+        if (cleared) this._clearId = new TextDecoder().decode(cleared);
         const saved = await this.readPending(dirs.dbDir);
         if (saved) {
           writes = saved.writes;
@@ -576,6 +592,7 @@ export class OpfsWorkerHost {
       const headSeq = Number(engine.headSeq());
       this._trace?.add("open", tOpen, { n: restoredWrites.length });
       return {
+        clearId: this._clearId,
         headSeq,
         schemaVersion: this._schemaVersion,
         opfs: dirs !== null,
@@ -750,12 +767,13 @@ export class OpfsWorkerHost {
   }
 
   /**
-   * Forget everything saved: the rows, what they cover and the unsent writes (`droppedWrites`).
-   * They leave the engine at once, and a load that runs ends; resolves once the files are gone, and
-   * throws when the browser did not delete one (call it again).
+   * Forget everything saved: the rows, what they cover, the drafts and the unsent writes
+   * (`droppedWrites`). They leave the engine at once, and a load that runs ends; resolves once the
+   * files are gone, and throws when the browser did not delete one (call it again).
    */
-  async clear(): Promise<void> {
+  async clear(clearId: string): Promise<void> {
     const ready = this.requireReady();
+    this._clearId = clearId;
     ready.engine.clear();
     this.provisional = false;
     this.heldWrites = [];
@@ -767,7 +785,12 @@ export class OpfsWorkerHost {
       ready.objectsOnDisk.clear();
       ready.files.clear();
       ready.savedManifest = null;
+      const { dbDir } = ready.dirs;
+      const name = () => this.writeOpfsFile(dbDir, CLEAR_FILE, new TextEncoder().encode(clearId));
+      // First: a clear that a kill interrupts still counts. A full storage has room for it after.
+      const named = await name().then(() => true, () => false);
       await this.wipeConfirmedFiles(ready.dirs);
+      if (!named) await name();
     })]);
     const error = this._saveErrors.get("writes");
     if (error !== undefined) throw new Error(`the unsent writes were not deleted: ${error}`);
@@ -873,7 +896,7 @@ export class OpfsWorkerHost {
           await this._scheduleStep(() => {
             const s = performance.now();
             // What was fetched before a clear or a lost group stays out.
-            if (!engine.checkLoad(token)) throw new StaleReadError();
+            if (!engine.checkRead(token)) throw new StaleReadError();
             begin();
             busy += performance.now() - s;
           }, 1);

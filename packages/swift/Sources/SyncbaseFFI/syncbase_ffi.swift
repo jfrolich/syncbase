@@ -785,7 +785,7 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func beginLoad() throws  -> SyncbaseNativeEngine
     
     /**
-     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * Forget everything saved: the rows, what they cover, the drafts and the pending writes, which
      * `take_dropped_writes` reports. A load that runs ends as `Stale`.
      */
     func clear() throws 
@@ -796,11 +796,11 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     func compactAll(tombstoneWatermark: UInt64) throws  -> String?
     
     /**
-     * The server said which of the sync groups `asked` the user has (`given`): the rows of the others
+     * The server said which of the sync groups asked for the user has (`given`): the rows of the others
      * go. Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica
      * is not complete or has no rows of one of them yet.
      */
-    func confirmGroups(asked: [String], given: [String]) throws  -> String
+    func confirmGroups(given: [String]) throws  -> String
     
     /**
      * Number of rows matching `spec.filter` in the named fork overlay.
@@ -849,7 +849,7 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     
     /**
      * Show and save the rows of `load` instead of this engine's, in one step; pending writes stay.
-     * `Stale` when the rows were cleared or purged since the load began: load again.
+     * `Stale` when what it fetched may not go in any more (as for `hydrate_slice`): load again.
      */
     func finishLoad(load: SyncbaseNativeEngine) throws 
     
@@ -883,7 +883,7 @@ public protocol SyncbaseNativeEngineProtocol : AnyObject {
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
      * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
-     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
+     * a clear, a purge, an eviction by the app or a load: fetch again. Returns `AffectedRow[]`.
      */
     func hydrateSlice(slice: ReplicaSlice?, rowsJson: String, token: UInt64) throws  -> String
     
@@ -1164,7 +1164,7 @@ open func beginLoad()throws  -> SyncbaseNativeEngine {
 }
     
     /**
-     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * Forget everything saved: the rows, what they cover, the drafts and the pending writes, which
      * `take_dropped_writes` reports. A load that runs ends as `Stale`.
      */
 open func clear()throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
@@ -1185,14 +1185,13 @@ open func compactAll(tombstoneWatermark: UInt64)throws  -> String? {
 }
     
     /**
-     * The server said which of the sync groups `asked` the user has (`given`): the rows of the others
+     * The server said which of the sync groups asked for the user has (`given`): the rows of the others
      * go. Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica
      * is not complete or has no rows of one of them yet.
      */
-open func confirmGroups(asked: [String], given: [String])throws  -> String {
+open func confirmGroups(given: [String])throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(self.uniffiClonePointer(),
-        FfiConverterSequenceString.lower(asked),
         FfiConverterSequenceString.lower(given),$0
     )
 })
@@ -1301,7 +1300,7 @@ open func explainJson(specJson: String, filterJson: String?, analyze: Bool)throw
     
     /**
      * Show and save the rows of `load` instead of this engine's, in one step; pending writes stay.
-     * `Stale` when the rows were cleared or purged since the load began: load again.
+     * `Stale` when what it fetched may not go in any more (as for `hydrate_slice`): load again.
      */
 open func finishLoad(load: SyncbaseNativeEngine)throws  {try rustCallWithError(FfiConverterTypeFfiError.lift) {
     uniffi_syncbase_ffi_fn_method_syncbasenativeengine_finish_load(self.uniffiClonePointer(),
@@ -1369,7 +1368,7 @@ open func hydrateRows(rowsJson: String, headSeq: UInt64?)throws  -> String {
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
      * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
-     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
+     * a clear, a purge, an eviction by the app or a load: fetch again. Returns `AffectedRow[]`.
      */
 open func hydrateSlice(slice: ReplicaSlice?, rowsJson: String, token: UInt64)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError.lift) {
@@ -2847,13 +2846,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_begin_load() != 59270) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear() != 21931) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear() != 39349) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups() != 59293) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups() != 58686) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json() != 15391) {
@@ -2880,7 +2879,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 48003) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_finish_load() != 48967) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_finish_load() != 64799) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0() != 45865) {
@@ -2898,7 +2897,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 36636) {
+    if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 6336) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models() != 48694) {

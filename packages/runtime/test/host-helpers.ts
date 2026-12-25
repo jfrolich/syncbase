@@ -68,7 +68,7 @@ export function emittingTransport(
 ) {
   const listeners = new Set<(b: ServerBatch) => void>();
   const transport: SyncTransport = {
-    connect: async ({ repair, syncGroups }) => repair?.(syncGroups),
+    connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[]),
     disconnect() {},
     async sendMutations() {},
     async updateSubscriptions() {},

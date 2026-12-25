@@ -606,7 +606,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
     let fetchDeltaCalls = 0;
     const batchListeners = new Set<(b: ServerBatch) => void>();
     const transport: SyncTransport = {
-      connect: async ({ repair, syncGroups }) => repair?.(syncGroups, { headSeq: 0 }),
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[], { headSeq: 0 }),
       disconnect: () => {},
       sendMutations: async () => {},
       updateSubscriptions: async () => {},
@@ -616,7 +616,7 @@ describe("Protocol & storage bug-fix regressions (Bugs 1, 5, 6, 7, A, B)", () =>
         fetchDeltaCalls++;
         // A filtered page may cover only the missing other team's event.
         if (lastSeq === 1) return { events: [], rejected: [], headSeq: 2, hasMore: true };
-        return seq.readDelta(lastSeq, groups, options);
+        return seq.readDelta(lastSeq, groups as string[], options);
       },
       sendAwareness: () => {},
       onServerBatch: (l) => {

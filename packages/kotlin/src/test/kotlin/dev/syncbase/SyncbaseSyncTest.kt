@@ -47,7 +47,7 @@ class SyncbaseSyncTest {
 
         fun client(
             user: String,
-            groups: List<String> = listOf("team:a", "team:b"),
+            groups: List<String>? = listOf("team:a", "team:b"),
             storageDir: String? = null,
             version: UInt = this.version,
             paths: MutableList<String> = mutableListOf(),
@@ -260,12 +260,14 @@ class SyncbaseSyncTest {
             bob.loadSlice("Card", "list", "todo")
             bob.disconnect()
             val unsent = bob.update("Task", task, mapOf("title" to "unsent"))
+            bob.createOverlay("draft", fromOptimistic = true)
             // The clear comes while the rows of a list are on their way.
             answered = { runBlocking { bob.clear() } }
             assertContains(assertFailsWith<IOException> { bob.loadSlice("Card", "list", "done") }.message!!, "connect before")
             answered = {}
             assertContains(assertFailsWith<IOException> { bob.loadSlice("Card", "list", "todo") }.message!!, "connect before")
             assertEquals(listOf(unsent), bob.rejections.value.map { it.clientEventId })
+            assertEquals(emptyList(), bob.listOverlays(), "the draft held the unsent edit")
             assertNull(bob.row("Task", task))
 
             // The next user of the device, on the same directory.
@@ -411,6 +413,32 @@ class SyncbaseSyncTest {
         ann.update("Card", own, mapOf("title" to "ann's"))
         until("bob sees the change") { bob.value("Card", own, "title") == "ann's" }
     }
+
+    private fun allGroups(kind: String) = sync(kind) {
+        val ann = client("ann")
+        val every = client("bob", groups = null)
+        val public = client("carl", groups = emptyList())
+        val open = id()
+        ann.create("Task", open, mapOf("title" to "for everyone", "home" to "p1"), emptyList())
+        ann.task("a")
+        ann.connect()
+        until("confirmed") { ann.pendingCount.value == 0 }
+        every.connect()
+        public.connect()
+        val later = ann.task("b", group = "team:b", home = "p2")
+        until("a client that names no groups follows all the user has") { every.row("Task", later) != null }
+        assertEquals(3, every.count("Task"))
+        assertEquals(1, public.count("Task"))
+        assertNotNull(public.row("Task", open))
+        control("revoke?user=bob&group=team:b")
+        until("the rows of a group taken away leave") { every.count("Task") == 2 }
+    }
+
+    @Test
+    fun `a client that names no groups syncs all the user has, and one that asks for none the public rows`() = allGroups("standalone")
+
+    @Test
+    fun `a client that names no groups syncs all the user has, with partitions`() = allGroups("partitioned")
 
     @Test
     fun `rows leave with the groups that gave access to them`() = sync {

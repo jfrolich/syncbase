@@ -298,8 +298,8 @@ impl WasmEngine {
         Self::over(self.inner.begin_load(MemoryWalStore::new()))
     }
 
-    /// Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when a
-    /// clear, a purge or another load came in between.
+    /// Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when what it
+    /// fetched may not go in any more (`checkRead`).
     #[wasm_bindgen(js_name = finishLoad)]
     pub fn finish_load(&mut self, load: WasmEngine) -> Result<(), JsValue> {
         self.ingest = None;
@@ -311,8 +311,8 @@ impl WasmEngine {
         self.inner.discard_load();
     }
 
-    /// Forget everything saved: the rows, what they cover and the pending writes, which
-    /// `takeDroppedWrites` reports. Drafts keep theirs.
+    /// Forget everything saved: the rows, what they cover, the drafts and the pending writes. Only
+    /// the last `takeDroppedWrites` reports.
     #[wasm_bindgen]
     pub fn clear(&mut self) -> Result<(), JsValue> {
         self.ingest = None;
@@ -320,24 +320,18 @@ impl WasmEngine {
         Ok(())
     }
 
-    /// Take before fetching rows, and ask `checkRead` before they go in.
+    /// Take before fetching rows or beginning a load, and ask `checkRead` before they go in.
     #[wasm_bindgen(js_name = readToken)]
     pub fn read_token(&self) -> u64 {
         self.inner.read_token()
     }
 
-    /// Whether rows fetched since `token` may go in: `false` after a clear, a purge or a load, or
-    /// when the server took away too many rows to remember. A row that it took away meanwhile stays
-    /// out by itself.
+    /// Whether rows fetched since `token` may go in: `false` after a clear, a purge, an eviction by
+    /// the app or a load, or when the server took away too many rows to remember. A row that it took
+    /// away meanwhile stays out by itself.
     #[wasm_bindgen(js_name = checkRead)]
     pub fn check_read(&self, token: u64) -> bool {
         self.inner.check_read(token).is_ok()
-    }
-
-    /// Whether a load begun at `token` may go on: `false` after a clear, a purge or another load.
-    #[wasm_bindgen(js_name = checkLoad)]
-    pub fn check_load(&self, token: u64) -> bool {
-        self.inner.check_load(token).is_ok()
     }
 
     /// What the replica holds (`Coverage` JSON).
@@ -385,20 +379,22 @@ impl WasmEngine {
     /// Every row of a bootstrap of the groups `groupsJson` is in.
     #[wasm_bindgen]
     pub fn complete(&mut self, groups_json: &str) -> Result<(), JsValue> {
-        self.inner.complete(serde_json::from_str(groups_json).map_err(to_js_err)?).map_err(to_js_err)
+        let groups = serde_json::from_str(groups_json).map_err(to_js_err)?;
+        // This host follows its sources itself (`setCursors`).
+        self.inner.complete(groups, self.inner.head_seq(), Default::default()).map_err(to_js_err)
     }
 
     /// How far the rows follow the server (`Cursors` JSON).
     #[wasm_bindgen(js_name = setCursors)]
     pub fn set_cursors(&mut self, cursors_json: &str) -> Result<(), JsValue> {
         let cursors = serde_json::from_str(cursors_json).map_err(to_js_err)?;
-        self.inner.update_coverage(|c| c.cursors = cursors).map_err(to_js_err)
+        self.inner.set_cursors(cursors).map_err(to_js_err)
     }
 
     /// What the host keeps beside its rows, saved with them.
     #[wasm_bindgen(js_name = setNote)]
     pub fn set_note(&mut self, note: String) -> Result<(), JsValue> {
-        self.inner.update_coverage(|c| c.note = note).map_err(to_js_err)
+        self.inner.set_note(note).map_err(to_js_err)
     }
 
     /// The rows of this list are all in; it is the one used last.
@@ -430,19 +426,15 @@ impl WasmEngine {
     /// The hello named the groups `givenJson` of those asked for: the rows of others go. Returns
     /// whether the host must load again (`SyncbaseEngine::lacks_groups`).
     #[wasm_bindgen(js_name = confirmGroups)]
-    pub fn confirm_groups(&mut self, asked_json: &str, given_json: &str) -> Result<bool, JsValue> {
-        let asked = serde_json::from_str(asked_json).map_err(to_js_err)?;
+    pub fn confirm_groups(&mut self, given_json: &str) -> Result<bool, JsValue> {
         let given = serde_json::from_str(given_json).map_err(to_js_err)?;
-        self.live.confirm_groups(&mut self.inner, &asked, &given).map_err(to_js_err)
+        self.live.confirm_groups(&mut self.inner, &given).map_err(to_js_err)
     }
 
-    /// Whether the host must load, to hold the groups `askedJson` of those it is `givenJson`
-    /// (`SyncbaseEngine::lacks_groups`).
+    /// Whether the host must load to hold the groups `groupsJson` (`SyncbaseEngine::lacks_groups`).
     #[wasm_bindgen(js_name = lacksGroups)]
-    pub fn lacks_groups(&self, asked_json: &str, given_json: &str) -> Result<bool, JsValue> {
-        let asked = serde_json::from_str(asked_json).map_err(to_js_err)?;
-        let given = serde_json::from_str(given_json).map_err(to_js_err)?;
-        Ok(self.inner.lacks_groups(&asked, &given))
+    pub fn lacks_groups(&self, groups_json: &str) -> Result<bool, JsValue> {
+        Ok(self.inner.lacks_groups(&serde_json::from_str(groups_json).map_err(to_js_err)?))
     }
 
     /// Whether an answer for the groups `givenJson` covers all that the replica holds. One that

@@ -17,6 +17,7 @@ import {
   type MutationOp,
   type RustWasmModule,
   type SharedPortLike,
+  type SyncGroups,
   type SyncTransport,
   type StoreReject,
   type CrdtCodec,
@@ -95,7 +96,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
       return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
     };
     upstream.connect = async params => {
-      await params.repair!(params.syncGroups, { headSeq: 3 });
+      await params.repair!(params.syncGroups as string[], { headSeq: 3 });
       expect(host.host.opfsHost!.workspaceCursor).toBe(3);
     };
     await host.host.sync.connect("tab", { clientId: "c", userId: "u", syncGroups: [], schemaVersion: 1 });
@@ -132,10 +133,10 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const vector = (groups: string[]): Record<string, number> => groups.includes("b") ? { A: 8, B: 4 } : { A: 8 };
     upstream.fetchBootstrap = async groups => {
       boots++;
-      return { headSeq: 8, partitionSeqs: vector(groups), rows: [] };
+      return { headSeq: 8, partitionSeqs: vector(groups as string[]), rows: [] };
     };
     upstream.connect = async params => {
-      await params.repair!(params.syncGroups, { headSeq: 8, partitionSeqs: vector(params.syncGroups) });
+      await params.repair!(params.syncGroups as string[], { headSeq: 8, partitionSeqs: vector(params.syncGroups as string[]) });
       await params.drained!();
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: ["a", "b", "c"], schemaVersion: 1 });
@@ -154,14 +155,14 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const opened: string[][] = [];
     const vector = (groups: string[]): Record<string, number> => groups.includes("b") ? { A: 8, B: 4 } : { A: 8 };
-    upstream.fetchBootstrap = async groups => ({ headSeq: 8, partitionSeqs: vector(groups), rows: [] });
+    upstream.fetchBootstrap = async groups => ({ headSeq: 8, partitionSeqs: vector(groups as string[]), rows: [] });
     upstream.connect = async params => {
-      opened.push(params.syncGroups);
+      opened.push(params.syncGroups as string[]);
       if (opened.length === 1) {
         started.resolve();
         await release.promise;
       }
-      await params.repair!(params.syncGroups, { headSeq: 8, partitionSeqs: vector(params.syncGroups) });
+      await params.repair!(params.syncGroups as string[], { headSeq: 8, partitionSeqs: vector(params.syncGroups as string[]) });
       if (params.syncGroups.includes("b")) host.host.sync.onServerBatch({ partitionId: "B", headSeq: 5, rejected: [], events: [
         { seq: 5, clientEventId: null, op: { op: "put", model: "Issue", id: "revoked", fields: { title: "hidden" }, syncGroups: ["b"] } },
       ] });
@@ -184,7 +185,7 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const repaired = Promise.withResolvers<void>();
     const cursors: number[] = [];
     upstream.connect = async params => {
-      await params.repair!(params.syncGroups, { headSeq: srv.seq });
+      await params.repair!(params.syncGroups as string[], { headSeq: srv.seq });
       await params.drained!();
       host.host.sync.onConnectionState("connected");
       if (srv.seq === 3) repaired.resolve();
@@ -210,11 +211,11 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
     const upstream: SyncTransport = transport;
     upstream.connect = async params => {
       const signal = new AbortController().signal;
-      await params.repair!(params.syncGroups, { headSeq: 1 }, signal);
+      await params.repair!(params.syncGroups as string[], { headSeq: 1 }, signal);
       transport.fetchDelta = async () => { throw new Error("repair failed"); };
       host.host.sync.onServerBatch({ events: [], rejected: [], prevSeq: 2, headSeq: 3 });
       await expect(params.drained!(signal)).rejects.toThrow("repair failed");
-      await params.repair!(params.syncGroups, { headSeq: 1 }, new AbortController().signal);
+      await params.repair!(params.syncGroups as string[], { headSeq: 1 }, new AbortController().signal);
       await params.drained!();
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
@@ -235,9 +236,9 @@ describe("host sync loop (RFC 0004 Phase 2b)", () => {
         signal!.throwIfAborted();
         throw new Error("missing cancellation");
       };
-      await expect(params.repair!(params.syncGroups, { headSeq: 1 }, controller.signal)).rejects.toThrow("timeout");
+      await expect(params.repair!(params.syncGroups as string[], { headSeq: 1 }, controller.signal)).rejects.toThrow("timeout");
       upstream.fetchBootstrap = bootstrap;
-      await params.repair!(params.syncGroups, { headSeq: 1 }, new AbortController().signal);
+      await params.repair!(params.syncGroups as string[], { headSeq: 1 }, new AbortController().signal);
     };
     await host.host.sync.connect("tab", { userId: "u", clientId: "c", syncGroups: [], schemaVersion: 1 });
     host.host.dispose();
@@ -570,7 +571,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
   const put = (id: string, group: string): { op: MutationOp } => ({ op: { op: "put", model: "Issue", id, fields: { title: id, status: "todo", prio: 1 }, syncGroups: [group] } as MutationOp });
   const open = (srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, extra: Record<string, unknown> = {}) =>
     createInProcessHost({ schema, wasm, dbName: "reopen", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0 }, ...extra });
-  const tab = (host: ReturnType<typeof open>, groups: string[], schemaVersion = 1, onReject?: (r: StoreReject) => void) => {
+  const tab = (host: ReturnType<typeof open>, groups: SyncGroups, schemaVersion = 1, onReject?: (r: StoreReject) => void) => {
     const port = host.connect();
     return new SyncedStore({ models: [Issue], host: { connect: () => port, dbName: "reopen", upstream: true }, syncGroups: groups, schemaVersion, onReject });
   };
@@ -1257,16 +1258,16 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
-  test("a group the server gives later: setSyncGroups asks for it again, and its rows come", async () => {
+  test.each<[string, SyncGroups]>([["named", ["g:1", "g:2"]], ["all", "all"]])("a group the server gives later: setSyncGroups asks for it again, and its rows come (%s)", async (_how, groups) => {
     const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
     srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
     const h = open(srv, memoryOpfs());
-    const a = tab(h, ["g:1", "g:2"]);
+    const a = tab(h, groups);
     await a.connect();
     await settle(h, [a]);
     expect(h.host.opfsHost!.syncGroups).toEqual(["g:1"]);
     srv.access!.add("g:2");
-    await a.setSyncGroups(["g:1", "g:2"]);
+    await a.setSyncGroups(groups);
     await settle(h, [a]);
     expect(h.host.opfsHost!.syncGroups).toEqual(["g:1", "g:2"]);
     expect(h.host.opfsHost!.engine!.get("Issue", rid("y"))).toBeDefined();
@@ -1288,10 +1289,10 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     h.host.dispose();
   });
 
-  test("a client that names no group gets the rows of one that appears while it is offline, closed, or misses a message", async () => {
+  test("a client that asks for all groups gets the rows of one that appears while it is offline, closed, or misses a message", async () => {
     /** A user who may read every group, those no row had until now too. */
     class OpenServer extends ScriptedServer {
-      override given(groups: readonly string[]) { return groups.length > 0 ? [...groups] : [...this.seen]; }
+      override given(groups: SyncGroups) { return groups === "all" ? [...this.seen] : [...groups]; }
       readonly seen = new Set<string>();
       add(id: string, group: string) {
         this.seen.add(group);
@@ -1305,7 +1306,7 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
     const start = async () => {
       const transport = srv.transport();
       const h = open(srv, opfs, { transport });
-      const a = tab(h, []);
+      const a = tab(h, "all");
       await a.connect();
       await settle(h, [a]);
       return { transport, h, a };
@@ -1400,6 +1401,131 @@ describe("host sync loop: reopen, groups and retries (bugs found by the reopen a
       b.dispose();
       h.host.dispose();
     }
+  });
+
+  test("a clear also ends the drafts, and what a tab that never connected or found a new host writes", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    const opfs = memoryOpfs();
+    const h = open(srv, opfs);
+    const a = tab(h, ["g:1"]), offline = tab(h, ["g:1"]), other = tab(h, ["g:1"]);
+    const stores = [a, offline, other];
+    await a.connect();
+    await other.connect();
+    await offline.restoreLocal();
+    a.disconnect();
+    other.disconnect();
+    await settle(h, stores);
+    const issue = (id: string) => ({ op: "put", model: "Issue", id: rid(id), fields: { title: id }, syncGroups: ["g:1"] }) as MutationOp;
+    void a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save().catch(() => {});
+    a.createOverlay("draft", { fromOptimistic: true });
+    await a.applyLocalToOverlay("draft", issue("drafted"));
+    await a.clearPersistence();
+    await settle(h, stores);
+    const write = (s: SyncedStore, id: string) => s.create(Issue, { title: id }, { id: rid(id), syncGroups: ["g:1"] }).save().then(() => "saved", String);
+    expect(await write(offline, "never-connected")).toContain("cleared its saved data");
+    a.dispose();
+    offline.dispose();
+    h.host.dispose();
+    const next = open(srv, opfs);
+    other._rebindHost(next.connect());
+    await settle(next, [other]);
+    expect(await write(other, "new-host")).toContain("cleared its saved data");
+    // The next user, who names a draft the same.
+    const b = tab(next, ["g:1"]);
+    await b.connect();
+    b.createOverlay("draft");
+    await b.applyLocalToOverlay("draft", issue("own"));
+    await b.promoteOverlay("draft");
+    await settle(next, [other, b]);
+    expect(srv.inbox.map((m) => m.op.id)).toEqual([rid("own")]);
+    other.dispose();
+    b.dispose();
+    next.host.dispose();
+  });
+
+  test("a new host without a clear sends the tab's unsent writes, also when nothing of them is saved", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    const h = open(srv, memoryOpfs());
+    const a = tab(h, ["g:1"]);
+    await a.connect();
+    await settle(h, [a]);
+    srv.down = true;
+    for (const t of srv.transports) t.drop();
+    h.host.dispose();
+    const write = a.create(Issue, { title: "unsent" }, { id: rid("unsent"), syncGroups: ["g:1"] }).save();
+    srv.down = false;
+    const next = open(srv, memoryOpfs());
+    a._rebindHost(next.connect());
+    await write;
+    await settle(next, [a]);
+    expect(srv.inbox.map((m) => m.op.id)).toEqual([rid("unsent")]);
+    a.dispose();
+    next.host.dispose();
+  });
+
+  test.each([["a user", ["g:1", "g:2"]], ["an admin", undefined]])("a tab that names a group leaves one that asks for all groups whole (%s)", async (_who, access) => {
+    const srv = new ScriptedServer(wasm, schema, [], { access });
+    srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
+    const h = open(srv, memoryOpfs());
+    const all = tab(h, "all"), one = tab(h, ["g:1"]);
+    await all.connect();
+    await settle(h, [all]);
+    all.disconnect();
+    await settle(h, [all]);
+    const y = (await all.load(Issue, rid("y")))!;
+    y.title = "edited";
+    void y.save();
+    await one.connect();
+    await settle(h, [all, one]);
+    await all.connect();
+    await settle(h, [all, one]);
+    srv.process();
+    srv.commit([put(rid("z"), "g:2")]);
+    await settle(h, [all, one]);
+    expect(["x", "y", "z"].filter((id) => h.host.opfsHost!.engine!.get("Issue", rid(id)))).toEqual(["x", "y", "z"]);
+    expect(srv.field("Issue", rid("y"), "title")).toBe("edited");
+    expect(all.hostSyncStatus?.droppedWrites ?? []).toEqual([]);
+    all.dispose();
+    one.dispose();
+    h.host.dispose();
+  });
+
+  test("a group the user gets between a hello and the reload after it: its later rows come", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1"] });
+    srv.commit([put(rid("x"), "g:1"), put(rid("y"), "g:2")]);
+    const transport = srv.transport();
+    const h = open(srv, memoryOpfs(), { transport });
+    const a = tab(h, "all");
+    await a.connect();
+    await settle(h, [a]);
+    const real = transport.fetchBootstrap.bind(transport);
+    transport.fetchBootstrap = async (...args) => { srv.access!.add("g:2"); return real(...args); };
+    await a.performRebootstrap();
+    srv.commit([put(rid("missed"), "g:2"), put(rid("seen"), "g:1")]);
+    await settle(h, [a]);
+    transport.drop();
+    transport.restore();
+    for (let i = 0; i < 200 && !transport.connected; i++) await Bun.sleep(1);
+    await settle(h, [a]);
+    expect(["x", "y", "missed", "seen"].filter((id) => h.host.opfsHost!.engine!.get("Issue", rid(id)))).toEqual(["x", "y", "missed", "seen"]);
+    a.dispose();
+    h.host.dispose();
+  });
+
+  test("a reload keeps the rows of a group that is new since the hello, for an admin whose connection carries its events", async () => {
+    const srv = new ScriptedServer(wasm, schema);
+    srv.commit([put(rid("x"), "g:1")]);
+    const h = open(srv, memoryOpfs());
+    const a = tab(h, "all");
+    await a.connect();
+    await settle(h, [a]);
+    srv.commit([put(rid("y"), "g:2")]);
+    await a.performRebootstrap();
+    srv.commit([put(rid("z"), "g:2")]);
+    await settle(h, [a]);
+    expect(["x", "y", "z"].filter((id) => h.host.opfsHost!.engine!.get("Issue", rid(id)))).toEqual(["x", "y", "z"]);
+    a.dispose();
+    h.host.dispose();
   });
 
   test("access that is gone for one answer: the replica neither misses the group's rows nor keeps them once it is gone for good", async () => {

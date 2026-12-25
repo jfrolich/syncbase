@@ -960,7 +960,7 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_compact_all(`ptr`: Pointer,`tombstoneWatermark`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(`ptr`: Pointer,`asked`: RustBuffer.ByValue,`given`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(`ptr`: Pointer,`given`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_syncbase_ffi_fn_method_syncbasenativeengine_count_query_in_overlay_json(`ptr`: Pointer,`overlay`: RustBuffer.ByValue,`specJson`: RustBuffer.ByValue,`filterJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
@@ -1477,13 +1477,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_begin_load() != 59270.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear() != 21931.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_clear() != 39349.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_compact_all() != 52160.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups() != 59293.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_confirm_groups() != 58686.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_count_query_in_overlay_json() != 15391.toShort()) {
@@ -1510,7 +1510,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_explain_json() != 48003.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_finish_load() != 48967.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_finish_load() != 64799.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_flush_l0() != 45865.toShort()) {
@@ -1528,7 +1528,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_rows() != 52163.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 36636.toShort()) {
+    if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_hydrate_slice() != 6336.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_syncbase_ffi_checksum_method_syncbasenativeengine_instant_models() != 48694.toShort()) {
@@ -2416,7 +2416,7 @@ public interface SyncbaseNativeEngineInterface {
     fun `beginLoad`(): SyncbaseNativeEngine
     
     /**
-     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * Forget everything saved: the rows, what they cover, the drafts and the pending writes, which
      * `take_dropped_writes` reports. A load that runs ends as `Stale`.
      */
     fun `clear`()
@@ -2427,11 +2427,11 @@ public interface SyncbaseNativeEngineInterface {
     fun `compactAll`(`tombstoneWatermark`: kotlin.ULong): kotlin.String?
     
     /**
-     * The server said which of the sync groups `asked` the user has (`given`): the rows of the others
+     * The server said which of the sync groups asked for the user has (`given`): the rows of the others
      * go. Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica
      * is not complete or has no rows of one of them yet.
      */
-    fun `confirmGroups`(`asked`: List<kotlin.String>, `given`: List<kotlin.String>): kotlin.String
+    fun `confirmGroups`(`given`: List<kotlin.String>): kotlin.String
     
     /**
      * Number of rows matching `spec.filter` in the named fork overlay.
@@ -2480,7 +2480,7 @@ public interface SyncbaseNativeEngineInterface {
     
     /**
      * Show and save the rows of `load` instead of this engine's, in one step; pending writes stay.
-     * `Stale` when the rows were cleared or purged since the load began: load again.
+     * `Stale` when what it fetched may not go in any more (as for `hydrate_slice`): load again.
      */
     fun `finishLoad`(`load`: SyncbaseNativeEngine)
     
@@ -2514,7 +2514,7 @@ public interface SyncbaseNativeEngineInterface {
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
      * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
-     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
+     * a clear, a purge, an eviction by the app or a load: fetch again. Returns `AffectedRow[]`.
      */
     fun `hydrateSlice`(`slice`: ReplicaSlice?, `rowsJson`: kotlin.String, `token`: kotlin.ULong): kotlin.String
     
@@ -2823,7 +2823,7 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
-     * Forget everything saved: the rows, what they cover and the pending writes, which
+     * Forget everything saved: the rows, what they cover, the drafts and the pending writes, which
      * `take_dropped_writes` reports. A load that runs ends as `Stale`.
      */
     @Throws(FfiException::class)override fun `clear`()
@@ -2855,16 +2855,16 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
 
     
     /**
-     * The server said which of the sync groups `asked` the user has (`given`): the rows of the others
+     * The server said which of the sync groups asked for the user has (`given`): the rows of the others
      * go. Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica
      * is not complete or has no rows of one of them yet.
      */
-    @Throws(FfiException::class)override fun `confirmGroups`(`asked`: List<kotlin.String>, `given`: List<kotlin.String>): kotlin.String {
+    @Throws(FfiException::class)override fun `confirmGroups`(`given`: List<kotlin.String>): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_syncbase_ffi_fn_method_syncbasenativeengine_confirm_groups(
-        it, FfiConverterSequenceString.lower(`asked`),FfiConverterSequenceString.lower(`given`),_status)
+        it, FfiConverterSequenceString.lower(`given`),_status)
 }
     }
     )
@@ -3006,7 +3006,7 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     
     /**
      * Show and save the rows of `load` instead of this engine's, in one step; pending writes stay.
-     * `Stale` when the rows were cleared or purged since the load began: load again.
+     * `Stale` when what it fetched may not go in any more (as for `hydrate_slice`): load again.
      */
     @Throws(FfiException::class)override fun `finishLoad`(`load`: SyncbaseNativeEngine)
         = 
@@ -3104,7 +3104,7 @@ open class SyncbaseNativeEngine: Disposable, AutoCloseable, SyncbaseNativeEngine
     /**
      * Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
      * (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
-     * a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
+     * a clear, a purge, an eviction by the app or a load: fetch again. Returns `AffectedRow[]`.
      */
     @Throws(FfiException::class)override fun `hydrateSlice`(`slice`: ReplicaSlice?, `rowsJson`: kotlin.String, `token`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(

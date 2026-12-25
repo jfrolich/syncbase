@@ -91,7 +91,8 @@ async function partitioned(): Promise<Workspace> {
       const url = new URL(req.url);
       const auth = url.pathname === "/sync/ws" && authenticate(req);
       if (!auth) return worker.fetch(req, null);
-      const syncGroups = auth.syncGroups.filter(g => url.searchParams.get("syncGroups")?.split(",").includes(g));
+      const asked = url.searchParams.get("syncGroups")?.split(",");
+      const syncGroups = auth.syncGroups.filter(g => !asked || asked.includes(g));
       if (srv.upgrade(req, { data: { auth: { ...auth, syncGroups }, clientId: url.searchParams.get("clientId")! } })) return;
       return new Response(null, { status: 400 });
     },

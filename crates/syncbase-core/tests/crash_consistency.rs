@@ -506,8 +506,8 @@ fn a_replaced_replica_is_the_old_one_or_the_new_one_after_a_crash() {
         let wal = FaultyWalStore { inner: Default::default(), pending: Default::default(), faults: Default::default() };
         let mut copy = e.begin_load(wal);
         let slice = ("Todo".to_string(), "teamId".to_string(), list.to_string());
-        let filled = copy.load_snapshot(rows, head, BTreeMap::new(), groups.iter().map(|g| g.to_string()).collect());
-        if let Err(err) = filled.and_then(|()| copy.hydrate_slice(slice, Vec::new())) {
+        let filled = copy.complete(groups.iter().map(|g| g.to_string()).collect(), head, BTreeMap::new());
+        if let Err(err) = filled.and_then(|()| copy.hydrate_partial_rows(rows)).and_then(|_| copy.cover_slice(slice)) {
             copy.discard_load();
             return Err(err);
         }
@@ -562,7 +562,7 @@ fn an_unsent_edit_survives_a_crash_until_the_server_answers_it() {
         let (mut e, _) = disk.open(None);
         e.set_replica(true).unwrap();
         e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put(T1, "one", "g:eng"))], head_seq: 1, ..Default::default() }).unwrap();
-        e.complete(["g:eng".to_string()].into()).unwrap();
+        e.complete(["g:eng".to_string()].into(), 1, BTreeMap::new()).unwrap();
         e.apply_local("a", patch(T1, "a")).unwrap();
         e.apply_local("b", patch(T1, "b")).unwrap();
         e.create_overlay("draft", false).unwrap();

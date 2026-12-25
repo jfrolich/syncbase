@@ -248,18 +248,9 @@ export class WasmEngine {
         }
     }
     /**
-     * Whether a load begun at `token` may go on: `false` after a clear, a purge or another load.
-     * @param {bigint} token
-     * @returns {boolean}
-     */
-    checkLoad(token) {
-        const ret = wasm.wasmengine_checkLoad(this.__wbg_ptr, token);
-        return ret !== 0;
-    }
-    /**
-     * Whether rows fetched since `token` may go in: `false` after a clear, a purge or a load, or
-     * when the server took away too many rows to remember. A row that it took away meanwhile stays
-     * out by itself.
+     * Whether rows fetched since `token` may go in: `false` after a clear, a purge, an eviction by
+     * the app or a load, or when the server took away too many rows to remember. A row that it took
+     * away meanwhile stays out by itself.
      * @param {bigint} token
      * @returns {boolean}
      */
@@ -278,8 +269,8 @@ export class WasmEngine {
         }
     }
     /**
-     * Forget everything saved: the rows, what they cover and the pending writes, which
-     * `takeDroppedWrites` reports. Drafts keep theirs.
+     * Forget everything saved: the rows, what they cover, the drafts and the pending writes. Only
+     * the last `takeDroppedWrites` reports.
      */
     clear() {
         const ret = wasm.wasmengine_clear(this.__wbg_ptr);
@@ -352,23 +343,13 @@ export class WasmEngine {
     /**
      * The hello named the groups `givenJson` of those asked for: the rows of others go. Returns
      * whether the host must load again (`SyncbaseEngine::lacks_groups`).
-     * @param {string} asked_json
      * @param {string} given_json
      * @returns {boolean}
      */
-    confirmGroups(asked_json, given_json) {
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(asked_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(given_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.wasmengine_confirmGroups(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+    confirmGroups(given_json) {
+        const ptr0 = passStringToWasm0(given_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_confirmGroups(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -741,8 +722,8 @@ export class WasmEngine {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when a
-     * clear, a purge or another load came in between.
+     * Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when what it
+     * fetched may not go in any more (`checkRead`).
      * @param {WasmEngine} load
      */
     finishLoad(load) {
@@ -1061,25 +1042,14 @@ export class WasmEngine {
         return v1;
     }
     /**
-     * Whether the host must load, to hold the groups `askedJson` of those it is `givenJson`
-     * (`SyncbaseEngine::lacks_groups`).
-     * @param {string} asked_json
-     * @param {string} given_json
+     * Whether the host must load to hold the groups `groupsJson` (`SyncbaseEngine::lacks_groups`).
+     * @param {string} groups_json
      * @returns {boolean}
      */
-    lacksGroups(asked_json, given_json) {
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(asked_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(given_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.wasmengine_lacksGroups(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+    lacksGroups(groups_json) {
+        const ptr0 = passStringToWasm0(groups_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_lacksGroups(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -1758,7 +1728,7 @@ export class WasmEngine {
         return v3;
     }
     /**
-     * Take before fetching rows, and ask `checkRead` before they go in.
+     * Take before fetching rows or beginning a load, and ask `checkRead` before they go in.
      * @returns {bigint}
      */
     readToken() {

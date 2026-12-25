@@ -57,7 +57,7 @@ export function openReplica(config: Pick<Workspace, "schema" | "schemaVersion" |
     const paged = Object.values(schema.models).filter(m => m.loadStrategy !== "instant");
     await port.updateSubscriptions(paged.map(m => modelSubscriptionHash(m.name)));
     if (closed) return;
-    await port.sync({ kind: "connect", params: { clientId, userId: impersonateUserId || "server", syncGroups: config.syncGroups ?? [], schemaVersion } });
+    await port.sync({ kind: "connect", params: { clientId, userId: impersonateUserId || "server", syncGroups: config.syncGroups ?? "all", schemaVersion } });
   }
   void connect().catch(error => {
     if (!closed) status({ connection: "disconnected", headSeq: 0, syncError: error instanceof Error ? error.message : String(error) });

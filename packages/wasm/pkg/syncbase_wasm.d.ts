@@ -42,13 +42,9 @@ export class WasmEngine {
      */
     beginServerBatch(batch_json: string): void;
     /**
-     * Whether a load begun at `token` may go on: `false` after a clear, a purge or another load.
-     */
-    checkLoad(token: bigint): boolean;
-    /**
-     * Whether rows fetched since `token` may go in: `false` after a clear, a purge or a load, or
-     * when the server took away too many rows to remember. A row that it took away meanwhile stays
-     * out by itself.
+     * Whether rows fetched since `token` may go in: `false` after a clear, a purge, an eviction by
+     * the app or a load, or when the server took away too many rows to remember. A row that it took
+     * away meanwhile stays out by itself.
      */
     checkRead(token: bigint): boolean;
     /**
@@ -57,8 +53,8 @@ export class WasmEngine {
      */
     checkpointMemtable(): void;
     /**
-     * Forget everything saved: the rows, what they cover and the pending writes, which
-     * `takeDroppedWrites` reports. Drafts keep theirs.
+     * Forget everything saved: the rows, what they cover, the drafts and the pending writes. Only
+     * the last `takeDroppedWrites` reports.
      */
     clear(): void;
     commitAuthoritative(client_event_id: string | null | undefined, op_json: string): string;
@@ -71,7 +67,7 @@ export class WasmEngine {
      * The hello named the groups `givenJson` of those asked for: the rows of others go. Returns
      * whether the host must load again (`SyncbaseEngine::lacks_groups`).
      */
-    confirmGroups(asked_json: string, given_json: string): boolean;
+    confirmGroups(given_json: string): boolean;
     countIndex(model: string, index_name: string, key_value: string, filter_json?: string | null): number;
     /**
      * Number of rows matching `spec.filter` in the named fork overlay.
@@ -133,8 +129,8 @@ export class WasmEngine {
     exportObject(key: string): Uint8Array;
     exportSegment(segment_id: string): Uint8Array;
     /**
-     * Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when a
-     * clear, a purge or another load came in between.
+     * Show the rows of `load` instead of this engine's, in one step. Throws `stale: …` when what it
+     * fetched may not go in any more (`checkRead`).
      */
     finishLoad(load: WasmEngine): void;
     /**
@@ -186,10 +182,9 @@ export class WasmEngine {
      */
     jobKind(): string | undefined;
     /**
-     * Whether the host must load, to hold the groups `askedJson` of those it is `givenJson`
-     * (`SyncbaseEngine::lacks_groups`).
+     * Whether the host must load to hold the groups `groupsJson` (`SyncbaseEngine::lacks_groups`).
      */
-    lacksGroups(asked_json: string, given_json: string): boolean;
+    lacksGroups(groups_json: string): boolean;
     listOverlays(): string;
     /**
      * The host asks the server for the subscription again: its page gets no
@@ -341,7 +336,7 @@ export class WasmEngine {
      */
     query(spec_json: string, filter_json?: string | null): Uint8Array;
     /**
-     * Take before fetching rows, and ask `checkRead` before they go in.
+     * Take before fetching rows or beginning a load, and ask `checkRead` before they go in.
      */
     readToken(): bigint;
     /**
@@ -902,14 +897,13 @@ export interface InitOutput {
     readonly wasmengine_beginHydrate: (a: number, b: number, c: number, d: number, e: bigint) => [number, number];
     readonly wasmengine_beginLoad: (a: number) => number;
     readonly wasmengine_beginServerBatch: (a: number, b: number, c: number) => [number, number];
-    readonly wasmengine_checkLoad: (a: number, b: bigint) => number;
     readonly wasmengine_checkRead: (a: number, b: bigint) => number;
     readonly wasmengine_checkpointMemtable: (a: number) => [number, number];
     readonly wasmengine_clear: (a: number) => [number, number];
     readonly wasmengine_commitAuthoritative: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly wasmengine_compactAll: (a: number, b: bigint) => [number, number, number, number];
     readonly wasmengine_complete: (a: number, b: number, c: number) => [number, number];
-    readonly wasmengine_confirmGroups: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmengine_confirmGroups: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_countIndex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly wasmengine_countQueryInOverlayJson: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmengine_countQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
@@ -943,7 +937,7 @@ export interface InitOutput {
     readonly wasmengine_instantModels: (a: number) => [number, number, number, number];
     readonly wasmengine_isComplete: (a: number) => number;
     readonly wasmengine_jobKind: (a: number) => [number, number];
-    readonly wasmengine_lacksGroups: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmengine_lacksGroups: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_listOverlays: (a: number) => [number, number, number, number];
     readonly wasmengine_liveAsked: (a: number, b: number, c: number) => void;
     readonly wasmengine_liveConnect: (a: number, b: number) => void;

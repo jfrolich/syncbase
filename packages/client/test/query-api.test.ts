@@ -431,7 +431,7 @@ describe("SyncbaseQuery over a host-backed SyncedStore", () => {
       },
     }));
     const transport: SyncTransport = {
-      connect: async ({ repair, syncGroups }) => repair?.(syncGroups),
+      connect: async ({ repair, syncGroups }) => repair?.(syncGroups as string[]),
       disconnect() {},
       async fetchBootstrap() {
         return { rows: [], headSeq: 0 };

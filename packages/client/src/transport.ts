@@ -36,8 +36,11 @@ export function validSyncGroups(groups: unknown): groups is string[] {
   return Array.isArray(groups) && groups.every(g => typeof g === "string" && g.length > 0 && !g.includes(","));
 }
 
-export function checkedSyncGroups<T extends readonly string[]>(groups: T): T {
-  if (!validSyncGroups(groups)) throw new Error("Sync group names must be non-empty and cannot contain commas");
+/** The sync groups a client asks for: these, or `"all"` its user may read. */
+export type SyncGroups = string[] | "all";
+
+export function checkedSyncGroups<T extends readonly string[] | "all">(groups: T): T {
+  if (groups !== "all" && !validSyncGroups(groups)) throw new Error("Sync group names must be non-empty and cannot contain commas");
   return groups;
 }
 
@@ -66,9 +69,20 @@ export class RemoteQueryError extends Error {
   }
 }
 
+/** What names `groups` to a server, which gives every group the user has to a request without it. */
+function askedGroups(groups: SyncGroups | undefined): { syncGroups?: string[] } {
+  return groups === undefined || checkedSyncGroups(groups) === "all" ? {} : { syncGroups: groups as string[] };
+}
+
+function groupsParam(groups: SyncGroups): { syncGroups?: string } {
+  const { syncGroups } = askedGroups(groups);
+  return syncGroups ? { syncGroups: syncGroups.join(",") } : {};
+}
+
 /** What every remote query answers besides its result: the server's head, and the sync groups it read. */
 export interface AnswerHead {
   headSeq: number;
+  partitionSeqs?: PartitionCursorMap;
   syncGroups?: string[];
 }
 
@@ -76,7 +90,7 @@ export interface PartialLoadRequest {
   model: string;
   indexName: string;
   keyValue: string;
-  syncGroups: string[];
+  syncGroups: SyncGroups;
   schemaVersion?: number;
 }
 
@@ -234,7 +248,7 @@ export interface SyncTransport {
     drained?(signal?: AbortSignal): Promise<void>;
     clientId: string;
     userId: string;
-    syncGroups: string[];
+    syncGroups: SyncGroups;
     lastSeq: number;
     partitionSeqs?: PartitionCursorMap;
     subscriptions: number[];
@@ -257,7 +271,7 @@ export interface SyncTransport {
    * once the server filters by it, or once the connection is gone (the next `connect` carries it).
    */
   updateSubscriptions(subscriptions: number[]): Promise<void>;
-  fetchBootstrap(syncGroups: string[], schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult>;
+  fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult>;
   fetchPartial(params: PartialLoadRequest, signal?: AbortSignal): Promise<PartialLoadResult>;
   /**
    * Optional per-tick batched partial load (`POST /sync/partial-batch`) collapsing
@@ -266,7 +280,7 @@ export interface SyncTransport {
   fetchPartialBatch?(requests: PartialLoadRequest[], signal?: AbortSignal): Promise<PartialLoadResult[]>;
   fetchDelta?(
     lastSeq: number,
-    syncGroups: string[],
+    syncGroups: SyncGroups,
     options?: import("./types.ts").DeltaOptions & { schemaVersion?: number; signal?: AbortSignal },
   ): Promise<ServerBatch>;
   /**
@@ -276,13 +290,13 @@ export interface SyncTransport {
   remoteQuery?(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[]; signal?: AbortSignal },
+    opts?: { syncGroups?: SyncGroups; signal?: AbortSignal },
   ): Promise<QueryResult & AnswerHead>;
   /** Run a grouped aggregate (`spec.aggregate`) on the server (`POST /sync/aggregate`); `opts` as for `remoteQuery`. */
   remoteAggregate?(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[]; signal?: AbortSignal },
+    opts?: { syncGroups?: SyncGroups; signal?: AbortSignal },
   ): Promise<AggregateResult & AnswerHead>;
   /** Server `EXPLAIN` / `EXPLAIN ANALYZE` (`POST /sync/explain`). */
   remoteExplain?(
@@ -434,7 +448,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     }
     this._lastConnectParams = {
       ...params,
-      syncGroups: [...checkedSyncGroups(params.syncGroups)],
+      syncGroups: checkedSyncGroups(params.syncGroups),
       schemaVersion: this._schemaVersion,
       partitionSeqs: params.partitionSeqs ? { ...params.partitionSeqs } : undefined,
       subscriptions: [...params.subscriptions],
@@ -468,7 +482,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     const url = new URL(wsUrl);
     const schemaVer = params.schemaVersion ?? this._schemaVersion;
     url.searchParams.set("clientId", params.clientId);
-    url.searchParams.set("syncGroups", params.syncGroups.join(","));
+    if (params.syncGroups !== "all") url.searchParams.set("syncGroups", params.syncGroups.join(","));
     url.searchParams.set("lastSeq", String(params.lastSeq));
     url.searchParams.set("schemaVersion", String(schemaVer));
     if (params.partitionSeqs && Object.keys(params.partitionSeqs).length > 0) {
@@ -553,14 +567,14 @@ export class WebSocketSyncTransport implements SyncTransport {
           capabilities: ["stream_relay"],
           clientId: params.clientId,
           userId: params.userId,
-          syncGroups: params.syncGroups,
+          ...askedGroups(params.syncGroups),
           lastSeq: params.lastSeq,
           partitionSeqs: params.partitionSeqs,
           subscriptions: params.subscriptions,
           schemaVersion: schemaVer,
         };
         this.sendFrame(ws, hello);
-        if (!waiting) void complete(params.syncGroups);
+        if (!waiting) void complete([]);
         else {
           // A server that cannot read the head (Syncbase Cloud) answers this without the hello_ack capability.
           this.sendFrame(ws, { type: "subscribe", subscriptions: params.subscriptions, ackId: 0 });
@@ -786,9 +800,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     await acked;
   }
 
-  async fetchBootstrap(syncGroups: string[], schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
+  async fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
     const res = await fetchWhileReceiving(
-      `${this._baseUrl}/bootstrap?syncGroups=${encodeURIComponent(checkedSyncGroups(syncGroups).join(","))}`,
+      `${this._baseUrl}/bootstrap?${new URLSearchParams(groupsParam(syncGroups))}`,
       { headers: this.authHeaders(schemaVersion), signal }, this.handshakeTimeoutMs,
     );
     signal?.throwIfAborted();
@@ -801,7 +815,7 @@ export class WebSocketSyncTransport implements SyncTransport {
       model: params.model,
       index: params.indexName,
       value: params.keyValue,
-      syncGroups: checkedSyncGroups(params.syncGroups).join(","),
+      ...groupsParam(params.syncGroups),
     });
     const res = await fetchWhileReceiving(`${this._baseUrl}/partial?${qs.toString()}`, {
       headers: this.authHeaders(params.schemaVersion), signal,
@@ -820,7 +834,7 @@ export class WebSocketSyncTransport implements SyncTransport {
         model: r.model,
         indexName: r.indexName,
         keyValue: r.keyValue,
-        syncGroups: checkedSyncGroups(r.syncGroups),
+        ...askedGroups(r.syncGroups),
       })),
     };
     const headers: Record<string, string> = {
@@ -845,12 +859,12 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   async fetchDelta(
     lastSeq: number,
-    syncGroups: string[],
+    syncGroups: SyncGroups,
     options?: import("./types.ts").DeltaOptions & { schemaVersion?: number; signal?: AbortSignal },
   ): Promise<ServerBatch> {
     const qs = new URLSearchParams({
       lastSeq: String(lastSeq),
-      syncGroups: checkedSyncGroups(syncGroups).join(","),
+      ...groupsParam(syncGroups),
     });
     if (options?.limit) qs.set("limit", String(options.limit));
     // Servers refuse a URL over about 16 KB, so a large set goes in the body.
@@ -878,18 +892,18 @@ export class WebSocketSyncTransport implements SyncTransport {
   async remoteQuery(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[]; signal?: AbortSignal },
+    opts?: { syncGroups?: SyncGroups; signal?: AbortSignal },
   ): Promise<QueryResult & AnswerHead> {
-    const body = opts?.syncGroups ? { spec, syncGroups: checkedSyncGroups(opts.syncGroups) } : { spec };
+    const body = { spec, ...askedGroups(opts?.syncGroups) };
     return this.postDeclarative("/query", body, "Remote query", schemaVersion, opts?.signal);
   }
 
   async remoteAggregate(
     spec: QuerySpec,
     schemaVersion?: number,
-    opts?: { syncGroups?: string[]; signal?: AbortSignal },
+    opts?: { syncGroups?: SyncGroups; signal?: AbortSignal },
   ): Promise<AggregateResult & AnswerHead> {
-    const body = opts?.syncGroups ? { spec, syncGroups: checkedSyncGroups(opts.syncGroups) } : { spec };
+    const body = { spec, ...askedGroups(opts?.syncGroups) };
     return this.postDeclarative("/aggregate", body, "Remote aggregate", schemaVersion, opts?.signal);
   }
 
@@ -1067,12 +1081,12 @@ export interface InMemoryServerBackend {
     syncGroups: string[],
     mutations: PendingMutation[],
   ): Promise<ServerBatch>;
-  fetchBootstrap(syncGroups: string[]): Promise<BootstrapResult>;
+  fetchBootstrap(syncGroups: SyncGroups): Promise<BootstrapResult>;
   fetchPartial(params: {
     model: string;
     indexName: string;
     keyValue: string;
-    syncGroups: string[];
+    syncGroups: SyncGroups;
   }): Promise<PartialLoadResult>;
   fetchPartialBatch?(requests: PartialLoadRequest[]): Promise<PartialLoadResult[]>;
   fetchDelta(afterSeq: number, syncGroups: string[]): Promise<ServerBatch>;
@@ -1154,11 +1168,13 @@ export class InMemorySyncTransport implements SyncTransport {
   async connect(params: {
     clientId: string;
     userId: string;
-    syncGroups: string[];
+    syncGroups: SyncGroups;
     lastSeq: number;
     subscriptions: number[];
     repair?(syncGroups: string[]): Promise<void>;
   }): Promise<void> {
+    // It has no users whose groups it could look up.
+    if (params.syncGroups === "all") throw new Error("the in-memory hub needs the names of the sync groups");
     this._userId = params.userId;
     this._connectionId = params.clientId;
     this._syncGroups = [...params.syncGroups];
@@ -1220,7 +1236,7 @@ export class InMemorySyncTransport implements SyncTransport {
     // Subscription filtering handled by server/FanoutDO.
   }
 
-  async fetchBootstrap(syncGroups: string[]): Promise<BootstrapResult> {
+  async fetchBootstrap(syncGroups: SyncGroups): Promise<BootstrapResult> {
     if (this.delayMs > 0) await sleep(this.delayMs);
     return this._backend.fetchBootstrap(syncGroups);
   }

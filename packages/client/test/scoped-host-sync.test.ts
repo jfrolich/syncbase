@@ -16,7 +16,7 @@ test("a cold room repairs after both its first snapshot and a trimmed delta", as
     cursors.push(after);
     return { headSeq: 3, events: [], rejected: [], rebootstrapRequired: after === 1 };
   };
-  upstream.connect = async params => { await params.repair!(params.syncGroups, { headSeq: 3 }); };
+  upstream.connect = async params => { await params.repair!(params.syncGroups as string[], { headSeq: 3 }); };
   store.attachScope(key);
   await wait("live");
   expect(cursors).toEqual([1, 2]);
@@ -174,7 +174,6 @@ test("a clear also forgets which rooms the user opened", async () => {
   await store.connect();
   await settle();
   await store.flushPersistence();
-  expect(saved()).toContain("allGroups");
   expect(saved()).not.toContain(key);
   host.host.dispose();
 });

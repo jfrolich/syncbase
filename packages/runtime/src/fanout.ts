@@ -326,7 +326,7 @@ export class WorkspaceFanout implements FanoutTarget {
             return;
           }
           att.syncGroups = resolveEffectiveGroups(att.syncGroups, msg.syncGroups, att.allSyncGroups);
-          if (msg.syncGroups.length) att.allSyncGroups = false;
+          att.allSyncGroups = false;
         }
         if (this.scope && !scopeAclAllows(this.scope.acl(), att.syncGroups)) {
           ws.close(1008, "scope revoked");

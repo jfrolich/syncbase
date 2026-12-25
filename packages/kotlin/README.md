@@ -42,9 +42,9 @@ client.revision.collect {
 
 **Connect.** `connect()` loads the server's state, or only the changes since the saved replica, and throws when that fails. After that the client stays connected and reconnects by itself until `disconnect()` or `close()`. `connectionState`, `headSeq`, `partitionSeqs`, `pendingCount`, `rejections`, `idClashes` and `lastError` are `StateFlow`s.
 
-**Sign out.** `clear()` forgets everything saved: the rows and the unsent writes, which `rejections` reports. The client is offline after it, and nothing loads until `connect()`. Call it before another user gets the same `storageDir`, or that user's client sends the writes left there.
+**Sign out.** `clear()` forgets everything saved: the rows, the named overlays, and the unsent writes, which `rejections` reports. The client is offline after it, and nothing loads until `connect()`. Call it before another user gets the same `storageDir`, or that user's client sends the writes left there.
 
-**Sync groups.** The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write.
+**Sync groups.** `syncGroups = null`, the default, asks for every group the user has; an empty list for rows without a group only. The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write.
 
 **Read.** `row(model, id)` and `query(spec)` read the local replica and return plain JSON. `query` takes the web client's `QuerySpec`. `revision` changes whenever the replica does, so read again when it emits.
 

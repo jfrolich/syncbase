@@ -82,7 +82,8 @@ data class SyncbaseClientConfig(
     val schemaJson: String,
     val userId: String,
     val token: String? = null,
-    val syncGroups: List<String> = emptyList(),
+    /** The sync groups to sync: `null` is every one the user has, an empty list only rows without a group. */
+    val syncGroups: List<String>? = null,
     val storageDir: String? = null,
     val schemaVersion: UInt = 1u,
     /** Each model's sync group templates (`"board:{boardId}"`): `create` fills a row's groups from them. */
@@ -106,7 +107,7 @@ data class SyncbaseClientConfig(
             lockfileJson: String,
             userId: String,
             token: String? = null,
-            syncGroups: List<String> = emptyList(),
+            syncGroups: List<String>? = null,
             storageDir: String? = null,
             partitionOf: ((model: String, fields: JSONObject, syncGroups: List<String>) -> String?)? = null,
         ): SyncbaseClientConfig {
@@ -146,7 +147,8 @@ class SyncbaseHttpException(val status: Int, path: String, body: String) :
  * The server answered for fewer sync groups than the replica holds, so the answer is not used and the
  * client connects again: the hello tells whether the user lost one.
  */
-internal class ShortAnswerException(path: String) : IOException("$path covers fewer sync groups than the replica")
+internal class ShortAnswerException(path: String) :
+    IOException("$path: the user's access changed since the last connection: connect to load these rows")
 
 /** The server no longer speaks to this version of the app's schema. */
 class SyncbaseUpgradeRequiredException(reason: String) : IOException("upgrade required: $reason")
@@ -216,7 +218,7 @@ class SyncbaseClient(
     private val engine: SyncbaseNativeEngine
 
     init {
-        validateGroups(config.syncGroups)
+        validateGroups(config.syncGroups.orEmpty())
         engine = SyncbaseNativeEngine.openWithCommands(
             schemaJson = config.schemaJson,
             storageDir = config.storageDir,
@@ -449,7 +451,7 @@ class SyncbaseClient(
                 put("type", "hello")
                 put("clientId", clientId)
                 put("userId", config.userId)
-                put("syncGroups", JSONArray(config.syncGroups))
+                putOpt("syncGroups", config.syncGroups?.let { JSONArray(it) })
                 put("lastSeq", engine.headSeq().toLong())
                 put("partitionSeqs", JSONObject(heldPartitions()))
                 put("subscriptions", subscriptions())
@@ -470,7 +472,7 @@ class SyncbaseClient(
                 // The user may have lost or gained groups since the replica was saved.
                 val given = ack.givenGroups()
                 granted = given
-                val lacks = JSONObject(engine.confirmGroups(config.syncGroups, given)).getBoolean("lacks")
+                val lacks = JSONObject(engine.confirmGroups(given)).getBoolean("lacks")
                 changed()
                 if (lost || lacks) bootstrap()
                 catchUp(if (ack.has("headSeq")) ack.getLong("headSeq") else null, vector)
@@ -569,7 +571,7 @@ class SyncbaseClient(
     }
 
     /** Which of the groups asked for the user has, as the server says in an answer. */
-    private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups
+    private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups.orEmpty()
 
     /** Refuse an answer that covers fewer sync groups than `target` holds, and connect again. */
     private fun JSONObject.checked(path: String, target: SyncbaseNativeEngine): JSONObject {
@@ -582,9 +584,8 @@ class SyncbaseClient(
     }
 
     /** `groups` is for `syncbase-server --dev-auth`, which takes the user's groups from the client. */
-    private val groupsParam get() = config.syncGroups.joinToString(",").let {
-        if (it.isEmpty()) emptyMap() else mapOf("syncGroups" to it, "groups" to it)
-    }
+    private val groupsParam get() =
+        config.syncGroups?.joinToString(",")?.let { mapOf("syncGroups" to it, "groups" to it) }.orEmpty()
 
     // --- Sync (every function below runs with `replica` held) ---
 
@@ -594,18 +595,16 @@ class SyncbaseClient(
      */
     private suspend fun bootstrap() = engine.beginLoad().use { load ->
         val instant = fetch("sync/bootstrap")
+        // It covers the groups the connection's hello named and no more: one the user got since may send
+        // no events here, so the next hello must load it again.
+        val granted = granted
+        if (granted != null && !instant.givenGroups().containsAll(granted)) throw ShortAnswerException("sync/bootstrap")
         load.loadSnapshot(
             engineRowsFromServer(instant.getJSONArray("rows").toString()),
             instant.getLong("headSeq").toULong(),
             (instant.optJSONObject("partitionSeqs") ?: JSONObject()).toString(),
-            instant.givenGroups(),
+            granted ?: instant.givenGroups(),
         )
-        // The connection sends no event of a group its hello did not name, so its rows stay out too.
-        // A client that asks for no group gets the events of all it may read.
-        val granted = granted
-        if (granted != null && config.syncGroups.isNotEmpty() && JSONObject(load.confirmGroups(granted, granted)).getBoolean("lacks")) {
-            throw ShortAnswerException("sync/bootstrap")
-        }
         val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
         fetchSlices(slices, load)
         // The lists were read after the bootstrap: with the changes between, no commit shows in part.
@@ -622,7 +621,7 @@ class SyncbaseClient(
             if (cleared) throw IOException("the replica was cleared: connect before loading rows")
             val requests = part.map {
                 JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.key)
-                    .put("syncGroups", JSONArray(config.syncGroups))
+                    .putOpt("syncGroups", config.syncGroups?.let { JSONArray(it) })
             }
             val results = fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests))).getJSONArray("results").objects()
             part.zip(results) { slice, answer ->
@@ -698,8 +697,8 @@ class SyncbaseClient(
         when (frame.optString("type")) {
             "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
             "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
-            "revoke" -> frame.optJSONArray("removedGroups")?.let {
-                val allowed = (granted ?: config.syncGroups) - it.strings().toSet()
+            "revoke" -> granted?.let {
+                val allowed = it - frame.optJSONArray("removedGroups")?.strings().orEmpty().toSet()
                 granted = allowed
                 replica.withLock { engine.purgeUnauthorizedRows(allowed) }
                 changed()

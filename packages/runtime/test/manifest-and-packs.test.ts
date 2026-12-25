@@ -753,12 +753,12 @@ describe("authorized page prefixes", () => {
     transport.connect = async p => { repair = p.repair!; };
     // A whole-model window also follows x outside the loaded slice, so
     // SQLite sends the entering patch rather than synthesizing a full put.
-    transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
+    transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed as string[], {
       ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
     });
     let fail = "throw";
     transport.fetchPartial = async req => {
-      const result = await edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      const result = await edge.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
       if (req.indexName === "id" && req.keyValue === rid("x")) {
         if (fail === "throw") throw Error("point read failed");
         if (fail === "behind") return { ...result, rows: [], firstSeq: 3 };
@@ -814,10 +814,10 @@ describe("authorized page prefixes", () => {
       const { transport } = emittingTransport({ headSeq: 1 });
       let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
       transport.connect = async p => { repair = p.repair!; };
-      transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed, {
+      transport.fetchDelta = (after, allowed, opts) => seq.readDelta(after, allowed as string[], {
         ...opts, limit: pageSize, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
       });
-      transport.fetchPartial = req => edge.readPartial({ ...req, workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
+      transport.fetchPartial = req => edge.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", schema: partial, tail: model => seq.readTail(model) });
       const { host } = createInProcessHost({ schema: partial, wasm: hostWasm, dbName: `${how}-${pageSize}`, transport,
         opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
       await host.sync.connect("tab", { userId: "u", clientId: "c", schemaVersion: 1, syncGroups: ["team:a"] });
@@ -846,12 +846,12 @@ describe("authorized page prefixes", () => {
     const { transport } = emittingTransport({ headSeq: 9, partitionSeqs: { "team:a": 1, "team:b": 9 } });
     let repair!: NonNullable<Parameters<typeof transport.connect>[0]["repair"]>;
     transport.connect = async p => { repair = p.repair!; };
-    transport.fetchDelta = (after, allowed, opts) => router.readDelta(after, allowed, {
+    transport.fetchDelta = (after, allowed, opts) => router.readDelta(after, allowed as string[], {
       ...opts, subscriptions: [...opts?.subscriptions ?? [], modelSubscriptionHash("Issue")],
     });
     const covered: unknown[] = [];
     transport.fetchPartial = async req => {
-      const result = await edge.readPartial({ ...req, workspaceId: "ws", partitionIds: ALL_GROUPS, schema: partial, tail: (model, ids) => router.readTail(model, ids) });
+      const result = await edge.readPartial({ ...req, syncGroups: req.syncGroups as string[], workspaceId: "ws", partitionIds: ALL_GROUPS, schema: partial, tail: (model, ids) => router.readTail(model, ids) });
       covered.push(result.partitionSeqs);
       return result;
     };

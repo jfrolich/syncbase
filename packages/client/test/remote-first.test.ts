@@ -26,6 +26,7 @@ import {
   type RustWasmModule,
 } from "../src/index.ts";
 import { createMultiTabEnv } from "./multi-tab-env.ts";
+import { modelSlice } from "../src/host-sync.ts";
 import { rid } from "./rid.ts";
 
 @model({ name: "Team", loadStrategy: "instant" })
@@ -55,7 +56,7 @@ function setup(rows = 30, opfs = memoryOpfs()) {
 }
 
 /** A host on `opfs` (a new session of the app when the replica was saved there) and its tab. */
-function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, opfsOptions: OpfsWorkerHostOptions = {}) {
+function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, opfsOptions: OpfsWorkerHostOptions = {}, syncGroups = ["g:1"]) {
   const transport = srv.transport();
   const host = createInProcessHost({
     schema,
@@ -65,7 +66,7 @@ function open(srv: ScriptedServer, opfs: ReturnType<typeof memoryOpfs>, opfsOpti
     retryBaseDelayMs: 15,
     opfsOptions: { getOpfsRoot: async () => opfs, idleFlushMs: 0, ...opfsOptions },
   });
-  const store = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups: ["g:1"] });
+  const store = new SyncedStore({ models: [Team, Issue], host: { connect: () => host.connect(), dbName: "remote-first", upstream: true }, syncGroups });
   const quiet = async () => {
     for (let i = 0; i < 3; i++) {
       await host.settled();
@@ -304,13 +305,11 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   });
 
-  test.each([false, true])("a list answer goes in without the row the server took away meanwhile (during catch-up: %s)", async duringCatchUp => {
+  test("a list answer goes in without the row the server took away meanwhile", async () => {
     const { srv, host, transport, held, close } = setup(0);
     const sync = host.host.sync;
-    if (duringCatchUp) await sync.connect("tab", params);
-    transport.holding = duringCatchUp;
     srv.commit([put("x", "eng", 1)]);
-    if (!duringCatchUp) await sync.connect("tab", params);
+    await sync.connect("tab", params);
     const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const fetch = transport.fetchPartial.bind(transport);
     transport.fetchPartial = async req => {
@@ -328,6 +327,85 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     expect(transport.calls.partial).toBe(1);
     expect(held()).toEqual([]);
     expect(sync.sliceLoaded(host.host.opfsHost!, slice)).toBeTrue();
+    close();
+  });
+
+  test("rows the app evicts stay out of a read that is on its way", async () => {
+    const { srv, store, transport, held, close } = setup(0);
+    srv.commit([put("x", "eng", 1)]);
+    await store.connect();
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchPartial.bind(transport);
+    transport.fetchPartial = async req => {
+      const result = await fetch(req);
+      started.resolve();
+      await release.promise;
+      return result;
+    };
+    const load = store.load(Issue, "x");
+    await started.promise;
+    // The app knows of the lost access before the server's own event arrives.
+    transport.holding = true;
+    srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: {}, syncGroups: ["other"] } }]);
+    expect(await store.evictRows([{ model: "Issue", id: "x" }], srv.seq)).toBe(0);
+    release.resolve();
+    expect(await load).toBeUndefined();
+    expect(held()).toEqual([]);
+    close();
+  });
+
+  test.each(["query", "reconnect"])("a list loaded while a catch-up for a %s is on its way misses no change of its rows", async (why) => {
+    const { srv, host, transport, store, quiet, close } = setup(0);
+    srv.commit([put(rid("n"), "des", 1, "old")]);
+    // Its hello names no head, so nothing says how far a catch-up must go.
+    srv.headless = true;
+    await store.connect();
+    await quiet();
+    // Of a list nobody follows: the client does not hear of it, and its cursor stays behind.
+    srv.commit([put(rid("q"), "ops", 1)]);
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const fetch = transport.fetchDelta.bind(transport);
+    let held = true;
+    transport.fetchDelta = async (...args) => {
+      if (held) { held = false; started.resolve(); await release.promise; }
+      return fetch(...args);
+    };
+    let view = { stop() {} };
+    if (why === "query") view = watch(() => store.query(Issue).where("teamId", "ops").orderBy("prio").limit(5).all());
+    else { transport.drop(); transport.restore(); }
+    await started.promise;
+    const load = host.host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "des" }]);
+    await Bun.sleep(5);
+    srv.commit([{ op: { op: "patch", model: "Issue", id: rid("n"), fields: { title: "new" } } as MutationOp }]);
+    release.resolve();
+    await load;
+    for (let i = 0; i < 200 && !transport.connected; i++) await Bun.sleep(1);
+    await quiet();
+    expect((decodeRow(host.host.opfsHost!.engine!.get("Issue", rid("n"))!).fields.title as { value: unknown }).value).toBe("new");
+    view.stop();
+    close();
+  });
+
+  test("a load after the user lost a group waits for the connection being made, and offline says to connect", async () => {
+    const srv = new ScriptedServer(wasm, schema, [], { access: ["g:1", "g:2"] });
+    srv.commit([put(rid("x"), "eng", 1)]);
+    const { host, transport, quiet, close, store } = open(srv, memoryOpfs(), {}, ["g:1", "g:2"]);
+    await store.connect();
+    await quiet();
+    store.disconnect();
+    await quiet();
+    srv.access!.delete("g:2");
+    const load = () => [store.load(Issue, rid("x")).then(Boolean, String), host.host.sync.loadPartial([slice]).then(() => true, String)];
+    for (const answer of await Promise.all(load())) expect(answer).toContain("connect to load these rows");
+    const connect = transport.connect.bind(transport), release = Promise.withResolvers<void>();
+    transport.connect = async (p) => { await release.promise; return connect(p); };
+    const online = store.connect();
+    await Bun.sleep(5);
+    const loads = load();
+    await Bun.sleep(5);
+    release.resolve();
+    await online;
+    expect(await Promise.all(loads)).toEqual([true, true]);
     close();
   });
 
@@ -419,6 +497,8 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     upstream.connect = async p => { repair = p.repair!; };
     await sync.connect("tab", params);
     await sync.loadPartial([slice]);
+    // The host follows the model, so the event comes as it was written, without the rest of the row.
+    await sync.trackWindow(modelSlice("Issue"));
     const before = srv.seq;
     srv.commit([{ op: { op: "patch", model: "Issue", id: "x", fields: { teamId: "eng" } } }]);
     const fetch = transport.fetchPartial.bind(transport);
@@ -441,7 +521,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const requests: string[][] = [];
     transport.fetchPartial = async req => {
-      requests.push(req.syncGroups);
+      requests.push(req.syncGroups as string[]);
       const page = srv.partial(req);
       started.resolve();
       await release.promise;
@@ -491,7 +571,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
   test("a view shows the server's answer; the replica holds the rows it names, not the slice", async () => {
     const { srv, transport, host, store, quiet, held, close } = setup();
     let subscribed: number[] = [];
-    (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (subscribed = hashes);
+    (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (transport.subscriptions = subscribed = hashes);
     await store.connect();
     const view = watch(engView(store));
     await quiet();
@@ -840,7 +920,7 @@ describe("views of partial models never download their slice (RFC 0004 section 6
   test("a query that names no slice shows the rows the replica holds, then the server's answer, and follows the model", async () => {
     const { srv, transport, store, quiet, close } = setup();
     let subscribed: number[] = [];
-    (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (subscribed = hashes);
+    (transport as { updateSubscriptions(hashes: number[]): Promise<void> }).updateSubscriptions = async (hashes) => void (transport.subscriptions = subscribed = hashes);
     await store.connect();
     // The replica holds the rows of a view of one team.
     const team = watch(engView(store));

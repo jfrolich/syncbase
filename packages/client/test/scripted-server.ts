@@ -7,11 +7,13 @@
  * cursors).
  *
  * `transport()` is the `SyncTransport` of one host: bootstrap, catch-up
- * deltas (paged, filtered by sync groups, evictions for rows that left
- * them), partial loads, live batches and rejects, acknowledgements of
- * writes it already committed.
+ * deltas (paged), partial loads, live batches and rejects, acknowledgements of
+ * writes it already committed. Catch-ups and live batches carry what the
+ * client's sync groups and its subscriptions let through, by the runtime's
+ * own filter (`DeltaFold`).
  */
 import {
+  type AnswerHead,
   type BootstrapResult,
   type CommandDefinition,
   type CommittedEvent,
@@ -25,9 +27,11 @@ import {
   type PendingMutation,
   type RowKey,
   type RowState,
+  type SyncHead,
   type RustWasmEngineInstance,
   type RustWasmModule,
   type SchemaDescriptor,
+  type SyncGroups,
   type ServerBatch,
   type SyncTransport,
   commandApply,
@@ -38,23 +42,17 @@ import {
 } from "../src/index.ts";
 import { queryResultFromFrame } from "../src/engine-binding.ts";
 import { fromWireAggregateResult, toWireQuerySpec, type AggregateResult, type QueryResult, type QuerySpec, type WireAggregateResult } from "../src/query-types.ts";
-
-interface LogEvent extends CommittedEvent {
-  /** Row groups after the event (who sees it). */
-  groups: string[];
-  /** Row groups before it (a row that left a client's groups is evicted there). */
-  before: string[];
-  /** The row after the event, whole (what a client whose groups it just entered gets). */
-  whole: MutationOp | null;
-  key: RowKey;
-}
+import { buildFullRowSyncOp, computeRowSubHashes } from "../../runtime/src/commit-pipeline.ts";
+import { DeltaFold } from "../../runtime/src/pack.ts";
 
 const visibleTo = (groups: readonly string[], allowed: ReadonlySet<string>) => groups.length === 0 || groups.some((g) => allowed.has(g));
 
 export class ScriptedServer {
   readonly engine: RustWasmEngineInstance;
   seq = 0;
-  readonly log: LogEvent[] = [];
+  readonly log: CommittedEvent[] = [];
+  /** The row each event of `log` names, after it (`null`: deleted). */
+  readonly rowAfter: Array<RowState | null> = [];
   /** Catch-up below this seq is gone: a client behind it must bootstrap again. */
   trimmedBelow = 0;
   /** Committed client event ids -> seq (dedup of re-sent writes). */
@@ -72,8 +70,10 @@ export class ScriptedServer {
   readonly partitionSeqs: PartitionCursorMap = {};
   /** Fail the next connect / fetches (an outage). */
   down = false;
-  /** The sync groups the user has (`null`: all). */
+  /** The sync groups the user has (`null`: it may read every group). */
   access: Set<string> | null;
+  /** Answer a hello as a server that cannot read its head does (Syncbase Cloud). */
+  headless = false;
   private readonly commands = new Map<string, CommandDefinition<any>>();
 
   /**
@@ -119,7 +119,7 @@ export class ScriptedServer {
   lapse: string | null = null;
 
   /** The groups one HTTP answer covers. */
-  private authorize(groups: readonly string[]): string[] {
+  private authorize(groups: SyncGroups): string[] {
     for (const b of this.between.splice(0)) {
       if (b.answers-- > 0) this.between.push(b);
       else b.run();
@@ -130,13 +130,19 @@ export class ScriptedServer {
   }
 
   /** Every answer says which groups it covers. */
-  private covers(given: string[]): { syncGroups?: string[] } {
-    return this.access ? { syncGroups: given } : {};
+  private covers(asked: SyncGroups, given: string[]): { syncGroups?: string[] } {
+    return this.access || asked === "all" ? { syncGroups: given } : {};
   }
 
   /** Those of `groups` the user has. */
-  given(groups: readonly string[]): string[] {
+  given(groups: SyncGroups): string[] {
+    if (groups === "all") return [...this.access ?? new Set(this.live().flatMap((r) => r.row.syncGroups))].sort();
     return groups.filter((g) => !this.access || this.access.has(g));
+  }
+
+  /** What of the log a client gets that asked for `asked` and was given `given`. */
+  fold(asked: SyncGroups, given: string[], options: { subscriptions?: number[]; limit?: number }): DeltaFold {
+    return new DeltaFold(asked === "all" && !this.access ? undefined : given, 0, options);
   }
 
   /** `schema`: of the app's build that connects (it may lack a model, or hold one partially that the server's schema has whole). */
@@ -144,15 +150,6 @@ export class ScriptedServer {
     const t = new ScriptedTransport(this, schema);
     this.transports.add(t);
     return t;
-  }
-
-  /** A put of the row's current scalar state (a row entering a client's groups arrives whole). */
-  wholeRow(key: RowKey): MutationOp | null {
-    const row = this.row(key);
-    if (!row || isRowDeleted(row)) return null;
-    const fields: Record<string, unknown> = {};
-    for (const [f, v] of Object.entries(row.fields)) if (v.kind === "scalar") fields[f] = v.value;
-    return { op: "put", model: key.model, id: key.id, fields, syncGroups: [...row.syncGroups] } as MutationOp;
   }
 
   row(key: RowKey): RowState | null {
@@ -196,56 +193,67 @@ export class ScriptedServer {
   /** Commit events (another client's writes, or received ones) and deliver them live. */
   commit(ops: Array<Pick<CommittedEvent, "op"> & { clientEventId?: string | null }>): ServerBatch[] {
     const batches: ServerBatch[] = [];
-    const events: LogEvent[] = [];
+    const events: CommittedEvent[] = [];
     for (const { op: written, clientEventId } of ops) {
       const op = this.expand(written);
       if (!op) continue;
-      const key = { model: op.model, id: op.id };
-      const before = this.row(key)?.syncGroups ?? [];
-      const pid = this.partitionOf(key);
+      const pid = this.partitionOf(op);
       const seq = pid ? ++this.partitionSeqs[pid]! : ++this.seq;
+      const prims = op.op === "batch" ? op.ops : [op];
+      const rows = new Map(prims.map((o) => [`${o.model}\u0000${o.id}`, { key: { model: o.model, id: o.id }, prev: this.row(o) }]));
       this._live = null;
       this.engine.applyServerBatch(
         JSON.stringify({ events: [{ seq, partitionId: pid, clientEventId: clientEventId ?? null, op: opToRustJson(op) }],
           rejected: [], headSeq: seq, partitionSeqs: pid ? { [pid]: seq } : undefined }),
       );
-      const after = this.row(key);
-      const ev: LogEvent = {
-        seq,
-        clientEventId: clientEventId ?? null,
-        op: this.stamp(op),
-        groups: after?.syncGroups ?? [],
-        before,
-        key,
-        whole: this.wholeRow(key),
-        ...(pid ? { partitionId: pid } : {}),
-      };
+      const ev = this.route({ seq, clientEventId: clientEventId ?? null, op, ...(pid ? { partitionId: pid } : {}) }, prims, [...rows.values()]);
       if (clientEventId) this.committed.set(clientEventId, seq);
       this.log.push(ev);
+      const row = this.row(op);
+      this.rowAfter.push(row && !isRowDeleted(row) ? row : null);
       events.push(ev);
     }
     // One commit call is one batch per connection (as a sequencer flushes a group of writes).
     for (const t of this.transports) {
       const b = t.batchFor(events);
       if (b) batches.push(b);
-      // As the runtime's fanout: a write whose event the connection does not get is acknowledged.
-      for (const ev of events) if (ev.clientEventId && !shownTo(ev, new Set(t.groups))) t.ack(ev.clientEventId);
     }
     return batches;
   }
 
   /**
-   * An expanded command's ops on other rows carry those rows' groups after the event, as the
-   * runtime's commit pipeline stamps them, so each goes only where its row is visible.
+   * The event with the groups and subscriptions of each row it changed, before and after, as the
+   * runtime's commit pipeline records them (`finishEvent`): a row that gained a group goes out whole.
    */
-  private stamp(op: MutationOp): MutationOp {
-    if (op.op !== "batch") return op;
-    const ops = op.ops.map((o) => {
-      if ((o.model === op.model && o.id === op.id) || ((o as { syncGroups?: string[] }).syncGroups?.length ?? 0) > 0) return o;
-      const groups = this.row({ model: o.model, id: o.id })?.syncGroups ?? [];
-      return groups.length > 0 ? ({ ...o, syncGroups: [...groups] } as MutationOp) : o;
-    });
-    return { ...op, ops };
+  private route(ev: CommittedEvent, prims: MutationOp[], rows: Array<{ key: RowKey; prev: RowState | null }>): CommittedEvent {
+    const routes: NonNullable<CommittedEvent["routes"]> = [];
+    const ops: MutationOp[] = [];
+    let syncGroups: string[] | undefined;
+    for (const { key: { model, id }, prev } of rows) {
+      const raw = this.row({ model, id });
+      const live = raw && !isRowDeleted(raw) ? raw : null;
+      const hashes = (row: RowState | null) => computeRowSubHashes(this.schema, model, id, row);
+      const before = prev && !isRowDeleted(prev) ? { groups: prev.syncGroups, hashes: hashes(prev) } : null;
+      const groups = live?.syncGroups ?? before?.groups ?? raw?.syncGroups ?? [];
+      const after = { groups, hashes: hashes(live ?? prev) };
+      const full = live && prev ? buildFullRowSyncOp(model, id, live, groups, "put")! : null;
+      const gained = full && (!before || (before.groups.length > 0 && (groups.length === 0 || groups.some((g) => !before.groups.includes(g)))));
+      routes.push({ model, id, before, after, ...(full && !gained && after.hashes.some((h) => !before!.hashes.includes(h)) && { full }) });
+      const own = model === ev.op.model && id === ev.op.id;
+      if (own && groups.length > 0) syncGroups = groups;
+      if (gained) {
+        ops.push(...(full.op === "batch" ? full.ops : [full]));
+        // An empty group list on a put keeps the old groups.
+        if (groups.length === 0 && prev!.syncGroups.length > 0) ops.push({ op: "patch", model, id, fields: {}, syncGroups: [] });
+        continue;
+      }
+      for (const op of prims) {
+        if (op.model !== model || op.id !== id) continue;
+        ops.push(!own && groups.length > 0 && op.syncGroups === undefined ? { ...op, syncGroups: [...groups] } : op);
+      }
+    }
+    const op = ev.op.op !== "batch" && ops.length === 1 ? ops[0]! : { op: "batch" as const, model: ev.op.model, id: ev.op.id, ops, ...(syncGroups && { syncGroups }) };
+    return { ...ev, op, routes, ...(syncGroups && { syncGroups: [...syncGroups] }) };
   }
 
   /** Process received writes: commit (or reject, by `decide`) each in order; re-sent ones are acknowledged. */
@@ -293,50 +301,47 @@ export class ScriptedServer {
     return visibleTo(target, allowed);
   }
 
-  /** Catch-up after `lastSeq` (or the partition cursors) for `groups`. */
-  delta(lastSeq: number, groups: readonly string[], opts: { limit?: number; partitionSeqs?: PartitionCursorMap }): ServerBatch {
+  /** Catch-up after `lastSeq` (or the partition cursors) for `groups`, up to `through`. */
+  delta(lastSeq: number, groups: SyncGroups, opts: { limit?: number; partitionSeqs?: PartitionCursorMap; subscriptions?: number[]; through?: SyncHead } = {}): ServerBatch {
     const given = this.authorize(groups);
-    const covers = this.covers(given);
-    const allowed = new Set(given);
-    const limit = opts.limit ?? 250;
+    const covers = this.covers(groups, given);
+    const { limit = 250, subscriptions, through } = opts;
+    const fold = () => this.fold(groups, given, { subscriptions });
     if (this.partitions) {
       const cursors = opts.partitionSeqs ?? {};
       const behind = this.partitions.filter((p) => (cursors[p] ?? 0) < this.trimmedBelow && (cursors[p] ?? 0) < this.partitionSeqs[p]!);
       if (behind.length > 0) return { events: [], rejected: [], headSeq: 0, rebootstrapRequired: true, rebootstrapPartitions: behind, ...covers };
-      const events: CommittedEvent[] = [];
-      const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
+      const end = Object.fromEntries(this.partitions.map((p) => [p, Math.min(this.partitionSeqs[p]!, through ? through.partitionSeqs?.[p] ?? 0 : Infinity)]));
+      const folds = new Map(this.partitions.map((p) => [p, fold()]));
       const next: PartitionCursorMap = { ...cursors };
+      let left = limit;
       for (const ev of this.log) {
-        if (!ev.partitionId || ev.seq <= (cursors[ev.partitionId] ?? 0)) continue;
-        if (events.length >= limit) break;
-        next[ev.partitionId] = ev.seq;
-        const shown = shownTo(ev, allowed);
-        if (shown) events.push(shown);
-        if (visibleTo(ev.groups, allowed)) giveBack(evicted, ev);
-        else if (visibleTo(ev.before, allowed)) evicted.push({ ...ev.key, partitionId: ev.partitionId, seq: ev.seq });
+        const p = ev.partitionId!;
+        if (ev.seq <= (cursors[p] ?? 0) || ev.seq > end[p]!) continue;
+        if (left-- === 0) break;
+        next[p] = ev.seq;
+        folds.get(p)!.push(ev);
       }
-      const more = this.log.some((ev) => ev.partitionId && ev.seq > (next[ev.partitionId] ?? 0));
-      for (const p of this.partitions) if (!more) next[p] = this.partitionSeqs[p]!;
-      return { events, rejected: [], headSeq: 0, partitionSeqs: next, hasMore: more, ...covers, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
+      const hasMore = left < 0;
+      if (!hasMore) for (const p of this.partitions) next[p] = Math.max(next[p] ?? 0, end[p]!);
+      const evictedKeys = [...folds].flatMap(([p, f]) => f.evictions(p));
+      return { events: [...folds.values()].flatMap((f) => f.events), rejected: [], headSeq: 0, partitionSeqs: next, hasMore, ...covers, ...(evictedKeys.length > 0 && { evictedKeys }) };
     }
     if (lastSeq < this.trimmedBelow) return { events: [], rejected: [], headSeq: this.seq, rebootstrapRequired: true, ...covers };
-    const after = this.log.filter((ev) => ev.seq > lastSeq);
-    const page = after.slice(0, limit);
-    const events = page.map((ev) => shownTo(ev, allowed)).filter((ev): ev is CommittedEvent => ev !== null);
-    const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
-    for (const ev of page) {
-      if (visibleTo(ev.groups, allowed)) giveBack(evicted, ev);
-      else if (visibleTo(ev.before, allowed)) evicted.push({ ...ev.key, seq: ev.seq });
-    }
-    const hasMore = after.length > page.length;
-    const head = hasMore ? page[page.length - 1]!.seq : this.seq;
-    return { events, rejected: [], headSeq: head, hasMore, ...covers, ...(evicted.length > 0 ? { evictedKeys: evicted } : {}) };
+    const end = Math.min(this.seq, through?.headSeq ?? Infinity);
+    const page = this.log.filter((ev) => ev.seq > lastSeq && ev.seq <= end).slice(0, limit + 1);
+    const hasMore = page.length > limit;
+    if (hasMore) page.pop();
+    const f = fold();
+    for (const ev of page) f.push(ev);
+    const evictedKeys = f.evictions();
+    return { events: f.events, rejected: [], headSeq: hasMore ? page.at(-1)!.seq : Math.max(lastSeq, end), hasMore, ...covers, ...(evictedKeys.length > 0 && { evictedKeys }) };
   }
 
-  bootstrap(groups: readonly string[], schema = this.schema): BootstrapResult {
+  bootstrap(groups: SyncGroups, schema = this.schema): BootstrapResult {
     const given = this.authorize(groups);
     const rows = this.rows(given).filter((r) => schema.models[r.key.model]?.loadStrategy === "instant");
-    const syncGroups = this.covers(given);
+    const syncGroups = this.covers(groups, given);
     if (this.partitions) return { rows, headSeq: 0, partitionSeqs: { ...this.partitionSeqs }, ...syncGroups };
     return { rows, headSeq: this.seq, ...syncGroups };
   }
@@ -348,7 +353,7 @@ export class ScriptedServer {
   }
 
   partial(req: PartialLoadRequest, given = this.authorize(req.syncGroups)): PartialLoadResult {
-    const covers = this.covers(given);
+    const covers = this.covers(req.syncGroups, given);
     const rows = this.rows(given).filter((r) => {
       if (r.key.model !== req.model) return false;
       if (req.indexName === "id") return r.key.id === req.keyValue;
@@ -360,79 +365,24 @@ export class ScriptedServer {
   }
 
   /** The groups `POST /sync/query` and `/sync/aggregate` answer for, as the engine's filter and as the answer names them. */
-  queryGroups(groups: readonly string[]): { filter: string; covers: { syncGroups?: string[] } } {
+  queryGroups(groups: SyncGroups): { filter: string; head: SyncHead & { syncGroups?: string[] } } {
     const given = this.authorize(groups);
-    return { filter: JSON.stringify({ syncGroups: given, subscriptions: [] }), covers: this.covers(given) };
+    return {
+      filter: JSON.stringify({ syncGroups: given, subscriptions: [] }),
+      head: { headSeq: this.seq, ...(this.partitions && { partitionSeqs: { ...this.partitionSeqs } }), ...this.covers(groups, given) },
+    };
   }
-}
-
-/**
- * The event as a client gets it: whole when the row just entered its groups; a delete when it
- * changed a row the server holds deleted (a client that bootstrapped after the delete has no
- * tombstone, and a patch on a row it lacks would create one; the engine's rule: only a put
- * re-creates a row).
- */
-function entering(ev: LogEvent, wasVisible: boolean): CommittedEvent {
-  if (ev.op.op === "put" || ev.op.op === "delete") return strip(ev);
-  const del = { op: "delete", model: ev.key.model, id: ev.key.id } as MutationOp;
-  if (!ev.whole) {
-    // A command on a row the server holds deleted still changed other rows: those ops stay.
-    const rest = ev.op.op === "batch" ? ev.op.ops.filter((o) => o.model !== ev.key.model || o.id !== ev.key.id) : [];
-    return { ...strip(ev), op: rest.length > 0 ? ({ op: "batch", model: ev.key.model, id: ev.key.id, ops: [del, ...rest] } as MutationOp) : del };
-  }
-  if (wasVisible) return strip(ev);
-  // A batch (an expanded command): the target row whole, then its changes to other rows.
-  if (ev.op.op === "batch") {
-    const rest = ev.op.ops.filter((o) => o.model !== ev.key.model || o.id !== ev.key.id);
-    return { ...strip(ev), op: { ...ev.op, ops: [ev.whole, ...rest] } as MutationOp };
-  }
-  return { ...strip(ev), op: ev.whole };
-}
-
-/** A row a page took away and gave back is not evicted (`DeltaFold` in the runtime). */
-function giveBack(evicted: NonNullable<ServerBatch["evictedKeys"]>, { key, partitionId }: LogEvent): void {
-  const at = evicted.findIndex((k) => k.model === key.model && k.id === key.id && k.partitionId === partitionId);
-  if (at >= 0) evicted.splice(at, 1);
-}
-
-/**
- * The event as a client allowed `allowed` gets it (`null`: not at all), as the runtime's
- * `DeltaFold` sends it: a command's ops on other rows go only where those rows are visible
- * (a client that sees only such a row gets those ops alone), and the command's own row as
- * `entering` says.
- */
-function shownTo(ev: LogEvent, allowed: ReadonlySet<string>): CommittedEvent | null {
-  const own = visibleTo(ev.groups, allowed);
-  if (ev.op.op !== "batch") return own ? entering(ev, visibleTo(ev.before, allowed)) : null;
-  const primary = ev.op;
-  const mine = (o: MutationOp) => o.model === primary.model && o.id === primary.id;
-  const others = primary.ops.filter((o) => !mine(o) && visibleTo((o as { syncGroups?: string[] }).syncGroups ?? [], allowed));
-  if (own) {
-    const restricted: LogEvent = { ...ev, op: { ...primary, ops: primary.ops.filter((o) => mine(o) || others.includes(o)) } };
-    return entering(restricted, visibleTo(ev.before, allowed));
-  }
-  if (others.length === 0) return null;
-  return { seq: ev.seq, clientEventId: ev.clientEventId, op: { ...primary, ops: others }, ...(ev.partitionId ? { partitionId: ev.partitionId } : {}) };
-}
-
-/** The event as a fanout sends it: with the row's effective groups after it (`CommittedEvent.syncGroups`). */
-function strip(ev: LogEvent): CommittedEvent {
-  return {
-    seq: ev.seq,
-    clientEventId: ev.clientEventId,
-    op: ev.op,
-    ...(ev.groups.length > 0 ? { syncGroups: [...ev.groups] } : {}),
-    ...(ev.partitionId ? { partitionId: ev.partitionId } : {}),
-  };
 }
 
 type Listener<T> = (v: T) => void;
-type ConnectParams = Pick<Parameters<SyncTransport["connect"]>[0], "syncGroups" | "lastSeq" | "partitionSeqs" | "repair" | "drained">;
+type ConnectParams = Pick<Parameters<SyncTransport["connect"]>[0], "syncGroups" | "lastSeq" | "partitionSeqs" | "subscriptions" | "repair" | "drained">;
 
 /** One host's connection to the scripted server. */
 export class ScriptedTransport implements SyncTransport {
   connected = false;
   groups: string[] = [];
+  /** The server sends only what this set names (all of it when empty). */
+  subscriptions: number[] = [];
   /** Drop the next live batch (the client sees a sequence gap with the one after). */
   dropNext = 0;
   /**
@@ -474,11 +424,13 @@ export class ScriptedTransport implements SyncTransport {
     const socket = new AbortController();
     const open = (this.greeted = { socket, buffer: [] });
     this.groups = this.server.given(params.syncGroups);
+    this.subscriptions = params.subscriptions;
     this.server.givenGroups.push(this.groups);
-    this.lastSent = this.server.seq;
-    this.lastSentP = { ...this.server.partitionSeqs };
+    const { headless } = this.server;
+    this.lastSent = headless ? params.lastSeq : this.server.seq;
+    this.lastSentP = { ...headless ? params.partitionSeqs : this.server.partitionSeqs };
     try {
-      await params.repair?.([...this.groups], this.server.partitions ? { headSeq: 0, partitionSeqs: { ...this.lastSentP } } : { headSeq: this.lastSent }, socket.signal);
+      await params.repair?.([...this.groups], headless ? undefined : this.server.partitions ? { headSeq: 0, partitionSeqs: { ...this.lastSentP } } : { headSeq: this.lastSent }, socket.signal);
       do {
         for (const b of open.buffer.splice(0)) this.deliver(b);
         await params.drained?.(socket.signal);
@@ -539,9 +491,12 @@ export class ScriptedTransport implements SyncTransport {
     this.server.receive(m, this.groups);
   }
 
-  async updateSubscriptions(): Promise<void> {}
+  async updateSubscriptions(subscriptions: number[]): Promise<void> {
+    if (this.params) this.params = { ...this.params, subscriptions };
+    this.subscriptions = subscriptions;
+  }
 
-  async fetchBootstrap(groups: string[]): Promise<BootstrapResult> {
+  async fetchBootstrap(groups: SyncGroups): Promise<BootstrapResult> {
     this.calls.bootstrap++;
     this.gapOpen = false;
     await Promise.resolve();
@@ -549,13 +504,12 @@ export class ScriptedTransport implements SyncTransport {
     return structuredClone(this.server.bootstrap(groups, this.schema));
   }
 
-  async fetchDelta(lastSeq: number, groups: string[], opts?: { limit?: number; partitionSeqs?: PartitionCursorMap }): Promise<ServerBatch> {
+  async fetchDelta(lastSeq: number, groups: SyncGroups, opts?: Parameters<ScriptedServer["delta"]>[2]): Promise<ServerBatch> {
     this.calls.delta++;
     this.gapOpen = false;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    const page = this.server.delta(lastSeq, groups, opts ?? {});
-    return structuredClone({ ...page, events: page.events.filter((ev) => this.knows(ev.op)), ...(page.evictedKeys && { evictedKeys: page.evictedKeys.filter((k) => this.knows(k)) }) });
+    return structuredClone(this.server.delta(lastSeq, groups, opts));
   }
 
   async fetchPartial(req: PartialLoadRequest): Promise<PartialLoadResult> {
@@ -573,24 +527,24 @@ export class ScriptedTransport implements SyncTransport {
   }
 
   /** `POST /sync/query`: the server's rows of `opts.syncGroups` (the connection's groups without). */
-  async remoteQuery(spec: QuerySpec, _schemaVersion?: number, opts?: { syncGroups?: string[] }): Promise<QueryResult & { headSeq: number }> {
+  async remoteQuery(spec: QuerySpec, _schemaVersion?: number, opts?: { syncGroups?: SyncGroups }): Promise<QueryResult & AnswerHead> {
     this.calls.query++;
     await Promise.resolve();
     if (this.holdQueries) await new Promise<void>((r) => this.heldQueries.push(r));
     if (this.server.down) throw new Error("server unreachable");
-    const { filter, covers } = this.server.queryGroups(opts?.syncGroups ?? this.groups);
+    const { filter, head } = this.server.queryGroups(opts?.syncGroups ?? this.groups);
     const frame = this.server.engine.query!(JSON.stringify(toWireQuerySpec(spec)), filter);
-    return { ...structuredClone(queryResultFromFrame(frame)), headSeq: this.server.seq, ...covers };
+    return { ...structuredClone(queryResultFromFrame(frame)), ...head };
   }
 
   /** `POST /sync/aggregate`, as `remoteQuery`. */
-  async remoteAggregate(spec: QuerySpec, _schemaVersion?: number, opts?: { syncGroups?: string[] }): Promise<AggregateResult & { headSeq: number }> {
+  async remoteAggregate(spec: QuerySpec, _schemaVersion?: number, opts?: { syncGroups?: SyncGroups }): Promise<AggregateResult & AnswerHead> {
     this.calls.query++;
     await Promise.resolve();
     if (this.server.down) throw new Error("server unreachable");
-    const { filter, covers } = this.server.queryGroups(opts?.syncGroups ?? this.groups);
+    const { filter, head } = this.server.queryGroups(opts?.syncGroups ?? this.groups);
     const json = this.server.engine.aggregateJson!(JSON.stringify(toWireQuerySpec(spec)), filter);
-    return { ...fromWireAggregateResult(JSON.parse(json) as WireAggregateResult), headSeq: this.server.seq, ...covers };
+    return { ...fromWireAggregateResult(JSON.parse(json) as WireAggregateResult), ...head };
   }
 
   /** Answer the held `remoteQuery` calls (as the server is now). */
@@ -616,11 +570,6 @@ export class ScriptedTransport implements SyncTransport {
     return () => this.revokes.delete(l);
   }
 
-  /** The build that connected has the row's model: it subscribes to no other. */
-  private knows({ model }: { model: string }): boolean {
-    return model in this.schema.models;
-  }
-
   revoke(groups: string[]): void {
     for (const g of groups) this.server.access?.delete(g);
     // A closed socket cannot deliver a live revoke frame.
@@ -632,52 +581,40 @@ export class ScriptedTransport implements SyncTransport {
 
   /**
    * The live batch this connection gets for committed events (null: not connected, or none
-   * visible). A row that left the client's groups is evicted there; one that entered them
-   * arrives whole (a put of its current state). Partitioned: one partition's events carry
-   * `partitionId`, several partitions' carry `partitionSeqs`; `prevPartitionSeqs` names the
-   * cursors this connection had.
+   * of them for it). Partitioned: one partition's events carry `partitionId`, several partitions'
+   * carry `partitionSeqs`; `prevPartitionSeqs` names the cursors this connection had. The writes
+   * of the events it gets nothing of are acknowledged, as the runtime's fanout does.
    */
-  batchFor(evs: LogEvent[]): ServerBatch | null {
+  batchFor(evs: CommittedEvent[]): ServerBatch | null {
     if (!this.connected && !this.greeted) return null;
-    const allowed = new Set(this.groups);
-    const events: CommittedEvent[] = [];
-    const evicted: NonNullable<ServerBatch["evictedKeys"]> = [];
-    const touched = new Set<string>();
-    let last = 0;
+    const folds = new Map<string, DeltaFold>();
+    const hidden: string[] = [];
     for (const ev of evs) {
-      const visible = visibleTo(ev.groups, allowed);
-      const wasVisible = visibleTo(ev.before, allowed);
-      if (!this.knows(ev.key)) continue;
-      const shown = shownTo(ev, allowed);
-      // Not this client's: nothing is sent (`prevSeq` names the last batch this connection got).
-      if (!shown && !wasVisible) continue;
-      if (ev.partitionId) touched.add(ev.partitionId);
-      last = Math.max(last, ev.seq);
-      if (visible) giveBack(evicted, ev);
-      else if (wasVisible) evicted.push({ ...ev.key, ...(ev.partitionId && { partitionId: ev.partitionId }), seq: ev.seq });
-      if (shown) events.push(shown);
+      const pid = ev.partitionId ?? "";
+      let fold = folds.get(pid);
+      if (!fold) folds.set(pid, (fold = this.server.fold(this.params!.syncGroups, this.groups, this)));
+      const shown = fold.events.length;
+      fold.push(ev);
+      if (fold.events.length === shown && ev.clientEventId) hidden.push(ev.clientEventId);
     }
-    if (events.length === 0 && evicted.length === 0) return null;
-    const extra = evicted.length > 0 ? { evictedKeys: evicted } : {};
-    let b: ServerBatch;
-    if (touched.size > 0) {
-      const prev: PartitionCursorMap = {};
-      for (const p of touched) prev[p] = this.lastSentP[p] ?? 0;
-      for (const ev of evs) if (ev.partitionId && touched.has(ev.partitionId)) this.lastSentP[ev.partitionId] = Math.max(this.lastSentP[ev.partitionId] ?? 0, ev.seq);
-      if (touched.size === 1) {
-        const pid = [...touched][0]!;
-        b = { events, rejected: [], headSeq: this.lastSentP[pid]!, partitionId: pid, prevPartitionSeqs: prev, ...extra };
+    const events = [...folds.values()].flatMap((f) => f.events);
+    const evictedKeys = [...folds].flatMap(([pid, f]) => f.evictions(pid));
+    let b: ServerBatch | null = null;
+    if (events.length > 0 || evictedKeys.length > 0) {
+      const batch = { events, rejected: [], ...(evictedKeys.length > 0 && { evictedKeys }) };
+      const heads = Object.fromEntries([...folds].map(([pid, f]) => [pid, f.lastSeq]));
+      if (this.server.partitions) {
+        const prevPartitionSeqs = Object.fromEntries(Object.keys(heads).map((p) => [p, this.lastSentP[p] ?? 0]));
+        Object.assign(this.lastSentP, heads);
+        const [pid, ...more] = Object.keys(heads);
+        b = more.length === 0 ? { ...batch, headSeq: heads[pid!]!, partitionId: pid, prevPartitionSeqs } : { ...batch, headSeq: 0, partitionSeqs: heads, prevPartitionSeqs };
       } else {
-        const seqs: PartitionCursorMap = {};
-        for (const p of touched) seqs[p] = this.lastSentP[p]!;
-        b = { events, rejected: [], headSeq: 0, partitionSeqs: seqs, prevPartitionSeqs: prev, ...extra };
+        b = { ...batch, headSeq: heads[""]!, prevSeq: this.lastSent };
+        this.lastSent = heads[""]!;
       }
-    } else {
-      const prevSeq = this.lastSent;
-      this.lastSent = last;
-      b = { events, rejected: [], headSeq: last, prevSeq, ...extra };
+      this.emit(b);
     }
-    this.emit(b);
+    for (const cid of hidden) this.ack(cid);
     return b;
   }
 

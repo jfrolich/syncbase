@@ -603,7 +603,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             JobRequest::Evict {
                 keys,
                 allowed_groups,
-            } => self.start_evict(keys, allowed_groups)?,
+            } => {
+                // By the app or a purge: an answer on its way would bring the rows back.
+                self.expire_reads();
+                self.start_evict(keys, allowed_groups)?
+            }
         };
         let started = job.is_some();
         self.job = job;

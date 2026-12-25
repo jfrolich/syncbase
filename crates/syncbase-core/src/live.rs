@@ -1933,10 +1933,9 @@ impl LiveTable {
     pub fn confirm_groups<O: ObjectStore, W: WalStore>(
         &mut self,
         e: &mut SyncbaseEngine<O, W>,
-        asked: &BTreeSet<String>,
         given: &BTreeSet<String>,
     ) -> Result<bool> {
-        let lacks = e.lacks_groups(asked, given);
+        let lacks = e.lacks_groups(given);
         if e.outlives(given)? {
             self.purge_unauthorized_rows(e, given)?;
         }

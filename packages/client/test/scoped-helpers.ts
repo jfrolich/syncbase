@@ -36,7 +36,7 @@ export async function setup(root = memoryOpfs(), limit = 2, schemaVersion = 1, e
   const scoped = Object.assign(socket, { onStreamRelay(listener: typeof relay) { relay = listener; return () => { relay = undefined; }; } });
   socket.fetchBootstrap = async groups => {
     socket.calls.bootstrap++;
-    return { rows: scope.rows(groups), headSeq: scope.seq };
+    return { rows: scope.rows(groups as string[]), headSeq: scope.seq };
   };
   const dbName = "scopes";
   const host = createInProcessHost({ schema, wasm, transport, dbName, scopeDetachMs: 0, maxCachedScopes: limit, schemaVersion,

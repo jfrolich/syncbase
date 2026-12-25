@@ -181,6 +181,8 @@ impl ReplicaSlice {
 /// (`LISTS_KEPT` and `ROWS_KEPT` of the browser host).
 const LISTS_KEPT: usize = 200;
 const ROWS_KEPT: usize = 1_000;
+/// Rows of one step of `load_snapshot`.
+const LOAD_ROWS: usize = 500;
 
 /// A server refuses the writes of a message after this many.
 const MAX_MESSAGE_WRITES: usize = 500;
@@ -328,7 +330,7 @@ impl SyncbaseNativeEngine {
         to_json(&self.lock()?.take_id_clashes())
     }
 
-    /// Forget everything saved: the rows, what they cover and the pending writes, which
+    /// Forget everything saved: the rows, what they cover, the drafts and the pending writes, which
     /// `take_dropped_writes` reports. A load that runs ends as `Stale`.
     pub fn clear(&self) -> FfiResult<()> {
         self.lock()?.clear()?;
@@ -361,13 +363,23 @@ impl SyncbaseNativeEngine {
         partitions_json: String,
         groups: Vec<String>,
     ) -> FfiResult<()> {
-        let rows = serde_json::from_str(&rows_json)?;
+        let rows: Vec<_> = serde_json::from_str(&rows_json)?;
         let partitions = serde_json::from_str(&partitions_json)?;
-        Ok(self.lock()?.load_snapshot(rows, head_seq, partitions, groups.into_iter().collect())?)
+        let mut load = self.lock()?;
+        // First, so that the segments written on the way are as of `head_seq`. Nobody reads a load.
+        load.complete(groups.into_iter().collect(), head_seq, partitions)?;
+        let mut rows = rows.into_iter();
+        loop {
+            let step: Vec<(RowKey, RowState)> = rows.by_ref().take(LOAD_ROWS).collect();
+            if step.is_empty() {
+                return Ok(());
+            }
+            load.hydrate_partial_rows(step)?;
+        }
     }
 
     /// Show and save the rows of `load` instead of this engine's, in one step; pending writes stay.
-    /// `Stale` when the rows were cleared or purged since the load began: load again.
+    /// `Stale` when what it fetched may not go in any more (as for `hydrate_slice`): load again.
     pub fn finish_load(&self, load: Arc<Self>) -> FfiResult<()> {
         let copy = {
             let mut load = load.lock()?;
@@ -411,22 +423,24 @@ impl SyncbaseNativeEngine {
 
     /// Merge the rows of `slice`, which the replica holds whole from here on, or those of a query
     /// (`None`), without those the server took away meanwhile. `Stale` when they were fetched before
-    /// a clear, a purge or a load: fetch again. Returns `AffectedRow[]`.
+    /// a clear, a purge, an eviction by the app or a load: fetch again. Returns `AffectedRow[]`.
     pub fn hydrate_slice(&self, slice: Option<ReplicaSlice>, rows_json: String, token: u64) -> FfiResult<String> {
         let rows = serde_json::from_str(&rows_json)?;
         let mut engine = self.lock()?;
         engine.check_read(token)?;
-        to_json(&match slice {
-            Some(slice) => engine.hydrate_slice(slice.key(), rows)?,
-            None => engine.hydrate_partial_rows(rows)?,
-        })
+        let affected = engine.hydrate_partial_rows(rows)?;
+        // `id` names a row, no list.
+        if let Some(slice) = slice.filter(|s| s.index != "id") {
+            engine.cover_slice(slice.key())?;
+        }
+        to_json(&affected)
     }
 
-    /// The server said which of the sync groups `asked` the user has (`given`): the rows of the others
+    /// The server said which of the sync groups asked for the user has (`given`): the rows of the others
     /// go. Returns `{affected, lacks}`; with `lacks` the client must bootstrap, because the replica
     /// is not complete or has no rows of one of them yet.
-    pub fn confirm_groups(&self, asked: Vec<String>, given: Vec<String>) -> FfiResult<String> {
-        let (affected, lacks) = self.lock()?.confirm_groups(&asked.into_iter().collect(), &given.into_iter().collect())?;
+    pub fn confirm_groups(&self, given: Vec<String>) -> FfiResult<String> {
+        let (affected, lacks) = self.lock()?.confirm_groups(&given.into_iter().collect())?;
         to_json(&serde_json::json!({ "affected": affected, "lacks": lacks }))
     }
 
