@@ -36,7 +36,6 @@ import {
   type ObjectRange,
   type R2BucketLike,
   type R2GetOptionsLike,
-  type RowEviction,
   SqlPageCache,
   type SyncbaseIndexWasm,
   type TailSnapshot,
@@ -280,11 +279,11 @@ export class TestSequencerDO {
           waitUntil: (p) => this.ctx.waitUntil(p),
           fanoutTargets: [
             {
-              broadcastDelta: async (batch, hashes, evictions) => {
+              broadcastDelta: async (batch) => {
                 await fanout.fetch("https://fanout/broadcast", {
                   method: "POST",
                   headers: { "content-type": SYNCBASE_BINARY_MIME, [WS_HEADER]: wsId },
-                  body: encodeWire({ batch, hashes, evictions }),
+                  body: encodeWire({ batch }),
                 });
               },
             },
@@ -460,9 +459,10 @@ export class TestSequencerDO {
       const batch = await seq.commitMultiUserBatch(entries);
       return new Response(encodeWire(batch), { headers: { "content-type": SYNCBASE_BINARY_MIME } });
     }
+    if (url.pathname === "/head") return Response.json(await seq.getHeadSeq());
     if (url.pathname === "/delta" && request.method === "POST") {
-      const body = (await request.json()) as { afterSeq: number; syncGroups: string[] };
-      const batch = await seq.readDelta(body.afterSeq, body.syncGroups);
+      const body = (await request.json()) as { afterSeq: number; syncGroups: string[]; options?: import("@syncbase/client").DeltaOptions };
+      const batch = await seq.readDelta(body.afterSeq, body.syncGroups, body.options);
       return new Response(encodeWire(batch), { headers: { "content-type": SYNCBASE_BINARY_MIME } });
     }
     if (url.pathname === "/hot-rows" && request.method === "POST") {
@@ -530,6 +530,11 @@ export class TestFanoutDO {
     this.fanout = new WorkspaceFanout(
       wrappedCtx,
       {
+        getHeadSeq: async () => {
+          const res = await seqStub.fetch("https://seq/head", { headers: { [WS_HEADER]: wsId } });
+          if (!res.ok) throw new Error("owner unavailable");
+          return await res.json() as { headSeq: number };
+        },
         commitBatch: async (entry) => {
           const res = await seqStub.fetch("https://seq/commit", {
             method: "POST",
@@ -605,12 +610,10 @@ export class TestFanoutDO {
     }
     if (url.pathname === "/broadcast" && request.method === "POST") {
       const fanout = this.getFanout(request);
-      const { batch, hashes, evictions } = decodeWire<{
+      const { batch } = decodeWire<{
         batch: ServerBatch;
-        hashes: Record<number, number[]>;
-        evictions?: Record<number, RowEviction[]>;
       }>(new Uint8Array(await request.arrayBuffer()));
-      await fanout.broadcastDelta(batch, hashes, evictions);
+      await fanout.broadcastDelta(batch);
       return new Response("ok");
     }
     if (url.pathname === "/ws") {
@@ -716,11 +719,11 @@ export class TestReaderDO {
             });
             return decodeWire<ServerBatch>(new Uint8Array(await res.arrayBuffer()));
           },
-          readDelta: async (afterSeq, syncGroups) => {
+          readDelta: async (afterSeq, syncGroups, options) => {
             const res = await stub.fetch("https://seq/delta", {
               method: "POST",
               headers: { "content-type": "application/json", [WS_HEADER]: wsId },
-              body: JSON.stringify({ afterSeq, syncGroups }),
+              body: JSON.stringify({ afterSeq, syncGroups, options }),
             });
             return decodeWire<ServerBatch>(new Uint8Array(await res.arrayBuffer()));
           },
@@ -843,11 +846,11 @@ function getWorker(): ReturnType<typeof createSyncbaseWorker<Env>> {
           });
           return decodeWire<ServerBatch>(new Uint8Array(await res.arrayBuffer()));
         },
-        readDelta: async (afterSeq, syncGroups) => {
+        readDelta: async (afterSeq, syncGroups, options) => {
           const res = await stub.fetch("https://seq/delta", {
             method: "POST",
             headers: { "content-type": "application/json", [WS_HEADER]: wsId },
-            body: JSON.stringify({ afterSeq, syncGroups }),
+            body: JSON.stringify({ afterSeq, syncGroups, options }),
           });
           return decodeWire<ServerBatch>(new Uint8Array(await res.arrayBuffer()));
         },

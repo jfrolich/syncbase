@@ -1,6 +1,10 @@
 //! Yjs updates that may not be stored, on every way into the engine.
 #![cfg(feature = "yrs")]
 
+#[path = "common/ids.rs"]
+mod ids;
+
+use ids::rid;
 use syncbase_core::*;
 
 /// One insert of "a" by a client of 5 or 4,294,967,296.
@@ -18,7 +22,7 @@ fn schema() -> SchemaDescriptor {
 }
 
 fn write(field: &str, large: bool) -> MutationOp {
-    MutationOp::CrdtUpdate { model: "m".into(), id: "1".into(), field: field.into(), update: update(large), sync_groups: None }
+    MutationOp::CrdtUpdate { model: "m".into(), id: rid("1"), field: field.into(), update: update(large), sync_groups: None }
 }
 
 struct Write;
@@ -40,9 +44,9 @@ fn client_ids_over_32_bits_are_refused_before_anything_is_stored() {
     let mut e = SyncbaseEngine::open(schema(), MemoryObjectStore::default(), MemoryWalStore::default()).unwrap();
     e.register_command("write", Write);
     e.create_overlay("draft", false).unwrap();
-    let checkpoint = MutationOp::CrdtCheckpoint { model: "m".into(), id: "1".into(), field: "doc".into(), checkpoint: update(true), covered_seq: 1, sync_groups: None };
-    let batch = MutationOp::Batch { model: "m".into(), id: "1".into(), ops: vec![write("doc", false), write("doc", true)], sync_groups: None };
-    let command = MutationOp::Command { name: "write".into(), model: "m".into(), id: "1".into(), payload: Value::Null, sync_groups: None };
+    let checkpoint = MutationOp::CrdtCheckpoint { model: "m".into(), id: rid("1"), field: "doc".into(), checkpoint: update(true), covered_seq: 1, sync_groups: None };
+    let batch = MutationOp::Batch { model: "m".into(), id: rid("1"), ops: vec![write("doc", false), write("doc", true)], sync_groups: None };
+    let command = MutationOp::Command { name: "write".into(), model: "m".into(), id: rid("1"), payload: Value::Null, sync_groups: None };
     for op in [write("doc", true), checkpoint, batch, command] {
         let refused = |r: Result<()>| assert!(matches!(r, Err(Error::Yjs(_))), "{op:?}: {r:?}");
         refused(e.apply_local("x", op.clone()).map(|_| ()));
@@ -51,10 +55,10 @@ fn client_ids_over_32_bits_are_refused_before_anything_is_stored() {
         let events = vec![CommittedEvent::new(1, Some("x".into()), op.clone())];
         refused(e.apply_server_batch(&ServerBatch { head_seq: 1, events, ..Default::default() }).map(|_| ()));
     }
-    let key = RowKey::new("m", "1");
+    let key = RowKey::new("m", rid("1"));
     assert!(matches!(e.hydrate_rows(&[(key.clone(), row(true))], Some(7)), Err(Error::Yjs(_))));
     assert_eq!((e.head_seq(), e.pending_mutations().len()), (0, 0));
-    assert!(e.get("m", "1").unwrap().is_none());
+    assert!(e.get("m", &rid("1")).unwrap().is_none());
 
     // Other codecs are the business of the app, and good updates go in.
     e.apply_local("a", write("own", true)).unwrap();

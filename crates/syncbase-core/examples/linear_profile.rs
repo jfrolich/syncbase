@@ -251,6 +251,7 @@ fn live_report(
                     confirmed: false,
                     ids: Vec::new(),
                     sync_filter: None,
+                    shown: None,
                 };
                 live.subscribe(tab, req, &schema).unwrap();
                 sub += 1;

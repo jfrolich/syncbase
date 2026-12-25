@@ -29,6 +29,8 @@ import {
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { ServerEngine } from "../../client/test/server-engine.ts";
 import { transportStore } from "../../client/test/transport-store.ts";
+import { createMultiTabEnv } from "../../client/test/multi-tab-env.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Card", loadStrategy: "instant" })
 class Card extends Model {
@@ -136,81 +138,6 @@ function createTestHub() {
   return new InMemorySyncHub(backend);
 }
 
-/** Deterministic in-memory BroadcastChannel bus + Web Locks for testing leader election & failover. */
-function createMultiTabEnv() {
-  const channels = new Map<string, Set<(ev: { data: unknown }) => void>>();
-  const createChannel = (name: string): BroadcastChannelLike => {
-    let set = channels.get(name);
-    if (!set) {
-      set = new Set();
-      channels.set(name, set);
-    }
-    const myListeners = new Set<(ev: { data: unknown }) => void>();
-    const wrapper = (ev: { data: unknown }) => {
-      for (const l of myListeners) l(ev);
-    };
-    set.add(wrapper);
-    return {
-      name,
-      postMessage(data) {
-        for (const fn of Array.from(channels.get(name) ?? [])) {
-          if (fn !== wrapper) {
-            queueMicrotask(() => fn({ data }));
-          }
-        }
-      },
-      addEventListener(_t, l) {
-        myListeners.add(l);
-      },
-      removeEventListener(_t, l) {
-        myListeners.delete(l);
-      },
-      close() {
-        channels.get(name)?.delete(wrapper);
-        myListeners.clear();
-      },
-    };
-  };
-
-  const held = new Map<string, Array<{ resolve: () => void; reject: (err: unknown) => void }>>();
-  const locks: WebLocksLike = {
-    async request(name, optionsOrCb, maybeCb) {
-      const opts = typeof optionsOrCb === "function" ? {} : optionsOrCb;
-      const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb!;
-      if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      if (held.has(name)) {
-        if (opts.ifAvailable) return cb(null);
-        await new Promise<void>((resolve, reject) => {
-          const entry = { resolve, reject };
-          held.get(name)!.push(entry);
-          opts.signal?.addEventListener(
-            "abort",
-            () => {
-              const list = held.get(name);
-              const idx = list ? list.indexOf(entry) : -1;
-              if (idx >= 0) list!.splice(idx, 1);
-              reject(new DOMException("Aborted", "AbortError"));
-            },
-            { once: true },
-          );
-        });
-      } else {
-        held.set(name, []);
-      }
-      try {
-        return await cb({ name });
-      } finally {
-        const waiters = held.get(name) ?? [];
-        const next = waiters.shift();
-        if (next) next.resolve();
-        else held.delete(name);
-      }
-    },
-  };
-
-  return { createChannel, locks, held };
-}
-
 describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS across tabs)", () => {
   // Host-backed tabs (RFC 0004 Phase 2b): the host runs the sync loop for both.
   test("two host-backed tabs share one Rust WASM instance, one upstream WS, live cross-tab sync, and OPFS SBSEG001 persistence", async () => {
@@ -280,10 +207,10 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     void lastUpstreamSubs;
 
     // Write in Tab A -> reaches Tab B through the host and flushes real SBSEG001 segment to OPFS!
-    const card = storeA.create(Card, { title: "Shared WASM card", boardId: "eng" }, { id: "c1" });
+    const card = storeA.create(Card, { title: "Shared WASM card", boardId: "eng" }, { id: rid("c1") });
     await card.save();
-    await Bun.sleep(10);
-    expect((await storeB.load(Card, "c1"))?.title).toBe("Shared WASM card");
+    await Bun.sleep(0);
+    expect((await storeB.load(Card, rid("c1")))?.title).toBe("Shared WASM card");
 
     await storeA.flushPersistence();
     const segFiles = Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"));
@@ -293,7 +220,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     // Closing both tabs disconnects the single upstream WebSocket cleanly!
     storeA.dispose();
     storeB.dispose();
-    await Bun.sleep(10);
+    await Bun.sleep(0);
     expect(upstreamDisconnects).toBe(1);
 
     // Fresh SharedSyncbaseHost booting cold against the SAME OPFS restores `c1` from SBSEG001!
@@ -307,7 +234,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const [portC, hostPortC] = createPortPair();
     host2.attachPort(hostPortC);
     const storeC = new SyncedStore({ models: [Card], host: { connect: () => portC, dbName: "multi-tab-db", upstream: true }, userId: "alice" });
-    expect((await storeC.load(Card, "c1"))?.title).toBe("Shared WASM card");
+    expect((await storeC.load(Card, rid("c1")))?.title).toBe("Shared WASM card");
     storeC.dispose();
     host2.dispose();
   });
@@ -360,26 +287,26 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       oldTab._rebindHost(connect(newBuild));
     });
     await oldTab.connect();
-    await oldTab.create(Card, { title: "Written before the deploy", boardId: "eng" }, { id: "c1" }).save();
+    await oldTab.create(Card, { title: "Written before the deploy", boardId: "eng" }, { id: rid("c1") }).save();
     expect(Array.from(opfs.files.keys()).some((k) => k.endsWith(".sbseg"))).toBe(false);
 
     // A tab on the next build: its worker is another one, which opens the same database.
     const newBuild = host("2");
     const newTab = tab(newBuild);
     expect(await newTab.restoreLocal()).toBe(true);
-    expect((await newTab.load(Card, "c1"))?.title).toBe("Written before the deploy");
+    expect((await newTab.load(Card, rid("c1")))?.title).toBe("Written before the deploy");
     expect(newTab.hostSyncStatus?.localDatabaseUnavailable).toBeUndefined();
     // The old build's host said where the database went, once, and ended its worker.
     expect([moved, closed, oldBuild.tabCount]).toEqual([[address("2")], ["1"], 0]);
 
     // The old build's tab was not reloaded: it reads and writes through the new build's host.
     await newTab.connect();
-    await Bun.sleep(25);
+    await Bun.sleep(0);
     expect(newBuild.tabCount).toBe(2);
-    expect((await oldTab.load(Card, "c1"))?.title).toBe("Written before the deploy");
-    await oldTab.create(Card, { title: "Written by the old tab after", boardId: "eng" }, { id: "c2" }).save();
-    await Bun.sleep(25);
-    expect((await newTab.load(Card, "c2"))?.title).toBe("Written by the old tab after");
+    expect((await oldTab.load(Card, rid("c1")))?.title).toBe("Written before the deploy");
+    await oldTab.create(Card, { title: "Written by the old tab after", boardId: "eng" }, { id: rid("c2") }).save();
+    await Bun.sleep(0);
+    expect((await newTab.load(Card, rid("c2")))?.title).toBe("Written by the old tab after");
     expect(oldTab.hostSyncStatus?.databaseHandedOver).toBeUndefined();
     oldTab.dispose();
     newTab.dispose();
@@ -398,14 +325,14 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     expect(await newTab.restoreLocal()).toBe(false);
     await newTab.connect();
     expect(newTab.hostSyncStatus?.localDatabaseUnavailable).toBe(true);
-    await newTab.create(Card, { title: "Sent to the server", boardId: "eng" }, { id: "c1" }).save();
+    await newTab.create(Card, { title: "Sent to the server", boardId: "eng" }, { id: rid("c1") }).save();
     await newTab.flushPersistence();
-    expect((await newTab.load(Card, "c1"))?.title).toBe("Sent to the server");
+    expect((await newTab.load(Card, rid("c1")))?.title).toBe("Sent to the server");
     // The other build's replica is not touched, and the timed-out lock request was aborted (no leaked waiter).
     expect([...opfs.files.keys()]).toEqual([]);
     expect(env.held.get("syncbase-db:kept-db")?.length).toBe(0);
     letGo();
-    await Bun.sleep(15);
+    await Bun.sleep(0);
     // Releasing the old holder does not let the timed-out memory-only host steal the lock later.
     expect(env.held.has("syncbase-db:kept-db")).toBe(false);
     newTab.dispose();
@@ -417,7 +344,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const newBuild = host("2", { buildTime: 2_000 });
     const newTab = tab(newBuild);
     await newTab.connect();
-    await newTab.create(Card, { title: "On newer build", boardId: "eng" }, { id: "c1" }).save();
+    await newTab.create(Card, { title: "On newer build", boardId: "eng" }, { id: rid("c1") }).save();
 
     // A stale tab opens on an older build (smaller buildTime): it asks for the lock, is denied,
     // closes itself, and redirects its tab to the newer build's worker without disturbing newBuild.
@@ -428,11 +355,11 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       staleTab._rebindHost(connect(newBuild));
     });
     await staleTab.restoreLocal().catch(() => {});
-    await Bun.sleep(25);
+    await Bun.sleep(0);
     expect(redirected).toEqual([address("2", { buildTime: 2_000 })]);
     expect(closed).toEqual(["1"]);
     expect(newBuild.tabCount).toBe(2);
-    expect((await staleTab.load(Card, "c1"))?.title).toBe("On newer build");
+    expect((await staleTab.load(Card, rid("c1")))?.title).toBe("On newer build");
 
     staleTab.dispose();
     newTab.dispose();
@@ -453,6 +380,8 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const same: HostAddress = { url: "https://app.test/w2.js", name, module: true, protocol: HOST_PROTOCOL, compat: a };
     const diffCmd: HostAddress = { url: "https://app.test/w2.js", name, module: true, protocol: HOST_PROTOCOL, compat: added };
     expect(canRebindToHost("shared-worker", name, a, same)).toBe(true);
+    // Protocol 2 tabs expect a fields map instead of single-field previews.
+    expect(canRebindToHost("shared-worker", name, a, { ...same, protocol: 2 })).toBe(false);
     expect(canRebindToHost("shared-worker", name, a, diffCmd)).toBe(false);
     expect(canRebindToHost("leader-tab", name, a, same)).toBe(false);
   });
@@ -488,7 +417,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     tabA.store.setAwareness("doc:1", payload(1));
     tabB.store.setAwareness("doc:1", payload(2));
     remote.setAwareness("doc:1", payload(3));
-    await Bun.sleep(5);
+    await Bun.sleep(0);
     const present = (store: SyncedStore) => [...store.awareness("doc:1").keys()].sort();
     expect(present(tabA.store)).toEqual(["remote", "tab-a", "tab-b"]);
     expect(present(tabB.store)).toEqual(["remote", "tab-a", "tab-b"]);
@@ -496,23 +425,23 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
 
     // The shared connection drops and comes back: remote peers lose both tabs, then see them again.
     upstream.disconnect();
-    await Bun.sleep(5);
+    await Bun.sleep(0);
     expect(present(remote)).toEqual(["remote"]);
     expect(present(tabA.store)).toEqual(["tab-a", "tab-b"]);
     await upstream.connect({ clientId: "host", userId: "alice", syncGroups: [], lastSeq: 0, subscriptions: [] });
-    await Bun.sleep(5);
+    await Bun.sleep(0);
     expect(present(remote)).toEqual(["remote", "tab-a", "tab-b"]);
     expect(present(tabA.store)).toEqual(["remote", "tab-a", "tab-b"]);
 
     // Tab A goes away without its store saying anything; the shared connection stays open for tab B.
     tabA.client.disconnect();
-    await Bun.sleep(5);
+    await Bun.sleep(0);
     expect(present(tabB.store)).toEqual(["remote", "tab-b"]);
     expect(present(remote)).toEqual(["remote", "tab-b"]);
 
     // The last tab closes the connection: the server reports everything on it gone.
     tabB.client.disconnect();
-    await Bun.sleep(5);
+    await Bun.sleep(0);
     expect(present(remote)).toEqual(["remote"]);
     remote.dispose();
   });
@@ -526,7 +455,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     // Someone else fills the workspace first, so this client's rows arrive through bootstrap.
     const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
-    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
+    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: rid("seed-1") }).save();
     await Bun.sleep(5);
 
     const open = () => {
@@ -545,11 +474,12 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const first = open();
     expect(await first.store.restoreLocal()).toBe(false);
     await first.store.connect();
-    expect((await first.store.load(Card, "seed-1"))?.title).toBe("Seeded");
+    expect((await first.store.load(Card, rid("seed-1")))?.title).toBe("Seeded");
     const head = first.store.headSeq;
     expect(head).toBeGreaterThan(0);
     // No flushPersistence() and no 40-batch threshold: the idle flush alone must leave a full replica.
-    await Bun.sleep(20);
+    // The manifest is written last: with it, the rows and their cursor are saved.
+    while (!opfs.files.get("syncbase-reopen-db/manifest.json")?.byteLength) await Bun.sleep(1);
     expect(Array.from(opfs.files.keys()).some((k) => k.endsWith(".sbseg"))).toBe(true);
     first.store.dispose();
     first.host.dispose();
@@ -557,10 +487,10 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const second = open();
     expect(await second.store.restoreLocal()).toBe(true);
     // Readable before any network round trip, and resuming from the saved cursor rather than from zero.
-    expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
+    expect((await second.store.load(Card, rid("seed-1")))?.title).toBe("Seeded");
     expect(second.store.headSeq).toBe(head);
     await second.store.connect();
-    expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
+    expect((await second.store.load(Card, rid("seed-1")))?.title).toBe("Seeded");
     second.store.dispose();
     second.host.dispose();
     seeder.dispose();
@@ -574,7 +504,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
 
     const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
-    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
+    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: rid("seed-1") }).save();
     await Bun.sleep(5);
 
     const open = () => {
@@ -590,7 +520,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       // A host-backed tab; a partial load is the host's own `hydrateRows` (its sync loop's).
       const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "restore-then-load", upstream: true }, userId: "alice" });
       const close = async () => {
-        await Bun.sleep(20);
+        await store.flushPersistence();
         store.dispose();
         host.dispose();
       };
@@ -609,14 +539,14 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const second = open();
     expect(await second.store.restoreLocal()).toBe(true);
     const opfsHost = second.host.opfsHost!;
-    const seeded = decodeRow(opfsHost.engine!.get("Card", "seed-1")!);
+    const seeded = decodeRow(opfsHost.engine!.get("Card", rid("seed-1"))!);
     await opfsHost.hydrateRows(encodeRows([{ key: { model: "Card", id: "later-1" }, row: seeded }]), head);
     expect(second.store.headSeq).toBe(head);
     await second.close();
 
     const third = open();
     expect(await third.store.restoreLocal()).toBe(true);
-    expect((await third.store.load(Card, "seed-1"))?.title).toBe("Seeded");
+    expect((await third.store.load(Card, rid("seed-1")))?.title).toBe("Seeded");
     expect((await third.store.load(Card, "later-1"))?.title).toBe("Seeded");
     await third.close();
     seeder.dispose();
@@ -630,7 +560,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
 
     const seeder = transportStore({ models: [Card], transport: hub.createTransport(), userId: "seeder" });
     await seeder.connect();
-    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: "seed-1" }).save();
+    await seeder.create(Card, { title: "Seeded", boardId: "eng" }, { id: rid("seed-1") }).save();
     await Bun.sleep(5);
 
     const open = () => {
@@ -645,7 +575,7 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
       host.attachPort(hostPort);
       const store = new SyncedStore({ models: [Card], host: { connect: () => port, dbName: "pre-v8", upstream: true }, userId: "alice" });
       const close = async () => {
-        await Bun.sleep(20);
+        await store.flushPersistence();
         store.dispose();
         host.dispose();
       };
@@ -660,9 +590,10 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     expect(segs.length).toBeGreaterThan(0);
     const unsent: PendingMutation[] = [
       // Written by the host (its own queue, restored into its engine; section 6.5 of RFC 0004).
-      { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: "offline-1", fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
+      { localSeq: 1, clientEventId: "offline-ev-1", op: { op: "put", model: "Card", id: rid("offline-1"), fields: { title: "Offline", boardId: "eng" }, syncGroups: [] }, host: true } as PendingMutation,
     ];
-    opfs.files.set("syncbase-pre-v8/pending.sbw1", encodeWire(unsent));
+    const saved = encodeWire({ schemaVersion: 1, writes: unsent });
+    opfs.files.set("syncbase-pre-v8/pending.sbw1", saved);
 
     // An older build wrote the segments: the trailer names format v7.
     for (const k of segs) {
@@ -677,14 +608,14 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     await second.store.restoreLocal();
     expect(second.store.headSeq).toBe(0);
     expect(Array.from(opfs.files.keys()).filter((k) => k.endsWith(".sbseg"))).toEqual([]);
-    expect(opfs.files.get("syncbase-pre-v8/pending.sbw1")).toEqual(encodeWire(unsent));
-    expect((await second.store.load(Card, "offline-1"))?.title).toBe("Offline");
+    expect(opfs.files.get("syncbase-pre-v8/pending.sbw1")).toEqual(saved);
+    expect((await second.store.load(Card, rid("offline-1")))?.title).toBe("Offline");
     expect(second.store.pendingCount).toBe(1);
     await second.store.connect();
     await Bun.sleep(20);
-    expect((await second.store.load(Card, "seed-1"))?.title).toBe("Seeded");
+    expect((await second.store.load(Card, rid("seed-1")))?.title).toBe("Seeded");
     expect(second.store.pendingCount).toBe(0);
-    expect(seeder.get(Card, "offline-1")?.title).toBe("Offline");
+    expect(seeder.get(Card, rid("offline-1"))?.title).toBe("Offline");
     await second.close();
     seeder.dispose();
   });
@@ -713,12 +644,12 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     const leaderPort = () => new LeaderElectedPort({ channelName: "mobile-fallback", openHost, createChannel: env.createChannel, locks: env.locks });
 
     const port1 = leaderPort();
-    await Bun.sleep(10);
+    await Bun.sleep(0);
     expect(port1.role).toBe("leader");
     expect(hostsOpened).toBe(1);
 
     const port2 = leaderPort();
-    await Bun.sleep(10);
+    await Bun.sleep(0);
     expect(port2.role).toBe("follower");
     // The follower did NOT open a second host (and WebSocket)!
     expect(hostsOpened).toBe(1);
@@ -728,40 +659,40 @@ describe("SharedWorker and Web-Locks leader hosts (1 Rust WASM + OPFS + 1 WS acr
     await s1.connect();
     await s2.connect();
 
-    await s1.create(Card, { title: "Before failover", boardId: "eng" }, { id: "m1" }).save();
-    await Bun.sleep(10);
-    expect((await s2.load(Card, "m1"))?.title).toBe("Before failover");
+    await s1.create(Card, { title: "Before failover", boardId: "eng" }, { id: rid("m1") }).save();
+    await Bun.sleep(0);
+    expect((await s2.load(Card, rid("m1")))?.title).toBe("Before failover");
 
     // Leader tab closes -> the follower wins the Web Lock, opens the one host and every store rebinds.
     s1.dispose();
     port1.close();
     // Written while no host runs: the tab keeps it until the new host takes it.
-    await s2.create(Card, { title: "During failover", boardId: "eng" }, { id: "m2" }).save();
-    await Bun.sleep(15);
+    await s2.create(Card, { title: "During failover", boardId: "eng" }, { id: rid("m2") }).save();
+    await Bun.sleep(0);
     expect(port2.role).toBe("leader");
     expect(hostsOpened).toBe(2);
 
     // The promoted tab keeps writing through its new single upstream.
-    await s2.create(Card, { title: "After failover", boardId: "eng" }, { id: "m3" }).save();
-    await Bun.sleep(15);
-    expect((await s2.load(Card, "m2"))?.title).toBe("During failover");
-    expect((await s2.load(Card, "m3"))?.title).toBe("After failover");
+    await s2.create(Card, { title: "After failover", boardId: "eng" }, { id: rid("m3") }).save();
+    await Bun.sleep(0);
+    expect((await s2.load(Card, rid("m2")))?.title).toBe("During failover");
+    expect((await s2.load(Card, rid("m3")))?.title).toBe("After failover");
     expect(s2.pendingCount).toBe(0);
 
     // A tab attaching now reads every row, from before and after the failover, from the new host.
     const port3 = leaderPort();
-    await Bun.sleep(10);
+    await Bun.sleep(0);
     expect(port3.role).toBe("follower");
     const s3 = tab(port3);
     await s3.connect();
-    expect((await s3.load(Card, "m1"))?.title).toBe("Before failover");
-    expect((await s3.load(Card, "m2"))?.title).toBe("During failover");
-    expect((await s3.load(Card, "m3"))?.title).toBe("After failover");
+    expect((await s3.load(Card, rid("m1")))?.title).toBe("Before failover");
+    expect((await s3.load(Card, rid("m2")))?.title).toBe("During failover");
+    expect((await s3.load(Card, rid("m3")))?.title).toBe("After failover");
     // And the server has the write made during the failover, once.
     const remote = transportStore({ models: [Card], transport: hub.createTransport(), userId: "bob" });
     await remote.connect();
-    expect((await remote.load(Card, "m2"))?.title).toBe("During failover");
-    expect(remote.all(Card).map((c) => c.id).sort()).toEqual(["m1", "m2", "m3"]);
+    expect((await remote.load(Card, rid("m2")))?.title).toBe("During failover");
+    expect(remote.all(Card).map((c) => c.id).sort()).toEqual([rid("m1"), rid("m2"), rid("m3")]);
     remote.dispose();
     s3.dispose();
     port3.close();

@@ -27,7 +27,6 @@ import {
   encodeRows,
   fromWireAggregateResult,
   fromWireExplainReport,
-  isRowDeleted,
   opToRustJson,
   queryResultFromFrame,
   toWireQuerySpec,
@@ -60,9 +59,10 @@ export class RustEngine {
   private readonly _overlayPending = new Map<string, PendingMutation[]>();
   private readonly _partitionSeqs = new Map<string, number>();
   private readonly _appliedPartitionSeqs = new Set<string>();
+  private _unlogged = false;
   private _nextLocalSeq = 1;
 
-  constructor(wasmModule: RustWasmModule, schema: SchemaDescriptor) {
+  constructor(readonly wasmModule: RustWasmModule, schema: SchemaDescriptor) {
     this._wasm = new wasmModule.WasmEngine(JSON.stringify(schema));
   }
 
@@ -93,6 +93,7 @@ export class RustEngine {
    */
   setUnlogged(unlogged: boolean): void {
     this._wasm.setUnlogged?.(unlogged);
+    this._unlogged = unlogged;
   }
 
   partitionSeqs(): PartitionCursorMap {
@@ -132,6 +133,17 @@ export class RustEngine {
   }
 
   async applyServerBatch(batch: ServerBatch): Promise<AffectedRow[]> {
+    return this.applyCommitted(batch);
+  }
+
+  /** Synchronous so a sequencer can publish rows and their cursor in one turn. */
+  applyCommitted(batch: ServerBatch): AffectedRow[] {
+    // The mirror owns its vector outside WASM, so check the prefix before
+    // recording this page. Rust checks the final owner and row clock.
+    const evictedKeys = batch.evictedKeys?.filter(key => {
+      const pid = key.partitionId ?? batch.partitionId;
+      return !pid || (key.seq ?? batch.partitionSeqs?.[pid] ?? batch.headSeq) > (this._partitionSeqs.get(pid) ?? 0);
+    });
     const doneIds = new Set<string>(batch.rejected.map((r) => r.clientEventId));
     const rustRejected = [...batch.rejected];
     if (batch.ackedClientEventIds) {
@@ -145,84 +157,69 @@ export class RustEngine {
       clientEventId: string | null;
       op: Record<string, unknown>;
       syncGroups?: string[];
-      coalescedClientEventIds?: string[];
       partitionId?: string;
     }> = [];
 
-    let nextRustSeq = this.headSeq() + 1;
-    let maxRustSeq = this.headSeq();
-
+    const pageKeys = new Set<string>();
+    const advances = new Map<string, number>();
+    const advance = (pid: string, seq: number) => {
+      if (seq > (advances.get(pid) ?? this._partitionSeqs.get(pid) ?? 0)) advances.set(pid, seq);
+    };
     for (const ev of batch.events) {
       if (ev.clientEventId) doneIds.add(ev.clientEventId);
-      if (ev.coalescedClientEventIds) {
-        for (const cid of ev.coalescedClientEventIds) {
-          doneIds.add(cid);
-          if (cid !== ev.clientEventId) {
-            rustRejected.push({ clientEventId: cid, reason: "coalesced" });
-          }
-        }
-      }
 
       const partitionId = ev.partitionId ?? batch.partitionId;
-      let applySeq = ev.seq;
       if (partitionId) {
         const dedupKey = `${partitionId}\x1f${ev.seq}`;
-        if (this._appliedPartitionSeqs.has(dedupKey)) continue;
-        this._appliedPartitionSeqs.add(dedupKey);
-        const prev = this._partitionSeqs.get(partitionId) ?? 0;
-        if (ev.seq > prev) this._partitionSeqs.set(partitionId, ev.seq);
-        // Never bump an older cross-partition delete (e.g. from moveRowPartition's source
-        // shard) past a newer live Put on the destination shard.
-        if (ev.op.op === "delete") {
-          const cur = this.getRawConfirmed(ev.op.model, ev.op.id);
-          if (cur && !isRowDeleted(cur) && ev.seq < (cur.recreatedSeq ?? 0)) {
-            continue;
-          }
-        }
-        applySeq = Math.max(nextRustSeq, ev.seq);
-        nextRustSeq = applySeq + 1;
+        if (this._appliedPartitionSeqs.has(dedupKey) || pageKeys.has(dedupKey)) continue;
+        pageKeys.add(dedupKey);
+        advance(partitionId, ev.seq);
       }
-      if (applySeq > maxRustSeq) maxRustSeq = applySeq;
 
       const expanded = this.expandIfCommand(ev.op);
       for (let i = 0; i < expanded.length; i++) {
         rustEvents.push({
-          seq: applySeq,
+          seq: ev.seq,
           clientEventId:
             ev.clientEventId && expanded.length > 1
               ? `${ev.clientEventId}#${i}`
               : ev.clientEventId,
           op: opToRustJson(expanded[i]!),
           ...(ev.syncGroups ? { syncGroups: ev.syncGroups } : {}),
-          ...(ev.coalescedClientEventIds ? { coalescedClientEventIds: ev.coalescedClientEventIds } : {}),
           ...(partitionId ? { partitionId } : {}),
         });
       }
     }
 
     if (batch.partitionSeqs) {
-      for (const [pid, seq] of Object.entries(batch.partitionSeqs)) {
-        const prev = this._partitionSeqs.get(pid) ?? 0;
-        if (seq > prev) this._partitionSeqs.set(pid, seq);
-      }
-    } else if (batch.partitionId && batch.headSeq > (this._partitionSeqs.get(batch.partitionId) ?? 0)) {
-      this._partitionSeqs.set(batch.partitionId, batch.headSeq);
+      for (const [pid, seq] of Object.entries(batch.partitionSeqs)) advance(pid, seq);
+    } else if (batch.partitionId) {
+      advance(batch.partitionId, batch.headSeq);
     }
 
-    this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
-    // Forks of the optimistic view carry copies of default writes: settled ones leave them (as in Rust).
-    for (const [name, list] of this._overlayPending) {
-      this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));
-    }
+    const partitioned = Boolean(batch.partitionSeqs || batch.partitionId || rustEvents[0]?.partitionId);
     const res = JSON.parse(
       this._wasm.applyServerBatch(
         JSON.stringify({
           events: rustEvents,
           rejected: rustRejected,
-          headSeq: Math.max(batch.headSeq, maxRustSeq),
+          evictedKeys,
+          headSeq: batch.headSeq,
+          // Mirrors filter partition events above. A logged engine owns its
+          // vector; neither path may rewrite source clocks before hydration.
+          sourceFiltered: partitioned && this._unlogged,
+          partitionSeqs: partitioned && (!this._unlogged || evictedKeys?.length)
+            ? { ...this.partitionSeqs(), ...Object.fromEntries(advances) } : undefined,
         }),
       ),
     ) as AffectedRow[];
+    // A rejected page must remain retryable, including its optimistic writes.
+    for (const [pid, seq] of advances) this._partitionSeqs.set(pid, seq);
+    for (const key of pageKeys) this._appliedPartitionSeqs.add(key);
+    this._pending = this._pending.filter((p) => !doneIds.has(p.clientEventId));
+    for (const [name, list] of this._overlayPending) {
+      this._overlayPending.set(name, list.filter((p) => !doneIds.has(p.clientEventId)));
+    }
     return res;
   }
 
@@ -232,14 +229,9 @@ export class RustEngine {
     partitionSeqs?: PartitionCursorMap,
   ): Promise<AffectedRow[]> {
     let effectiveHeadSeq = headSeq;
-    if (partitionSeqs) {
-      for (const [pid, seq] of Object.entries(partitionSeqs)) {
-        const prev = this._partitionSeqs.get(pid) ?? 0;
-        if (seq > prev) this._partitionSeqs.set(pid, seq);
-        if (effectiveHeadSeq === undefined || seq > effectiveHeadSeq) {
-          effectiveHeadSeq = seq;
-        }
-      }
+    const entries = Object.entries(partitionSeqs ?? {});
+    for (const [, seq] of entries) {
+      if (effectiveHeadSeq === undefined || seq > effectiveHeadSeq) effectiveHeadSeq = seq;
     }
     const res = JSON.parse(
       this._wasm.hydrateRows(
@@ -247,6 +239,9 @@ export class RustEngine {
         effectiveHeadSeq !== undefined ? BigInt(effectiveHeadSeq) : undefined,
       ),
     ) as AffectedRow[];
+    for (const [pid, seq] of entries) {
+      if (seq > (this._partitionSeqs.get(pid) ?? 0)) this._partitionSeqs.set(pid, seq);
+    }
     return res;
   }
 

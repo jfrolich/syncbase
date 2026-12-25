@@ -177,26 +177,36 @@ export class WasmEngine {
     }
     /**
      * @param {string} batch_json
+     * @param {Uint8Array | number[] | null} [completions]
      * @returns {string}
      */
-    applyServerBatch(batch_json) {
-        let deferred3_0;
-        let deferred3_1;
+    applyServerBatch(batch_json, completions) {
+        let deferred4_0;
+        let deferred4_1;
         try {
-            const ptr0 = passStringToWasm0(batch_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            const len0 = WASM_VECTOR_LEN;
-            const ret = wasm.wasmengine_applyServerBatch(this.__wbg_ptr, ptr0, len0);
-            var ptr2 = ret[0];
-            var len2 = ret[1];
+            let ptr0, len0, ptr1, len1;
+            try {
+                ptr0 = passStringToWasm0(batch_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = isLikeNone(completions) ? 0 : passArray8ToWasm0(completions, wasm.__wbindgen_malloc);
+                len1 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.wasmengine_applyServerBatch(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
             if (ret[3]) {
-                ptr2 = 0; len2 = 0;
+                ptr3 = 0; len3 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred3_0 = ptr2;
-            deferred3_1 = len2;
-            return getStringFromWasm0(ptr2, len2);
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
         } finally {
-            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -835,6 +845,15 @@ export class WasmEngine {
         }
     }
     /**
+     * The host asks the server for the subscription again: its page gets no
+     * shorter by a server's change until the answer, or `liveUnanswered`.
+     * @param {number} tab
+     * @param {number} sub_id
+     */
+    liveAsked(tab, sub_id) {
+        wasm.wasmengine_liveAsked(this.__wbg_ptr, tab, sub_id);
+    }
+    /**
      * Connect tab `tab` (a port); a known id starts over.
      * @param {number} tab
      */
@@ -897,6 +916,19 @@ export class WasmEngine {
      */
     liveHoldRemote(tab, sub_id) {
         const ret = wasm.wasmengine_liveHoldRemote(this.__wbg_ptr, tab, sub_id);
+        return ret !== 0;
+    }
+    /**
+     * The tab shows a result for the subscription already, from the host
+     * before this one: it keeps that until an answer, `liveGoLocal`, or a
+     * write that changes the result. Returns whether it does (point reads
+     * and named overlays never do).
+     * @param {number} tab
+     * @param {number} sub_id
+     * @returns {boolean}
+     */
+    liveKeep(tab, sub_id) {
+        const ret = wasm.wasmengine_liveKeep(this.__wbg_ptr, tab, sub_id);
         return ret !== 0;
     }
     /**
@@ -1123,6 +1155,14 @@ export class WasmEngine {
             wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         }
         return v1;
+    }
+    /**
+     * The server did not answer: the subscription shows what the engine gives.
+     * @param {number} tab
+     * @param {number} sub_id
+     */
+    liveUnanswered(tab, sub_id) {
+        wasm.wasmengine_liveUnanswered(this.__wbg_ptr, tab, sub_id);
     }
     /**
      * @param {number} tab
@@ -1945,6 +1985,40 @@ export class WasmEngine {
         }
     }
     /**
+     * Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
+     * JSON), or `undefined`.
+     * @returns {string | undefined}
+     */
+    takeDroppedWrites() {
+        const ret = wasm.wasmengine_takeDroppedWrites(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * Rows of two partitions with one ID met since the last call (`IdClash[]` JSON), or
+     * `undefined`.
+     * @returns {string | undefined}
+     */
+    takeIdClashes() {
+        const ret = wasm.wasmengine_takeIdClashes(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
      * JSON of the rows the last finished job changed (an eviction's), once.
      * @returns {string}
      */
@@ -1964,6 +2038,42 @@ export class WasmEngine {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Rows of `models` (a JSON array) that no slice of `slices` (`[model, index, key]`) holds, as
+     * JSON row keys, the ones that changed last first.
+     * @param {string} models_json
+     * @param {string} slices_json
+     * @returns {string}
+     */
+    uncoveredRows(models_json, slices_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            let ptr0, len0, ptr1, len1;
+            try {
+                ptr0 = passStringToWasm0(models_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = passStringToWasm0(slices_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.wasmengine_uncoveredRows(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
 }

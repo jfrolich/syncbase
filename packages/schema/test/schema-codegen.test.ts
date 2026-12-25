@@ -12,6 +12,7 @@ import {
   generateTargets,
   m,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const sampleSchema = defineSchema({
   version: 1,
@@ -133,20 +134,20 @@ describe("@syncbase/schema declarative IR & multi-target codegen", () => {
         wasm: (await loadSyncbaseWasm()) as unknown as RustWasmModule,
         opfsOptions: { getOpfsRoot: async () => null },
       });
-      const store = new SyncedStore({ models: gen.GENERATED_MODELS, host, syncGroups: ["team:eng"] });
+      const store = new SyncedStore({ models: gen.GENERATED_MODELS, host, syncGroups: [`team:${rid("eng")}`] });
 
-      const team: any = store.create(gen.Team, { name: "Engineering", slug: "eng" }, { id: "eng" });
+      const team: any = store.create(gen.Team, { name: "Engineering", slug: "eng" }, { id: rid("eng") });
       await team.save();
-      team.boardOrder.doc.moveBetween("i1", null, null);
-      team.boardOrder.doc.moveBetween("i2", "i1", null);
-      team.boardOrder.doc.moveBetween("i3", "i1", "i2");
-      expect(team.boardOrder.doc.orderedIds()).toEqual(["i1", "i3", "i2"]);
+      team.boardOrder.doc.moveBetween(rid("i1"), null, null);
+      team.boardOrder.doc.moveBetween(rid("i2"), rid("i1"), null);
+      team.boardOrder.doc.moveBetween(rid("i3"), rid("i1"), rid("i2"));
+      expect(team.boardOrder.doc.orderedIds()).toEqual([rid("i1"), rid("i3"), rid("i2")]);
 
-      const issue: any = store.create(gen.Issue, { title: "Ship cross-platform", teamId: "eng" }, { id: "i1" });
+      const issue: any = store.create(gen.Issue, { title: "Ship cross-platform", teamId: rid("eng") }, { id: rid("i1") });
       await issue.save();
-      expect(issue.syncGroups).toEqual(["team:eng"]);
+      expect(issue.syncGroups).toEqual([`team:${rid("eng")}`]);
       await team.issues.load();
-      expect(team.issues.items.map((x: any) => x.id)).toEqual(["i1"]);
+      expect(team.issues.items.map((x: any) => x.id)).toEqual([rid("i1")]);
 
       await store.runCommand(gen.upvoteIssue, issue, { delta: 5 });
       await store.runCommand(gen.setStatus, issue, { status: "in_progress" });

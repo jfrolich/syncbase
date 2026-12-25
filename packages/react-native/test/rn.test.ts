@@ -12,6 +12,7 @@ import {
 } from "@syncbase/client";
 import { loadSyncbaseWasm } from "../../wasm/src/index.ts";
 import { type KeyValueBackend, attachReactNativeLifecycle, createKeyValueOpfsRoot } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Item", loadStrategy: "instant" })
 class Item extends Model {
@@ -42,7 +43,7 @@ describe("@syncbase/react-native persistence & lifecycle + built-in CRDT merges"
         return { host, store: new SyncedStore({ models: [Item], host }) };
       };
       const s1 = open();
-      const item = s1.store.create(Item, { name: "Saved on mobile" }, { id: "m1" });
+      const item = s1.store.create(Item, { name: "Saved on mobile" }, { id: rid("m1") });
       await item.save();
       await s1.store.settled();
       await s1.store.flushPersistence();
@@ -52,7 +53,7 @@ describe("@syncbase/react-native persistence & lifecycle + built-in CRDT merges"
       // The app restarts: a new host reopens the replica (and its pending write) from the backend.
       const s2 = open();
       expect(await s2.store.restoreLocal()).toBe(true);
-      expect((await s2.store.load(Item, "m1"))?.name).toBe("Saved on mobile");
+      expect((await s2.store.load(Item, rid("m1")))?.name).toBe("Saved on mobile");
       expect(s2.store.pendingCount).toBe(1);
       s2.store.dispose();
       s2.host.host.dispose();

@@ -98,6 +98,8 @@ import {
   type LinearPriority,
   type LinearStatus,
   Project,
+  TEAM_GROUPS,
+  TEAM_IDS,
   Team,
   User,
   bumpEstimate,
@@ -136,7 +138,7 @@ function knownSyncGroups(dbName: string): string[] | null {
 
 async function workspaceSyncGroups(dbName: string): Promise<string[]> {
   const res = await fetch(`${SERVER_URL}/api/sync-groups`).catch(() => null);
-  const groups = res?.ok ? ((await res.json()) as string[]) : ["team:eng", "team:des", "team:plt"];
+  const groups = res?.ok ? ((await res.json()) as string[]) : TEAM_GROUPS;
   localStorage.setItem(syncGroupsKey(dbName), JSON.stringify(groups));
   return groups;
 }
@@ -618,7 +620,7 @@ function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbN
         {selectedIssueId && (
           <IssueDetail
             issueId={selectedIssueId}
-            currentUserId={currentUser?.id ?? "u-jaap"}
+            currentUserId={currentUser?.id ?? ""}
             onClose={() => void openIssue(null)}
           />
         )}
@@ -627,7 +629,7 @@ function LinearWorkspace({ currentHandle, dbName }: { currentHandle: string; dbN
       <Dialog open={createStatus !== null} onOpenChange={(open) => !open && setCreateStatus(null)}>
         {createStatus !== null && (
           <CreateIssueDialog
-            defaultTeamId={scope.kind === "team" ? scope.teamId : (teams[0]?.id ?? "eng")}
+            defaultTeamId={scope.kind === "team" ? scope.teamId : (teams[0]?.id ?? TEAM_IDS.eng)}
             defaultStatus={createStatus}
             teams={teams}
             users={users}

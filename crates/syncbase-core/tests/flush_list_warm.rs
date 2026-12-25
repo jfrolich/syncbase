@@ -100,6 +100,7 @@ fn sub(sub_id: u32, spec: QuerySpec) -> SubscribeRequest {
         confirmed: false,
         ids: Vec::new(),
         sync_filter: None,
+        shown: None,
     }
 }
 

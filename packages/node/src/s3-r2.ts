@@ -437,6 +437,40 @@ export class S3ObjectStore implements ObjectStoreLike, R2BucketLike {
     return { etag: normalizeEtag(res.headers.get("etag")) };
   }
 
+  /**
+   * Some S3-compatible stores ignore `If-Match` on DELETE and remove the object whatever its etag
+   * is. On those nothing is deleted here (`false`): the caller leaves the object alone.
+   */
+  async deleteIfMatch(key: string, etag: string) {
+    if (!await (this._conditionalDeletes ??= this.probeConditionalDeletes())) return false;
+    const res = await this.send("DELETE", this.objectUrl(key), { "if-match": `"${normalizeEtag(etag)}"` }, undefined, `DELETE ${key}`);
+    if (res.status === 412 || res.status === 404) return false;
+    if (!res.ok) throw new ObjectStoreError(`S3 DELETE failed (${res.status})`, { status: res.status });
+    return true;
+  }
+
+  /** Whether the store refuses a DELETE whose `If-Match` is not the object's etag. */
+  private _conditionalDeletes?: Promise<boolean>;
+
+  private async probeConditionalDeletes(): Promise<boolean> {
+    const key = `probe/conditional-delete-${crypto.randomUUID()}`;
+    try {
+      await this.put(key, "x");
+      const res = await this.send("DELETE", this.objectUrl(key), { "if-match": '"stale"' }, undefined, `DELETE ${key}`);
+      await res.arrayBuffer();
+      if (res.status !== 412 && res.status !== 501 && !res.ok) {
+        throw new ObjectStoreError(`S3 DELETE failed (${res.status})`, { status: res.status });
+      }
+      return res.status === 412;
+    } catch (err) {
+      // Asked again by the next call.
+      this._conditionalDeletes = undefined;
+      throw err;
+    } finally {
+      await this.delete(key).catch(() => {});
+    }
+  }
+
   async delete(key: string | string[]): Promise<void> {
     const keys = Array.isArray(key) ? key : [key];
     if (keys.length === 0) return;

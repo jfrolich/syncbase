@@ -1468,6 +1468,7 @@ export interface OrphanSweepResult {
 
 /** The kind of an object key under `segments/`, `index/` or `manifests/` of `prefix`; `null` for any other key. */
 export function orphanKindOf(prefix: string, key: string): OrphanKind | null {
+  if (key.startsWith(`${prefix}/txstate/`)) return "manifests";
   if (key.startsWith(`${prefix}/segments/`)) return "segments";
   if (key.startsWith(`${prefix}/index/`)) return "index";
   const manifests = `${prefix}/manifests/`;
@@ -1588,6 +1589,7 @@ export async function sweepOrphans(
   };
   if (policy.has("segments")) await listKinds("segments");
   if (policy.has("index")) await listKinds("index");
+  if (policy.has("manifests")) await listKinds("txstate");
   if (policy.has("manifests") || policy.has("index")) await listKinds("manifests");
   result.kept = listed.length;
   if (listed.length === 0) return result;

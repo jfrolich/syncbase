@@ -126,6 +126,23 @@ describe("FollowerWalStore: durability through follower fsync", () => {
     expect(c.node("c").storage.frameCount("a")).toBe(2);
   });
 
+  test("an append settles when the list of followers changes while they answer", async () => {
+    for (const change of [(urls: string[]) => urls.splice(0), (urls: string[]) => urls.push(urlOf("d"))]) {
+      const c = cluster(undefined, ["a", "b"]);
+      const a = c.node("a");
+      const asked = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<{ ok: false; reason: string }>();
+      c.transport.replicateFrame = () => { asked.resolve(); return answer.promise; };
+      const append = a.wal(WS1).append(1, 1, mkBatch("b1", 1));
+      await asked.promise;
+      change(a.followerUrls);
+      answer.resolve({ ok: false, reason: "unreachable" });
+      // No follower has the frame, so the append goes to the bucket.
+      expect(await Promise.race([append, Bun.sleep(500).then(() => "still waiting")])).toBe("ok");
+      expect(Object.keys(await bundlesOf(c.store, "a"))).toEqual(["0000000001.sbwal"]);
+    }
+  });
+
   test("with too few followers reachable, append falls back to waiting for the bucket", async () => {
     const store = new PausableStore(new MemoryObjectStore());
     const c = cluster(store);
@@ -614,6 +631,32 @@ describe("sealNodeBundleLog", () => {
 });
 
 describe("sweepDeadNodeBundles", () => {
+  test("a bundle with v3 and v4 sources stays live until the private transaction cut publishes", async () => {
+    const store = new MemoryObjectStore();
+    const a = cluster(store, ["a", "b"]).node("a");
+    const ws2 = "workspaces/ws2";
+    await a.wal(WS1).append(1, 1, mkBatch("old", 1));
+    await a.wal(ws2).append(1, 1, { ...mkBatch("private", 0, -1), firstSeq: 0, lastSeq: 0, formatVersion: 4,
+      commitPosition: 2, outboxOps: [{ prune: "old-job", receiptKeys: [] }] });
+    await a.bundler.flush();
+    await a.wal(WS1).append(1, 2, mkBatch("later", 2));
+    await a.bundler.flush();
+    a.bundler.markFlushed(WS1, 2);
+    a.bundler.markFlushed(ws2, 1);
+    expect(a.bundler.stats.bundlesDeleted).toBe(0);
+    await a.bundler.close();
+    const root = { formatVersion: 3 as const, epoch: 1, index: emptyManifestIndex(), compactorEpoch: 0, flushedSeq: 2,
+      l0: [], levels: null, tombstoneWatermark: 0, schemaVersion: 1 };
+    await new ObjectManifestStore(store, WS1).swap(null, root);
+    const manifests = new ObjectManifestStore(store, ws2);
+    await manifests.swap(null, { ...root, formatVersion: 4, flushedSeq: 0, flushedCommitPosition: 1, receiptsFrom: 0, txStateSnapshotKey: `${ws2}/txstate/1/1/a.json` });
+    const sweep = () => sweepDeadNodeBundles(store, { now: () => Date.now() + 60000, graceMs: 0 });
+    expect((await sweep()).skippedUnconsolidated).toBe(1);
+    const current = (await manifests.load())!;
+    await manifests.swap(current.etag, { ...current.manifest, flushedCommitPosition: 2, txStateSnapshotKey: `${ws2}/txstate/1/2/b.json` });
+    expect((await sweep()).prunedNodes).toContain("a");
+  });
+
   test("prunes sealed dead-node bundles, recovered tails, and expired leases once consolidated and past grace", async () => {
     const store = new MemoryObjectStore();
     let clock = 10_000;

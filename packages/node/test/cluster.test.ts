@@ -36,6 +36,7 @@ import {
   until,
   write,
 } from "./cluster-suite.ts";
+import { rid } from "../../client/test/rid.ts";
 
 registerClusterCleanup();
 
@@ -122,7 +123,7 @@ describe("garbage collection policies", () => {
       });
       clients.push(writer);
       await writer.connect();
-      await write(writer, "m-1", "one");
+      await write(writer, rid("m-1"), "one");
       await until(() => settled(writer), "the write to be acknowledged");
       const prefix = workspaceStoragePrefix("gc-policies");
       await until(async () => (await store.get(`${prefix}/manifest.json`)) !== null, "the first consolidation");
@@ -201,7 +202,7 @@ describe("single replica with default options", () => {
       const writer = await connect(first, "alice");
       const expected: string[] = [];
       for (let i = 0; i < 16; i++) {
-        await write(writer, `w-${i}`, `write ${i}`);
+        await write(writer, rid(`w-${i}`), `write ${i}`);
         expected.push(`write ${i}`);
         await until(() => settled(writer), `write ${i} to be acknowledged`);
         await first.sequencer("solo")!.waitForBackgroundWork();
@@ -221,7 +222,7 @@ describe("single replica with default options", () => {
 
       // One more write that is acknowledged but not consolidated, then a crash.
       await first.sequencer("solo")!.waitForBackgroundWork();
-      await write(writer, "tail", "acknowledged just before the crash");
+      await write(writer, rid("tail"), "acknowledged just before the crash");
       expected.push("acknowledged just before the crash");
       await until(() => settled(writer), "the last write to be acknowledged");
       const prefix = workspaceStoragePrefix("solo");
@@ -242,7 +243,7 @@ describe("single replica with default options", () => {
       expect(second.sequencer("solo")!.manifest.headSeq).toBe(17);
 
       // Rewriting a consolidated row reads it through the disk block cache.
-      const row = reader.get(Memo, "w-0")!;
+      const row = reader.get(Memo, rid("w-0"))!;
       row.text = "rewritten after the restart";
       await row.save();
       await until(() => settled(reader), "the rewrite to be acknowledged");

@@ -7,14 +7,37 @@
 
 import type { CommittedEvent, MutationOp } from "@syncbase/client";
 import type { SegmentMeta, SqlStorageLike, WorkspaceManifest } from "./bindings.ts";
-import type { RowEviction } from "./commit-pipeline.ts";
+import type { OutboxWalOp, StoredJob } from "./outbox.ts";
 
 // -----------------------------------------------------------------------------
 // WAL
 // -----------------------------------------------------------------------------
 
+/** Proof that a command committed. Rejections leave none: they changed nothing, so a retry validates again. */
+export interface CommandReceipt {
+  jobId?: string;
+  key: string;
+  fingerprint: string;
+  /** Version the request was made with: a retry from another version may hold a migrated payload. */
+  clientSchemaVersion?: number;
+  commitPosition: number;
+  /** Domain head once the command committed. */
+  domainSeq: number;
+  createdAt: number;
+}
+
+export interface TransactionSnapshot {
+  commitPosition: number;
+  receipts: CommandReceipt[];
+  outbox?: StoredJob[];
+}
+
 /** One committed batch of the hot WAL: contiguous `firstSeq..lastSeq`, in seq order. */
 export interface WalBatch {
+  formatVersion?: 4;
+  commitPosition?: number;
+  receipts?: CommandReceipt[];
+  outboxOps?: OutboxWalOp[];
   /** Unique per append attempt, so an owner can recognize its own batch after an ambiguous write. */
   batchId: string;
   epoch: number;
@@ -23,15 +46,23 @@ export interface WalBatch {
   firstSeq: number;
   lastSeq: number;
   events: CommittedEvent[];
-  subHashesBySeq?: Record<number, number[]>;
-  evictionsBySeq?: Record<number, RowEviction[]>;
   createdAtMs?: number;
+}
+
+export interface WalBatchV4 extends WalBatch {
+  formatVersion: 4;
+  commitPosition: number;
+}
+
+export function walPosition(batch: WalBatch): number {
+  return batch.commitPosition ?? batch.lastSeq;
 }
 
 /** Durable hot WAL for committed batches above `manifest.flushedSeq`. */
 export interface WalStore {
+  nextSlot?(epoch: number): number;
   /** Seal any prior epochs (where the host needs it) and load the batches after `flushedSeq`. */
-  recover(epoch: number, manifestEpoch: number, flushedSeq: number): Promise<WalBatch[]>;
+  recover(epoch: number, manifestEpoch: number, flushedSeq: number, flushedCommitPosition?: number): Promise<WalBatch[]>;
   /** Persist one committed batch under `epoch`. `"fenced"` means a newer owner took over. */
   append(epoch: number, batchNum: number, batch: WalBatch): Promise<"ok" | "fenced">;
   /** Remove WAL data covered by `upToSeq` once consolidation has committed to `manifest.json`. */
@@ -330,14 +361,14 @@ function deserializeOpValue(raw: RawOp): MutationOp {
 export function serializeWalPayload(
   op: MutationOp,
   syncGroups?: string[],
-  removedSyncGroups?: string[],
+  routes?: CommittedEvent["routes"],
 ): string {
-  if (syncGroups?.length || removedSyncGroups) {
+  if (routes || syncGroups?.length) {
     return JSON.stringify({
       __sbEv: 1,
+      routes: routes?.map(r => r.full ? { ...r, full: serializeOpValue(r.full) } : r),
       op: serializeOpValue(op),
       ...(syncGroups && syncGroups.length > 0 ? { syncGroups } : {}),
-      removedSyncGroups,
     });
   }
   return JSON.stringify(serializeOpValue(op));
@@ -345,32 +376,22 @@ export function serializeWalPayload(
 
 export function deserializeWalPayload(json: string): {
   op: MutationOp;
+  routes?: CommittedEvent["routes"];
   syncGroups?: string[];
-  removedSyncGroups?: string[];
 } {
   const raw = JSON.parse(json) as
-    | { __sbEv: 1; op: RawOp; syncGroups?: string[]; removedSyncGroups?: string[] }
+    | ({ __sbEv: 1; op: RawOp } & Pick<CommittedEvent, "routes" | "syncGroups">)
     | RawOp;
   if (raw && typeof raw === "object" && "__sbEv" in raw && raw.__sbEv === 1) {
     return {
       op: deserializeOpValue(raw.op),
+      ...(raw.routes ? { routes: raw.routes.map(r => r.full ? { ...r, full: deserializeOpValue(r.full as RawOp) } : r) } : {}),
       ...(Array.isArray(raw.syncGroups) && raw.syncGroups.length > 0
         ? { syncGroups: raw.syncGroups }
-        : {}),
-      ...(Array.isArray(raw.removedSyncGroups)
-        ? { removedSyncGroups: raw.removedSyncGroups }
         : {}),
     };
   }
   return { op: deserializeOpValue(raw as RawOp) };
-}
-
-/** Every client event id an event acknowledges (its own plus coalesced ones). */
-export function eventClientIds(ev: CommittedEvent): string[] {
-  const ids = new Set<string>();
-  if (ev.clientEventId) ids.add(ev.clientEventId);
-  for (const id of ev.coalescedClientEventIds ?? []) ids.add(id);
-  return Array.from(ids);
 }
 
 /**
@@ -386,12 +407,18 @@ export class DoSqliteWalStore implements WalStore {
   private readonly _partitionId?: string;
 
   constructor(sql: SqlStorageLike, options: { partitionId?: string } = {}) {
+    if (!sql.transactionSync) throw new Error("SQLite WAL requires transactionSync");
     this.sql = sql;
     this._partitionId = options.partitionId;
   }
 
   /** Create `sb_wal` and `sb_dedup` (idempotent). */
   ensureSchema(): void {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS sb_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1), workspaceId TEXT NOT NULL, scopeKey TEXT,
+      commitPosition INTEGER NOT NULL, formatVersion INTEGER NOT NULL, receiptsFrom INTEGER)`);
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sb_receipts (key TEXT PRIMARY KEY, json TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sb_outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL)");
     this.sql.exec(`
         CREATE TABLE IF NOT EXISTS sb_wal (
           seq INTEGER PRIMARY KEY,
@@ -407,9 +434,43 @@ export class DoSqliteWalStore implements WalStore {
       `);
   }
 
-  /** Run `fn` in one synchronous SQLite transaction when the host offers one. */
+  /** `receipts` turns receipts on for good: `receiptsFrom` is the head when they started (null: not yet). */
+  openSource(workspaceId: string, scopeKey: string | undefined, head: number, receipts: boolean) {
+    this.sql.exec("INSERT OR IGNORE INTO sb_meta VALUES (1, ?, ?, ?, 4, NULL)", workspaceId, scopeKey ?? null, head);
+    if (receipts) this.sql.exec("UPDATE sb_meta SET receiptsFrom = ? WHERE receiptsFrom IS NULL", head);
+    const [meta] = this.sql.exec<{ workspaceId: string; scopeKey: string | null; formatVersion: number; commitPosition: number; receiptsFrom: number | null }>(
+      "SELECT * FROM sb_meta WHERE id = 1").toArray();
+    if (!meta || meta.workspaceId !== workspaceId || meta.scopeKey !== (scopeKey ?? null) || meta.formatVersion !== 4) {
+      throw new Error("SQLite source identity or format mismatch");
+    }
+    return { commitPosition: meta.commitPosition, receiptsFrom: meta.receiptsFrom };
+  }
+
+  readReceipts(): CommandReceipt[] {
+    return this.sql.exec<{ json: string }>("SELECT json FROM sb_receipts").toArray()
+      .map((r): CommandReceipt => JSON.parse(r.json)).sort((a, b) => a.commitPosition - b.commitPosition);
+  }
+
+  readOutbox(): StoredJob[] {
+    return this.sql.exec<{ json: string }>("SELECT json FROM sb_outbox").toArray().map(r => JSON.parse(r.json));
+  }
+
+  recordTransaction(position: number, receipts: CommandReceipt[], ops: OutboxWalOp[]): void {
+    for (const receipt of receipts) {
+      this.sql.exec("INSERT INTO sb_receipts (key, json) VALUES (?, ?)", receipt.key, JSON.stringify(receipt));
+    }
+    for (const op of ops) {
+      if ("job" in op) this.sql.exec("INSERT OR REPLACE INTO sb_outbox VALUES (?, ?)", op.job.id, JSON.stringify(op.job));
+      else {
+        if (op.prune) this.sql.exec("DELETE FROM sb_outbox WHERE id = ?", op.prune);
+        for (const key of op.receiptKeys) this.sql.exec("DELETE FROM sb_receipts WHERE key = ?", key);
+      }
+    }
+    this.sql.exec("UPDATE sb_meta SET commitPosition = ? WHERE id = 1", position);
+  }
+
   transaction<T>(fn: () => T): T {
-    return this.sql.transactionSync ? this.sql.transactionSync(fn) : fn();
+    return this.sql.transactionSync!(fn);
   }
 
   /** Every event still in `sb_wal`, in seq order. */
@@ -432,9 +493,7 @@ export class DoSqliteWalStore implements WalStore {
       return {
         seq: w.seq,
         clientEventId: w.client_event_id,
-        op: parsed.op,
-        ...(parsed.syncGroups ? { syncGroups: parsed.syncGroups } : {}),
-        ...(parsed.removedSyncGroups ? { removedSyncGroups: parsed.removedSyncGroups } : {}),
+        ...parsed,
         ...(this._partitionId ? { partitionId: this._partitionId } : {}),
       };
     });
@@ -465,7 +524,7 @@ export class DoSqliteWalStore implements WalStore {
         params.push(
           ev.seq,
           ev.clientEventId,
-          serializeWalPayload(ev.op, ev.syncGroups, ev.removedSyncGroups),
+          serializeWalPayload(ev.op, ev.syncGroups, ev.routes),
         );
       }
       sql.exec(
@@ -474,10 +533,7 @@ export class DoSqliteWalStore implements WalStore {
       );
     }
 
-    const dedupRows: Array<{ clientEventId: string; seq: number }> = [];
-    for (const ev of events) {
-      for (const cid of eventClientIds(ev)) dedupRows.push({ clientEventId: cid, seq: ev.seq });
-    }
+    const dedupRows = events.filter((ev) => ev.clientEventId);
     // 2 params per row -> max 50 rows = 100 bound params.
     const DEDUP_CHUNK = 50;
     for (let i = 0; i < dedupRows.length; i += DEDUP_CHUNK) {

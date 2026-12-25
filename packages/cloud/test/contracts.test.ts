@@ -3,8 +3,8 @@ import { signSyncbaseToken } from "@syncbase/cf";
 import { verifyToken } from "../src/server/auth.ts";
 import { advisors, overview } from "../src/server/observability.ts";
 import { filterLogs } from "../src/shared/logs.ts";
-import { parsePartitions, queryPartition, resolver } from "../src/server/partitions.ts";
-import { SnapshotStore } from "../src/server/snapshots.ts";
+import { fanoutShardsChanged, parsePartitions, queryPartition, resolver } from "../src/server/partitions.ts";
+import { importSnapshotRows, SnapshotStore } from "../src/server/snapshots.ts";
 import { BucketStore, matchesMime, signObjectUrl, validateObjectKey, verifySignedToken } from "../src/server/files.ts";
 import { buildTestPayload, deliverWebhook, signPayload, WebhookStore } from "../src/server/webhooks.ts";
 import { generateOpenApiSpec, generateTypeScriptTypes } from "../src/shared/codegen.ts";
@@ -19,6 +19,15 @@ const fields = [
   ...["pn_counter", "lww_set", "fractional_order", "yrs"].map(crdtCodec => ({ name: crdtCodec, fieldType: "crdt", crdtCodec })),
 ];
 const schema = parseSchema({ models: { Message: { fields } } });
+test("fanout resizing cannot remap dynamic owner records", () => {
+  for (const config of [{ strategy: "field", fields: { Message: "session" } }, { strategy: "syncGroup" }] as const) {
+    expect(() => fanoutShardsChanged(config, 4, 1)).toThrow("dynamic partition ownership");
+    expect(fanoutShardsChanged(config, undefined, 4)).toBe(false);
+    expect(fanoutShardsChanged(config, 1)).toBe(false);
+  }
+  expect(fanoutShardsChanged({ strategy: "hash", shardCount: 8 }, 4, 1)).toBe(true);
+});
+
 test("schema round-trips all load modes, fields, search and compound indexes", () => {
   const models = Object.fromEntries(["instant", "placeholder", "partial", "explicit"].map(loadStrategy => [loadStrategy, {
     loadStrategy, fields, indexes: [{ name: "open", fields: ["session", "seen"] }], allowedSyncGroupPrefixes: ["team:"],
@@ -103,7 +112,7 @@ test("HS256 grace and expiry boundaries are exclusive", async () => {
 
 for (const alg of ["ES256", "RS256"]) test(`${alg} verifies a cached key, issuer, audience, signature and mapped claims`, async () => {
   const algorithm = alg === "ES256" ? { name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" } :
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) };
   const pair = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]) as CryptoKeyPair;
   const key = await crypto.subtle.exportKey("jwk", pair.publicKey);
   let loads = 0;
@@ -176,6 +185,15 @@ test("webhooks validate URLs, match filters, sign HMAC payloads, and record deli
   expect(capturedSig).toBe(expectedSig);
   store.recordDelivery(delivery);
   expect(store.deliveries(wh.id)).toHaveLength(1);
+});
+
+test("restoring a snapshot with one bad row ID writes none of its rows", async () => {
+  const row = (id: string) => ({ model: "Task", id, fields: { title: "t" }, syncGroups: [] });
+  let calls = 0;
+  const sync = async () => { calls++; return Response.json({ events: [], rejected: [], headSeq: 0 }); };
+  const rows = [...Array.from({ length: 100 }, () => row(crypto.randomUUID())), row("Task-1")];
+  await expect(importSnapshotRows(rows, sync, "https://example.org")).rejects.toMatchObject({ status: 400 });
+  expect(calls).toBe(0);
 });
 
 test("snapshots store filters by workspace and codegen emits TypeScript and OpenAPI 3.1", () => {

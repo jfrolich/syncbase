@@ -3,6 +3,7 @@ export type { ScopeSyncStatus } from "./scope-sources.ts";
 export * from "./query-types.ts";
 export * from "./wire.ts";
 export * from "./migration.ts";
+export * from "./partitions.ts";
 export * from "./crdt.ts";
 export * from "./builtin-crdts.ts";
 export * from "./yjs.ts";

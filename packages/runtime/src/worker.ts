@@ -24,6 +24,8 @@ import { stampScopeDelta, type ScopeAuthorization, type ScopedRoomClient } from 
 import { scopeStoragePrefix, scopeTombstoneKey } from "./object-store.ts";
 import { EdgeIndexCaches, IndexBuildingError, IndexReadRetryError } from "./edge-query.ts";
 import { readInstantBootstrap } from "./bootstrap.ts";
+import { requestedSyncGroups, resolveEffectiveGroups, validSyncGroups } from "./sync-groups.ts";
+export { requestedSyncGroups, resolveEffectiveGroups, resolveEffectiveGroups as narrowSyncGroups } from "./sync-groups.ts";
 import { handleFileRequest, isFileRequest, syncPreflight } from "./files.ts";
 import type {
   FanoutDeltaLookupResult,
@@ -36,10 +38,39 @@ import type { TailSnapshot } from "./search-index.ts";
 import { DeclarativeQueryError } from "./wasm-codec.ts";
 import type { CommitBatchEntry, WorkspaceMigrationStatus } from "./sequencer.ts";
 
+/** The WAL's historical audiences and materialized rows stay on the server. */
+export function mutationResponse(batch: ServerBatch): ServerBatch {
+  return { ...batch, events: batch.events.map(({ routes: _, ...event }) => event) };
+}
+
+/** The options of a `/sync/delta` request. A `POST` names its `subscriptions` in the body: a large set does not fit a URL. */
+export async function deltaOptions(url: URL, request: Request): Promise<import("@syncbase/client").DeltaOptions | null> {
+  const p = url.searchParams;
+  const parse = (name: string) => p.has(name) ? JSON.parse(p.get(name)!) : undefined;
+  const valid = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
+  const vector = (v: unknown) => v === undefined || (v !== null && typeof v === "object" && !Array.isArray(v) && Object.values(v).every(valid));
+  try {
+    const limit = Number(p.get("limit"));
+    const partitionSeqs = parse("partitionSeqs");
+    const through = parse("through");
+    const raw = p.get("subscriptions");
+    const binary = request.headers.get("content-type")?.includes(SYNCBASE_BINARY_MIME);
+    const subscriptions = request.method === "POST"
+      ? (binary ? decodeWire<{ subscriptions?: number[] }>(new Uint8Array(await request.arrayBuffer())) : await request.json() as { subscriptions?: number[] }).subscriptions
+      : raw ? raw.startsWith("[") ? parse("subscriptions") : raw.split(",").map(Number) : undefined;
+    if (!valid(limit) || !valid(Number(p.get("lastSeq"))) || !vector(partitionSeqs) ||
+        (through !== undefined && (!valid(through.headSeq) || !vector(through.partitionSeqs))) ||
+        (subscriptions !== undefined && (!Array.isArray(subscriptions) || !subscriptions.every(valid)))) return null;
+    return { limit, partitionSeqs, subscriptions, through };
+  } catch { return null; }
+}
+
 export interface AuthenticatedUser {
   workspaceId: string;
   userId: string;
   syncGroups: string[];
+  /** `createSyncbaseWorker`: may read every group. `syncGroups` names those in use, and a request may name others. */
+  allSyncGroups?: boolean;
 }
 
 export interface SequencerWorkerClient {
@@ -48,7 +79,7 @@ export interface SequencerWorkerClient {
   readDelta(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options?: import("@syncbase/client").DeltaOptions,
   ): Promise<ServerBatch>;
   readHotRows(
     syncGroups: string[],
@@ -78,7 +109,7 @@ export interface FanoutWorkerClient {
   readDelta?(
     afterSeq: number,
     syncGroups: string[],
-    options?: { limit?: number; partitionSeqs?: PartitionCursorMap },
+    options?: import("@syncbase/client").DeltaOptions,
   ): FanoutDeltaLookupResult | Promise<FanoutDeltaLookupResult>;
   readHotRows?(
     syncGroups: string[],
@@ -199,18 +230,24 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
       const url = new URL(request.url);
       const files = isFileRequest(url.pathname);
       if (files && request.method === "OPTIONS") return syncPreflight();
-      const auth = await config.authenticate(request, env);
+      const identity = await config.authenticate(request, env);
       if (files) {
-        return handleFileRequest(request, url, auth, config.getR2(env), {
+        return handleFileRequest(request, url, identity, config.getR2(env), {
           maxFileBytes: config.maxFileBytes,
           keyPrefixMode: config.keyPrefixMode,
           fileSigningSecret: config.getFileSigningSecret?.(env),
         });
       }
-      if (!auth) {
+      if (!identity) {
         return new Response("Unauthorized", { status: 401 });
       }
-
+      const requested = request.method === "GET" ? requestedSyncGroups(url) : undefined;
+      if (!validSyncGroups(identity.syncGroups) || (requested && !validSyncGroups(requested))) {
+        return new Response("Invalid syncGroups", { status: 400 });
+      }
+      const auth = request.method === "GET"
+        ? { ...identity, syncGroups: resolveEffectiveGroups(identity.syncGroups, requested, identity.allSyncGroups) }
+        : identity;
       const rawR2 = config.getR2(env);
       const r2 = createEdgeCachedR2(rawR2, { maxCacheCalls: config.edgeCacheCallsPerRequest });
       const packStore =
@@ -279,12 +316,14 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
       let room: ScopedRoomClient | undefined;
       let scopeGroups: string[] | undefined;
+      let acl: ScopeAcl | undefined;
+      const allowedRead = (groups: readonly string[]) => !acl || scopeAclAllows(acl, groups);
       if (scopeKey) {
         const access = await config.authorizeScope!(auth, scopeKey, env);
         if (!access.allowed) return new Response("Forbidden", { status: 403 });
         if (!access.acl) return new Response("Missing scope ACL", { status: 500 });
-        let acl = access.acl;
-        if (!scopeAclAllows(acl, auth.syncGroups)) return new Response("Forbidden", { status: 403 });
+        acl = access.acl;
+        if (!allowedRead(auth.syncGroups)) return new Response("Forbidden", { status: 403 });
         const gone = () => wireOrJsonResponse({ error: "scope_deleted" }, wantsBinary, 410);
         if (await rawR2.get(scopeTombstoneKey(auth.workspaceId, scopeKey, config.keyPrefixMode))) return gone();
         const cold = access.cold && !["/sync/ws", "/sync/mutate", "/sync/delta"].includes(url.pathname);
@@ -292,7 +331,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           room = config.getScopeRoom!(env, auth.workspaceId, scopeKey);
           if (await room.isDeleted()) return gone();
           acl = await room.updateScopeAcl(acl);
-          if (!scopeAclAllows(acl, auth.syncGroups)) return new Response("Forbidden", { status: 403 });
+          if (!allowedRead(auth.syncGroups)) return new Response("Forbidden", { status: 403 });
         }
         scopeGroups = acl.public ? [] : acl.syncGroups;
         if (url.pathname === "/sync/ws") {
@@ -304,13 +343,15 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           const result = await reader.readScopeBootstrap(auth.workspaceId, hot, scopeGroups);
           return wireOrJsonResponse({ ...result, partitionSeqs: { [`$scope:${scopeKey}`]: result.headSeq } }, wantsBinary);
         }
-        if (url.pathname === "/sync/delta" && request.method === "GET") {
+        if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
           const after = Number(url.searchParams.get("lastSeq") ?? 0);
-          const limit = Number(url.searchParams.get("limit") ?? 0);
-          let delta = await room!.readScopeDelta(after, { limit });
+          const options = await deltaOptions(url, request);
+          if (!options) return new Response("Invalid delta options", { status: 400 });
+          const { limit, through } = options;
+          let delta = await room!.readScopeDelta(after, { limit, through });
           if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false) {
             delta = await readDeltaFromPacksAt({ r2, packStore, prefix: reader.prefix(auth.workspaceId), levelsCache }, after, undefined,
-              { limit, hotTail: n => room!.readScopeDelta(n) });
+              { limit, through, hotTail: (n, remaining) => room!.readScopeDelta(n, { limit: remaining, through }) });
           }
           return wireOrJsonResponse(stampScopeDelta(delta, scopeKey, acl), wantsBinary);
         }
@@ -385,6 +426,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         model: string;
         indexName: string;
         keyValue: string;
+        syncGroups?: string[];
         limit?: number;
         cursor?: QueryCursor;
       }) => {
@@ -392,8 +434,9 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           for (const item of result.rows) item.row.syncGroups = scopeGroups!;
           return result;
         });
-        const partitions = config.resolvePartitions?.(auth);
-        const base = { ...r, schema: config.schema, syncGroups: auth.syncGroups, tail };
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, r.syncGroups, auth.allSyncGroups);
+        const partitions = config.resolvePartitions?.({ ...auth, syncGroups });
+        const base = { ...r, schema: config.schema, syncGroups, tail };
         return partitions && partitions.length > 0
           ? partReader.readPartial({ ...base, workspaceId: auth.workspaceId, partitionIds: partitions })
           : reader.readPartial({ ...base, ...heldRoot(), workspaceId: auth.workspaceId });
@@ -418,7 +461,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             auth.syncGroups,
             await loadHotRows(),
           );
-          return wireOrJsonResponse(instantOnly(result), wantsBinary);
+          return wireOrJsonResponse({ ...instantOnly(result), syncGroups: auth.syncGroups }, wantsBinary);
         }
         const result = await readInstantBootstrap({
           reader,
@@ -428,7 +471,7 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           tail,
           fallback: async () => instantOnly(await reader.readBootstrap(auth.workspaceId, auth.syncGroups, await loadHotRows())),
         });
-        return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion }, wantsBinary);
+        return wireOrJsonResponse({ ...result, schemaVersion: serverSchemaVersion, syncGroups: auth.syncGroups }, wantsBinary);
       }
 
       if (url.pathname === "/sync/partial" && request.method === "GET") {
@@ -458,16 +501,18 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         const ct = request.headers.get("content-type") ?? "";
         const body = ct.includes(SYNCBASE_BINARY_MIME)
           ? decodeWire<{
-              requests: Array<{ model: string; indexName: string; keyValue: string }>;
+              requests: Array<{ model: string; indexName: string; keyValue: string; syncGroups?: string[] }>;
             }>(new Uint8Array(await request.arrayBuffer()))
           : ((await request.json()) as {
-              requests?: Array<{ model: string; indexName: string; keyValue: string }>;
+              requests?: Array<{ model: string; indexName: string; keyValue: string; syncGroups?: string[] }>;
             });
         const reqs = Array.isArray(body?.requests) ? body.requests : [];
         if (reqs.length === 0) {
           return wireOrJsonResponse({ results: [] }, wantsBinary);
         }
         for (const r of reqs) {
+          if (r.syncGroups !== undefined && !validSyncGroups(r.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
+          if (!allowedRead(resolveEffectiveGroups(auth.syncGroups, r.syncGroups, auth.allSyncGroups))) return new Response("Forbidden", { status: 403 });
           if (!validModel(r.model)) {
             return wireOrJsonResponse({ error: `unknown model: ${r.model}` }, wantsBinary, 400);
           }
@@ -490,7 +535,8 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           return wireOrJsonResponse({ error: errorMessage(err) }, wantsBinary, 400);
         }
         const { spec, analyze } = parsed;
-        const syncGroups = narrowSyncGroups(auth.syncGroups, parsed.syncGroups);
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, parsed.syncGroups, auth.allSyncGroups);
+        if (!allowedRead(syncGroups)) return new Response("Forbidden", { status: 403 });
         if (!validModel(spec.model, true)) {
           return wireOrJsonResponse({ error: `unknown model: ${spec.model}` }, wantsBinary, 400);
         }
@@ -513,7 +559,8 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             syncGroups: scopeKey ? undefined : syncGroups,
             tail: queryOnly && config.readQueryOnlyTail ? ((model, ids, fresh) => config.readQueryOnlyTail!(model, ids, fresh, auth.workspaceId)) satisfies TailSource : tail,
           };
-          const partitions = queryOnly ? await config.resolveQueryOnlyPartitions!(auth, spec.model, env) : scopeKey ? undefined : config.resolvePartitions?.(auth);
+          const readerAuth = { ...auth, syncGroups };
+          const partitions = queryOnly ? await config.resolveQueryOnlyPartitions!(readerAuth, spec.model, env) : scopeKey ? undefined : config.resolvePartitions?.(readerAuth);
           if (queryOnly && !partitions?.length) return spec.aggregate ? { groups: [], totalGroups: 0, hasNext: false, headSeq: 0 }
             : { hits: [], hasNext: false, headSeq: 0, ...(spec.includeTotal && { total: 0 }) };
           if (partitions && partitions.length > 0) {
@@ -546,39 +593,19 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
         });
       }
 
-      if (url.pathname === "/sync/delta" && request.method === "GET") {
+      if (url.pathname === "/sync/delta" && (request.method === "GET" || request.method === "POST")) {
         const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
-        const limitParam = url.searchParams.get("limit");
-        const limit = limitParam ? Number(limitParam) : undefined;
-        const partitionSeqsParam = url.searchParams.get("partitionSeqs");
-        let partitionSeqs: PartitionCursorMap | undefined;
-        if (partitionSeqsParam) {
-          try {
-            partitionSeqs = JSON.parse(partitionSeqsParam) as PartitionCursorMap;
-          } catch {
-            return new Response("Invalid partitionSeqs JSON", { status: 400 });
-          }
-        }
-
-        // Try Fan-out DO hot-tail mirror first to avoid spending Sequencer DO req/s on reads.
-        if (config.getFanout) {
+        const options = await deltaOptions(url, request);
+        if (!options) return new Response("Invalid delta options", { status: 400 });
+        const { limit, partitionSeqs, subscriptions, through } = options;
+        // An owner certifies the handshake cut and the set of authorized partitions.
+        if (!through && !partitionSeqs && !config.resolvePartitions && config.getFanout) {
           const fanout = config.getFanout(env, auth.workspaceId, shardKey);
-          if (fanout.readDelta) {
-            const mirror = await fanout.readDelta(afterSeq, auth.syncGroups, {
-              limit,
-              partitionSeqs,
-            });
-            if (mirror.hit && mirror.batch) {
-              return wireOrJsonResponse(mirror.batch, wantsBinary);
-            }
-          }
+          const mirror = await fanout.readDelta?.(afterSeq, auth.syncGroups, options);
+          if (mirror?.hit && mirror.batch) return wireOrJsonResponse(mirror.batch, wantsBinary);
         }
-
         const seq = config.getSequencer(env, auth.workspaceId);
-        const delta: ServerBatch = await seq.readDelta(afterSeq, auth.syncGroups, {
-          limit,
-          partitionSeqs,
-        });
+        const delta = await seq.readDelta(afterSeq, auth.syncGroups, options);
         // Behind the hot WAL: catch up from delta packs when that is cheaper
         // than a bootstrap, with the sequencer supplying only the hot tail.
         const partitioned = partitionSeqs !== undefined || (config.resolvePartitions?.(auth).length ?? 0) > 0;
@@ -586,29 +613,35 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
           const packed = await reader.readDeltaFromPacks(auth.workspaceId, afterSeq, auth.syncGroups, {
             factor: config.catchUpFactor,
             limit,
-            hotTail: (flushedSeq) => seq.readDelta(flushedSeq, auth.syncGroups),
+            subscriptions, through,
+            hotTail: (flushedSeq, remaining) => seq.readDelta(flushedSeq, auth.syncGroups, { subscriptions, through, limit: remaining }),
           });
           if (!packed.rebootstrapRequired) return wireOrJsonResponse(packed, wantsBinary);
         }
         const behind = delta.rebootstrapPartitions ?? [];
+        // Cross-partition tails have already folded their evictions. Only concatenate whole pages.
+        if (partitioned && (limit || through)) return wireOrJsonResponse(delta, wantsBinary);
         if (delta.rebootstrapRequired && packStore && config.packCatchUp !== false && partitioned && behind.length > 0) {
           // Partitioned: catch each partition that fell behind up from its own
           // packs, and keep what the other partitions answered. One partition
           // that cannot be caught up sends the client to a bootstrap, as before.
           const packed = await Promise.all(
             behind.map(async (pid) => {
-              const cursor = partitionSeqs?.[pid] ?? afterSeq;
+              const cursor = partitionSeqs ? partitionSeqs[pid] ?? 0 : afterSeq;
               const batch = await partReader.readDeltaFromPacks(auth.workspaceId, pid, cursor, auth.syncGroups, {
+                subscriptions,
                 factor: config.catchUpFactor,
                 hotTail: async (flushedSeq) => {
                   const tail = await seq.readDelta(flushedSeq, auth.syncGroups, {
                     partitionSeqs: { [pid]: flushedSeq },
+                    subscriptions,
                   });
                   const stillBehind = tail.rebootstrapPartitions
                     ? tail.rebootstrapPartitions.includes(pid)
                     : tail.rebootstrapRequired === true;
                   return {
                     events: tail.events.filter((ev) => (ev.partitionId ?? tail.partitionId) === pid),
+                    evictedKeys: tail.evictedKeys?.filter(k => (k.partitionId ?? tail.partitionId) === pid),
                     rejected: [],
                     headSeq: tail.partitionSeqs?.[pid] ?? flushedSeq,
                     rebootstrapRequired: stillBehind,
@@ -623,13 +656,12 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
             const caughtUp = new Set(behind);
             const mergedSeqs: PartitionCursorMap = { ...(delta.partitionSeqs ?? {}) };
             const events = delta.events.filter((ev) => !caughtUp.has(ev.partitionId ?? ""));
-            const evicted = new Map((delta.evictedKeys ?? []).map((k) => [`${k.model}\x1f${k.id}`, k]));
+            const evictedKeys = (delta.evictedKeys ?? []).filter(k => !caughtUp.has(k.partitionId ?? ""));
             for (const { pid, batch } of packed) {
               events.push(...batch.events);
               mergedSeqs[pid] = batch.headSeq;
-              for (const k of batch.evictedKeys ?? []) evicted.set(`${k.model}\x1f${k.id}`, k);
+              evictedKeys.push(...batch.evictedKeys ?? []);
             }
-            const evictedKeys = Array.from(evicted.values());
             const merged: ServerBatch = {
               events,
               rejected: [],
@@ -677,7 +709,17 @@ export function createSyncbaseWorker<TEnv>(config: SyncbaseWorkerConfig<TEnv>) {
 
         const seq = config.getSequencer(env, auth.workspaceId);
         const batch = await seq.commitBatch(commitEntry);
-        return wireOrJsonResponse(batch, wantsBinary);
+        // What a command wrote belongs to the replication stream. Returning
+        // expansions here would bypass the caller's row and subscription filters.
+        // A command whose ID was used before is committed under another one.
+        const own = new Set(commitEntry.mutations.map(m => m.clientEventId));
+        for (const id of batch.ackedClientEventIds ?? []) own.delete(id);
+        const events = batch.events.filter(ev => ev.clientEventId && own.has(ev.clientEventId));
+        if (events.length !== batch.events.length || (!events.length && batch.ackedClientEventIds?.length)) {
+          return wireOrJsonResponse(mutationResponse({ events, rejected: batch.rejected,
+            ackedClientEventIds: batch.ackedClientEventIds, headSeq: 0 }), wantsBinary);
+        }
+        return wireOrJsonResponse(mutationResponse(batch), wantsBinary);
       }
 
       return new Response("Not Found", { status: 404 });
@@ -727,24 +769,14 @@ async function readDeclarativeBody(
   if (obj.analyze !== undefined && typeof obj.analyze !== "boolean") {
     throw new Error("analyze must be a boolean");
   }
-  if (obj.syncGroups !== undefined && (!Array.isArray(obj.syncGroups) || obj.syncGroups.some((g) => typeof g !== "string"))) {
-    throw new Error("syncGroups must be an array of strings");
+  if (obj.syncGroups !== undefined && !validSyncGroups(obj.syncGroups)) {
+    throw new Error("syncGroups must be an array of strings without commas");
   }
   return {
     spec: spec as unknown as QuerySpec,
     analyze: obj.analyze === true,
     ...(obj.syncGroups ? { syncGroups: obj.syncGroups as string[] } : {}),
   };
-}
-
-/**
- * The groups a declarative read covers: the caller's, narrowed to the ones it names (a client
- * answering a view its replica will hold asks for the replica's groups, RFC 0004 section 6.8).
- */
-export function narrowSyncGroups(auth: readonly string[], requested: readonly string[] | undefined): string[] {
-  if (!requested) return [...auth];
-  const allowed = new Set(auth);
-  return requested.filter((g) => allowed.has(g));
 }
 
 /**
@@ -774,7 +806,7 @@ export async function answerDeclarativeRead(
       workspaceId: opts.workspaceId,
       schema: opts.schema,
       spec: body.spec,
-      syncGroups: narrowSyncGroups(opts.syncGroups, body.syncGroups),
+      syncGroups: resolveEffectiveGroups(opts.syncGroups, body.syncGroups),
       ...(opts.tail ? { tail: opts.tail } : {}),
     };
     return { status: 200, payload: aggregate ? await opts.reader.readDeclarativeAggregate(base) : await opts.reader.readDeclarativeQuery(base) };

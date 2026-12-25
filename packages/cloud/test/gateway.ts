@@ -6,9 +6,7 @@ export async function gateway(outboundService?: V4FetchHandler, bindings?: Recor
   const config = await Bun.file(`${dir}/wrangler.jsonc`).json();
   const build = await Bun.build({
     entrypoints: [`${dir}/src/server/worker.ts`], format: "esm", target: "browser", loader: { ".md": "text" },
-    external: ["cloudflare:workers"], plugins: [...(onBlood ? [bloodEngine] : []), { name: "wasm", setup(b) {
-      b.onResolve({ filter: /\.wasm$/ }, () => ({ path: "./syncbase.wasm", external: true }));
-    } }],
+    external: ["cloudflare:workers", "@syncbase/wasm/syncbase_wasm_bg.wasm"], plugins: onBlood ? [bloodEngine] : [],
   });
   if (!build.success) throw new AggregateError(build.logs);
   return new Miniflare(convertV4MiniflareOptions({
@@ -19,7 +17,7 @@ export async function gateway(outboundService?: V4FetchHandler, bindings?: Recor
     r2Buckets: ["SEGMENTS"], ratelimits: { AUTH_LIMIT: { namespace_id: "1001", simple: { limit: 30, period: 60 } } },
     modules: [
       { type: "ESModule", path: "cloud.mjs", contents: await build.outputs[0]!.text() },
-      { type: "CompiledWasm", path: "syncbase.wasm", contents: await Bun.file(ENGINE_WASM).bytes() },
+      { type: "CompiledWasm", path: "@syncbase/wasm/syncbase_wasm_bg.wasm", contents: await Bun.file(ENGINE_WASM).bytes() },
     ],
   }));
 }

@@ -1,4 +1,4 @@
-import { LwwSetCrdtCodec, type MutationOp, fractionalKeysBetween, type PendingMutation, type ScalarValue } from "@syncbase/client";
+import { LwwSetCrdtCodec, type MutationOp, fractionalKeysBetween, type PendingMutation, type ScalarValue, stableId } from "@syncbase/client";
 import { ALL_SPACE_GROUPS, SPACE_GROUPS, type SpaceGroup } from "../src/shared/access.ts";
 import { markdownText, richTextUpdate } from "../src/shared/rich-text.ts";
 
@@ -288,19 +288,20 @@ export function docsSeedMutations(): PendingMutation[] {
   // Without jitter, so every server seeds the same keys.
   const spaceKeys = fractionalKeysBetween(null, null, SPACES.length, { jitter: false });
   SPACES.forEach((s, i) => {
-    ops.push(put("Space", s.id, { name: s.name, slug: s.id, icon: s.icon, description: s.description, syncGroup: s.group, visibility: s.visibility, sortKey: spaceKeys[i]! }, s.group));
+    ops.push(put("Space", stableId(s.id), { name: s.name, slug: s.id, icon: s.icon, description: s.description, syncGroup: s.group, visibility: s.visibility, sortKey: spaceKeys[i]! }, s.group));
   });
   for (const p of PAGES) {
+    const pageId = stableId(p.id);
     const group = SPACES.find((s) => s.id === p.space)!.group;
     const updatedAt = T - p.hoursAgo * HOUR;
     const published = p.status === "published";
     ops.push(
       put(
         "DocPage",
-        p.id,
+        pageId,
         {
-          spaceId: p.space,
-          parentId: p.parent ?? "",
+          spaceId: stableId(p.space),
+          parentId: p.parent ? stableId(p.parent) : "",
           syncGroup: group,
           title: p.title,
           summary: p.summary,
@@ -318,17 +319,17 @@ export function docsSeedMutations(): PendingMutation[] {
         group,
       ),
     );
-    ops.push({ op: "crdtUpdate", model: "DocPage", id: p.id, field: "body", update: richTextUpdate(p.body), syncGroups: [group] });
+    ops.push({ op: "crdtUpdate", model: "DocPage", id: pageId, field: "body", update: richTextUpdate(p.body), syncGroups: [group] });
     // Fixed timestamps: the set's state is the same on every server.
     const tags = LwwSetCrdtCodec.createDoc();
     p.tags.forEach((tag, i) => tags.add(tag, T + i));
-    ops.push({ op: "crdtUpdate", model: "DocPage", id: p.id, field: "tags", update: LwwSetCrdtCodec.encodeState(tags), syncGroups: [group] });
+    ops.push({ op: "crdtUpdate", model: "DocPage", id: pageId, field: "tags", update: LwwSetCrdtCodec.encodeState(tags), syncGroups: [group] });
     (p.comments ?? []).forEach((c, i) => {
       ops.push(
         put(
           "DocComment",
-          `${p.id}-c${i + 1}`,
-          { pageId: p.id, syncGroup: group, authorId: c.author, body: c.body, resolved: c.resolved ?? false, resolvedBy: c.resolved ? p.author : "", createdAt: T - c.hoursAgo * HOUR },
+          stableId(p.id, `c${i + 1}`),
+          { pageId, syncGroup: group, authorId: c.author, body: c.body, resolved: c.resolved ?? false, resolvedBy: c.resolved ? p.author : "", createdAt: T - c.hoursAgo * HOUR },
           group,
         ),
       );

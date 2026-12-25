@@ -9,21 +9,29 @@ bucket_name = "syncbase-segments"
 
 [[durable_objects.bindings]]
 name = "SEQUENCER"
-class_name = "WorkspaceSequencerDO"
+class_name = "SequencerDO"
 
 [[durable_objects.bindings]]
 name = "FANOUT"
-class_name = "WorkspaceFanoutDO"
+class_name = "FanoutDO"
+
+[[durable_objects.bindings]]
+name = "SCOPED_ROOM"
+class_name = "ScopedRoomDO"
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["WorkspaceSequencerDO", "WorkspaceFanoutDO"]
+
+[[migrations]]
+tag = "v2"
+renamed_classes = [{ from = "WorkspaceSequencerDO", to = "SequencerDO" }, { from = "WorkspaceFanoutDO", to = "FanoutDO" }]
+new_sqlite_classes = ["ScopedRoomDO"]
 
 # Out-of-band R2 segment compaction every 5 minutes
 [triggers]
 crons = ["*/5 * * * *"]
 
 [vars]
-SCHEMA_VERSION = "1"
-MIN_CLIENT_SCHEMA_VERSION = "1"
+COMPACT_WORKSPACES = "default"
 # Set JWT_SECRET via `wrangler secret put JWT_SECRET`

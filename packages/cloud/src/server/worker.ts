@@ -110,7 +110,7 @@ async function data(request: Request, env: Env, c: EngineConfig, identity: Ident
     const all = await timed(io, "sequencer", Promise.all(ids.map(pid => sequencer(env, c, pid).groups())));
     groups = [...new Set(all.flat())];
   }
-  const auth = { workspaceId: root(c), userId: identity.userId, syncGroups: groups };
+  const auth = { workspaceId: root(c), userId: identity.userId, syncGroups: groups, allSyncGroups: identity.trusted };
   const upgrade = async () => {
     check(request.headers.get("upgrade")?.toLowerCase() === "websocket", 426, "WebSocket upgrade required");
     await shard.configure(c);
@@ -156,7 +156,7 @@ async function data(request: Request, env: Env, c: EngineConfig, identity: Ident
       submitMutations: entry => timed(io, "fanout", shard.submit(c, identity, entry)),
       readHotRows: (groups, model) => timed(io, "fanout", shard.hot(groups, model)),
       readDelta: (after, groups, opts) => timed(io, "fanout", shard.delta(after, groups, {
-        limit: opts?.limit, partitionSeqs: single ? undefined : Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])),
+        ...opts, partitionSeqs: single ? undefined : Object.fromEntries(ids.map(pid => [pid, opts?.partitionSeqs?.[pid] ?? (opts?.partitionSeqs ? 0 : after)])),
       })),
     }),
     upgradeToFanout: upgrade,
@@ -180,7 +180,7 @@ async function emptyPreview(request: Request, action: string, schemaVersion: num
     ? new Response(encodeWire(body), { headers: { "content-type": SYNCBASE_BINARY_MIME } })
     : Response.json(body);
   switch (action) {
-    case "bootstrap": return reply({ rows: [], headSeq: 0, schemaVersion });
+    case "bootstrap": return reply({ rows: [], headSeq: 0, schemaVersion, syncGroups: [] });
     case "query": return reply({ hits: [], hasNext: false, total: 0, headSeq: 0 });
     case "aggregate": return reply({ groups: [], totalGroups: 0, hasNext: false, headSeq: 0 });
     case "partial": return reply({ rows: [], firstSeq: 0, schemaVersion });

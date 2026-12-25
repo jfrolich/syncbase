@@ -4,7 +4,8 @@ import Observation
 import Syncbase
 import SwiftUI
 
-let boardId = "main"
+/// `BOARD_ID` in `src/shared/models.ts`: `stableId("main")`.
+let boardId = "b65d8920-62e3-598e-8222-23179f08ca57"
 let syncGroups = ["board:\(boardId)"]
 let channel = "board:\(boardId)"
 

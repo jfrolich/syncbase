@@ -6,7 +6,6 @@
  *   - `WorkspaceSequencer` (DO SQLite WAL, commits, L0 flushes, delta packs)
  *   - `WorkspaceFanout` (hibernated WebSockets, >2 KB DO SQLite attachment
  *     overflow, dynamic `syncGroups` revocation, broadcast filtering)
- *   - `DocumentCrdtCoalescer` (burst coalescing across virtual timers)
  *   - `compactLeveled` + `compactIndexOnce` (tiered row + search-index merges)
  *   - `runGc` under bounded forward clock skew
  *   - Stateless Edge Worker manifest snapshot readers
@@ -41,13 +40,14 @@ import {
 } from "../src/index.ts";
 import { bunSqlite, entry, uniqueTag } from "./phase3-helpers.ts";
 import { issueSchema, loadIndexWasm, rng } from "./search-index-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const SEEDS_COUNT = Number(process.env.DST_SEEDS ?? "12");
 const STEPS_PER_SEED = Number(process.env.DST_STEPS ?? "35");
 
 const GROUPS = ["team:a", "team:b", "team:c"] as const;
 const WORDS = ["rust", "edge", "r2", "index", "merge", "alarm", "sync", "clock"];
-const ROW_IDS = ["i-1", "i-2", "i-3", "i-4", "i-5", "i-6"];
+const ROW_IDS = ["i-1", "i-2", "i-3", "i-4", "i-5", "i-6"].map(rid);
 
 interface OracleRow {
   title: string;
@@ -177,7 +177,7 @@ describe("Unified virtual-time DST (Sequencer + Fanout + Compaction + Index + GC
             expectedHeadSeq = batch.headSeq;
 
             const prevDelivered = deliveredToUser.length;
-            await fanout.broadcastDelta(batch, {});
+            await fanout.broadcastDelta(batch);
             // Invariant: ZERO events from revoked groups ever reach the socket!
             for (const rec of deliveredToUser.slice(prevDelivered)) {
               for (const g of rec.groups) {

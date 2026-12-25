@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { type PendingMutation, type RustWasmModule, SyncedStore, createInProcessHost, resolveSchema } from "@syncbase/client";
+import { type PendingMutation, type RustWasmModule, SyncedStore, createInProcessHost, resolveSchema, stableId } from "@syncbase/client";
 import { MemoryR2Bucket, type SqlStorageLike, WorkspaceSequencer, createWasmSegmentCodec } from "@syncbase/cf";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
 import { linesQuery, planTotals } from "../src/client/queries.ts";
@@ -20,6 +20,7 @@ const SEED_LINES = spreadsheetSeedMutations()
 function sqlite(): SqlStorageLike {
   const db = new Database(":memory:");
   return {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
       if (/^\s*SELECT/i.test(query)) return { toArray: () => stmt.all(...(bindings as any[])) as T[] };
@@ -78,23 +79,23 @@ describe("examples/spreadsheet", () => {
         userId: "alice",
         syncGroups: SPREADSHEET_SEED_GROUPS,
         mutations: [
-          m({ op: "patch", model: "BudgetRow", id: "r08", fields: { q2: 31_000 } }),
-          cmd("adjustQuarter", "r08", { quarter: "q1", delta: 5_000 }),
-          cmd("scaleRow", "r08", { percent: 10, quarters: ["q4"] }),
+          m({ op: "patch", model: "BudgetRow", id: stableId("r08"), fields: { q2: 31_000 } }),
+          cmd("adjustQuarter", stableId("r08"), { quarter: "q1", delta: 5_000 }),
+          cmd("scaleRow", stableId("r08"), { percent: 10, quarters: ["q4"] }),
           // Elena flags the CDN line...
-          m({ op: "patch", model: "BudgetRow", id: "r10", fields: { status: "flagged" } }),
+          m({ op: "patch", model: "BudgetRow", id: stableId("r10"), fields: { status: "flagged" } }),
         ],
       },
       {
         userId: "bob",
         syncGroups: SPREADSHEET_SEED_GROUPS,
         mutations: [
-          m({ op: "patch", model: "BudgetRow", id: "r08", fields: { owner: "priya" } }),
-          cmd("adjustQuarter", "r08", { quarter: "q1", delta: -2_000 }),
-          cmd("scaleRow", "r08", { percent: 10, quarters: ["q4"] }),
+          m({ op: "patch", model: "BudgetRow", id: stableId("r08"), fields: { owner: "priya" } }),
+          cmd("adjustQuarter", stableId("r08"), { quarter: "q1", delta: -2_000 }),
+          cmd("scaleRow", stableId("r08"), { percent: 10, quarters: ["q4"] }),
           // ...while Bob's "approve everything planned" for it lands after: the flag stays.
-          cmd("setRowStatus", "r10", { status: "approved", from: ["planned"] }),
-          cmd("setRowStatus", "r13", { status: "approved", from: ["planned"] }),
+          cmd("setRowStatus", stableId("r10"), { status: "approved", from: ["planned"] }),
+          cmd("setRowStatus", stableId("r13"), { status: "approved", from: ["planned"] }),
         ],
       },
     ]);
@@ -104,13 +105,13 @@ describe("examples/spreadsheet", () => {
       const field = rows.get(id)?.fields[f];
       return field?.kind === "scalar" ? field.value : undefined;
     };
-    expect(value("r08", "q2")).toBe(31_000); // Alice's cell
-    expect(value("r08", "owner")).toBe("priya"); // Bob's cell on the same line
-    expect(value("r08", "q1")).toBe(27_000); // 24,000 + 5,000 − 2,000
-    expect(value("r08", "q4")).toBe(35_090); // 29,000 × 1.1 × 1.1
-    expect(value("r08", "q3")).toBe(27_000); // untouched
-    expect(value("r10", "status")).toBe("flagged");
-    expect(value("r13", "status")).toBe("approved");
+    expect(value(stableId("r08"), "q2")).toBe(31_000); // Alice's cell
+    expect(value(stableId("r08"), "owner")).toBe("priya"); // Bob's cell on the same line
+    expect(value(stableId("r08"), "q1")).toBe(27_000); // 24,000 + 5,000 − 2,000
+    expect(value(stableId("r08"), "q4")).toBe(35_090); // 29,000 × 1.1 × 1.1
+    expect(value(stableId("r08"), "q3")).toBe(27_000); // untouched
+    expect(value(stableId("r10"), "status")).toBe("flagged");
+    expect(value(stableId("r13"), "status")).toBe("approved");
   });
 
   test("a what-if scenario stages into a named overlay: the overlay's aggregate shows the delta, the sheet stays, commit applies it", async () => {
@@ -133,8 +134,8 @@ describe("examples/spreadsheet", () => {
     expect(draft.byDepartment.Marketing!.q4).toBe(Math.round(180_000 * 1.1) + Math.round(38_000 * 1.1));
     // The sheet itself has not moved, and the overlay's rows carry the proposed values.
     expect((await read(() => planTotals(store))).q4).toBe(seedQ4);
-    expect(store.get(BudgetRow, "r11")!.q4).toBe(180_000);
-    const draftRow = (await read(() => linesQuery(store, filter, "whatif").all())).find((r) => r.id === "r11")!;
+    expect(store.get(BudgetRow, stableId("r11"))!.q4).toBe(180_000);
+    const draftRow = (await read(() => linesQuery(store, filter, "whatif").all())).find((r) => r.id === stableId("r11"))!;
     expect(draftRow.q4).toBe(198_000);
 
     expect(store.discardOverlay("whatif")).toBe(true);
@@ -144,12 +145,12 @@ describe("examples/spreadsheet", () => {
     store.createOverlay("trim", { fromOptimistic: true });
     const trim = SCENARIOS.find((s) => s.id === "trim-cloud")!;
     const ops = trim.ops(await read(() => linesQuery(store, filter).all()));
-    expect(ops.map((op) => (op as { id: string }).id)).toEqual(["r07", "r08", "r10"]);
+    expect(ops.map((op) => (op as { id: string }).id)).toEqual([stableId("r07"), stableId("r08"), stableId("r10")]);
     for (const op of ops) await store.applyLocalToOverlay("trim", op);
     await store.promoteOverlay("trim");
     await settle();
-    expect(store.get(BudgetRow, "r07")!.q3).toBe(Math.round(106_000 * 0.85));
-    expect(store.get(BudgetRow, "r01")!.q3).toBe(505_000);
+    expect(store.get(BudgetRow, stableId("r07"))!.q3).toBe(Math.round(106_000 * 0.85));
+    expect(store.get(BudgetRow, stableId("r01"))!.q3).toBe(505_000);
   });
 
   test("auto-categorize files uncategorized lines and approves only planned ones", async () => {
@@ -160,22 +161,22 @@ describe("examples/spreadsheet", () => {
     for (const op of scenario.ops(await read(() => linesQuery(store, filter).all()))) await store.applyLocalToOverlay("cat", op);
     await settle();
     const draft = new Map((await read(() => linesQuery(store, filter, "cat").all())).map((r) => [r.id, { category: r.category, status: r.status }]));
-    expect(draft.get("r02")).toEqual({ category: "People", status: "approved" });
-    expect(draft.get("r05")).toEqual({ category: "Tools", status: "approved" });
-    expect(draft.get("r09")).toEqual({ category: "Cloud", status: "flagged" });
-    expect(draft.get("r12")).toEqual({ category: "Travel", status: "approved" });
-    expect(draft.get("r06")).toEqual({ category: "Other", status: "approved" });
-    expect(draft.get("r11")).toEqual({ category: "Other", status: "flagged" });
+    expect(draft.get(stableId("r02"))).toEqual({ category: "People", status: "approved" });
+    expect(draft.get(stableId("r05"))).toEqual({ category: "Tools", status: "approved" });
+    expect(draft.get(stableId("r09"))).toEqual({ category: "Cloud", status: "flagged" });
+    expect(draft.get(stableId("r12"))).toEqual({ category: "Travel", status: "approved" });
+    expect(draft.get(stableId("r06"))).toEqual({ category: "Other", status: "approved" });
+    expect(draft.get(stableId("r11"))).toEqual({ category: "Other", status: "flagged" });
   });
 
   test("the grid's department filter and as-you-type line search", async () => {
     const { store, read } = await seededStore();
     const ids = (f: Partial<Parameters<typeof linesQuery>[1]>) =>
       read(() => linesQuery(store, { department: null, status: null, search: "", ...f }).all().map((r) => r.id));
-    expect(await ids({ department: "Infrastructure" })).toEqual(["r07", "r08", "r09", "r10"]);
-    expect(await ids({ search: "data" })).toEqual(["r09"]);
-    expect(await ids({ search: "conf" })).toEqual(["r12"]);
-    expect(await ids({ status: "flagged" })).toEqual(["r09", "r11"]);
-    expect(await ids({ department: "Design", search: "figma" })).toEqual(["r05"]);
+    expect(await ids({ department: "Infrastructure" })).toEqual([stableId("r07"), stableId("r08"), stableId("r09"), stableId("r10")]);
+    expect(await ids({ search: "data" })).toEqual([stableId("r09")]);
+    expect(await ids({ search: "conf" })).toEqual([stableId("r12")]);
+    expect(await ids({ status: "flagged" })).toEqual([stableId("r09"), stableId("r11")]);
+    expect(await ids({ department: "Design", search: "figma" })).toEqual([stableId("r05")]);
   });
 });

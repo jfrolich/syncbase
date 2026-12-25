@@ -1,18 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import {
-  type PendingMutation,
-  PnCounterCrdtCodec,
-  PnCounterDoc,
-  type SchemaDescriptor,
-  type ServerBatch,
-  Model,
-  crdtField,
-  field,
-  isRowDeleted,
-  model,
-} from "@syncbase/client";
-import { emittingTransport, hostStore } from "./host-helpers.ts";
+import type { PendingMutation, SchemaDescriptor } from "@syncbase/client";
 import {
   MemoryR2Bucket,
   PartitionedEdgeSegmentReader,
@@ -21,6 +9,7 @@ import {
   WorkspaceSequencer,
   syncGroupPartitionResolver,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 function createSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
@@ -47,14 +36,6 @@ function createSqlite(): SqlStorageLike {
   };
 }
 
-@model({ name: "SimIssue", loadStrategy: "instant" })
-class SimIssue extends Model {
-  @field() accessor title = "";
-  @field({ indexed: true }) accessor teamId = "";
-  @field() accessor votes = 0;
-  @crdtField(PnCounterCrdtCodec) accessor counter!: PnCounterDoc;
-}
-
 const simSchema: SchemaDescriptor = {
   models: {
     SimIssue: {
@@ -72,18 +53,18 @@ const simSchema: SchemaDescriptor = {
   },
 };
 
-describe("Partitioned sequencer cross-shard moves", () => {
-  test("partitioned-sequencer busy-shard -> quiet-shard move preserves live row under any delivery order & R2 bootstrap", async () => {
+describe("Partitioned sequencer immutable partition keys", () => {
+  test("a busy shard keeps its row and the quiet shard has no artificial gap", async () => {
     const r2 = new MemoryR2Bucket();
     const partMap = new Map<string, WorkspaceSequencer>();
     const sharded = new PartitionedWorkspaceSequencer({
-      workspaceId: "ws-move-lamport",
+      workspaceId: "ws-immutable",
       resolver: syncGroupPartitionResolver(),
       getPartition: (pid) => {
         let p = partMap.get(pid);
         if (!p) {
           p = new WorkspaceSequencer({
-            workspaceId: "ws-move-lamport",
+            workspaceId: "ws-immutable",
             partitionId: pid,
             schema: simSchema,
             sql: createSqlite(),
@@ -104,8 +85,9 @@ describe("Partitioned sequencer cross-shard moves", () => {
         clientEventId: `busy-${i}`,
         op: {
           op: "put",
+          partition: "team:eng",
           model: "SimIssue",
-          id: i === 20 ? "moved-1" : `other-${i}`,
+          id: i === 20 ? rid("moved-1") : rid(`other-${i}`),
           fields: { title: `t${i}`, teamId: "eng", votes: i },
           syncGroups: ["team:eng"],
         },
@@ -117,57 +99,21 @@ describe("Partitioned sequencer cross-shard moves", () => {
       mutations: busyMuts,
     });
 
-    // Move moved-1 from busy team:eng (headSeq=20) to quiet team:design (headSeq=0)
-    const moveRes = await sharded.moveRowPartition({
-      userId: "bob",
-      syncGroups: ["team:eng", "team:design"],
-      model: "SimIssue",
-      id: "moved-1",
-      fromPartition: "team:eng",
-      toPartition: "team:design",
-      newSyncGroups: ["team:design"],
-    });
-
-    // Destination Put seq MUST be strictly greater than source Delete seq!
-    const destSeq = moveRes.partitionSeqs["team:design"]!;
-    const srcSeq = moveRes.partitionSeqs["team:eng"]!;
-    expect(destSeq).toBeGreaterThan(srcSeq);
-
-    // Host-backed stores (RFC 0004 Phase 2b): the host maps partition seqs onto its one cursor in
-    // arrival order, so the row's field seqs are the host's, not the destination's.
-    const moveClient = async (first: ServerBatch, second: ServerBatch) => {
-      const up = emittingTransport();
-      const c = hostStore({ models: [SimIssue], transport: up.transport, syncGroups: ["team:eng", "team:design"] });
-      await c.store.connect();
-      up.emit(first);
-      up.emit(second);
-      await c.settled();
-      const row = c.confirmed("SimIssue", "moved-1");
-      c.dispose();
-      return row;
-    };
-
-    // Client receiving src tombstone BEFORE dst put converges to live row
-    const r1 = await moveClient(moveRes.deleteBatch, moveRes.putBatch);
-    expect(r1 && !isRowDeleted(r1)).toBe(true);
-    expect(r1?.fields.title).toMatchObject({ kind: "scalar", value: "t20" });
-    expect(r1?.syncGroups).toEqual(["team:design"]);
-
-    // Client receiving dst put BEFORE src tombstone ALSO converges to live row
-    const r2c = await moveClient(moveRes.putBatch, moveRes.deleteBatch);
-    expect(r2c && !isRowDeleted(r2c)).toBe(true);
-    expect(r2c?.fields.title).toMatchObject({ kind: "scalar", value: "t20" });
-
-    // Flushing both shards to R2 and reading via PartitionedEdgeSegmentReader ALSO keeps moved-1 live!
     await sharded.flushAllL0ToR2();
+    const conflict = await sharded.commitBatch({ userId: "bob", syncGroups: ["team:eng", "team:design"],
+      mutations: (["patch", "put"] as const).map((op, i) => ({ localSeq: i + 1, clientEventId: op,
+        op: { op, partition: "team:eng", model: "SimIssue", id: rid("moved-1"), fields: { title: "foreign" }, syncGroups: ["team:design"] } })) });
+    expect(conflict.events).toEqual([]);
+    expect(conflict.rejected.map(r => r.reason)).toEqual(["immutable_partition_key", "immutable_partition_key"]);
+    expect(await sharded.getHeadSeq(["team:eng", "team:design"])).toMatchObject({ partitionSeqs: { "team:eng": 20, "team:design": 0 } });
     const edge = new PartitionedEdgeSegmentReader(r2);
     const boot = await edge.readBootstrap(
-      "ws-move-lamport",
+      "ws-immutable",
       ["team:eng", "team:design"],
       ["team:eng", "team:design"],
     );
-    const moved = boot.rows.find((r) => r.key.id === "moved-1");
+    const moved = boot.rows.find((r) => r.key.id === rid("moved-1"));
     expect(moved).toBeDefined();
-    expect(moved!.row.syncGroups).toEqual(["team:design"]);
+    expect(moved!.row.syncGroups).toEqual(["team:eng"]);
   });
 });

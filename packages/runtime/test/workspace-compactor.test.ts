@@ -52,6 +52,7 @@ import {
   wasm,
   workspace,
 } from "./workspace-compactor-helpers.ts";
+import { rid } from "../../client/test/rid.ts";
 
 describe("manifest.compactorEpoch", () => {
   test("defaults to 0, and consolidations, an owner takeover and the legacy compactor carry it over", async () => {
@@ -74,7 +75,7 @@ describe("manifest.compactorEpoch", () => {
     expect(await manifestOf(w)).toMatchObject({ epoch: 1, compactorEpoch: 1, flushedSeq: 4 });
 
     // A new owner recovers the hot WAL of the old one and raises `epoch` only.
-    await first.commitBatch(entry(uniqueTag("hot"), [put("hot", "only in the wal")], GROUPS));
+    await first.commitBatch(entry(uniqueTag("hot"), [put(rid("hot"), "only in the wal")], GROUPS));
     const second = owner(w, 2);
     await second.ensureInitialized();
     await flushRounds(second, "c", 1);
@@ -149,10 +150,10 @@ describe("two compactors racing on compactorEpoch", () => {
       expect(after.index.runs).toHaveLength(1);
       expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
       expect(await liveTitles(w.store, w.ws)).toEqual([
-        ["r-0", "merge index 3"],
-        ["r-1", "rust range 1"],
-        ["r-2", "rust range 2"],
-        ["r-3", "rust range 3"],
+        [rid("r-0"), "merge index 3"],
+        [rid("r-1"), "rust range 1"],
+        [rid("r-2"), "rust range 2"],
+        [rid("r-3"), "rust range 3"],
       ]);
       expect(await unreferenced(w)).toEqual([]);
     });
@@ -215,7 +216,7 @@ describe("a compactor racing the writer", () => {
 
     const second = owner(w, 2, { schema: next });
     await second.ensureInitialized();
-    await second.commitBatch(entry(uniqueTag("n"), [put("n-0", "query level"), put("r-1", "fence token")], GROUPS));
+    await second.commitBatch(entry(uniqueTag("n"), [put(rid("n-0"), "query level"), put(rid("r-1"), "fence token")], GROUPS));
     await second.flushL0ToR2();
     paused.release();
 
@@ -262,7 +263,7 @@ describe("compactor crash recovery", () => {
     expect(next.compactorEpoch).toBe(2);
     expect(ran.rows.map((res) => res.status)).toEqual(["compacted"]);
     expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
-    expect((await liveTitles(w.store, w.ws)).map(([id]) => id)).toEqual(["r-0", "r-1", "r-2", "r-3", "s-0"]);
+    expect((await liveTitles(w.store, w.ws)).map(([id]) => id)).toEqual([rid("r-0"), rid("r-1"), rid("r-2"), rid("r-3"), rid("s-0")]);
 
     // Epoch 1 is fenced for good: its debris goes with anyone's sweep, after the grace period.
     expect(await unreferenced(w)).toEqual(debris);
@@ -390,9 +391,9 @@ describe("the sequencer's own compactor", () => {
     const ran = await external.compact();
     expect(ran.rows.map((res) => res.status)).toEqual(["compacted"]);
     expect(ran.index.length).toBeGreaterThan(0);
-    await seq.commitBatch(entry(uniqueTag("e"), [{ op: "patch", model: "Issue", id: "a-1", fields: { title: "patched over the compacted row" } }], GROUPS));
+    await seq.commitBatch(entry(uniqueTag("e"), [{ op: "patch", model: "Issue", id: rid("a-1"), fields: { title: "patched over the compacted row" } }], GROUPS));
     await seq.flushL0ToR2();
-    expect(new Map(await liveTitles(w.store, w.ws)).get("a-1")).toBe("patched over the compacted row");
+    expect(new Map(await liveTitles(w.store, w.ws)).get(rid("a-1"))).toBe("patched over the compacted row");
     expect((await liveTitles(w.store, w.ws)).length).toBe(9);
     expect((await checkRoot(wasm, w.store, w.prefix, schema, 1)).report.exact).toBe(true);
 
@@ -412,7 +413,7 @@ describe("a compactor and the owners' schema version", () => {
     await flushRounds(sqlWriter(w), "r", 3);
     // The owners move to version 2 (titles upper-cased); what was flushed before is still at version 1.
     const v2 = sqlWriter(w, { schemaVersion: 2, migrations: [upperTitles] });
-    await v2.commitBatch(entry(uniqueTag("n"), [put("n-0", "written at v2")], GROUPS));
+    await v2.commitBatch(entry(uniqueTag("n"), [put(rid("n-0"), "written at v2")], GROUPS));
     await v2.flushL0ToR2();
     const before = await manifestOf(w);
     expect(before.schemaVersion).toBe(2);
@@ -434,16 +435,16 @@ describe("a compactor and the owners' schema version", () => {
     expect(after.l0.length).toBeGreaterThanOrEqual(4);
     expect(after.l0.every((s) => s.schemaVersion === 2)).toBe(true);
     expect(await liveTitles(w.store, w.ws)).toEqual([
-      ["n-0", "written at v2"],
-      ["r-0", "MERGE INDEX 2"],
-      ["r-1", "RUST RANGE 1"],
-      ["r-2", "RUST RANGE 2"],
+      [rid("n-0"), "written at v2"],
+      [rid("r-0"), "MERGE INDEX 2"],
+      [rid("r-1"), "RUST RANGE 1"],
+      [rid("r-2"), "RUST RANGE 2"],
     ]);
     expect((await checkRoot(wasm, w.store, w.prefix, schema, 2)).report.exact).toBe(true);
     // The owner writes on over the migrated segments.
-    await v2.commitBatch(entry(uniqueTag("n"), [{ op: "patch", model: "Issue", id: "r-1", fields: { title: "patched at v2" } }], GROUPS));
+    await v2.commitBatch(entry(uniqueTag("n"), [{ op: "patch", model: "Issue", id: rid("r-1"), fields: { title: "patched at v2" } }], GROUPS));
     await v2.flushL0ToR2();
-    expect(new Map(await liveTitles(w.store, w.ws)).get("r-1")).toBe("patched at v2");
+    expect(new Map(await liveTitles(w.store, w.ws)).get(rid("r-1"))).toBe("patched at v2");
     expect((await checkRoot(wasm, w.store, w.prefix, schema, 2)).report.exact).toBe(true);
   });
 });
@@ -623,14 +624,14 @@ describe("checkpoints under compactor epochs", () => {
       if (kind === "emptied index") {
         // Every document is deleted: the merge of the runs writes no file.
         await seq.commitBatch(
-          entry(uniqueTag("d"), [0, 1, 2, 3].map((i) => ({ op: "delete" as const, model: "Issue", id: `r-${i}` })), GROUPS),
+          entry(uniqueTag("d"), [0, 1, 2, 3].map((i) => ({ op: "delete" as const, model: "Issue", id: rid(`r-${i}`) })), GROUPS),
         );
         await seq.flushL0ToR2();
       }
       if (migrating) {
         // The owners moved to version 2; the segments flushed so far are rewritten in place, without a levels object.
         const v2 = sqlWriter(w, { schemaVersion: 2, migrations: [upperTitles] });
-        await v2.commitBatch(entry(uniqueTag("n"), [put("n-0", "written at v2")], GROUPS));
+        await v2.commitBatch(entry(uniqueTag("n"), [put(rid("n-0"), "written at v2")], GROUPS));
         await v2.flushL0ToR2();
       }
       const namedBefore = await manifestObjectKeys(w.store, w.prefix, await manifestOf(w));
@@ -707,14 +708,14 @@ describe("resumable streaming compaction slices", () => {
     // Build L1 + L0 segments large enough to split into >= 4 output segments under a small cap.
     const batch1 = [];
     for (let i = 0; i < 60; i++) {
-      batch1.push(put(`i-${String(i).padStart(3, "0")}`, `v1-${i}-${pad}`, "team:a"));
+      batch1.push(put(rid(`i-${String(i).padStart(3, "0")}`), `v1-${i}-${pad}`, "team:a"));
     }
     await seq.commitBatch(entry("b1", batch1, GROUPS));
     await seq.flushL0ToR2();
 
     const batch2 = [];
     for (let i = 0; i < 60; i += 2) {
-      batch2.push(put(`i-${String(i).padStart(3, "0")}`, `v2-${i}-${pad}`, "team:a"));
+      batch2.push(put(rid(`i-${String(i).padStart(3, "0")}`), `v2-${i}-${pad}`, "team:a"));
     }
     await seq.commitBatch(entry("b2", batch2, GROUPS));
     await seq.flushL0ToR2();
@@ -741,7 +742,7 @@ describe("resumable streaming compaction slices", () => {
         checkpoint = res.checkpoint;
         // Land a concurrent live write + flush between slices to verify rebasing across slices.
         concurrentWrites++;
-        await seq.commitBatch(entry(`live-${concurrentWrites}`, [put(`live-${concurrentWrites}`, `live-title-${concurrentWrites}`, "team:a")], GROUPS));
+        await seq.commitBatch(entry(`live-${concurrentWrites}`, [put(rid(`live-${concurrentWrites}`), `live-title-${concurrentWrites}`, "team:a")], GROUPS));
         await seq.flushL0ToR2();
         continue;
       }
@@ -763,10 +764,10 @@ describe("resumable streaming compaction slices", () => {
     // Every original row (merged) plus every concurrent live write is present, with zero leaked objects.
     const titles = new Map(await liveTitles(w.store, w.ws));
     expect(titles.size).toBe(60 + concurrentWrites);
-    expect(titles.get("i-000")).toBe(`v2-0-${pad}`);
-    expect(titles.get("i-001")).toBe(`v1-1-${pad}`);
+    expect(titles.get(rid("i-000"))).toBe(`v2-0-${pad}`);
+    expect(titles.get(rid("i-001"))).toBe(`v1-1-${pad}`);
     for (let k = 1; k <= concurrentWrites; k++) {
-      expect(titles.get(`live-${k}`)).toBe(`live-title-${k}`);
+      expect(titles.get(rid(`live-${k}`))).toBe(`live-title-${k}`);
     }
     expect(await unreferenced(w)).toEqual([]);
   });
@@ -779,7 +780,7 @@ describe("resumable streaming compaction slices", () => {
     for (let flush = 0; flush < 4; flush++) {
       const muts = [];
       for (let i = 0; i < 30; i++) {
-        const id = `doc-${flush}-${String(i).padStart(2, "0")}`;
+        const id = rid(`doc-${flush}-${String(i).padStart(2, "0")}`);
         muts.push({
           op: "put" as const,
           model: "Issue",
@@ -823,7 +824,7 @@ describe("resumable streaming compaction slices", () => {
         await seq.commitBatch(
           entry(
             `idx-live-${liveUpdates}`,
-            [put(`doc-0-${String(liveUpdates).padStart(2, "0")}`, `updated-live-${liveUpdates}`, "team:a")],
+            [put(rid(`doc-0-${String(liveUpdates).padStart(2, "0")}`), `updated-live-${liveUpdates}`, "team:a")],
             GROUPS,
           ),
         );
@@ -851,7 +852,7 @@ describe("resumable streaming compaction slices", () => {
     const pad = "y".repeat(300);
     const muts = [];
     for (let i = 0; i < 40; i++) {
-      muts.push(put(`f-${String(i).padStart(3, "0")}`, `t-${i}-${pad}`, "team:a"));
+      muts.push(put(rid(`f-${String(i).padStart(3, "0")}`), `t-${i}-${pad}`, "team:a"));
     }
     await seq.commitBatch(entry("fence", muts, GROUPS));
     await seq.flushL0ToR2();

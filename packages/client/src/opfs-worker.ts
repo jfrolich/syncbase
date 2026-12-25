@@ -1,7 +1,8 @@
 import { decodeRow, decodeRows, encodeRows } from "./row-codec.ts";
 import type { CommandDefinition } from "./command.ts";
 import { type DeclarativeMigration, type MigrationRegistry, type SchemaMigration, setMigrationWasm, toMigrationRegistry } from "./migration.ts";
-import type { PartitionCursorMap, PendingMutation } from "./types.ts";
+import { isPartitioned, type PartitionResolver } from "./partitions.ts";
+import type { IdClash, MutationOp, PartitionCursorMap, PendingMutation, RowKey, ServerBatch } from "./types.ts";
 import { decodeWire, encodeWire } from "./wire.ts";
 import type { HostTrace } from "./host-trace.ts";
 import { schemaFingerprint } from "./schema.ts";
@@ -48,6 +49,12 @@ export interface OpfsDirectoryHandleLike {
   keys?(): AsyncIterable<string>;
 }
 
+/** What `pending.sbw1` holds. */
+interface SavedPending {
+  schemaVersion: number;
+  writes: PendingMutation[];
+}
+
 interface OpfsDirs {
   dbDir: OpfsDirectoryHandleLike;
   /** The engine's stored objects: segments and index files. */
@@ -73,39 +80,45 @@ type OpfsWorkerHostState =
        */
       livePending: Map<string, PendingMutation>;
       dirtySinceFlush: number;
-      /** Latest loaded partial-slice markers reported by a tab (JSON array). */
-      slicesJson: string;
-      /** Markers as of the last flush: every row they cover is in a segment on disk. */
-      persistedSlicesJson: string;
-      /** Engine segment id -> file stem in OPFS, for every segment whose bytes are on disk. */
+      /** Stored object of the engine -> its file in OPFS, for every one whose bytes are on disk. */
       objectsOnDisk: Map<string, string>;
-      /** Head sequence as of the last flush: every event up to it is in a segment on disk. */
-      persistedHeadSeq: number;
-      /**
-       * Per-partition cursors of a partitioned workspace (the host's sync loop keeps them,
-       * `host-sync.ts`); `persistedPartitionSeqs` as of the last flush.
-       */
+      /** Every object file in OPFS, also those only the saved manifest names: deleted once a newer manifest is saved. */
+      files: Set<string>;
+      /** Per-partition cursors of a partitioned workspace (the host's sync loop keeps them, `host-sync.ts`). */
       partitionSeqs: PartitionCursorMap;
-      persistedPartitionSeqs: PartitionCursorMap;
-      /** The sync groups the replica holds rows of (the host's sync loop sets them; `null`: unknown). */
-      syncGroups: string[] | null;
       /**
-       * The replica holds the server's state once (a bootstrap finished), saved with the next
-       * flush. A slice loaded before that moves the head too: without it a reopen took such a
-       * replica for a synced one and only caught up (`sync loop, regression seed 2002653464`).
+       * The sync groups whose rows the replica holds, all of them up to its cursors. `null` until a
+       * bootstrap finished: nothing is saved before that, so a saved manifest always names a
+       * complete replica, and a kill leaves the old one or the new one.
        */
-      synced: boolean;
+      syncGroups: string[] | null;
+      /** What the engine's stored objects cover, as of the last flush: saved with them. */
+      flushed: Coverage;
+      /** `manifest.json` as last written (`null`: not written by this host, or the write failed). */
+      savedManifest: string | null;
     };
+
+/** What a replica covers: the cursors of its sources, its sync groups and partial slices. */
+interface Coverage {
+  progress: SourceProgress;
+  partitionSeqs: PartitionCursorMap;
+  syncGroups: string[] | null;
+  slicesJson: string;
+}
+
+function noCoverage(): Coverage {
+  return { progress: emptyProgress(), partitionSeqs: {}, syncGroups: null, slicesJson: "[]" };
+}
 
 type ReadyHost = Extract<OpfsWorkerHostState, { status: "ready" }>;
 
 /**
  * Layout version of `manifest.json`. A replica written in another layout is discarded and
- * re-synced. Version 3 saves the engine's own stored state (RFC 0004 section 10.6): every
+ * re-synced; the writes not sent yet stay. It saves the engine's own stored state (RFC 0004 section 10.6): every
  * segment and index file the engine names, under file names unique per session (see
  * `writeObject`), and its manifest, so a reopen decodes and indexes nothing.
  */
-const OPFS_FORMAT = 3;
+const OPFS_FORMAT = 5;
 
 export interface OpfsWorkerHostOptions {
   /** Auto-flush dirty L0 `SBSEG001` segments to OPFS after this many server batches (default: 40). */
@@ -181,6 +194,13 @@ export interface OpfsWorkerHostOptions {
    */
   commands?: ReadonlyArray<CommandDefinition<any>> | Readonly<Record<string, CommandDefinition<any>>>;
   /**
+   * How the server splits the workspace. With a split by sync group, field or a custom rule the
+   * host fills in the partition of each write (`MutationOp.partition`).
+   */
+  partitions?: PartitionResolver;
+  /** `idClashes` or `droppedWrites` changed. */
+  onNotice?: () => void;
+  /**
    * The app's schema version (default 1), saved with the replica. A replica saved at an older
    * version is migrated when the host opens it (`migrations`, rows and the host's pending
    * writes); one saved at a newer version, or with no path, is discarded and bootstrapped again.
@@ -206,6 +226,20 @@ interface JobStepResult {
   segment?: { id: string } | null;
   /** Rows the job changed (an eviction); their JSON comes from `takeJobAffected`. */
   affectedCount?: number;
+}
+
+/** A write that will not reach the server, or that it refused when the tab that made it was closed. */
+export interface DroppedWrite {
+  clientEventId: string;
+  op: MutationOp;
+  error: string;
+}
+
+const MAX_NOTICES = 100;
+
+/** `op`, naming the partition the engine settled for it. */
+export function withPartition(op: MutationOp, partition: string | undefined): MutationOp {
+  return partition === undefined || partition === op.partition ? op : { ...op, partition };
 }
 
 /** Resolve after one macrotask, so pending messages and timers run first. */
@@ -259,7 +293,7 @@ export class OpfsWorkerHost {
    * clear may still hold markers for slices whose rows are gone, so its reports are ignored.
    */
   private _resetEpoch = 0;
-  /** Prefix of every segment file this host writes, so files of different sessions never share a name. */
+  /** Prefix of every object file this host writes, so files of different sessions never share a name. */
   private readonly _fileNonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   private readonly _getOpfsRoot: () => Promise<OpfsDirectoryHandleLike | null>;
   private _state: OpfsWorkerHostState = { status: "uninitialized" };
@@ -272,12 +306,23 @@ export class OpfsWorkerHost {
   }> | null = null;
 
   private readonly _commands: ReadonlyArray<CommandDefinition<any>>;
+  private readonly _partitions?: PartitionResolver;
+  private readonly _onNotice?: () => void;
+
+  /** IDs two partitions share, as met since this host opened (the first `MAX_NOTICES`). */
+  readonly idClashes = new Map<string, IdClash>();
+  /** The open tab that made each waiting write, by `clientEventId`: it hears of a reject. */
+  private readonly _writers = new Map<string, string>();
+  /** Writes this client gave up (the first `MAX_NOTICES`). */
+  readonly droppedWrites: DroppedWrite[] = [];
 
   constructor(wasm: RustWasmModule, options: OpfsWorkerHostOptions = {}) {
     this._wasm = wasm;
     setMigrationWasm(wasm);
     const defs = options.commands;
     this._commands = Array.isArray(defs) ? defs : Object.values(defs ?? {});
+    this._partitions = options.partitions;
+    this._onNotice = options.onNotice;
     this._autoFlushThreshold = options.autoFlushThreshold ?? 40;
     this._idleFlushMs = options.idleFlushMs ?? 300;
     this._compactAtSegments = options.compactAtSegments ?? 8;
@@ -315,7 +360,9 @@ export class OpfsWorkerHost {
   private readonly _address?: HostAddress;
   private readonly _databaseLock?: { locks: WebLocksLike; createChannel: (name: string) => BroadcastChannelLike; ackMs?: number };
   /** The replica locks this host asked for, by name, and the outcome: asked once each. */
-  private readonly _databaseLocks = new Map<string, Promise<{ held: boolean; deniedBy?: HostAddress | null }>>();
+  private readonly _databaseLocks = new Map<string, Promise<LockOutcome>>();
+  /** The replica came from a host that was running: its tabs may still show rows of it. */
+  tookOver = false;
   private readonly _trace?: HostTrace;
 
   get isReady(): boolean {
@@ -348,8 +395,25 @@ export class OpfsWorkerHost {
   }
 
   private _schemaJson: string | null = null;
+  // A speculative prefix may disappear on failover. Keep its original writes in
+  // pending.sbw1 and the last durable manifest and its objects intact until then.
+  private provisional = false;
+  // Rows left the segments while a flush may be running, whose coverage still counts them: a purge,
+  // a clear, or a hydration with a row that replaces one of another partition. No save until a
+  // flush that started after it.
+  private segmentsBehind = false;
+  private heldWrites: PendingMutation[] = [];
+
+  setProvisional(active: boolean, held: PendingMutation[]) {
+    const ready = this.requireReady();
+    const released = this.heldWrites.length > held.length;
+    this.heldWrites = held;
+    if (released) void this.savePendingFile(ready);
+    if (this.provisional && !active) this.scheduleIdleFlush(ready);
+    this.provisional = active;
+  }
+
   private progress = emptyProgress();
-  private savedProgress = emptyProgress();
   readonly drafts = new Map<string, Map<string, { scopeKey: string; op: PendingMutation["op"] }>>();
 
   get workspaceCursor() { return this.progress.workspaceCursor; }
@@ -410,6 +474,17 @@ export class OpfsWorkerHost {
     return { ...res, resetEpoch: this._resetEpoch };
   }
 
+  /** A sync page has one publication point. No flush can capture the rows
+   * without their source cursors, or publish an intermediate eviction. */
+  applySyncPage(publish: (engine: RustWasmEngineInstance) => void): Promise<void> {
+    const ready = this.requireReady();
+    return this.serialized(async () => {
+      publish(ready.engine);
+      this.afterSettle(ready);
+      this.afterWrite(ready);
+    });
+  }
+
   /** Apply a server batch (wire JSON); one over `ingestDirectBytes` is applied in slices. Answers with the affected rows (or their number, sliced). */
   async applyServerBatch(batchJson: string): Promise<unknown> {
     const ready = this.requireReady();
@@ -459,8 +534,7 @@ export class OpfsWorkerHost {
       const done = await this.runJob(ready, "compact", Number(tombstoneWatermark));
       await this.runDueJobs(ready);
       if (!done?.segment) return null;
-      await this.persistManifest(ready);
-      await this.removeReplacedObjects(ready);
+      await this.flushNow(ready);
       return done.segment;
     });
   }
@@ -477,36 +551,39 @@ export class OpfsWorkerHost {
 
   /**
    * Evict rows as a stepped job (RFC 0004 section 10.3); returns how many rows it changed. With
-   * `atSeq`, a row the server wrote again after the eviction was decided stays; with `partition`
-   * (a partitioned batch's eviction), a row whose last put came from another partition (a move)
-   * stays: it is that partition's to remove.
+   * `atSeq`, a row the server wrote again after the eviction was decided stays. A tagged
+   * eviction only applies to rows owned by its source partition.
    */
-  async evictRows(keys: Array<{ model: string; id: string }>, atSeq?: number, partition?: string): Promise<number> {
+  async evictRows(keys: NonNullable<ServerBatch["evictedKeys"]>, atSeq?: number): Promise<number> {
     const ready = this.requireReady();
-    const kept =
-      atSeq === undefined && partition === undefined
-        ? keys
-        : keys.filter((k) => {
-            const bytes = ready.engine.getRawConfirmed?.(k.model, k.id);
-            if (!bytes) return true;
-            const row = decodeRow(bytes);
-            return (atSeq === undefined || row.updatedSeq <= atSeq) && (partition === undefined || row.partition === undefined || row.partition === partition);
-          });
-    if (kept.length === 0) return 0;
     return this.serialized(async () => {
+      const kept = keys.filter(({ model, id, seq = atSeq, partitionId }) => {
+        if (seq === undefined && partitionId === undefined) return true;
+        const bytes = ready.engine.getRawConfirmed?.(model, id);
+        if (!bytes) return true;
+        const row = decodeRow(bytes);
+        return (seq === undefined || row.updatedSeq <= seq) && (!partitionId || !row.partition || row.partition === partitionId);
+      });
+      if (!kept.length) return 0;
       const done = await this.runJob(ready, "evict", undefined, JSON.stringify(kept));
       await this.runDueJobs(ready);
-      if (done) {
-        await this.persistManifest(ready);
-        await this.removeReplacedObjects(ready);
-      }
+      if (done) await this.flushNow(ready);
       return done?.affectedCount ?? 0;
     });
+  }
+
+  /** Take rows out at once, before anything reads the replica just opened, and save it without them. */
+  evictAtOpen(keys: RowKey[]): void {
+    const ready = this.requireReady();
+    this.segmentsBehind = true;
+    ready.engine.evictRows!(JSON.stringify(keys));
+    void this.flushL0Internal(ready).catch(() => {});
   }
 
   /** Drop every row whose non-empty sync groups miss `syncGroups`; returns how many went. */
   purge(syncGroups: string[]): number {
     const ready = this.requireReady();
+    this.segmentsBehind = true;
     const affected = JSON.parse(ready.engine.purgeUnauthorizedRows!(JSON.stringify(syncGroups))) as Array<{ deleted?: boolean }>;
     this.scheduleIdleFlush(ready);
     // Rows that went (others are listed when the overlays were rebuilt around them).
@@ -519,7 +596,7 @@ export class OpfsWorkerHost {
     return {
       headSeq: Number(ready.engine.headSeq()),
       pending: ready.livePending.size,
-      slicesJson: ready.slicesJson,
+      slicesJson: this.slicesJson,
       resetEpoch: this._resetEpoch,
       opfs: ready.dirs !== null,
     };
@@ -538,8 +615,9 @@ export class OpfsWorkerHost {
   }
 
   /**
-   * Clear the confirmed state and its files. `keepPending` (a rebootstrap) leaves the pending
-   * writes and `pending.sbw1` alone.
+   * Clear the confirmed state. The app's clear removes the saved replica and the pending writes
+   * too. A rebootstrap (`keepPending`) leaves both: the saved replica stays until the new one is
+   * complete (`markComplete`) and the next manifest replaces it.
    */
   async clearOpfs(keepPending = false): Promise<{ resetEpoch: number }> {
     const ready = this.requireReady();
@@ -547,26 +625,24 @@ export class OpfsWorkerHost {
     this._resetEpoch++;
     const resetEpoch = this._resetEpoch;
     if (!keepPending) ready.livePending.clear();
-    ready.slicesJson = "[]";
     ready.partitionSeqs = {};
+    ready.syncGroups = null;
+    this.segmentsBehind = true;
     this.progress = emptyProgress();
     ready.engine.resetConfirmedState?.();
+    // Behind a flush that runs: it saves nothing any more.
     await this.serialized(async () => {
-      this.savedProgress = emptyProgress();
-      ready.persistedSlicesJson = "[]";
-      ready.persistedHeadSeq = 0;
-      ready.persistedPartitionSeqs = {};
+      if (keepPending || !ready.dirs) return;
       ready.objectsOnDisk.clear();
-      if (!ready.dirs) return;
+      ready.files.clear();
+      ready.savedManifest = null;
       await this.wipeConfirmedFiles(ready.dirs);
-      if (!keepPending) {
-        try {
-          await ready.dirs.dbDir.removeEntry("pending.sbw1");
-        } catch {}
-        try {
-          await ready.dirs.dbDir.removeEntry("pending.sbw1.bak");
-        } catch {}
-      }
+      try {
+        await ready.dirs.dbDir.removeEntry("pending.sbw1");
+      } catch {}
+      try {
+        await ready.dirs.dbDir.removeEntry("pending.sbw1.bak");
+      } catch {}
     });
     return { resetEpoch };
   }
@@ -597,13 +673,10 @@ export class OpfsWorkerHost {
       const tDirs = this._trace?.now() ?? 0;
       const dirs = await this.openOpfs(dbName);
       this._trace?.add("open.dirs", tDirs);
-      let pendingBytes: Uint8Array | null = null;
-      let slicesJson = "[]";
-      let partitionSeqs: PartitionCursorMap = {};
-      this.progress = emptyProgress();
-      let syncGroups: string[] | null = null;
-      let synced = false;
+      let writes: PendingMutation[] = [];
+      let covers = noCoverage();
       const objectsOnDisk = new Map<string, string>();
+      let files = new Set<string>();
       let savedVersion = this._schemaVersion;
       // A replica is indexed for the schema that saved it. One saved before the schema's hash
       // was recorded may be any schema's, so it counts as another.
@@ -620,11 +693,7 @@ export class OpfsWorkerHost {
           await this.wipeConfirmedFiles(dirs);
         } else {
           engine = restored.engine;
-          slicesJson = restored.slicesJson;
-          partitionSeqs = restored.partitionSeqs;
-          this.progress = restored.progress ?? emptyProgress();
-          syncGroups = restored.syncGroups;
-          synced = restored.synced;
+          if (restored.covers) covers = restored.covers;
           if (restored.schemaVersion !== null) savedVersion = restored.schemaVersion;
           if (restored.engine) savedUnderThisSchema = restored.schemaHash === this._schemaHash;
         }
@@ -632,17 +701,24 @@ export class OpfsWorkerHost {
         // and its manifest, or before deleting what a compaction replaced) are never read again:
         // removed in the background. This session's files have their own prefix (`_fileNonce`),
         // so none of them is a candidate.
-        this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(objectsOnDisk.values()));
-        pendingBytes = await this.readCrashSafePending(dirs.dbDir);
-        if (restored?.schemaVersion === null && pendingBytes && pendingBytes.length > 0) {
-          // No replica, but unsent writes: `schema.json` names the version that wrote them
-          // (none: a build before it, version 1).
-          const file = await this.readOpfsFile(dirs.dbDir, "schema.json");
-          let v = 1;
-          try {
-            if (file) v = Number((JSON.parse(new TextDecoder().decode(file)) as { schemaVersion?: number }).schemaVersion ?? 1);
-          } catch {}
-          savedVersion = v;
+        files = new Set(objectsOnDisk.values());
+        this._orphanSweep = this.sweepOrphans(dirs.objDir, new Set(files));
+        const saved = await this.readPending(dirs.dbDir);
+        if (saved) {
+          writes = saved.writes;
+          // No replica: the file names the version this browser was last used with.
+          if (restored?.schemaVersion === null) savedVersion = saved.schemaVersion;
+          if (saved.schemaVersion !== this._schemaVersion) {
+            if (saved.schemaVersion < this._schemaVersion && this._migrations.canMigrate(saved.schemaVersion, this._schemaVersion)) {
+              writes = this._migrations.migratePendingMutations(writes, saved.schemaVersion, this._schemaVersion);
+            } else {
+              const error = `it was saved by version ${saved.schemaVersion} of the app's schema, which version ${this._schemaVersion} cannot read`;
+              this._unsavedDrops.push(...writes.map(({ clientEventId, op }) => ({ clientEventId, op, error })));
+              writes = [];
+            }
+            // Not saved (the storage is full): the next open migrates the file again.
+            await this.writePending(dirs, writes).catch(() => {});
+          }
         }
         if (savedVersion === this._schemaVersion && engine && !savedUnderThisSchema) {
           // Same version, another schema: the rows stand, the indexes are this schema's only
@@ -651,7 +727,6 @@ export class OpfsWorkerHost {
           const rows = engine.exportConfirmedRows!(false);
           engine = this.newEngine(schemaJson);
           objectsOnDisk.clear();
-          await this.wipeConfirmedFiles(dirs);
           engine.hydrateRows(rows, head);
           migrated = true;
           this._openedReplica = { savedVersion, outcome: "rebuilt" };
@@ -662,59 +737,34 @@ export class OpfsWorkerHost {
           const head = old.headSeq();
           const rows = canMigrate ? this._migrations.migrateRows(decodeRows(old.exportConfirmedRows!(false)), savedVersion, this._schemaVersion) : [];
           engine = this.newEngine(schemaJson);
+          // The saved replica stays until the migrated rows (or a bootstrap's) are saved: a kill
+          // before that migrates it again.
           objectsOnDisk.clear();
-          // The old segments go; the migrated rows are written by the next flush (until then, a
-          // reopen finds no replica and bootstraps again: never a half-migrated one).
-          await this.wipeConfirmedFiles(dirs);
           if (canMigrate) {
             engine.hydrateRows(encodeRows(rows), head);
             migrated = true;
           } else {
-            slicesJson = "[]";
-            partitionSeqs = {};
-            this.progress = emptyProgress();
-            syncGroups = null;
-            synced = false;
-          }
-          if (pendingBytes && pendingBytes.length > 0) {
-            const all = decodeWire<PendingMutation[]>(pendingBytes);
-            const kept = canMigrate ? this._migrations.migratePendingMutations(all, savedVersion, this._schemaVersion) : [];
-            pendingBytes = kept.length > 0 ? encodeWire(kept) : null;
-            await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", pendingBytes ?? encodeWire([]));
+            covers = noCoverage();
           }
           this._openedReplica = { savedVersion, outcome: canMigrate ? "migrated" : "discarded" };
         } else {
           this._openedReplica = { savedVersion, outcome: "same" };
         }
-        // Everything on disk is now at this version, and so is every pending write it saves from
-        // now on: `schema.json` names it whenever it named another (an empty replica opened by a
-        // newer build kept the old version there, so its later pending writes were migrated
-        // again on the next open: `sync loop, regression seed 173854067`).
-        const schemaFile = await this.readOpfsFile(dirs.dbDir, "schema.json");
-        let fileVersion: number | null = null;
-        try {
-          if (schemaFile) fileVersion = Number((JSON.parse(new TextDecoder().decode(schemaFile)) as { schemaVersion?: number }).schemaVersion ?? 1);
-        } catch {}
-        if (fileVersion !== this._schemaVersion) {
-          await this.writeOpfsFile(dirs.dbDir, "schema.json", new TextEncoder().encode(JSON.stringify({ schemaVersion: this._schemaVersion })));
-        }
       }
       engine ??= this.newEngine(schemaJson);
       // The pending writes go back into the engine (commands are registered).
       const livePending = new Map<string, PendingMutation>();
-      if (pendingBytes && pendingBytes.length > 0) {
-        for (const p of decodeWire<PendingMutation[]>(pendingBytes).sort((a, b) => a.localSeq - b.localSeq)) {
-          try {
-            engine.applyLocal(p.clientEventId, JSON.stringify(opToRustJson(p.op)));
-            livePending.set(p.clientEventId, p);
-          } catch {
-            // Refused now (an unknown command): dropped, as a reject would.
-          }
-        }
+      for (const p of writes.sort((a, b) => a.localSeq - b.localSeq)) {
+        const refused = this.restoreWrite(engine, p);
+        if (refused) this._unsavedDrops.push(refused);
+        else livePending.set(p.clientEventId, p);
       }
+      // Reported once the file no longer lists them, or a later open could take one and send it.
+      // When the storage is full, a later save reports them, or the next open drops them again.
+      if (dirs && this._unsavedDrops.length) await this.writePending(dirs, [...livePending.values()]).catch(() => {});
       // Due jobs (index merges, checkpoints) are stepped by this host, never run inside a write.
       engine.setDeferJobs(true);
-      this.savedProgress = structuredClone(this.progress);
+      this.progress = structuredClone(covers.progress);
       this._state = {
         status: "ready",
         dbName,
@@ -722,14 +772,12 @@ export class OpfsWorkerHost {
         dirs,
         livePending,
         dirtySinceFlush: 0,
-        slicesJson,
-        persistedSlicesJson: slicesJson,
         objectsOnDisk,
-        persistedHeadSeq: migrated ? 0 : Number(engine.headSeq()),
-        partitionSeqs,
-        persistedPartitionSeqs: migrated ? {} : { ...partitionSeqs },
-        syncGroups,
-        synced,
+        files,
+        partitionSeqs: { ...covers.partitionSeqs },
+        syncGroups: covers.syncGroups,
+        flushed: covers,
+        savedManifest: null,
       };
       // A migrated replica is saved again at once (segments of the new version, then the manifest).
       if (migrated) void this.flushL0().catch(() => {});
@@ -740,8 +788,7 @@ export class OpfsWorkerHost {
         schemaVersion: this._schemaVersion,
         opfs: dirs !== null,
         alreadyWarm: false,
-        hasSnapshot:
-          headSeq > 0 || Object.keys(partitionSeqs).length > 0 || livePending.size > 0,
+        hasSnapshot: covers.syncGroups !== null || livePending.size > 0,
       };
     })();
 
@@ -754,41 +801,45 @@ export class OpfsWorkerHost {
   }
 
   private flushL0Internal(ready: ReadyHost): Promise<{ id: string } | null> {
-    return this.serialized(async () => {
-      if (this._idleTimer) {
-        clearTimeout(this._idleTimer);
-        this._idleTimer = null;
-      }
-      ready.dirtySinceFlush = 0;
-      const tFlush = this._trace?.now() ?? 0;
-      const rowsBefore = ready.engine.memtableRows();
-      // The flush job freezes the memtable as it starts (same tick): every row the current
-      // markers cover is in the frozen memtable, and batches applied while the job steps and
-      // the writes below are in flight go to the new memtable, not covered by this cursor.
-      const headSeq = Number(ready.engine.headSeq());
-      const slicesJson = ready.slicesJson;
-      const partitionSeqs = { ...ready.partitionSeqs };
-      const progress = structuredClone(this.progress);
-      const done = await this.runJob(ready, "flush");
-      const changed =
-        JSON.stringify(this.savedProgress) !== JSON.stringify(progress) ||
-        ready.persistedSlicesJson !== slicesJson ||
-        ready.persistedHeadSeq !== headSeq ||
-        JSON.stringify(ready.persistedPartitionSeqs) !== JSON.stringify(partitionSeqs);
-      ready.persistedSlicesJson = slicesJson;
-      ready.persistedPartitionSeqs = partitionSeqs;
-      this.savedProgress = progress;
-      ready.persistedHeadSeq = headSeq;
-      // The pending file first: a manifest whose state settled a write never sits next to a
-      // file that still lists it (a reopen would send it again). Then the new objects, the
-      // manifest last: a crash at any await leaves the previous manifest naming complete files.
-      if (this.settleLiveWrites(ready)) await this.savePendingFile(ready);
-      await this.persistManifest(ready, changed);
-      this._trace?.add("flush", tFlush, { n: rowsBefore });
-      await this.runDueJobs(ready);
-      await this.compactIfNeeded(ready);
-      return done?.segment ?? null;
-    });
+    return this.serialized(() => this.flushNow(ready));
+  }
+
+  /**
+   * `flushL0Internal` for a caller that holds the `serialized` chain. No manifest is saved without
+   * it: a page or scope snapshot takes the rows it changes out of the segments, and the engine
+   * then holds them in memory only, so the segments alone lack rows the saved cursor covers.
+   */
+  private async flushNow(ready: ReadyHost): Promise<{ id: string } | null> {
+    if (this.provisional) return null;
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    ready.dirtySinceFlush = 0;
+    const tFlush = this._trace?.now() ?? 0;
+    const rowsBefore = ready.engine.memtableRows();
+    // The flush job freezes the memtable as it starts (same tick): every row the current
+    // markers cover is in the frozen memtable, and batches applied while the job steps and
+    // the writes below are in flight go to the new memtable, not covered by this cursor.
+    const covers: Coverage = {
+      progress: structuredClone(this.progress),
+      partitionSeqs: { ...ready.partitionSeqs },
+      syncGroups: ready.syncGroups,
+      slicesJson: this.slicesJson,
+    };
+    this.segmentsBehind = false;
+    const done = await this.runJob(ready, "flush");
+    ready.flushed = covers;
+    // The pending file first: a manifest whose state settled a write never sits next to a
+    // file that still lists it (a reopen would send it again). Then the new objects, the
+    // manifest last: a crash at any await leaves the previous manifest naming complete files.
+    if (this.settleLiveWrites(ready) || this._saveErrors.has("writes")) await this.savePendingFile(ready);
+    await this.persistManifest(ready);
+    this._trace?.add("flush", tFlush, { n: rowsBefore });
+    await this.runDueJobs(ready);
+    await this.compactIfNeeded(ready);
+    if (this.segmentsBehind) return this.flushNow(ready);
+    return done?.segment ?? null;
   }
 
   /**
@@ -873,8 +924,8 @@ export class OpfsWorkerHost {
               out = engine.ingestStep(this._stepBudgetMs, this._ingestSlice);
               busy += performance.now() - s;
               steps++;
+              this.afterWrite(ready);
             }, 1);
-            this.afterWrite(ready);
           }
           total += out;
         }
@@ -888,8 +939,87 @@ export class OpfsWorkerHost {
     return run;
   }
 
+  /**
+   * A new write as the engine takes it. Where writes must name a partition, the engine settles
+   * which: the named one, else `shown`, the one of the row the tab shows, else the one of the row
+   * the engine shows, else what the data gives.
+   */
+  engineOp(engine: RustWasmEngineInstance, op: MutationOp, groups: readonly string[], opts: { scopeKey?: string; shown?: string } = {}): string {
+    const raw = opToRustJson(op);
+    const resolver = this._partitions;
+    if (!opts.scopeKey && (op.partition !== undefined || (resolver && isPartitioned(resolver, op.model)))) {
+      raw.route = { partition: op.partition ?? opts.shown, dataPartition: resolver && op.op === "put" ? this.dataPartition(resolver, op, groups) : undefined };
+    }
+    return JSON.stringify(raw);
+  }
+
+  /** The partition the data of a new row gives. */
+  private dataPartition(resolver: PartitionResolver, op: MutationOp, groups: readonly string[]): string | undefined {
+    try {
+      return resolver.resolveOp(op, groups);
+    } catch {
+      // It gives none: the engine refuses the write.
+    }
+  }
+
+  /**
+   * Put a write the engine had accepted before back into it, in the partition it had and with its
+   * `localSeq`, so it keeps its place before every newer write. The engine may refuse it now (an unknown command, or one that expands to an invalid write): then it is
+   * returned, to be dropped as a reject would.
+   */
+  restoreWrite(engine: RustWasmEngineInstance, p: PendingMutation): DroppedWrite | undefined {
+    try {
+      engine.applyLocal(p.clientEventId, JSON.stringify({ ...opToRustJson(p.op), localSeq: p.localSeq, ...(p.op.partition !== undefined && { partition: p.op.partition }) }));
+    } catch (err) {
+      return { clientEventId: p.clientEventId, op: p.op, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * Those of the refused writes no open tab made (it closed, or an earlier host saved them), to
+   * report once the batch that says so applied.
+   */
+  refusedWrites(rejected: ServerBatch["rejected"]): DroppedWrite[] {
+    return rejected.flatMap(({ clientEventId, reason }) => {
+      const p = !this._writers.has(clientEventId) && this._state.status === "ready" ? this._state.livePending.get(clientEventId) : undefined;
+      return p ? [{ clientEventId, op: p.op, error: reason }] : [];
+    });
+  }
+
+  /** A tab closed: `droppedWrites` reports the rejects of its writes from now on. */
+  forgetWriter(tab: string): void {
+    for (const [cid, writer] of this._writers) if (writer === tab) this._writers.delete(cid);
+  }
+
+  /** Dropped writes `pending.sbw1` may still list: a restart would send them, so they are not reported yet. */
+  private readonly _unsavedDrops: DroppedWrite[] = [];
+
+  /** Report writes that were dropped, once `pending.sbw1` no longer lists them. */
+  reportDropped(dropped: DroppedWrite[]): void {
+    for (const d of dropped) {
+      console.warn(`syncbase: dropped a write to ${d.op.model} '${d.op.id}': ${d.error}`);
+      if (this.droppedWrites.length < MAX_NOTICES) this.droppedWrites.push(d);
+    }
+  }
+
+  private takeIdClashes(ready: ReadyHost): void {
+    const json = ready.engine.takeIdClashes?.();
+    if (!json) return;
+    this.segmentsBehind = true;
+    let found = false;
+    for (const clash of JSON.parse(json) as IdClash[]) {
+      const id = `${clash.key.model}\0${clash.key.id}`;
+      if (this.idClashes.has(id) || this.idClashes.size >= MAX_NOTICES) continue;
+      this.idClashes.set(id, clash);
+      found = true;
+      console.warn(`syncbase: ${clash.key.model} '${clash.key.id}' exists in partitions '${clash.shown}' and '${clash.hidden}': showing the one in '${clash.shown}'`);
+    }
+    if (found) this._onNotice?.();
+  }
+
   /** After a server batch or hydration slice: flush when enough piled up, else later when idle. */
   private afterWrite(ready: ReadyHost): void {
+    this.takeIdClashes(ready);
     ready.dirtySinceFlush++;
     if (ready.dirtySinceFlush >= this._autoFlushThreshold) {
       // Not awaited: the flush steps through the host's queue, behind this request.
@@ -930,39 +1060,37 @@ export class OpfsWorkerHost {
     this.scheduleIdleFlush(ready);
   }
 
-  /** The sync groups the replica holds rows of (`null`: not known), saved with the next flush. */
+  /** The sync groups whose rows the replica holds (`null` while it is not complete), saved with the next flush. */
   get syncGroups(): string[] | null {
     return this._state.status === "ready" ? this._state.syncGroups : null;
   }
 
-  /** Whether the replica holds the server's state once (see `ReadyHost.synced`). */
-  get synced(): boolean {
-    return this._state.status === "ready" && this._state.synced;
+  /** Whether the replica holds every row its cursors and sync groups say it does (see `ReadyHost.syncGroups`). */
+  get complete(): boolean {
+    return this._state.status === "ready" && this._state.syncGroups !== null;
   }
 
-  markSynced(): void {
-    const ready = this.requireReady();
-    if (ready.synced) return;
-    ready.synced = true;
-    this.scheduleIdleFlush(ready);
-  }
-
-  setSyncGroups(groups: string[]): void {
+  /** A bootstrap of `groups` is in (the next flush saves the replica in place of the one saved before), or it holds fewer groups now. */
+  setSyncGroups(groups: readonly string[]): void {
     const ready = this.requireReady();
     ready.syncGroups = [...groups];
     this.scheduleIdleFlush(ready);
   }
 
-  /** Loaded partial-slice markers (JSON array), saved with the next flush. */
+  private _slices: (() => string) | null = null;
+
+  /** What the replica holds of partial models (JSON array, `HostSync`), saved with every flush. */
   get slicesJson(): string {
-    return this._state.status === "ready" ? this._state.slicesJson : "[]";
+    return this._slices?.() ?? (this._state.status === "ready" ? this._state.flushed.slicesJson : "[]");
   }
 
-  setSlices(slicesJson: string): void {
-    const ready = this.requireReady();
-    if (ready.slicesJson === slicesJson) return;
-    ready.slicesJson = slicesJson;
-    this.scheduleIdleFlush(ready);
+  /** From now on `slices` says what to save. */
+  saveSlicesFrom(slices: () => string): void {
+    this._slices = slices;
+  }
+
+  slicesChanged(): void {
+    this.scheduleIdleFlush(this.requireReady());
   }
 
   /** Whether acknowledged writes survive a restart of this host (it has OPFS). */
@@ -974,9 +1102,11 @@ export class OpfsWorkerHost {
    * A live write of the default view the engine applied: saved to `pending.sbw1`. Resolves once
    * the file holds it (at once without OPFS); `liveDurable` covers every write tracked so far.
    */
-  trackLiveWrite(p: PendingMutation): Promise<void> {
+  trackLiveWrite(p: PendingMutation, tab?: string): Promise<void> {
     const ready = this.requireReady();
+    if (tab) this._writers.set(p.clientEventId, tab);
     ready.livePending.set(p.clientEventId, p);
+    this._pendingIds = "";
     return this.savePendingFile(ready);
   }
 
@@ -984,15 +1114,17 @@ export class OpfsWorkerHost {
    * Track writes an overlay promote moved into the default view's queue (`pending`: as
    * `promoteOverlay` reports them); resolves once `pending.sbw1` holds them.
    */
-  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any> }>, overlay?: string): Promise<void> {
+  adoptLiveWrites(pending: Array<{ localSeq: number; clientEventId: string; op: Record<string, any>; partition?: string }>, overlay?: string, tab?: string): Promise<void> {
     const ready = this.requireReady();
     let added = false;
     for (const p of pending) {
       if (ready.livePending.has(p.clientEventId)) continue;
+      if (tab) this._writers.set(p.clientEventId, tab);
       const scopeKey = overlay && this.drafts.get(overlay)?.get(p.clientEventId)?.scopeKey;
-      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: rustJsonToOp(p.op), ...(scopeKey && { scopeKey }) });
+      ready.livePending.set(p.clientEventId, { localSeq: p.localSeq, clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), ...(scopeKey && { scopeKey }) });
       added = true;
     }
+    this._pendingIds = "";
     return added || this.settleLiveWrites(ready) ? this.savePendingFile(ready) : this._pendingWrite;
   }
 
@@ -1020,14 +1152,28 @@ export class OpfsWorkerHost {
     return [...this._state.livePending.values()].sort((a, b) => a.localSeq - b.localSeq);
   }
 
+  /** The engine's pending writes when `settleLiveWrites` last ran: several calls per write ask. Empty once a write was tracked. */
+  private _pendingIds = "";
+
   /** Forget live writes the engine no longer has pending (confirmed, rejected, dropped); whether any went. */
   private settleLiveWrites(ready: ReadyHost): boolean {
+    const dropped = ready.engine.takeDroppedWrites?.();
+    if (dropped) {
+      const error = "its row left this client before the server confirmed the write: access to it ended, or the app evicted it";
+      this._unsavedDrops.push(...(JSON.parse(dropped) as Array<{ clientEventId: string; op: Record<string, any>; partition?: string }>)
+        .map((p) => ({ clientEventId: p.clientEventId, op: withPartition(rustJsonToOp(p.op), p.partition), error })));
+      void this.savePendingFile(ready);
+    }
     if (ready.livePending.size === 0) return false;
-    const pending = new Set(JSON.parse(ready.engine.pendingClientEventIds?.() ?? "[]") as string[]);
+    const json = ready.engine.pendingClientEventIds?.() ?? "[]";
+    if (json === this._pendingIds) return false;
+    this._pendingIds = json;
+    const pending = new Set(JSON.parse(json) as string[]);
     let gone = false;
     for (const cid of ready.livePending.keys()) {
       if (!pending.has(cid)) {
         ready.livePending.delete(cid);
+        this._writers.delete(cid);
         gone = true;
       }
     }
@@ -1073,27 +1219,47 @@ export class OpfsWorkerHost {
   }
 
   private async writePendingNow(ready: ReadyHost): Promise<void> {
-    if (!ready.dirs) return;
-    const bytes = encodeWire([...ready.livePending.values()]);
+    if (!ready.dirs) return this.reportUnsavedDrops(this._unsavedDrops.length);
+    const pending = new Map(ready.livePending);
+    for (const m of this.heldWrites) pending.set(m.clientEventId, m);
     try {
-      await this.writeCrashSafeOpfsFile(ready.dirs.dbDir, "pending.sbw1", bytes);
-    } catch {}
+      await this.writePending(ready.dirs, [...pending.values()].sort((a, b) => a.localSeq - b.localSeq));
+      this.saved("writes");
+    } catch (err) {
+      // The writes stay in memory and are sent; the next flush saves them again.
+      this.saved("writes", err);
+    }
+  }
+
+  /** Save `pending.sbw1`: the unsent writes, and the schema version they are written for. */
+  private async writePending(dirs: OpfsDirs, writes: PendingMutation[]): Promise<void> {
+    // One dropped while the file is written may still be in it: the next save reports that one.
+    const dropped = this._unsavedDrops.length;
+    await this.writeCrashSafeOpfsFile(dirs.dbDir, "pending.sbw1", encodeWire({ schemaVersion: this._schemaVersion, writes } satisfies SavedPending));
+    this.reportUnsavedDrops(dropped);
+  }
+
+  private reportUnsavedDrops(n: number): void {
+    if (n === 0) return;
+    this.reportDropped(this._unsavedDrops.splice(0, n));
+    this._onNotice?.();
   }
 
   /**
    * Read `pending.sbw1`, falling back to `pending.sbw1.bak` if the primary file
    * was truncated or corrupted by a mid-write crash or `QuotaExceededError`.
    */
-  private async readCrashSafePending(dbDir: OpfsDirectoryHandleLike): Promise<Uint8Array | null> {
+  private async readPending(dbDir: OpfsDirectoryHandleLike): Promise<SavedPending | null> {
     for (const name of ["pending.sbw1", "pending.sbw1.bak"] as const) {
       const bytes = await this.readOpfsFile(dbDir, name);
-      if (!bytes || bytes.length === 0) continue;
       try {
-        const decoded = decodeWire<PendingMutation[]>(bytes);
-        if (Array.isArray(decoded)) return bytes;
+        if (!bytes?.length) throw new Error("no file");
+        const saved = decodeWire<SavedPending>(bytes);
+        if (Array.isArray(saved.writes)) return saved;
       } catch {
         // Try backup slot
       }
+      this._torn.add("pending.sbw1");
     }
     return null;
   }
@@ -1149,27 +1315,16 @@ export class OpfsWorkerHost {
     }, this._idleFlushMs);
   }
 
-  /** Idle flushes and partial loads leave many small segments: merge them and delete the replaced files. */
+  /**
+   * Idle flushes and partial loads leave many small segments: merge them and delete the replaced
+   * files. Part of a flush (`flushNow`): no page came in since, so the segments can be saved.
+   */
   private async compactIfNeeded(ready: ReadyHost): Promise<void> {
     if (!ready.dirs || this.segmentRuns(ready) < this._compactAtSegments) return;
     const done = await this.runJob(ready, "compact", 0);
     await this.runDueJobs(ready);
     if (!done) return;
     await this.persistManifest(ready);
-    await this.removeReplacedObjects(ready);
-  }
-
-  /** Delete the files of objects the engine no longer names (after the manifest that drops them). */
-  private async removeReplacedObjects(ready: ReadyHost): Promise<void> {
-    if (!ready.dirs) return;
-    const live = new Set(this.storedKeys(ready));
-    for (const [key, file] of Array.from(ready.objectsOnDisk)) {
-      if (live.has(key)) continue;
-      ready.objectsOnDisk.delete(key);
-      try {
-        await ready.dirs.objDir.removeEntry(file);
-      } catch {}
-    }
   }
 
   private async sweepOrphans(objDir: OpfsDirectoryHandleLike, named: Set<string>): Promise<number> {
@@ -1220,7 +1375,7 @@ export class OpfsWorkerHost {
   }
 
   /** Whether this host holds the replica's lock, or the newer host that denied takeover. */
-  private holdDatabaseLock(name: string): Promise<{ held: boolean; deniedBy?: HostAddress | null }> {
+  private holdDatabaseLock(name: string): Promise<LockOutcome> {
     let held = this._databaseLocks.get(name);
     if (!held) {
       held = acquireLock(name, {
@@ -1250,6 +1405,7 @@ export class OpfsWorkerHost {
           this._onDatabaseUnavailable?.();
           return null;
         }
+        this.tookOver = lock.handedOver === true;
       }
       const dbDir = await root.getDirectoryHandle(`syncbase-${clean}`, { create: true });
       const objDir = await dbDir.getDirectoryHandle("objects", { create: true });
@@ -1271,11 +1427,7 @@ export class OpfsWorkerHost {
     objectsOnDisk: Map<string, string>,
   ): Promise<{
     engine: RustWasmEngineInstance | null;
-    progress?: SourceProgress;
-    slicesJson: string;
-    partitionSeqs: PartitionCursorMap;
-    syncGroups: string[] | null;
-    synced: boolean;
+    covers?: Coverage;
     schemaVersion: number | null;
     /** `schemaFingerprint` of the schema the replica was saved under (`null`: not recorded). */
     schemaHash: string | null;
@@ -1283,9 +1435,11 @@ export class OpfsWorkerHost {
     const primaryBytes = await this.readOpfsFile(dbDir, "manifest.json");
     const backupBytes = await this.readOpfsFile(dbDir, "manifest.json.bak");
     if (!primaryBytes && !backupBytes) {
-      return { engine: null, slicesJson: "[]", partitionSeqs: {}, syncGroups: null, synced: false, schemaVersion: null, schemaHash: null };
+      return { engine: null, schemaVersion: null, schemaHash: null };
     }
     for (const manifestBytes of [primaryBytes, backupBytes]) {
+      // Only the backup is good: the next save writes the primary first.
+      if (manifestBytes === backupBytes) this._torn.add("manifest.json");
       if (!manifestBytes || manifestBytes.length === 0) continue;
       let manifest: {
         format?: number;
@@ -1297,7 +1451,6 @@ export class OpfsWorkerHost {
         scopeSeqs?: SourceProgress["scopeSeqs"];
         scopeMeta?: SourceProgress["scopeMeta"];
         syncGroups?: string[];
-        synced?: boolean;
         schemaVersion?: number;
         schemaHash?: string;
       };
@@ -1336,11 +1489,12 @@ export class OpfsWorkerHost {
       this.prepareEngine(engine);
       return {
         engine,
-        slicesJson: Array.isArray(manifest.loadedSlices) ? JSON.stringify(manifest.loadedSlices) : "[]",
-        partitionSeqs: manifest.partitionSeqs && typeof manifest.partitionSeqs === "object" ? { ...manifest.partitionSeqs } : {},
-        progress: { workspaceCursor: manifest.workspaceCursor ?? Number(engine.headSeq()), scopeSeqs: manifest.scopeSeqs ?? {}, scopeMeta: manifest.scopeMeta ?? {} },
-        syncGroups: Array.isArray(manifest.syncGroups) ? [...manifest.syncGroups] : null,
-        synced: manifest.synced === true,
+        covers: {
+          slicesJson: JSON.stringify(manifest.loadedSlices ?? []),
+          partitionSeqs: manifest.partitionSeqs ?? {},
+          progress: { workspaceCursor: manifest.workspaceCursor ?? 0, scopeSeqs: manifest.scopeSeqs ?? {}, scopeMeta: manifest.scopeMeta ?? {} },
+          syncGroups: manifest.syncGroups ?? [],
+        },
         // A replica saved before versions were recorded is version 1.
         schemaVersion: typeof manifest.schemaVersion === "number" ? manifest.schemaVersion : 1,
         schemaHash: typeof manifest.schemaHash === "string" ? manifest.schemaHash : null,
@@ -1377,45 +1531,72 @@ export class OpfsWorkerHost {
     if (!ready.dirs) return;
     // `seg-…` objects are `SBSEG001` segments, `index/idx-…` objects `SBIDX001` index files.
     const file = key.startsWith("index/") ? `${this._fileNonce}-${key.slice("index/".length)}.sbidx` : `${this._fileNonce}-${key}.sbseg`;
+    ready.files.add(file);
     await this.writeOpfsFile(ready.dirs.objDir, file, bytes);
     ready.objectsOnDisk.set(key, file);
   }
 
   /**
    * Save the engine's stored state: the objects it names that are not on disk yet, then
-   * `manifest.json` with its stored manifest (the flushed state, RFC 0004 section 10.6), the
-   * loaded-slice markers, cursors and groups. The state is taken at once (a job publishing
-   * meanwhile does not mix in), and the manifest goes last, so a crash leaves the previous one
-   * naming complete files. Without `force`, nothing is written when no object was missing.
+   * `manifest.json` with its stored manifest (the flushed state, RFC 0004 section 10.6) and what
+   * it covers, then delete the object files the manifest no longer names. The state is taken at
+   * once (a job publishing meanwhile does not mix in), and the manifest goes after the objects,
+   * so a crash leaves the previous one naming complete files. A save that fails (the storage is
+   * full) fails nothing else: `storageError` says so, and the next one makes up for it.
    */
-  private async persistManifest(ready: ReadyHost, force = true): Promise<boolean> {
-    const { engine, dirs, persistedPartitionSeqs, syncGroups, objectsOnDisk } = ready;
-    if (!dirs) return false;
+  private async persistManifest(ready: ReadyHost): Promise<void> {
+    const { engine, dirs, flushed, objectsOnDisk, files } = ready;
+    if (this.provisional || this.segmentsBehind || !flushed.syncGroups || !dirs) return;
     const stored = JSON.parse(engine.storedManifestJson!()) as unknown;
     const keys = this.storedKeys(ready);
     const missing = keys.filter((k) => !objectsOnDisk.has(k)).map((k) => [k, engine.exportObject!(k)] as const);
-    if (missing.length === 0 && !force) return false;
-    for (const [key, bytes] of missing) await this.writeObject(ready, key, bytes);
-    // A slice unloaded since the last flush (its rows evicted) is not claimed: the manifest may
-    // go out with an eviction before the next flush.
-    if (ready.persistedSlicesJson !== ready.slicesJson) {
-      const current = new Set((JSON.parse(ready.slicesJson) as unknown[]).map((x) => JSON.stringify(x)));
-      ready.persistedSlicesJson = JSON.stringify((JSON.parse(ready.persistedSlicesJson) as unknown[]).filter((x) => current.has(JSON.stringify(x))));
+    try {
+      for (const [key, bytes] of missing) await this.writeObject(ready, key, bytes);
+      const named = Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!]));
+      const manifest = JSON.stringify({
+        format: OPFS_FORMAT,
+        ...flushed.progress,
+        partitionSeqs: flushed.partitionSeqs,
+        syncGroups: flushed.syncGroups,
+        loadedSlices: JSON.parse(flushed.slicesJson) as unknown[],
+        engine: stored,
+        files: named,
+        schemaVersion: this._schemaVersion,
+        schemaHash: this._schemaHash,
+      });
+      if (manifest !== ready.savedManifest) {
+        ready.savedManifest = null;
+        await this.writeCrashSafeOpfsFile(dirs.dbDir, "manifest.json", new TextEncoder().encode(manifest));
+        ready.savedManifest = manifest;
+        const live = new Set(Object.values(named));
+        for (const key of [...objectsOnDisk.keys()]) if (!(key in named)) objectsOnDisk.delete(key);
+        for (const file of [...files].filter((f) => !live.has(f))) {
+          files.delete(file);
+          await dirs.objDir.removeEntry(file).catch(() => {});
+        }
+      }
+      this.saved("replica");
+    } catch (err) {
+      this.saved("replica", err);
     }
-    const manifest: Record<string, unknown> = {
-      format: OPFS_FORMAT,
-      ...this.savedProgress,
-      engine: stored,
-      files: Object.fromEntries(keys.map((k) => [k, objectsOnDisk.get(k)!])),
-      loadedSlices: JSON.parse(ready.persistedSlicesJson) as unknown[],
-      schemaVersion: this._schemaVersion,
-      schemaHash: this._schemaHash,
-    };
-    if (Object.keys(persistedPartitionSeqs).length > 0) manifest.partitionSeqs = persistedPartitionSeqs;
-    if (syncGroups) manifest.syncGroups = syncGroups;
-    manifest.synced = ready.synced;
-    await this.writeCrashSafeOpfsFile(dirs.dbDir, "manifest.json", new TextEncoder().encode(JSON.stringify(manifest)));
-    return true;
+  }
+
+  private readonly _saveErrors = new Map<"replica" | "writes", string>();
+
+  /** Why the last save of the waiting writes, or else of the replica, failed (the storage is full); `null` when it did not. */
+  get storageError(): string | null {
+    return this._saveErrors.get("writes") ?? this._saveErrors.get("replica") ?? null;
+  }
+
+  private saved(what: "replica" | "writes", err?: unknown): void {
+    const error = err === undefined ? undefined : err instanceof Error ? err.message : String(err);
+    if (this._saveErrors.get(what) === error) return;
+    if (error === undefined) this._saveErrors.delete(what);
+    else {
+      this._saveErrors.set(what, error);
+      console.warn(`syncbase: could not save the ${what === "writes" ? "waiting writes" : "local replica"}: ${error}`);
+    }
+    this._onNotice?.();
   }
 
   /**
@@ -1423,16 +1604,26 @@ export class OpfsWorkerHost {
    * `pending.sbw1`): writes `${name}.bak` first and flushes it before writing
    * `${name}`. A mid-write tab/worker kill or `QuotaExceededError` after
    * `truncate(0)` on either slot always leaves the other slot holding a
-   * complete, parseable version.
+   * complete, parseable version. After a write that left `${name}` torn, only the backup is
+   * complete: the next one writes `${name}` first.
    */
   private async writeCrashSafeOpfsFile(
     dir: OpfsDirectoryHandleLike,
     name: string,
     bytes: Uint8Array,
   ): Promise<void> {
+    const primary = async () => {
+      this._torn.add(name);
+      await this.writeOpfsFile(dir, name, bytes);
+      this._torn.delete(name);
+    };
+    if (this._torn.has(name)) await primary();
     await this.writeOpfsFile(dir, `${name}.bak`, bytes);
-    await this.writeOpfsFile(dir, name, bytes);
+    await primary();
   }
+
+  /** Files whose primary slot a failed write left incomplete (`writeCrashSafeOpfsFile`). */
+  private readonly _torn = new Set<string>();
 
   private async writeOpfsFile(
     dir: OpfsDirectoryHandleLike,
@@ -1507,6 +1698,9 @@ export interface HostAddress {
   buildTime?: number;
 }
 
+/** `held` with `handedOver`: another host had it. Not `held`: another host kept it, with `deniedBy` because it runs a newer build. */
+type LockOutcome = { held: boolean; handedOver?: boolean; deniedBy?: HostAddress | null };
+
 /** What a host posts on the channel named like the replica's lock to ask the holder for the replica, and the holder's answer. */
 const TAKEOVER_MESSAGE = "syncbase:takeover";
 const TAKEOVER_ACK = "syncbase:handing-over";
@@ -1541,7 +1735,7 @@ async function acquireLock(
     createChannel?: (name: string) => BroadcastChannelLike;
     ackMs?: number;
   },
-): Promise<{ held: boolean; deniedBy?: HostAddress | null }> {
+): Promise<LockOutcome> {
   const locks = on.locks ?? (globalThis as { navigator?: { locks?: WebLocksLike } }).navigator?.locks;
   if (!locks) return { held: true };
   const channel: BroadcastChannelLike | null = on.createChannel ? on.createChannel(name) : typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(name) : null;
@@ -1583,8 +1777,8 @@ async function acquireLock(
   let settled = false;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timers: Array<ReturnType<typeof setTimeout>> = [];
-  const result = await new Promise<{ held: boolean; deniedBy?: HostAddress | null }>((resolve) => {
-    const finish = (res: { held: boolean; deniedBy?: HostAddress | null }) => {
+  const result = await new Promise<LockOutcome>((resolve) => {
+    const finish = (res: LockOutcome) => {
       if (settled) return;
       settled = true;
       if (!res.held) {
@@ -1613,7 +1807,7 @@ async function acquireLock(
       .request(name, lockOpts, async () => {
         // Fallback when `locks` ignored `signal` (e.g. a minimal test double): drop the lock immediately.
         if (settled) return;
-        finish({ held: true });
+        finish({ held: true, handedOver: true });
         await hold();
       })
       .catch(() => {

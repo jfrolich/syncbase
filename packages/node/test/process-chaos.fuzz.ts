@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { Model, SyncedStore, WebSocketSyncTransport, field, model } from "@syncbase/client";
 import { type OwnershipRecord, verifyStorage, workspaceStoragePrefix } from "@syncbase/runtime";
+import { rid } from "../../client/test/rid.ts";
 import { transportStore } from "../../client/test/transport-store.ts";
 import { type ClusterWalMode, FileSystemObjectStore } from "../src/index.ts";
 
@@ -180,7 +181,7 @@ function readOwnership(objectDir: string, workspaceId: string): OwnershipRecord 
 }
 
 async function writeMemo(s: SyncedStore, id: string, text: string): Promise<void> {
-  await s.create(Memo, { text }, { id, syncGroups: GROUPS }).save();
+  await s.create(Memo, { text }, { id: rid(id), syncGroups: GROUPS }).save();
 }
 
 const settled = (s: SyncedStore) => s.pendingCount === 0 && s.provisionalMutationCount === 0;

@@ -1150,6 +1150,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1357,6 +1363,7 @@ dependencies = [
  "crc32fast",
  "lz4_flex",
  "proptest",
+ "ryu-js",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

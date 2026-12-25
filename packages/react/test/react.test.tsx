@@ -35,6 +35,7 @@ import {
   useQuery,
   useReactive,
 } from "../src/index.tsx";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "User", loadStrategy: "partial" })
 class User extends Model {
@@ -118,7 +119,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         {
           seq: 1,
           clientEventId: null,
-          op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] },
+          op: { op: "put", model: "Team", id: rid("eng"), fields: { name: "Engineering" }, syncGroups: [] },
         },
         {
           seq: 2,
@@ -126,8 +127,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
           op: {
             op: "put",
             model: "Todo",
-            id: "t1",
-            fields: { title: "Ship Suspense", teamId: "eng" },
+            id: rid("t1"),
+            fields: { title: "Ship Suspense", teamId: rid("eng") },
             syncGroups: [],
           },
         },
@@ -153,7 +154,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const hub = new InMemorySyncHub(backend);
     const store = hostStore(hub.createTransport());
     await store.connect();
-    const team = (await store.load(Team, "eng"))!;
+    const team = (await store.load(Team, rid("eng")))!;
 
     // 1. Plain component using `useModel` and reading `team.todos.items` directly (no observer()).
     function TodoList({ teamId }: { teamId: string }) {
@@ -181,7 +182,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const html = await renderStreamToString(
       <SyncbaseProvider store={store}>
         <Suspense fallback={<span>Loading...</span>}>
-          <TodoList teamId="eng" />
+          <TodoList teamId={rid("eng")} />
           <HookTodoCount team={team} />
         </Suspense>
       </SyncbaseProvider>,
@@ -201,9 +202,9 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         headSeq: 3,
         rejected: [],
         events: [
-          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] } },
-          { seq: 2, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "Alpha", teamId: "eng" }, syncGroups: [] } },
-          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "Beta", teamId: "eng" }, syncGroups: [] } },
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: rid("eng"), fields: { name: "Engineering" }, syncGroups: [] } },
+          { seq: 2, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t1"), fields: { title: "Alpha", teamId: rid("eng") }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t2"), fields: { title: "Beta", teamId: rid("eng") }, syncGroups: [] } },
         ],
       });
       let releaseFetch!: () => void;
@@ -225,7 +226,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       };
       const store = hostStore(new InMemorySyncHub(backend).createTransport());
       await store.connect();
-      const team = (await store.load(Team, "eng"))!;
+      const team = (await store.load(Team, rid("eng")))!;
 
       // Reads the relation through a tracked model, no collection hook.
       function ProxyList() {
@@ -274,10 +275,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const dom = installMinimalDom();
     try {
       const store = hostStore();
-      await store.create(Team, { name: "Core" }, { id: "core" }).save();
-      for (let i = 0; i < 7; i++) await store.create(Todo, { title: `T${i}`, teamId: "core" }, { id: `t${i}` }).save();
-      await store.create(Todo, { title: "other team", teamId: "ops" }, { id: "x" }).save();
-      const todos = store.where(Todo, "teamId", "core", { pageSize: 3, orderBy: ["title", "desc"] });
+      await store.create(Team, { name: "Core" }, { id: rid("core") }).save();
+      for (let i = 0; i < 7; i++) await store.create(Todo, { title: `T${i}`, teamId: rid("core") }, { id: rid(`t${i}`) }).save();
+      await store.create(Todo, { title: "other team", teamId: "ops" }, { id: rid("x") }).save();
+      const todos = store.where(Todo, "teamId", rid("core"), { pageSize: 3, orderBy: ["title", "desc"] });
       await todos.load();
 
       const screens: string[] = [];
@@ -319,7 +320,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // A row created in the list shows in its place and counts.
       await act(async () => {
-        await store.create(Todo, { title: "T9", teamId: "core" }, { id: "t9" }).save();
+        await store.create(Todo, { title: "T9", teamId: rid("core") }, { id: rid("t9") }).save();
         await store.settled();
       });
       expect(container.textContent).toBe("T9,T6,T5,T4,T3,T2,T1,T0 | 8 of 8");
@@ -332,7 +333,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
   test("useCrdt() renders live CRDT document text", async () => {
     const store = hostStore();
-    const todo = store.create(Todo, { title: "Doc", teamId: "eng" }, { id: "d1" });
+    const todo = store.create(Todo, { title: "Doc", teamId: rid("eng") }, { id: rid("d1") });
     await todo.save();
     todo.body.doc.append("c1", "Rich text works", 1);
 
@@ -358,10 +359,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         headSeq: 4,
         rejected: [],
         events: [
-          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] } },
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: rid("eng"), fields: { name: "Engineering" }, syncGroups: [] } },
           { seq: 2, clientEventId: null, op: { op: "put", model: "Team", id: "design", fields: { name: "Design" }, syncGroups: [] } },
-          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "Ship Suspense", teamId: "eng" }, syncGroups: [] } },
-          { seq: 4, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "Design Icons", teamId: "design" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t1"), fields: { title: "Ship Suspense", teamId: rid("eng") }, syncGroups: [] } },
+          { seq: 4, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t2"), fields: { title: "Design Icons", teamId: "design" }, syncGroups: [] } },
         ],
       });
 
@@ -391,8 +392,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       const hub = new InMemorySyncHub(backend);
       const store = hostStore(hub.createTransport());
       await store.connect();
-      // Pre-hydrate "eng" so initial mount renders immediately.
-      await (await store.load(Team, "eng"))!.todos.load();
+      // Pre-hydrate rid("eng") so initial mount renders immediately.
+      await (await store.load(Team, rid("eng")))!.todos.load();
 
       let fallbackCommits = 0;
       function Fallback() {
@@ -407,7 +408,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       function TeamTodos({ teamId }: { teamId: string }) {
         const team = useModel(Team, teamId)!;
         const items = team.todos.items;
-        if (teamId === "eng" && items[0]) visibleTodoProxy = items[0];
+        if (teamId === rid("eng") && items[0]) visibleTodoProxy = items[0];
         return (
           <section>
             <h1>{team.name}</h1>
@@ -422,7 +423,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       let setSelectedTeam!: (id: string) => void;
       function App() {
-        const [teamId, setTeamId] = useState("eng");
+        const [teamId, setTeamId] = useState(rid("eng"));
         setSelectedTeam = setTeamId;
         return (
           <SyncbaseProvider store={store}>
@@ -443,7 +444,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       expect(container.textContent).toContain("Ship Suspense");
       expect(fallbackCommits).toBe(0);
 
-      // Navigate to unhydrated "design" inside startTransition -> must keep "eng" visible!
+      // Navigate to unhydrated "design" inside startTransition -> must keep rid("eng") visible!
       await act(async () => {
         startTransition(() => {
           setSelectedTeam("design");
@@ -473,7 +474,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
             {
               seq: 5,
               clientEventId: null,
-              op: { op: "patch", model: "Todo", id: "t1", fields: { title: "Ship Suspense v2" } },
+              op: { op: "patch", model: "Todo", id: rid("t1"), fields: { title: "Ship Suspense v2" } },
             },
           ],
         });
@@ -509,10 +510,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         headSeq: 4,
         rejected: [],
         events: [
-          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Eng" }, syncGroups: [] } },
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: rid("eng"), fields: { name: "Eng" }, syncGroups: [] } },
           { seq: 2, clientEventId: null, op: { op: "put", model: "Team", id: "ops", fields: { name: "Ops" }, syncGroups: [] } },
-          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "Eng Task", teamId: "eng" }, syncGroups: [] } },
-          { seq: 4, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "Ops Task", teamId: "ops" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t1"), fields: { title: "Eng Task", teamId: rid("eng") }, syncGroups: [] } },
+          { seq: 4, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t2"), fields: { title: "Ops Task", teamId: "ops" }, syncGroups: [] } },
         ],
       });
 
@@ -539,10 +540,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       const hub = new InMemorySyncHub(backend);
       const store = hostStore(hub.createTransport());
       await store.connect();
-      await (await store.load(Team, "eng"))!.todos.load();
+      await (await store.load(Team, rid("eng")))!.todos.load();
 
       // Store-driven selection signal updated via runInTransition -> must NOT flash Suspense fallback!
-      const selectedTeam = signal("eng");
+      const selectedTeam = signal(rid("eng"));
       let fallbackCommits = 0;
       function LoadingFallback() {
         useLayoutEffect(() => {
@@ -601,7 +602,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // Local urgent optimistic edit still updates immediately after StrictMode double-mount!
       await act(async () => {
-        const t1 = store.get(Todo, "t1")!;
+        const t1 = store.get(Todo, rid("t1"))!;
         t1.title = "Eng Task Edited";
         await t1.save();
       });
@@ -617,7 +618,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // Even while a transition is suspended, mutating a visible model in an event handler succeeds!
       await act(async () => {
-        const t1 = store.get(Todo, "t1")!;
+        const t1 = store.get(Todo, rid("t1"))!;
         t1.title = "Eng Task Edited 2";
         await t1.save();
       });
@@ -642,21 +643,21 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const dom = installMinimalDom();
     try {
       const store = hostStore();
-      const alice = store.create(User, { name: "Alice" }, { id: "u1" });
-      const bob = store.create(User, { name: "Bob" }, { id: "u2" });
+      const alice = store.create(User, { name: "Alice" }, { id: rid("u1") });
+      const bob = store.create(User, { name: "Bob" }, { id: rid("u2") });
       await alice.save();
       await bob.save();
 
-      const team = store.create(Team, { name: "Core" }, { id: "core" });
+      const team = store.create(Team, { name: "Core" }, { id: rid("core") });
       await team.save();
-      const t1 = store.create(Todo, { title: "Alpha", done: false, teamId: "core", assigneeId: "u1" }, { id: "t1" });
-      const t2 = store.create(Todo, { title: "Beta", done: false, teamId: "core", assigneeId: "u2" }, { id: "t2" });
+      const t1 = store.create(Todo, { title: "Alpha", done: false, teamId: rid("core"), assigneeId: rid("u1") }, { id: rid("t1") });
+      const t2 = store.create(Todo, { title: "Beta", done: false, teamId: rid("core"), assigneeId: rid("u2") }, { id: rid("t2") });
       await t1.save();
       await t2.save();
       // A route loader's preload: the list's first result is cached before the first render.
       await team.todos.load();
 
-      const rowRenders: Record<string, number> = { t1: 0, t2: 0 };
+      const rowRenders: Record<string, number> = { [rid("t1")]: 0, [rid("t2")]: 0 };
       let capturedSnapshot: Todo | null = null;
       let renderMutationError: unknown = null;
       let attemptChildRenderMutation = false;
@@ -664,7 +665,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       // Plain React.memo component — NO observer(), NO useRelation()!
       const TodoRow = memo(function TodoRow({ todo }: { todo: Todo }) {
         rowRenders[todo.id] = (rowRenders[todo.id] ?? 0) + 1;
-        if (todo.id === "t1") {
+        if (todo.id === rid("t1")) {
           capturedSnapshot = todo;
           if (attemptChildRenderMutation) {
             try {
@@ -711,7 +712,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       expect(container.textContent).toContain("Alpha (open) — Alice");
       expect(container.textContent).toContain("Beta (open) — Bob");
-      expect(rowRenders).toEqual({ t1: 1, t2: 1 });
+      expect(rowRenders).toEqual({ [rid("t1")]: 1, [rid("t2")]: 1 });
 
       // Direct mutation on t2 outside render re-renders ONLY t2 (t1 is skipped by React.memo ===)!
       await act(async () => {
@@ -720,7 +721,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         await t2.save();
       });
       expect(container.textContent).toContain("Beta v2 (done) — Bob");
-      expect(rowRenders).toEqual({ t1: 1, t2: 2 });
+      expect(rowRenders).toEqual({ [rid("t1")]: 1, [rid("t2")]: 2 });
 
       // Mutating Alice's name (2 hops away via t1.assignee.name) MUST still re-render t1
       // even though t1 was skipped by React.memo on the previous render!
@@ -729,7 +730,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         await alice.save();
       });
       expect(container.textContent).toContain("Alpha (open) — Alicia");
-      expect(rowRenders).toEqual({ t1: 2, t2: 2 });
+      expect(rowRenders).toEqual({ [rid("t1")]: 2, [rid("t2")]: 2 });
 
       // Direct mutation on the rendered snapshot Proxy in an event handler works cleanly,
       // reflects immediately on reads inside the same handler, and saves to the store!
@@ -740,12 +741,12 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         await capturedSnapshot!.save();
       });
       expect(container.textContent).toContain("Alpha v2 (open) — Alicia");
-      expect(rowRenders).toEqual({ t1: 3, t2: 2 });
+      expect(rowRenders).toEqual({ [rid("t1")]: 3, [rid("t2")]: 2 });
 
       // Direct mutation during a hook-calling component's own render also throws!
       let ownRenderErr: unknown = null;
       function ImpureComponent() {
-        const todo = useModel(Todo, "t1", { suspense: false })!;
+        const todo = useModel(Todo, rid("t1"), { suspense: false })!;
         try {
           todo.title = "Impure";
         } catch (err) {
@@ -776,10 +777,10 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
     const dom = installMinimalDom();
     try {
       const store = hostStore();
-      const team = store.create(Team, { name: "Core" }, { id: "core" });
+      const team = store.create(Team, { name: "Core" }, { id: rid("core") });
       await team.save();
-      const t1 = store.create(Todo, { title: "One", teamId: "core" }, { id: "t1" });
-      const t2 = store.create(Todo, { title: "Two", teamId: "core" }, { id: "t2" });
+      const t1 = store.create(Todo, { title: "One", teamId: rid("core") }, { id: rid("t1") });
+      const t2 = store.create(Todo, { title: "Two", teamId: rid("core") }, { id: rid("t2") });
       await t1.save();
       await t2.save();
       await team.todos.load();
@@ -791,8 +792,8 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       const IsolatedRow = memo(function IsolatedRow({ todo }: { todo: Todo }) {
         const liveTodo = useModel(todo);
-        if (liveTodo.id === "t1") t1ChildRenders++;
-        if (liveTodo.id === "t2") t2ChildRenders++;
+        if (liveTodo.id === rid("t1")) t1ChildRenders++;
+        if (liveTodo.id === rid("t2")) t2ChildRenders++;
         return <li>{liveTodo.title}</li>;
       });
 
@@ -811,7 +812,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       function SingleTodoWatcher() {
         singleRowRenders++;
-        const item = useModel(Todo, "t1", { suspense: false });
+        const item = useModel(Todo, rid("t1"), { suspense: false });
         return <span>{item?.title}</span>;
       }
 
@@ -846,7 +847,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
 
       // A row outside the list (the host's update names no result of this screen): no re-render.
       await act(async () => {
-        await store.create(Todo, { title: "Elsewhere", teamId: "other" }, { id: "t3" }).save();
+        await store.create(Todo, { title: "Elsewhere", teamId: "other" }, { id: rid("t3") }).save();
         await store.settled();
       });
       expect(listRenders).toBe(1);
@@ -855,7 +856,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       // A row enters the list: the list re-renders once, the rows it had keep their objects
       // (memo holds), so they do not re-render (RFC 0004 section 10.1).
       await act(async () => {
-        await store.create(Todo, { title: "Three", teamId: "core" }, { id: "t4" }).save();
+        await store.create(Todo, { title: "Three", teamId: rid("core") }, { id: rid("t4") }).save();
         await store.settled();
       });
       expect(container.textContent).toContain("Three");
@@ -881,13 +882,13 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
         headSeq: 7,
         rejected: [],
         events: [
-          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: "eng", fields: { name: "Engineering" }, syncGroups: [] } },
-          { seq: 2, clientEventId: null, op: { op: "put", model: "User", id: "u1", fields: { name: "Alice" }, syncGroups: [] } },
-          { seq: 3, clientEventId: null, op: { op: "put", model: "User", id: "u2", fields: { name: "Bob" }, syncGroups: [] } },
-          { seq: 4, clientEventId: null, op: { op: "put", model: "User", id: "u3", fields: { name: "Carol" }, syncGroups: [] } },
-          { seq: 5, clientEventId: null, op: { op: "put", model: "Todo", id: "t1", fields: { title: "A", teamId: "eng", assigneeId: "u1" }, syncGroups: [] } },
-          { seq: 6, clientEventId: null, op: { op: "put", model: "Todo", id: "t2", fields: { title: "B", teamId: "eng", assigneeId: "u2" }, syncGroups: [] } },
-          { seq: 7, clientEventId: null, op: { op: "put", model: "Todo", id: "t3", fields: { title: "C", teamId: "eng", assigneeId: "u3" }, syncGroups: [] } },
+          { seq: 1, clientEventId: null, op: { op: "put", model: "Team", id: rid("eng"), fields: { name: "Engineering" }, syncGroups: [] } },
+          { seq: 2, clientEventId: null, op: { op: "put", model: "User", id: rid("u1"), fields: { name: "Alice" }, syncGroups: [] } },
+          { seq: 3, clientEventId: null, op: { op: "put", model: "User", id: rid("u2"), fields: { name: "Bob" }, syncGroups: [] } },
+          { seq: 4, clientEventId: null, op: { op: "put", model: "User", id: rid("u3"), fields: { name: "Carol" }, syncGroups: [] } },
+          { seq: 5, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t1"), fields: { title: "A", teamId: rid("eng"), assigneeId: rid("u1") }, syncGroups: [] } },
+          { seq: 6, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t2"), fields: { title: "B", teamId: rid("eng"), assigneeId: rid("u2") }, syncGroups: [] } },
+          { seq: 7, clientEventId: null, op: { op: "put", model: "Todo", id: rid("t3"), fields: { title: "C", teamId: rid("eng"), assigneeId: rid("u3") }, syncGroups: [] } },
         ],
       });
 
@@ -921,7 +922,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       const store = hostStore(hub.createTransport());
       await store.connect();
       // Pre-load the team's todos (1 single call); Users u1, u2, u3 are NOT loaded yet!
-      await (await store.load(Team, "eng"))!.todos.load();
+      await (await store.load(Team, rid("eng")))!.todos.load();
       expect(singleCalls).toBe(1);
       expect(batchCalls.length).toBe(0);
 
@@ -931,7 +932,7 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       }
 
       function Board() {
-        const team = useModel(Team, "eng")!;
+        const team = useModel(Team, rid("eng"))!;
         const todos = useCollection(team.todos);
         return (
           <div>
@@ -962,9 +963,9 @@ describe("@syncbase/react with React 19 Suspense (zero observer())", () => {
       expect(singleCalls).toBe(1);
       expect(batchCalls.length).toBe(1);
       expect(batchCalls[0]!.map((r) => `${r.model}:${r.keyValue}`).sort()).toEqual([
-        "User:u1",
-        "User:u2",
-        "User:u3",
+        `User:${rid("u1")}`,
+        `User:${rid("u2")}`,
+        `User:${rid("u3")}`,
       ]);
 
       await act(async () => {

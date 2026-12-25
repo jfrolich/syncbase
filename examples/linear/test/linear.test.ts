@@ -13,6 +13,7 @@ import {
 } from "../src/shared/models.ts";
 import { PAGE, groupCountQuery, groupQuery, preloadView } from "../src/client/queries.ts";
 import lockfile from "../syncbase.lock.json";
+import { rid } from "../../../packages/client/test/rid.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -33,9 +34,9 @@ describe("examples/linear clone models & commands", () => {
   test("relations, semantic moveIssueStatus/bumpEstimate, comments, and Yjs spec work end-to-end", async () => {
     const { store, settle } = setup();
 
-    const user = store.create(User, { name: "Jaap", handle: "jaap" }, { id: "u1" });
+    const user = store.create(User, { name: "Jaap", handle: "jaap" }, { id: rid("u1") });
     await user.save();
-    const team = store.create(Team, { name: "Sync Engine", key: "SYN" }, { id: "eng" });
+    const team = store.create(Team, { name: "Sync Engine", key: "SYN" }, { id: rid("eng") });
     await team.save();
 
     const issue = store.create(
@@ -49,7 +50,7 @@ describe("examples/linear clone models & commands", () => {
         teamId: team.id,
         assigneeId: user.id,
       },
-      { id: "i1" },
+      { id: rid("i1") },
     );
     await issue.save();
     // Relations read through the host's queries: the first read loads them.
@@ -88,27 +89,27 @@ describe("examples/linear clone models & commands", () => {
 
   test("the app's view queries: per-status counts, a page in sort order, and title search", async () => {
     const { store, settle } = setup();
-    await store.create(Team, { name: "Sync Engine", key: "SYN" }, { id: "eng" }).save();
+    await store.create(Team, { name: "Sync Engine", key: "SYN" }, { id: rid("eng") }).save();
     const statuses = ["todo", "todo", "in_progress", "backlog", "todo"] as const;
     for (const [i, status] of statuses.entries()) {
       await store
-        .create(Issue, { identifier: `SYN-${i + 1}`, title: i === 2 ? "Segment compaction stalls" : `Issue ${i + 1}`, status, sortKey: `a${5 - i}`, teamId: "eng" }, { id: `i${i + 1}` })
+        .create(Issue, { identifier: `SYN-${i + 1}`, title: i === 2 ? "Segment compaction stalls" : `Issue ${i + 1}`, status, sortKey: `a${5 - i}`, teamId: rid("eng") }, { id: rid(`i${i + 1}`) })
         .save();
     }
     await settle();
 
-    const scope = { kind: "team", teamId: "eng", filter: "all" } as const;
+    const scope = { kind: "team", teamId: rid("eng"), filter: "all" } as const;
     // What hover and the route loader do before the view renders.
     await preloadView(store, scope);
     expect(groupCountQuery(store, scope, "todo", "").count()).toBe(3);
     expect(groupCountQuery(store, scope, "in_progress", "").count()).toBe(1);
     // The preloaded page reads synchronously, in manual order.
-    expect(groupQuery(store, scope, "todo", "", PAGE).all().map((i) => i.id)).toEqual(["i5", "i2", "i1"]);
+    expect(groupQuery(store, scope, "todo", "", PAGE).all().map((i) => i.id)).toEqual([rid("i5"), rid("i2"), rid("i1")]);
     // Search: a title word, or the start of the identifier.
     await preloadView(store, scope, "compaction");
-    expect(groupQuery(store, scope, "in_progress", "compaction", PAGE).all().map((i) => i.id)).toEqual(["i3"]);
+    expect(groupQuery(store, scope, "in_progress", "compaction", PAGE).all().map((i) => i.id)).toEqual([rid("i3")]);
     expect(groupCountQuery(store, scope, "todo", "compaction").count()).toBe(0);
     await preloadView(store, scope, "syn-4");
-    expect(groupQuery(store, scope, "backlog", "syn-4", PAGE).all().map((i) => i.id)).toEqual(["i4"]);
+    expect(groupQuery(store, scope, "backlog", "syn-4", PAGE).all().map((i) => i.id)).toEqual([rid("i4")]);
   });
 });

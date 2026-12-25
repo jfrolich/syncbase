@@ -18,12 +18,12 @@ import {
   SYNCBASE_BINARY_MIME,
   type SchemaDescriptor,
   buildSchemaDescriptor,
-  decodeWire,
   encodeWire,
+  validSyncGroups,
 } from "@syncbase/client";
 import {
   type AuthenticatedUser,
-  type ScopeAuthorization, type ScopeAcl, type SearchProjectionOptions, type StreamCoalescingOptions,
+  type ScopeAuthorization, type ScopeAcl, type SearchProjectionOptions,
   type ProjectionTargets, type SearchProjectionEvent,
   ScopedSyncRoom, createSyncbaseWorker, SearchProjectionIngestor, DoSqliteProjectionStateStore,
   type BeforeWriteHook,
@@ -31,6 +31,9 @@ import {
   type DurableObjectStateLike,
   EdgeSegmentReader,
   readInstantBootstrap,
+  deltaOptions,
+  requestedSyncGroups,
+  resolveEffectiveGroups,
   type HibernatableWebSocket,
   OBJECT_STORE_BRAND,
   type ObjectStoreBody,
@@ -42,6 +45,7 @@ import {
   type ObjectStoreListResult,
   type ObjectStorePutOptions,
   type R2BucketLike,
+  type ReceiptRetention,
   type R2GetOptionsLike,
   type SqlStorageLike,
   type SyncbaseMetricEvent,
@@ -59,15 +63,18 @@ export * from "./s3-r2.ts";
 export * from "./cluster.ts";
 export * from "./disk-block-cache.ts";
 export * from "./local-wal.ts";
+export { defineOutboxHandler, defineServerCommand, defineSyncbaseApp, LeaseLostError, type OutboxHandler, type OutboxContext, type OutboxJob,
+  type OutboxEmit, type OutboxOptions, type OutboxRunOutcome, type FailureDisposition } from "@syncbase/runtime";
 
-export function openDiskSqlite(dbPath: string): { sql: SqlStorageLike; close(): void } {
+export function openDiskSqlite(dbPath: string, sqliteSynchronous: "FULL" | "NORMAL" = "FULL"): { sql: SqlStorageLike; close(): void } {
   mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = ${sqliteSynchronous === "NORMAL" ? "NORMAL" : "FULL"};`);
   const sql: SqlStorageLike = {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
-      if (/^\s*SELECT/i.test(query)) {
+      if (/^\s*(SELECT|PRAGMA)/i.test(query)) {
         return { toArray: () => stmt.all(...(bindings as any[])) as T[] };
       }
       stmt.run(...(bindings as any[]));
@@ -255,6 +262,15 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
     }
   }
 
+  async deleteIfMatch(key: string, etag: string) {
+    const file = this.resolveKey(key);
+    return this.withKeyLock(file, () => {
+      if (this.statObject(file)?.etag !== etag) return false;
+      unlinkSync(file);
+      return true;
+    });
+  }
+
   async delete(key: string | string[]): Promise<void> {
     for (const k of Array.isArray(key) ? key : [key]) {
       const p = this.resolveKey(k);
@@ -317,11 +333,16 @@ export class FileSystemObjectStore implements ObjectStoreLike, R2BucketLike {
   }
 }
 
-export interface StandaloneServerOptions {
+export interface StandaloneServerOptions extends ReceiptRetention {
+  outbox?: import("@syncbase/runtime").OutboxOptions;
+  http?: import("@syncbase/runtime").SyncbaseApp["http"];
+  durableReceipts?: boolean;
+  schemaVersion?: number;
+  minClientSchemaVersion?: number;
+  migrations?: import("@syncbase/runtime").WorkspaceSequencerOptions["migrations"];
   authorizeScope?(auth: AuthenticatedUser, key: string): ScopeAuthorization | Promise<ScopeAuthorization>;
   searchProjection?: SearchProjectionOptions;
   projectionTargets?: ProjectionTargets;
-  streamCoalescing?: StreamCoalescingOptions;
   resolveQueryOnlyPartitions?(auth: AuthenticatedUser, model: string): string[] | Promise<string[]>;
   workspaceId: string;
   /** The `@model` classes of the app. Give this or `schema`. */
@@ -340,6 +361,9 @@ export interface StandaloneServerOptions {
   fileSigningSecret?: string;
   authenticate(req: Request): Promise<AuthenticatedUser | null> | AuthenticatedUser | null;
   beforeWrite?: BeforeWriteHook;
+  sqliteSynchronous?: "FULL" | "NORMAL";
+  serverCommands?: import("@syncbase/runtime").ServerCommandDefinition<any>[];
+  policies?: Record<string, import("@syncbase/runtime").ModelWritePolicy>;
   crdtCompactors?: Record<string, CrdtMergeFn>;
   flushThresholdEvents?: number;
   rateLimitPerSec?: number;
@@ -369,29 +393,67 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   const wasm = await loadSyncbaseWasm();
   const codec = createWasmSegmentCodec(wasm, { blockSize: 4096 });
   const r2 = options.objectStore ?? new FileSystemObjectStore(path.join(options.dataDir, "segments"));
-  const seqDb = openDiskSqlite(path.join(options.dataDir, "sequencer.sqlite"));
-  const fanoutDb = openDiskSqlite(path.join(options.dataDir, "fanout.sqlite"));
+  const seqDb = openDiskSqlite(path.join(options.dataDir, "sequencer.sqlite"), options.sqliteSynchronous);
+  const fanoutDb = openDiskSqlite(path.join(options.dataDir, "fanout.sqlite"), options.sqliteSynchronous);
   const reader = new EdgeSegmentReader(r2, codec);
   const doState: DurableObjectStateLike = { storage: { sql: fanoutDb.sql } };
 
   let fanout!: WorkspaceFanout;
-  const sequencer = new WorkspaceSequencer({
+  const versions = { schemaVersion: options.schemaVersion, minClientSchemaVersion: options.minClientSchemaVersion,
+    migrations: options.migrations, durableReceipts: options.durableReceipts,
+    receiptRetentionMs: options.receiptRetentionMs, maxRetainedReceipts: options.maxRetainedReceipts };
+  let closed = false;
+  // Adoption can fail after SQLite commits. Retire the failed owner and its
+  // sockets, then restore from the same database without waiting for traffic.
+  function admission(scopeKey?: string) {
+    return async <T>(run: () => Promise<T>) => {
+      const room = scopeKey ? rooms.get(scopeKey) : undefined;
+      const owner = room?.sequencer ?? sequencer;
+      try {
+        return await run();
+      } finally {
+        if (owner.walBroken && !closed) {
+          await owner.waitForBackgroundWork();
+          if (!closed && scopeKey && room && rooms.get(scopeKey) === room) {
+            room.fanout.closeAllSockets();
+            room.dispose();
+            rooms.delete(scopeKey);
+            await scopeRoom(scopeKey, room.acl).ensureInitialized();
+          } else if (!closed && !scopeKey && sequencer === owner) {
+            fanout.closeAllSockets();
+            fanout.dispose();
+            sequencer = openWorkspace();
+            fanout = new WorkspaceFanout(doState, sequencer, versions);
+            await sequencer.ensureInitialized();
+          }
+        }
+      }
+    };
+  }
+  let workspaceEpoch = 0;
+  const openWorkspace = (epoch = ++workspaceEpoch): WorkspaceSequencer => new WorkspaceSequencer({
+    ...versions,
+    isFenced: () => closed || epoch !== workspaceEpoch,
+    outbox: options.outbox,
+    outboxHost: { admit: admission() },
     workspaceId: options.workspaceId,
     schema,
     sql: seqDb.sql,
     r2,
     segmentCodec: codec,
     commands: options.commands,
+    serverCommands: options.serverCommands, policies: options.policies,
     beforeWrite: options.beforeWrite,
     crdtCompactors: options.crdtCompactors,
     flushThresholdEvents: options.flushThresholdEvents ?? 100,
     rateLimitPerSec: options.rateLimitPerSec,
     onMetric: options.onMetric,
     fanoutTargets: [
-      { broadcastDelta: (batch, hashes, evictions) => fanout.broadcastDelta(batch, hashes, evictions) },
+      { broadcastDelta: (batch) => fanout.broadcastDelta(batch) },
     ],
   });
-  fanout = new WorkspaceFanout(doState, sequencer);
+  let sequencer = openWorkspace();
+  fanout = new WorkspaceFanout(doState, sequencer, versions);
   await sequencer.ensureInitialized();
 
   const rooms = new Map<string, ScopedSyncRoom>();
@@ -400,21 +462,50 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
   function sourceDb(key: string) {
     let db = databases.get(key);
     if (!db) {
-      db = openDiskSqlite(path.join(options.dataDir, `${new Bun.CryptoHasher("sha256").update(key).digest("hex")}.sqlite`));
+      db = openDiskSqlite(path.join(options.dataDir, `${new Bun.CryptoHasher("sha256").update(key).digest("hex")}.sqlite`), options.sqliteSynchronous);
       databases.set(key, db);
     }
     return db.sql;
   }
-  const common = { schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents };
+  const common = { ...versions, schema, workspaceId: options.workspaceId, r2, segmentCodec: codec, flushThresholdEvents: options.flushThresholdEvents };
   function scopeRoom(scopeKey: string, acl: ScopeAcl) {
     let room = rooms.get(scopeKey);
     if (!room) {
       room = new ScopedSyncRoom({ ...common, acl, scopeKey, sql: sourceDb(`scope:${scopeKey}`), commands: options.commands,
+        outbox: options.outbox, outboxHost: { admit: admission(scopeKey), workspaceCommand: (key, cmd) => sequencer.commitProjection(key, cmd) },
+        serverCommands: options.serverCommands, policies: options.policies,
         beforeWrite: options.beforeWrite, crdtCompactors: options.crdtCompactors, rateLimitPerSec: options.rateLimitPerSec,
-        searchProjection: options.searchProjection, streamCoalescing: options.streamCoalescing });
+        searchProjection: options.searchProjection });
       rooms.set(scopeKey, room);
     }
     return room;
+  }
+  // Filenames are opaque. Only open a room when the database itself reports unfinished work.
+  async function resumeScope(file: string) {
+    const db = new Database(path.join(options.dataDir, file), { readonly: true });
+    try {
+      const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map(t => t.name));
+      if (!tables.has("sb_meta")) return;
+      const source = db.query<{ workspaceId: string; scopeKey: string | null }, []>("SELECT workspaceId, scopeKey FROM sb_meta").get();
+      if (source?.workspaceId !== options.workspaceId || !source.scopeKey) return;
+      const hasWork = tables.has("sb_outbox") && db.query("SELECT 1 FROM sb_outbox WHERE json_extract(json,'$.status') IN ('pending','running') LIMIT 1").get();
+      const deleting = tables.has("sb_scope_meta") && db.query(`SELECT 1 FROM sb_scope_meta WHERE key='meta' AND json_extract(value,'$.state') != 'active'
+        AND NOT coalesce(json_extract(value,'$.sweepComplete'), 0)`).get();
+      if (hasWork || deleting) {
+        await scopeRoom(source.scopeKey, { aclSeq: -1, syncGroups: [] }).ensureInitialized();
+      }
+    } finally { db.close(); }
+  }
+  /** One unreadable scope must not keep the workspace and its other scopes offline. */
+  async function recoverScope(file: string): Promise<void> {
+    if (closed) return;
+    try { await resumeScope(file); } catch (cause) {
+      (options.outbox?.onReport ?? console.error)(new Error(`could not resume scope database ${file}`, { cause }));
+      setTimeout(() => void recoverScope(file), 30_000).unref();
+    }
+  }
+  for (const file of readdirSync(options.dataDir)) {
+    if (/^[a-f0-9]{64}\.sqlite$/.test(file)) await recoverScope(file);
   }
   const searchOwners = new Map<string, Promise<WorkspaceSequencer>>();
   async function openSearchOwner(partitionId: string) {
@@ -441,8 +532,9 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     return opening;
   }
   const worker = createSyncbaseWorker<{ auth: AuthenticatedUser; upgrade(data: StandaloneWsData): boolean; upgraded: boolean }>({
-    schema, segmentCodec: codec, authenticate: async (_, env) => env.auth,
+    ...versions, schema, segmentCodec: codec, authenticate: async (_, env) => env.auth,
     getR2: () => r2, getSequencer: () => sequencer,
+    getFanout: () => fanout,
     authorizeScope: options.authorizeScope,
     getScopeRoom: (_, _ws, key) => scopeRoom(key, { aclSeq: -1, syncGroups: [] }),
     resolveQueryOnlyPartitions: options.resolveQueryOnlyPartitions,
@@ -494,61 +586,54 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
         return respond(req, { ok: true, workspaceId: options.workspaceId, headSeq: sequencer.manifest.headSeq });
       }
 
+      if (options.http && !url.pathname.startsWith("/sync/") && url.pathname !== "/api/compact") {
+        const auth = await options.authenticate(req);
+        return auth ? options.http(req, auth) : new Response("Unauthorized", { status: 401 });
+      }
       if (url.pathname.startsWith("/sync/") || url.pathname === "/api/compact") {
         const auth = await options.authenticate(req);
         if (isFileRequest(url.pathname)) {
           return handleFileRequest(req, url, auth, r2, options);
         }
         if (!auth) return new Response("Unauthorized", { status: 401 });
+        if (!validSyncGroups(auth.syncGroups)) return new Response("Invalid syncGroups", { status: 400 });
 
-        if (url.pathname.startsWith("/sync/scopes/") || ["/sync/partial", "/sync/partial-batch", "/sync/query", "/sync/aggregate", "/sync/explain"].includes(url.pathname)) {
+        if (url.pathname.startsWith("/sync/scopes/") || ["/sync/mutate", "/sync/partial", "/sync/partial-batch", "/sync/query", "/sync/aggregate", "/sync/explain"].includes(url.pathname)) {
           const env = { auth: { ...auth, workspaceId: options.workspaceId }, upgrade: (data: StandaloneWsData) => srv.upgrade(req, { data }), upgraded: false };
           const result = await worker.fetch(req, env);
           return env.upgraded ? undefined : result;
         }
 
+        const requested = requestedSyncGroups(url);
+        if (requested && !validSyncGroups(requested)) return new Response("Invalid syncGroups", { status: 400 });
+        const syncGroups = resolveEffectiveGroups(auth.syncGroups, requested);
         if (url.pathname === "/sync/ws") {
           const clientId = url.searchParams.get("clientId") ?? crypto.randomUUID();
-          if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups: auth.syncGroups, clientId } })) {
+          if (srv.upgrade(req, { data: { userId: auth.userId, syncGroups, clientId } })) {
             return undefined;
           }
           return new Response("Upgrade failed", { status: 400 });
         }
 
         if (url.pathname === "/sync/bootstrap") {
-          return respond(
-            req,
-            await readInstantBootstrap({
-              reader,
-              workspaceId: options.workspaceId,
-              schema,
-              syncGroups: auth.syncGroups,
-              tail: (m) => sequencer.readTail(m),
-              fallback: async () => {
-                const boot = await reader.readBootstrap(options.workspaceId, auth.syncGroups, sequencer.readHotRows(auth.syncGroups));
-                return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
-              },
-            }),
-          );
+          const boot = await readInstantBootstrap({
+            reader,
+            workspaceId: options.workspaceId,
+            schema,
+            syncGroups,
+            tail: (m) => sequencer.readTail(m),
+            fallback: async () => {
+              const boot = await reader.readBootstrap(options.workspaceId, syncGroups, sequencer.readHotRows(syncGroups));
+              return { rows: boot.rows.filter((r) => instantModels.has(r.key.model)), headSeq: sequencer.manifest.headSeq };
+            },
+          });
+          return respond(req, { ...boot, syncGroups });
         }
 
         if (url.pathname === "/sync/delta") {
-          const afterSeq = Number(url.searchParams.get("lastSeq") ?? "0");
-          const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
-          return respond(req, await sequencer.readDelta(afterSeq, auth.syncGroups, { limit }));
-        }
-
-        if (url.pathname === "/sync/mutate" && req.method === "POST") {
-          const ct = req.headers.get("content-type") ?? "";
-          const body = ct.includes(SYNCBASE_BINARY_MIME)
-            ? decodeWire<{ mutations: any[] }>(new Uint8Array(await req.arrayBuffer()))
-            : ((await req.json()) as { mutations: any[] });
-          const res = await sequencer.commitBatch({
-            userId: auth.userId,
-            syncGroups: auth.syncGroups,
-            mutations: body.mutations,
-          });
-          return respond(req, res);
+          const options = await deltaOptions(url, req);
+          if (!options) return new Response("Invalid delta options", { status: 400 });
+          return respond(req, await sequencer.readDelta(Number(url.searchParams.get("lastSeq")), syncGroups, options));
         }
 
         if (url.pathname === "/api/compact" && req.method === "POST") {
@@ -612,8 +697,8 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
     server,
     port: server.port,
     url: `http://${server.hostname}:${server.port}`,
-    sequencer,
-    fanout,
+    get sequencer() { return sequencer; },
+    get fanout() { return fanout; },
     reader,
     scopeRoom,
     async ingestSearchProjection(partition: string, events: SearchProjectionEvent[]) {
@@ -622,8 +707,15 @@ export async function createStandaloneSyncbaseServer(options: StandaloneServerOp
       if (!ingestor) throw new Error("projectionTargets required");
       await ingestor.applyBatch(events);
     },
+    async drain() {
+      const drained = await Promise.allSettled([sequencer, ...rooms.values()].map(source => source.outboxRunner.drain()));
+      const failed = drained.find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    },
     close() {
+      closed = true;
       server.stop(true);
+      sequencer.outboxRunner.stop();
       for (const room of rooms.values()) room.dispose();
       for (const db of databases.values()) db.close();
       seqDb.close();

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{request, schema, TempDir};
+use common::{name_of, request, rid, schema, with_rids, TempDir};
 use syncbase_core::{decode_wire, encode_wire, SyncFilter, WireValue};
 use syncbase_server::value::{self, parse_json, to_json};
 use syncbase_server::{CommitOutcome, CommitRequest, Mutation, Options, Server, Workspace};
@@ -30,11 +30,13 @@ fn put(cid: &str, id: &str, team: &str, status: &str, priority: i64, title: &str
     )
 }
 
+/// `op` names its rows; the server gets their `rid`s.
 fn mutation(cid: &str, op: &str) -> Mutation {
+    let mut op: serde_json::Value = serde_json::from_str(op).unwrap();
+    with_rids(&mut op);
     Mutation {
         client_event_id: cid.into(),
-        coalesced_client_event_ids: Vec::new(),
-        op: value::mutation_op(&js(op)),
+        op: value::mutation_op(&js(&op.to_string())),
     }
 }
 
@@ -57,16 +59,17 @@ fn filter(groups: &[&str]) -> SyncFilter {
     }
 }
 
-/// Ids of the hits of a client-shaped spec, and the result's `total`.
+/// Names of the hits of a client-shaped spec, and the result's `total`.
 fn ids(ws: &Workspace, spec: &str, groups: &[&str]) -> (Vec<String>, Option<usize>) {
     let spec = value::query_spec(&js(spec)).unwrap();
     let (r, _) = ws.query(&spec, &filter(groups)).unwrap();
-    (r.hits.iter().map(|h| h.id.clone()).collect(), r.total)
+    (r.hits.iter().map(|h| name_of(&h.id)).collect(), r.total)
 }
 
 fn field(ws: &Workspace, id: &str, name: &str) -> Option<syncbase_core::Value> {
     let spec = value::query_spec(&js(&format!(
-        r#"{{"model":"Issue","filter":{{"type":"eq","field":"_id","value":"{id}"}},"limit":1}}"#
+        r#"{{"model":"Issue","filter":{{"type":"eq","field":"_id","value":"{}"}},"limit":1}}"#,
+        rid(id)
     )))
     .unwrap();
     let (r, _) = ws.query(&spec, &filter(&["a", "b"])).unwrap();
@@ -166,6 +169,24 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
                 r#"{"op":"put","model":"__sb_dedup","id":"x","fields":{}}"#,
             ),
             mutation("d4", r#"{"op":"put","model":"Nope","id":"x","fields":{}}"#),
+            // CRDT bytes for a plain field, alone and in a batch.
+            mutation(
+                "d5",
+                r#"{"op":"crdtUpdate","model":"Issue","id":"i1","field":"teamId","update":[1]}"#,
+            ),
+            mutation(
+                "d6",
+                r#"{"op":"batch","model":"Issue","id":"i1","ops":[{"op":"crdtUpdate","model":"Issue","id":"i1","field":"title","update":[1]}]}"#,
+            ),
+            // A plain value for a CRDT field, alone and in a batch.
+            mutation(
+                "d7",
+                r#"{"op":"patch","model":"Issue","id":"i1","fields":{"body":null}}"#,
+            ),
+            mutation(
+                "d8",
+                r#"{"op":"batch","model":"Issue","id":"i1","ops":[{"op":"put","model":"Issue","id":"i1","fields":{"body":"x"},"syncGroups":["a"]}]}"#,
+            ),
         ],
     )
     .await;
@@ -177,6 +198,10 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
             "forbidden: user lacks sync group access to target sync groups",
             "forbidden: reserved system model",
             "unknown model: Nope",
+            "invalid CRDT field: 'Issue.teamId' is not one",
+            "invalid CRDT field: 'Issue.title' is not one",
+            "invalid write: 'Issue.body' is a CRDT field, which takes only CRDT updates",
+            "invalid write: 'Issue.body' is a CRDT field, which takes only CRDT updates",
         ]
     );
     assert!(denied.events.is_empty());
@@ -239,6 +264,46 @@ async fn put_patch_delete_idempotency_and_sync_groups() {
     ws.close();
 }
 
+#[tokio::test]
+async fn a_row_id_that_is_not_a_lowercase_uuid_is_refused_on_every_kind_of_write() {
+    let dir = TempDir::new("row-ids");
+    let ws = open(&dir.0, Options::default());
+    let good = "0b9fcb29-5c0a-7c53-8d2e-000000000001";
+    let bad = [
+        "i1".to_string(),
+        good.to_uppercase(),
+        good.replace('-', ""),
+        format!("{{{good}}}"),
+        format!("{good}\n"),
+    ];
+    let ops = |id: &str| {
+        let id = serde_json::Value::from(id);
+        [
+            serde_json::json!({"op": "put", "model": "Issue", "id": id, "fields": {}, "syncGroups": ["a"]}),
+            serde_json::json!({"op": "patch", "model": "Issue", "id": id, "fields": {"status": "x"}}),
+            serde_json::json!({"op": "crdtUpdate", "model": "Issue", "id": id, "field": "body", "update": [0, 0]}),
+            serde_json::json!({"op": "delete", "model": "Issue", "id": id}),
+            serde_json::json!({"op": "batch", "model": "Issue", "id": good, "ops": [{"op": "delete", "model": "Issue", "id": id}]}),
+        ]
+    };
+    let send = |cid: String, op: serde_json::Value| Mutation {
+        client_event_id: cid,
+        op: value::mutation_op(&js(&op.to_string())),
+    };
+    for id in &bad {
+        let muts = ops(id).into_iter().enumerate();
+        let out = commit(&ws, &["a"], muts.map(|(i, op)| send(format!("{id}-{i}"), op)).collect()).await;
+        assert!(out.events.is_empty());
+        let reasons: Vec<String> = out.rejected.into_iter().map(|r| r.reason).collect();
+        let want = format!("invalid row ID '{id}': it must be a UUID, lowercase and with dashes");
+        assert_eq!(reasons, vec![want; 5]);
+    }
+    let muts = ops(good).into_iter().enumerate();
+    let out = commit(&ws, &["a"], muts.map(|(i, op)| send(format!("good-{i}"), op)).collect()).await;
+    assert_eq!((out.events.len(), out.rejected.len()), (5, 0), "{:?}", out.rejected);
+    ws.close();
+}
+
 async fn futures_join<A: std::future::Future, B: std::future::Future>(
     a: A,
     b: B,
@@ -271,7 +336,7 @@ async fn queries_sort_page_count_search_and_aggregate() {
         let parsed = value::query_spec(&spec_v).unwrap();
         let (r, _) = ws.query(&parsed, &filter(&["a", "b"])).unwrap();
         assert_eq!(r.total, Some(5));
-        seen.extend(r.hits.iter().map(|h| h.id.clone()));
+        seen.extend(r.hits.iter().map(|h| name_of(&h.id)));
         let Some(cursor) = r.next_cursor else { break };
         // The cursor goes back as the client sends it (plain values).
         let mut e = syncbase_server::emit::Json::default();
@@ -591,11 +656,14 @@ async fn http_contract_in_json_and_sbw1() {
         401
     );
 
-    let body = br#"{"mutations":[
+    let body = r#"{"mutations":[
       {"localSeq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"title":"hello world","teamId":"a","status":"open","priority":2.5},"syncGroups":["a"]}},
       {"localSeq":2,"clientEventId":"c2","op":{"op":"put","model":"Issue","id":"i2","fields":{"title":"hello","teamId":"b","status":"done","priority":7},"syncGroups":["b"]}},
-      {"localSeq":3,"clientEventId":"c3","op":{"op":"put","model":"Issue","id":"i3","fields":{"title":"x","teamId":"c","status":"done","priority":1},"syncGroups":["c"]}}]}"#;
-    let (status, res) = request(&mut conn, "POST", "/sync/mutate", &json, body).await;
+      {"localSeq":3,"clientEventId":"c3","op":{"op":"put","model":"Issue","id":"i3","fields":{"title":"x","teamId":"c","status":"done","priority":1},"syncGroups":["c"]}}]}"#
+        .replace("\"i1\"", &format!("{:?}", rid("i1")))
+        .replace("\"i2\"", &format!("{:?}", rid("i2")))
+        .replace("\"i3\"", &format!("{:?}", rid("i3")));
+    let (status, res) = request(&mut conn, "POST", "/sync/mutate", &json, body.as_bytes()).await;
     assert_eq!(status, 200);
     let res = parse_json(&res).unwrap();
     assert_eq!(res.get("headSeq"), Some(&WireValue::Int(2)));
@@ -605,7 +673,7 @@ async fn http_contract_in_json_and_sbw1() {
     assert_eq!(events.len(), 2);
     assert_eq!(
         to_json(&events[0]),
-        br#"{"seq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"priority":2.5,"status":"open","teamId":"a","title":"hello world"},"syncGroups":["a"]},"syncGroups":["a"]}"#.to_vec()
+        r#"{"seq":1,"clientEventId":"c1","op":{"op":"put","model":"Issue","id":"i1","fields":{"priority":2.5,"status":"open","teamId":"a","title":"hello world"},"syncGroups":["a"]},"syncGroups":["a"]}"#.replace("\"i1\"", &format!("{:?}", rid("i1"))).into_bytes()
     );
     assert_eq!(
         to_json(res.get("rejected").unwrap()),
@@ -643,7 +711,7 @@ async fn http_contract_in_json_and_sbw1() {
         Some(WireValue::Array(h)) => h[0].clone(),
         _ => panic!(),
     };
-    assert_eq!(hit.get("id"), Some(&WireValue::String("i2".into())));
+    assert_eq!(hit.get("id"), Some(&WireValue::String(rid("i2"))));
     assert!(hit
         .get("score")
         .and_then(WireValue::as_f64)
@@ -750,10 +818,9 @@ async fn a_yjs_client_id_over_32_bits_is_rejected_and_the_others_go_in() {
     // One insert of "a" by a client of 5 or 4,294,967,296.
     let write = |cid: &str, client: &[u8]| Mutation {
         client_event_id: cid.into(),
-        coalesced_client_event_ids: Vec::new(),
         op: Ok(syncbase_core::MutationOp::CrdtUpdate {
             model: "m".into(),
-            id: "1".into(),
+            id: rid("1"),
             field: "doc".into(),
             update: [&[1, 1], client, &[0, 4, 1, 1, 116, 1, 97, 0]].concat(),
             sync_groups: None,

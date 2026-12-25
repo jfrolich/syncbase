@@ -75,7 +75,7 @@ function createHubWithSeed() {
 }
 
 describe("Automatic LRU dehydration (onUnwatched timers & maxCachedModels memory pressure)", () => {
-  test("unwatched partial slice dehydrates after dehydrateAfterMs and rehydrates when watched again", async () => {
+  test("an unwatched partial slice leaves this tab after dehydrateAfterMs, and comes back from the host", async () => {
     const { hub, seed, getPartialFetches } = createHubWithSeed();
     await seed("t1", "Eng task 1", "eng");
     await seed("t2", "Eng task 2", "eng");
@@ -102,10 +102,10 @@ describe("Automatic LRU dehydration (onUnwatched timers & maxCachedModels memory
     expect(store.get(Ticket, "t1")).toBeUndefined();
     expect(store.get(Ticket, "t2")).toBeUndefined();
 
-    // Re-loading fetches again seamlessly from server/R2!
+    // The host kept the rows.
     const reloaded = await col.load();
     expect(reloaded).toHaveLength(2);
-    expect(getPartialFetches()).toBe(2);
+    expect(getPartialFetches()).toBe(1);
     store.dispose();
   });
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build `syncbase-ffi` as a shared library and run the Kotlin JVM test suite
-# linked against it via JNA. The sync tests run the client against `syncbase-server`.
-# With SYNCBASE_FFI=blood it builds the Blood ports of both instead.
+# linked against it via JNA, with real servers for its end-to-end tests: that of
+# `native-test-server.ts` and `syncbase-server`.
+# With SYNCBASE_FFI=blood it builds the Blood ports of the library and `syncbase-server` instead.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,4 +27,4 @@ fi
 
 export SYNCBASE_FFI_LIB_DIR="$LIB_DIR" SYNCBASE_SERVER="$SERVER"
 # Gradle does not see that the library or the server changed: run the tests every time.
-gradle -p "$ROOT/packages/kotlin" test --rerun --info
+bun "$ROOT/scripts/native-test-server.ts" gradle -p "$ROOT/packages/kotlin" test --rerun --info

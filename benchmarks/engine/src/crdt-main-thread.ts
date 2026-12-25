@@ -24,6 +24,7 @@ import {
   createYjsCodec,
   crdtField,
   field,
+  generateId,
   model,
   type CrdtFieldController,
   type MutationOp,
@@ -37,6 +38,7 @@ const arg = (name: string, def: string) => {
   return i >= 0 ? process.argv[i + 1]! : def;
 };
 const label = arg("label", "rfc0004-phase2b-crdt");
+const PAGE = generateId();
 const edits = Number(arg("edits", "40"));
 
 type YDoc = InstanceType<typeof Y.Doc>;
@@ -69,8 +71,8 @@ async function run(size: number) {
   author.getText("t").insert(0, "x".repeat(size));
   const checkpoint = Y.encodeStateAsUpdate(author);
   srv.commit([
-    { op: { op: "put", model: "Page", id: "p1", fields: { title: "doc" }, syncGroups: [] } as MutationOp },
-    { op: { op: "crdtCheckpoint", model: "Page", id: "p1", field: "body", checkpoint, coveredSeq: 0 } as MutationOp },
+    { op: { op: "put", model: "Page", id: PAGE, fields: { title: "doc" }, syncGroups: [] } as MutationOp },
+    { op: { op: "crdtCheckpoint", model: "Page", id: PAGE, field: "body", checkpoint, coveredSeq: 0 } as MutationOp },
   ]);
   const host = createInProcessHost({ schema, wasm, dbName: "crdt-bench", transport: srv.transport(), opfsOptions: { getOpfsRoot: async () => memoryOpfs(), idleFlushMs: 0 } });
   // The tab's port, timing its handlers and counting what reaches it.
@@ -113,7 +115,7 @@ async function run(size: number) {
   tabMs = 0;
   bytes = 0;
   applied = 0;
-  const page = await store.load(Page, "p1");
+  const page = await store.load(Page, PAGE);
   const ctrl = page!.body;
   // The editor: re-renders on every version of the doc (as `useCrdt` does).
   let renders = 0;
@@ -145,7 +147,7 @@ async function run(size: number) {
     longest = 0;
     bytes = 0;
     applied = 0;
-    srv.commit([{ op: { op: "crdtUpdate", model: "Page", id: "p1", field: "body", update: update! } as MutationOp }]);
+    srv.commit([{ op: { op: "crdtUpdate", model: "Page", id: PAGE, field: "body", update: update! } as MutationOp }]);
     await settle();
     per.push(tabMs);
     perBytes.push(bytes);

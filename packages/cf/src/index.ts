@@ -4,3 +4,4 @@
  * `@syncbase/runtime`; this package re-exports it for Workers and Durable Objects.
  */
 export * from "@syncbase/runtime";
+export * from "./cloudflare.ts";

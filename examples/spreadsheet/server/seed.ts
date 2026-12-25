@@ -1,4 +1,4 @@
-import { type MutationOp, type PendingMutation, fractionalKeysBetween } from "@syncbase/client";
+import { type MutationOp, type PendingMutation, fractionalKeysBetween, stableId } from "@syncbase/client";
 import type { Category, Department, RowStatus } from "../src/shared/models.ts";
 import { SHEET_GROUP, WORKBOOK_ID } from "../src/shared/plan.ts";
 
@@ -45,15 +45,15 @@ export function spreadsheetSeedMutations(): PendingMutation[] {
     ...LINES.map(([id, department, item, category, [q1, q2, q3, q4], owner, status, notes], i): MutationOp => ({
       op: "put",
       model: "BudgetRow",
-      id,
+      id: stableId(id),
       fields: { workbookId: WORKBOOK_ID, department, item, category, q1, q2, q3, q4, owner, status, notes: notes ?? "", sortKey: sortKeys[i]! },
       syncGroups: [SHEET_GROUP],
     })),
     ...COMMENTS.map(([id, rowId, authorId, body, minutesAgo]): MutationOp => ({
       op: "put",
       model: "RowComment",
-      id,
-      fields: { workbookId: WORKBOOK_ID, rowId, authorId, body, createdAt: SEEDED_AT - minutesAgo * 60_000 },
+      id: stableId(id),
+      fields: { workbookId: WORKBOOK_ID, rowId: stableId(rowId), authorId, body, createdAt: SEEDED_AT - minutesAgo * 60_000 },
       syncGroups: [SHEET_GROUP],
     })),
   ];

@@ -17,6 +17,7 @@ import {
   modelSubscriptionHash,
   subscriptionHash,
 } from "@syncbase/client";
+import { rid } from "../../client/test/rid.ts";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { ENGINE_WASM, bloodEngine, onBlood } from "../../../scripts/blood-engine.ts";
 import {
@@ -211,7 +212,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       op: {
         op: "put",
         model: "Item",
-        id: `item-${String(i).padStart(3, "0")}`,
+        id: rid(`item-${String(i).padStart(3, "0")}`),
         fields: { title: `Task alpha ${i}`, teamId: i % 2 === 0 ? "eng" : "ops", val: i },
         syncGroups: [i % 2 === 0 ? "team:eng" : "team:ops"],
       },
@@ -260,7 +261,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
           op: {
             op: "put",
             model: "Item",
-            id: "item-999",
+            id: rid("item-999"),
             fields: { title: "Fresh post-cache item", teamId: "eng", val: 999 },
             syncGroups: ["team:eng"],
           },
@@ -278,7 +279,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       ["team:eng", "team:ops"],
     );
     expect(q2.hits.length).toBe(76);
-    expect(q2.hits.some((h) => h.id === "item-999")).toBe(true);
+    expect(q2.hits.some((h) => h.id === rid("item-999"))).toBe(true);
   }, 20_000);
 
   test("hibernatable WebSocket 2,048-byte attachment overflow spills to DO SQLite, survives hibernation, and cleans up on close", async () => {
@@ -342,7 +343,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
           op: {
             op: "put",
             model: "Item",
-            id: "after-hib",
+            id: rid("after-hib"),
             fields: { title: "Delivered after hibernation", teamId: "eng", val: 42 },
             syncGroups: ["team:eng"],
           },
@@ -355,13 +356,13 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     const deltaDeadline = Date.now() + 5000;
     while (
       Date.now() < deltaDeadline &&
-      !received.some((m: any) => m?.type === "delta" && m?.batch?.events?.some((e: any) => e.op?.id === "after-hib"))
+      !received.some((m: any) => m?.type === "delta" && m?.batch?.events?.some((e: any) => e.op?.id === rid("after-hib")))
     ) {
       await Bun.sleep(20);
     }
     expect(
       received.some(
-        (m: any) => m?.type === "delta" && m?.batch?.events?.some((e: any) => e.op?.id === "after-hib"),
+        (m: any) => m?.type === "delta" && m?.batch?.events?.some((e: any) => e.op?.id === rid("after-hib")),
       ),
     ).toBe(true);
 
@@ -429,7 +430,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
         await ctrl(ws, "/ctrl/seq/faults", "POST", { throttlePuts: 2 });
       }
       const muts = Array.from({ length: 15 }, (_, j) => {
-        const id = `row-${(round * 7 + j) % 30}`;
+        const id = rid(`row-${(round * 7 + j) % 30}`);
         const val = round * 100 + j;
         oracle.set(id, val);
         return {
@@ -495,7 +496,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
 
   test("concurrent clients under DO eviction + R2 faults + syncGroup revocation are linearizable and leak zero revoked rows", async () => {
     const ws = "ws-linearizability-chaos";
-    const keys = ["k0", "k1", "k2"];
+    const keys = ["k0", "k1", "k2"].map(rid);
     const history: HistoryOp<KvOpInput, KvOpOutput>[] = [];
     let nextOpId = 1;
     let tick = 0;
@@ -637,7 +638,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
           op: {
             op: "put",
             model: "Secret",
-            id: "top-secret-1",
+            id: rid("top-secret-1"),
             fields: { body: "classified", teamId: "secret" },
             syncGroups: ["team:secret"],
           },
@@ -654,7 +655,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
     for (const m of carolMessages) {
       if (m?.type === "delta") {
         for (const ev of m.batch?.events ?? []) {
-          if (ev.op?.id === "top-secret-1") postRevokeLeaks.push(ev.op.id);
+          if (ev.op?.id === rid("top-secret-1")) postRevokeLeaks.push(ev.op.id);
         }
       }
     }
@@ -675,7 +676,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
         op: {
           op: "put",
           model: "Item",
-          id: `item-${i}`,
+          id: rid(`item-${i}`),
           fields: { title: `Alpha item ${i}`, teamId: i % 2 === 0 ? "eng" : "ops", val: i * 10 },
           syncGroups: ["team:eng"],
         },
@@ -691,7 +692,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
         op: {
           op: "put",
           model: "Item",
-          id: `item-${i + 12}`,
+          id: rid(`item-${i + 12}`),
           fields: { title: `Beta item ${i}`, teamId: "eng", val: (i + 12) * 10 },
           syncGroups: ["team:eng"],
         },
@@ -767,7 +768,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
         op: {
           op: "put",
           model: "Item",
-          id: "item-top",
+          id: rid("item-top"),
           fields: { title: "Newest top item", teamId: "eng", val: 999 },
           syncGroups: ["team:eng"],
         },
@@ -782,7 +783,7 @@ describe("Real Cloudflare workerd (Miniflare) suite", () => {
       limit: 5,
     });
     expect(postCompact.headSeq).toBe(25);
-    expect(postCompact.hits[0]!.id).toBe("item-top");
+    expect(postCompact.hits[0]!.id).toBe(rid("item-top"));
     expect(Number(postCompact.hits[0]!.row.fields.val?.value)).toBe(999);
 
     const statsFinal = (await ctrl(ws, "/reader/ctrl/stats", "GET")) as {

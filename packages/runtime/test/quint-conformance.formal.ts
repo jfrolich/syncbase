@@ -17,6 +17,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { CommittedEvent } from "@syncbase/client";
+import { rid as uuid } from "../../client/test/rid.ts";
 import {
   FollowerReplica,
   FollowerWalStore,
@@ -164,7 +165,7 @@ describe("Quint ITF model-based conformance", () => {
               {
                 op: "put",
                 model: "Issue",
-                id: writtenRow!.rowId,
+                id: uuid(writtenRow!.rowId),
                 fields: { title: writtenRow!.term, votes: headSeq, teamId: "a" },
                 syncGroups: ["team:a"],
               },
@@ -223,7 +224,7 @@ describe("Quint ITF model-based conformance", () => {
 
         // 3. Every committed row in the formal oracle matches the real sequencer authoritative state
         for (const [rid, expectedTerm] of oracleTerm) {
-          const row = await seq.getAuthoritativeRow("Issue", rid);
+          const row = await seq.getAuthoritativeRow("Issue", uuid(rid));
           expect(row).not.toBeNull();
           const titleField = row!.fields.title as { value?: unknown } | undefined;
           expect(titleField?.value).toBe(expectedTerm);
@@ -368,11 +369,11 @@ describe("Quint ITF model-based conformance", () => {
                     fields: { title: `v${unboxBigInt(ev.value)}` },
                     syncGroups: [ev.group],
                   },
+                  routes: [{ model: "Issue", id: ev.rowId, before: null, after: { groups: [ev.group], hashes: [10_000] } }],
                 },
               ],
               rejected: [],
             },
-            { [evSeq]: [10_000] },
           );
           for (const rec of receivedEvents.slice(beforeLen)) {
             // Core Quint invariant: ZERO post-revocation deliveries across hibernation & 2 KB SQLite overflow!

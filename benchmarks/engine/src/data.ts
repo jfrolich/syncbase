@@ -40,7 +40,7 @@ export const schema = {
 export const WORDS = Array.from({ length: 4000 }, (_, i) => "w" + i.toString(36) + "x".repeat(i % 7));
 
 export function idOf(i: number): string {
-  return "i" + String(i).padStart(7, "0");
+  return `00000000-0000-0000-0000-${String(i).padStart(12, "0")}`;
 }
 
 export interface IssueValues {

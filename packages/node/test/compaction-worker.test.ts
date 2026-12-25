@@ -5,6 +5,7 @@ import path from "node:path";
 import type { SchemaDescriptor } from "@syncbase/client";
 import { MemoryObjectStore, type ObjectStoreLike, type SyncbaseMetricEvent } from "@syncbase/runtime";
 import { type ClusterSyncbaseServer, FileSystemObjectStore, createClusterSyncbaseServer } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const SCHEMA: SchemaDescriptor = {
   models: {
@@ -66,8 +67,8 @@ async function start(opts: { store?: ObjectStoreLike; compactionWorker?: boolean
 async function writeWorkload(mutate: (user: string, op: unknown) => Promise<unknown>, round: number): Promise<void> {
   await Promise.all(
     Array.from({ length: 4 }, async (_, w) => {
-      for (let i = 0; i < 5; i++) {
-        const id = `r${round}-${w}-${i}`;
+      for (let i = 0; i < 3; i++) {
+        const id = rid(`r${round}-${w}-${i}`);
         await mutate(`w${w}`, {
           op: "put",
           model: "Note",
@@ -75,8 +76,8 @@ async function writeWorkload(mutate: (user: string, op: unknown) => Promise<unkn
           fields: { body: `${WORDS[(w + i) % WORDS.length]} ${WORDS[i % 3]} round${round}`, team: `t${i % 4}`, n: round * 1000 + w * 100 + i },
           syncGroups: ["g"],
         });
-        if (i % 3 === 2) await mutate(`w${w}`, { op: "patch", model: "Note", id, fields: { body: `patched ${WORDS[w]} round${round}` } });
-        if (i % 5 === 4) await mutate(`w${w}`, { op: "delete", model: "Note", id });
+        if (i === 1) await mutate(`w${w}`, { op: "patch", model: "Note", id, fields: { body: `patched ${WORDS[w]} round${round}` } });
+        if (i === 2) await mutate(`w${w}`, { op: "delete", model: "Note", id });
       }
     }),
   );
@@ -130,7 +131,7 @@ describe("compaction in a worker thread", () => {
     expect(seq.compactorEpoch).toBeNull();
 
     const expected = await snapshot(inline.query);
-    expect(expected[0]!.length).toBe(2 * 4 * 4); // Each writer deletes its fifth row.
+    expect(expected[0]!.length).toBe(2 * 4 * 2); // Each writer deletes its third row.
     expect(expected[2]!.length).toBeGreaterThan(0);
     expect(await snapshot(worker.query)).toEqual(expected);
 

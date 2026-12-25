@@ -20,8 +20,7 @@ Cloudflare Edge
          ▼
   Fan-out DOs (hibernated WebSockets)
     ├─ Sync-group & FNV-1a subscription filtering
-    ├─ Ephemeral awareness & 0 ms CRDT peer relay (`crdtRelay`)
-    ├─ Pre-Sequencer CRDT delta coalescing (`DocumentCrdtCoalescer` / `DocumentCrdtRoom`)
+    ├─ Ephemeral awareness relay
     ├─ Cross-user adaptive write batching (`commitMultiUserBatch` + HTTP `/sync/mutate` coalescing)
     └─ Hot-tail delta & hot-row mirror in a rows-only Rust engine (offloads `/sync/delta` & hot overlays from Sequencer DO)
          │

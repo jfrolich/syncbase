@@ -17,40 +17,50 @@ cargo run -p syncbase-ffi --bin uniffi-bindgen -- generate \
   --out-dir packages/kotlin/src/main/kotlin
 ```
 
-## Syncing
+Pair with Kotlin `StateFlow` models emitted by `syncbase codegen schema.ts --targets kotlin`.
+
+## Use
 
 ```kotlin
-val client = SyncbaseClient(
-    SyncbaseClientConfig(
-        baseUrl = "https://sync.example.com",
-        schemaJson = schemaJson,
-        userId = "ada",
-        token = syncToken,
-        storageDir = "${context.filesDir}/syncbase",
-    ),
-)
-client.connect() // loads the server's state, then stays connected
-client.mutate("""{"op":"put","model":"Issue","id":"1","fields":{"title":{"t":"String","v":"Hello"}},"sync_groups":["team"]}""")
-client.revision.collect { render(client.scanModelRaw("Issue")) }
+val client = SyncbaseClient(SyncbaseClientConfig.fromLockfile(
+    baseUrl = "https://api.example.com",       // the server's root, under which it serves sync/
+    lockfileJson = lockfile,                   // the app's syncbase.lock.json
+    userId = "alice", token = token,
+    syncGroups = listOf("team:eng"),
+    storageDir = context.filesDir.resolve("syncbase").path, // omit for a replica in memory
+))
+client.connect()                               // suspends until the replica is up to date
+
+client.create("Task", UUID.randomUUID().toString(), mapOf("title" to "Ship it"))
+client.update("Task", id, mapOf("title" to "Shipped"))
+client.runCommand("archive", "Task", id, null)
+
+client.revision.collect {
+    show(client.query(JSONObject("""{"model":"Task","sort":[{"field":"title","direction":"asc"}]}""")))
+}
 ```
 
-- `connect()` throws if the first connection fails. A connection that is lost later is made again,
-  with a growing wait (`reconnectBaseDelayMs`), until `close()`. If the server asks for a newer
-  schema (status 426), the client stops and sets `lastError`.
-- `mutate` changes the replica at once. Writes made without a connection are sent with the next one;
-  they are kept in memory only. `pendingCount` counts those the server has not confirmed.
-- `rejections` lists the writes that the server refused. The replica then shows the server's value.
-- Rows that leave the user's sync groups are removed from the replica.
-- `syncGroups` matters only for a server with `--dev-auth`; otherwise the token names the groups.
-- Rows of models with `loadStrategy: "partial"` arrive by subscription (`subscribe`) as they change.
-  Unlike the Swift client, this one has no calls to load a slice, and none for typed queries,
-  commands or awareness.
+**Connect.** `connect()` loads the server's state, or only the changes since the saved replica, and throws when that fails. After that the client stays connected and reconnects by itself until `disconnect()` or `close()`. `connectionState`, `headSeq`, `partitionSeqs`, `pendingCount`, `rejections`, `idClashes` and `lastError` are `StateFlow`s.
 
-## Tests
+**Sync groups.** The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write.
 
-`scripts/test-kotlin.sh` builds the library and `syncbase-server`, and runs the tests against both.
-With `SYNCBASE_FFI=blood` it uses the Blood ports.
+**Read.** `row(model, id)` and `query(spec)` read the local replica and return plain JSON. `query` takes the web client's `QuerySpec`. `revision` changes whenever the replica does, so read again when it emits.
 
-## Generated models
+**Partial models.** `loadSlice(model, index, value)` loads every row whose index has that value and keeps them current. Nothing else of a partial model is loaded, except the rows this client writes, which it follows by ID. A reopened client keeps the slices it had loaded, at most the 200 used last.
 
-Pair with Kotlin `StateFlow` models emitted by `syncbase codegen schema.ts --targets kotlin`.
+**Write.** `create`, `update`, `delete`, `runCommand` and `write(op)` apply at once, also offline, and return the write's `clientEventId`. The server confirms the write (`pendingCount` drops) or refuses it (`rejections`, and the replica shows the server's value again). Every row ID is a UUID in lowercase, as `UUID.randomUUID().toString()` gives.
+
+**Commands.** The server runs the app's command and its result is the one that commits. A command the lockfile declares with ops shows at once. A `serverOnly` one shows when the server's result arrives.
+
+**Split workspaces.** When the server splits the workspace by sync group, field or its own rule, set `partitionOf` in the config to return a new row's partition from its model, fields and sync groups. An edit takes the partition of the row the replica holds. For a row it does not hold, pass `partition` to `update`, `delete` or `runCommand`; otherwise the call throws `partition_required`.
+
+Not supported yet: on-demand scopes, awareness, live queries and pages the server answers (`/sync/query`), commands ported to Kotlin, changing sync groups on a connected client, and events relayed before they are durable (the client waits until they are).
+
+## Test
+
+```bash
+bun install
+./scripts/test-kotlin.sh   # builds syncbase-ffi and syncbase-server, runs the JVM tests, some against real servers (CI: native-kotlin)
+```
+
+With `SYNCBASE_FFI=blood` it uses the Blood ports of both. `syncbase-server` gives a client the groups its token names; only with `--dev-auth` does it take `syncGroups` from the client.

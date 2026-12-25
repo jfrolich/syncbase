@@ -651,7 +651,7 @@ interface ScopeSlot {
      - If any buffered WS batch has `prevSeq > scopeSeqs[scopeKey]`, run one delta catch-up up to cover the gap.
      - Drain `slot.bufferedBatches` onto `_chain` (deduplicating `seq <= scopeSeqs[scopeKey]`), transition `slot.state = "live"`, and flush this scope's pending writes (`sendScopeWrites(slot)`).
 3. **Detached cache invalidation when parent `Session` changes (Fixes Finding #17):**
-   - Whenever the workspace stream deletes, evicts (`onEvict` / `removedSyncGroups`), or updates a parent model row (e.g. `Session(id)`) such that it is no longer visible to the user, `HostSync` checks if `"session:" + id` exists in `host.scopeSeqs` or `_scopes` and immediately runs `handleScopeRevoked("session:" + id, "parent_revoked")` — even when the scope is detached!
+   - Whenever the workspace stream deletes, evicts (`onEvict`), or updates a parent model row (e.g. `Session(id)`) such that it is no longer visible to the user, `HostSync` checks if `"session:" + id` exists in `host.scopeSeqs` or `_scopes` and immediately runs `handleScopeRevoked("session:" + id, "parent_revoked")` — even when the scope is detached!
 4. **Crash-safe LRU eviction (`maybeEvictLruScopes` — Fixes Finding #21):**
    - Eligible victims: `scopeKey` in `host.scopeSeqs` where `!isAttached(slot) && slot?.state !== "evicting"` AND 0 pending mutations in `host.liveWrites()` AND 0 named-overlay mutations referencing `scopeKey`.
    - For the oldest victim (smallest `scopeMeta[scopeKey].lastDetachedAtMs`):

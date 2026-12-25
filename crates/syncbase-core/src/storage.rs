@@ -1234,7 +1234,6 @@ mod fs {
                     sync_groups: vec!["team:a".to_string()],
                 },
                 sync_groups: Some(vec!["team:a".to_string()]),
-                coalesced_client_event_ids: None,
                 partition_id: None,
             }
         }

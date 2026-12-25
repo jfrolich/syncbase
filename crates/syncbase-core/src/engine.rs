@@ -17,16 +17,16 @@ use crate::index::{index_object_key, DeleteSets};
 use crate::layer::{
     get_confirmed_row, get_flushed_row_with_doc_id, MemLayer, MemStack, ReadView, SegmentFooters,
 };
-use crate::manifest::{IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta};
+use crate::manifest::{Coverage, IndexManifest, Manifest, ReplayKind, ReplayRecord, SegmentMeta, SliceKey};
 use crate::mutation::{
     apply_primitive_op, assign_sync_groups, BuiltInCrdtMerger, CommandHandler,
-    CommandRegistry, CommittedEvent, CrdtMerger, MutationOp, PendingMutation,
+    CommandRegistry, CommittedEvent, CrdtMerger, LocalWrite, MutationOp, PendingMutation,
 };
 use crate::overlay::OptimisticOverlay;
-use crate::protocol::{subscription_hash, AffectedRow, ServerBatch, SyncFilter};
+use crate::protocol::{subscription_hash, AffectedRow, IdClash, ServerBatch, SyncFilter};
 use crate::query::index_exec::view_exec::{full_text_lens, TailMasks};
 use crate::query::index_exec::ReadCaches;
-use crate::schema::SchemaDescriptor;
+use crate::schema::{LoadStrategy, SchemaDescriptor};
 use crate::schema_ir::MigrationIR;
 use crate::segment::{SegmentBuilder, SegmentFooter, SegmentReader, DEFAULT_BLOCK_SIZE};
 use crate::storage::{MemoryObjectStore, ObjectStore, WalStore};
@@ -135,6 +135,23 @@ pub struct SyncbaseEngine<O: ObjectStore, W: WalStore> {
     defer_jobs: bool,
     /// Memory released a chunk per step ([`Self::reclaim_step`]).
     garbage: Vec<jobs::Garbage>,
+    /// Clashing rows met since [`Self::take_id_clashes`].
+    clashes: Clashes,
+    /// Pending writes that went with their row since [`Self::take_dropped_writes`].
+    dropped: Vec<PendingMutation>,
+}
+
+/// The row a pending write starts from. As for confirmed ops ([`SyncbaseEngine::set_replica`]), what
+/// a write other than a put makes of a row a replica lacks is incomplete, so hidden.
+fn overlay_base<O: ObjectStore>(
+    memtable: MemStack<'_>,
+    objects: &O,
+    manifest: &Manifest,
+    footers: &SegmentFooters,
+    key: &RowKey,
+) -> Result<Option<RowState>> {
+    let row = get_confirmed_row(memtable, objects, manifest, footers, key)?;
+    Ok(row.or_else(|| manifest.replica.then(RowState::absent)))
 }
 
 /// What a reopened store still has to replay, in order: the WAL events, and
@@ -234,6 +251,8 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             followup: None,
             defer_jobs: false,
             garbage: Vec::new(),
+            clashes: Clashes::default(),
+            dropped: Vec::new(),
         };
         // Objects of a job interrupted before it published (RFC 0004
         // section 10.3): nothing names them.
@@ -389,6 +408,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     }
 
     pub fn set_schema_version(&mut self, version: u32) -> Result<()> {
+        if self.manifest.schema_version != version.max(1) {
+            // The rows are of the old schema: the server sends them again.
+            self.manifest.coverage.groups = None;
+        }
         self.manifest.schema_version = version.max(1);
         self.wal.save_manifest(&self.manifest)
     }
@@ -548,7 +571,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         &mut self,
         name: &str,
         client_event_id: impl Into<String>,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         self.finish_replay()?;
         let confirmed_head = self.manifest.head_seq;
@@ -566,11 +589,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let (pending, touched) = ov.push_local(
             client_event_id.into(),
-            op,
+            write,
             confirmed_head,
             schema,
             commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            |key| overlay_base(memtable, objects, manifest, footer_cache, key),
         )?;
 
         let view = self.overlay_view(name)?;
@@ -625,12 +648,12 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         for p in source_pending {
             let (new_pending, sub) = next_overlay.push_local(
-                p.client_event_id,
-                p.op,
+                p.client_event_id.clone(),
+                p,
                 confirmed_head,
                 schema,
                 commands,
-                |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+                |key| overlay_base(memtable, objects, manifest, footer_cache, key),
             )?;
             promoted.push(new_pending);
             touched.extend(sub);
@@ -651,7 +674,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     pub fn apply_local(
         &mut self,
         client_event_id: impl Into<String>,
-        op: MutationOp,
+        write: impl Into<LocalWrite>,
     ) -> Result<(PendingMutation, Vec<AffectedRow>)> {
         self.finish_replay()?;
         let confirmed_head = self.manifest.head_seq;
@@ -663,11 +686,11 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
 
         let (pending, touched) = self.overlay.push_local(
             client_event_id.into(),
-            op,
+            write,
             confirmed_head,
             schema,
             &self.commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            |key| overlay_base(memtable, objects, manifest, footer_cache, key),
         )?;
 
         let affected = self.affected_rows(touched)?;
@@ -678,7 +701,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// 1. Stage server events on a copy of the confirmed memtable (nothing is
     ///    mutated if any event fails to expand or validate).
     /// 2. Persist new events to the hot WAL and the manifest, then swap state.
-    /// 3. Drop confirmed (incl. coalesced) and rejected pending mutations.
+    /// 3. Drop confirmed and rejected pending mutations.
     /// 4. Rebuild the default overlay and named overlays on the new confirmed state.
     /// 5. Return exact list of affected rows and fields for the reactive UI layer.
     ///
@@ -687,8 +710,55 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     /// ([`Self::commit_authoritative`] too): a reopen replays them, and
     /// another event with their sequence number would be replayed as well.
     pub fn apply_server_batch(&mut self, batch: &ServerBatch) -> Result<Vec<AffectedRow>> {
+        self.apply_server_page(batch, Vec::new())
+    }
+
+    /// Whether a page's rows, evictions and cursors publish in one manifest swap.
+    pub(crate) fn is_atomic_page(batch: &ServerBatch, completions: &[(RowKey, RowState)]) -> bool {
+        batch.partition_seqs.is_some() || !batch.evicted_keys.is_empty() || !completions.is_empty()
+    }
+
+    pub(crate) fn apply_server_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
+        let atomic = Self::is_atomic_page(batch, &completions);
+        self.apply_page(batch, completions, atomic)
+    }
+
+    /// The rows of partitions other than the one the store holds, reported once each.
+    pub fn take_id_clashes(&mut self) -> Vec<IdClash> {
+        std::mem::take(&mut self.clashes.found)
+            .into_iter()
+            .map(|(key, (shown, hidden))| IdClash { key, shown, hidden })
+            .collect()
+    }
+
+    /// Unconfirmed writes of any view that `evict_rows` or a purge dropped with their row, each
+    /// reported once. No server will see one that was not sent before. A row the server takes away
+    /// (`ServerBatch::evicted_keys`) keeps its pending writes: the server answers them.
+    pub fn take_dropped_writes(&mut self) -> Vec<PendingMutation> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// Whether a row of `keys` is held for another partition than the one given with it.
+    pub(crate) fn held_elsewhere<'k>(&self, keys: impl Iterator<Item = (BTreeSet<RowKey>, &'k String)>) -> Result<bool> {
+        for (keys, pid) in keys {
+            for key in keys {
+                if self.confirmed_view().get_raw(&key)?.is_some_and(|row| foreign(&row, Some(pid))) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// `atomic` publishes the page's rows, evictions and cursors in one manifest swap. Rows that
+    /// replace another partition's need it too: their old version leaves the segments with them.
+    fn apply_page(&mut self, batch: &ServerBatch, completions: Vec<(RowKey, RowState)>, atomic: bool) -> Result<Vec<AffectedRow>> {
         self.finish_replay()?;
         self.check_log()?;
+        #[cfg(feature = "yrs")]
+        for (key, row) in &completions {
+            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
+        }
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut done_client_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -696,6 +766,10 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             done_client_ids.insert(rej.client_event_id.clone());
         }
 
+        let filtered = self.unlogged && batch.source_filtered;
+        if atomic { self.finish_jobs()?; }
+        let mut clashes = Clashes::default();
+        let mut partitions = self.manifest.partition_seqs.clone();
         // Staged rows act as a copy-on-write layer over the memtable: nothing in
         // memtable, WAL, manifest, or overlays changes until every event applied.
         let mut staged = StagedRows::new();
@@ -703,8 +777,18 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let mut head = self.manifest.head_seq;
         let mut new_events = Vec::new();
         for ev in &batch.events {
-            done_client_ids.extend(ev.confirmed_client_ids().cloned());
-            if ev.seq <= head {
+            done_client_ids.extend(ev.client_event_id.clone());
+            if let Some(vector) = &batch.partition_seqs {
+                let pid = ev.partition_id.as_ref().ok_or_else(|| Error::Validation("missing event partition".into()))?;
+                if vector.get(pid).is_none_or(|seq| *seq < ev.seq) {
+                    return Err(Error::Validation("event outside covered prefix".into()));
+                }
+                let cursor = partitions.entry(pid.clone()).or_default();
+                if ev.seq <= *cursor { continue; }
+                *cursor = ev.seq;
+            } else if ev.seq <= head && !filtered {
+                // The unlogged host already filters by source cursor. The
+                // aggregate head never participates in a source's field clocks.
                 continue;
             }
             let expanded = stage_event(
@@ -717,18 +801,93 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                 &self.commands,
                 Some(&self.schema),
                 ev,
-                self.manifest.replica,
+                &mut clashes,
             )?;
-            head = ev.seq;
-            new_events.push(logged_event(ev, expanded).into_owned());
+            if clashes.replaced && !atomic {
+                return self.apply_page(batch, completions, true);
+            }
+            head = head.max(ev.seq);
+            if !self.unlogged && !atomic { new_events.push(logged_event(ev, expanded).into_owned()); }
         }
 
-        if !new_events.is_empty() && !self.unlogged {
-            self.append_to_log(&new_events)?;
+        if atomic {
+            // A point read may be ahead of the page. Join its field clocks
+            // without advancing the cursor beyond the events we received.
+            for (key, base) in completions {
+                match staged.get_mut(&key) {
+                    Some(row) if foreign(row, base.partition.as_ref()) => {
+                        if clashes.prefers(&key, row, &base) { *row = base; }
+                    }
+                    Some(row) => row.merge_from(&base),
+                    // The page's own version of the row lost to another partition's.
+                    None if clashes.skipped.contains(&key) => {
+                        let mut row = self.get_raw_confirmed(&key.model, &key.id)?.unwrap_or_else(RowState::absent);
+                        if !foreign(&row, base.partition.as_ref()) {
+                            row.merge_from(&base);
+                        } else if clashes.prefers(&key, &row, &base) {
+                            row = base;
+                        }
+                        staged.insert(key, row);
+                    }
+                    None => return Err(Error::Validation("unexpected completion".into())),
+                }
+            }
+            let mut keys = BTreeSet::new();
+            let mut advanced = Vec::new();
+            if let Some(vector) = &batch.partition_seqs {
+                for (pid, seq) in vector {
+                    let old = self.manifest.partition_seqs.get(pid).copied().unwrap_or(0);
+                    if *seq > old { advanced.push(pid); }
+                    partitions.insert(pid.clone(), old.max(*seq));
+                }
+            }
+            for eviction in &batch.evicted_keys {
+                let key = &eviction.key;
+                let (owner, after, through) = if filtered {
+                    // OPFS keeps source cursors outside the engine and already
+                    // checked this interval against the corresponding cursor.
+                    (eviction.partition_id.as_ref(), 0, eviction.seq.unwrap_or(batch.head_seq))
+                } else if let Some(vector) = &batch.partition_seqs {
+                    let pid = match (&eviction.partition_id, advanced.as_slice()) {
+                        (Some(pid), _) => pid,
+                        (None, []) => continue,
+                        (None, [pid]) => *pid,
+                        _ => return Err(Error::Validation("ambiguous eviction partition".into())),
+                    };
+                    let through = vector.get(pid).ok_or_else(|| Error::Validation("missing eviction partition".into()))?;
+                    (Some(pid), self.manifest.partition_seqs.get(pid).copied().unwrap_or(0), *through)
+                } else {
+                    (None, self.manifest.head_seq, batch.head_seq)
+                };
+                let seq = eviction.seq.unwrap_or(through);
+                if seq > through { return Err(Error::Validation("eviction outside covered prefix".into())); }
+                if seq <= after { continue; }
+                let existing;
+                let row = match staged.get(key) {
+                    Some(row) => Some(row),
+                    None => {
+                        existing = self.get_raw_confirmed(&key.model, &key.id)?;
+                        existing.as_ref()
+                    }
+                };
+                if row.is_some_and(|row| row.updated_seq > seq || owner.zip(row.partition.as_ref()).is_some_and(|(p, q)| p != q)) {
+                    continue;
+                }
+                keys.insert(key.clone());
+                staged.remove(key);
+            }
+            let affected = self.publish_rows(keys, staged.into_iter().collect(), Some((head.max(batch.head_seq), partitions)), None)?;
+            self.clashes.report(clashes);
+            touched.extend(affected.into_iter().map(|r| r.key));
+        } else {
+            if !new_events.is_empty() {
+                self.append_to_log(&new_events)?;
+            }
+            self.save_head(head.max(batch.head_seq))?;
+            touched.extend(self.commit_staged(staged));
+            self.flushed_bases.commit(&self.schema, bases);
+            self.clashes.report(clashes);
         }
-        self.save_head(head.max(batch.head_seq))?;
-        touched.extend(self.commit_staged(staged));
-        self.flushed_bases.commit(&self.schema, bases);
 
         if self.overlay.pending_len() > 0 || !self.overlay.layer().is_empty() {
             touched.extend(self.rebase_default_overlay(&done_client_ids)?);
@@ -758,7 +917,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     ) -> Result<Vec<AffectedRow>> {
         if self.unlogged {
             // No replay object to keep: the rows need no encoding.
-            return self.hydrate_decoded(rows.to_vec(), None, head_seq);
+            return self.hydrate_decoded(rows.to_vec(), None, head_seq, true);
         }
         self.hydrate_rows_frame(encode_rows(rows.iter().map(|(k, r)| (k, r))), head_seq)
     }
@@ -773,7 +932,13 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         head_seq: Option<u64>,
     ) -> Result<Vec<AffectedRow>> {
         let rows = decode_rows(&frame)?;
-        self.hydrate_decoded(rows, Some(frame), head_seq)
+        self.hydrate_decoded(rows, Some(frame), head_seq, true)
+    }
+
+    /// A slice can contain rows newer than the last replicated prefix. Keep
+    /// their field clocks without certifying coverage of unrelated events.
+    pub fn hydrate_partial_rows(&mut self, rows: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
+        self.hydrate_decoded(rows, None, None, false)
     }
 
     /// Hydrate decoded `rows`; `frame` is their encoding, kept as the replay
@@ -781,19 +946,36 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
     fn hydrate_decoded(
         &mut self,
         rows: Vec<(RowKey, RowState)>,
-        frame: Option<Vec<u8>>,
+        mut frame: Option<Vec<u8>>,
         head_seq: Option<u64>,
+        advance_from_rows: bool,
     ) -> Result<Vec<AffectedRow>> {
         self.finish_replay()?;
+        #[cfg(feature = "yrs")]
+        for (key, row) in &rows {
+            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
+        }
         let mut touched: BTreeSet<RowKey> = BTreeSet::new();
         let mut max_seq = 0u64;
+        let given = rows.len();
+        let mut clashes = Clashes::default();
+        let (rows, replacing) = self.settle_clashes(rows, &mut clashes)?;
+        if rows.len() < given {
+            frame = None;
+        }
         for (key, row) in &rows {
-            #[cfg(feature = "yrs")]
-            crate::mutation::check_yjs_row(&self.schema, &key.model, row)?;
-            max_seq = max_seq.max(row.updated_seq);
+            if advance_from_rows {
+                max_seq = max_seq.max(row.updated_seq);
+            }
             touched.insert(key.clone());
         }
         // Every fallible read and write happens before memory changes.
+        if !replacing.is_empty() {
+            self.finish_jobs()?;
+            let keys = replacing.iter().map(|(k, _)| k.clone()).collect();
+            touched.extend(self.publish_rows(keys, replacing, None, None)?.into_iter().map(|r| r.key));
+        }
+        self.clashes.report(clashes);
         let bases = self.read_hydration_bases(&rows)?;
         let target = self.manifest.head_seq.max(max_seq).max(head_seq.unwrap_or(0));
         if !rows.is_empty() || target > self.manifest.head_seq {
@@ -845,15 +1027,45 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         Ok(out)
     }
 
+    /// One row per ID out of `rows` and the rows held, for IDs that several partitions use:
+    /// the rows to merge as usual, and those that replace a held row of another partition.
+    #[allow(clippy::type_complexity)]
+    fn settle_clashes(
+        &self,
+        rows: Vec<(RowKey, RowState)>,
+        clashes: &mut Clashes,
+    ) -> Result<(Vec<(RowKey, RowState)>, Vec<(RowKey, RowState)>)> {
+        if rows.iter().all(|(_, row)| row.partition.is_none()) {
+            return Ok((rows, Vec::new()));
+        }
+        let rows = clashes.one_per_id(rows);
+        let mut merging = Vec::with_capacity(rows.len());
+        let mut replacing = Vec::new();
+        let view = self.confirmed_view();
+        for (key, row) in rows {
+            let held = if row.partition.is_some() { view.get_raw(&key)? } else { None };
+            match held {
+                Some(held) if foreign(&held, row.partition.as_ref()) => {
+                    if clashes.prefers(&key, &held, &row) {
+                        replacing.push((key, row));
+                    }
+                }
+                _ => merging.push((key, row)),
+            }
+        }
+        Ok((merging, replacing))
+    }
+
     /// For each hydrated row not in the memtable: its flushed state and the
     /// flushed base the document id rule needs at flush time.
     fn read_hydration_bases(
         &self,
         rows: &[(RowKey, RowState)],
     ) -> Result<Vec<Option<HydrationBase>>> {
+        let mem = mem_stack(&self.frozen, &self.memtable);
         rows.iter()
             .map(|(key, _)| {
-                if mem_stack(&self.frozen, &self.memtable).contains_key(key) {
+                if mem.contains_key(key) {
                     return Ok(None);
                 }
                 let found = get_flushed_row_with_doc_id(
@@ -944,7 +1156,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.commands,
             Some(&self.schema),
             &ev,
-            self.manifest.replica,
+            &mut Clashes::default(),
         )?;
         if !self.unlogged {
             self.append_to_log(std::slice::from_ref(logged_event(&ev, expanded).as_ref()))?;
@@ -1544,7 +1756,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
                         if k == key {
                             Ok(Some(merged.clone()))
                         } else {
-                            get_confirmed_row(memtable, objects, manifest, footers, k)
+                            overlay_base(memtable, objects, manifest, footers, k)
                         }
                     },
                 )?
@@ -1576,11 +1788,82 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             .collect())
     }
 
+    /// The confirmed rows of `models` that none of `slices` (`(model, index, key)`; index `id`: one
+    /// row) holds, the ones that changed last first. A host cleans them up, or follows them by ID,
+    /// when it opens a replica.
+    pub fn uncovered_rows(&self, models: &[String], slices: &[(String, String, String)]) -> Result<Vec<RowKey>> {
+        let view = self.confirmed_view();
+        let mut out = Vec::new();
+        for model in models {
+            let of = || slices.iter().filter(|(m, _, _)| m == model);
+            let ids: BTreeSet<&str> = of().filter(|(_, index, _)| index == "id").map(|(_, _, id)| id.as_str()).collect();
+            let lists: Vec<(&str, &str)> = of().filter(|(_, index, _)| index != "id").map(|(_, index, key)| (index.as_str(), key.as_str())).collect();
+            out.extend(crate::query::index_exec::view_exec::outside(&view, model, &lists)?.into_iter().filter(|(k, _)| !ids.contains(k.id.as_str())));
+        }
+        out.sort_by_key(|(_, row)| std::cmp::Reverse(row.updated_seq));
+        Ok(out.into_iter().map(|(k, _)| k).collect())
+    }
+
+    /// The lists the replica holds whole and, by `id`, its other rows of partial models: what a
+    /// client asks the server to follow, and to send again with a new bootstrap.
+    pub fn held_slices(&self) -> Result<Vec<SliceKey>> {
+        let mut slices = self.manifest.coverage.slices.clone();
+        // The app's schema may have changed since they were saved.
+        slices.retain(|(model, index, _)| self.schema.models.get(model).is_some_and(|m| {
+            m.load_strategy == LoadStrategy::Partial
+                && (m.fields.iter().any(|f| &f.name == index) || m.indexes.iter().any(|i| &i.name == index))
+        }));
+        let partial: Vec<String> = self.schema.models.values()
+            .filter(|m| m.load_strategy == LoadStrategy::Partial).map(|m| m.name.clone()).collect();
+        let rows = self.uncovered_rows(&partial, &slices)?;
+        slices.extend(rows.into_iter().map(|k| (k.model, "id".into(), k.id)));
+        Ok(slices)
+    }
+
+    /// The only cleanup of a native client's replica, as the app starts: the `lists` loaded last
+    /// and, of the rows in none of them, the `rows` changed last stay.
+    pub fn trim_replica(&mut self, lists: usize, rows: usize) -> Result<()> {
+        // Saved with the next manifest: until then a restart just drops them again.
+        let slices = &mut self.manifest.coverage.slices;
+        slices.drain(..slices.len().saturating_sub(lists));
+        let gone: Vec<RowKey> = self.held_slices()?.into_iter().filter(|(_, index, _)| index == "id")
+            .skip(rows).map(|(model, _, id)| RowKey { model, id }).collect();
+        if !gone.is_empty() {
+            self.evict_rows(&gone)?;
+        }
+        Ok(())
+    }
+
+    /// Merge the rows of the list `slice`, which the replica holds whole from here on.
+    pub fn hydrate_slice(&mut self, slice: SliceKey, rows: Vec<(RowKey, RowState)>) -> Result<Vec<AffectedRow>> {
+        let affected = self.hydrate_partial_rows(rows)?;
+        if slice.1 != "id" {
+            let mut next = self.manifest.clone();
+            next.coverage.slices.retain(|s| s != &slice);
+            next.coverage.slices.push(slice);
+            self.wal.save_manifest(&next)?;
+            self.manifest = next;
+        }
+        Ok(affected)
+    }
+
+    /// The server said which sync groups the user has: the rows of the others go. Returns whether
+    /// the replica lacks the rows of one (or was never complete), so the client must bootstrap.
+    pub fn confirm_groups(&mut self, given: &BTreeSet<String>) -> Result<(Vec<AffectedRow>, bool)> {
+        let Some(held) = self.manifest.coverage.groups.clone() else {
+            return Ok((Vec::new(), true));
+        };
+        let affected = if held.is_subset(given) { Vec::new() } else { self.purge_unauthorized_rows(given)? };
+        Ok((affected, !given.is_subset(&held)))
+    }
+
     /// Durably evict every row whose sync groups are non-empty and share no
     /// group with `allowed_sync_groups` (rows without sync groups are public and
-    /// kept), from confirmed state and from every overlay: rows found in the
-    /// default or named overlay layers are evicted too, and pending mutations
-    /// that target an evicted row or assign unauthorized sync groups are dropped.
+    /// kept), from confirmed state and from every overlay: a row only pending
+    /// writes hold is evicted too, and pending mutations that target an evicted
+    /// row or assign unauthorized sync groups are dropped. A confirmed row the
+    /// user may read stays when only a pending write moved it into such a group:
+    /// the server would not send it again.
     /// See `evict_rows` for durability guarantees.
     pub fn purge_unauthorized_rows(
         &mut self,
@@ -1590,15 +1873,19 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         let unauthorized = |groups: &BTreeSet<String>| {
             !groups.is_empty() && !groups.iter().any(|g| allowed_sync_groups.contains(g))
         };
-        let mut keys: BTreeSet<RowKey> = self
-            .export_confirmed_rows(true)?
-            .into_iter()
-            .filter(|(_, r)| unauthorized(&r.sync_groups))
-            .map(|(k, _)| k)
-            .collect();
+        let mut keys = BTreeSet::new();
+        // Rows the user may still read, whatever group a pending write shows them in.
+        let mut kept = BTreeSet::new();
+        for (k, r) in self.export_confirmed_rows(true)? {
+            if unauthorized(&r.sync_groups) {
+                keys.insert(k);
+            } else if !r.is_deleted() {
+                kept.insert(k);
+            }
+        }
         for ov in std::iter::once(&self.overlay).chain(self.named_overlays.values()) {
             for (k, r) in ov.overlay_rows() {
-                if unauthorized(&r.decode().sync_groups) {
+                if !kept.contains(k) && unauthorized(&r.decode().sync_groups) {
                     keys.insert(k.clone());
                 }
             }
@@ -1887,7 +2174,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             confirmed_head,
             schema,
             &self.commands,
-            |key| get_confirmed_row(memtable, objects, manifest, footer_cache, key),
+            |key| overlay_base(memtable, objects, manifest, footer_cache, key),
         )
     }
 
@@ -1911,7 +2198,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
         for ov in self.named_overlays.values_mut() {
             if ov.pending_len() > 0 || !ov.layer().is_empty() {
                 ov.rebase(done_ids, confirmed_head, schema, commands, |key| {
-                    get_confirmed_row(memtable, objects, manifest, footer_cache, key)
+                    overlay_base(memtable, objects, manifest, footer_cache, key)
                 })?;
             }
         }
@@ -1932,7 +2219,7 @@ impl<O: ObjectStore, W: WalStore> SyncbaseEngine<O, W> {
             &self.commands,
             None,
             ev,
-            self.manifest.replica,
+            &mut Clashes::default(),
         )?;
         let touched = self.commit_staged(staged);
         self.flushed_bases.commit(&self.schema, bases);
@@ -2026,7 +2313,6 @@ fn logged_event(ev: &CommittedEvent, expanded: Vec<MutationOp>) -> Cow<'_, Commi
         // Groups a batch assigned are ops of the expansion.
         op: MutationOp::Batch { model, id, ops: expanded, sync_groups: None },
         sync_groups: ev.sync_groups.clone(),
-        coalesced_client_event_ids: ev.coalesced_client_event_ids.clone(),
         partition_id: ev.partition_id.clone(),
     })
 }
@@ -2107,6 +2393,68 @@ impl FlushedBases {
     }
 }
 
+/// `row` belongs to another partition than `partition`.
+fn foreign(row: &RowState, partition: Option<&String>) -> bool {
+    row.partition.as_ref().zip(partition).is_some_and(|(a, b)| a != b)
+}
+
+/// How rows of different partitions with one ID were settled. Their fields are never merged:
+/// of two live rows the one whose partition sorts first is kept, and a deleted one gives way.
+#[derive(Debug, Default)]
+struct Clashes {
+    /// Per row: the partition shown and the one hidden.
+    found: BTreeMap<RowKey, (String, String)>,
+    /// Rows an event was skipped for.
+    skipped: BTreeSet<RowKey>,
+    /// An event replaced a held row of another partition.
+    replaced: bool,
+}
+
+/// Clashes kept for a host that never takes them.
+const MAX_CLASHES: usize = 100;
+
+impl Clashes {
+    fn note(&mut self, key: &RowKey, a: &str, b: &str) {
+        self.found.insert(key.clone(), (a.min(b).into(), a.max(b).into()));
+    }
+
+    fn report(&mut self, other: Clashes) {
+        let room = MAX_CLASHES.saturating_sub(self.found.len());
+        self.found.extend(other.found.into_iter().take(room));
+    }
+
+    /// Whether `row` takes the place of `held`, a row of another partition.
+    fn prefers(&mut self, key: &RowKey, held: &RowState, row: &RowState) -> bool {
+        match (held.is_deleted(), row.is_deleted(), &held.partition, &row.partition) {
+            (false, false, Some(a), Some(b)) => {
+                self.note(key, a, b);
+                b < a
+            }
+            (held_deleted, deleted, ..) => held_deleted && !deleted,
+        }
+    }
+
+    fn one_per_id(&mut self, rows: Vec<(RowKey, RowState)>) -> Vec<(RowKey, RowState)> {
+        let mut at: BTreeMap<RowKey, usize> = BTreeMap::new();
+        let mut out: Vec<(RowKey, RowState)> = Vec::with_capacity(rows.len());
+        for (key, row) in rows {
+            match at.get(&key) {
+                Some(&i) if foreign(&out[i].1, row.partition.as_ref()) => {
+                    if self.prefers(&key, &out[i].1, &row) {
+                        out[i].1 = row;
+                    }
+                }
+                Some(&i) => out[i].1.merge_from(&row),
+                None => {
+                    at.insert(key.clone(), out.len());
+                    out.push((key, row));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Expand and apply one confirmed event without mutating `layer`; `incoming`
 /// is the schema unless the event is in the log already. Base rows
 /// resolve from `staged` (earlier events of the same batch) first, then from
@@ -2123,7 +2471,7 @@ fn stage_event<O: ObjectStore>(
     commands: &CommandRegistry,
     incoming: Option<&SchemaDescriptor>,
     ev: &CommittedEvent,
-    replica: bool,
+    clashes: &mut Clashes,
 ) -> Result<Vec<MutationOp>> {
     let resolve = |staged: &StagedRows, key: &RowKey| -> Result<Option<RowState>> {
         match staged.get(key) {
@@ -2169,7 +2517,7 @@ fn stage_event<O: ObjectStore>(
             }
             // A replica lacks rows the server has (evicted, a slice not loaded):
             // what an op other than a put makes of one is incomplete (RFC 0004 10.9).
-            .unwrap_or_else(|| if replica { RowState::absent() } else { RowState::default() });
+            .unwrap_or_else(|| if manifest.replica { RowState::absent() } else { RowState::default() });
             if reaches_seq(&base, ev.seq) {
                 tied.insert(key.clone(), base.clone());
             }
@@ -2177,21 +2525,35 @@ fn stage_event<O: ObjectStore>(
         }
         let row = local.get_mut(&key).expect("staged row");
         if let Some(pid) = &ev.partition_id {
-            // A cross-partition move is a delete in the source partition and a
-            // put in the destination, on independent streams: a delete from
-            // another partition than the one whose put made the live row is
-            // the move's, and never removes the row the destination made.
-            if matches!(prim, MutationOp::Delete { .. })
-                && !row.is_deleted()
-                && row.partition.as_ref().is_some_and(|own| own != pid)
-            {
-                continue;
+            if foreign(row, Some(pid)) {
+                let held = row.partition.clone().unwrap_or_default();
+                let live = !row.is_deleted();
+                let delete = matches!(prim, MutationOp::Delete { .. });
+                if live && !delete {
+                    clashes.note(&key, &held, pid);
+                }
+                // Only a put carries the whole row to show instead of a live one.
+                if delete || live && (*pid > held || !matches!(prim, MutationOp::Put { .. })) {
+                    clashes.skipped.insert(key);
+                    continue;
+                }
+                *row = if manifest.replica { RowState::absent() } else { RowState::default() };
+                tied.remove(&key);
+                clashes.replaced = true;
             }
-        }
-        apply_primitive_op(row, ev.seq, prim)?;
-        if let (MutationOp::Put { .. }, Some(pid)) = (prim, &ev.partition_id) {
             row.partition = Some(pid.clone());
         }
+        apply_primitive_op(row, ev.seq, prim)?;
+    }
+    if ev.partition_id.is_some() {
+        local.retain(|key, row| {
+            let kept = !foreign(row, ev.partition_id.as_ref());
+            if !kept {
+                local_bases.remove(key);
+                tied.remove(key);
+            }
+            kept
+        });
     }
     if let Some(groups) = &ev.sync_groups {
         if let Some(row) = local.get_mut(&primary) {
@@ -2252,7 +2614,8 @@ fn decode_replay_keys(bytes: &[u8]) -> Result<Vec<RowKey>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mutation::CommandHandler;
+    use crate::ids::{name_of, rid};
+    use crate::mutation::{CommandHandler, Route};
     use crate::protocol::RejectedEvent;
     use crate::schema::{FieldSchema, FieldType, IndexSchema, LoadStrategy, ModelSchema};
     use crate::storage::{MemoryObjectStore, MemoryWalStore};
@@ -2371,7 +2734,7 @@ mod tests {
                 Some("c1".into()),
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: f1,
                     sync_groups: vec!["team:eng".into()],
                 },
@@ -2386,7 +2749,7 @@ mod tests {
                 Some("c2".into()),
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t2".into(),
+                    id: rid("t2"),
                     fields: f2,
                     sync_groups: vec!["team:design".into()],
                 },
@@ -2405,7 +2768,7 @@ mod tests {
                 None,
                 MutationOp::Patch {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: patch,
                     sync_groups: None,
                 },
@@ -2416,7 +2779,7 @@ mod tests {
                 None,
                 MutationOp::Delete {
                     model: "Todo".into(),
-                    id: "t2".into(),
+                    id: rid("t2"),
                     sync_groups: None,
                 },
             )
@@ -2425,13 +2788,13 @@ mod tests {
         assert_eq!(seg2.row_count, 2);
 
         // Verify range-read lookup across both segments.
-        let t1 = engine.get("Todo", "t1").unwrap().unwrap();
+        let t1 = engine.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(
             t1.scalar_field("title"),
             Some(&Value::String("Ship segments v2".into()))
         );
         assert_eq!(t1.scalar_field("votes"), Some(&Value::I64(1)));
-        assert!(engine.get("Todo", "t2").unwrap().is_none());
+        assert!(engine.get("Todo", &rid("t2")).unwrap().is_none());
 
         // Verify posting-list FK scan + sync group filter.
         let mut filter = SyncFilter::default();
@@ -2440,7 +2803,7 @@ mod tests {
             .scan_index("Todo", "teamId", "eng", Some(&filter))
             .unwrap();
         assert_eq!(eng_todos.len(), 1);
-        assert_eq!(eng_todos[0].0.id, "t1");
+        assert_eq!(eng_todos[0].0.id, rid("t1"));
 
         // Compact all segments with watermark high enough to prune t2 tombstone.
         let compacted = engine
@@ -2451,7 +2814,7 @@ mod tests {
         assert_eq!(compacted.row_count, 1);
         assert_eq!(engine.manifest().segments.len(), 1);
         assert_eq!(
-            engine.get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            engine.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("Ship segments v2".into()))
         );
     }
@@ -2475,15 +2838,15 @@ mod tests {
                     seq: 1,
                     client_event_id: None,
                     sync_groups: None,
-                    coalesced_client_event_ids: None,
                     partition_id: None,
                     op: MutationOp::Put {
                         model: "Todo".into(),
-                        id: "t1".into(),
+                        id: rid("t1"),
                         fields: f,
                         sync_groups: vec!["team:eng".into()],
                     },
                 }],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2497,7 +2860,7 @@ mod tests {
                 MutationOp::Command {
                     name: "incrementVotes".into(),
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     payload: Value::I64(3),
                     sync_groups: None,
                 },
@@ -2508,7 +2871,7 @@ mod tests {
                 "local-2",
                 MutationOp::CrdtUpdate {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     field: "body".into(),
                     update: b"local-".to_vec(),
                     sync_groups: None,
@@ -2522,14 +2885,14 @@ mod tests {
                 "local-bad",
                 MutationOp::Patch {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: bad_patch,
                     sync_groups: None,
                 },
             )
             .unwrap();
 
-        let optimistic = engine.get("Todo", "t1").unwrap().unwrap();
+        let optimistic = engine.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(optimistic.scalar_field("votes"), Some(&Value::I64(13)));
         assert_eq!(
             optimistic.scalar_field("title"),
@@ -2550,12 +2913,11 @@ mod tests {
                         seq: 2,
                         client_event_id: Some("other-user-1".into()),
                         sync_groups: None,
-                        coalesced_client_event_ids: None,
                         partition_id: None,
                         op: MutationOp::Command {
                             name: "incrementVotes".into(),
                             model: "Todo".into(),
-                            id: "t1".into(),
+                            id: rid("t1"),
                             payload: Value::I64(5),
                             sync_groups: None,
                         },
@@ -2564,17 +2926,17 @@ mod tests {
                         seq: 3,
                         client_event_id: Some("other-user-2".into()),
                         sync_groups: None,
-                        coalesced_client_event_ids: None,
                         partition_id: None,
                         op: MutationOp::CrdtUpdate {
                             model: "Todo".into(),
-                            id: "t1".into(),
+                            id: rid("t1"),
                             field: "body".into(),
                             update: b"remote-".to_vec(),
                             sync_groups: None,
                         },
                     },
                 ],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2582,7 +2944,7 @@ mod tests {
         // - votes = 10 + 5 (server) + 3 (replayed semantic command!) = 18
         // - title reverted cleanly back to "Initial" because local-bad was rejected
         // - CRDT body contains BOTH remote- and local- deltas!
-        let rebased = engine.get("Todo", "t1").unwrap().unwrap();
+        let rebased = engine.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(rebased.scalar_field("votes"), Some(&Value::I64(18)));
         assert_eq!(
             rebased.scalar_field("title"),
@@ -2607,22 +2969,22 @@ mod tests {
                     seq: 4,
                     client_event_id: Some("local-2".into()),
                     sync_groups: None,
-                    coalesced_client_event_ids: None,
                     partition_id: None,
                     op: MutationOp::CrdtUpdate {
                         model: "Todo".into(),
-                        id: "t1".into(),
+                        id: rid("t1"),
                         field: "body".into(),
                         update: b"local-".to_vec(),
                         sync_groups: None,
                     },
                 }],
+                ..Default::default()
             })
             .unwrap();
         engine.flush_l0().unwrap();
         engine.compact_all(0, Some(&ConcatCrdtMerger)).unwrap();
 
-        let after_compact = engine.get("Todo", "t1").unwrap().unwrap();
+        let after_compact = engine.get("Todo", &rid("t1")).unwrap().unwrap();
         match &after_compact.fields.get("body").unwrap().value {
             FieldValue::Crdt(crdt) => {
                 assert_eq!(crdt.checkpoint, b"remote-local-");
@@ -2648,7 +3010,7 @@ mod tests {
                 None,
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: f1,
                     sync_groups: vec!["team:eng".into()],
                 },
@@ -2665,7 +3027,7 @@ mod tests {
                 None,
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t2".into(),
+                    id: rid("t2"),
                     fields: f2,
                     sync_groups: vec!["team:eng".into()],
                 },
@@ -2684,7 +3046,7 @@ mod tests {
                 "op-move-t1",
                 MutationOp::Patch {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: move_t1,
                     sync_groups: Some(vec!["team:design".into()]),
                 },
@@ -2695,7 +3057,7 @@ mod tests {
                 "op-del-t2",
                 MutationOp::Delete {
                     model: "Todo".into(),
-                    id: "t2".into(),
+                    id: rid("t2"),
                     sync_groups: None,
                 },
             )
@@ -2709,7 +3071,7 @@ mod tests {
                 "op-new-t3",
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t3".into(),
+                    id: rid("t3"),
                     fields: f3,
                     sync_groups: vec!["team:eng".into()],
                 },
@@ -2737,7 +3099,7 @@ mod tests {
             .scan_index("Todo", "teamId", "eng", None)
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(eng_ids, vec!["t3"]);
 
@@ -2745,7 +3107,7 @@ mod tests {
             .scan_index("Todo", "teamId", "design", None)
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(design_ids, vec!["t1"]);
 
@@ -2768,23 +3130,23 @@ mod tests {
             .scan_sync_group("team:eng", Some("Todo"))
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(sg_eng, vec!["t3"]);
         let sg_design: Vec<String> = engine
             .scan_sync_group("team:design", Some("Todo"))
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(sg_design, vec!["t1"]);
 
         // Bounded range scan sees merged layers with tombstones removed.
         let ranged: Vec<String> = engine
-            .scan_range("Todo", Some("t1"), Some("t4"), Some(10), None)
+            .scan_range("Todo", Some(&rid("t1")), Some(&rid("t4")), Some(10), None)
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(ranged, vec!["t1", "t3"]);
 
@@ -2794,7 +3156,7 @@ mod tests {
             .scan_index("Todo", "teamId", "eng", None)
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(confirmed_eng, vec!["t1", "t2"]);
 
@@ -2813,6 +3175,7 @@ mod tests {
                     },
                 ],
                 events: vec![],
+                ..Default::default()
             })
             .unwrap();
 
@@ -2821,7 +3184,7 @@ mod tests {
             .scan_index("Todo", "teamId", "eng", None)
             .unwrap()
             .into_iter()
-            .map(|(k, _)| k.id)
+            .map(|(k, _)| name_of(&k.id))
             .collect();
         assert_eq!(after_eng, vec!["t1", "t2", "t3"]);
         assert!(engine
@@ -2848,7 +3211,7 @@ mod tests {
                 None,
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: f1,
                     sync_groups: vec!["team:eng".into()],
                 },
@@ -2869,7 +3232,7 @@ mod tests {
                 MutationOp::Command {
                     name: "incrementVotes".into(),
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     payload: Value::I64(4),
                     sync_groups: None,
                 },
@@ -2883,7 +3246,7 @@ mod tests {
                 "da-2",
                 MutationOp::Patch {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: p_review,
                     sync_groups: None,
                 },
@@ -2897,7 +3260,7 @@ mod tests {
                 "sb-1",
                 MutationOp::Delete {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     sync_groups: None,
                 },
             )
@@ -2911,12 +3274,12 @@ mod tests {
         assert_eq!(draft_view.count_index("Todo", "status", "review", None).unwrap(), 1);
         assert_eq!(draft_view.count_index("Todo", "status", "todo", None).unwrap(), 0);
         assert_eq!(
-            draft_view.get("Todo", "t1").unwrap().unwrap().scalar_field("votes"),
+            draft_view.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("votes"),
             Some(&Value::I64(14))
         );
 
         let sandbox_view = engine.overlay_view("sandbox-b").unwrap();
-        assert!(sandbox_view.get("Todo", "t1").unwrap().is_none());
+        assert!(sandbox_view.get("Todo", &rid("t1")).unwrap().is_none());
         assert_eq!(sandbox_view.count_index("Todo", "teamId", "eng", None).unwrap(), 0);
 
         // Server commits another user's incrementVotes(+5) -> named overlays automatically rebase!
@@ -2928,21 +3291,21 @@ mod tests {
                     seq: 2,
                     client_event_id: Some("remote-1".into()),
                     sync_groups: None,
-                    coalesced_client_event_ids: None,
                     partition_id: None,
                     op: MutationOp::Command {
                         name: "incrementVotes".into(),
                         model: "Todo".into(),
-                        id: "t1".into(),
+                        id: rid("t1"),
                         payload: Value::I64(5),
                         sync_groups: None,
                     },
                 }],
+                ..Default::default()
             })
             .unwrap();
 
         // draft-a rebased cleanly: 10 + 5 (server) + 4 (draft-a) = 19, still in "review".
-        let draft_after = engine.overlay_view("draft-a").unwrap().get("Todo", "t1").unwrap().unwrap();
+        let draft_after = engine.overlay_view("draft-a").unwrap().get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(draft_after.scalar_field("votes"), Some(&Value::I64(19)));
         assert_eq!(
             draft_after.scalar_field("status"),
@@ -2961,7 +3324,7 @@ mod tests {
         // Default engine view now sees draft-a's edits & indexes!
         assert_eq!(engine.count_index("Todo", "status", "review", None).unwrap(), 1);
         assert_eq!(
-            engine.get("Todo", "t1").unwrap().unwrap().scalar_field("votes"),
+            engine.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("votes"),
             Some(&Value::I64(19))
         );
         assert_eq!(engine.pending_mutations().len(), 2);
@@ -3017,7 +3380,7 @@ mod tests {
                 None,
                 MutationOp::Put {
                     model: "Todo".into(),
-                    id: "t1".into(),
+                    id: rid("t1"),
                     fields: f1,
                     sync_groups: vec![],
                 },
@@ -3093,7 +3456,7 @@ mod tests {
         assert_eq!(compacted.schema_version, 2);
         assert_eq!(engine.schema_version(), 2);
 
-        let row = engine.get("Todo", "t1").unwrap().unwrap();
+        let row = engine.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(
             row.scalar_field("title"),
             Some(&Value::String("Migrate segments".into()))
@@ -3104,10 +3467,10 @@ mod tests {
         // Newly added posting index on `priority` AND backfilled sync-group posting work immediately!
         let by_prio = engine.scan_index("Todo", "priority", "1", None).unwrap();
         assert_eq!(by_prio.len(), 1);
-        assert_eq!(by_prio[0].0.id, "t1");
+        assert_eq!(by_prio[0].0.id, rid("t1"));
         let by_sg = engine.scan_sync_group("team:eng", Some("Todo")).unwrap();
         assert_eq!(by_sg.len(), 1);
-        assert_eq!(by_sg[0].0.id, "t1");
+        assert_eq!(by_sg[0].0.id, rid("t1"));
     }
 
     #[test]
@@ -3148,7 +3511,7 @@ mod tests {
         f.insert("title".into(), Value::String(title.into()));
         MutationOp::Put {
             model: "Todo".into(),
-            id: id.into(),
+            id: rid(id),
             fields: f,
             sync_groups: groups.iter().map(|g| g.to_string()).collect(),
         }
@@ -3159,7 +3522,7 @@ mod tests {
         f.insert("title".into(), Value::String(title.into()));
         MutationOp::Patch {
             model: "Todo".into(),
-            id: id.into(),
+            id: rid(id),
             fields: f,
             sync_groups: None,
         }
@@ -3168,7 +3531,7 @@ mod tests {
     fn del(id: &str) -> MutationOp {
         MutationOp::Delete {
             model: "Todo".into(),
-            id: id.into(),
+            id: rid(id),
             sync_groups: None,
         }
     }
@@ -3178,6 +3541,7 @@ mod tests {
             events,
             rejected: vec![],
             head_seq,
+            ..Default::default()
         }
     }
 
@@ -3215,11 +3579,11 @@ mod tests {
         e.commit_authoritative(None, put("t1", "a", &[])).unwrap();
         e.commit_authoritative(None, del("t1")).unwrap();
         e.commit_authoritative(None, patch("t1", "late")).unwrap();
-        assert!(e.get("Todo", "t1").unwrap().is_none());
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
         e.flush_l0().unwrap();
-        assert!(e.get("Todo", "t1").unwrap().is_none());
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
         e.commit_authoritative(None, put("t1", "again", &[])).unwrap();
-        let row = e.get("Todo", "t1").unwrap().unwrap();
+        let row = e.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(row.scalar_field("title"), Some(&Value::String("again".into())));
         assert_eq!(row.recreated_seq, 4);
     }
@@ -3242,7 +3606,7 @@ mod tests {
                     MutationOp::Command {
                         name: "missing".into(),
                         model: "Todo".into(),
-                        id: "t1".into(),
+                        id: rid("t1"),
                         payload: Value::Null,
                         sync_groups: None,
                     },
@@ -3255,40 +3619,39 @@ mod tests {
         assert_eq!(e.wal().load_manifest().unwrap(), before_manifest);
         assert_eq!(e.pending_mutations().len(), 1);
         assert_eq!(
-            e.confirmed_view().get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            e.confirmed_view().get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("a".into()))
         );
         assert_eq!(
-            e.get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            e.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("local".into()))
         );
     }
 
     #[test]
-    fn coalesced_client_ids_drop_pending_and_batch_ops_apply() {
+    fn a_batch_event_applies_its_ops() {
         let mut e = new_engine();
         e.apply_local("c1", MutationOp::CrdtUpdate {
             model: "Todo".into(),
-            id: "t1".into(),
+            id: rid("t1"),
             field: "body".into(),
             update: b"a".to_vec(),
             sync_groups: None,
         })
         .unwrap();
-        e.apply_local("c2", patch("t1", "x")).unwrap();
-        assert_eq!(e.pending_mutations().len(), 2);
+        assert_eq!(e.pending_mutations().len(), 1);
 
-        let mut ev = CommittedEvent::new(
+        let ev = CommittedEvent::new(
             1,
             Some("c1".into()),
             MutationOp::Batch {
                 model: "Todo".into(),
-                id: "t1".into(),
+                id: rid("t1"),
                 ops: vec![
                     put("t1", "x", &[]),
                     MutationOp::CrdtUpdate {
                         model: "Todo".into(),
-                        id: "t1".into(),
+                        id: rid("t1"),
                         field: "body".into(),
                         update: b"a".to_vec(),
                         sync_groups: None,
@@ -3297,17 +3660,15 @@ mod tests {
                 sync_groups: Some(vec!["team:eng".into()]),
             },
         );
-        ev.coalesced_client_event_ids = Some(vec!["c2".into()]);
         // JSON round-trip with TS field names.
         let json = serde_json::to_string(&ev).unwrap();
-        assert!(json.contains("\"coalescedClientEventIds\":[\"c2\"]"));
         assert!(json.contains("\"op\":\"batch\""));
         assert!(!json.contains("partitionId"));
         let ev: CommittedEvent = serde_json::from_str(&json).unwrap();
 
         e.apply_server_batch(&batch_of(1, vec![ev])).unwrap();
         assert!(e.pending_mutations().is_empty());
-        let row = e.get("Todo", "t1").unwrap().unwrap();
+        let row = e.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(row.scalar_field("title"), Some(&Value::String("x".into())));
         assert!(row.sync_groups.contains("team:eng"));
         assert_eq!(e.scan_sync_group("team:eng", None).unwrap().len(), 1);
@@ -3316,17 +3677,17 @@ mod tests {
         // explicit groups (t3), not to rows that set their own (t2).
         let multi = MutationOp::Batch {
             model: "Todo".into(),
-            id: "t1-log".into(),
+            id: rid("t1-log"),
             ops: vec![put("t2", "y", &["team:design"]), patch("t3", "z")],
             sync_groups: Some(vec!["team:ops".into()]),
         };
         e.commit_authoritative(None, multi).unwrap();
         assert_eq!(e.head_seq(), 2);
-        let t2 = e.get("Todo", "t2").unwrap().unwrap();
+        let t2 = e.get("Todo", &rid("t2")).unwrap().unwrap();
         assert_eq!(t2.sync_groups, ["team:design".to_string()].into());
-        let t3 = e.get("Todo", "t3").unwrap().unwrap();
+        let t3 = e.get("Todo", &rid("t3")).unwrap().unwrap();
         assert_eq!(t3.sync_groups, ["team:ops".to_string()].into());
-        assert!(e.get_raw_confirmed("Todo", "t1-log").unwrap().is_none());
+        assert!(e.get_raw_confirmed("Todo", &rid("t1-log")).unwrap().is_none());
     }
 
     #[test]
@@ -3334,10 +3695,8 @@ mod tests {
         let json = r#"{"seq":5,"clientEventId":null,"op":{"op":"delete","model":"Todo","id":"t1"}}"#;
         let ev: CommittedEvent = serde_json::from_str(json).unwrap();
         assert_eq!(ev.sync_groups, None);
-        assert_eq!(ev.coalesced_client_event_ids, None);
         let out = serde_json::to_string(&ev).unwrap();
         assert!(!out.contains("\"syncGroups\""));
-        assert!(!out.contains("coalescedClientEventIds"));
     }
 
     #[test]
@@ -3348,14 +3707,14 @@ mod tests {
             "bad",
             MutationOp::Batch {
                 model: "Todo".into(),
-                id: "t1".into(),
+                id: rid("t1"),
                 ops: vec![
                     patch("t1", "b"),
                     put("other", "c", &[]),
                     MutationOp::Command {
                         name: "missing".into(),
                         model: "Todo".into(),
-                        id: "t1".into(),
+                        id: rid("t1"),
                         payload: Value::Null,
                         sync_groups: None,
                     },
@@ -3364,14 +3723,39 @@ mod tests {
             },
         );
         assert!(err.is_err());
-        assert!(e.get("Todo", "other").unwrap().is_none());
+        assert!(e.get("Todo", &rid("other")).unwrap().is_none());
         assert_eq!(e.pending_mutations().len(), 1);
         assert_eq!(
-            e.get("Todo", "t1").unwrap().unwrap().scalar_field("title"),
+            e.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("a".into()))
         );
         let (p, _) = e.apply_local("next", patch("t1", "d")).unwrap();
         assert_eq!(p.local_seq, 2);
+    }
+
+    #[test]
+    fn a_write_put_back_keeps_its_place_among_the_pending_ones() {
+        let mut e = new_engine();
+        let title = |e: &SyncbaseEngine<_, _>| e.get("Todo", &rid("t1")).unwrap().unwrap().scalar_field("title").cloned();
+        let saved = |op, seq| LocalWrite { local_seq: Some(seq), ..LocalWrite::from(op) };
+        // Reopened with one saved write: the next one is numbered after it.
+        e.apply_local("four", saved(put("t1", "four", &[]), 4)).unwrap();
+        assert_eq!(e.apply_local("five", patch("t1", "five")).unwrap().0.local_seq, 5);
+        // One from before them goes below both, and later writes still come last.
+        let mut votes = BTreeMap::from([("title".into(), Value::String("two".into()))]);
+        votes.insert("votes".into(), Value::I64(2));
+        let two = MutationOp::Put { model: "Todo".into(), id: rid("t1"), fields: votes, sync_groups: vec![] };
+        let (_, affected) = e.apply_local("two", saved(two, 2)).unwrap();
+        assert_eq!(affected.len(), 1);
+        let order = |e: &SyncbaseEngine<_, _>| e.pending_mutations().iter().map(|p| (p.local_seq, p.client_event_id.clone())).collect::<Vec<_>>();
+        assert_eq!(order(&e), [(2, "two".into()), (4, "four".into()), (5, "five".into())]);
+        assert_eq!(title(&e), Some(Value::String("five".into())));
+        // One that does not apply changes nothing.
+        let unknown = MutationOp::Command { name: "missing".into(), model: "Todo".into(), id: rid("t1"), payload: Value::Null, sync_groups: None };
+        assert!(e.apply_local("three", saved(unknown, 3)).is_err());
+        assert_eq!(order(&e).len(), 3);
+        assert_eq!(e.apply_local("six", patch("t1", "six")).unwrap().0.local_seq, 6);
+        assert_eq!(title(&e), Some(Value::String("six".into())));
     }
 
     #[test]
@@ -3382,7 +3766,7 @@ mod tests {
         let cmd = MutationOp::Command {
             name: "capped".into(),
             model: "Todo".into(),
-            id: "t1".into(),
+            id: rid("t1"),
             payload: Value::Null,
             sync_groups: None,
         };
@@ -3393,16 +3777,346 @@ mod tests {
         f.insert("votes".into(), Value::I64(10));
         let set_votes = MutationOp::Patch {
             model: "Todo".into(),
-            id: "t1".into(),
+            id: rid("t1"),
             fields: f,
             sync_groups: None,
         };
         e.apply_server_batch(&batch_of(2, vec![CommittedEvent::new(2, None, set_votes)]))
             .unwrap();
         assert_eq!(e.pending_mutations().len(), 2);
-        let row = e.get("Todo", "t1").unwrap().unwrap();
+        let row = e.get("Todo", &rid("t1")).unwrap().unwrap();
         assert_eq!(row.scalar_field("votes"), Some(&Value::I64(10)));
         assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+    }
+
+    #[test]
+    fn partition_fields_follow_source_order_across_hydration_and_reopen() {
+        let mut e = new_engine();
+        e.replace_replica(vec![], 1000, BTreeMap::from([("A".into(), 5), ("B".into(), 1000)]), Coverage::default()).unwrap();
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, 70, &put("slice", "partial", &[])).unwrap();
+        row.partition = Some("A".into());
+        let page = vec![(RowKey::new("Todo", rid("slice")), row)];
+        e.hydrate_partial_rows(page.clone()).unwrap();
+        assert_eq!(e.manifest().partition_seqs["A"], 5);
+        let update = |seq, title: &str| {
+            let mut event = CommittedEvent::new(seq, None, patch("slice", title));
+            event.partition_id = Some("A".into());
+            let mut batch = batch_of(1000, vec![event]);
+            batch.partition_seqs = Some(BTreeMap::from([("A".into(), seq)]));
+            batch
+        };
+        e.apply_server_batch(&update(6, "older")).unwrap();
+        assert_eq!(e.get("Todo", &rid("slice")).unwrap().unwrap(), page[0].1);
+        let mut e = reopen(e);
+        e.hydrate_partial_rows(page.clone()).unwrap();
+        assert_eq!(e.get("Todo", &rid("slice")).unwrap().unwrap(), page[0].1);
+        e.apply_server_batch(&update(71, "newer")).unwrap();
+        assert_eq!(e.head_seq(), 1000);
+        let row = reopen(e).get("Todo", &rid("slice")).unwrap().unwrap();
+        assert_eq!(row.fields["title"].seq, 71);
+        assert_eq!(row.scalar_field("title"), Some(&Value::String("newer".into())));
+    }
+
+    #[test]
+    fn uncovered_rows_are_the_live_rows_in_no_list_the_newest_first() {
+        let mut e = replica_engine();
+        let teams = [Some("a"), Some("b"), Some("a\u{1f}x"), None];
+        let status = [Some("x"), Some("y"), Some("x\u{1f}x"), None];
+        for i in 0..64usize {
+            let mut fields = BTreeMap::from([("title".to_string(), Value::String("t".into()))]);
+            for (field, values) in [("teamId", teams[i % 4]), ("status", status[i / 4 % 4])] {
+                fields.extend(values.map(|v| (field.to_string(), Value::String(v.into()))));
+            }
+            e.commit_authoritative(None, MutationOp::Put { model: "Todo".into(), id: rid(&format!("r{i:02}")), fields, sync_groups: vec![] }).unwrap();
+            if i % 20 == 19 {
+                e.flush_l0().unwrap();
+            }
+        }
+        // Flushed rows that moved to another list, and that went.
+        for i in 0..8 {
+            let fields = BTreeMap::from([("teamId".to_string(), Value::String("b".into()))]);
+            e.commit_authoritative(None, MutationOp::Patch { model: "Todo".into(), id: rid(&format!("r{i:02}")), fields, sync_groups: None }).unwrap();
+        }
+        e.commit_authoritative(None, del("r11")).unwrap();
+        let slice = |index: &str, key: &str| ("Todo".to_string(), index.to_string(), key.to_string());
+        let one = rid("r30");
+        for lists in [vec![], vec![slice("teamId", "a")], vec![slice("teamId", "b"), slice("status", "x"), slice("id", &one)],
+            vec![slice("team_status", "a\u{1f}x\u{1f}x"), slice("teamId", "none")], vec![slice("gone", "a")]] {
+            let held: BTreeSet<RowKey> = lists.iter().flat_map(|(m, index, key)| match index.as_str() {
+                "id" => vec![RowKey::new(m, key)],
+                _ => e.confirmed_view().scan_index(m, index, key, None).unwrap().into_iter().map(|(k, _)| k).collect(),
+            }).collect();
+            let mut rows = e.confirmed_view().scan_model("Todo", None).unwrap();
+            rows.retain(|(k, _)| !held.contains(k));
+            rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.updated_seq));
+            let want: Vec<RowKey> = rows.into_iter().map(|(k, _)| k).collect();
+            assert!(!want.is_empty() && (lists.is_empty() || lists[0].1 == "gone" || want.len() < 63), "{lists:?}");
+            assert_eq!(e.uncovered_rows(&["Todo".into()], &lists).unwrap(), want, "{lists:?}");
+        }
+    }
+
+    #[test]
+    fn a_replica_knows_after_a_restart_which_groups_and_lists_it_holds() {
+        let row = |id: &str, seq: u64, team: &str, group: &str| {
+            let mut row = RowState::default();
+            let MutationOp::Put { model, id, mut fields, sync_groups } = put(id, id, &[group]) else { unreachable!() };
+            fields.insert("teamId".into(), Value::String(team.into()));
+            apply_primitive_op(&mut row, seq, &MutationOp::Put { model, id: id.clone(), fields, sync_groups }).unwrap();
+            (RowKey { model: "Todo".into(), id }, row)
+        };
+        let slice = |index: &str, key: &str| ("Todo".to_string(), index.to_string(), key.to_string());
+        let groups = |names: &[&str]| names.iter().map(|g| g.to_string()).collect::<BTreeSet<_>>();
+        let mut e = replica_engine();
+        assert!(e.confirm_groups(&groups(&[])).unwrap().1, "nothing was loaded yet");
+        // `id` names a row, not a list.
+        let coverage = Coverage { groups: Some(groups(&["a", "b"])), slices: vec![slice("teamId", "t1"), slice("id", &rid("w"))] };
+        let rows = vec![row("x", 1, "t1", "a"), row("y", 2, "t1", "b"), row("w", 3, "t3", "a")];
+        e.replace_replica(rows, 5, BTreeMap::from([("p".into(), 5)]), coverage).unwrap();
+        e.hydrate_slice(slice("teamId", "t2"), vec![row("z", 9, "t2", "a")]).unwrap();
+        assert_eq!(e.head_seq(), 5, "events up to the list's newest row are still to come");
+        let mut e = reopen(e);
+        let held = [slice("teamId", "t1"), slice("teamId", "t2"), slice("id", &rid("w"))];
+        assert_eq!(e.held_slices().unwrap(), held);
+
+        let (gone, lacks) = e.confirm_groups(&groups(&["a", "b"])).unwrap();
+        assert!(gone.is_empty() && !lacks && e.manifest().partition_seqs["p"] == 5);
+        let (gone, lacks) = e.confirm_groups(&groups(&["a"])).unwrap();
+        assert_eq!(gone.iter().map(|r| r.key.id.clone()).collect::<Vec<_>>(), [rid("y")]);
+        assert!(!lacks);
+        let mut e = reopen(e);
+        assert!(e.confirm_groups(&groups(&["a", "b"])).unwrap().1, "the rows of b are gone");
+
+        e.trim_replica(1, 1).unwrap();
+        // `t1` was loaded first, so it goes; of the rows left in no list `w` changed last.
+        assert_eq!(e.held_slices().unwrap(), held[1..]);
+        assert!(e.get("Todo", &rid("x")).unwrap().is_none());
+        let mut e = reopen(e);
+        assert_eq!(e.held_slices().unwrap(), held[1..]);
+        e.set_schema_version(e.schema_version()).unwrap();
+        assert!(!e.confirm_groups(&groups(&["a"])).unwrap().1);
+        e.set_schema_version(7).unwrap();
+        assert!(reopen(e).confirm_groups(&groups(&["a"])).unwrap().1, "the rows are of another schema");
+    }
+
+    fn from_partition(pid: &str, seq: u64, ops: Vec<MutationOp>) -> ServerBatch {
+        let first = seq + 1 - ops.len() as u64;
+        let events = ops.into_iter().zip(first..).map(|(op, seq)| {
+            let mut event = CommittedEvent::new(seq, None, op);
+            event.partition_id = Some(pid.into());
+            event
+        }).collect();
+        let mut batch = batch_of(seq, events);
+        batch.partition_seqs = Some(BTreeMap::from([(pid.into(), seq)]));
+        batch
+    }
+
+    fn row_in(pid: &str, seq: u64, title: &str) -> RowState {
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, seq, &put("x", title, &[])).unwrap();
+        row.partition = Some(pid.into());
+        row
+    }
+
+    fn x_clash() -> IdClash {
+        IdClash { key: RowKey::new("Todo", rid("x")), shown: "A".into(), hidden: "B".into() }
+    }
+
+    fn votes(id: &str, n: i64) -> MutationOp {
+        MutationOp::Patch {
+            model: "Todo".into(),
+            id: rid(id),
+            fields: BTreeMap::from([("votes".into(), Value::I64(n))]),
+            sync_groups: None,
+        }
+    }
+
+    #[test]
+    fn evictions_are_source_local() {
+        let mut e = replica_engine();
+        e.apply_server_batch(&from_partition("A", 4, vec![put("x", "new", &[])])).unwrap();
+        let mut e = reopen(e);
+        let key = RowKey::new("Todo", rid("x"));
+        let mut row = e.get("Todo", &rid("x")).unwrap().unwrap();
+        apply_primitive_op(&mut row, 70, &patch("x", "partial")).unwrap();
+        e.hydrate_partial_rows(vec![(key.clone(), row.clone())]).unwrap();
+        let eviction = |pid: &str, seq| crate::Eviction { key: key.clone(), partition_id: Some(pid.into()), seq: Some(seq) };
+        let mut page = batch_of(1001, vec![]);
+        page.partition_seqs = Some(BTreeMap::from([("A".into(), 69), ("B".into(), 1001)]));
+        page.evicted_keys = vec![eviction("A", 6), eviction("B", 1001)];
+        e.apply_server_batch(&page).unwrap();
+        let mut e = reopen(e);
+        assert_eq!(e.get("Todo", &rid("x")).unwrap(), Some(row));
+        page.partition_seqs.as_mut().unwrap().insert("A".into(), 71);
+        page.evicted_keys = vec![eviction("A", 71)];
+        e.apply_server_batch(&page).unwrap();
+        assert!(reopen(e).get("Todo", &rid("x")).unwrap().is_none());
+    }
+
+    /// Two partitions each write a row `x`. In every order of arrival, over a flush and a reopen
+    /// at every step, the row shown is one partition's own, the rest of each batch applies and
+    /// both cursors advance.
+    #[test]
+    fn a_clashing_id_never_mixes_rows_or_stops_a_batch() {
+        // B's clock is far ahead: comparing clocks would pick B.
+        let steps: [Vec<ServerBatch>; 2] = [
+            vec![
+                from_partition("A", 2, vec![put("x", "a", &[]), put("a1", "a1", &[])]),
+                from_partition("A", 4, vec![votes("x", 1), put("a2", "a2", &[])]),
+            ],
+            vec![
+                from_partition("B", 902, vec![put("x", "b", &[]), put("b1", "b1", &[])]),
+                from_partition("B", 904, vec![patch("x", "b!"), put("b2", "b2", &[])]),
+            ],
+        ];
+        for order in [[0, 0, 1, 1], [0, 1, 0, 1], [0, 1, 1, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 1, 0, 0]] {
+            // The browser host keeps the cursors itself and logs nothing: it only flushes.
+            for (host, restarts) in (0..27u32).map(|r| (false, r)).chain((0..27).map(|r| (true, r))) {
+                let at = |i: u32| restarts / 3u32.pow(i) % 3;
+                if host && (0..3).any(|i| at(i) > 1) { continue; } // The same run as its flush.
+                let mut e = replica_engine();
+                e.set_unlogged(host);
+                let mut next = [0, 0];
+                let (mut found, mut seen) = (Vec::new(), BTreeSet::new());
+                for (i, p) in order.into_iter().enumerate() {
+                    let mut batch = steps[p][next[p]].clone();
+                    if host {
+                        batch.partition_seqs = None;
+                        batch.source_filtered = true;
+                    }
+                    e.apply_server_batch(&batch).unwrap();
+                    next[p] += 1;
+                    seen.insert(p);
+                    found.extend(e.take_id_clashes());
+                    if i < 3 && at(i as u32) > 0 { e.flush_l0().unwrap(); }
+                    if i < 3 && at(i as u32) > 1 && !host { e = reopen(e); }
+                    let row = e.get("Todo", &rid("x")).unwrap().unwrap();
+                    let winner = usize::from(!seen.contains(&0));
+                    let ctx = format!("host {host} order {order:?} restarts {restarts} step {i}");
+                    assert_eq!(row.partition.as_deref(), Some(["A", "B"][winner]), "{ctx}");
+                    let title = if winner == 0 { "a" } else if next[1] == 1 { "b" } else { "b!" };
+                    assert_eq!(row.scalar_field("title"), Some(&Value::String(title.into())), "{ctx}");
+                    let n = (winner == 0 && next[0] == 2).then_some(Value::I64(1));
+                    assert_eq!(row.scalar_field("votes"), n.as_ref(), "{ctx}");
+                    assert_eq!(found.is_empty(), seen.len() < 2, "{ctx}");
+                }
+                assert!(found.iter().all(|c| *c == x_clash()));
+                for id in ["a1", "a2", "b1", "b2"] {
+                    assert!(e.get("Todo", &rid(id)).unwrap().is_some(), "{id}");
+                }
+                if host { e.flush_l0().unwrap(); } else {
+                    assert_eq!(e.manifest.partition_seqs, BTreeMap::from([("A".into(), 4), ("B".into(), 904)]));
+                }
+                assert_eq!(reopen(e).get("Todo", &rid("x")).unwrap().unwrap().partition.as_deref(), Some("A"));
+            }
+        }
+    }
+
+    #[test]
+    fn loads_and_snapshots_with_a_clashing_id_keep_one_whole_row() {
+        let key = RowKey::new("Todo", rid("x"));
+        let (a, b) = (row_in("A", 3, "a"), row_in("B", 900, "b"));
+        let y = (RowKey::new("Todo", rid("y")), row_in("B", 901, "y"));
+        for flushed in [false, true] {
+            for (held, loaded) in [(&a, &b), (&b, &a)] {
+                let mut e = replica_engine();
+                e.hydrate_partial_rows(vec![(key.clone(), held.clone())]).unwrap();
+                if flushed { e.flush_l0().unwrap(); }
+                assert!(e.take_id_clashes().is_empty());
+                e.hydrate_partial_rows(vec![(key.clone(), loaded.clone()), y.clone()]).unwrap();
+                assert_eq!(e.take_id_clashes(), vec![x_clash()]);
+                assert_eq!(e.get("Todo", &rid("x")).unwrap().as_ref(), Some(&a));
+                let e = reopen(e);
+                assert_eq!(e.get("Todo", &rid("x")).unwrap().as_ref(), Some(&a));
+                assert_eq!(e.get("Todo", &rid("y")).unwrap().as_ref(), Some(&y.1));
+            }
+        }
+        for rows in [[&a, &b], [&b, &a]] {
+            let rows: Vec<_> = rows.map(|r| (key.clone(), r.clone())).into_iter().chain([y.clone()]).collect();
+            let mut e = replica_engine();
+            e.hydrate_rows(&rows, Some(5)).unwrap();
+            assert_eq!(e.take_id_clashes(), vec![x_clash()]);
+            assert_eq!(reopen(e).get("Todo", &rid("x")).unwrap().as_ref(), Some(&a));
+            let mut e = replica_engine();
+            e.replace_replica(rows, 901, BTreeMap::from([("A".into(), 3), ("B".into(), 901)]), Coverage::default()).unwrap();
+            assert_eq!(e.take_id_clashes(), vec![x_clash()]);
+            assert_eq!(reopen(e).get("Todo", &rid("x")).unwrap().as_ref(), Some(&a));
+        }
+        // A page completing a patched row with a point read: the read's row may be the other one.
+        for (held, pid, seq) in [(None, "B", 950), (Some(&a), "B", 950), (Some(&b), "A", 9)] {
+            let mut e = replica_engine();
+            if let Some(held) = held { e.hydrate_partial_rows(vec![(key.clone(), held.clone())]).unwrap(); }
+            let read = if pid == "A" { &a } else { &b };
+            e.apply_server_page(&from_partition(pid, seq, vec![patch("x", "newer")]), vec![(key.clone(), read.clone())]).unwrap();
+            let row = reopen(e).get("Todo", &rid("x")).unwrap().unwrap();
+            let shown = if held.is_some() { "A" } else { "B" };
+            assert_eq!(row.partition.as_deref(), Some(shown), "{pid}");
+            assert_eq!(row.recreated_seq, if shown == "A" { 3 } else { 900 });
+        }
+    }
+
+    /// A deleted row gives its ID up, and is not a clash.
+    #[test]
+    fn a_deleted_row_gives_way_to_another_partition() {
+        for (first, second) in [("A", "B"), ("B", "A")] {
+            let mut e = replica_engine();
+            e.apply_server_batch(&from_partition(first, 9, vec![put("x", "old", &[]), votes("x", 7)])).unwrap();
+            e.flush_l0().unwrap();
+            // A delete in the other partition is not about the row held.
+            e.apply_server_batch(&from_partition(second, 1, vec![del("x")])).unwrap();
+            assert!(e.get("Todo", &rid("x")).unwrap().is_some());
+            e.apply_server_batch(&from_partition(first, 10, vec![del("x")])).unwrap();
+            e.apply_server_batch(&from_partition(second, 2, vec![put("x", "new", &[])])).unwrap();
+            assert!(e.take_id_clashes().is_empty());
+            let row = reopen(e).get("Todo", &rid("x")).unwrap().unwrap();
+            assert_eq!(row, row_in(second, 2, "new"));
+        }
+    }
+
+    #[test]
+    fn a_routed_write_goes_to_the_partition_of_the_row_shown() {
+        let write = |op, partition: Option<&str>, new_row: Option<&str>| LocalWrite {
+            op, partition: None, route: Some(Route { partition: partition.map(Into::into), data_partition: new_row.map(Into::into) }), local_seq: None,
+        };
+        let routed = |op| write(op, None, None);
+        let mut e = replica_engine();
+        e.apply_server_batch(&from_partition("B", 900, vec![put("x", "b", &[])])).unwrap();
+        assert_eq!(e.apply_local("1", routed(patch("x", "mine"))).unwrap().0.partition.as_deref(), Some("B"));
+        // A's row takes the ID: the pending edit still goes to B and leaves A's row alone.
+        e.apply_server_batch(&from_partition("A", 1, vec![put("x", "a", &[])])).unwrap();
+        let shown = |e: &SyncbaseEngine<_, _>| e.get("Todo", &rid("x")).unwrap().unwrap();
+        assert_eq!(shown(&e), row_in("A", 1, "a"));
+        assert_eq!(e.pending_mutations()[0].partition.as_deref(), Some("B"));
+        let (p, _) = e.apply_local("2", routed(votes("x", 5))).unwrap();
+        assert_eq!(p.partition.as_deref(), Some("A"));
+        assert_eq!(shown(&e).scalar_field("title"), Some(&Value::String("a".into())));
+        assert_eq!(shown(&e).scalar_field("votes"), Some(&Value::I64(5)));
+        // A row this client created and nobody confirmed yet.
+        let new = write(put("new", "n", &[]), None, Some("C"));
+        assert_eq!(e.apply_local("3", new).unwrap().0.partition.as_deref(), Some("C"));
+        assert_eq!(e.apply_local("4", routed(patch("new", "n2"))).unwrap().0.partition.as_deref(), Some("C"));
+        let err = |r: Result<(PendingMutation, Vec<AffectedRow>)>| r.unwrap_err().to_string();
+        assert!(err(e.apply_local("5", routed(patch("gone", "?")))).contains("partition_required"));
+        let copy = write(put("x", "copy", &[]), Some("B"), None);
+        assert!(err(e.apply_local("6", copy)).contains(&format!("duplicate_id: Todo '{}' already exists in partition 'A'", rid("x"))));
+        // Not routed: nothing is named.
+        assert_eq!(e.apply_local("7", patch("x", "plain")).unwrap().0.partition, None);
+        assert_eq!(e.pending_mutations().len(), 5);
+    }
+
+    #[test]
+    fn partial_hydration_preserves_the_replicated_prefix_on_reopen() {
+        let mut e = new_engine();
+        e.hydrate_rows(&[], Some(5)).unwrap();
+        let mut row = RowState::default();
+        apply_primitive_op(&mut row, 7, &put("slice", "future", &[])).unwrap();
+        e.hydrate_partial_rows(vec![(RowKey::new("Todo", rid("slice")), row)]).unwrap();
+        let mut e = reopen(e);
+        assert_eq!(e.head_seq(), 5);
+        let event = CommittedEvent::new(6, None, put("other", "six", &[]));
+        e.apply_server_batch(&batch_of(6, vec![event])).unwrap();
+        assert!(e.get("Todo", &rid("other")).unwrap().is_some());
+        assert_eq!(e.get("Todo", &rid("slice")).unwrap().unwrap().updated_seq, 7);
     }
 
     #[test]
@@ -3410,7 +4124,7 @@ mod tests {
         let mut e = new_engine();
         let mut row = RowState::default();
         apply_primitive_op(&mut row, 7, &put("h1", "hydrated", &["team:eng"])).unwrap();
-        let key = RowKey::new("Todo", "h1");
+        let key = RowKey::new("Todo", rid("h1"));
         e.hydrate_rows(&[(key.clone(), row.clone()), (key.clone(), row)], Some(9))
             .unwrap();
         assert_eq!(e.head_seq(), 9);
@@ -3418,7 +4132,7 @@ mod tests {
         assert!(e.manifest().segments.is_empty(), "hydration writes no segment");
         assert!(e.manifest().index.runs.is_empty(), "hydration writes no index file");
         let mut e = reopen(e);
-        assert!(e.get("Todo", "h1").unwrap().is_some());
+        assert!(e.get("Todo", &rid("h1")).unwrap().is_some());
         assert_eq!(e.head_seq(), 9);
         // Head-only hydrate is durable.
         e.hydrate_rows(&[], Some(12)).unwrap();
@@ -3432,7 +4146,7 @@ mod tests {
         e.compact_all(0, None).unwrap().unwrap();
         let mut e = reopen(e);
         assert_eq!(
-            e.get("Todo", "h1").unwrap().unwrap().scalar_field("title"),
+            e.get("Todo", &rid("h1")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("hydrated".into()))
         );
         e.commit_authoritative(None, put("t2", "b", &[])).unwrap();
@@ -3440,8 +4154,8 @@ mod tests {
         let ids: BTreeSet<String> = e.manifest().segments.iter().map(|s| s.id.clone()).collect();
         assert_eq!(ids.len(), e.manifest().segments.len());
         assert!(ids.contains(&seg.id));
-        assert!(e.get("Todo", "t1").unwrap().is_some());
-        assert!(e.get("Todo", "h1").unwrap().is_some());
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_some());
+        assert!(e.get("Todo", &rid("h1")).unwrap().is_some());
         // Only live objects remain.
         let live: BTreeSet<String> = e
             .manifest()
@@ -3457,7 +4171,7 @@ mod tests {
     #[test]
     fn a_compaction_writes_its_rows_in_segments_of_bounded_size() {
         use super::jobs::COMPACT_SEGMENT_ROWS;
-        let rows = 2 * COMPACT_SEGMENT_ROWS + 100;
+        let rows = COMPACT_SEGMENT_ROWS + 100;
         let id = |i: usize| format!("t{i:06}");
         let mut e = new_engine();
         // Two flushed segments that overlap in keys, and a tombstone the watermark drops.
@@ -3472,22 +4186,22 @@ mod tests {
                 e.commit_authoritative(None, put(&id(i), "odd", &[])).unwrap();
             }
         }
-        let del = MutationOp::Delete { model: "Todo".into(), id: id(0), sync_groups: None };
+        let del = del(&id(0));
         e.commit_authoritative(None, del).unwrap();
         e.flush_l0().unwrap().unwrap();
         let head = e.head_seq();
         e.compact_all(head, None).unwrap().unwrap();
-        // Three outputs of at most `COMPACT_SEGMENT_ROWS` rows, ascending, disjoint, every row once.
+        // Two outputs of at most `COMPACT_SEGMENT_ROWS` rows, ascending, disjoint, every row once.
         let segs = &e.manifest().segments;
-        assert_eq!(segs.len(), 3, "{segs:?}");
+        assert_eq!(segs.len(), 2, "{segs:?}");
         assert!(segs.iter().all(|s| s.level == 1 && s.row_count as usize <= COMPACT_SEGMENT_ROWS));
         assert_eq!(segs.iter().map(|s| s.row_count as usize).sum::<usize>(), rows - 1);
         for w in segs.windows(2) {
             assert!(w[0].max_key < w[1].min_key, "{:?} {:?}", w[0].max_key, w[1].min_key);
         }
-        assert!(e.get("Todo", &id(0)).unwrap().is_none());
+        assert!(e.get("Todo", &rid(&id(0))).unwrap().is_none());
         for i in [1, COMPACT_SEGMENT_ROWS - 1, COMPACT_SEGMENT_ROWS, COMPACT_SEGMENT_ROWS + 1, rows - 1] {
-            assert!(e.get("Todo", &id(i)).unwrap().is_some(), "{i}");
+            assert!(e.get("Todo", &rid(&id(i))).unwrap().is_some(), "{i}");
         }
         assert_eq!(e.view().scan_model("Todo", None).unwrap().len(), rows - 1);
     }
@@ -3513,7 +4227,7 @@ mod tests {
         let hot = [id(0, 0), id(2, ROWS - 1)];
         let read_hot = |e: &MemEngine| {
             for id in &hot {
-                assert!(e.get("Todo", id).unwrap().is_some());
+                assert!(e.get("Todo", &rid(id)).unwrap().is_some());
             }
         };
         read_hot(&e);
@@ -3561,19 +4275,19 @@ mod tests {
         let mut e = new_engine();
         let mut row = RowState::default();
         apply_primitive_op(&mut row, 1, &put("h1", "hydrated", &[])).unwrap();
-        e.hydrate_rows(&[(RowKey::new("Todo", "h1"), row)], Some(1)).unwrap();
+        e.hydrate_rows(&[(RowKey::new("Todo", rid("h1")), row)], Some(1)).unwrap();
         e.commit_authoritative(None, put("w1", "wal", &[])).unwrap();
         e.commit_authoritative(None, put("w2", "wal", &[])).unwrap();
-        e.evict_rows(&[RowKey::new("Todo", "h1"), RowKey::new("Todo", "w1")]).unwrap();
+        e.evict_rows(&[RowKey::new("Todo", rid("h1")), RowKey::new("Todo", rid("w1"))]).unwrap();
         assert!(e.manifest().segments.is_empty(), "eviction wrote no segment");
         let kinds: Vec<ReplayKind> = e.manifest().replay.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, vec![ReplayKind::Rows, ReplayKind::Evict]);
         // A write after the eviction brings the row back, also on replay.
         e.commit_authoritative(None, patch("w1", "again")).unwrap();
         let mut e = reopen(e);
-        assert!(e.get("Todo", "h1").unwrap().is_none());
-        assert!(e.get("Todo", "w2").unwrap().is_some());
-        let w1 = e.get("Todo", "w1").unwrap().unwrap();
+        assert!(e.get("Todo", &rid("h1")).unwrap().is_none());
+        assert!(e.get("Todo", &rid("w2")).unwrap().is_some());
+        let w1 = e.get("Todo", &rid("w1")).unwrap().unwrap();
         assert_eq!(w1.scalar_field("title"), Some(&Value::String("again".into())));
         assert_eq!(w1.recreated_seq, 0, "the evicted put is not replayed");
         e.flush_l0().unwrap();
@@ -3586,16 +4300,16 @@ mod tests {
         let mut e = replica_engine();
         e.commit_authoritative(None, put("w1", "wal", &[])).unwrap();
         e.commit_authoritative(None, put("w2", "wal", &[])).unwrap();
-        e.evict_rows(&[RowKey::new("Todo", "w1")]).unwrap();
+        e.evict_rows(&[RowKey::new("Todo", rid("w1"))]).unwrap();
         e.commit_authoritative(None, patch("w1", "again")).unwrap();
         let mut e = reopen(e);
-        assert!(e.get("Todo", "w1").unwrap().is_none(), "a patch of an evicted row is hidden");
-        let w1 = e.get_raw_confirmed("Todo", "w1").unwrap().unwrap();
+        assert!(e.get("Todo", &rid("w1")).unwrap().is_none(), "a patch of an evicted row is hidden");
+        let w1 = e.get_raw_confirmed("Todo", &rid("w1")).unwrap().unwrap();
         assert!(w1.incomplete);
         assert_eq!(w1.scalar_field("title"), Some(&Value::String("again".into())));
         assert_eq!(e.scan_model("Todo", None).unwrap().len(), 1, "only w2 is visible");
         e.commit_authoritative(None, put("w1", "back", &[])).unwrap();
-        let w1 = e.get("Todo", "w1").unwrap().unwrap();
+        let w1 = e.get("Todo", &rid("w1")).unwrap().unwrap();
         assert!(!w1.incomplete);
         assert_eq!(w1.scalar_field("title"), Some(&Value::String("back".into())));
     }
@@ -3605,13 +4319,13 @@ mod tests {
         let mut e = replica_engine();
         // A server patch of a row this engine never held (its slice is not in).
         e.commit_authoritative(None, patch("p1", "live")).unwrap();
-        assert!(e.get("Todo", "p1").unwrap().is_none());
+        assert!(e.get("Todo", &rid("p1")).unwrap().is_none());
         assert!(e.scan_model("Todo", None).unwrap().is_empty());
         assert!(e.export_confirmed_rows(false).unwrap().is_empty());
         e.flush_l0().unwrap();
         let mut e = reopen(e);
-        assert!(e.get("Todo", "p1").unwrap().is_none(), "hidden after a flush and a reopen");
-        assert!(e.get_raw_confirmed("Todo", "p1").unwrap().unwrap().incomplete);
+        assert!(e.get("Todo", &rid("p1")).unwrap().is_none(), "hidden after a flush and a reopen");
+        assert!(e.get_raw_confirmed("Todo", &rid("p1")).unwrap().unwrap().incomplete);
         // The slice's (older) row hydrates into it: complete, the newer patch kept.
         let mut row = RowState::default();
         apply_primitive_op(&mut row, 0, &put("p1", "snapshot", &[])).unwrap();
@@ -3619,16 +4333,16 @@ mod tests {
             "done".into(),
             FieldEntry { seq: 0, value: FieldValue::Scalar(Value::Bool(false)) },
         );
-        e.hydrate_rows(&[(RowKey::new("Todo", "p1"), row)], Some(1)).unwrap();
-        let p1 = e.get("Todo", "p1").unwrap().unwrap();
+        e.hydrate_rows(&[(RowKey::new("Todo", rid("p1")), row)], Some(1)).unwrap();
+        let p1 = e.get("Todo", &rid("p1")).unwrap().unwrap();
         assert!(!p1.incomplete);
         assert_eq!(p1.scalar_field("title"), Some(&Value::String("live".into())));
         assert_eq!(p1.scalar_field("done"), Some(&Value::Bool(false)));
         // An incomplete hydrated row (the server's own patch-only row) stays hidden.
         let mut partial = RowState::absent();
         apply_primitive_op(&mut partial, 1, &patch("p2", "x")).unwrap();
-        e.hydrate_rows(&[(RowKey::new("Todo", "p2"), partial)], Some(1)).unwrap();
-        assert!(e.get("Todo", "p2").unwrap().is_none());
+        e.hydrate_rows(&[(RowKey::new("Todo", rid("p2")), partial)], Some(1)).unwrap();
+        assert!(e.get("Todo", &rid("p2")).unwrap().is_none());
     }
 
     #[test]
@@ -3640,7 +4354,7 @@ mod tests {
                     let mut row = RowState::default();
                     let id = format!("h{i:05}");
                     apply_primitive_op(&mut row, 1, &put(&id, "x", &[])).unwrap();
-                    (RowKey::new("Todo", id), row)
+                    (RowKey::new("Todo", rid(&id)), row)
                 })
                 .collect()
         };
@@ -3665,7 +4379,7 @@ mod tests {
         let after: Vec<RowKey> = e.scan_model("Todo", None).unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(after, before);
         assert_eq!(
-            e.get("Todo", "h03900").unwrap().unwrap().scalar_field("title"),
+            e.get("Todo", &rid("h03900")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("w".into()))
         );
     }
@@ -3680,32 +4394,32 @@ mod tests {
         e.commit_authoritative(None, del("t3")).unwrap();
         e.commit_authoritative(None, put("t4", "d", &["team:design"])).unwrap();
 
-        let raw = e.get_raw_confirmed("Todo", "t3").unwrap().unwrap();
+        let raw = e.get_raw_confirmed("Todo", &rid("t3")).unwrap().unwrap();
         assert!(raw.is_deleted());
-        assert!(e.get("Todo", "t3").unwrap().is_none());
+        assert!(e.get("Todo", &rid("t3")).unwrap().is_none());
         assert_eq!(e.export_confirmed_rows(false).unwrap().len(), 3);
         assert_eq!(e.export_confirmed_rows(true).unwrap().len(), 4);
 
         let allowed: BTreeSet<String> = ["team:eng".to_string()].into();
         let affected = e.purge_unauthorized_rows(&allowed).unwrap();
-        let ids: Vec<&str> = affected.iter().map(|a| a.key.id.as_str()).collect();
+        let ids: Vec<String> = affected.iter().map(|a| name_of(&a.key.id)).collect();
         assert_eq!(ids, vec!["t2", "t4"]);
         assert!(affected.iter().all(|a| a.deleted));
         let mut e = reopen(e);
-        assert!(e.get_raw_confirmed("Todo", "t2").unwrap().is_none());
-        assert!(e.get_raw_confirmed("Todo", "t4").unwrap().is_none());
-        assert!(e.get("Todo", "t1").unwrap().is_some());
+        assert!(e.get_raw_confirmed("Todo", &rid("t2")).unwrap().is_none());
+        assert!(e.get_raw_confirmed("Todo", &rid("t4")).unwrap().is_none());
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_some());
 
-        e.evict_rows(&[RowKey::new("Todo", "t1")]).unwrap();
+        e.evict_rows(&[RowKey::new("Todo", rid("t1"))]).unwrap();
         let mut e = reopen(e);
-        assert!(e.get_raw_confirmed("Todo", "t1").unwrap().is_none());
-        assert!(e.get_raw_confirmed("Todo", "t3").unwrap().is_some());
+        assert!(e.get_raw_confirmed("Todo", &rid("t1")).unwrap().is_none());
+        assert!(e.get_raw_confirmed("Todo", &rid("t3")).unwrap().is_some());
 
         e.apply_local("p", patch("t9", "pending")).unwrap();
         e.reset_confirmed_state().unwrap();
         assert_eq!(e.head_seq(), 0);
         assert!(e.export_confirmed_rows(true).unwrap().is_empty());
-        assert!(e.get("Todo", "t9").unwrap().is_some());
+        assert!(e.get("Todo", &rid("t9")).unwrap().is_some());
         let e = reopen(e);
         assert_eq!(e.head_seq(), 0);
         assert!(e.manifest().segments.is_empty());
@@ -3717,7 +4431,7 @@ mod tests {
         let mut e = new_engine();
         let cp = |bytes: &[u8], covered: u64| MutationOp::CrdtCheckpoint {
             model: "Todo".into(),
-            id: "t1".into(),
+            id: rid("t1"),
             field: "body".into(),
             checkpoint: bytes.to_vec(),
             covered_seq: covered,
@@ -3727,13 +4441,13 @@ mod tests {
         e.commit_authoritative(None, cp(b"old", 5)).unwrap();
         let upd = MutationOp::CrdtUpdate {
             model: "Todo".into(),
-            id: "t1".into(),
+            id: rid("t1"),
             field: "body".into(),
             update: b"u".to_vec(),
             sync_groups: None,
         };
         e.commit_authoritative(None, upd).unwrap();
-        let row = e.get_raw_confirmed("Todo", "t1").unwrap().unwrap();
+        let row = e.get_raw_confirmed("Todo", &rid("t1")).unwrap().unwrap();
         match &row.fields["body"].value {
             FieldValue::Crdt(c) => {
                 assert_eq!(c.checkpoint, b"new");
@@ -3755,7 +4469,7 @@ mod tests {
             "p2",
             MutationOp::Batch {
                 model: "Todo".into(),
-                id: "t2".into(),
+                id: rid("t2"),
                 ops: vec![patch("t2", "x"), patch("t1", "y")],
                 sync_groups: None,
             },
@@ -3764,26 +4478,28 @@ mod tests {
         e.apply_local("p3", patch("t2", "keep")).unwrap();
         e.create_overlay("draft", true).unwrap();
 
-        let affected = e.evict_rows(&[RowKey::new("Todo", "t1")]).unwrap();
-        assert!(affected.iter().any(|a| a.key.id == "t1" && a.deleted));
+        let affected = e.evict_rows(&[RowKey::new("Todo", rid("t1"))]).unwrap();
+        assert!(affected.iter().any(|a| a.key.id == rid("t1") && a.deleted));
         let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
         assert_eq!(ids, vec!["p3"]);
+        let dropped = |e: &mut SyncbaseEngine<_, _>| e.take_dropped_writes().into_iter().map(|p| p.client_event_id).collect::<Vec<_>>();
+        assert_eq!(dropped(&mut e), ["p1", "p2"]);
         assert_eq!(e.overlay_pending_mutations("draft").unwrap().len(), 1);
-        assert!(e.get("Todo", "t1").unwrap().is_none());
-        assert!(e.overlay_view("draft").unwrap().get("Todo", "t1").unwrap().is_none());
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
+        assert!(e.overlay_view("draft").unwrap().get("Todo", &rid("t1")).unwrap().is_none());
         assert_eq!(
-            e.get("Todo", "t2").unwrap().unwrap().scalar_field("title"),
+            e.get("Todo", &rid("t2")).unwrap().unwrap().scalar_field("title"),
             Some(&Value::String("keep".into()))
         );
 
-        // A purely optimistic row in an unauthorized group, and a pending op that
-        // moves an authorized row into an unauthorized group, are both purged.
+        // A purely optimistic row in an unauthorized group goes. A pending op that moves an
+        // authorized row into an unauthorized group is dropped; the row and its other edit stay.
         e.apply_local("p4", put("t9", "secret", &["team:hr"])).unwrap();
         e.apply_local(
             "p5",
             MutationOp::Patch {
                 model: "Todo".into(),
-                id: "t2".into(),
+                id: rid("t2"),
                 fields: BTreeMap::new(),
                 sync_groups: Some(vec!["team:hr".into()]),
             },
@@ -3791,10 +4507,27 @@ mod tests {
         .unwrap();
         let allowed: BTreeSet<String> = ["team:eng".to_string()].into();
         let affected = e.purge_unauthorized_rows(&allowed).unwrap();
-        assert!(affected.iter().any(|a| a.key.id == "t9" && a.deleted));
+        assert!(affected.iter().any(|a| a.key.id == rid("t9") && a.deleted));
         let ids: Vec<&str> = e.pending_mutations().iter().map(|p| p.client_event_id.as_str()).collect();
-        assert!(!ids.contains(&"p4") && !ids.contains(&"p5"), "{ids:?}");
-        assert!(e.get("Todo", "t9").unwrap().is_none());
-        assert!(e.get("Todo", "t2").unwrap().is_none(), "t2 was moved to team:hr optimistically");
+        assert_eq!(ids, ["p3"]);
+        assert_eq!(dropped(&mut e), ["p4", "p5"]);
+        assert!(e.get("Todo", &rid("t9")).unwrap().is_none());
+        let t2 = e.get("Todo", &rid("t2")).unwrap().unwrap();
+        assert_eq!(t2.scalar_field("title"), Some(&Value::String("keep".into())));
+        assert_eq!(t2.sync_groups, ["team:eng".to_string()].into());
+        assert!(affected.iter().any(|a| a.key.id == rid("t2") && !a.deleted));
+    }
+
+    #[test]
+    fn a_row_the_server_takes_away_keeps_its_pending_writes() {
+        let mut e = replica_engine();
+        e.apply_server_batch(&batch_of(1, vec![CommittedEvent::new(1, None, put("t1", "a", &["team:eng"]))])).unwrap();
+        e.apply_local("p1", patch("t1", "local")).unwrap();
+        let mut page = batch_of(2, vec![]);
+        page.evicted_keys = vec![crate::Eviction { key: RowKey::new("Todo", rid("t1")), partition_id: None, seq: Some(2) }];
+        e.apply_server_batch(&page).unwrap();
+        assert!(e.get("Todo", &rid("t1")).unwrap().is_none());
+        assert_eq!(e.pending_mutations().len(), 1);
+        assert!(e.take_dropped_writes().is_empty());
     }
 }

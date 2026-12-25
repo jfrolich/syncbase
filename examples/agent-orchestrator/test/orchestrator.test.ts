@@ -19,6 +19,7 @@ import {
 import lockfile from "../syncbase.lock.json";
 import { AcpStdioClient } from "../server/acp-client.ts";
 import { FileSystemR2Bucket, openDiskSqlite } from "../server/disk-storage.ts";
+import { rid } from "../../../packages/client/test/rid.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -36,7 +37,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       }
     };
 
-    const project = store.create(Project, { name: "syncbase", repoPath: "/repo" }, { id: "p1" });
+    const project = store.create(Project, { name: "syncbase", repoPath: "/repo" }, { id: rid("p1") });
     await project.save();
 
     const run = store.create(
@@ -49,7 +50,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
         status: "running",
         projectId: project.id,
       },
-      { id: "r1" },
+      { id: rid("r1") },
     );
     await run.save();
     await project.runs.load();
@@ -194,7 +195,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
 
       await seqA.commitBatch({
         userId: "jaap",
-        syncGroups: ["proj:p1"],
+        syncGroups: [`proj:${rid("p1")}`],
         mutations: [
           {
             localSeq: 1,
@@ -202,9 +203,9 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
             op: {
               op: "put",
               model: "AgentRun",
-              id: "r-disk",
-              fields: { title: "Disk run", projectId: "p1", tokensUsed: 100, costCents: 0.5 },
-              syncGroups: ["proj:p1"],
+              id: rid("r-disk"),
+              fields: { title: "Disk run", projectId: rid("p1"), tokensUsed: 100, costCents: 0.5 },
+              syncGroups: [`proj:${rid("p1")}`],
             },
           },
           {
@@ -213,9 +214,9 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
             op: {
               op: "put",
               model: "ChatMessage",
-              id: "m-disk",
-              fields: { runId: "r-disk", projectId: "p1", sender: "assistant", authorName: "Claude" },
-              syncGroups: ["proj:p1"],
+              id: rid("m-disk"),
+              fields: { runId: rid("r-disk"), projectId: rid("p1"), sender: "assistant", authorName: "Claude" },
+              syncGroups: [`proj:${rid("p1")}`],
             },
           },
           {
@@ -224,10 +225,10 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
             op: {
               op: "crdtUpdate",
               model: "ChatMessage",
-              id: "m-disk",
+              id: rid("m-disk"),
               field: "body",
               update: yUpdate,
-              syncGroups: ["proj:p1"],
+              syncGroups: [`proj:${rid("p1")}`],
             },
           },
         ],
@@ -237,7 +238,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       // Commit one more semantic recordUsage into hot WAL (NOT flushed)
       await seqA.commitBatch({
         userId: "jaap",
-        syncGroups: ["proj:p1"],
+        syncGroups: [`proj:${rid("p1")}`],
         mutations: [
           {
             localSeq: 4,
@@ -246,9 +247,9 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
               op: "command",
               name: "recordUsage",
               model: "AgentRun",
-              id: "r-disk",
+              id: rid("r-disk"),
               payload: { tokens: 250, costCents: 1.5 },
-              syncGroups: ["proj:p1"],
+              syncGroups: [`proj:${rid("p1")}`],
             },
           },
         ],
@@ -272,7 +273,7 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
       // Apply another semantic recordUsage AFTER restart to verify flushed R2 state was hydrated into Sequencer!
       await seqB.commitBatch({
         userId: "jaap",
-        syncGroups: ["proj:p1"],
+        syncGroups: [`proj:${rid("p1")}`],
         mutations: [
           {
             localSeq: 5,
@@ -281,9 +282,9 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
               op: "command",
               name: "recordUsage",
               model: "AgentRun",
-              id: "r-disk",
+              id: rid("r-disk"),
               payload: { tokens: 50, costCents: 0.25 },
-              syncGroups: ["proj:p1"],
+              syncGroups: [`proj:${rid("p1")}`],
             },
           },
         ],
@@ -294,8 +295,8 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
         workspaceId: "orch-disk-test",
         model: "AgentRun",
         indexName: "projectId",
-        keyValue: "p1",
-        syncGroups: ["proj:p1"],
+        keyValue: rid("p1"),
+        syncGroups: [`proj:${rid("p1")}`],
         schema,
         tail: (m) => seqB.readTail(m),
       });
@@ -307,8 +308,8 @@ describe("examples/agent-orchestrator models, streaming chat & ACP client", () =
         workspaceId: "orch-disk-test",
         model: "ChatMessage",
         indexName: "runId",
-        keyValue: "r-disk",
-        syncGroups: ["proj:p1"],
+        keyValue: rid("r-disk"),
+        syncGroups: [`proj:${rid("p1")}`],
         schema,
         tail: (m) => seqB.readTail(m),
       });

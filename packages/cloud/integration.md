@@ -13,14 +13,14 @@ Use the same origin as this guide. Send JSON unless a route says otherwise. Keep
 }
 ```
 
-3. Each Project starts with Workspace `default`. Create another with `POST /api/projects/<projectId>/workspaces` and `{"id":"acme"}`. A Workspace is a customer boundary. Each Partition has an independent Hot Write Log. Use unique row IDs throughout a Workspace and treat the partition field as immutable.
+3. Each Project starts with Workspace `default`. Create another with `POST /api/projects/<projectId>/workspaces` and `{"id":"acme"}`. A Workspace is a customer boundary. Each Partition has an independent Hot Write Log. Every row ID is a UUID, lowercase and with dashes, unique throughout a Workspace. Other IDs are rejected. Also treat the partition field as immutable.
 4. After authenticating your user, POST `{"userId":"u1","workspaceId":"acme","syncGroups":["team:one"],"roles":["editor"]}` to `/v1/tokens` with the server key. Derive memberships on the server. Never trust roles sent by a client. Alternatively configure an external issuer or enable built-in login in Project settings. Use `X-Syncbase-Key: <publishableKey>` with `/v1/auth/signup` and `/v1/auth/login` (email and password), then `/v1/auth/refresh` or `/v1/auth/logout` with `{"refreshToken":"..."}`. Signup grants no roles or groups in the default Workspace.
 5. Use `new WebSocketSyncTransport({ baseUrl: origin + '/p/' + publishableKey, token, userId })` from `@syncbase/client`. For direct HTTP use `X-Syncbase-Key: <publishableKey>` plus `Authorization: Bearer <token>`. Trusted server requests can use the secret key and `X-Workspace-Id`. Empty row groups mean **public within the Workspace**. Set group prefixes and test policies before inviting users.
 
 POST `/sync/mutate`:
 
 ```json
-{"mutations":[{"localSeq":1,"clientEventId":"unique-event-id","op":{"op":"put","model":"Message","id":"m1","fields":{"sessionId":"s1","body":"First reply"},"syncGroups":["team:one"]}}]}
+{"mutations":[{"localSeq":1,"clientEventId":"unique-event-id","op":{"op":"put","model":"Message","id":"0190a5b2-7c1e-7d3a-9f10-3b6a5c2d8e4f","fields":{"sessionId":"s1","body":"First reply"},"syncGroups":["team:one"]}}]}
 ```
 
 Check `rejected` even on HTTP 200. POST `/sync/query` with `{"model":"Message","filter":{"type":"text","field":"body","query":"reply"},"limit":50}`. Pass `nextCursor` as `after` on the next page. POST the same query to `/sync/explain` with `analyze:true`, or include `aggregate.measures` for `/sync/aggregate`. The SDK manages `/sync/bootstrap`, `/sync/partial`, `/sync/partial-batch`, `/sync/delta` and `/sync/ws`. Check `/sync/migration-status` during reindexing. Retry a temporary 503 after the Sync Engine finishes rebuilding indexes.

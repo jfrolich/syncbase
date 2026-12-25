@@ -3,6 +3,13 @@ import XCTest
 @testable import Syncbase
 import SyncbaseFFI
 
+/// A row ID for a test, from a short name: the name in hex, as `packages/client/test/rid.ts` makes it.
+private func rid(_ name: String) -> String {
+    let hex = name.utf8.map { String(format: "%02x", $0) }.joined().padding(toLength: 32, withPad: "0", startingAt: 0)
+    let parts = [0 ..< 8, 8 ..< 12, 12 ..< 16, 16 ..< 20, 20 ..< 32]
+    return parts.map { String(Array(hex)[$0]) }.joined(separator: "-")
+}
+
 final class SyncbaseTests: XCTestCase {
     private static let schemaJSON = """
     {
@@ -39,7 +46,7 @@ final class SyncbaseTests: XCTestCase {
         let obj: [String: Any] = [
             "op": "put",
             "model": "Issue",
-            "id": id,
+            "id": rid(id),
             "fields": [
                 "title": ["t": "String", "v": title],
                 "priority": ["t": "I64", "v": priority],
@@ -56,7 +63,7 @@ final class SyncbaseTests: XCTestCase {
         let obj: [String: Any] = [
             "op": "patch",
             "model": "Issue",
-            "id": id,
+            "id": rid(id),
             "fields": fields,
         ]
         let data = try JSONSerialization.data(withJSONObject: obj)
@@ -79,6 +86,104 @@ final class SyncbaseTests: XCTestCase {
             try? FileManager.default.removeItem(at: url)
         }
         return url
+    }
+
+    @MainActor
+    func testHandshakeDeadlineCoversRepairAndBufferedGap() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        session.timeoutIntervalForRequest = 2
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
+        let ack = #"{"type":"hello_ack","headSeq":0}"#
+        let gap = #"{"type":"delta","batch":{"prevSeq":2,"headSeq":3,"events":[]}}"#
+        for messages in [[#"{"type":"hello_ack","headSeq":1}"#], [gap, ack]] {
+            StubServer.requests = []
+            do {
+                try await client.openSocket(ScriptedSocket(messages), deadline: .milliseconds(80))
+                XCTFail("accepted a stalled handshake")
+            } catch {
+                XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled)
+            }
+            XCTAssertEqual(StubServer.requests.count, 1)
+            XCTAssertNotEqual(client.connectionState, .connected)
+            XCTAssertEqual(client.headSeq, 0)
+            client.disconnect()
+        }
+        StubServer.failDelta = true
+        defer { StubServer.failDelta = false }
+        do {
+            try await client.openSocket(ScriptedSocket([gap, ack]))
+            XCTFail("accepted a failed gap repair")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .cannotConnectToHost)
+        }
+        XCTAssertNotEqual(client.connectionState, .connected)
+        client.disconnect()
+        try await client.openSocket(ScriptedSocket([ack]))
+        XCTAssertEqual(client.connectionState, .connected)
+        client.disconnect()
+    }
+
+    @MainActor
+    func testSnapshotDuringRepairPausesHandshakeDeadline() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        StubServer.snapshotDelay = 0.4
+        defer { StubServer.snapshotDelay = nil }
+        try await client.openSocket(ScriptedSocket([#"{"type":"hello_ack","headSeq":1}"#]), deadline: .milliseconds(200))
+        XCTAssertEqual(client.connectionState, .connected)
+        XCTAssertEqual(client.headSeq, 1)
+        client.disconnect()
+    }
+
+    @MainActor
+    func testManyOfflineWritesFitTheServersLimits() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        let lockfile = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: try Data(contentsOf: lockfile), userId: "me", syncGroups: ["team:eng"]), session: URLSession(configuration: session))
+        try await client.hydrate(body: Data(#"{"rows":[],"headSeq":0}"#.utf8), setHead: true)
+        var written: [String] = []
+        for i in 0 ..< 501 {
+            written.append(try client.write(["op": "patch", "model": "Issue", "id": rid("w\(i)"), "fields": ["title": "t"]]))
+        }
+        let socket = ScriptedSocket([#"{"type":"hello_ack","headSeq":0}"#])
+        try await client.openSocket(socket)
+        for _ in 0 ..< 500 { if await socket.mutates.joined().count >= 501 { break }; try await Task.sleep(for: .milliseconds(10)) }
+        let sent = await socket.mutates
+        XCTAssertEqual(sent.map(\.count), [500, 1])
+        XCTAssertEqual(Array(sent.joined()), written)
+
+        // Each written row is followed by id: the next catch-up names them in its body, not its URL.
+        client.disconnect()
+        StubServer.requests = []
+        try? await client.openSocket(ScriptedSocket([#"{"type":"hello_ack","headSeq":1}"#]), deadline: .milliseconds(200))
+        XCTAssertEqual(StubServer.requests.first?["method"] as? String, "POST")
+        XCTAssertFalse(try XCTUnwrap(StubServer.requests.first?["url"] as? String).contains("subscriptions"))
+        client.disconnect()
+    }
+
+    @MainActor
+    func testDisconnectCancelsInitialLoad() async throws {
+        let session = URLSessionConfiguration.ephemeral
+        session.protocolClasses = [StubServer.self]
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            schemaJSON: Self.schemaJSON, userId: "me"), session: URLSession(configuration: session))
+        let started = expectation(description: "bootstrap started")
+        StubServer.bootstrapStarted = started
+        defer { StubServer.bootstrapStarted = nil }
+        let connecting = Task { try await client.connect() }
+        await XCTWaiter.fulfillment(of: [started], timeout: 2)
+        client.disconnect()
+        try await connecting.value
+        XCTAssertEqual(client.connectionState, .disconnected)
+        XCTAssertNil(client.lastError)
     }
 
     func testNativeEngineQueriesCostModelAuthAndOverlays() throws {
@@ -167,7 +272,7 @@ final class SyncbaseTests: XCTestCase {
         // 3. Keyset pagination across two pages of the range query (55..59 -> [55,56,57], [58,59]).
         let page1 = try jsonObject(try engine.queryJson(specJson: rangeSpec, filterJson: nil))
         let hits1 = try XCTUnwrap(page1["hits"] as? [[String: Any]])
-        XCTAssertEqual(hits1.map { $0["id"] as? String }, ["iss-055", "iss-056", "iss-057"])
+        XCTAssertEqual(hits1.map { $0["id"] as? String }, ["iss-055", "iss-056", "iss-057"].map(rid))
         XCTAssertEqual(page1["hasNext"] as? Bool, true)
         let cursor = try XCTUnwrap(page1["nextCursor"])
 
@@ -181,7 +286,7 @@ final class SyncbaseTests: XCTestCase {
         let page2Spec = String(decoding: try JSONSerialization.data(withJSONObject: page2SpecObj), as: UTF8.self)
         let page2 = try jsonObject(try engine.queryJson(specJson: page2Spec, filterJson: nil))
         let hits2 = try XCTUnwrap(page2["hits"] as? [[String: Any]])
-        XCTAssertEqual(hits2.map { $0["id"] as? String }, ["iss-058", "iss-059"])
+        XCTAssertEqual(hits2.map { $0["id"] as? String }, ["iss-058", "iss-059"].map(rid))
         XCTAssertEqual(page2["hasNext"] as? Bool, false)
 
         // 4. SyncFilter authorization: eng user sees only even rows (30 of 60).
@@ -265,7 +370,7 @@ final class SyncbaseTests: XCTestCase {
         let draftSpec = #"{"model":"Issue","select":["_id","title"]}"#
         let draftRes = try jsonObject(try client.queryInOverlayJson(overlay: "draft", specJSON: draftSpec))
         let draftHits = try XCTUnwrap(draftRes["hits"] as? [[String: Any]])
-        XCTAssertEqual(draftHits.map { $0["id"] as? String }, ["i-draft"])
+        XCTAssertEqual(draftHits.map { $0["id"] as? String }, ["i-draft"].map(rid))
         XCTAssertEqual(try client.countQueryJson(specJSON: #"{"model":"Issue"}"#), 1)
 
         // Aggregate + explain in overlay work.
@@ -283,7 +388,7 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertNotNil(draftExplain["text"] as? String)
 
         // A typed patch in the fork reads back through a typed query there, and not outside it.
-        try client.write(["op": "patch", "model": "Issue", "id": "i-opt", "fields": ["title": "Forked title"]], inOverlay: "fork")
+        try client.write(["op": "patch", "model": "Issue", "id": rid("i-opt"), "fields": ["title": "Forked title"]], inOverlay: "fork")
         let titles = { (rows: [SyncbaseRow]) in rows.map { $0["title"]?.stringValue } }
         XCTAssertEqual(titles(try client.rows(SyncbaseQuery("Issue"), inOverlay: "fork")), ["Forked title"])
         XCTAssertEqual(titles(try client.rows(SyncbaseQuery("Issue"))), ["Optimistic issue"])
@@ -335,13 +440,202 @@ final class SyncbaseTests: XCTestCase {
     private func serverNode(_ id: String, y: Int, seq: Int) -> [String: Any] {
         let f = { (v: Any) -> [String: Any] in ["seq": seq, "kind": "scalar", "value": v] }
         return [
-            "key": ["model": "CanvasNode", "id": id],
+            "key": ["model": "CanvasNode", "id": rid(id)],
             "row": [
                 "fields": ["boardId": f("main"), "y": f(y), "x": f(0), "text": f("orig"), "kind": f("sticky")],
                 "deletedAt": NSNull(), "recreatedSeq": seq, "syncGroupsSeq": seq,
                 "syncGroups": ["board:main"], "updatedSeq": seq,
             ] as [String: Any],
         ]
+    }
+
+    @MainActor
+    func testPartitionRestartAndEviction() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let config = try SyncbaseClientConfig(baseURL: URL(string: "http://127.0.0.1:1/")!,
+            lockfile: Data(contentsOf: file), userId: "me", storageDirectory: root)
+        do {
+            let client = try SyncbaseClient(config: config)
+            let boot: [String: Any] = ["rows": [serverNode("b", y: 100, seq: 5), serverNode("lost", y: 200, seq: 4)],
+                                       "headSeq": 1000, "partitionSeqs": ["A": 1000, "B": 5]]
+            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: boot), setHead: true)
+        }
+        do {
+            let client = try SyncbaseClient(config: config)
+            XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 5])
+            try client.applyBatch(["events": [["seq": 6, "partitionId": "B", "op":
+                ["op": "patch", "model": "CanvasNode", "id": rid("b"), "fields": ["y": 123]]]],
+                "headSeq": 1000, "partitionSeqs": ["A": 1000, "B": 6],
+                "evictedKeys": [["model": "CanvasNode", "id": rid("lost")]]])
+        }
+        let client = try SyncbaseClient(config: config)
+        XCTAssertEqual(client.partitionSeqs, ["A": 1000, "B": 6])
+        XCTAssertEqual(client.get(Node.self, id: rid("b"))?.y, 123)
+        XCTAssertNil(client.row("CanvasNode", rid("lost")))
+    }
+
+    @MainActor
+    func testInvalidGroupNames() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        for group in ["A,B", ""] {
+            let config = try SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+                lockfile: Data(contentsOf: file), userId: "me", syncGroups: [group])
+            XCTAssertThrowsError(try SyncbaseClient(config: config))
+        }
+    }
+
+    @MainActor
+    func testRowIdsMustBeLowercaseUUIDs() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        // `uuidString` is uppercase.
+        for id in ["n1", "A0B1C2D3-0000-4000-8000-000000000000"] {
+            XCTAssertThrowsError(try client.create("CanvasNode", id: id, fields: ["boardId": "main"], syncGroups: [])) { error in
+                XCTAssertTrue(String(describing: error).contains("must be a UUID"), "\(error)")
+            }
+            XCTAssertNil(client.row("CanvasNode", id))
+        }
+        XCTAssertEqual(client.pendingCount, 0)
+        try client.create("CanvasNode", id: UUID().uuidString.lowercased(), fields: ["boardId": "main"], syncGroups: [])
+        XCTAssertEqual(client.pendingCount, 1)
+    }
+
+    @MainActor
+    func testClashingIdsAndSourceLocalEvictions() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        func page(_ pid: String, _ seq: Int, _ op: String) -> [String: Any] {
+            let mutation: [String: Any] = ["model": "CanvasNode", "id": rid("a"), "op": op,
+                "fields": ["y": seq, "x": 0, "kind": "sticky", "text": "orig", "boardId": "main"] as [String: Any]]
+            return ["headSeq": seq, "partitionId": pid, "events": [["seq": seq, "op": mutation]]]
+        }
+        try client.applyBatch(page("A", 4, "put"))
+        XCTAssertEqual(client.idClashes, [])
+        for (seq, op) in [(900, "patch"), (901, "put")] {
+            try client.applyBatch(page("B", seq, op))
+            XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 4)
+        }
+        XCTAssertEqual(client.partitionSeqs, ["A": 4, "B": 901])
+        XCTAssertEqual(client.idClashes, [SyncbaseIdClash(model: "CanvasNode", id: rid("a"), shown: "A", hidden: "B")])
+        var node = serverNode("a", y: 42, seq: 70)
+        var row = try XCTUnwrap(node["row"] as? [String: Any])
+        row["partition"] = "A"
+        node["row"] = row
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
+        func eviction(_ pid: String, _ seq: Int) -> [String: Any] {
+            ["model": "CanvasNode", "id": rid("a"), "partitionId": pid, "seq": seq]
+        }
+        try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 69, "B": 1001],
+            "evictedKeys": [eviction("A", 6), eviction("B", 1001)]])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 42)
+        try client.applyBatch(["headSeq": 1001, "partitionSeqs": ["A": 71, "B": 1001],
+            "evictedKeys": [eviction("A", 71)]])
+        XCTAssertNil(client.row("CanvasNode", rid("a")))
+    }
+
+    /// A row that goes keeps its pending edits until the server answers. A revoke drops and reports them.
+    @MainActor
+    func testPendingWritesOutliveTheirRowUntilTheServerAnswers() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me", syncGroups: ["board:main", "board:other"]))
+        func bootstrap(_ nodes: [[String: Any]], _ head: Int) async throws {
+            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": nodes, "headSeq": head] as [String: Any]), setHead: true)
+        }
+        try await bootstrap([serverNode("moved", y: 1, seq: 1), serverNode("absent", y: 1, seq: 1)], 1)
+        let edits = try ["moved", "absent"].map { try client.update("CanvasNode", id: rid($0), fields: ["y": .int(2)]) }
+        try client.applyBatch(["headSeq": 2, "events": [], "evictedKeys": [["model": "CanvasNode", "id": rid("moved"), "seq": 2] as [String: Any]]])
+        try await bootstrap([], 3)
+        XCTAssertNil(client.row("CanvasNode", rid("moved")))
+        XCTAssertNil(client.row("CanvasNode", rid("absent")))
+        XCTAssertEqual((try client.nextWrites(after: 0)["mutations"] as? [[String: Any]])?.compactMap { $0["clientEventId"] as? String }, edits)
+        try client.applyBatch(["headSeq": 3, "events": [], "ackedClientEventIds": [edits[1]],
+            "rejected": [["clientEventId": edits[0], "reason": "forbidden"]]])
+        XCTAssertEqual(client.pendingCount, 0)
+        XCTAssertEqual(client.rejections.map(\.clientEventId), [edits[0]])
+
+        try await bootstrap([serverNode("revoked", y: 1, seq: 4)], 4)
+        let lost = try client.update("CanvasNode", id: rid("revoked"), fields: ["y": .int(2)])
+        try await client.openSocket(ScriptedSocket([#"{"type":"hello_ack","headSeq":4}"#, #"{"type":"revoke","removedGroups":["board:main"]}"#]))
+        for _ in 0 ..< 400 where client.rejections.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(client.rejections.map(\.clientEventId), [edits[0], lost])
+        XCTAssertEqual(client.pendingCount, 0)
+        client.disconnect()
+    }
+
+    @MainActor
+    func testWritesNameTheirPartition() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me", partitionOf: { _, fields, _ in fields["boardId"]?.stringValue }))
+        var node = serverNode("held", y: 1, seq: 3)
+        var row = try XCTUnwrap(node["row"] as? [String: Any])
+        row["partition"] = "B"
+        node["row"] = row
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: ["rows": [node]]), setHead: false)
+        try client.create("CanvasNode", id: rid("new"), fields: ["boardId": .string("A"), "y": .int(1)], syncGroups: [])
+        try client.update("CanvasNode", id: rid("new"), fields: ["y": .int(2)])
+        try client.update("CanvasNode", id: rid("held"), fields: ["y": .int(3)])
+        try client.delete("CanvasNode", id: rid("far"), partition: "C")
+        XCTAssertThrowsError(try client.delete("CanvasNode", id: rid("far2"))) { error in
+            XCTAssertTrue(String(describing: error).contains("partition_required"))
+        }
+        let sent = (try client.nextWrites(after: 0)["mutations"] as? [[String: Any]])?.compactMap { ($0["op"] as? [String: Any])?["partition"] as? String }
+        XCTAssertEqual(sent, ["A", "A", "B", "C"])
+    }
+
+    @MainActor
+    func testPartitionPatchAfterPartialHydrationUsesSourceClock() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        let boot: [String: Any] = ["rows": [], "headSeq": 1000, "partitionSeqs": ["A": 5, "B": 1000]]
+        _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: boot), setHead: true)
+        var node = serverNode("a", y: 42, seq: 70)
+        var row = try XCTUnwrap(node["row"] as? [String: Any])
+        row["partition"] = "A"
+        node["row"] = row
+        let page = try JSONSerialization.data(withJSONObject: ["rows": [node], "headSeq": 70] as [String: Any])
+        _ = try await client.hydrate(body: page, setHead: false)
+        XCTAssertEqual(client.headSeq, 1000)
+        XCTAssertEqual(client.partitionSeqs, ["A": 5, "B": 1000])
+        try client.applyBatch(["events": [["seq": 6, "partitionId": "A", "op": ["op": "patch",
+            "model": "CanvasNode", "id": rid("a"), "fields": ["y": 99]]]], "headSeq": 1000, "partitionSeqs": ["A": 6]])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 42)
+        _ = try await client.hydrate(body: page, setHead: false)
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 42)
+        XCTAssertEqual(client.partitionSeqs, ["A": 6, "B": 1000])
+        try client.applyBatch(["events": [["seq": 71, "partitionId": "A", "op": ["op": "patch",
+            "model": "CanvasNode", "id": rid("a"), "fields": ["y": 123]]]], "headSeq": 1000, "partitionSeqs": ["A": 71]])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 123)
+        XCTAssertEqual(client.partitionSeqs, ["A": 71, "B": 1000])
+    }
+
+    @MainActor
+    func testPartialLoadDoesNotCertifyAnUnrelatedEvent() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../examples/canvas/syncbase.lock.json")
+        let client = try SyncbaseClient(config: SyncbaseClientConfig(baseURL: URL(string: "http://stub.test/")!,
+            lockfile: Data(contentsOf: file), userId: "me"))
+        for (id, seq) in [("a", 5), ("b", 7)] {
+            let page: [String: Any] = ["rows": [serverNode(id, y: 100, seq: seq)], "headSeq": seq]
+            _ = try await client.hydrate(body: JSONSerialization.data(withJSONObject: page), setHead: seq == 5)
+        }
+        XCTAssertEqual(client.headSeq, 5)
+        try client.applyBatch(["events": [["seq": 6, "op": ["op": "patch", "model": "CanvasNode",
+            "id": rid("a"), "fields": ["y": 200]]]], "headSeq": 6])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.y, 200)
     }
 
     @MainActor
@@ -360,15 +654,15 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(client.headSeq, 2)
 
         let live = client.liveQuery(Node.self, SyncbaseQuery(Node.self).where("boardId", "main").orderBy("y"))
-        XCTAssertEqual(live.items.map(\.id), ["b", "a"])
+        XCTAssertEqual(live.items.map(\.id), ["b", "a"].map(rid))
         XCTAssertEqual(live.items.first?.y, 100)
 
         // An own write shows at once and stays pending until the server's event carries it back.
-        let moved = try client.update("CanvasNode", id: "b", fields: ["y": 500])
-        XCTAssertEqual(live.items.map(\.id), ["a", "b"])
+        let moved = try client.update("CanvasNode", id: rid("b"), fields: ["y": 500])
+        XCTAssertEqual(live.items.map(\.id), ["a", "b"].map(rid))
         XCTAssertEqual(client.pendingCount, 1)
         try client.applyBatch([
-            "events": [["seq": 3, "clientEventId": moved, "op": ["op": "patch", "model": "CanvasNode", "id": "b", "fields": ["y": 500]]]],
+            "events": [["seq": 3, "clientEventId": moved, "op": ["op": "patch", "model": "CanvasNode", "id": rid("b"), "fields": ["y": 500]]]],
             "rejected": [], "headSeq": 3, "prevSeq": 2,
         ])
         XCTAssertEqual(client.pendingCount, 0)
@@ -378,17 +672,17 @@ final class SyncbaseTests: XCTestCase {
         try client.applyBatch([
             "events": [[
                 "seq": 4, "clientEventId": "peer:1", "syncGroups": ["board:main"],
-                "op": ["op": "put", "model": "CanvasNode", "id": "c", "fields": ["boardId": "main", "y": 0, "text": "new"]],
+                "op": ["op": "put", "model": "CanvasNode", "id": rid("c"), "fields": ["boardId": "main", "y": 0, "text": "new"]],
             ]],
             "rejected": [], "headSeq": 4,
         ])
-        XCTAssertEqual(live.items.map(\.id), ["c", "a", "b"])
+        XCTAssertEqual(live.items.map(\.id), ["c", "a", "b"].map(rid))
 
         // A rejected write rolls back and is reported.
-        let refused = try client.update("CanvasNode", id: "a", fields: ["text": "nope"])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.text, "nope")
+        let refused = try client.update("CanvasNode", id: rid("a"), fields: ["text": "nope"])
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.text, "nope")
         try client.applyBatch(["events": [], "rejected": [["clientEventId": refused, "reason": "forbidden"]], "headSeq": 0])
-        XCTAssertEqual(client.get(Node.self, id: "a")?.text, "orig")
+        XCTAssertEqual(client.get(Node.self, id: rid("a"))?.text, "orig")
         XCTAssertEqual(client.rejections, [SyncbaseRejection(clientEventId: refused, reason: "forbidden")])
         XCTAssertEqual(client.pendingCount, 0)
 
@@ -397,16 +691,16 @@ final class SyncbaseTests: XCTestCase {
         try client.applyBatch([
             "events": [[
                 "seq": 5, "clientEventId": "peer:2",
-                "op": ["op": "crdtUpdate", "model": "CanvasNode", "id": "a", "field": "votes", "update": ["__u8": [UInt8](web)]],
+                "op": ["op": "crdtUpdate", "model": "CanvasNode", "id": rid("a"), "field": "votes", "update": ["__u8": [UInt8](web)]],
             ]],
             "rejected": [], "headSeq": 5,
         ])
-        try client.addToCounter("CanvasNode", id: "a", field: "votes")
-        var votes = try XCTUnwrap(client.row("CanvasNode", "a")).pnCounter("votes")
+        try client.addToCounter("CanvasNode", id: rid("a"), field: "votes")
+        var votes = try XCTUnwrap(client.row("CanvasNode", rid("a"))).pnCounter("votes")
         XCTAssertEqual(votes.value, 2)
         XCTAssertEqual(votes.contribution(of: "me"), 1)
-        try client.addToCounter("CanvasNode", id: "a", field: "votes", by: -1)
-        votes = try XCTUnwrap(client.row("CanvasNode", "a")).pnCounter("votes")
+        try client.addToCounter("CanvasNode", id: rid("a"), field: "votes", by: -1)
+        votes = try XCTUnwrap(client.row("CanvasNode", rid("a"))).pnCounter("votes")
         XCTAssertEqual(votes.value, 1)
         XCTAssertEqual(votes.contribution(of: "me"), 0)
         XCTAssertEqual(client.pendingCount, 2)
@@ -443,7 +737,7 @@ final class SyncbaseTests: XCTestCase {
         let todo = client.liveQuery(SyncbaseQuery("Issue").where("teamId", "eng").where("status", "todo")
             .orderBy("sortOrder").limit(2).withTotal())
         await waitLoaded(todo)
-        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2"])
+        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2"].map(rid))
         XCTAssertEqual(todo.total, 40)
         XCTAssertTrue(todo.hasMore)
 
@@ -460,99 +754,20 @@ final class SyncbaseTests: XCTestCase {
         await waitLoaded(todo)
         let next = try XCTUnwrap(StubServer.requests.last)
         XCTAssertEqual(next["limit"] as? Int, 2)
-        XCTAssertEqual((next["after"] as? [String: Any])?["lastId"] as? String, "i2")
-        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2", "i3", "i4"])
+        XCTAssertEqual((next["after"] as? [String: Any])?["lastId"] as? String, rid("i2"))
+        XCTAssertEqual(todo.rows.map(\.id), ["i1", "i2", "i3", "i4"].map(rid))
         XCTAssertEqual(todo.total, 40)
 
         // Writes that move rows out of the query move its total; loads do not.
-        try client.update("Issue", id: "i1", fields: ["status": "done"])
-        XCTAssertEqual(todo.rows.map(\.id), ["i2", "i3", "i4"])
+        try client.update("Issue", id: rid("i1"), fields: ["status": "done"])
+        XCTAssertEqual(todo.rows.map(\.id), ["i2", "i3", "i4"].map(rid))
         XCTAssertEqual(todo.total, 39)
         try client.applyBatch([
             "events": [["seq": 9, "clientEventId": "peer:1",
-                        "op": ["op": "patch", "model": "Issue", "id": "i2", "fields": ["status": "in_progress"]]]],
+                        "op": ["op": "patch", "model": "Issue", "id": rid("i2"), "fields": ["status": "in_progress"]]]],
             "rejected": [], "headSeq": 9,
         ])
         XCTAssertEqual(todo.total, 38)
-    }
-
-    @MainActor
-    private func linearClient(_ answers: [String: [String: Any]] = [:]) throws -> SyncbaseClient {
-        let lockfile = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .appendingPathComponent("../../../../examples/linear/syncbase.lock.json")
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [FixedServer.self]
-        FixedServer.answers = answers
-        return try SyncbaseClient(
-            config: SyncbaseClientConfig(
-                baseURL: URL(string: "http://fixed.test/")!, lockfile: try Data(contentsOf: lockfile),
-                userId: "me", syncGroups: ["team:eng"]
-            ),
-            session: URLSession(configuration: config)
-        )
-    }
-
-    private func serverRow(_ model: String, _ id: String, _ fields: [String: Any], seq: Int) -> [String: Any] {
-        ["key": ["model": model, "id": id], "row": [
-            "fields": fields.mapValues { ["seq": seq, "kind": "scalar", "value": $0] as [String: Any] },
-            "deletedAt": NSNull(), "recreatedSeq": seq, "syncGroupsSeq": seq, "syncGroups": ["team:eng"], "updatedSeq": seq,
-        ] as [String: Any]]
-    }
-
-    @MainActor
-    func testANewBootstrapDropsRowsTheServerNoLongerSends() async throws {
-        let team = { self.serverRow("Team", $0, ["name": $1, "color": "red"], seq: $2) }
-        let issue = { self.serverRow("Issue", $0, ["teamId": "eng", "title": $1], seq: $2) }
-        let client = try linearClient(["/sync/partial": ["rows": [issue("i1", "one", 3), issue("i2", "two", 4)], "firstSeq": 5]])
-        let old: [String: Any] = ["rows": [team("t1", "old", 1), team("t2", "old", 2)], "headSeq": 5]
-        _ = try await client.hydrate(body: try JSONSerialization.data(withJSONObject: old), setHead: true)
-        try await client.loadSlice(SyncbaseSlice(model: "Issue", field: "teamId", value: "eng"))
-        // Offline: an edit of a row, then a new row, then an edit of it.
-        try client.update("Team", id: "t1", fields: ["color": "blue"])
-        try client.create("Team", id: "t3", fields: ["name": "mine"], syncGroups: ["team:eng"])
-        try client.update("Team", id: "t3", fields: ["name": "mine too"])
-        let teams = client.liveQuery(SyncbaseQuery("Team"))
-        XCTAssertEqual(Set(teams.rows.map(\.id)), ["t1", "t2", "t3"])
-
-        // Away for longer than the server's log goes back; `t2` and `i2` are gone meanwhile.
-        FixedServer.answers = [
-            "/sync/delta": ["events": [], "rejected": [], "headSeq": 50, "rebootstrapRequired": true, "hasMore": false],
-            "/sync/bootstrap": ["rows": [team("t1", "new", 40)], "headSeq": 50],
-            "/sync/partial": ["rows": [issue("i1", "changed", 45)], "firstSeq": 50],
-        ]
-        try await client.catchUp()
-        XCTAssertEqual(client.headSeq, 50)
-        XCTAssertEqual(Set(teams.rows.map(\.id)), ["t1", "t3"])
-        XCTAssertEqual(client.row("Team", "t1")?["name"]?.stringValue, "new")
-        XCTAssertEqual(client.row("Team", "t1")?["color"]?.stringValue, "blue")
-        XCTAssertEqual(client.row("Team", "t3")?["name"]?.stringValue, "mine too")
-        XCTAssertEqual(try client.rows(SyncbaseQuery("Issue")).map(\.id), ["i1"])
-        XCTAssertEqual(client.row("Issue", "i1")?["title"]?.stringValue, "changed")
-        XCTAssertEqual(client.pendingCount, 3)
-        XCTAssertTrue(client.rejections.isEmpty)
-    }
-
-    @MainActor
-    func testALateEvictionLeavesARowThatCameBack() async throws {
-        let client = try linearClient()
-        func evict(head: Int) async throws {
-            let frame: [String: Any] = ["type": "evict", "keys": [["model": "Team", "id": "t"]], "seq": head, "headSeq": head]
-            await client.receive(.string(String(decoding: try JSONSerialization.data(withJSONObject: frame), as: UTF8.self)))
-        }
-        // The row left with 4 and came back with 5. A catch-up brought both; the frames follow.
-        try client.applyBatch([
-            "events": [["seq": 5, "clientEventId": "peer:5", "syncGroups": ["team:eng"],
-                        "op": ["op": "put", "model": "Team", "id": "t", "fields": ["name": "back"], "syncGroups": ["team:eng"]]]],
-            "rejected": [], "headSeq": 5, "hasMore": false,
-        ])
-        try await evict(head: 4)
-        XCTAssertNotNil(client.row("Team", "t"))
-        try client.applyBatch(["events": [], "rejected": [], "headSeq": 4, "prevSeq": 3, "evictedKeys": [["model": "Team", "id": "t"]]])
-        XCTAssertNotNil(client.row("Team", "t"))
-
-        try await evict(head: 6)
-        XCTAssertNil(client.row("Team", "t"))
     }
 
     /// A board's layer order: two people restack different items at once and both moves apply.
@@ -576,7 +791,7 @@ final class SyncbaseTests: XCTestCase {
             )
             let f = { (v: Any) in ["seq": 1, "kind": "scalar", "value": v] as [String: Any] }
             let row: [String: Any] = [
-                "key": ["model": "BudgetRow", "id": "r1"],
+                "key": ["model": "BudgetRow", "id": rid("r1")],
                 "row": ["fields": ["workbookId": f("fy2026"), "q1": f(1000), "status": f("flagged")], "deletedAt": NSNull(),
                         "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["sheet:fy2026"], "updatedSeq": 1],
             ]
@@ -584,23 +799,23 @@ final class SyncbaseTests: XCTestCase {
             return c
         }
         let a = try await client("ada"), b = try await client("bo")
-        let q1 = { (c: SyncbaseClient) in c.row("BudgetRow", "r1")?["q1"]?.doubleValue }
+        let q1 = { (c: SyncbaseClient) in c.row("BudgetRow", rid("r1"))?["q1"]?.doubleValue }
 
         // Both nudge Q1 at once; each sees its own nudge at once.
-        let up = try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": 5000])
-        let down = try b.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": -2000])
+        let up = try a.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1", "delta": 5000])
+        let down = try b.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1", "delta": -2000])
         XCTAssertEqual(q1(a), 6000)
         XCTAssertEqual(q1(b), -1000)
 
         // The server commits Ada's first: Bo's pending nudge re-expands on top of it.
-        let first: [String: Any] = ["events": [["seq": 2, "clientEventId": up, "op": ["op": "patch", "model": "BudgetRow", "id": "r1", "fields": ["q1": 6000]]]], "rejected": [], "headSeq": 2]
+        let first: [String: Any] = ["events": [["seq": 2, "clientEventId": up, "op": ["op": "patch", "model": "BudgetRow", "id": rid("r1"), "fields": ["q1": 6000]]]], "rejected": [], "headSeq": 2]
         try a.applyBatch(first)
         try b.applyBatch(first)
         XCTAssertEqual(q1(b), 4000)
         XCTAssertEqual(b.pendingCount, 1)
 
         // Then Bo's, expanded against Ada's: both clients end with both nudges.
-        let second: [String: Any] = ["events": [["seq": 3, "clientEventId": down, "op": ["op": "patch", "model": "BudgetRow", "id": "r1", "fields": ["q1": 4000]]]], "rejected": [], "headSeq": 3]
+        let second: [String: Any] = ["events": [["seq": 3, "clientEventId": down, "op": ["op": "patch", "model": "BudgetRow", "id": rid("r1"), "fields": ["q1": 4000]]]], "rejected": [], "headSeq": 3]
         try a.applyBatch(second)
         try b.applyBatch(second)
         XCTAssertEqual(q1(a), 4000)
@@ -608,14 +823,14 @@ final class SyncbaseTests: XCTestCase {
         XCTAssertEqual(a.pendingCount + b.pendingCount, 0)
 
         // A refused payload throws; an unported serverOnly command queues with no local effect.
-        XCTAssertThrowsError(try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1"]))
-        try a.runCommand("setRowStatus", model: "BudgetRow", id: "r1", payload: ["status": "approved"])
-        XCTAssertEqual(a.row("BudgetRow", "r1")?["status"]?.stringValue, "flagged")
+        XCTAssertThrowsError(try a.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1"]))
+        try a.runCommand("setRowStatus", model: "BudgetRow", id: rid("r1"), payload: ["status": "approved"])
+        XCTAssertEqual(a.row("BudgetRow", rid("r1"))?["status"]?.stringValue, "flagged")
         XCTAssertEqual(a.pendingCount, 1)
 
         // In an overlay, the command stays there until promoted.
         try a.createOverlay(name: "whatif", fromOptimistic: true)
-        try a.runCommand("adjustQuarter", model: "BudgetRow", id: "r1", payload: ["quarter": "q1", "delta": 100], inOverlay: "whatif")
+        try a.runCommand("adjustQuarter", model: "BudgetRow", id: rid("r1"), payload: ["quarter": "q1", "delta": 100], inOverlay: "whatif")
         XCTAssertEqual(try a.rows(SyncbaseQuery("BudgetRow"), inOverlay: "whatif").first?["q1"]?.doubleValue, 4100)
         XCTAssertEqual(q1(a), 4000)
     }
@@ -676,7 +891,7 @@ final class SyncbaseTests: XCTestCase {
         ])
         XCTAssertTrue(tied.contains("tie"))
         // Via SyncbaseRow helper.
-        let row = SyncbaseRow(model: "DocPage", id: "p1", fields: [:], crdtUpdates: ["tags": [try alice.encoded(), try bob.encoded()]])
+        let row = SyncbaseRow(model: "DocPage", id: rid("p1"), fields: [:], crdtUpdates: ["tags": [try alice.encoded(), try bob.encoded()]])
         XCTAssertEqual(try row.lwwSet("tags").values, ["rfc", "urgent"])
     }
 
@@ -716,15 +931,54 @@ final class SyncbaseTests: XCTestCase {
     }
 }
 
+private actor ScriptedSocket: SyncSocket {
+    var messages: [String]
+    /// The writes of each `mutate` message the client sent.
+    var mutates: [[String]] = []
+    init(_ messages: [String]) { self.messages = messages }
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        guard case let .data(data) = message,
+              let msg = try JSONSerialization.jsonObject(with: Data(try decodeWireJson(bytes: data).utf8)) as? [String: Any] else { return }
+        if msg["type"] as? String == "subscribe", let ack = msg["ackId"] as? Int, ack > 0 {
+            messages.append(#"{"type":"subscribed","ackId":\#(ack)}"#)
+        }
+        if let writes = msg["mutations"] as? [[String: Any]] { mutates.append(writes.compactMap { $0["clientEventId"] as? String }) }
+    }
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        for _ in 0 ..< 1000 where messages.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        if messages.isEmpty { throw URLError(.timedOut) }
+        return .string(messages.removeFirst())
+    }
+    nonisolated func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+}
+
 /// `/sync/query` for the partial-paging test: team eng has 40 todo issues `i1`…`i40`;
 /// each answer holds `limit` of them after the request's cursor, and a cursor after its last.
 private final class StubServer: URLProtocol {
+    nonisolated(unsafe) static var failDelta = false
+    nonisolated(unsafe) static var bootstrapStarted: XCTestExpectation?
+    /// Deltas ask for a snapshot, which takes this long.
+    nonisolated(unsafe) static var snapshotDelay: TimeInterval?
     nonisolated(unsafe) static var requests: [[String: Any]] = []
 
     override class func canInit(with _: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if request.url?.path == "/sync/bootstrap", let started = StubServer.bootstrapStarted {
+            started.fulfill()
+            return
+        }
+        if let delay = StubServer.snapshotDelay {
+            if request.url?.path == "/sync/delta" { return answer(["events": [], "headSeq": 1, "rebootstrapRequired": true]) }
+            Thread.sleep(forTimeInterval: delay)
+            return answer(["rows": [], "headSeq": 1])
+        }
+        if request.url?.path == "/sync/delta" {
+            StubServer.requests.append(["method": request.httpMethod ?? "", "url": request.url?.absoluteString ?? ""])
+            if StubServer.failDelta { client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost)) }
+            return // Hold the HTTP repair until the handshake cancels it.
+        }
         var body = request.httpBody ?? Data()
         if body.isEmpty, let stream = request.httpBodyStream {
             stream.open()
@@ -738,41 +992,28 @@ private final class StubServer: URLProtocol {
         }
         let spec = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["spec"] as? [String: Any] ?? [:]
         StubServer.requests.append(spec)
-        let start = ((spec["after"] as? [String: Any])?["lastId"] as? String).flatMap { Int($0.dropFirst()) } ?? 0
+        let last = (spec["after"] as? [String: Any])?["lastId"] as? String
+        let start = (1 ... 40).first { rid("i\($0)") == last } ?? 0
         let limit = spec["limit"] as? Int ?? 40
         let ids = (start ..< min(40, start + limit)).map { "i\($0 + 1)" }
         let hits: [[String: Any]] = ids.map { id in
             let f = { (v: Any) -> [String: Any] in ["seq": 1, "kind": "scalar", "value": v] }
             let order = Double(id.dropFirst())!
-            return ["id": id, "row": [
+            return ["id": rid(id), "row": [
                 "fields": ["teamId": f("eng"), "status": f("todo"), "sortOrder": f(order), "title": f(id)],
                 "deletedAt": NSNull(), "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["team:eng"], "updatedSeq": 1,
             ] as [String: Any]]
         }
-        var answer: [String: Any] = ["hits": hits, "hasNext": ids.last != "i40", "headSeq": 1]
-        if spec["includeTotal"] as? Bool == true { answer["total"] = 40 }
-        if let last = ids.last { answer["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": last] }
-        let data = try! JSONSerialization.data(withJSONObject: answer)
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        var page: [String: Any] = ["hits": hits, "hasNext": ids.last != "i40", "headSeq": 1]
+        if spec["includeTotal"] as? Bool == true { page["total"] = 40 }
+        if let last = ids.last { page["nextCursor"] = ["version": 1, "model": "Issue", "sortValues": [Double(last.dropFirst())!], "lastId": rid(last)] }
+        answer(page)
     }
 
-    override func stopLoading() {}
-}
-
-/// Answers each path with a fixed JSON object.
-private final class FixedServer: URLProtocol {
-    nonisolated(unsafe) static var answers: [String: [String: Any]] = [:]
-
-    override class func canInit(with _: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        let answer = Self.answers[request.url!.path]
-        let response = HTTPURLResponse(url: request.url!, statusCode: answer == nil ? 404 : 200, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: answer ?? [:]))
+    private func answer(_ body: [String: Any]) {
+        let data = try! JSONSerialization.data(withJSONObject: body)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
 

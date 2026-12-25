@@ -114,6 +114,10 @@ await store.runCommand(addVotes, issue, { by: 1 });
 
 The server registers the same command. `apply` must be a pure calculation: no clock, no random numbers, no network.
 
+For a rule only the server can decide, queue a `serverOnly` command offline. The owner runs `defineServerCommand` in isolation, then commits the changes and a private receipt together. A retry of an accepted command returns the same outcome for 7 days by default; a rejected one runs again. The sync cursor counts row events, while `commitPosition` counts every transaction, including a command that changes no row. See [durable receipts]({{origin}}/docs#durable-receipts).
+
+A command can queue a [transactional outbox]({{origin}}/docs#transactional-outbox) job in the same commit. The workspace or room runs it after storage succeeds. A lease fences stale writes. External calls can repeat, so use a stable provider request ID or reconcile before retrying.
+
 ### Rule 3. Shared text: every keystroke is kept
 
 A shared text field merges typing from several writers, wherever each one typed. The technical name is a *CRDT* (conflict-free replicated data type): data built so that edits merge the same way on every device, in any order.
@@ -229,7 +233,15 @@ Ordinary row queries react locally while the server fills missing rows. Counts a
 
 The workspace syncs session headers. Opening a session attaches its own ordered stream. The host buffers live changes while loading the snapshot and tracks each source's cursor separately. A busy session cannot advance the workspace cursor. All tabs share the same local rows and pending edits.
 
-Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. The owner checks the current parent ACL and relays text previews before committing a combined patch. A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. `distinctBy` selects one winning hit per session before paging.
+On reconnect, the owner reports a durable cursor for each partition in `hello_ack`. The client has 10 seconds from opening the socket to receive that reply, catch up and drain buffered changes. Loading a snapshot or slices does not count against that limit. If repair fails, it retries before sending pending edits. Each page and live batch carries its own evictions. Historical groups and subscription hashes let the server decide which rows a reader gained or lost at that point, even after compaction.
+
+The Worker and Node servers check the room ACL against each read's requested groups intersected with membership. The TypeScript host serializes group changes and saves a purge with its narrower coverage. The server confirms the reader's groups on every connect, so rows whose access ended while the app was closed leave then, with a report of the unsent edits on them. A new snapshot replaces the saved copy in one write, so a client that closes halfway keeps a complete copy. While the app runs it removes rows only when the server or the app says so; the lists and rows used longest ago leave the replica when the app next starts. It fetches loaded slices again before it replaces a snapshot, and retries reads invalidated by evictions. It fetches missing bases before publishing any part of a page. Even a fresh snapshot must reach the handshake target or the client continues repair.
+
+Every row ID is a UUID, so rows created offline or in different partitions do not clash. Partition keys are immutable. A split by sync group, field or custom rule needs each write to name its partition. The client takes it from the row it holds or from a new row's data, and the partition checks it without a lookup. A write that would move a row fails with `immutable_partition_key`. To transfer an entity, create a new ID in the destination and delete the original. IDs are unique across the workspace. If two partitions share one by mistake, sync continues, readers show the row of the partition whose name sorts first, and the client reports the clash. Each eviction carries its source partition and sequence, so it cannot remove a newer row or another partition's row. A delta fetch ends when its socket closes or after 10 seconds. A snapshot load ends when its socket closes or no data arrives for 10 seconds. Failed repairs trigger a reconnect with backoff. SQLite rejects maintenance writes from retired owners and repairs a stale head from the surviving log on open.
+
+Each scope has a separate storage prefix and owner, a Durable Object or a leased Node replica. Client patches use the normal commit queue. Only a leased room handler can preview text to authorized subscribers. Passing the original `expectedBaseSeq` prevents a retry from previewing on a changed row. The TypeScript client matches `baseSeq` to the durable row and orders previews by `attempt`, then `streamSeq`. Any durable change to the row clears its previews. No preview enters storage.
+
+A separate search partition indexes changes asynchronously. SQLite records dirty rows with the log; Node owners recover them from delta packs and the log. Search can lag access changes, so opening a result checks access again. `distinctBy` selects one winning hit per session before paging.
 
 ## 06 — AI agents
 

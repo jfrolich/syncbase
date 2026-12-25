@@ -13,6 +13,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.file.Files
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -22,11 +23,16 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
-/** The client against the server that `scripts/test-kotlin.sh` builds (`SYNCBASE_SERVER`). */
+/** The client against `syncbase-server`, which `scripts/test-kotlin.sh` builds (`SYNCBASE_SERVER`). */
 class SyncTest {
     private val schema = """{"models":{
         "Issue":{"name":"Issue","loadStrategy":"instant","fields":[{"name":"title","fieldType":"string"},{"name":"n","fieldType":"number"}]},
         "Note":{"name":"Note","loadStrategy":"partial","fields":[{"name":"text","fieldType":"string"}]}}}"""
+
+    /** The row ID that stands for `name`. */
+    private fun rid(name: String) = UUID.nameUUIDFromBytes(name.toByteArray()).toString()
+
+    private fun rids(vararg names: String) = names.map { rid(it) }.toSet()
 
     /** A server and its directory; [start] runs it again after [stop]. */
     private inner class Server(vararg val auth: String = arrayOf("--dev-auth")) : Closeable {
@@ -75,7 +81,7 @@ class SyncTest {
 
         /** The title of a row as the server has it. */
         fun title(id: String): Any =
-            post("/sync/partial?model=Issue&index=id&value=$id", "{}").getJSONArray("rows").getJSONObject(0)
+            post("/sync/partial?model=Issue&index=id&value=${rid(id)}", "{}").getJSONArray("rows").getJSONObject(0)
                 .getJSONObject("row").getJSONObject("fields").getJSONObject("title").get("value")
 
         override fun close() {
@@ -85,17 +91,17 @@ class SyncTest {
     }
 
     private fun put(id: String, group: String = "a", title: String = "t$id") =
-        """{"op":"put","model":"Issue","id":"$id","fields":{"title":"$title","n":1},"syncGroups":["$group"]}"""
+        """{"op":"put","model":"Issue","id":"${rid(id)}","fields":{"title":"$title","n":1},"syncGroups":["$group"]}"""
 
     /** Moves a row from group `a` to `b`. */
-    private fun move(id: String) = """{"op":"patch","model":"Issue","id":"$id","fields":{},"syncGroups":["b"]}"""
+    private fun move(id: String) = """{"op":"patch","model":"Issue","id":"${rid(id)}","fields":{},"syncGroups":["b"]}"""
 
     /** An op of this client, in the engine's form. */
     private fun mine(id: String, title: String, model: String = "Issue", field: String = "title") =
-        """{"op":"put","model":"$model","id":"$id","fields":{"$field":{"t":"String","v":"$title"}},"sync_groups":["a"]}"""
+        """{"op":"put","model":"$model","id":"${rid(id)}","fields":{"$field":{"t":"String","v":"$title"}},"sync_groups":["a"]}"""
 
     private fun client(url: String, token: String? = null) =
-        SyncbaseClient(SyncbaseClientConfig(url, schema, "me", token, listOf("a"), reconnectBaseDelayMs = 20))
+        SyncbaseClient(SyncbaseClientConfig(url, schema, "me", token, listOf("a")))
 
     private fun SyncbaseClient.titles(model: String = "Issue", field: String = "title"): Map<String, String> {
         val rows = JSONArray(scanModelRaw(model))
@@ -120,20 +126,20 @@ class SyncTest {
                 c.connect()
                 assertEquals(SyncbaseConnectionState.CONNECTED, c.connectionState.value)
                 eventually(0) { c.pendingCount.value }
-                assertEquals(mapOf("1" to "t1", "early" to "before it connects"), c.titles())
+                assertEquals(mapOf(rid("1") to "t1", rid("early") to "before it connects"), c.titles())
                 assertEquals("before it connects", server.title("early"))
 
                 server.commit(put("2"))
-                eventually("t2") { c.titles()["2"] }
-                server.commit("""{"op":"patch","model":"Issue","id":"2","fields":{"title":"changed"}}""")
-                eventually("changed") { c.titles()["2"] }
-                server.commit("""{"op":"delete","model":"Issue","id":"2"}""")
-                eventually(setOf("1", "early")) { c.titles().keys }
+                eventually("t2") { c.titles()[rid("2")] }
+                server.commit("""{"op":"patch","model":"Issue","id":"${rid("2")}","fields":{"title":"changed"}}""")
+                eventually("changed") { c.titles()[rid("2")] }
+                server.commit("""{"op":"delete","model":"Issue","id":"${rid("2")}"}""")
+                eventually(rids("1", "early")) { c.titles().keys }
 
                 // Its own event comes back for a row of a partial model too.
                 c.mutate(mine("n", "note", "Note", "text"))
                 eventually(0) { c.pendingCount.value }
-                assertEquals(mapOf("n" to "note"), c.titles("Note", "text"))
+                assertEquals(mapOf(rid("n") to "note"), c.titles("Note", "text"))
 
                 assertEquals(emptyList(), c.rejections.value)
                 assertEquals(null, c.lastError.value)
@@ -150,7 +156,7 @@ class SyncTest {
                 // Not one of this user's groups.
                 c.mutate(mine("1", "stolen").replace("[\"a\"]", "[\"b\"]"))
                 eventually(1) { c.rejections.value.size }
-                assertEquals(mapOf("1" to "t1"), c.titles())
+                assertEquals(mapOf(rid("1") to "t1"), c.titles())
                 assertEquals(0, c.pendingCount.value)
             }
         }
@@ -162,76 +168,39 @@ class SyncTest {
             for (id in 1..6) server.commit(put("$id"))
             client(server.url).use { c ->
                 c.connect()
-                // Alone: an `evict` frame.
+                // Alone: a batch without events.
                 server.commit(move("1"))
-                eventually(setOf("2", "3", "4", "5", "6")) { c.titles().keys }
+                eventually(rids("2", "3", "4", "5", "6")) { c.titles().keys }
                 // With an event for this client: `evictedKeys` of the live batch.
                 server.commit(move("2"), put("7"))
-                eventually(setOf("3", "4", "5", "6", "7")) { c.titles().keys }
+                eventually(rids("3", "4", "5", "6", "7")) { c.titles().keys }
 
                 // While it is away: `evictedKeys` of `/sync/delta`.
                 server.stop()
                 eventually(SyncbaseConnectionState.RECONNECTING) { c.connectionState.value }
                 server.start()
                 server.commit(move("3"), put("8"))
-                eventually(setOf("4", "5", "6", "7", "8")) { c.titles().keys }
+                eventually(rids("4", "5", "6", "7", "8")) { c.titles().keys }
 
                 // Away for longer than the server's log goes back: a new bootstrap, which names
                 // only what is there.
                 eventually(SyncbaseConnectionState.CONNECTED) { c.connectionState.value }
                 server.stop()
                 eventually(SyncbaseConnectionState.RECONNECTING) { c.connectionState.value }
-                c.close()
+                c.disconnect()
                 c.mutate(mine("9", "offline"))
-                c.mutate("""{"op":"patch","model":"Issue","id":"5","fields":{"title":{"t":"String","v":"offline"}}}""")
+                c.mutate("""{"op":"patch","model":"Issue","id":"${rid("5")}","fields":{"title":{"t":"String","v":"offline"}}}""")
                 server.start()
-                server.commit(move("4"), """{"op":"delete","model":"Issue","id":"6"}""")
+                server.commit(move("4"), """{"op":"delete","model":"Issue","id":"${rid("6")}"}""")
                 assertEquals("ok", server.post("/_admin/flush", "").getString("result"))
                 server.stop()
                 server.start()
                 c.connect()
                 eventually(0) { c.pendingCount.value }
-                assertEquals(mapOf("5" to "offline", "7" to "t7", "8" to "t8", "9" to "offline"), c.titles())
+                assertEquals(mapOf(rid("5") to "offline", rid("7") to "t7", rid("8") to "t8", rid("9") to "offline"), c.titles())
                 assertEquals("offline", server.title("9"))
                 assertEquals(emptyList(), c.rejections.value)
             }
-        }
-    }
-
-    @Test
-    fun aGapInTheStreamIsFilled() = runBlocking {
-        Server().use { server ->
-            server.commit(put("1"))
-            client(server.url).use { c ->
-                c.fetchBootstrap()
-                server.commit(put("2"))
-                // What the server sends to a client that missed something.
-                c.receive(JSONObject("""{"type":"delta","batch":{"events":[],"rejected":[],"headSeq":0,"prevSeq":2}}"""))
-                assertEquals(setOf("1", "2"), c.titles().keys)
-            }
-        }
-    }
-
-    @Test
-    fun framesOfOtherServersAndLateOnesLeaveTheRightRows() {
-        fun put(seq: Int, id: String) =
-            """{"seq":$seq,"clientEventId":"e$seq","op":${put(id)},"syncGroups":["a"]}"""
-        fun evict(seq: Int, head: Int, id: String) =
-            JSONObject("""{"type":"evict","keys":[{"model":"Issue","id":"$id"}],"seq":$seq,"headSeq":$head}""")
-        client("http://127.0.0.1:1").use { c ->
-            // As servers sent it that did not put the rows in the batch, and as others still do.
-            c.receive(JSONObject("""{"type":"delta","batch":{"events":[${put(1, "x")},${put(3, "y")}],"rejected":[],"headSeq":3,"prevSeq":0}}"""))
-            c.receive(evict(2, 3, "x"))
-            assertEquals(setOf("y"), c.titles().keys)
-
-            // The row left with 4 and came back with 5. A catch-up brought both; the frames follow.
-            c.applyBatch(JSONObject("""{"events":[${put(5, "y")}],"rejected":[],"headSeq":5,"hasMore":false}"""))
-            c.receive(evict(4, 4, "y"))
-            c.receive(JSONObject("""{"type":"delta","batch":{"events":[],"rejected":[],"headSeq":4,"prevSeq":3,"evictedKeys":[{"model":"Issue","id":"y"}]}}"""))
-            assertEquals(setOf("y"), c.titles().keys)
-
-            c.receive(JSONObject("""{"type":"revoke","removedGroups":["a"]}"""))
-            assertEquals(emptySet(), c.titles().keys)
         }
     }
 
@@ -248,7 +217,7 @@ class SyncTest {
                     a.connect()
                     b.connect()
                     a.mutate(mine("1", "from a"))
-                    eventually(mapOf("1" to "from a")) { b.titles() }
+                    eventually(mapOf(rid("1") to "from a")) { b.titles() }
                 }
             }
             client(server.url, "x$token").use { c ->
@@ -272,7 +241,7 @@ class SyncTest {
                 writers.forEach { it.await() }
                 eventually(0) { c.pendingCount.value }
                 for (w in 0 until 4) assertEquals("50", server.title("w$w"))
-                assertEquals((0 until 4).associate { "w$it" to "50" }, c.titles())
+                assertEquals((0 until 4).associate { rid("w$it") to "50" }, c.titles())
                 assertTrue(c.rejections.value.isEmpty())
                 assertEquals(200uL, c.headSeq.value)
             }

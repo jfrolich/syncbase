@@ -11,11 +11,43 @@ const SCHEMA: &str = r#"{"models":{"Issue":{"name":"Issue","fields":[
   {"name":"title","fieldType":"string","fullText":true},
   {"name":"teamId","fieldType":"string","indexed":true},
   {"name":"status","fieldType":"string","indexed":true},
-  {"name":"priority","fieldType":"number","indexed":true}
+  {"name":"priority","fieldType":"number","indexed":true},
+  {"name":"body","fieldType":"crdt","crdtCodec":"yrs"}
 ],"indexes":[{"name":"team_status","fields":["teamId","status"]}]}}}"#;
 
 pub fn schema() -> SchemaDescriptor {
     serde_json::from_str(SCHEMA).unwrap()
+}
+
+/// A row ID from a short name (up to 16 bytes): the name in hex, so IDs sort as names do.
+pub fn rid(name: &str) -> String {
+    let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(hex.len() <= 32, "{name}");
+    hex.extend(std::iter::repeat_n('0', 32 - hex.len()));
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// The name a `rid` was made from.
+pub fn name_of(id: &str) -> String {
+    let hex = id.replace('-', "");
+    let bytes = (0..16).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+    String::from_utf8(bytes.filter(|b| *b != 0).collect()).unwrap()
+}
+
+/// `op`, written with names, with the row IDs they stand for.
+pub fn with_rids(op: &mut serde_json::Value) {
+    match op {
+        serde_json::Value::Object(o) => {
+            if o.contains_key("op") {
+                if let Some(serde_json::Value::String(id)) = o.get_mut("id") {
+                    *id = rid(id);
+                }
+            }
+            o.values_mut().for_each(with_rids);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(with_rids),
+        _ => {}
+    }
 }
 
 pub struct TempDir(pub PathBuf);

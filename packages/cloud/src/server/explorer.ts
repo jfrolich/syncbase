@@ -1,7 +1,13 @@
-import { encodeWire, SYNCBASE_BINARY_MIME } from "@syncbase/client";
+import { encodeWire, rowIdError, SYNCBASE_BINARY_MIME } from "@syncbase/client";
 import { formatRows, parseRows } from "../shared/rows.ts";
 import type { ImportRow, QueryCursor, QueryResult, ServerBatch } from "../shared/types.ts";
 import { check, id } from "./http.ts";
+
+/** Refuse a whole file or snapshot for one bad ID, before any of its rows is written. */
+export function checkRowId(id: string) {
+  const invalid = rowIdError(id);
+  check(!invalid, 400, invalid);
+}
 
 type Sync = (req: Request) => Promise<Response>;
 export async function exportRows(request: Request, models: string[], sync: Sync) {
@@ -24,6 +30,7 @@ export async function exportRows(request: Request, models: string[], sync: Sync)
 }
 export async function importRows(request: Request, sync: Sync) {
   const ops = parseRows(await request.text(), !!request.headers.get("content-type")?.includes("csv"));
+  for (const op of ops) checkRowId(op.id);
   const mutations = ops.map((op, i) => ({ localSeq: i + 1, clientEventId: id(), op }));
   const rejected: ServerBatch["rejected"] = [];
   let imported = 0;

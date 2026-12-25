@@ -6,13 +6,16 @@
 //
 //   bun scripts/command-vectors.ts           # rewrite command-vectors.json
 //   bun scripts/command-vectors.ts --check   # fail when it is out of date
-import type { RowState } from "@syncbase/client";
+import { type RowState, stableId } from "@syncbase/client";
 import { SPREADSHEET_COMMANDS } from "../src/shared/models.ts";
+import { SHEET_GROUP, WORKBOOK_ID } from "../src/shared/plan.ts";
+
+const LINE_ID = stableId("r07");
 
 /** A case: the target row's plain field values (`null`: no row) and the payload. */
 type Case = [name: string, current: Record<string, unknown> | null, payload: unknown];
 
-const line = { workbookId: "fy2026", item: "AWS production compute", q1: 92_000, q2: 98_000, q3: 106_000, q4: 118_000, status: "planned" };
+const line = { workbookId: WORKBOOK_ID, item: "AWS production compute", q1: 92_000, q2: 98_000, q3: 106_000, q4: 118_000, status: "planned" };
 
 const CASES: Case[] = [
   // Each quarter, up and down; whole and half deltas (`Math.round` rounds .5 up, also below zero).
@@ -23,7 +26,7 @@ const CASES: Case[] = [
   ["adjustQuarter", { ...line, q1: 0 }, { quarter: "q1", delta: 2.5 }],
   ["adjustQuarter", { ...line, q1: 0 }, { quarter: "q1", delta: -2.5 }],
   ["adjustQuarter", { ...line, q2: 10 }, { quarter: "q2", delta: -10.5 }],
-  ["adjustQuarter", { workbookId: "fy2026" }, { quarter: "q3", delta: 1_000 }],
+  ["adjustQuarter", { workbookId: WORKBOOK_ID }, { quarter: "q3", delta: 1_000 }],
   ["adjustQuarter", { ...line, q4: null }, { quarter: "q4", delta: 7 }],
   ["adjustQuarter", null, { quarter: "q2", delta: 1_000 }],
 
@@ -41,7 +44,7 @@ const CASES: Case[] = [
   ["setRowStatus", line, { status: "approved", from: ["planned"] }],
   ["setRowStatus", { ...line, status: "flagged" }, { status: "approved", from: ["planned"] }],
   ["setRowStatus", { ...line, status: "flagged" }, { status: "planned", from: ["flagged", "approved"] }],
-  ["setRowStatus", { workbookId: "fy2026" }, { status: "approved", from: ["planned"] }],
+  ["setRowStatus", { workbookId: WORKBOOK_ID }, { status: "approved", from: ["planned"] }],
   ["setRowStatus", null, { status: "flagged", from: ["planned"] }],
   ["setRowStatus", null, { status: "flagged", from: ["approved"] }],
 ];
@@ -51,15 +54,15 @@ function rowState(fields: Record<string, unknown>): RowState {
   return {
     fields: Object.fromEntries(Object.entries(fields).map(([k, value]) => [k, { seq: 1, kind: "scalar" as const, value: value as never }])),
     deletedAt: null,
-    syncGroups: ["sheet:fy2026"],
+    syncGroups: [SHEET_GROUP],
     updatedSeq: 1,
   };
 }
 
 const vectors = CASES.map(([name, current, payload]) => {
   const def = SPREADSHEET_COMMANDS.find((c) => c.name === name)!;
-  const ops = def.apply({ model: "BudgetRow", id: "r1", current: current ? rowState(current) : null, payload: payload as never });
-  return { name, model: "BudgetRow", id: "r1", current, payload, ops };
+  const ops = def.apply({ model: "BudgetRow", id: LINE_ID, current: current ? rowState(current) : null, payload: payload as never });
+  return { name, model: "BudgetRow", id: LINE_ID, current, payload, ops };
 });
 
 const out = `${JSON.stringify({ generatedBy: "examples/spreadsheet/scripts/command-vectors.ts", vectors }, null, 2)}\n`;

@@ -23,6 +23,10 @@ pub mod value;
 pub mod wire;
 pub mod yjs;
 
+#[cfg(test)]
+#[path = "../tests/common/ids.rs"]
+mod ids;
+
 pub use block_cache::{
     BlockCache, BlockCacheStats, CachePolicy, CacheRole, CacheRoleStats, DEFAULT_BLOCK_CACHE_BYTES,
 };
@@ -45,14 +49,14 @@ pub use epoch_wal::{
 };
 pub use error::{Error, Result};
 pub use layer::{MemLayer, ModelPostings, ReadView, TextDoc};
-pub use manifest::{FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord};
+pub use manifest::{Coverage, FieldStats, FooterLoc, IndexManifest, Manifest, ManifestLevels, ManifestV2, SegmentMeta, ReplayKind, ReplayRecord, SliceKey};
 pub use mutation::{
     check_yjs_op, normalize_crdt_codec, AppendOnlyCrdtMerger, BuiltInCrdtMerger, CommandHandler, CommandRegistry, CommittedEvent, CrdtMerger, MutationOp,
-    PendingMutation,
+    write_error, LocalWrite, PendingMutation, Route,
 };
 pub use overlay::OptimisticOverlay;
 pub use protocol::{
-    subscription_hash, AffectedRow, AwarenessFrame, RejectedEvent, ServerBatch, SyncFilter,
+    subscription_hash, AffectedRow, AwarenessFrame, Eviction, IdClash, RejectedEvent, ServerBatch, SyncFilter,
 };
 pub use query::{
     AggregateResult, AggregateRow, AggregateSpec, DocSet, FilterExpr, GroupForm, GroupKey,

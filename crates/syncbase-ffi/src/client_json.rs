@@ -310,7 +310,7 @@ pub fn op_to_engine(op: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("op without `op`"))?;
     let (model, id) = key_fields(op)?;
-    Ok(match kind {
+    let mut out = match kind {
         "put" => json!({
             "op": "put", "model": model, "id": id,
             "fields": fields_to_engine(op.get("fields")),
@@ -347,7 +347,13 @@ pub fn op_to_engine(op: &Value) -> Result<Value> {
             "sync_groups": groups_or_null(op),
         }),
         other => return Err(invalid(format!("unknown op {other}"))),
-    })
+    };
+    for name in ["route", "partition"] {
+        if let Some(v) = op.get(name) {
+            out[name] = v.clone();
+        }
+    }
+    Ok(out)
 }
 
 /// `rustJsonToOp`, with bytes as `{"$bytes": [..]}`.
@@ -397,10 +403,14 @@ pub fn mutations_from_engine(pending: &Value) -> Result<Value> {
         .ok_or_else(|| invalid("pending mutations must be an array"))?
         .iter()
         .map(|m| {
+            let mut op = op_from_engine(m.get("op").ok_or_else(|| invalid("pending mutation without op"))?)?;
+            if let Some(partition) = m.get("partition") {
+                op["partition"] = partition.clone();
+            }
             Ok(json!({
                 "localSeq": m.get("localSeq").cloned().unwrap_or(json!(0)),
                 "clientEventId": m.get("clientEventId").cloned().unwrap_or(Value::Null),
-                "op": op_from_engine(m.get("op").ok_or_else(|| invalid("pending mutation without op"))?)?,
+                "op": op,
             }))
         })
         .collect::<Result<Vec<_>>>()
@@ -414,10 +424,9 @@ pub fn mutations_from_engine(pending: &Value) -> Result<Value> {
 /// `HostSync.engineBatch` for a stream without partitions: the engine's batch
 /// for a server batch (`delta` frame or `/sync/delta` page) applied over a
 /// replica at `head`, or `None` when it changes nothing. Writes the server
-/// answered as already committed (`ackedClientEventIds`), folded into another
-/// event (`coalescedClientEventIds`), or carried by an event the replica
-/// already holds settle like rejected ones, so the engine drops them from
-/// the pending queue.
+/// answered as already committed (`ackedClientEventIds`), or carried by an
+/// event the replica already holds, settle like rejected ones, so the engine
+/// drops them from the pending queue.
 pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
     let mut rejected: Vec<Value> = batch
         .get("rejected")
@@ -439,6 +448,7 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
     }
     let mut events = Vec::new();
     let mut max = head;
+    let partition = batch.get("partitionId").and_then(Value::as_str);
     for ev in batch
         .get("events")
         .and_then(Value::as_array)
@@ -446,21 +456,11 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         .flatten()
     {
         let primary = ev.get("clientEventId").cloned().unwrap_or(Value::Null);
-        for cid in ev
-            .get("coalescedClientEventIds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if *cid != primary {
-                settle(&mut rejected, cid, "coalesced");
-            }
-        }
         let seq = ev
             .get("seq")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid("event without seq"))?;
-        if seq <= head {
+        if seq <= head && partition.is_none() && batch.get("partitionSeqs").is_none() {
             settle(&mut rejected, &primary, "already_committed");
             continue;
         }
@@ -486,8 +486,8 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
             }
         }
         let mut out = json!({ "seq": seq, "clientEventId": primary, "op": op_to_engine(&op)? });
-        if let Some(c) = ev.get("coalescedClientEventIds").filter(|c| c.is_array()) {
-            out["coalescedClientEventIds"] = c.clone();
+        if let Some(pid) = ev.get("partitionId").or_else(|| batch.get("partitionId")) {
+            out["partitionId"] = pid.clone();
         }
         events.push(out);
     }
@@ -496,12 +496,27 @@ pub fn batch_to_engine(batch: &Value, head: u64) -> Result<Option<Value>> {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .max(max);
-    if events.is_empty() && rejected.is_empty() && head_seq <= head {
+    let mut out = json!({ "events": events, "rejected": rejected, "headSeq": head_seq });
+    if let Some(vector) = batch.get("partitionSeqs") {
+        out["partitionSeqs"] = vector.clone();
+    }
+    if let Some(mut keys) = batch.get("evictedKeys").cloned() {
+        if let (Some(pid), Some(entries)) = (partition, keys.as_array_mut()) {
+            for entry in entries {
+                if entry.get("partitionId").is_none() {
+                    entry["partitionId"] = json!(pid);
+                }
+            }
+        }
+        out["evictedKeys"] = keys;
+    }
+    if let Some(pid) = partition.filter(|_| out.get("partitionSeqs").is_none()) {
+        out["partitionSeqs"] = json!({ (pid): batch["headSeq"] });
+    }
+    if events.is_empty() && rejected.is_empty() && head_seq <= head && out.get("partitionSeqs").is_none() {
         return Ok(None);
     }
-    Ok(Some(
-        json!({ "events": events, "rejected": rejected, "headSeq": head_seq }),
-    ))
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------

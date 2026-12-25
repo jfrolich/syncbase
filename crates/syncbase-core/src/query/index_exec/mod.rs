@@ -1846,7 +1846,7 @@ impl<'t> IndexExecution<'t> {
     /// Continue a finished execution as a version lookup: the current
     /// version (the tail row, else the merged flushed versions) of each of
     /// `ids`, tombstones included, as [`IndexOutput::Rows`]. Nothing is
-    /// authorized or filtered (a partition merge only compares versions);
+    /// authorized or filtered (the partition merge does it);
     /// footers, blocks and fetched rows of the first execution are reused.
     pub(crate) fn begin_versions(&mut self, ids: Vec<String>) {
         self.versions = Some(ids.iter().map(|i| Arc::<str>::from(i.as_str())).collect());

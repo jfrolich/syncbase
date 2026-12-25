@@ -36,6 +36,7 @@ import {
   useSyncbase,
 } from "../src/index.tsx";
 import { installMinimalDom } from "./minimal-dom.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Person", loadStrategy: "instant" })
 class Person extends Model {
@@ -151,9 +152,9 @@ async function setup() {
   await store.connect();
   // Team A: a1..a3 (todo), a4 (done); team B: b1, b2; team C: c1.
   server.batch([
-    { id: "a1", put: true, fields: { title: "A one", status: "todo", teamId: "A", sortOrder: 1 } },
-    { id: "a2", put: true, fields: { title: "A two", status: "todo", teamId: "A", sortOrder: 2 } },
-    { id: "a3", put: true, fields: { title: "A three", status: "todo", teamId: "A", sortOrder: 3 } },
+    { id: rid("a1"), put: true, fields: { title: "A one", status: "todo", teamId: "A", sortOrder: 1 } },
+    { id: rid("a2"), put: true, fields: { title: "A two", status: "todo", teamId: "A", sortOrder: 2 } },
+    { id: rid("a3"), put: true, fields: { title: "A three", status: "todo", teamId: "A", sortOrder: 3 } },
     { id: "a4", put: true, fields: { title: "A four", status: "done", teamId: "A", sortOrder: 4 } },
     { id: "b1", put: true, fields: { title: "B one", status: "todo", teamId: "B", sortOrder: 1 } },
     { id: "b2", put: true, fields: { title: "B two", status: "todo", teamId: "B", sortOrder: 2 } },
@@ -252,7 +253,7 @@ describe("RFC 0004 section 10.4: committed screens", () => {
     expect(app.screens).toEqual([A]);
 
     gate.close();
-    const t = store.get(Ticket, "a2")!;
+    const t = store.get(Ticket, rid("a2"))!;
     // Synchronous act: the edit renders before any host message arrives.
     act(() => {
       t.title = "A two edited";
@@ -275,7 +276,7 @@ describe("RFC 0004 section 10.4: committed screens", () => {
     await app.render();
     gate.close();
     act(() => {
-      const t = store.get(Ticket, "a1")!;
+      const t = store.get(Ticket, rid("a1"))!;
       t.status = "done";
       void t.save();
     });
@@ -309,7 +310,7 @@ describe("RFC 0004 section 10.4: committed screens", () => {
     });
     // A server batch for both views lands while the transition waits for B.
     server.batch([
-      { id: "a3", fields: { title: "A three v2" } },
+      { id: rid("a3"), fields: { title: "A three v2" } },
       { id: "b1", fields: { title: "B one v2" } },
     ]);
     await hostAnswered();
@@ -414,14 +415,14 @@ describe("RFC 0004 section 10.4: committed screens", () => {
       startTransition(() => go("B"));
     });
     await act(async () => {
-      const t = store.get(Ticket, "a1")!;
+      const t = store.get(Ticket, rid("a1"))!;
       t.title = "A one edited";
       void t.save();
     });
     expect(app.container.textContent).toBe("[A one edited:todo][A two:todo][A three:todo]");
     // A row the tab deletes leaves the list at once, too.
     await act(async () => {
-      void store.get(Ticket, "a3")!.delete();
+      void store.get(Ticket, rid("a3"))!.delete();
     });
     expect(app.container.textContent).toBe("[A one edited:todo][A two:todo]");
     await hostAnswered();
@@ -493,7 +494,7 @@ describe("useQueryPending and usePreload", () => {
     await app.render();
     // A quick write: the host answers within the delay, nothing flashes.
     await act(async () => {
-      const t = store.get(Ticket, "a1")!;
+      const t = store.get(Ticket, rid("a1"))!;
       t.status = "done";
       void t.save();
       await store.settled();
@@ -502,7 +503,7 @@ describe("useQueryPending and usePreload", () => {
     // A slow host: the indicator shows after the delay, and goes with the answer.
     gate.close();
     await act(async () => {
-      const t = store.get(Ticket, "a2")!;
+      const t = store.get(Ticket, rid("a2"))!;
       t.status = "done";
       void t.save();
       await new Promise((r) => setTimeout(r, delayMs / 2));
@@ -643,8 +644,8 @@ describe("RFC 0004 Phase 3b: one paint per interaction", () => {
     const from = app.screens.length;
     gate.close();
     server.batch([
-      { id: "a1", fields: { status: "done" } },
-      { id: "a2", fields: { status: "done" } },
+      { id: rid("a1"), fields: { status: "done" } },
+      { id: rid("a2"), fields: { status: "done" } },
     ]);
     await hostAnswered();
     await stepThrough(gate, hostAnswered);
@@ -663,7 +664,7 @@ describe("RFC 0004 Phase 3b: one paint per interaction", () => {
     const from = app.screens.length;
     gate.close();
     act(() => {
-      const t = store.get(Ticket, "a1")!;
+      const t = store.get(Ticket, rid("a1"))!;
       t.status = "done";
       void t.save();
     });
@@ -727,21 +728,21 @@ describe("RFC 0004 Phase 3b: one paint per interaction", () => {
     }
     const app = mount(store, <Rows />);
     await app.render();
-    expect(renders).toEqual({ list: 1, a1: 1, a2: 1, a3: 1 });
+    expect(renders).toEqual({ list: 1, [rid("a1")]: 1, [rid("a2")]: 1, [rid("a3")]: 1 });
     gate.close();
     act(() => {
-      const t = store.get(Ticket, "a2")!;
+      const t = store.get(Ticket, rid("a2"))!;
       t.title = "A two edited";
       void t.save();
     });
-    expect(renders).toEqual({ list: 1, a1: 1, a2: 2, a3: 1 });
+    expect(renders).toEqual({ list: 1, [rid("a1")]: 1, [rid("a2")]: 2, [rid("a3")]: 1 });
     await hostAnswered();
     await act(async () => {
       gate.open();
       await store.settled();
     });
     // The host's echo changes nothing on screen: no render at all.
-    expect(renders).toEqual({ list: 1, a1: 1, a2: 2, a3: 1 });
+    expect(renders).toEqual({ list: 1, [rid("a1")]: 1, [rid("a2")]: 2, [rid("a3")]: 1 });
     await app.unmount();
   });
 });

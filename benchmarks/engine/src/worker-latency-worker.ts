@@ -160,7 +160,7 @@ scope.addEventListener("message", async (ev) => {
     }
     case "prepare": {
       const more = generateValues(m.rows);
-      const rows = snapshotRows(more, 0, m.rows).map((r) => ({ ...r, key: { model: MODEL, id: "h" + r.key.id } }));
+      const rows = snapshotRows(more, 0, m.rows).map((r) => ({ ...r, key: { model: MODEL, id: "1" + r.key.id.slice(1) } }));
       preparedFrame = encodeRows(rows);
       reply({});
       break;

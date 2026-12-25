@@ -17,7 +17,7 @@ import { Database } from "bun:sqlite";
 import { createReadStream, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import * as Y from "yjs";
-import { type MutationOp, type PendingMutation, type RustWasmModule, buildSchemaDescriptor } from "@syncbase/client";
+import { type MutationOp, type PendingMutation, type RustWasmModule, buildSchemaDescriptor, stableId } from "@syncbase/client";
 import { RustEngine, type SqlStorageLike, WorkspaceSequencer, compactIndexUntilDone, createWasmSegmentCodec, workspaceStoragePrefix } from "@syncbase/cf";
 import { FileSystemObjectStore } from "@syncbase/node";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
@@ -85,15 +85,20 @@ async function* readLines(file: string): AsyncGenerator<string> {
   if (rest) yield rest;
 }
 
-const teamIdOf = (i: Pick<JiraIssue, "repo" | "projectKey">) => `${i.repo}-${i.projectKey}`.toLowerCase();
+/** Team IDs by name: every line asks for one. */
+const teamIdsByName = new Map<string, string>();
+function teamIdOf(i: Pick<JiraIssue, "repo" | "projectKey">): string {
+  const name = `${i.repo}-${i.projectKey}`.toLowerCase();
+  const id = teamIdsByName.get(name) ?? stableId(name);
+  teamIdsByName.set(name, id);
+  return id;
+}
 
 /** The team of an issue line without parsing it: `extract.ts` writes `repo`, `key` and `projectKey` first. */
 function teamOfLine(line: string): string {
   const m = /^\{"repo":"([^"]*)","key":"[^"]*","projectKey":"([^"]*)"/.exec(line);
-  return m ? `${m[1]}-${m[2]}`.toLowerCase() : "";
+  return m ? teamIdOf({ repo: m[1]!, projectKey: m[2]! }) : "";
 }
-
-const userIdOf = (uuid: string) => `ju-${uuid.slice(0, 12)}`;
 
 /** Jira resolutions that mean the work was done; any other resolution is a cancel. */
 const DONE_RESOLUTION = /fix|done|resolv|implement|complete|deliver|release/i;
@@ -223,25 +228,25 @@ async function makePlan(input: string, targetIssues: number, maxComments: number
       const first = FIRST[h % FIRST.length]!;
       const last = LAST[(h >>> 8) % LAST.length]!;
       const fields = { name: `${first} ${last}`, handle: `${first}.${last}.${uuid.slice(0, 4)}`.toLowerCase(), color: COLORS[(h >>> 16) % COLORS.length]! };
-      return { op: "put", model: "User", id: userIdOf(uuid), fields, syncGroups: [] };
+      return { op: "put", model: "User", id: stableId(uuid), fields, syncGroups: [] };
     }),
     ...cycles.map(([, s], k): MutationOp => {
       const teamId = [...s.teams.entries()].sort((a, b) => b[1] - a[1])[0]![0];
       const fields = { name: s.name, teamId, rangeLabel: dateLabel(s.startDate), active: s.state.toUpperCase() === "ACTIVE" };
-      return { op: "put", model: "Cycle", id: `jc-${k}`, fields, syncGroups: [] };
+      return { op: "put", model: "Cycle", id: stableId("cycle", String(k)), fields, syncGroups: [] };
     }),
     ...versions.map(([key, v], k): MutationOp => {
       const team = projects.get(v.team)!;
       const fields = { name: `${team.key} ${v.version}`, status: v.done / v.issues > 0.9 ? "Completed" : "In Progress", color: COLORS[hash32(key) % COLORS.length]!, targetDate: "" };
-      return { op: "put", model: "Project", id: `jp-${k}`, fields, syncGroups: [] };
+      return { op: "put", model: "Project", id: stableId("project", String(k)), fields, syncGroups: [] };
     }),
   ];
   const plan: Plan = {
     teams,
     maxComments,
-    users: Object.fromEntries(users.map((uuid) => [uuid, userIdOf(uuid)])),
-    cycles: Object.fromEntries(cycles.map(([key], k) => [key, `jc-${k}`])),
-    versions: Object.fromEntries(versions.map(([key], k) => [key, `jp-${k}`])),
+    users: Object.fromEntries(users.map((uuid) => [uuid, stableId(uuid)])),
+    cycles: Object.fromEntries(cycles.map(([key], k) => [key, stableId("cycle", String(k))])),
+    versions: Object.fromEntries(versions.map(([key], k) => [key, stableId("project", String(k))])),
   };
   return { plan, global };
 }
@@ -319,7 +324,7 @@ async function loadChunk(input: string, outDir: string, from: number, to: number
     if (index >= to) break;
     const i = JSON.parse(line) as JiraIssue;
     const teamId = teamIdOf(i);
-    const id = `${i.repo}-${i.key}`.toLowerCase();
+    const id = stableId(`${i.repo}-${i.key}`.toLowerCase());
     const group = `team:${teamId}`;
     const syncGroups = [group];
     const cycleId = i.sprints.map((s) => plan.cycles[`${i.repo}:${s.id}`]).find(Boolean) ?? "";
@@ -343,7 +348,7 @@ async function loadChunk(input: string, outDir: string, from: number, to: number
     if (markdown) await w.push({ op: "crdtUpdate", model: "Issue", id, field: "description", update: richText(markdown), syncGroups }, group);
     for (const [k, c] of i.comments.slice(0, plan.maxComments).entries()) {
       const comment = { issueId: id, teamId, authorId: (c.author && plan.users[c.author]) || "", body: c.body, createdAt: c.created };
-      await w.push({ op: "put", model: "Comment", id: `${id}-c${k}`, fields: comment, syncGroups }, group);
+      await w.push({ op: "put", model: "Comment", id: stableId(id, `c${k}`), fields: comment, syncGroups }, group);
       comments++;
     }
     if (++issues % RESTART_EVERY_ISSUES === 0) await w.restart();

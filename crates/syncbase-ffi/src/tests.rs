@@ -2,6 +2,21 @@ use serde_json::{json, Value as Json};
 
 use super::*;
 
+/// A row ID from a short name (up to 16 bytes): the name in hex, so IDs sort as names do.
+fn rid(name: &str) -> String {
+    let mut hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(hex.len() <= 32, "{name}");
+    hex.extend(std::iter::repeat_n('0', 32 - hex.len()));
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// The name a `rid` was made from.
+fn name_of(id: &str) -> String {
+    let hex = id.replace('-', "");
+    let bytes = (0..16).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+    String::from_utf8(bytes.filter(|b| *b != 0).collect()).unwrap()
+}
+
 fn schema_json() -> String {
     json!({
         "models": {
@@ -23,7 +38,7 @@ fn schema_json() -> String {
 
 fn put(id: &str, title: &str, priority: i64, team: &str) -> String {
     json!({
-        "op": "put", "model": "Issue", "id": id,
+        "op": "put", "model": "Issue", "id": rid(id),
         "fields": {
             "title": { "t": "String", "v": title },
             "priority": { "t": "I64", "v": priority },
@@ -43,7 +58,7 @@ fn batch(head: u64, events: Vec<Json>) -> String {
 
 fn ids(rows_json: &str) -> Vec<String> {
     let rows: Vec<(RowKey, RowState)> = serde_json::from_str(rows_json).unwrap();
-    rows.into_iter().map(|(k, _)| k.id).collect()
+    rows.into_iter().map(|(k, _)| name_of(&k.id)).collect()
 }
 
 fn title(row_json: &str) -> String {
@@ -89,7 +104,7 @@ fn native_engine_persists_to_disk_across_reopen() {
         assert_eq!(res["pending"]["clientEventId"], "c1");
         let pending: Json = serde_json::from_str(&e.pending_mutations_json().unwrap()).unwrap();
         assert_eq!(pending.as_array().unwrap().len(), 1);
-        assert!(e.get("Issue".into(), "i4".into()).unwrap().is_some());
+        assert!(e.get("Issue".into(), rid("i4")).unwrap().is_some());
     }
     assert!(dir.path().join("objects").read_dir().unwrap().count() >= 1);
     assert!(dir.path().join("wal").join("manifest.json").exists());
@@ -102,10 +117,10 @@ fn native_engine_persists_to_disk_across_reopen() {
         ["i1", "i2", "i3"]
     );
     assert_eq!(
-        title(&e.get("Issue".into(), "i3".into()).unwrap().unwrap()),
+        title(&e.get("Issue".into(), rid("i3")).unwrap().unwrap()),
         "Login timeout"
     );
-    assert!(e.get("Issue".into(), "i4".into()).unwrap().is_none());
+    assert!(e.get("Issue".into(), rid("i4")).unwrap().is_none());
 
     // Index queries over segment + WAL-replayed memtable.
     assert_eq!(
@@ -155,17 +170,17 @@ fn native_engine_persists_to_disk_across_reopen() {
 
     // Hydrate, evict, purge, and compaction are durable too.
     let row: RowState =
-        serde_json::from_str(&e.get("Issue".into(), "i2".into()).unwrap().unwrap()).unwrap();
+        serde_json::from_str(&e.get("Issue".into(), rid("i2")).unwrap().unwrap()).unwrap();
     let mut hydrated = row.clone();
     hydrated.sync_groups = ["team:secret".to_string()].into_iter().collect();
     e.hydrate_rows(
-        serde_json::to_string(&vec![(RowKey::new("Issue", "i5"), hydrated)]).unwrap(),
+        serde_json::to_string(&vec![(RowKey::new("Issue", rid("i5")), hydrated)]).unwrap(),
         Some(4),
     )
     .unwrap();
     assert_eq!(e.head_seq(), 4);
     let affected: Json = serde_json::from_str(
-        &e.evict_rows(serde_json::to_string(&vec![RowKey::new("Issue", "i2")]).unwrap())
+        &e.evict_rows(serde_json::to_string(&vec![RowKey::new("Issue", rid("i2"))]).unwrap())
             .unwrap(),
     )
     .unwrap();
@@ -191,10 +206,20 @@ fn in_memory_engine_and_errors() {
     e.apply_local("c1".into(), put("a", "Hello world", 1, "eng"))
         .unwrap();
     assert_eq!(
-        title(&e.get("Issue".into(), "a".into()).unwrap().unwrap()),
+        title(&e.get("Issue".into(), rid("a")).unwrap().unwrap()),
         "Hello world"
     );
     assert!(e.flush_l0().unwrap().is_none(), "only optimistic rows");
+    // The server would reject it, so nothing shows it either.
+    let erase = json!({ "op": "patch", "model": "Issue", "id": rid("a"), "fields": { "votes": { "t": "I64", "v": 1 } } }).to_string();
+    e.create_overlay("draft".into(), false).unwrap();
+    for refused in [
+        e.apply_local("c3".into(), erase.clone()),
+        e.apply_local_to_overlay("draft".into(), "c4".into(), erase),
+    ] {
+        assert!(refused.unwrap_err().to_string().contains("'Issue.votes' is a CRDT field"));
+    }
+    assert_eq!(serde_json::from_str::<Vec<Json>>(&e.pending_mutations_json().unwrap()).unwrap().len(), 1);
     assert!(matches!(
         e.apply_local("c2".into(), "{not json".into()),
         Err(FfiError::InvalidJson { .. })
@@ -222,7 +247,7 @@ fn native_compaction_folds_pn_counter_and_yrs_fields() {
     let crdt = |seq: u64, field: &str, update: Vec<u8>| {
         event(
             seq,
-            &json!({ "op": "crdtUpdate", "model": "Issue", "id": "i1", "field": field, "update": update })
+            &json!({ "op": "crdtUpdate", "model": "Issue", "id": rid("i1"), "field": field, "update": update })
                 .to_string(),
         )
     };
@@ -256,7 +281,7 @@ fn native_compaction_folds_pn_counter_and_yrs_fields() {
     e.compact_all(0).unwrap().unwrap();
 
     let row: RowState =
-        serde_json::from_str(&e.get("Issue".into(), "i1".into()).unwrap().unwrap()).unwrap();
+        serde_json::from_str(&e.get("Issue".into(), rid("i1")).unwrap().unwrap()).unwrap();
     let crdt_state = |f: &str| match &row.fields[f].value {
         syncbase_core::FieldValue::Crdt(s) => s.clone(),
         other => panic!("{other:?}"),
@@ -416,7 +441,7 @@ fn query_put(i: usize) -> String {
         vec![format!("team:{}", query_team(i))]
     };
     json!({
-        "op": "put", "model": "Issue", "id": id,
+        "op": "put", "model": "Issue", "id": rid(&id),
         "fields": {
             "title": { "t": "String", "v": format!("issue {i} login flow") },
             "priority": { "t": "I64", "v": ((i * 7) % 20) as i64 },
@@ -449,7 +474,7 @@ fn query_engine(path: &str) -> Arc<SyncbaseNativeEngine> {
     e.apply_local(
         "local-1".into(),
         json!({
-            "op": "patch", "model": "Issue", "id": "q004",
+            "op": "patch", "model": "Issue", "id": rid("q004"),
             "fields": {
                 "teamId": { "t": "String", "v": "eng" },
                 "priority": { "t": "I64", "v": -1 }
@@ -463,7 +488,7 @@ fn query_engine(path: &str) -> Arc<SyncbaseNativeEngine> {
         "fork".into(),
         "fork-local-1".into(),
         json!({
-            "op": "put", "model": "Issue", "id": "fork-1",
+            "op": "put", "model": "Issue", "id": rid("fork-1"),
             "fields": {
                 "title": { "t": "String", "v": "forked login draft" },
                 "priority": { "t": "I64", "v": -5 },
@@ -505,7 +530,7 @@ fn oracle(rows: &[(RowKey, RowState)], team: &str, groups: Option<&[&str]>) -> V
             })
         })
         .map(|(k, r)| match r.scalar_field("priority") {
-            Some(syncbase_core::Value::I64(p)) => (*p, k.id.clone()),
+            Some(syncbase_core::Value::I64(p)) => (*p, name_of(&k.id)),
             other => panic!("priority: {other:?}"),
         })
         .collect();
@@ -519,7 +544,7 @@ fn hit_ids(result_json: &str) -> (Vec<String>, Json) {
         .as_array()
         .unwrap()
         .iter()
-        .map(|h| h["id"].as_str().unwrap().to_string())
+        .map(|h| name_of(h["id"].as_str().unwrap()))
         .collect();
     (ids, v)
 }
@@ -852,7 +877,7 @@ fn named_overlay_lifecycle_through_native_engine() {
     e.apply_local(
         "local-1".into(),
         json!({
-            "op": "patch", "model": "Issue", "id": "q004",
+            "op": "patch", "model": "Issue", "id": rid("q004"),
             "fields": { "teamId": { "t": "String", "v": "eng" }, "priority": { "t": "I64", "v": -1 } }
         })
         .to_string(),
@@ -884,10 +909,10 @@ fn named_overlay_lifecycle_through_native_engine() {
     )
     .unwrap();
     assert_eq!(out["pending"]["clientEventId"], "draft-1");
-    assert_eq!(out["pending"]["op"]["id"], "d1");
+    assert_eq!(out["pending"]["op"]["id"], rid("d1"));
     let affected = out["affected"].as_array().unwrap();
     assert_eq!(affected.len(), 1, "{out}");
-    assert_eq!(affected[0]["key"]["id"], "d1");
+    assert_eq!(affected[0]["key"]["id"], rid("d1"));
     assert_eq!(affected[0]["deleted"], false);
     let out: Json = serde_json::from_str(
         &e.apply_local_to_overlay("fork".into(), "fork-1".into(), put("f1", "fork login", -7, "eng"))
@@ -977,14 +1002,14 @@ fn named_overlay_lifecycle_through_native_engine() {
         e.query_in_overlay_json("fork".into(), eng.clone(), None),
         Err(FfiError::Engine { .. })
     ));
-    assert!(e.get("Issue".into(), "f1".into()).unwrap().is_none());
+    assert!(e.get("Issue".into(), rid("f1")).unwrap().is_none());
 
     // Promote moves the draft's mutations into the default optimistic overlay.
     let out: Json = serde_json::from_str(&e.promote_overlay("draft".into()).unwrap()).unwrap();
     let pending = out["pending"].as_array().unwrap();
     assert_eq!(pending.len(), 1, "{out}");
     assert_eq!(pending[0]["clientEventId"], "draft-1");
-    assert_eq!(out["affected"][0]["key"]["id"], "d1");
+    assert_eq!(out["affected"][0]["key"]["id"], rid("d1"));
     assert!(e.list_overlays().unwrap().is_empty());
     assert!(!e.discard_overlay("draft".into()).unwrap());
     assert!(matches!(e.promote_overlay("draft".into()), Err(FfiError::Engine { .. })));
@@ -994,7 +1019,7 @@ fn named_overlay_lifecycle_through_native_engine() {
         .map(|p| p["clientEventId"].as_str().unwrap())
         .collect();
     assert_eq!(events, ["local-1", "draft-1"]);
-    assert_eq!(title(&e.get("Issue".into(), "d1".into()).unwrap().unwrap()), "draft login");
+    assert_eq!(title(&e.get("Issue".into(), rid("d1")).unwrap().unwrap()), "draft login");
     let mut want = vec!["d1".to_string()];
     want.extend(base_eng.iter().cloned());
     assert_eq!(overlay_ids(&e, None, "eng"), want);
@@ -1015,7 +1040,7 @@ fn canvas_engine() -> Arc<SyncbaseNativeEngine> {
 fn server_node(id: &str, y: Json, seq: u64) -> Json {
     let f = |v: Json| json!({ "seq": seq, "kind": "scalar", "value": v });
     json!({
-        "key": { "model": "CanvasNode", "id": id },
+        "key": { "model": "CanvasNode", "id": rid(id) },
         "row": {
             "fields": {
                 "boardId": f(json!("main")), "x": f(json!(12.5)), "y": f(y),
@@ -1044,7 +1069,7 @@ fn app_node(e: &SyncbaseNativeEngine, id: &str) -> Json {
     rows.as_array()
         .unwrap()
         .iter()
-        .find(|r| r["id"] == id)
+        .find(|r| r["id"] == rid(id))
         .cloned()
         .unwrap_or(Json::Null)
 }
@@ -1086,7 +1111,7 @@ fn server_rows_hydrate_and_read_back_as_plain_values() {
     // Arrays and objects are `Json` values; integral floats are `I64`, as `scalarToRustValue` stores them.
     let op: Json = serde_json::from_str(
         &engine_op_from_client(
-            json!({ "op": "patch", "model": "Issue", "id": "i", "fields": { "labels": ["SQL"], "n": 3.0, "f": 0.5 } })
+            json!({ "op": "patch", "model": "Issue", "id": rid("i"), "fields": { "labels": ["SQL"], "n": 3.0, "f": 0.5 } })
                 .to_string(),
         )
         .unwrap(),
@@ -1102,10 +1127,10 @@ fn server_rows_hydrate_and_read_back_as_plain_values() {
 }
 
 #[test]
-fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
+fn server_batches_settle_acked_held_and_rejected_writes() {
     let e = canvas_engine();
     hydrate_server(&e, vec![server_node("c1", json!(10), 5)], 10);
-    let patch = |field: &str, v: Json| json!({ "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { field: v } });
+    let patch = |field: &str, v: Json| json!({ "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { field: v } });
     local(&e, "me:1", patch("text", json!("mine")));
     local(&e, "me:2", patch("y", json!(99)));
     local(&e, "me:3", patch("x", json!(1.5)));
@@ -1113,7 +1138,7 @@ fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
     local(
         &e,
         "me:5",
-        json!({ "op": "crdtUpdate", "model": "CanvasNode", "id": "c1", "field": "votes", "update": { "$bytes": [83, 66, 87, 1, 9] } }),
+        json!({ "op": "crdtUpdate", "model": "CanvasNode", "id": rid("c1"), "field": "votes", "update": { "$bytes": [83, 66, 87, 1, 9] } }),
     );
 
     // What the server is sent: plain values, bytes as `$bytes` (a byte string once SBW1-encoded).
@@ -1123,7 +1148,7 @@ fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
     .unwrap();
     assert_eq!(
         sent[1]["op"],
-        json!({ "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { "y": 99 } })
+        json!({ "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { "y": 99 } })
     );
     assert_eq!(
         sent[4]["op"]["update"],
@@ -1134,14 +1159,14 @@ fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
     let back: Json = serde_json::from_str(&decode_wire_json(frame).unwrap()).unwrap();
     assert_eq!(back["mutations"], sent);
 
-    // me:1 commits as itself; me:2 folded into another client's event; me:3 already committed
+    // me:1 and me:2 commit as themselves; me:3 already committed
     // (the server's ack); me:4 rejected, so its optimistic value goes.
     apply_server(
         &e,
         json!({
             "events": [
-                { "seq": 11, "clientEventId": "me:1", "op": { "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { "text": "mine" }, "syncGroups": ["board:main"] }, "syncGroups": ["board:main"] },
-                { "seq": 12, "clientEventId": "peer:1", "coalescedClientEventIds": ["peer:1", "me:2"], "op": { "op": "patch", "model": "CanvasNode", "id": "c1", "fields": { "y": 99 } } }
+                { "seq": 11, "clientEventId": "me:1", "op": { "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { "text": "mine" }, "syncGroups": ["board:main"] }, "syncGroups": ["board:main"] },
+                { "seq": 12, "clientEventId": "me:2", "op": { "op": "patch", "model": "CanvasNode", "id": rid("c1"), "fields": { "y": 99 } } }
             ],
             "rejected": [{ "clientEventId": "me:4", "reason": "forbidden" }],
             "ackedClientEventIds": ["me:3"],
@@ -1167,7 +1192,7 @@ fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
     // An event the replica already holds still settles the write it carries, and is not applied again.
     apply_server(
         &e,
-        json!({ "events": [{ "seq": 12, "clientEventId": "me:5", "op": { "op": "crdtUpdate", "model": "CanvasNode", "id": "c1", "field": "votes", "update": [83, 66, 87, 1, 9] } }], "rejected": [], "headSeq": 12 }),
+        json!({ "events": [{ "seq": 12, "clientEventId": "me:5", "op": { "op": "crdtUpdate", "model": "CanvasNode", "id": rid("c1"), "field": "votes", "update": [83, 66, 87, 1, 9] } }], "rejected": [], "headSeq": 12 }),
     );
     assert!(pending_ids(&e).is_empty());
     assert_eq!(
@@ -1186,10 +1211,10 @@ fn server_batches_settle_acked_coalesced_held_and_rejected_writes() {
     // A put without groups takes the event's groups (a replica without the row would make an ungrouped one).
     apply_server(
         &e,
-        json!({ "events": [{ "seq": 13, "clientEventId": null, "op": { "op": "put", "model": "CanvasNode", "id": "c2", "fields": { "boardId": "main", "y": 5 } }, "syncGroups": ["board:main"] }], "rejected": [], "headSeq": 13 }),
+        json!({ "events": [{ "seq": 13, "clientEventId": null, "op": { "op": "put", "model": "CanvasNode", "id": rid("c2"), "fields": { "boardId": "main", "y": 5 } }, "syncGroups": ["board:main"] }], "rejected": [], "headSeq": 13 }),
     );
     let row: RowState =
-        serde_json::from_str(&e.get("CanvasNode".into(), "c2".into()).unwrap().unwrap()).unwrap();
+        serde_json::from_str(&e.get("CanvasNode".into(), rid("c2")).unwrap().unwrap()).unwrap();
     assert_eq!(
         row.sync_groups.into_iter().collect::<Vec<_>>(),
         ["board:main"]
@@ -1228,11 +1253,11 @@ fn client_query_specs_run_on_the_engine() {
         &client_query_result_from_engine(result, "CanvasNode".into()).unwrap(),
     )
     .unwrap();
-    let ids: Vec<&str> = out["rows"]
+    let ids: Vec<String> = out["rows"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| r["id"].as_str().unwrap())
+        .map(|r| name_of(r["id"].as_str().unwrap()))
         .collect();
     assert_eq!(ids, ["top", "mid"]);
     assert_eq!(out["total"], json!(2));
@@ -1256,6 +1281,7 @@ impl NativeCommandHandler for AdjustQuarter {
         let q = payload["quarter"].as_str().unwrap();
         let current: Json = current_json.map(|c| serde_json::from_str(&c).unwrap()).unwrap_or(Json::Null);
         let now = current["fields"][q].as_f64().unwrap_or(0.0);
+        let id = payload["row"].as_str().unwrap_or(&id);
         json!({ "ops": [{ "op": "patch", "model": model, "id": id, "fields": { q: (now + delta).round() } }] }).to_string()
     }
 }
@@ -1263,8 +1289,9 @@ impl NativeCommandHandler for AdjustQuarter {
 fn sheet_engine(handler: Option<Arc<dyn NativeCommandHandler>>) -> Arc<SyncbaseNativeEngine> {
     let lock = include_str!("../../../examples/spreadsheet/syncbase.lock.json");
     let commands: Json = serde_json::from_str::<Json>(lock).unwrap()["ir"]["commands"].clone();
-    let schema = schema_json_from_lockfile(lock.into()).unwrap();
-    SyncbaseNativeEngine::open_with_commands(schema, None, Some(commands.to_string()), vec!["adjustQuarter".into()], handler)
+    let mut schema: Json = serde_json::from_str(&schema_json_from_lockfile(lock.into()).unwrap()).unwrap();
+    schema["models"]["BudgetRow"]["fields"].as_array_mut().unwrap().push(json!({ "name": "log", "fieldType": "crdt" }));
+    SyncbaseNativeEngine::open_with_commands(schema.to_string(), None, Some(commands.to_string()), vec!["adjustQuarter".into()], handler)
         .unwrap()
 }
 
@@ -1276,7 +1303,7 @@ fn a_store_with_a_command_in_its_log_opens_with_the_apps_commands() {
     std::fs::create_dir_all(dir.path().join("wal")).unwrap();
     let event = json!({
         "seq": 1, "clientEventId": "me:1",
-        "op": { "op": "command", "name": "adjustQuarter", "model": "BudgetRow", "id": "r1",
+        "op": { "op": "command", "name": "adjustQuarter", "model": "BudgetRow", "id": rid("r1"),
                 "payload": { "t": "Json", "v": r#"{"quarter":"q1","delta":50}"# } }
     });
     std::fs::write(dir.path().join("wal/wal.jsonl"), format!("{event}\n")).unwrap();
@@ -1294,13 +1321,13 @@ fn a_store_with_a_command_in_its_log_opens_with_the_apps_commands() {
 
 fn sheet_row(e: &SyncbaseNativeEngine, id: &str) -> Json {
     let rows: Json = serde_json::from_str(&client_rows_from_engine(e.scan_model("BudgetRow".into()).unwrap()).unwrap()).unwrap();
-    rows.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or(Json::Null)
+    rows.as_array().unwrap().iter().find(|r| r["id"] == rid(id)).cloned().unwrap_or(Json::Null)
 }
 
 fn hydrate_line(e: &SyncbaseNativeEngine, q1: f64, status: &str) {
     let f = |v: Json| json!({ "seq": 1, "kind": "scalar", "value": v });
     let row = json!({
-        "key": { "model": "BudgetRow", "id": "r1" },
+        "key": { "model": "BudgetRow", "id": rid("r1") },
         "row": {
             "fields": { "workbookId": f(json!("fy2026")), "q1": f(json!(q1)), "status": f(json!(status)) },
             "deletedAt": null, "recreatedSeq": 1, "syncGroupsSeq": 1, "syncGroups": ["sheet:fy2026"], "updatedSeq": 1
@@ -1311,7 +1338,7 @@ fn hydrate_line(e: &SyncbaseNativeEngine, q1: f64, status: &str) {
 }
 
 fn command(name: &str, payload: Json) -> Json {
-    json!({ "op": "command", "name": name, "model": "BudgetRow", "id": "r1", "payload": payload })
+    json!({ "op": "command", "name": name, "model": "BudgetRow", "id": rid("r1"), "payload": payload })
 }
 
 #[test]
@@ -1327,7 +1354,7 @@ fn app_commands_predict_locally_and_re_expand_on_rebase() {
 
     // Someone else's nudge commits first (as the server's expanded patch): ours applies on top.
     apply_server(&e, json!({
-        "events": [{ "seq": 2, "clientEventId": "other:1", "op": { "op": "patch", "model": "BudgetRow", "id": "r1", "fields": { "q1": 1000 } } }],
+        "events": [{ "seq": 2, "clientEventId": "other:1", "op": { "op": "patch", "model": "BudgetRow", "id": rid("r1"), "fields": { "q1": 1000 } } }],
         "headSeq": 2
     }));
     assert_eq!(sheet_row(&e, "r1")["fields"]["q1"], json!(1050));
@@ -1335,7 +1362,7 @@ fn app_commands_predict_locally_and_re_expand_on_rebase() {
 
     // The commit of ours carries the server's expansion and settles it.
     apply_server(&e, json!({
-        "events": [{ "seq": 3, "clientEventId": "me:1", "op": { "op": "patch", "model": "BudgetRow", "id": "r1", "fields": { "q1": 1050 } } }],
+        "events": [{ "seq": 3, "clientEventId": "me:1", "op": { "op": "patch", "model": "BudgetRow", "id": rid("r1"), "fields": { "q1": 1050 } } }],
         "headSeq": 3
     }));
     assert!(pending_ids(&e).is_empty());
@@ -1356,6 +1383,13 @@ fn commands_without_a_handler_queue_and_handler_errors_reject() {
     let bad = |op: Json| e.apply_local("me:x".into(), engine_op_from_client(op.to_string()).unwrap());
     assert!(bad(command("adjustQuarter", json!({ "quarter": "q1", "delta": "lots" }))).is_err());
     assert!(bad(command("noSuchCommand", json!({}))).is_err());
+    for (payload, reason) in [
+        (json!({ "quarter": "q1", "delta": 1, "row": "r2" }), "invalid row ID 'r2'"),
+        (json!({ "quarter": "log", "delta": 1 }), "'BudgetRow.log' is a CRDT field"),
+    ] {
+        let err = bad(command("adjustQuarter", payload)).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
     assert_eq!(pending_ids(&e), ["me:1"]);
 
     // Without a handler, the lockfile's serverOnly `adjustQuarter` queues too.
@@ -1363,6 +1397,44 @@ fn commands_without_a_handler_queue_and_handler_errors_reject() {
     hydrate_line(&plain, 100.0, "flagged");
     local(&plain, "me:1", command("adjustQuarter", json!({ "quarter": "q1", "delta": 50 })));
     assert_eq!(sheet_row(&plain, "r1")["fields"]["q1"], json!(100));
+}
+
+#[test]
+fn next_writes_names_the_rows_to_follow_and_takes_500_writes_at_a_time() {
+    let lock = include_str!("../../../examples/spreadsheet/syncbase.lock.json");
+    let mut schema: Json = serde_json::from_str(&schema_json_from_lockfile(lock.into()).unwrap()).unwrap();
+    schema["models"]["BudgetRow"]["loadStrategy"] = json!("partial");
+    schema["models"]["Workbook"]["loadStrategy"] = json!("instant");
+    let e = SyncbaseNativeEngine::open_with_commands(schema.to_string(), None, None, vec!["adjustQuarter".into()], Some(Arc::new(AdjustQuarter))).unwrap();
+    hydrate_line(&e, 100.0, "flagged");
+    let next = |after: u64| -> Json { serde_json::from_str(&e.next_writes(after).unwrap()).unwrap() };
+    assert_eq!(next(0), json!({ "mutations": [], "rows": [], "through": 0 }));
+
+    let row = |id: &str| json!({ "model": "BudgetRow", "id": rid(id) });
+    let patch = |model: &str, id: &str| json!({ "op": "patch", "model": model, "id": rid(id), "fields": {} });
+    let op = json!({ "op": "batch", "model": "BudgetRow", "id": rid("r1"), "ops": [
+        command("adjustQuarter", json!({ "quarter": "q1", "delta": 1, "row": rid("r2") })),
+        patch("BudgetRow", "r3"),
+        patch("Workbook", "w1"),
+    ] });
+    local(&e, "me:0", op);
+    let first = next(0);
+    assert_eq!(first["mutations"].as_array().unwrap().len(), 1);
+    assert_eq!(first["mutations"][0]["op"]["ops"][0]["op"], json!("command"));
+    let mut want = [row("r1"), row("r2"), row("r3")];
+    want.sort_by_key(|r| r["id"].to_string());
+    assert_eq!(first["rows"], json!(want));
+
+    for i in 1..=600 {
+        local(&e, &format!("me:{i}"), patch("BudgetRow", "r1"));
+    }
+    assert_eq!(e.pending_count().unwrap(), 601);
+    let ids = |page: &Json| -> Vec<String> { page["mutations"].as_array().unwrap().iter().map(|m| m["clientEventId"].as_str().unwrap().into()).collect() };
+    let (a, b) = (next(0), next(next(0)["through"].as_u64().unwrap()));
+    let all: Vec<String> = (0..=600).map(|i| format!("me:{i}")).collect();
+    assert_eq!((ids(&a), ids(&b)), (all[..500].to_vec(), all[500..].to_vec()));
+    assert_eq!(b["rows"], json!([row("r1")]));
+    assert_eq!(next(b["through"].as_u64().unwrap())["mutations"], json!([]));
 }
 
 /// A handler that (wrongly) calls the engine gets an error instead of deadlocking on its lock.

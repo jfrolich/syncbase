@@ -1,5 +1,6 @@
 import { encodeWire, SYNCBASE_BINARY_MIME, type ScalarValue } from "@syncbase/client";
 import type { ImportRow, PendingMutation, QueryCursor, QueryResult, ServerBatch, Snapshot } from "../shared/types.ts";
+import { checkRowId } from "./explorer.ts";
 import { ApiFailure, found, id } from "./http.ts";
 import type { Bucket, Records } from "./platform.ts";
 
@@ -144,6 +145,7 @@ export async function importSnapshotRows(
     mutations.push({ localSeq: mutations.length + 1, clientEventId: id(), op });
 
   for (const { model, id: key, syncGroups, fields, row } of rows) {
+    checkRowId(key);
     push({
       op: "put",
       model,

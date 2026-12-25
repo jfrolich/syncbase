@@ -29,7 +29,7 @@ describe("epoch WAL keys and encoding", () => {
     expect(keys.slice().sort()).toEqual([epochWalKey(WS, 2, 9), epochWalKey(WS, 2, 10), epochWalKey(WS, 2, 100), epochWalKey(WS, 10, 1)]);
   });
 
-  test("a batch round-trips with binary CRDT payloads, sub hashes and evictions, and is never empty", () => {
+  test("a batch round-trips with binary CRDT payloads and routes, and is never empty", () => {
     const batch: WalBatch = {
       batchId: "b1",
       epoch: 3,
@@ -37,11 +37,9 @@ describe("epoch WAL keys and encoding", () => {
       firstSeq: 5,
       lastSeq: 6,
       events: [
-        ev(5, { syncGroups: ["team:a"], removedSyncGroups: ["team:b"] }),
+        ev(5, { syncGroups: ["team:a"], routes: [{ model: "Issue", id: "i5", before: { groups: ["team:b"], hashes: [11] }, after: { groups: ["team:a"], hashes: [22] } }] }),
         ev(6, { op: { op: "crdtUpdate", model: "Issue", id: "i6", field: "notes", update: new Uint8Array([0, 1, 255, 128]) } }),
       ],
-      subHashesBySeq: { 5: [11, 22] },
-      evictionsBySeq: { 5: [{ key: { model: "Issue", id: "i5" }, removedFromGroups: ["team:b"], keptGroups: ["team:a"] }] },
       createdAtMs: 123,
     };
     const bytes = encodeWalBatch(batch);

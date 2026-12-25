@@ -7,7 +7,7 @@ use syncbase_core::{
     eval_sync_groups as core_eval_sync_groups, merge_builtin_crdt as core_merge_builtin_crdt,
     migrate_mutation_op as core_migrate_mutation_op, migrate_rows as core_migrate_rows,
     subscription_hash as core_subscription_hash, tokenize_full_text as core_tokenize_full_text,
-    BuiltInCrdtMerger, CommandOpIR, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
+    BuiltInCrdtMerger, CommandOpIR, LocalWrite, MemoryObjectStore, MemoryWalStore, MigrationIR, MutationOp,
     ObjectStore, QuerySpec, ReadView, RowKey, RowState, SchemaDescriptor,
     SegmentBuilder, SegmentReader, ServerBatch, SyncFilter, SyncbaseEngine,
     SEGMENT_VERSION, encode_row, encode_rows,
@@ -362,7 +362,7 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = applyLocal)]
     pub fn apply_local(&mut self, client_event_id: &str, op_json: &str) -> Result<String, JsValue> {
-        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let op = LocalWrite::from_json(op_json).map_err(to_js_err)?;
         let (pending, affected) = self
             .live
             .apply_local(&mut self.inner, client_event_id, op)
@@ -375,13 +375,36 @@ impl WasmEngine {
     }
 
     #[wasm_bindgen(js_name = applyServerBatch)]
-    pub fn apply_server_batch(&mut self, batch_json: &str) -> Result<String, JsValue> {
+    pub fn apply_server_batch(&mut self, batch_json: &str, completions: Option<Vec<u8>>) -> Result<String, JsValue> {
         let batch: ServerBatch = serde_json::from_str(batch_json).map_err(to_js_err)?;
+        let rows = completions.as_deref().map(syncbase_core::decode_rows).transpose().map_err(to_js_err)?.unwrap_or_default();
         let affected = self
             .live
-            .apply_server_batch(&mut self.inner, &batch)
+            .apply_server_page(&mut self.inner, &batch, rows)
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
+    }
+
+    /// Rows of two partitions with one ID met since the last call (`IdClash[]` JSON), or
+    /// `undefined`.
+    #[wasm_bindgen(js_name = takeIdClashes)]
+    pub fn take_id_clashes(&mut self) -> Result<Option<String>, JsValue> {
+        let clashes = self.inner.take_id_clashes();
+        if clashes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&clashes).map(Some).map_err(to_js_err)
+    }
+
+    /// Unconfirmed writes that went with their row since the last call (`PendingMutation[]`
+    /// JSON), or `undefined`.
+    #[wasm_bindgen(js_name = takeDroppedWrites)]
+    pub fn take_dropped_writes(&mut self) -> Result<Option<String>, JsValue> {
+        let dropped = self.inner.take_dropped_writes();
+        if dropped.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&dropped).map(Some).map_err(to_js_err)
     }
 
     /// Register a command (`JsCommand`): writes and server events naming it
@@ -444,7 +467,7 @@ impl WasmEngine {
                     };
                     let rejected = if last { std::mem::take(&mut batch.rejected) } else { Vec::new() };
                     *next = end;
-                    let slice = ServerBatch { events, rejected, head_seq: head };
+                    let slice = ServerBatch { events, rejected, head_seq: head, source_filtered: batch.source_filtered, ..Default::default() };
                     (self.live.apply_server_batch(&mut self.inner, &slice), last)
                 }
                 Ingest::Rows { rows, head_seq } => match rows.next_chunk(k) {
@@ -704,6 +727,16 @@ impl WasmEngine {
         }
     }
 
+    /// Rows of `models` (a JSON array) that no slice of `slices` (`[model, index, key]`) holds, as
+    /// JSON row keys, the ones that changed last first.
+    #[wasm_bindgen(js_name = uncoveredRows)]
+    pub fn uncovered_rows(&self, models_json: &str, slices_json: &str) -> Result<String, JsValue> {
+        let models: Vec<String> = serde_json::from_str(models_json).map_err(to_js_err)?;
+        let slices: Vec<(String, String, String)> = serde_json::from_str(slices_json).map_err(to_js_err)?;
+        let rows = self.inner.uncovered_rows(&models, &slices).map_err(to_js_err)?;
+        serde_json::to_string(&rows).map_err(to_js_err)
+    }
+
     #[wasm_bindgen(js_name = scanModel)]
     pub fn scan_model(&self, model: &str, filter_json: Option<String>) -> Result<Vec<u8>, JsValue> {
         let filter: Option<SyncFilter> = match filter_json {
@@ -867,7 +900,7 @@ impl WasmEngine {
             serde_json::from_str(allowed_groups_json).map_err(to_js_err)?;
         let affected = self
             .live
-            .apply_unpredicted(&mut self.inner, |e| e.purge_unauthorized_rows(&allowed))
+            .purge_unauthorized_rows(&mut self.inner, &allowed)
             .map_err(to_js_err)?;
         serde_json::to_string(&affected).map_err(to_js_err)
     }
@@ -942,7 +975,7 @@ impl WasmEngine {
         client_event_id: &str,
         op_json: &str,
     ) -> Result<String, JsValue> {
-        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let op = LocalWrite::from_json(op_json).map_err(to_js_err)?;
         let (pending, affected) = self
             .live
             .apply_local_to_overlay(&mut self.inner, name, client_event_id, op)
@@ -1193,6 +1226,28 @@ impl WasmEngine {
         self.live.local_first(tab, sub_id)
     }
 
+    /// The tab shows a result for the subscription already, from the host
+    /// before this one: it keeps that until an answer, `liveGoLocal`, or a
+    /// write that changes the result. Returns whether it does (point reads
+    /// and named overlays never do).
+    #[wasm_bindgen(js_name = liveKeep)]
+    pub fn live_keep(&mut self, tab: u32, sub_id: u32) -> bool {
+        self.live.keep(tab, sub_id)
+    }
+
+    /// The host asks the server for the subscription again: its page gets no
+    /// shorter by a server's change until the answer, or `liveUnanswered`.
+    #[wasm_bindgen(js_name = liveAsked)]
+    pub fn live_asked(&mut self, tab: u32, sub_id: u32) {
+        self.live.asked(tab, sub_id);
+    }
+
+    /// The server did not answer: the subscription shows what the engine gives.
+    #[wasm_bindgen(js_name = liveUnanswered)]
+    pub fn live_unanswered(&mut self, tab: u32, sub_id: u32) {
+        self.live.unanswered(tab, sub_id);
+    }
+
     /// The server's answer for a waiting subscription: `resultJson` a
     /// `SubResult` (wire), `rows` a rows frame of the rows it names.
     /// Returns whether it was taken (`false`: gone, or local already).
@@ -1248,7 +1303,7 @@ impl WasmEngine {
         op_json: &str,
         overlay: Option<String>,
     ) -> Result<Option<String>, JsValue> {
-        let op: MutationOp = serde_json::from_str(op_json).map_err(to_js_err)?;
+        let op = LocalWrite::from_json(op_json).map_err(to_js_err)?;
         match self
             .live
             .mutate(&mut self.inner, tab, local_seq, client_event_id, op, overlay.as_deref())

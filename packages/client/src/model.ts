@@ -91,6 +91,7 @@ export abstract class Model {
     if (initial) {
       for (const [k, v] of Object.entries(initial)) {
         if (k === "id") continue;
+        if (v !== undefined && this.modelMeta.crdtFields.has(k)) throw new Error(`Cannot create ${this.modelName} with a value for the CRDT field '${k}': edit its document`);
         // A created value is not the field's initializer: a row that later lacks the field
         // shows the class's initializer or default, not what the instance was created with.
         const existing = this._fieldSignals.get(k);

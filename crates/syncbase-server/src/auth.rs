@@ -30,6 +30,10 @@ pub struct User {
     pub sync_groups: Vec<String>,
 }
 
+pub(crate) fn valid_group(group: &str) -> bool {
+    !group.is_empty() && !group.contains(',')
+}
+
 impl Auth {
     /// The caller of a request with these headers (`header(name)`, lower
     /// case) and query parameters, or `None` (HTTP 401).
@@ -48,14 +52,13 @@ impl Auth {
             Auth::Dev => {
                 let user_id = param("user").or_else(|| header("x-user"))?.to_string();
                 let sync_groups = match param("groups").or_else(|| header("x-groups")) {
-                    Some(g) => g
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|g| !g.is_empty())
-                        .map(str::to_string)
-                        .collect(),
+                    Some("") => Vec::new(),
+                    Some(g) => g.split(',').map(|s| s.trim().to_string()).collect(),
                     None => vec![format!("user:{user_id}")],
                 };
+                if !sync_groups.iter().all(|g| valid_group(g)) {
+                    return None;
+                }
                 let workspace_id = param("workspace")
                     .or_else(|| header("x-workspace"))
                     .unwrap_or("default")
@@ -118,6 +121,9 @@ pub fn verify_token(token: &str, secret: &str, now: f64) -> Option<User> {
     let user_id = text("sub")?.to_string();
     let workspace_id = text("workspaceId")?.to_string();
     let sync_groups = strings("syncGroups")?;
+    if !sync_groups.iter().all(|g| valid_group(g)) {
+        return None;
+    }
     if let Some(exp) = claims.get("exp") {
         if exp.as_f64().is_none_or(|e| e < now) {
             return None;

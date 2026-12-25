@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { encodeWire, decodeWire, PnCounterDoc, SYNCBASE_BINARY_MIME } from "@syncbase/client";
 import type { CreatedProject, ServerBatch } from "../src/shared/types.ts";
+import { rid } from "../../client/test/rid.ts";
 import { gateway } from "../test/gateway.ts";
 
 const mf = await gateway();
@@ -77,7 +78,7 @@ try {
   const mint = async (override = {}) => (await call("/v1/tokens", { ...membership, userId: "alice", ...override }, server)).token;
   const token = await mint();
   const alice = jwt(token), bob = jwt(await mint({ workspaceId: "other" })), green = jwt(await mint({ syncGroups: ["team:green"] }));
-  const put = (id: string, sessionId: string, body: string, score = 1) => ({ op: "put", model: "Message", id, fields: { body, sessionId, score }, syncGroups: membership.syncGroups });
+  const put = (id: string, sessionId: string, body: string, score = 1) => ({ op: "put", model: "Message", id: rid(id), fields: { body, sessionId, score }, syncGroups: membership.syncGroups });
   const mutations = (...ops: object[]) => ({ mutations: ops.map((op, i) => ({ clientEventId: crypto.randomUUID(), localSeq: i + 1, op })) });
   const write = async (headers: Headers, ...ops: object[]): Promise<ServerBatch> => {
     const batch = await call("/sync/mutate", mutations(...ops), headers);
@@ -103,11 +104,13 @@ try {
   await write(other, put("same", "a", "other project"));
   assert.equal((await query(other)).hits[0].fields.body, "other project");
   assert.equal((await query(alice)).hits.length, 2);
-  await write(alice, { op: "patch", model: "Message", id: "b", fields: { body: "bright berry" } });
-  assert.equal((await call(api + "/workspaces/default/rows/Message/b")).row.fields.body.seq, 2);
+  // A resize would move the owner lookup for a field-less patch.
+  await call(api, { fanoutShards: 1 }, admin, "PATCH", 409);
+  await write(alice, { op: "patch", model: "Message", id: rid("b"), fields: { body: "bright berry" } });
+  assert.equal((await call(api + "/workspaces/default/rows/Message/" + rid("b"))).row.fields.body.seq, 2);
   console.log("PASS project, workspace and group isolation, independent clocks and field-less patch routing");
   const filter = { type: "text", field: "body", query: "berry" };
-  assert.equal((await query(alice, { filter })).hits[0].id, "b");
+  assert.equal((await query(alice, { filter })).hits[0].id, rid("b"));
   const total = await call("/sync/aggregate", { model: "Message", aggregate: { measures: [{ name: "total", kind: "sum", field: "score" }] } }, alice);
   assert.equal(total.groups[0].columns.total, 12);
   const page = await query(alice, { limit: 1 });
@@ -117,7 +120,7 @@ try {
   assert.equal(decodeWire<any>(new Uint8Array(await raw.arrayBuffer())).hits.length, 1);
   const partial = await call("/sync/partial?model=Message&index=sessionId&value=b", undefined, alice);
   assert.equal(partial.rows.length, 1);
-  assert.equal((await call("/sync/partial-batch", { requests: [{ model: "Message", indexName: "sessionId", keyValue: "a" }] }, alice)).results[0].rows[0].key.id, "same");
+  assert.equal((await call("/sync/partial-batch", { requests: [{ model: "Message", indexName: "sessionId", keyValue: "a" }] }, alice)).results[0].rows[0].key.id, rid("same"));
   assert.equal((await call("/sync/bootstrap", undefined, alice)).rows.length, 2);
   assert.equal((await call("/sync/delta?lastSeq=0", undefined, alice)).events.length, 3);
   console.log("PASS indexed partial, batch, bootstrap, delta, text search, aggregate, binary query and cursors");
@@ -138,15 +141,15 @@ try {
   assert.equal((await call(api + "/realtime/connections")).connections[0].userId, uid);
   const delta = next(ws, "delta"), event = next(tap, "delta");
   ws.send(JSON.stringify({ type: "mutate", ...mutations(put("live", "b", "live event")) }));
-  assert.equal((await delta).batch.events[0].op.id, "live");
-  assert.equal((await event).batch.events[0].op.id, "live");
+  assert.equal((await delta).batch.events[0].op.id, rid("live"));
+  assert.equal((await event).batch.events[0].op.id, rid("live"));
   const open = await socket(`/sync/ws?key=${publishableKey}&token=${token}`);
   const awareness = next(open, "awareness");
   ws.send(JSON.stringify({ type: "awareness", frame: { kind: "state", userId: "other", payload: [7] } }));
   assert.equal((await awareness).frame.userId, uid);
   const relayed = next(open, "crdtRelay");
   const update = Array.from(new PnCounterDoc().increment("phone"));
-  ws.send(JSON.stringify({ type: "mutate", ...mutations({ op: "crdtUpdate", model: "Message", id: "live", field: "likes", update }) }));
+  ws.send(JSON.stringify({ type: "mutate", ...mutations({ op: "crdtUpdate", model: "Message", id: rid("live"), field: "likes", update }) }));
   assert.deepEqual((await relayed).frame.update, update);
   const revoke = next(ws, "revoke");
   await call(api + `/auth/users/${uid}`, { memberships: [{ ...membership, syncGroups: [] }] }, admin, "PATCH");
@@ -180,10 +183,17 @@ try {
   assert((await call(api + "/logs?category=policy&limit=1")).logs.length === 1);
   const csv = await call(workspace + "/export?format=csv");
   assert.deepEqual(await call(api + "/workspaces/other/import", csv), { imported: 73, rejected: [] });
-  const imported = (await call(api + "/workspaces/other/rows/Message/live")).row;
+  const imported = (await call(api + "/workspaces/other/rows/Message/" + rid("live"))).row;
   assert.deepEqual(imported.syncGroups, membership.syncGroups);
   assert.equal(imported.fields.likes.kind, "crdt");
-  await call(workspace + "/import", { rows: [{ model: "Message", id: "bad", fields: {}, row: { fields: { likes: { kind: "crdt" } } } }] }, admin, "POST", 400);
+  await call(workspace + "/import", { rows: [{ model: "Message", id: rid("bad"), fields: {}, row: { fields: { likes: { kind: "crdt" } } } }] }, admin, "POST", 400);
+  // One bad row ID refuses the whole file before any row is written, and a client's write with a clear reason.
+  const reason = "invalid row ID 'note-1': it must be a UUID, lowercase and with dashes";
+  const rowsBefore = (await call(api + "/overview")).rows;
+  const badFile = await call(workspace + "/import", { rows: [put("fine", "a", "fine"), { ...put("", "a", "bad"), id: "note-1" }] }, admin, "POST", 400);
+  assert.equal(badFile.error, reason);
+  assert.equal((await call("/sync/mutate", mutations({ ...put("", "a", "bad"), id: "note-1" }), alice)).rejected[0].reason, reason);
+  assert.equal((await call(api + "/overview")).rows, rowsBefore);
   console.log(`PASS compaction, ${plan.io.requests} explain reads, 74 live rows, CSV round trip and product terminology`);
   const single: CreatedProject = await call("/projects", { name: "Single" });
   const singleApi = `/api/projects/${single.project.id}`;
@@ -196,7 +206,7 @@ try {
   assert.equal((await call(singleApi + "/schema", v2)).schemaVersion, 2);
   assert.equal((await call(singleApi + "/schema/versions")).versions[1].schema.models.Message.fields.length, 4);
   await call(singleApi + "/workspaces/default/compact", {});
-  await write({ ...singleKey, "x-syncbase-schema-version": "1" }, { op: "patch", model: "Message", id: "same", fields: { score: 2 } });
+  await write({ ...singleKey, "x-syncbase-schema-version": "1" }, { op: "patch", model: "Message", id: rid("same"), fields: { score: 2 } });
   const hit = (await query(singleKey)).hits[0];
   assert.equal(hit.fields.body, "persisted");
   assert.equal(hit.fields.score, 2);

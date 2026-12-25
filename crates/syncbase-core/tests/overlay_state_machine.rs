@@ -2,7 +2,7 @@
 //!
 //! Random sequences of `apply_local`, `apply_local_to_overlay`,
 //! `create_overlay`, `promote_overlay`, `discard_overlay`, `evict_rows`, and
-//! `apply_server_batch` (confirmations, coalesced confirmations, rejections,
+//! `apply_server_batch` (confirmations, rejections,
 //! other users' writes, and commands that go stale) drive one engine. After
 //! every step:
 //! - `view()` equals the confirmed state plus the remaining pending mutations
@@ -20,6 +20,10 @@
 
 #[path = "common/index_invariants.rs"]
 mod inv;
+
+#[path = "common/ids.rs"]
+mod ids;
+use ids::{rid};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -226,16 +230,15 @@ enum Action {
     Flush,
     Compact,
     Server {
-        /// Pending entries (by index) the server confirms, optionally two at a
-        /// time as one coalesced event.
-        confirm: Vec<(prop::sample::Index, bool)>,
+        /// Pending entries (by index) the server confirms.
+        confirm: Vec<prop::sample::Index>,
         reject: Vec<prop::sample::Index>,
         others: Vec<MutationOp>,
     },
 }
 
 fn key() -> impl Strategy<Value = String> {
-    prop::sample::select(&IDS[..]).prop_map(String::from)
+    prop::sample::select(&IDS[..]).prop_map(rid)
 }
 
 fn groups() -> impl Strategy<Value = Vec<String>> {
@@ -307,7 +310,7 @@ fn action() -> impl Strategy<Value = Action> {
         2 => Just(Action::Flush),
         1 => Just(Action::Compact),
         4 => (
-            prop::collection::vec((any::<prop::sample::Index>(), any::<bool>()), 0..3),
+            prop::collection::vec(any::<prop::sample::Index>(), 0..3),
             prop::collection::vec(any::<prop::sample::Index>(), 0..2),
             prop::collection::vec(prop_oneof![3 => primitive(), 1 => command("inc")], 0..3),
         )
@@ -443,24 +446,11 @@ impl Harness {
                 let mut events = Vec::new();
                 let mut done: BTreeSet<String> = BTreeSet::new();
                 if !pending.is_empty() {
-                    for (idx, coalesce) in confirm {
-                        let i = idx.index(pending.len());
-                        let p = &pending[i];
+                    for idx in confirm {
+                        let p = &pending[idx.index(pending.len())];
                         seq += 1;
-                        let mut ev = CommittedEvent::new(seq, Some(p.client_event_id.clone()), p.op.clone());
+                        events.push(CommittedEvent::new(seq, Some(p.client_event_id.clone()), p.op.clone()));
                         done.insert(p.client_event_id.clone());
-                        if *coalesce && i + 1 < pending.len() {
-                            let q = &pending[i + 1];
-                            ev.op = MutationOp::Batch {
-                                model: "Todo".into(),
-                                id: p.op.row_key().id,
-                                ops: vec![p.op.clone(), q.op.clone()],
-                                sync_groups: None,
-                            };
-                            ev.coalesced_client_event_ids = Some(vec![q.client_event_id.clone()]);
-                            done.insert(q.client_event_id.clone());
-                        }
-                        events.push(ev);
                     }
                 }
                 for op in others {
@@ -475,7 +465,7 @@ impl Harness {
                         rejected.push(RejectedEvent { client_event_id: id, reason: "no".into() });
                     }
                 }
-                let batch = ServerBatch { events, rejected, head_seq: seq };
+                let batch = ServerBatch { events, rejected, head_seq: seq, ..Default::default() };
                 let res = self.engine.apply_server_batch(&batch);
                 let reference = self.confirmed.apply_server_batch(&batch);
                 prop_assert_eq!(res.is_ok(), reference.is_ok(), "engine and reference disagree on {:?}", batch);
@@ -539,7 +529,7 @@ fn stale_pending_command_is_skipped_not_fatal() {
     let inc = MutationOp::Command {
         name: "inc".into(),
         model: "Todo".into(),
-        id: "a".into(),
+        id: rid("a"),
         payload: Value::Null,
         sync_groups: None,
     };
@@ -548,7 +538,7 @@ fn stale_pending_command_is_skipped_not_fatal() {
         "p2",
         MutationOp::Patch {
             model: "Todo".into(),
-            id: "a".into(),
+            id: rid("a"),
             fields: [("title".to_string(), Value::String("mine".into()))].into(),
             sync_groups: None,
         },
@@ -560,20 +550,71 @@ fn stale_pending_command_is_skipped_not_fatal() {
             None,
             MutationOp::Put {
                 model: "Todo".into(),
-                id: "a".into(),
+                id: rid("a"),
                 fields: [("votes".to_string(), Value::I64(VOTE_CAP))].into(),
                 sync_groups: vec![],
             },
         )],
         rejected: vec![],
         head_seq: 1,
+        ..Default::default()
     };
     e.apply_server_batch(&batch).unwrap();
     assert_eq!(e.head_seq(), 1);
     assert_eq!(e.pending_mutations().len(), 2);
-    let row = e.get("Todo", "a").unwrap().unwrap();
+    let row = e.get("Todo", &rid("a")).unwrap().unwrap();
     assert_eq!(row.scalar_field("votes"), Some(&Value::I64(VOTE_CAP)));
     assert_eq!(row.scalar_field("title"), Some(&Value::String("mine".into())));
+}
+
+/// Puts its payload into the document field, or a title when there is none.
+struct Fill;
+
+impl CommandHandler for Fill {
+    fn execute(&self, model: &str, id: &str, _: Option<&RowState>, payload: &Value) -> Result<Vec<MutationOp>> {
+        let field = if matches!(payload, Value::Null) { "body" } else { "title" };
+        Ok(vec![MutationOp::Patch {
+            model: model.into(),
+            id: id.into(),
+            fields: [(field.to_string(), payload.clone())].into(),
+            sync_groups: None,
+        }])
+    }
+}
+
+/// A write the server would refuse, or a command that expands to one, is neither shown nor kept
+/// in any view. An event of the log is not checked again.
+#[test]
+fn a_write_the_server_would_refuse_is_neither_shown_nor_pending() {
+    let mut e = new_engine();
+    e.register_command("fill", Fill);
+    e.create_overlay("draft", false).unwrap();
+    let document = |id: String| MutationOp::Patch {
+        model: "Todo".into(),
+        id,
+        fields: [("body".to_string(), Value::Null)].into(),
+        sync_groups: None,
+    };
+    let fill = |payload| MutationOp::Command { name: "fill".into(), model: "Todo".into(), id: rid("a"), payload, sync_groups: None };
+    let batch = |ops| MutationOp::Batch { model: "Todo".into(), id: rid("a"), ops, sync_groups: None };
+    let title = |id: String| MutationOp::Delete { model: "Todo".into(), id, sync_groups: None };
+    for (op, reason) in [
+        (title("a".into()), "invalid row ID 'a'"),
+        (batch(vec![title(rid("a")), title("b".into())]), "invalid row ID 'b'"),
+        (document(rid("a")), "'Todo.body' is a CRDT field"),
+        (fill(Value::Null), "'Todo.body' is a CRDT field"),
+        (batch(vec![fill(Value::String("t".into())), fill(Value::Null)]), "'Todo.body' is a CRDT field"),
+    ] {
+        let before = snapshot(&e);
+        for err in [e.apply_local("p", op.clone()).unwrap_err(), e.apply_local_to_overlay("draft", "p", op).unwrap_err()] {
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+        assert_eq!(snapshot(&e), before);
+    }
+    e.apply_local("p", fill(Value::String("t".into()))).unwrap();
+    let logged = CommittedEvent::new(1, None, document("a".into()));
+    e.apply_server_batch(&ServerBatch { events: vec![logged], rejected: vec![], head_seq: 1, ..Default::default() }).unwrap();
+    assert_eq!(e.head_seq(), 1);
 }
 
 /// A draft forked from the optimistic view, promoted: the default view's
@@ -585,29 +626,29 @@ fn promoting_a_fork_of_the_optimistic_view_applies_each_write_once() {
     let mut e = new_engine();
     let put = |id: &str, votes: i64| MutationOp::Put {
         model: "Todo".into(),
-        id: id.into(),
+        id: rid(id),
         fields: BTreeMap::from([("title".into(), Value::String(id.into())), ("votes".into(), Value::I64(votes))]),
         sync_groups: vec!["g:1".into()],
     };
     let vote = |id: &str| MutationOp::Command {
         name: "inc".into(),
         model: "Todo".into(),
-        id: id.into(),
+        id: rid(id),
         payload: Value::Null,
         sync_groups: None,
     };
-    let votes = |e: &Engine| match e.view().get("Todo", "a").unwrap().unwrap().scalar_field("votes") {
+    let votes = |e: &Engine| match e.view().get("Todo", &rid("a")).unwrap().unwrap().scalar_field("votes") {
         Some(Value::I64(v)) => *v,
         other => panic!("votes {other:?}"),
     };
-    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put("a", 0))], rejected: vec![], head_seq: 1 })
+    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(1, None, put("a", 0))], rejected: vec![], head_seq: 1, ..Default::default() })
         .unwrap();
     e.apply_local("v1", vote("a")).unwrap();
     e.apply_local("v2", vote("a")).unwrap();
     assert_eq!(votes(&e), 2);
     e.create_overlay("draft", true).unwrap();
     // The server commits v1 after the fork.
-    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, Some("v1".into()), vote("a"))], rejected: vec![], head_seq: 2 })
+    e.apply_server_batch(&ServerBatch { events: vec![CommittedEvent::new(2, Some("v1".into()), vote("a"))], rejected: vec![], head_seq: 2, ..Default::default() })
         .unwrap();
     assert_eq!(e.overlay_pending_mutations("draft").unwrap().iter().map(|p| p.client_event_id.as_str()).collect::<Vec<_>>(), ["v2"]);
     e.apply_local_to_overlay("draft", "d1", vote("a")).unwrap();

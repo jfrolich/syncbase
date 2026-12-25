@@ -1,5 +1,6 @@
 import { type ReactNode, createElement, useLayoutEffect, useMemo, useState } from "react";
 import { Router, UNSAFE_createBrowserHistory, generatePath, matchPath, useLocation, useNavigate, useSearchParams } from "react-router";
+import { TEAM_IDS } from "../shared/models.ts";
 
 /** The app's URLs, relative to wherever it is mounted. The open issue and the layout live in the query string. */
 export const ROUTES = {
@@ -24,7 +25,7 @@ export type ViewScope =
 
 export type Layout = "list" | "board";
 
-const DEFAULT_SCOPE: ViewScope = { kind: "team", teamId: "eng", filter: "all" };
+const DEFAULT_SCOPE: ViewScope = { kind: "team", teamId: TEAM_IDS.eng, filter: "all" };
 
 function scopePath(scope: ViewScope): string {
   if (scope.kind === "team") return generatePath(ROUTES.team, { teamId: scope.teamId, filter: scope.filter });

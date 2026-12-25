@@ -9,6 +9,7 @@ import {
   WorkspaceFanout,
   WorkspaceSequencer,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Issue", loadStrategy: "instant" })
 class Issue extends Model {
@@ -52,7 +53,7 @@ describe("WorkspaceSequencer state machines", () => {
     const sql = sqlite();
     const r2 = new MemoryR2Bucket();
     const first = new WorkspaceSequencer({ workspaceId: "ws", schema, sql, r2, flushThresholdEvents: 1000 });
-    await first.commitBatch(entry("u", [put("a")]));
+    await first.commitBatch(entry("u", [put(rid("a"))]));
     await first.flushL0ToR2();
     // Touch the flushed row in the WAL so cold restore range-reads its segment.
     await first.commitBatch(
@@ -60,7 +61,7 @@ describe("WorkspaceSequencer state machines", () => {
         {
           localSeq: 2,
           clientEventId: "a-patch",
-          op: { op: "patch", model: "Issue", id: "a", fields: { title: "a2" } },
+          op: { op: "patch", model: "Issue", id: rid("a"), fields: { title: "a2" } },
         },
       ]),
     );
@@ -105,8 +106,8 @@ describe("WorkspaceSequencer state machines", () => {
         alarms.push(ts);
       },
     });
-    await expect(seq.commitBatch(entry("u", [put("a")]))).rejects.toThrow("storage unavailable");
-    await seq.commitBatch(entry("u", [put("b")]));
+    await expect(seq.commitBatch(entry("u", [put(rid("a"))]))).rejects.toThrow("storage unavailable");
+    await seq.commitBatch(entry("u", [put(rid("b"))]));
     expect(alarms).toHaveLength(1);
     await seq.onAlarm();
     expect(seq.manifest.segments).toHaveLength(1);
@@ -141,10 +142,10 @@ describe("WorkspaceFanout write pump", () => {
 
   test("a full queue ends the adaptive linger early", async () => {
     const { fanout, batches, release } = setup({ adaptiveLingerMs: 60_000, maxBatchMutations: 2 });
-    const first = fanout.submitMutations(entry("u1", [put("a")]));
+    const first = fanout.submitMutations(entry("u1", [put(rid("a"))]));
     await new Promise((r) => setTimeout(r, 1));
     // Arrives during RPC #1, so the pump lingers before RPC #2 ...
-    const second = fanout.submitMutations(entry("u2", [put("b")]));
+    const second = fanout.submitMutations(entry("u2", [put(rid("b"))]));
     release();
     await first;
     await new Promise((r) => setTimeout(r, 1));
@@ -157,9 +158,9 @@ describe("WorkspaceFanout write pump", () => {
 
   test("dispose() during a linger still commits the queued writes", async () => {
     const { fanout, batches, release } = setup({ adaptiveLingerMs: 60_000, maxBatchMutations: 100 });
-    const first = fanout.submitMutations(entry("u1", [put("a")]));
+    const first = fanout.submitMutations(entry("u1", [put(rid("a"))]));
     await new Promise((r) => setTimeout(r, 1));
-    const second = fanout.submitMutations(entry("u2", [put("b")]));
+    const second = fanout.submitMutations(entry("u2", [put(rid("b"))]));
     release();
     await first;
     await new Promise((r) => setTimeout(r, 1));

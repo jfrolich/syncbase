@@ -25,6 +25,7 @@ import {
   opToRustJson,
 } from "../src/index.ts";
 import { memoryOpfs } from "./scripted-server.ts";
+import { rid } from "./rid.ts";
 
 const wasm = (await loadSyncbaseWasm()) as unknown as RustWasmModule;
 
@@ -126,7 +127,7 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
     const store1 = new SyncedStore({ models: [Note], host: host1, userId: "alice" });
     await store1.connect();
 
-    const note = store1.create(Note, { title: "Initial" }, { id: "n1" });
+    const note = store1.create(Note, { title: "Initial" }, { id: rid("n1") });
     await note.save();
     await store1.flushPersistence();
 
@@ -147,7 +148,7 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
     const store2 = new SyncedStore({ models: [Note], host: host2, userId: "alice" });
     const restored = await store2.restoreLocal();
     expect(restored).toBe(true);
-    const restoredNote = await store2.load(Note, "n1");
+    const restoredNote = await store2.load(Note, rid("n1"));
     expect(restoredNote?.title).toBe("Edited Offline");
     expect(restoredNote?.likes).toBe(3);
     expect(restoredNote?.body.doc.toString()).toBe("Offline CRDT paragraph");
@@ -161,7 +162,7 @@ describe("@syncbase/client binary SBW1 wire codec & durable offline persistence"
     const bobHost = createInProcessHost({ models: [Note], commands: [likeNote], wasm, transport: hub.createTransport(), opfsOptions: { getOpfsRoot: async () => null } });
     const bob = new SyncedStore({ models: [Note], host: bobHost, userId: "bob" });
     await bob.connect();
-    const bobNote = await bob.load(Note, "n1");
+    const bobNote = await bob.load(Note, rid("n1"));
     expect(bobNote?.title).toBe("Edited Offline");
     expect(bobNote?.likes).toBe(3);
     expect(bobNote?.body.doc.toString()).toBe("Offline CRDT paragraph");

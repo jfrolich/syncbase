@@ -24,6 +24,7 @@ import path from "node:path";
 import { Chrome, type Page } from "./src/cdp.ts";
 import { PAGE_INSTRUMENTATION } from "./src/inject.ts";
 import { type Metrics, type RunResult, renderMarkdown } from "./src/report.ts";
+import { TEAM_IDS } from "../../examples/linear/src/shared/models.ts";
 
 const argv = process.argv.slice(2);
 const arg = (name: string, def: string) => {
@@ -580,7 +581,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
     log(`rows=${rows} throttle=${throttle}: first load`);
     const filmed = await filmLoad(page, "first-load");
     const first = await trace(page, async () => {
-      await page.goto(`${ORIGIN}/team/eng/all`);
+      await page.goto(`${ORIGIN}/team/${TEAM_IDS.eng}/all`);
       void throttleWorkers();
       const firstRows = await waitRows(page, 10, 300_000);
       const paint = await page.eval<number>(`new Promise((r) => requestAnimationFrame(() => { const c = new MessageChannel(); c.port1.onmessage = () => r(performance.now()); c.port2.postMessage(0); }))`);
@@ -858,7 +859,7 @@ async function session(rows: number, throttle: number): Promise<Metrics> {
         await Bun.sleep(20);
       }
     })();
-    await page2.goto(`${ORIGIN}/team/eng/all`);
+    await page2.goto(`${ORIGIN}/team/${TEAM_IDS.eng}/all`);
     void throttleWorkers();
     await waitRows(page2, 10, 300_000).finally(() => {
       released = true;
@@ -932,7 +933,7 @@ async function perUpdate(page: Page, kind: "50" | "2500"): Promise<{ hostMs: num
   // A batch of no rows sends nothing, and the wait below would time out.
   if (ids.length === 0) throw new Error(`the ${kind}-row view at ${await page.eval<string>("location.pathname")} shows no issues: ${await page.eval<string>("__sbBench.screen ? __sbBench.screen() : ''")}`);
   // The batch goes to the team the view shows (the phone's navigation can leave it on another one).
-  const team = (await page.eval<string>("location.pathname")).match(/^\/team\/([^/]+)/)?.[1] ?? "eng";
+  const team = (await page.eval<string>("location.pathname")).match(/^\/team\/([^/]+)/)?.[1] ?? TEAM_IDS.eng;
   const out = { hostMs: [] as number[], reactMs: [] as number[], messages: [] as number[], rows: ids.length };
   for (let i = 0; i < SAMPLES; i++) {
     await page.eval("__sbBench.clear()");

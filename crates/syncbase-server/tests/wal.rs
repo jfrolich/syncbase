@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use syncbase_core::{CommittedEvent, MutationOp, Value, WalStore};
-use syncbase_server::wal::{EventGroups, ServerWal, EVENTS_MAGIC};
+use syncbase_server::wal::{Audience, EventGroups, Route, ServerWal, EVENTS_MAGIC};
 
 mod common;
 
@@ -91,7 +91,6 @@ fn every_kind() -> Vec<CommittedEvent> {
             let mut ev =
                 CommittedEvent::new(i as u64 + 1, (i % 2 == 0).then(|| format!("c{i}")), op);
             if i == 1 {
-                ev.coalesced_client_event_ids = Some(g(&["c1", "x1"]));
                 ev.sync_groups = Some(g(&["a"]));
                 ev.partition_id = Some("p".into());
             }
@@ -104,13 +103,23 @@ fn every_kind() -> Vec<CommittedEvent> {
 fn binary_records_round_trip_every_op_and_their_groups() {
     let dir = TempDir::new("roundtrip");
     let events = every_kind();
+    let audience = |group: &str, hash| Audience {
+        groups: vec![group.into()],
+        hashes: vec![hash],
+    };
+    let route = Route {
+        key: events[1].op.row_key(),
+        before: Some(audience("a", 1)),
+        after: audience("b", 2),
+        full: Some(events[0].op.clone()),
+    };
     {
         let wal = ServerWal::open(&dir.0, true).unwrap();
         wal.stage_groups([(
             2,
             EventGroups {
                 after: vec!["b".into()],
-                removed: vec!["a".into()],
+                routes: vec![route.clone()],
             },
         )]);
         wal.append(&events[..3]).unwrap();
@@ -126,7 +135,7 @@ fn binary_records_round_trip_every_op_and_their_groups() {
         history[1].1,
         Some(EventGroups {
             after: vec!["b".into()],
-            removed: vec!["a".into()],
+            routes: vec![route],
         })
     );
     assert_eq!(history[0].1, Some(EventGroups::default()));
@@ -168,6 +177,22 @@ fn json_wal_files_still_read_and_new_appends_go_binary() {
     let wal = ServerWal::open(&dir.0, true).unwrap();
     assert_eq!(wal.read_from(0).unwrap(), events);
     assert_eq!(wal_files(&dir.0).len(), 2);
+}
+
+#[test]
+fn a_binary_record_of_another_version_is_refused_and_kept() {
+    let dir = TempDir::new("version");
+    ServerWal::open(&dir.0, true).unwrap().append(&every_kind()).unwrap();
+    let file = wal_files(&dir.0)[0].clone();
+    let mut bytes = std::fs::read(&file).unwrap();
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    bytes[11] = 2; // The version before `EventGroups` lost its `removed` list.
+    let crc = crc32fast::hash(&bytes[8..8 + len]).to_le_bytes();
+    bytes[4..8].copy_from_slice(&crc);
+    std::fs::write(&file, &bytes).unwrap();
+    let err = ServerWal::open(&dir.0, true).unwrap().read_from(0).unwrap_err();
+    assert!(err.to_string().contains("another version"), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
 
 #[test]

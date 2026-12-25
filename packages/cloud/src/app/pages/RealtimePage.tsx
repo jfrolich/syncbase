@@ -236,7 +236,7 @@ function Publisher(props: ConsolePageProps) {
   const model = modelName(props);
   const schema = props.schema.models[model]!;
   const [op, setOp] = useState<"put" | "patch" | "delete">("put");
-  const [id, setId] = useState("");
+  const [id, setId] = useState(() => crypto.randomUUID() as string);
   const [fields, setFields] = useState(() => json(exampleFields(schema)));
   const [groups, setGroups] = useState("");
   const publish = useAction();
@@ -263,7 +263,7 @@ function Publisher(props: ConsolePageProps) {
         />
         <Choice label="Operation" value={op} items={options(["put", "patch", "delete"] as const)} change={setOp} />
       </div>
-      <Input label="Row ID" value={id} change={setId} placeholder="test-1" />
+      <Input label="Row ID" value={id} change={setId} />
       {op !== "delete" && (
         <>
           <JsonInput label="Fields JSON" value={fields} change={setFields} />

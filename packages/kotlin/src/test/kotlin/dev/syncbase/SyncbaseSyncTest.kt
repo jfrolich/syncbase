@@ -1,0 +1,387 @@
+package dev.syncbase
+
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.syncbase_ffi.FfiException
+import java.net.HttpURLConnection
+import java.net.URI
+import java.nio.file.Files
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** Clients against the servers `scripts/native-test-server.ts` runs. */
+class SyncbaseSyncTest {
+    private val clients = mutableListOf<SyncbaseClient>()
+
+    @AfterTest
+    fun closeClients() = clients.forEach { it.close() }
+
+    private fun post(url: String): JSONObject {
+        val server = System.getenv("SYNCBASE_TEST_SERVER") ?: error("run scripts/test-kotlin.sh: it starts the server of these tests")
+        val http = URI("$server$url").toURL().openConnection() as HttpURLConnection
+        http.requestMethod = "POST"
+        return JSONObject(http.inputStream.reader().readText())
+    }
+
+    private inner class Workspace(kind: String) {
+        private val made = post("/new/$kind")
+        private val version = if (kind == "standalone") 2u else 1u
+        val split = kind == "partitioned"
+
+        fun control(action: String) = post("/${made.getInt("id")}/$action")
+
+        fun client(
+            user: String,
+            groups: List<String> = listOf("team:a", "team:b"),
+            storageDir: String? = null,
+            version: UInt = this.version,
+            paths: MutableList<String> = mutableListOf(),
+        ): SyncbaseClient = SyncbaseClient(
+            SyncbaseClientConfig(
+                baseUrl = made.getString("url"),
+                schemaJson = made.getString("schemaJson"),
+                userId = user,
+                syncGroups = groups,
+                storageDir = storageDir,
+                schemaVersion = version,
+                commandsJson = """[{"name":"vote","model":"Task","op":{"kind":"serverOnly"}}]""",
+                partitionOf = if (split) { _, fields, _ -> fields.optString("home").ifEmpty { null } } else null,
+            ),
+            OkHttpClient.Builder().addInterceptor {
+                paths.add(it.request().url.encodedPath)
+                it.proceed(it.request())
+            }.build(),
+        ).also { clients.add(it) }
+    }
+
+    private fun id() = UUID.randomUUID().toString()
+
+    private fun SyncbaseClient.value(model: String, id: String, field: String): Any? = row(model, id)?.getJSONObject("fields")?.opt(field)
+
+    private fun SyncbaseClient.task(title: String, id: String = id(), group: String = "team:a", home: String = "p1"): String {
+        create("Task", id, mapOf("title" to title, "home" to home, "votes" to 0), listOf(group))
+        return id
+    }
+
+    private fun SyncbaseClient.card(title: String, list: String): String = id().also {
+        create("Card", it, mapOf("title" to title, "list" to list, "home" to "p1"), listOf("team:a"))
+    }
+
+    private fun SyncbaseClient.count(model: String): Int = query(JSONObject().put("model", model)).getJSONArray("rows").length()
+
+    private suspend fun until(what: String, done: () -> Boolean) {
+        withTimeoutOrNull(10_000) {
+            while (!done()) delay(10)
+            true
+        } ?: error("timed out waiting: $what; ${clients.map { listOf(it.config.userId, it.connectionState.value, it.headSeq.value, it.pendingCount.value, it.lastError.value) }}")
+    }
+
+    private fun sync(kind: String = "standalone", run: suspend Workspace.() -> Unit) = runBlocking { Workspace(kind).run() }
+
+    @Test
+    fun `writes apply at once, reach other clients and are confirmed or refused`() = sync {
+        val ann = client("ann")
+        val bob = client("bob")
+        val early = ann.task("made offline")
+        assertEquals("made offline", ann.value("Task", early, "title"))
+        assertEquals(1, ann.pendingCount.value)
+        ann.connect()
+        until("the offline write is confirmed") { ann.pendingCount.value == 0 }
+        bob.connect()
+        assertEquals("made offline", bob.value("Task", early, "title"))
+
+        bob.update("Task", early, mapOf("title" to "renamed"))
+        ann.runCommand("vote", "Task", early, 2)
+        ann.runCommand("vote", "Task", early, 3)
+        until("both see both") {
+            listOf(ann, bob).all { it.value("Task", early, "title") == "renamed" && it.value("Task", early, "votes") == 5 }
+        }
+
+        val refused = ann.update("Task", early, mapOf("title" to "forbidden"))
+        assertEquals("forbidden", ann.value("Task", early, "title"))
+        until("the server refuses it") { ann.rejections.value.isNotEmpty() }
+        assertEquals(listOf(SyncbaseRejection(refused, "forbidden title")), ann.rejections.value)
+        assertEquals("renamed", ann.value("Task", early, "title"))
+
+        ann.delete("Task", early)
+        until("it is gone for both") { ann.pendingCount.value == 0 && bob.row("Task", early) == null }
+    }
+
+    @Test
+    fun `a client reads what it missed in pages, and sends any number of waiting writes`() = sync {
+        val paths = CopyOnWriteArrayList<String>()
+        val ann = client("ann")
+        val bob = client("bob", paths = paths)
+        bob.task("first")
+        bob.connect()
+        until("confirmed") { bob.pendingCount.value == 0 }
+        bob.disconnect()
+        repeat(303) { ann.task("task $it") }
+        ann.connect()
+        until("confirmed") { ann.pendingCount.value == 0 }
+        paths.clear()
+        bob.connect()
+        assertEquals(304, bob.count("Task"))
+        // 303 events of at most 250 a page, and no bootstrap.
+        assertEquals(List(2) { "/sync/delta" }, paths.filter { it != "/sync/ws" })
+
+        // A server takes 500 writes in one message.
+        ann.disconnect()
+        repeat(1_203) { ann.task("more $it") }
+        ann.connect()
+        until("all are confirmed") { ann.pendingCount.value == 0 }
+        assertEquals(emptyList(), ann.rejections.value)
+        until("bob has them") { bob.count("Task") == 1_507 }
+    }
+
+    @Test
+    fun `a client too far behind takes a new snapshot, without rows deleted meanwhile`() = sync {
+        val ann = client("ann")
+        val bob = client("bob")
+        val kept = ann.task("kept")
+        val gone = ann.task("gone")
+        val (listed, written) = List(2) { ann.card("card $it", if (it == 0) "todo" else "done") }
+        ann.connect()
+        until("confirmed") { ann.pendingCount.value == 0 }
+        bob.connect()
+        bob.loadSlice("Card", "list", "todo")
+        bob.update("Card", written, mapOf("title" to "by bob"))
+        until("confirmed") { bob.pendingCount.value == 0 }
+        bob.disconnect()
+        val waiting = bob.update("Task", kept, mapOf("title" to "written offline"))
+        ann.delete("Task", gone)
+        ann.update("Card", listed, mapOf("title" to "changed"))
+        ann.update("Card", written, mapOf("list" to "later"))
+        until("confirmed") { ann.pendingCount.value == 0 }
+        control("flush")
+        ann.task("after")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        bob.connect()
+        assertNull(bob.row("Task", gone))
+        assertEquals("changed", bob.value("Card", listed, "title"))
+        assertEquals("later", bob.value("Card", written, "list"))
+        assertEquals("written offline", bob.value("Task", kept, "title"))
+        until("the waiting write arrives") { ann.value("Task", kept, "title") == "written offline" }
+        until("confirmed") { bob.pendingCount.value == 0 }
+        assertTrue(bob.rejections.value.none { it.clientEventId == waiting })
+    }
+
+    @Test
+    fun `clients reconnect by themselves and send what waited`() = sync {
+        val ann = client("ann")
+        val bob = client("bob")
+        ann.connect()
+        bob.connect()
+        control("cut")
+        until("both noticed") { listOf(ann, bob).all { it.connectionState.value == SyncbaseConnectionState.RECONNECTING } }
+        val (a, b) = ann.task("from ann") to bob.task("from bob")
+        until("both have both") { listOf(ann, bob).all { it.row("Task", a) != null && it.row("Task", b) != null && it.pendingCount.value == 0 } }
+        assertEquals(SyncbaseConnectionState.CONNECTED, ann.connectionState.value)
+        assertNull(ann.lastError.value)
+    }
+
+    @Test
+    fun `a reopened client goes on from its saved replica`() = sync {
+        val dir = Files.createTempDirectory("syncbase-kotlin-sync-").toFile()
+        try {
+            val ann = client("ann")
+            ann.connect()
+            val old = ann.task("old")
+            until("confirmed") { ann.pendingCount.value == 0 }
+            client("bob", storageDir = dir.path).run {
+                connect()
+                close()
+                clients.remove(this)
+            }
+            val new = ann.task("new")
+            until("confirmed") { ann.pendingCount.value == 0 }
+            val paths = CopyOnWriteArrayList<String>()
+            val bob = client("bob", storageDir = dir.path, paths = paths)
+            assertEquals("old", bob.value("Task", old, "title"))
+            bob.connect()
+            assertEquals("new", bob.value("Task", new, "title"))
+            assertTrue("/sync/bootstrap" !in paths, "$paths")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun reopened(kind: String) = sync(kind) {
+        val dir = Files.createTempDirectory("syncbase-kotlin-groups-").toFile()
+        try {
+            val ann = client("ann")
+            ann.connect()
+            val task = ann.task("a")
+            val secret = ann.task("b", group = "team:b", home = "p2")
+            val (changed, deleted, moved) = List(3) { ann.card("card $it", "todo") }
+            until("confirmed") { ann.pendingCount.value == 0 }
+            fun bob(paths: MutableList<String> = mutableListOf()) = client("bob", storageDir = dir.path, paths = paths)
+            val written = bob().run {
+                connect()
+                loadSlice("Card", "list", "todo")
+                val written = card("by bob", "done")
+                until("confirmed") { pendingCount.value == 0 }
+                assertNotNull(row("Task", secret))
+                close()
+                clients.remove(this)
+                written
+            }
+            ann.update("Card", changed, mapOf("title" to "changed"))
+            ann.update("Card", written, mapOf("title" to "changed"), partition = if (split) "p1" else null)
+            ann.delete("Card", deleted)
+            ann.write(JSONObject().put("op", "patch").put("model", "Card").put("id", moved).put("fields", JSONObject()).put("syncGroups", JSONArray(listOf("team:b"))))
+            until("confirmed") { ann.pendingCount.value == 0 }
+            control("groups?user=bob&groups=team:a")
+
+            bob().run {
+                assertNotNull(row("Task", secret), "offline it shows what it saved")
+                connect()
+                assertNull(row("Task", secret))
+                assertNotNull(row("Task", task))
+                assertNull(row("Card", deleted))
+                assertNull(row("Card", moved))
+                assertEquals(listOf("changed", "changed"), listOf(changed, written).map { value("Card", it, "title") })
+                // The list is still followed.
+                val entered = ann.card("entered", "todo")
+                until("a row that enters it arrives") { row("Card", entered) != null }
+                close()
+                clients.remove(this)
+            }
+            control("groups?user=bob&groups=team:a,team:b")
+            bob().run {
+                connect()
+                assertNotNull(row("Task", secret))
+                assertNotNull(row("Card", moved), "the lists come with the rows of the new group")
+                assertNull(row("Card", deleted))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a reopened client shows what the user may see now`() = reopened("standalone")
+
+    @Test
+    fun `a reopened client shows what the user may see now, with partitions`() = reopened("partitioned")
+
+    @Test
+    fun `loading a list twice waits for its rows both times`() = sync {
+        val ann = client("ann")
+        ann.connect()
+        val card = ann.card("card", "todo")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        val bob = client("bob")
+        bob.connect()
+        coroutineScope {
+            repeat(2) {
+                launch {
+                    bob.loadSlice("Card", "list", "todo")
+                    assertNotNull(bob.row("Card", card))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a partial model loads by slice, and rows written here stay current`() = sync {
+        val ann = client("ann")
+        val bob = client("bob")
+        val todo = ann.card("todo", "todo")
+        val done = ann.card("done", "done")
+        ann.connect()
+        until("confirmed") { ann.pendingCount.value == 0 }
+        bob.connect()
+        assertNull(bob.row("Card", todo))
+        bob.loadSlice("Card", "list", "todo")
+        assertEquals("todo", bob.value("Card", todo, "title"))
+        assertNull(bob.row("Card", done))
+        val entered = ann.card("entered", "todo")
+        until("a row that enters the slice arrives") { bob.row("Card", entered) != null }
+
+        // In no slice bob loaded: the confirmation comes all the same, and so do later changes.
+        val own = bob.card("bob's", "later")
+        until("confirmed") { bob.pendingCount.value == 0 }
+        until("it is stored") { runBlocking { ann.loadSlice("Card", "list", "later") }; ann.row("Card", own) != null }
+        ann.update("Card", own, mapOf("title" to "ann's"))
+        until("bob sees the change") { bob.value("Card", own, "title") == "ann's" }
+    }
+
+    @Test
+    fun `rows leave with the groups that gave access to them`() = sync {
+        val ann = client("ann")
+        val onlyA = client("bob", groups = listOf("team:a"))
+        val bob = client("carl")
+        val moved = ann.task("moved")
+        val b = ann.task("b", group = "team:b")
+        ann.connect()
+        until("confirmed") { ann.pendingCount.value == 0 }
+        onlyA.connect()
+        bob.connect()
+        assertEquals(1, onlyA.count("Task"))
+        ann.write(JSONObject().put("op", "patch").put("model", "Task").put("id", moved).put("fields", JSONObject()).put("syncGroups", JSONArray(listOf("team:b"))))
+        until("it leaves the client without team:b") { onlyA.row("Task", moved) == null }
+        assertNotNull(bob.row("Task", b))
+        control("revoke?user=carl&group=team:b")
+        until("the rows of a group taken away leave") { bob.count("Task") == 0 }
+        assertEquals(2, ann.count("Task"))
+    }
+
+    @Test
+    fun `connecting fails for a user or a schema the server refuses`() = sync {
+        val outsider = client("outsider")
+        assertEquals(401, assertFailsWith<SyncbaseHttpException> { outsider.connect() }.status)
+        assertEquals(SyncbaseConnectionState.DISCONNECTED, outsider.connectionState.value)
+        val old = client("ann", version = 1u)
+        assertFailsWith<SyncbaseUpgradeRequiredException> { old.connect() }
+        assertEquals(SyncbaseConnectionState.DISCONNECTED, old.connectionState.value)
+    }
+
+    @Test
+    fun `every write names its partition, and each partition has its own cursor`() = sync("partitioned") {
+        val ann = client("ann")
+        val bob = client("bob", groups = listOf("team:a"))
+        ann.connect()
+        bob.connect()
+        val one = ann.task("one", home = "p1")
+        repeat(3) { ann.task("two $it", home = "p2") }
+        until("confirmed") { ann.pendingCount.value == 0 }
+        assertEquals(mapOf("p1" to 1L, "p2" to 3L), ann.partitionSeqs.value)
+        until("bob has them") { bob.partitionSeqs.value == ann.partitionSeqs.value && bob.count("Task") == 4 }
+
+        // An edit goes where the row is.
+        bob.update("Task", one, mapOf("title" to "edited"))
+        ann.runCommand("vote", "Task", one, 4)
+        until("both see both") { listOf(ann, bob).all { it.value("Task", one, "title") == "edited" && it.value("Task", one, "votes") == 4 } }
+        val far = ann.card("far", "todo")
+        until("confirmed") { ann.pendingCount.value == 0 }
+        assertContains(assertFailsWith<FfiException> { bob.update("Card", far, mapOf("title" to "x")) }.message!!, "partition_required")
+        bob.update("Card", far, mapOf("title" to "named"), partition = "p1")
+        until("ann sees it") { ann.value("Card", far, "title") == "named" }
+
+        // Moved out of bob's group while he is away, in the partition that is behind.
+        bob.disconnect()
+        ann.write(JSONObject().put("op", "patch").put("model", "Task").put("id", one).put("fields", JSONObject()).put("syncGroups", JSONArray(listOf("team:b"))))
+        repeat(300) { ann.task("more $it", home = if (it % 3 == 0) "p1" else "p2") }
+        until("confirmed") { ann.pendingCount.value == 0 }
+        bob.connect()
+        assertNull(bob.row("Task", one))
+        assertEquals(303, bob.count("Task"))
+        assertEquals(ann.partitionSeqs.value, bob.partitionSeqs.value)
+        assertEquals(emptyList(), ann.rejections.value + bob.rejections.value)
+    }
+}

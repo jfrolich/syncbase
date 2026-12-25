@@ -26,6 +26,7 @@ import {
   startSyncbaseServe,
 } from "../src/serve.ts";
 import { Memo, shout } from "./fixtures/memo-models.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const SCHEMA = path.join(import.meta.dir, "fixtures/memo-models.ts");
 const CLI = path.join(import.meta.dir, "../src/index.ts");
@@ -250,6 +251,22 @@ describe("syncbase serve: schema loading", () => {
 });
 
 describe("syncbase serve --mode standalone", () => {
+  test("--server loads authenticated routes and server commands ahead of shared handlers", async () => {
+    const app = path.join(import.meta.dir, "fixtures/memo-server.ts");
+    expect(usageError(["--server", app, "--schema", SCHEMA, "--dev-auth"])).toContain("choose either");
+    const { url } = await serve(["--mode", "standalone", "--server", app, "--hostname", "127.0.0.1",
+      "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET]);
+    const headers = { authorization: `Bearer ${await token("alice", "default")}` };
+    expect((await fetch(`${url}/me`)).status).toBe(401);
+    expect(await (await fetch(`${url}/me`, { headers })).text()).toBe("alice");
+    const op = { op: "command", name: "shout", model: "Memo", id: rid("m"), payload: { suffix: "!" } };
+    const body = JSON.stringify({ mutations: [{ localSeq: 1, clientEventId: "one", op }] });
+    const response = await fetch(`${url}/sync/mutate`, { headers, method: "POST", body });
+    expect(await response.json()).toMatchObject({ events: [], headSeq: 0, ackedClientEventIds: ["one"] });
+    const delta = await fetch(`${url}/sync/delta?lastSeq=0`, { headers });
+    expect(await delta.json()).toMatchObject({ events: [{ op: { fields: { text: "alice" } } }] });
+  });
+
   test("files on disk are private by default, including empty files", async () => {
     const { url } = await serve(
       ["--mode", "standalone", "--schema", LOCK_SCHEMA, "--port", "0", "--data-dir", tmpDir(), "--jwt-secret", SECRET],
@@ -300,8 +317,8 @@ describe("syncbase serve --mode standalone", () => {
     const bob = client(handle.url, await token("bob", "acme"), "bob");
     await alice.connect();
     await bob.connect();
-    await alice.create(Memo, { text: "over the socket" }, { id: "m1", syncGroups: GROUPS }).save();
-    await until(() => bob.get(Memo, "m1") !== undefined, "the socket write on the other client");
+    await alice.create(Memo, { text: "over the socket" }, { id: rid("m1"), syncGroups: GROUPS }).save();
+    await until(() => bob.get(Memo, rid("m1")) !== undefined, "the socket write on the other client");
 
     // A mutation over plain HTTP reaches both sockets too.
     const res = await fetch(`${handle.url}/sync/mutate`, {
@@ -312,7 +329,7 @@ describe("syncbase serve --mode standalone", () => {
           {
             localSeq: 1,
             clientEventId: "serve-http-1",
-            op: { op: "put", model: "Memo", id: "m2", fields: { text: "over HTTP" }, syncGroups: GROUPS },
+            op: { op: "put", model: "Memo", id: rid("m2"), fields: { text: "over HTTP" }, syncGroups: GROUPS },
           },
         ],
       }),
@@ -376,14 +393,14 @@ describe("syncbase serve --mode cluster", () => {
       () => [one, two].filter((r) => r.cluster.ownedWorkspaceIds().includes("acme")).length === 1,
       "one replica to own the workspace",
     );
-    await alice.create(Memo, { text: "from replica one" }, { id: "m1", syncGroups: GROUPS }).save();
-    await until(() => bob.get(Memo, "m1")?.text === "from replica one", "the write on the other replica");
-    await bob.create(Memo, { text: "from replica two" }, { id: "m2", syncGroups: GROUPS }).save();
-    await until(() => alice.get(Memo, "m2") !== undefined, "the write back on the first replica");
+    await alice.create(Memo, { text: "from replica one" }, { id: rid("m1"), syncGroups: GROUPS }).save();
+    await until(() => bob.get(Memo, rid("m1"))?.text === "from replica one", "the write on the other replica");
+    await bob.create(Memo, { text: "from replica two" }, { id: rid("m2"), syncGroups: GROUPS }).save();
+    await until(() => alice.get(Memo, rid("m2")) !== undefined, "the write back on the first replica");
 
     // The command handler exported by the schema module runs on the server.
-    await bob.runCommand(shout, "m1", { suffix: "!" });
-    await until(() => alice.get(Memo, "m1")?.text === "FROM REPLICA ONE!", "the command result on the other replica");
+    await bob.runCommand(shout, rid("m1"), { suffix: "!" });
+    await until(() => alice.get(Memo, rid("m1"))?.text === "FROM REPLICA ONE!", "the command result on the other replica");
     await until(() => alice.pendingCount === 0 && bob.pendingCount === 0, "every write to be acknowledged");
 
     // Drain the owner: it consolidates, hands the workspace back and deletes its lease.
@@ -396,7 +413,7 @@ describe("syncbase serve --mode cluster", () => {
 
     // The other replica carries on with everything that was written.
     const survivor = other === one ? alice : bob;
-    await survivor.create(Memo, { text: "after the drain" }, { id: "m3", syncGroups: GROUPS }).save();
+    await survivor.create(Memo, { text: "after the drain" }, { id: rid("m3"), syncGroups: GROUPS }).save();
     await until(() => other.cluster.ownedWorkspaceIds().includes("acme") && survivor.pendingCount === 0, "the survivor to own the workspace");
     const fresh = client(other.url, await token("carol", "acme"), "carol");
     await fresh.connect();
@@ -434,8 +451,8 @@ describe("syncbase serve --mode cluster", () => {
           ],
         }),
       });
-    expect((await mutate({ query: "?user=alice&workspace=dev-ws&groups=team:all" }, "by-query")).status).toBe(200);
-    expect((await mutate({ headers: { "x-user": "bob", "x-workspace": "dev-ws", "x-groups": "team:all" } }, "by-header")).status).toBe(200);
+    expect((await mutate({ query: "?user=alice&workspace=dev-ws&groups=team:all" }, rid("by-query"))).status).toBe(200);
+    expect((await mutate({ headers: { "x-user": "bob", "x-workspace": "dev-ws", "x-groups": "team:all" } }, rid("by-header"))).status).toBe(200);
     const delta = await fetch(`${handle.url}/sync/delta?lastSeq=0&user=carol&workspace=dev-ws&groups=team:all`);
     expect(((await delta.json()) as { events: unknown[] }).events).toHaveLength(2);
     // Without groups a user only gets `user:<id>`, and another workspace is another workspace.
@@ -481,16 +498,16 @@ describe("syncbase serve: garbage collection of WAL seals", () => {
   }, 20_000);
 
   test("a dry run logs the seals it found once and keeps them; --gc-wal-seals delete removes them", async () => {
-    const dry = await replica(["--gc-interval-ms", "40", "--gc-wal-seals-min-age-ms", "0"]);
-    expect(dry.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: true });
+    const dry = await replica(["--gc-interval-ms", "8", "--gc-wal-seals-min-age-ms", "0"]);
+    expect(dry.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 8, dryRun: true });
     const found = () => dry.lines.filter((l) => l.includes("gc found 1 WAL seal(s) older than 0 ms and deleted none (dry run)"));
     await until(() => found().length > 0, "the dry run to be logged");
-    await Bun.sleep(90); // several more passes
+    await Bun.sleep(25); // several more passes
     expect(found()).toHaveLength(1);
     expect(await dry.objects.get(SEAL)).not.toBeNull();
 
-    const real = await replica(["--gc-interval-ms", "40", "--gc-wal-seals", "delete", "--gc-wal-seals-min-age-ms", "0"]);
-    expect(real.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 40, dryRun: false });
+    const real = await replica(["--gc-interval-ms", "8", "--gc-wal-seals", "delete", "--gc-wal-seals-min-age-ms", "0"]);
+    expect(real.cluster.gcPolicies.walSeals).toEqual({ enabled: true, minAgeMs: 0, intervalMs: 8, dryRun: false });
     await until(() => real.lines.some((l) => l.includes("gc deleted 1 old WAL seal(s)")), "the seal to be deleted");
     expect(await real.objects.get(SEAL)).toBeNull();
   }, 20_000);

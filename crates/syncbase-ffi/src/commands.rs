@@ -160,7 +160,7 @@ impl CommandHandler for AppCommand {
         ops.iter()
             .map(|op| {
                 let engine_op = op_to_engine(op).map_err(|e| err(&e))?;
-                serde_json::from_value(engine_op).map_err(|e| err(&e))
+                serde_json::from_value::<MutationOp>(engine_op).map_err(|e| err(&e))
             })
             .collect()
     }

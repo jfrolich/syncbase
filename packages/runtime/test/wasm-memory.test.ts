@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Model, buildSchemaDescriptor, decodeRow, field, model } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
+import { rid } from "../../client/test/rid.ts";
 
 @model({ name: "Doc" })
 class Doc extends Model {
@@ -22,12 +23,12 @@ test("deferred jobs release the decoded blocks of the segments they replace", as
     const events = Array.from({ length: 250 }, (_, i) => ({
       seq: n * 250 + i + 1,
       clientEventId: null,
-      op: { op: "put", model: "Doc", id: `doc-${i}`, fields: { body: { t: "String", v: `${n} ${"x".repeat(4_000)}` } }, sync_groups: [] },
+      op: { op: "put", model: "Doc", id: rid(`doc-${i}`), fields: { body: { t: "String", v: `${n} ${"x".repeat(4_000)}` } }, sync_groups: [] },
     }));
     engine.applyServerBatch(JSON.stringify({ headSeq: (n + 1) * 250, rejected: [], events }));
     run("flush");
     run("compact");
-    for (let i = 0; i < 250; i += 5) expect(engine.get("Doc", `doc-${i}`)).toBeDefined();
+    for (let i = 0; i < 250; i += 5) expect(engine.get("Doc", rid(`doc-${i}`))).toBeDefined();
   };
   for (let n = 0; n < 3; n++) round(n);
   const before = memory();
@@ -52,7 +53,7 @@ test("arguments of any size arrive, also in a command that calls the engine whil
   });
   for (const text of ["a", "é", "中"]) {
     for (const size of [0, 31, 33, 1_400, 4_096, 4_097, 21_900, 65_536, 300_000]) {
-      const [id, v] = [`${text}-${size}`, text.repeat(size)];
+      const [id, v] = [rid(`${text}-${size}`), text.repeat(size)];
       outer.applyLocal(id, JSON.stringify({ op: "command", model: "Doc", id, name: "copy", payload: { t: "String", v } }));
       expect(body(outer, id)).toMatchObject({ value: v });
     }

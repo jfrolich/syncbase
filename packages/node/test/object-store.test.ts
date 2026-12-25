@@ -109,6 +109,23 @@ describe("S3ObjectStore conditional requests", () => {
     }
   });
 
+  test("deleteIfMatch never removes an object another writer changed, also on a store that ignores If-Match there", async () => {
+    for (const ignoreIfMatchOnDelete of [false, true]) {
+      const { mock, store } = setup();
+      mock.quirks.ignoreIfMatchOnDelete = ignoreIfMatchOnDelete;
+      try {
+        const old = await store.put("work/a", "idle") as { etag: string };
+        const now = await store.put("work/a", "due now") as { etag: string };
+        expect(await store.deleteIfMatch("work/a", old.etag)).toBe(false);
+        expect(await (await store.get("work/a") as { text(): Promise<string> }).text()).toBe("due now");
+        expect(await store.deleteIfMatch("work/a", now.etag)).toBe(!ignoreIfMatchOnDelete);
+        expect(await store.list("")).toEqual(ignoreIfMatchOnDelete ? ["work/a"] : []);
+      } finally {
+        mock.server.stop(true);
+      }
+    }
+  });
+
   test("ListObjectsV2 sends prefix, start-after and max-keys under the key prefix and strips it again", async () => {
     const { mock, store } = setup();
     try {

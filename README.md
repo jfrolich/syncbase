@@ -101,6 +101,9 @@ Models are plain TypeScript classes using standard Stage 3 decorators (`experime
 // src/models.ts
 import { Model, model, field, belongsTo, hasMany, type ReactiveCollection } from "@syncbase/client";
 
+/** The first team. Every row ID is a UUID. */
+export const TEAM_ID = "5f0c6c1e-8a1b-4d43-9c55-2e7f3a90b6d1";
+
 @model({ name: "Team" })
 export class Team extends Model {
   @field() accessor name = "";
@@ -129,7 +132,7 @@ One command runs the sync server on `http://localhost:8080` backed by a local di
 
 ```bash
 bunx syncbase serve --schema src/models.ts --jwt-secret dev-secret
-bunx syncbase token --secret dev-secret --user alice --workspace default --groups team:eng
+bunx syncbase token --secret dev-secret --user alice --workspace default --groups team:5f0c6c1e-8a1b-4d43-9c55-2e7f3a90b6d1
 ```
 
 ### 4. Wire the worker and store
@@ -147,7 +150,7 @@ serveSyncbaseHost({ models: MODELS });
 ```ts
 // src/store.ts
 import { createBrowserSyncbase } from "@syncbase/client";
-import { MODELS } from "./models";
+import { MODELS, TEAM_ID } from "./models";
 
 export const { store } = createBrowserSyncbase({
   models: MODELS,
@@ -158,7 +161,7 @@ export const { store } = createBrowserSyncbase({
   baseUrl: "http://localhost:8080",
   token: import.meta.env.VITE_SYNCBASE_TOKEN,
   userId: "alice",
-  syncGroups: ["team:eng"],
+  syncGroups: [`team:${TEAM_ID}`],
 });
 
 await store.connect();
@@ -170,7 +173,7 @@ await store.connect();
 // src/App.tsx
 import { Suspense } from "react";
 import { SyncbaseProvider, useQuery } from "@syncbase/react";
-import { Issue, Team } from "./models";
+import { Issue, Team, TEAM_ID } from "./models";
 import { store } from "./store";
 
 function IssueList({ team }: { team: Team }) {
@@ -195,7 +198,7 @@ function Teams() {
   const teams = useQuery((s) => s.all(Team));
   if (teams.length === 0) {
     return (
-      <button onClick={() => void store.create(Team, { name: "Engineering" }, { id: "eng" }).save()}>
+      <button onClick={() => void store.create(Team, { name: "Engineering" }, { id: TEAM_ID }).save()}>
         New team
       </button>
     );
@@ -217,7 +220,7 @@ Agents run in Bun, Node (22.3+), or a Worker with the exact same models and quer
 ```ts
 import { SyncedStore, WebSocketSyncTransport, createInProcessHost } from "@syncbase/client";
 import { loadSyncbaseWasm } from "@syncbase/wasm";
-import { Issue, MODELS } from "./models";
+import { Issue, MODELS, TEAM_ID } from "./models";
 
 const host = createInProcessHost({
   models: MODELS,
@@ -231,14 +234,14 @@ const host = createInProcessHost({
 const store = new SyncedStore({
   models: MODELS,
   userId: "agent:triage",
-  syncGroups: ["team:eng"],
+  syncGroups: [`team:${TEAM_ID}`],
   host,
 });
 
 await store.connect();
 
 // Write directly to the shared workspace — every open browser tab updates in milliseconds.
-const issue = store.create(Issue, { teamId: "eng", title: "Investigate flaky test", priority: 1 });
+const issue = store.create(Issue, { teamId: TEAM_ID, title: "Investigate flaky test", priority: 1 });
 await issue.save();
 ```
 
@@ -247,7 +250,7 @@ await issue.save();
 Enable uploads with `maxFileBytes: 10 * 1024 * 1024` in `createSyncbaseWorker` or `--max-file-bytes 10485760` on `syncbase serve`. Files use the existing private R2 bucket on Cloudflare, the configured S3-compatible bucket when self-hosted, or the local object directory in development.
 
 ```ts
-const file = await store.files.upload(selectedFile, { syncGroups: ["team:eng"] });
+const file = await store.files.upload(selectedFile, { syncGroups: [`team:${TEAM_ID}`] });
 // Save file.id on a model so other clients can fetch the bytes when needed.
 const blob = await store.files.download(file.id);
 // Or create a read-only link that anyone can open for five minutes.
@@ -268,6 +271,16 @@ client  write ──▶ local overlay ──▶ render (0 ms)
           ◀── delta (seq n) ◀───┘    flush ──▶ immutable segments (R2 / S3)
 client  drop overlay · apply seq n · replay pending
 ```
+
+On reconnect, clients catch up to a fixed durable cursor per partition before replaying pending writes. Each eviction carries its source and sequence, so a delayed page cannot remove a newer row or another partition's row. Partition keys are immutable. To transfer an entity, create a new ID in the target partition, then delete the original. In a workspace split by sync group, field or a custom rule, each write names its partition; the client fills it in. The standalone Rust `syncbase-server` supports sync but rejects command mutations with `unsupported_command_host`.
+
+On Bun and Cloudflare, [server commands](website/content/docs.md#server-commands) commit row changes, a private retry receipt and optional [outbox jobs](website/content/docs.md#transactional-outbox) together. Handlers run in the owning workspace or room. Syncbase fences their writes; external calls still need provider idempotency or reconciliation. See the [detached build and approval example](packages/runtime/test/agent-outbox.test.ts).
+
+Room handlers can preview a draft with `await ctx.stream(model, id, field, value, expectedBaseSeq)`. Pass the original row's `updatedSeq` across retries to reject previews after cancellation. Omitting it targets the current version. The TypeScript client matches `baseSeq` to the durable row and orders previews by `(attempt, streamSeq)`. Any durable change to the row clears its previews. Client patches always use the normal commit queue.
+
+When groups change, the host cancels the old socket, discards stale replies and refetches pending views. Failed live gap repairs retry without waiting for another broadcast.
+
+Export `defineSyncbaseApp` from `server.ts` and use `syncbase serve --server server.ts` with your auth flags, or pass the same app to `createCloudflareSyncbase`.
 
 For an illustrated walkthrough of the local engine, segment storage, sync groups, CRDTs, and failover, read the **[Architecture guide](https://syncbase.org/architecture)**.
 

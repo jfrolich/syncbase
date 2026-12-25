@@ -17,6 +17,7 @@ import {
   resolveIndexLevels,
   segmentObjectKey,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 export function issueSchema(extraFullText = false): SchemaDescriptor {
   return {
@@ -70,7 +71,7 @@ export function rng(seed: number) {
 export type Rng = ReturnType<typeof rng>;
 
 export function randomOp(r: Rng, ids: number, groups: readonly string[]): MutationOp {
-  const id = `i-${String(r.int(ids)).padStart(3, "0")}`;
+  const id = rid(`i-${String(r.int(ids)).padStart(3, "0")}`);
   const title = Array.from({ length: 1 + r.int(4) }, () => r.pick(WORDS)).join(" ");
   const roll = r.next();
   if (roll < 0.15) return { op: "delete", model: "Issue", id };

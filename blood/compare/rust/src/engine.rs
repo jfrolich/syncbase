@@ -165,7 +165,7 @@ fn operation(
     match code {
         0 => state(e, w)?,
         1 => {
-            let (p, a) = e.apply_local(r.read_str()?, json(r)?)?;
+            let (p, a) = e.apply_local(r.read_str()?, json::<MutationOp>(r)?)?;
             w.write_u64(p.local_seq);
             affected(w, a);
         }
@@ -177,7 +177,7 @@ fn operation(
         4 => w.write_u64(e.commit_authoritative(Some(r.read_str()?), json(r)?)?.seq),
         5 => e.create_overlay(r.read_str()?, r.read_bool()?)?,
         6 => {
-            let (p, a) = e.apply_local_to_overlay(&r.read_str()?, r.read_str()?, json(r)?)?;
+            let (p, a) = e.apply_local_to_overlay(&r.read_str()?, r.read_str()?, json::<MutationOp>(r)?)?;
             w.write_u64(p.local_seq);
             affected(w, a);
         }
@@ -346,7 +346,7 @@ fn live_operation(
                 tab,
                 seq,
                 &id,
-                json(r)?,
+                json::<MutationOp>(r)?,
                 (!overlay.is_empty()).then_some(overlay.as_str()),
             );
             w.write_bool(p.is_some());
@@ -438,7 +438,7 @@ fn overlay(r: &mut BinReader<'_>, w: &mut BinWriter) -> Result<()> {
         };
         let result = match code {
             0 => ov
-                .push_local(id, json(r)?, head, &schema, &commands, resolve)
+                .push_local(id, json::<MutationOp>(r)?, head, &schema, &commands, resolve)
                 .map(|(_, keys)| keys),
             1 => ov.rebase(&[id].into(), head, &schema, &commands, resolve),
             2 => {

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::schema::SchemaDescriptor;
+use crate::schema::{FieldType, SchemaDescriptor};
 use crate::value::{CrdtFieldState, FieldEntry, FieldValue, RowKey, RowState, Value};
 
 /// An atomic mutation operation inside the sync log.
@@ -99,6 +99,44 @@ impl MutationOp {
     }
 }
 
+/// Why `id` cannot be a row's ID, if it cannot. One spelling only, or one UUID could name two rows.
+fn row_id_error(id: &str) -> Option<String> {
+    let valid = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        });
+    (!valid).then(|| {
+        let id: String = id.chars().take(64).collect();
+        format!("invalid row ID '{id}': it must be a UUID, lowercase and with dashes")
+    })
+}
+
+/// Why no row may take `op`, a new write, if it may not. Events of the log are not new.
+pub fn write_error(schema: &SchemaDescriptor, op: &MutationOp) -> Option<String> {
+    let documents = |model: &str| {
+        let fields = schema.get_model(model).into_iter().flat_map(|m| &m.fields);
+        fields.filter(|f| f.field_type == FieldType::Crdt)
+    };
+    if let Some(reason) = row_id_error(&op.row_key().id) {
+        return Some(reason);
+    }
+    match op {
+        MutationOp::Batch { ops, .. } => ops.iter().find_map(|op| write_error(schema, op)),
+        // The engine replaces the value of a field that holds no CRDT state, whatever it is for.
+        MutationOp::CrdtUpdate { model, field, .. } | MutationOp::CrdtCheckpoint { model, field, .. } => {
+            let declared = documents(model).any(|f| f.name == *field);
+            (!declared).then(|| format!("invalid CRDT field: '{model}.{field}' is not one"))
+        }
+        // A plain value would replace the document, with every edit in it.
+        MutationOp::Put { model, fields, .. } | MutationOp::Patch { model, fields, .. } => {
+            let document = documents(model).find(|f| fields.contains_key(&f.name))?;
+            Some(format!("invalid write: '{model}.{}' is a CRDT field, which takes only CRDT updates", document.name))
+        }
+        MutationOp::Delete { .. } | MutationOp::Command { .. } => None,
+    }
+}
+
 /// An event committed to the authoritative workspace log with a global `seq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,32 +147,21 @@ pub struct CommittedEvent {
     /// Row sync groups resolved by the Sequencer at commit time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_groups: Option<Vec<String>>,
-    /// Additional client event ids folded into this event by write coalescing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coalesced_client_event_ids: Option<Vec<String>>,
     /// Sequencer partition that committed this event (partitioned workspaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_id: Option<String>,
 }
 
 impl CommittedEvent {
-    /// Event without coalescing/partition metadata.
+    /// Event without partition metadata.
     pub fn new(seq: u64, client_event_id: Option<String>, op: MutationOp) -> Self {
         Self {
             seq,
             client_event_id,
             op,
             sync_groups: None,
-            coalesced_client_event_ids: None,
             partition_id: None,
         }
-    }
-
-    /// Every client event id this event confirms (primary + coalesced).
-    pub fn confirmed_client_ids(&self) -> impl Iterator<Item = &String> {
-        self.client_event_id
-            .iter()
-            .chain(self.coalesced_client_event_ids.iter().flatten())
     }
 }
 
@@ -145,6 +172,69 @@ pub struct PendingMutation {
     pub local_seq: u64,
     pub client_event_id: String,
     pub op: MutationOp,
+    /// The partition the write goes to, in a partitioned workspace. Rows of another one never
+    /// show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+    /// Rows a command in `op` changed here that `op` does not name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<RowKey>,
+}
+
+/// How to find the partition of a write to a model whose writes must name one: the partition
+/// the app named, else that of the row the write's view shows, else what the row's data gives (a
+/// new row, or one stored without a partition). A write that has none is refused.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Route {
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub data_partition: Option<String>,
+}
+
+/// A local write: `partition` is known already, or `route` finds it.
+#[derive(Debug, Clone)]
+pub struct LocalWrite {
+    pub op: MutationOp,
+    pub partition: Option<String>,
+    pub route: Option<Route>,
+    /// The number the write had when it was first applied (a saved write put back): it takes its
+    /// old place among the pending writes. `None`: a new write, after all others.
+    pub local_seq: Option<u64>,
+}
+
+impl LocalWrite {
+    /// A write as a host sends it: a `MutationOp`, with beside its fields `route` when it must
+    /// name its partition, or the `partition` and `localSeq` it was given when it was first
+    /// applied.
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Routed {
+            route: Option<Route>,
+            partition: Option<String>,
+            local_seq: Option<u64>,
+        }
+        let op = serde_json::from_str(json)?;
+        if !["\"route\"", "\"partition\"", "\"localSeq\""].iter().any(|name| json.contains(name)) {
+            return Ok(Self::from(op));
+        }
+        let Routed { route, partition, local_seq } = serde_json::from_str(json)?;
+        Ok(Self { op, partition, route, local_seq })
+    }
+}
+
+impl From<MutationOp> for LocalWrite {
+    fn from(op: MutationOp) -> Self {
+        Self { op, partition: None, route: None, local_seq: None }
+    }
+}
+
+impl From<PendingMutation> for LocalWrite {
+    fn from(p: PendingMutation) -> Self {
+        Self { op: p.op, partition: p.partition, route: None, local_seq: None }
+    }
 }
 
 /// Pluggable CRDT compaction hook. The default keeps updates appended cleanly;
@@ -379,7 +469,8 @@ impl CommandRegistry {
                 let current = match scratch.get(&key) {
                     Some(r) => Some(r.clone()),
                     None => lookup(&key)?,
-                };
+                }
+                .filter(|row| !row.incomplete);
                 for prim in self.execute(name, model, id, current.as_ref(), payload)? {
                     if let MutationOp::Command { name: inner, .. } = &prim {
                         return Err(Error::Validation(format!(

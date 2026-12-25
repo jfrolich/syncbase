@@ -8,6 +8,8 @@ A native iOS 17+ / macOS 14+ Syncbase client. The Rust engine (`crates/syncbase-
 import Syncbase
 import SwiftUI
 
+let boardId = "b65d8920-62e3-598e-8222-23179f08ca57" // the board's row ID, a UUID
+
 /// A model is a `Decodable` struct of the fields you read (plus `id`).
 struct CanvasNode: SyncbaseModel {
     static let modelName = "CanvasNode"
@@ -23,7 +25,7 @@ struct CanvasApp: App {
         baseURL: URL(string: "https://examples.syncbase.org/canvas/r/my-room/")!,
         lockfile: try! Data(contentsOf: Bundle.main.url(forResource: "syncbase.lock", withExtension: "json")!),
         userId: "ada",
-        syncGroups: ["board:main"]
+        syncGroups: ["board:\(boardId)"]
     ))
 
     var body: some Scene {
@@ -41,7 +43,7 @@ struct BoardView: View {
         self.client = client
         _nodes = State(initialValue: client.liveQuery(
             CanvasNode.self,
-            SyncbaseQuery(CanvasNode.self).where("boardId", "main").orderBy("y")
+            SyncbaseQuery(CanvasNode.self).where("boardId", .string(boardId)).orderBy("y")
         ))
     }
 
@@ -70,13 +72,17 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 **Connect.** `connect()` bootstraps (or catches up a saved replica, with `storageDirectory`), then stays connected and reconnects on its own. `connectionState`, `headSeq`, `pendingCount` (writes the server has not confirmed), `rejections` (writes it refused, which the replica rolled back) and `lastError` report sync. `baseURL` is the root the server serves `sync/*` under; a hosted example's room is `https://examples.syncbase.org/<app>/r/<room>/`.
 
+**Sync groups.** The server answers every connect with those of `syncGroups` the user has. The client removes the rows of every other group it holds, and loads the rows of a group it lacks. Offline it cannot know that access ended, so the saved rows stay until it connects. A new snapshot replaces the saved replica in one write.
+
 **Read.** `liveQuery(Model.self, query)` returns a `SyncbaseLiveQuery`: its `items` (typed), `rows` (`SyncbaseRow`), `total`, `hasMore`, `isLoading` and `error` stay current as writes, server batches and loads change its model. It is `useQuery`: keep it in `@State` while it is shown, and set its `query` to change what it shows (a search, a longer page). `row(model, id)`, `get(Model.self, id:)` and `rows(query)` read once and redraw the view that called them on any change.
 
 **Query.** `SyncbaseQuery(Model.self)` builds the web client's `QuerySpec`: `.where(field, value)`, `.filter(.range/.isIn/.prefix/.text/.or/.not ...)`, `.orderBy(field, descending:)`, `.limit(n)` (`.limit(0).withTotal()` is a count), `.withTotal()`, and `.select(fields)`, which reads only those fields of each row locally (a list skips decoding CRDT documents; the replica still loads whole rows).
 
-**Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`, which writes that move rows into or out of the query then adjust. Growing `limit` asks only for the next rows, from the server's cursor after the last page. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial`), after which its queries run locally. Nothing else of the model is fetched.
+**Partial models load on demand.** A live query of a partial model (Linear's `Issue`) asks the server for its page (`/sync/query`), loads those rows into the replica, subscribes to the slice its filter names (`teamId = …`, else the model) so they stay current, and reports the server's `total`, which writes that move rows into or out of the query then adjust. Growing `limit` asks only for the next rows, from the server's cursor after the last page. `loadSlice(SyncbaseSlice(model:field:value:))` loads every row of a slice (`/sync/partial-batch`), after which its queries run locally. Nothing else of the model is fetched. A reopened client keeps the slices it had loaded, at most the 200 used last.
 
-**Write.** `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
+**Write.** Every row ID is a UUID in lowercase: `UUID().uuidString.lowercased()`. `create(model, id:, fields:)` (sync groups from the lockfile's templates), `update(model, id:, fields:)`, `delete(model, id:)` and `write(op)` (a web-client `MutationOp` dictionary) apply at once and return the write's `clientEventId`. Values are `SyncbaseValue` literals: `["x": 12.5, "text": "hi", "labels": ["a"]]`.
+
+**Split workspaces.** When the server splits the workspace by sync group, field or its own rule, every write must name its partition. Set `partitionOf` in the config to return a new row's partition from its model, fields and sync groups. An edit takes the partition of the row the replica holds. For a row it does not hold, pass `partition:` to `update`, `delete` or `runCommand`; otherwise the call throws `partition_required`. `idClashes` lists IDs that two partitions share, with the partition shown and the one hidden.
 
 **CRDT fields.** `row.pnCounter("votes")` merges a `pn_counter` field; `addToCounter(model, id:, field:, by:)` adds to this user's slot, as the web's `PnCounterDoc.increment` does, so concurrent votes add up. `row.fractionalOrder("layerOrder")` merges a `fractional_order` field; `moving(id, after:, before:)` returns the state after a move, which a `crdtUpdate` op writes as `encoded()` (`FractionalOrderDoc.moveBetween`). For a list of rows, store a fractional index in an indexed string field instead: `try FractionalOrder.keyBetween(prevKey, nextKey)` is the web's `fractionalKeyBetween`, and `keysBetween(_:_:count:)` its `fractionalKeysBetween`. `row.lwwSet("tags")` merges an `lww_set` field (`adding`/`removing` + `encoded()`, matching `LwwSetDoc`). Other codecs' updates are in `row.crdtUpdates[field]` (`YrsTextDocument` merges plain `Y.Text` updates, and `YrsXmlFragmentDocument` merges Tiptap/ProseMirror `Y.XmlFragment` updates and relative cursor positions).
 
@@ -90,12 +96,12 @@ Bundle the example's `syncbase.lock.json` with the app: the config reads the sch
 
 The conversions between the server's JSON (`{seq, kind: "scalar", value}` fields, `{"__u8": [...]}` bytes, client ops) and the engine's live in Rust, in `crates/syncbase-ffi/src/client_json.rs` (`engine_rows_from_server`, `engine_batch_from_server`, `client_mutations_from_engine`, `schema_json_from_lockfile`, ...), following `engine-binding.ts` and `host-sync.ts`.
 
-Not supported yet: partitioned workspaces (`partitionSeqs`), the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
+Not supported yet: the speculative relay's rollbacks (`durableSeq`), relayed CRDT updates before they commit (`crdtRelay`), running app commands' JS (port them to Swift; see Commands), changing sync groups on a connected client, and aggregates or explicit cursors in `SyncbaseQuery` (use the engine JSON methods; a live query pages with the server's cursors itself). `syncbase codegen --targets swift` emits models for an older API that this package does not have; write models as `SyncbaseModel` structs.
 
 ## Build, test, probe
 
 ```bash
-./scripts/test-swift.sh          # builds syncbase-ffi, runs the SwiftPM tests (CI: native-swift)
+./scripts/test-swift.sh          # builds syncbase-ffi, runs the SwiftPM tests, some against real servers (needs Bun and `bun install`; CI: native-swift)
 cargo test -p syncbase-ffi       # the JSON conversions, through the engine
 
 cd packages/swift

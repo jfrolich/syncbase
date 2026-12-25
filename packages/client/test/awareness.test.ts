@@ -31,9 +31,9 @@ function hostStore(transport: SyncTransport, userId: string): SyncedStore {
   return new SyncedStore({ models: [], host, clientId: `client-${userId}`, userId });
 }
 
-/** Presence crosses a tab's port, its host and the hub: a few macrotasks. */
+/** Drain the in-process port and hub microtasks. */
 async function settled(): Promise<void> {
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  await Bun.sleep(0);
 }
 
 async function room(...users: string[]) {

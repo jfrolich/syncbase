@@ -25,6 +25,7 @@ import {
   signSyncbaseToken,
   verifySyncbaseToken,
 } from "../src/index.ts";
+import { rid } from "../../client/test/rid.ts";
 
 const SCHEMA: SchemaDescriptor = {
   models: {
@@ -242,7 +243,7 @@ describe("Fan-out DO WebSocket & Edge Worker HTTP fuzzing", () => {
           op: {
             op: "put",
             model: "Note",
-            id: "n1",
+            id: rid("n1"),
             fields: { title: "hello world", teamId: "eng" },
             syncGroups: ["team:eng"],
           },

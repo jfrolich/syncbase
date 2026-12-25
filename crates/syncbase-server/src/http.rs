@@ -6,10 +6,10 @@
 //!   total?, nextCursor?, headSeq }` | `{ groups, totalGroups, hasNext, headSeq }`
 //!   | `{ ...ExplainReport, text, headSeq }`
 //! - `POST /sync/mutate` -> `{ events, rejected, headSeq, ackedClientEventIds? }`
-//! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit? }`) -> a
+//! - `GET /sync/delta?lastSeq=&limit=` (or `POST { lastSeq, limit?, subscriptions? }`) -> a
 //!   `ServerBatch` of the caller's events after the cursor, `rebootstrapRequired`
 //!   when the cursor is older than the history kept
-//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion }`
+//! - `GET /sync/bootstrap` (or `POST { models? }`) -> `{ rows, headSeq, schemaVersion, syncGroups }`
 //!   of the instant models (or the models asked for)
 //! - `GET /sync/partial?model=&index=&value=&limit=&cursor=` (or `POST { model,
 //!   indexName, keyValue, limit?, cursor? }`) -> `{ rows, firstSeq, schemaVersion,
@@ -447,7 +447,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
 
     let query = query_pairs(req.uri().query());
     let user = server.auth().authenticate(|n| header(&req, n), &query);
-    let Some(user) = user else {
+    let Some(mut user) = user else {
         discard(req);
         return respond(
             StatusCode::UNAUTHORIZED,
@@ -455,6 +455,14 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             "text/plain",
         );
     };
+    if param(&query, "syncGroups").is_some_and(|s| !s.is_empty() && s.split(',').any(str::is_empty))
+    {
+        return error("invalid sync group name", binary, StatusCode::BAD_REQUEST);
+    }
+    if let Some(asked) = param(&query, "syncGroups").filter(|_| method == Method::GET) {
+        let asked = asked.split(',').map(str::to_string).collect();
+        user.sync_groups = narrow(&user.sync_groups, Some(asked));
+    }
     let version = header(&req, "x-syncbase-schema-version").or(param(&query, "schemaVersion"));
     if let Some(body) = upgrade_required(server.options(), version) {
         discard(req);
@@ -486,6 +494,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
     };
     let get = method == Method::GET;
     let post = method == Method::POST;
+    let groups = match value::sync_groups(body.get("syncGroups")) {
+        Ok(asked) => narrow(&user.sync_groups, asked),
+        Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
+    };
     let result = match path.as_str() {
         "/sync/mutate" if post => {
             let req = match commit_request(&user, &body) {
@@ -499,7 +511,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
         }
         "/sync/query" | "/sync/aggregate" | "/sync/explain" if post => {
             let kind = &path["/sync/".len()..];
-            read(&ws, kind, &body, &user.sync_groups).await.map(|out| {
+            read(&ws, kind, &body, &groups).await.map(|out| {
                 let (bytes, mime) = out.encode(binary);
                 respond(StatusCode::OK, bytes, mime)
             })
@@ -512,8 +524,32 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             };
             let after = num("lastSeq").or_else(|| num("afterSeq")).unwrap_or(0.0);
             let limit = num("limit").unwrap_or(0.0);
-            delta(&ws, after, limit, &user.sync_groups)
-                .await
+            // A set too large for a URL comes in the body of a POST.
+            let subscriptions = match body.get("subscriptions") {
+                Some(WireValue::Array(hashes)) => hashes
+                    .iter()
+                    .map(|h| h.as_f64().filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n)).map(|n| n as u32))
+                    .collect::<Option<_>>(),
+                Some(_) => None,
+                None => param(&query, "subscriptions")
+                    .unwrap_or("")
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .filter(|h| !h.is_empty())
+                    .map(|h| h.trim().parse::<u32>().ok())
+                    .collect(),
+            };
+            let through = param(&query, "through")
+                .map(|text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .and_then(|v| v.get("headSeq")?.as_u64())
+                        .ok_or_else(|| bad("invalid through"))
+                })
+                .unwrap_or(Ok(u64::MAX));
+            subscriptions
+                .ok_or_else(|| bad("invalid subscriptions"))
+                .and_then(|subs| delta_for(&ws, after, limit, &groups, &subs, through?))
                 .map(|d| write(binary, StatusCode::OK, |e| value::delta(e, &d)))
         }
         "/sync/bootstrap" if get || post => {
@@ -535,7 +571,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 },
             };
             let version = server.options().schema_version;
-            bootstrap(&ws, models, &user.sync_groups, binary, version)
+            bootstrap(&ws, models, &groups, binary, version)
                 .await
                 .map(|(bytes, mime)| respond(StatusCode::OK, bytes, mime))
         }
@@ -572,7 +608,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                 },
                 None => body.get("cursor").cloned(),
             };
-            partial(&ws, &model, &index, &key, limit, cursor, &user.sync_groups)
+            partial(&ws, &model, &index, &key, limit, cursor, &groups)
                 .await
                 .map(|(r, head)| {
                     write(binary, StatusCode::OK, |e| {
@@ -588,6 +624,10 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
             let mut results = Vec::with_capacity(items.len());
             let mut failed = None;
             for r in &items {
+                let groups = match value::sync_groups(r.get("syncGroups")) {
+                    Ok(asked) => narrow(&groups, asked),
+                    Err(e) => return error(&e, binary, StatusCode::BAD_REQUEST),
+                };
                 let s = |k: &str| r.get(k).and_then(WireValue::as_str).unwrap_or_default();
                 match partial(
                     &ws,
@@ -596,7 +636,7 @@ pub async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Response<Ful
                     s("keyValue"),
                     None,
                     None,
-                    &user.sync_groups,
+                    &groups,
                 )
                 .await
                 {
@@ -665,6 +705,14 @@ fn bad(msg: impl Into<String>) -> Failure {
     (StatusCode::BAD_REQUEST, msg.into())
 }
 
+/// The caller's groups, or the ones of them it asked for (none: public rows only).
+pub(crate) fn narrow(groups: &[String], asked: Option<Vec<String>>) -> Vec<String> {
+    match asked {
+        Some(asked) => asked.into_iter().filter(|g| groups.contains(g)).collect(),
+        None => groups.to_vec(),
+    }
+}
+
 fn filter(groups: Vec<String>) -> SyncFilter {
     SyncFilter {
         sync_groups: groups.into_iter().collect(),
@@ -731,11 +779,7 @@ pub async fn read(
             "invalid query: POST /sync/aggregate requires spec.aggregate",
         ));
     }
-    let allowed = match read.sync_groups {
-        Some(asked) => asked.into_iter().filter(|g| groups.contains(g)).collect(),
-        None => groups.to_vec(),
-    };
-    let f = filter(allowed);
+    let f = filter(narrow(groups, read.sync_groups));
     let out = match kind {
         "aggregate" => ws
             .aggregate(&read.spec, &f)
@@ -752,20 +796,29 @@ pub async fn read(
     Ok(out)
 }
 
-pub async fn delta(
+pub fn delta(ws: &Workspace, after: f64, limit: f64, groups: &[String]) -> Result<Delta, Failure> {
+    delta_for(ws, after, limit, groups, &Default::default(), u64::MAX)
+}
+
+pub(crate) fn delta_for(
     ws: &Workspace,
     after: f64,
     limit: f64,
     groups: &[String],
+    subscriptions: &std::collections::HashSet<u32>,
+    through: u64,
 ) -> Result<Delta, Failure> {
     if !after.is_finite() || after < 0.0 {
         return Err(bad("lastSeq must be a non-negative number"));
     }
-    let d = ws
-        .delta(after as u64, groups, limit.max(0.0) as usize)
-        .map_err(failure)?;
-    ws.durable(d.read_head).await.map_err(failure)?;
-    Ok(d)
+    ws.delta_for(
+        after as u64,
+        groups,
+        limit.max(0.0) as usize,
+        subscriptions,
+        through,
+    )
+    .map_err(failure)
 }
 
 /// Bootstraps at work: as many as there are cores, so that the rows of all
@@ -799,7 +852,7 @@ pub(crate) async fn bootstrap(
     let _turn = SCANS.acquire().await;
     let (body, head) = apart(|| {
         let (rows, head) = ws.bootstrap(&models, &filter(groups.to_vec()))?;
-        let body = encode(binary, |e| value::bootstrap(e, &rows, head, schema_version));
+        let body = encode(binary, |e| value::bootstrap(e, &rows, head, schema_version, groups));
         Ok((body, head))
     })
     .map_err(failure)?;
@@ -846,20 +899,12 @@ pub fn commit_request(user: &User, body: &WireValue) -> Result<CommitRequest, St
                 .and_then(WireValue::as_str)
                 .ok_or("every mutation needs a clientEventId")?
                 .to_string();
-            let coalesced = match m.get("coalescedClientEventIds") {
-                Some(WireValue::Array(ids)) => ids
-                    .iter()
-                    .filter_map(|i| i.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            };
             let op = m
                 .get("op")
                 .ok_or("every mutation needs an op")
                 .map(value::mutation_op)?;
             Ok(Mutation {
                 client_event_id,
-                coalesced_client_event_ids: coalesced,
                 op,
             })
         })

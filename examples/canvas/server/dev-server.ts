@@ -23,6 +23,7 @@ import { CANVAS_SEED_GROUPS, canvasSeedMutations } from "./seed.ts";
 function createSqlite(): SqlStorageLike {
   const db = new Database(":memory:");
   return {
+    transactionSync: fn => db.transaction(fn).immediate(),
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const stmt = db.query(query);
       if (/^\s*SELECT/i.test(query)) {
@@ -54,7 +55,7 @@ const sequencer = new WorkspaceSequencer({
   commands: CANVAS_COMMANDS,
   // Dragging writes many small patches: flush them to a segment in larger batches.
   flushThresholdEvents: 200,
-  fanoutTargets: [{ broadcastDelta: (batch, hashes) => fanout.broadcastDelta(batch, hashes) }],
+  fanoutTargets: [{ broadcastDelta: (batch) => fanout.broadcastDelta(batch) }],
 });
 fanout = new WorkspaceFanout(doState, sequencer);
 

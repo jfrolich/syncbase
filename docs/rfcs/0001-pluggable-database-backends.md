@@ -47,7 +47,7 @@ As of `main` (`4aacc69`), almost all client and edge machinery is **already deco
   2. `GET /sync/partial?model&index&value` → `{ rows, firstSeq, partitionSeqs? }`
   3. `GET /sync/delta?lastSeq&partitionSeqs` → `ServerBatch` (`events`, `headSeq`, `prevSeq`, `partitionSeqs`, `rebootstrapRequired`, `hasMore`)
   4. `WS mutate` / `POST /sync/mutate` → `ServerBatch`
-  5. Live push via `FanoutTarget.broadcastDelta(batch, eventSubHashes, evictionsBySeq)` + `revokeSyncGroups`
+  5. Live push via `FanoutTarget.broadcastDelta(batch)` + `revokeSyncGroups`
 - **Multi-partition client sync:** `MemoryLocalEngine`, `WasmLocalEngine`, `SyncedStore`, and `WebSocketSyncTransport` already track per-partition cursors (`PartitionCursorMap`) and apply independent per-partition `seq` streams without `seq` collisions.
 - **Server-side routing (`PartitionedWorkspaceSequencer`):** Already routes writes, deltas, and hot reads by model (`modelPartitionResolver`) or sync group (`syncGroupPartitionResolver`) to pluggable `PartitionSequencerTarget`s.
 
@@ -225,7 +225,6 @@ CREATE TABLE sb_wal (
   seq                     BIGINT  NOT NULL,
   prev_seq                BIGINT  NOT NULL,
   client_event_id         TEXT,
-  coalesced_event_ids     TEXT[],
   sync_groups             TEXT[]  NOT NULL DEFAULT '{}',
   op_json                 JSONB   NOT NULL,
   crdt_bytes              BYTEA,
@@ -263,7 +262,7 @@ Because `WorkspaceFanout` already coalesces concurrent users into multi-user bat
 
 - **`commitMultiUserBatch`:**
   1. `BEGIN` + `pg_advisory_xact_lock(workspace_id, partition_id)`.
-  2. Check `sb_dedup` for all incoming `clientEventId`s + `coalescedClientEventIds` in one `ANY($1)` query.
+  2. Check `sb_dedup` for all incoming `clientEventId`s in one `ANY($1)` query.
   3. Lock and load target rows (`SELECT ... FOR UPDATE`) for all touched `(model, id)` keys.
   4. Run the shared `commit-pipeline` (validation, `beforeWrite`, command/batch expansion, per-field LWW merge, `RowEviction` calculation).
   5. Bulk `UPSERT` mutated rows (updating native columns + `_sb_meta` + `_sync_groups`), bulk `INSERT` into `sb_wal` and `sb_dedup`, update `sb_partition_meta.head_seq`.
@@ -374,7 +373,7 @@ Existing `MigrationRegistry` on-read transforms continue working identically dur
 Every `SyncBackend` must pass a shared **Backend Conformance Suite** (`packages/cf/test/backend-conformance.ts`) parameterized by backend factory, verifying:
 
 1. **Row & tombstone semantics:** Per-field LWW merge, put-only resurrection (`recreatedSeq`), associative `syncGroupsSeq`, and CRDT update accumulation + compaction.
-2. **Protocol correctness:** `prevSeq` gap detection, `rebootstrapRequired` after WAL trim, idempotent retry deduplication (including `coalescedClientEventIds`), and `RowEviction` notifications when a row’s `syncGroups` shrink.
+2. **Protocol correctness:** `prevSeq` gap detection, `rebootstrapRequired` after WAL trim, idempotent retry deduplication, and `RowEviction` notifications when a row’s `syncGroups` shrink.
 3. **Authorization & commands:** Default sync-group auth, `beforeWrite` hooks, semantic command expansion, atomic multi-row `batch` ops, and rejection of cross-backend `batch` ops.
 4. **Concurrency & crash recovery:** Concurrent multi-user commits produce strictly contiguous `seq` with zero lost updates or phantom gaps in `readDelta`.
 5. **Hybrid & migration parity:** Mixed `R2SegmentBackend` + `PostgresBackend` (or `DynamoDbBackend`) workspace with `SyncedStore` + `WasmLocalEngine` tracking `partitionSeqs`, plus `moveRowPartition` from busy backend → quiet backend preserving `ensureSeqFloor` Lamport ordering.

@@ -90,7 +90,7 @@ export interface RowState {
   updatedSeq: number;
   /** Made by ops other than a `Put` with no row to apply them to: hidden until a put or a complete row's merge completes it. */
   incomplete?: boolean;
-  /** Partitioned workspaces: the partition whose put made the row last (a delete from another one is a move's). */
+  /** Partitioned workspaces: the immutable owner of this row key. */
   partition?: string;
 }
 
@@ -104,7 +104,13 @@ export function isRowDeleted(row: RowState): boolean {
   return row.deletedAt >= (row.recreatedSeq ?? 0);
 }
 
-export type MutationOp =
+export type MutationOp = {
+  /**
+   * The partition the write goes to. Required, on every write, by a workspace whose split cannot
+   * be derived from `(model, id)` (`PartitionResolver`); no other workspace takes it.
+   */
+  partition?: string;
+} & (
   | {
       op: "put";
       model: string;
@@ -156,33 +162,61 @@ export type MutationOp =
       id: string;
       ops: MutationOp[];
       syncGroups?: string[];
-    };
+    }
+);
+
+/**
+ * One `(model, id)` used by live rows of two partitions. IDs are unique across a workspace, which
+ * is the app's to ensure; when it fails, a replica shows the row of the partition whose name
+ * sorts first and hides the other.
+ */
+export interface IdClash {
+  key: RowKey;
+  shown: string;
+  hidden: string;
+}
 
 /** Per-partition sequence cursor map (vector clock) for sharded workspace sequencers. */
 export type PartitionCursorMap = Record<string, number>;
 
+export interface SyncHead {
+  headSeq: number;
+  partitionSeqs?: PartitionCursorMap;
+}
+
+export interface DeltaOptions {
+  limit?: number;
+  partitionSeqs?: PartitionCursorMap;
+  subscriptions?: number[];
+  /** Finite durable repair cut sampled at hello. */
+  through?: SyncHead;
+}
+
+/** Server-side history. Removed before a delta crosses the client boundary. */
+export interface RowRoute extends RowKey {
+  full?: MutationOp;
+  before: { groups: string[]; hashes: number[] } | null;
+  after: { groups: string[]; hashes: number[] };
+}
+
 export interface CommittedEvent {
+  routes?: RowRoute[];
   seq: number;
   clientEventId: string | null;
   op: MutationOp;
   /** Effective row sync groups after applying `op` (used for Fan-out & delta auth filtering). */
   syncGroups?: string[];
-  /** Groups that lost access. An explicit [] means the row was public and became restricted. */
-  removedSyncGroups?: string[];
   /** Optional owning partition ID when a workspace uses partitioned sequencers. */
   partitionId?: string;
-  /** Additional clientEventIds merged into this event (e.g. by Fan-out CRDT coalescing). */
-  coalescedClientEventIds?: string[];
 }
 
 export interface StreamRelayFrame extends RowKey {
   scopeKey: string;
-  fields: Record<string, string>;
-  relaySeq: number;
+  field: string;
+  value: string;
   baseSeq: number;
-  userId: string;
-  clientId: string;
-  timestampMs: number;
+  attempt: number;
+  streamSeq: number;
 }
 
 export interface PendingMutation {
@@ -190,8 +224,6 @@ export interface PendingMutation {
   localSeq: number;
   clientEventId: string;
   op: MutationOp;
-  /** Additional clientEventIds collapsed into this mutation by a pre-sequencer coalescer. */
-  coalescedClientEventIds?: string[];
 }
 
 export interface RejectedEvent {
@@ -217,8 +249,8 @@ export interface ServerBatch {
   rebootstrapRequired?: boolean;
   /** True when additional delta pages exist beyond `events[events.length - 1].seq`. */
   hasMore?: boolean;
-  /** Row keys that moved out of the caller's syncGroups during this delta range and must be evicted locally. */
-  evictedKeys?: RowKey[];
+  /** A partitioned eviction carries its own source and event clock, independent of the page head. */
+  evictedKeys?: Array<RowKey & { partitionId?: string; seq?: number }>;
   /** Already-committed clientEventIds acknowledged on idempotent retry so clients can drain pending queues. */
   ackedClientEventIds?: string[];
   /**
@@ -313,9 +345,88 @@ export function subscriptionHash(
   return hash & 0x3fffffff;
 }
 
+const ROW_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Why `id` cannot be a row's ID, if it cannot. One spelling only, or one UUID could name two rows. */
+export function rowIdError(id: string): string | undefined {
+  if (typeof id !== "string" || !ROW_ID.test(id)) return `invalid row ID '${String(id).slice(0, 64)}': it must be a UUID, lowercase and with dashes`;
+}
+
+/** Why no row of `model` may take `op`, if it may not. The writes inside a batch or a command are checked on their own. */
+export function writeError(model: ModelSchema | undefined, op: MutationOp): string | undefined {
+  const invalid = rowIdError(op.id);
+  if (invalid) return invalid;
+  // The engine replaces the value of a field that holds no CRDT state, whatever the field is for.
+  if ((op.op === "crdtUpdate" || op.op === "crdtCheckpoint") && model?.fields.find((f) => f.name === op.field)?.fieldType !== "crdt") {
+    return `invalid CRDT field: '${op.model}.${op.field}' is not one`;
+  }
+  // A plain value would replace the document, with every edit in it.
+  const document = (op.op === "put" || op.op === "patch") && model?.fields.find((f) => f.fieldType === "crdt" && Object.hasOwn(op.fields, f.name));
+  if (document) return `invalid write: '${op.model}.${document.name}' is a CRDT field, which takes only CRDT updates`;
+}
+
+/** A random UUID: the ID of a new row. */
 export function generateId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `sb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  // `randomUUID` needs a secure context, and React Native may have no `crypto` at all.
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") crypto.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i++) bytes[i] = Math.random() * 256;
+  return formatUuid(bytes, 4);
+}
+
+/** The root of every `stableId`. */
+const STABLE_ID_NAMESPACE = "25286c22-77b8-567f-adba-dbbb90bf29d6";
+
+/**
+ * The same UUID for the same parts, for a row whose ID the app must know in advance, such as
+ * `stableId("team:a", "settings")`. Each part is one RFC 9562 version 5 (name-based) step from
+ * the UUID of the parts before it, so `("a", "bc")` and `("ab", "c")` differ and any language's
+ * `uuid5` gives the same value.
+ */
+export function stableId(first: string, ...rest: string[]): string {
+  let id = STABLE_ID_NAMESPACE;
+  for (const part of [first, ...rest]) {
+    const name = new TextEncoder().encode(part);
+    const data = new Uint8Array(16 + name.length);
+    data.set(id.replaceAll("-", "").match(/../g)!.map((byte) => parseInt(byte, 16)));
+    data.set(name, 16);
+    id = formatUuid(sha1(data), 5);
+  }
+  return id;
+}
+
+function formatUuid(bytes: Uint8Array, version: number): string {
+  bytes[6] = (bytes[6]! & 0x0f) | (version << 4);
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes.subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+/** SHA-1 (FIPS 180-4), which version 5 UUIDs are made of: `crypto.subtle` has only an async one. */
+function sha1(data: Uint8Array): Uint8Array {
+  const view = new DataView(new ArrayBuffer(((data.length + 8 >> 6) + 1) * 64));
+  new Uint8Array(view.buffer).set(data);
+  view.setUint8(data.length, 0x80);
+  view.setUint32(view.byteLength - 4, data.length * 8);
+  const rotl = (x: number, n: number) => (x << n) | (x >>> (32 - n));
+  const h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+  const w = new Int32Array(80);
+  for (let block = 0; block < view.byteLength; block += 64) {
+    for (let t = 0; t < 80; t++) w[t] = t < 16 ? view.getInt32(block + t * 4) : rotl(w[t - 3]! ^ w[t - 8]! ^ w[t - 14]! ^ w[t - 16]!, 1);
+    let [a, b, c, d, e] = h as [number, number, number, number, number];
+    for (let t = 0; t < 80; t++) {
+      const f = t < 20 ? ((b & c) | (~b & d)) + 0x5a827999
+        : t < 40 ? (b ^ c ^ d) + 0x6ed9eba1
+        : t < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdc
+        : (b ^ c ^ d) + 0xca62c1d6;
+      [a, b, c, d, e] = [(rotl(a, 5) + f + e + w[t]!) | 0, a, rotl(b, 30), c, d];
+    }
+    [a, b, c, d, e].forEach((x, i) => { h[i] = (h[i]! + x) | 0; });
+  }
+  const out = new DataView(new ArrayBuffer(20));
+  h.forEach((x, i) => out.setInt32(i * 4, x));
+  return new Uint8Array(out.buffer);
 }

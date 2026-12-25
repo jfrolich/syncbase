@@ -2,42 +2,68 @@ package dev.syncbase
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import uniffi.syncbase_ffi.FfiException
+import uniffi.syncbase_ffi.ReplicaSlice
 import uniffi.syncbase_ffi.SyncbaseNativeEngine
 import uniffi.syncbase_ffi.YrsDocument
-import uniffi.syncbase_ffi.clientMutationsFromEngine
+import uniffi.syncbase_ffi.clientQueryResultFromEngine
+import uniffi.syncbase_ffi.clientRowsFromEngine
 import uniffi.syncbase_ffi.decodeWireJson
 import uniffi.syncbase_ffi.encodeWireJson
 import uniffi.syncbase_ffi.engineBatchFromServer
+import uniffi.syncbase_ffi.engineOpFromClient
+import uniffi.syncbase_ffi.engineQuerySpecFromClient
 import uniffi.syncbase_ffi.engineRowsFromServer
+import uniffi.syncbase_ffi.evalSyncGroups
+import uniffi.syncbase_ffi.schemaJsonFromLockfile
 import uniffi.syncbase_ffi.subscriptionHash
 import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.min
 
 enum class SyncbaseConnectionState {
@@ -48,6 +74,7 @@ enum class SyncbaseConnectionState {
 }
 
 data class SyncbaseClientConfig(
+    /** The server's root, under which it serves `sync/`. */
     val baseUrl: String,
     val schemaJson: String,
     val userId: String,
@@ -55,16 +82,65 @@ data class SyncbaseClientConfig(
     val syncGroups: List<String> = emptyList(),
     val storageDir: String? = null,
     val schemaVersion: UInt = 1u,
-    /** The wait before the first attempt to reconnect is twice this; it doubles up to 64 times it. */
-    val reconnectBaseDelayMs: Long = 250,
-)
+    /** Each model's sync group templates (`"board:{boardId}"`): `create` fills a row's groups from them. */
+    val syncGroupTemplates: Map<String, List<String>> = emptyMap(),
+    /**
+     * The lockfile's commands (`ir.commands` JSON): one declared with ops shows them at once, a
+     * `serverOnly` one shows when the server's result arrives.
+     */
+    val commandsJson: String? = null,
+    /**
+     * The partition of a new row, by its model, fields and sync groups: set it when the server
+     * splits the workspace by sync group, field or a custom rule, so writes must name theirs.
+     * Edits take the partition of the row the replica holds.
+     */
+    val partitionOf: ((model: String, fields: JSONObject, syncGroups: List<String>) -> String?)? = null,
+) {
+    companion object {
+        /** The schema, its version, commands and sync group templates from the app's `syncbase.lock.json`. */
+        fun fromLockfile(
+            baseUrl: String,
+            lockfileJson: String,
+            userId: String,
+            token: String? = null,
+            syncGroups: List<String> = emptyList(),
+            storageDir: String? = null,
+            partitionOf: ((model: String, fields: JSONObject, syncGroups: List<String>) -> String?)? = null,
+        ): SyncbaseClientConfig {
+            val lock = JSONObject(lockfileJson)
+            val ir = lock.getJSONObject("ir")
+            return SyncbaseClientConfig(
+                baseUrl = baseUrl,
+                schemaJson = schemaJsonFromLockfile(lockfileJson),
+                userId = userId,
+                token = token,
+                syncGroups = syncGroups,
+                storageDir = storageDir,
+                schemaVersion = lock.optInt("schemaVersion", 1).toUInt(),
+                syncGroupTemplates = ir.getJSONArray("models").objects()
+                    .associate { it.getString("name") to (it.optJSONArray("syncGroups")?.strings() ?: emptyList()) }
+                    .filterValues { it.isNotEmpty() },
+                commandsJson = ir.optJSONArray("commands")?.toString(),
+                partitionOf = partitionOf,
+            )
+        }
+    }
+}
 
 /** A write the server refused: the replica dropped it and shows the server's value again. */
 data class SyncbaseRejection(val clientEventId: String, val reason: String)
 
-/** The server answered a sync request with an error. `426`: it needs a newer client schema. */
-class SyncbaseHttpException(val status: Int, val path: String, val body: String) :
+/**
+ * One ID that live rows of two partitions share: IDs must be unique across the workspace. The
+ * replica shows the row of the partition whose name sorts first.
+ */
+data class SyncbaseIdClash(val model: String, val id: String, val shown: String, val hidden: String)
+
+class SyncbaseHttpException(val status: Int, path: String, body: String) :
     IOException("$path failed ($status): ${body.take(300)}")
+
+/** The server no longer speaks to this version of the app's schema. */
+class SyncbaseUpgradeRequiredException(reason: String) : IOException("upgrade required: $reason")
 
 /**
  * Reactive Kotlin `StateFlow` wrapper around the Rust `yrs::Doc` FFI bridge,
@@ -113,39 +189,119 @@ class YrsTextDocument(
 }
 
 /**
- * Native Kotlin/Android Syncbase client powered by the precompiled Rust
- * `syncbase-ffi` storage engine (`SBSEG001` segments + optimistic overlay +
- * `SBW1` wire codec + `yrs`) and OkHttp WebSockets + Kotlin `StateFlow`.
+ * Native Kotlin/Android Syncbase client: the Rust engine (`syncbase-ffi`) as the local replica,
+ * synced with a Syncbase server over HTTP and a WebSocket as `packages/swift` does.
+ *
+ * Reads come from the replica; `revision` changes whenever they may. Writes apply at once
+ * (optimistically) and go to the server; its answer confirms them (`pendingCount` drops) or
+ * rejects them (`rejections`), and other clients' writes arrive live.
  */
 class SyncbaseClient(
     val config: SyncbaseClientConfig,
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    httpClient: OkHttpClient = OkHttpClient(),
 ) : Closeable {
     val clientId: String = UUID.randomUUID().toString()
 
-    private val engine: SyncbaseNativeEngine = SyncbaseNativeEngine.open(
-        schemaJson = config.schemaJson,
-        storageDir = config.storageDir,
-    ).also {
-        it.setSchemaVersion(config.schemaVersion)
+    private val http = httpClient.newBuilder().pingInterval(PING_MS, TimeUnit.MILLISECONDS).build()
+
+    private val engine: SyncbaseNativeEngine
+
+    init {
+        validateGroups(config.syncGroups)
+        engine = SyncbaseNativeEngine.openWithCommands(
+            schemaJson = config.schemaJson,
+            storageDir = config.storageDir,
+            commandsJson = config.commandsJson,
+            handled = emptyList(),
+            handler = null,
+        )
+        engine.setSchemaVersion(config.schemaVersion)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val activeSubscriptions = ConcurrentHashMap.newKeySet<UInt>()
-
-    /** Each model of the schema, and whether the bootstrap carries it whole (`instant`, the default). */
-    private val models: Map<String, Boolean> = JSONObject(config.schemaJson).optJSONObject("models")?.let { all ->
-        all.keys().asSequence().associateWith { all.getJSONObject(it).optString("loadStrategy", "instant") == "instant" }
-    } ?: emptyMap()
 
     /**
-     * The model hash (`subscriptionHash(model, "*", "")`) of each instant model: a subscription
-     * set names them, or the server filters their events out once the set is non-empty
-     * (RFC 0004 section 8.9).
+     * The model hash (`subscriptionHash(model, "*", "")`) of each instant model: the bootstrap
+     * carries them whole, so a subscription set names them, or the server filters their events
+     * out once the set is non-empty (RFC 0004 section 8.9).
      */
     private val instantModelHashes: Set<UInt> by lazy {
-        models.filterValues { it }.keys.map { subscriptionHash(it, "*", "") }.toSet()
+        val models = JSONObject(config.schemaJson).optJSONObject("models") ?: return@lazy emptySet()
+        models.keys().asSequence()
+            .filter { models.getJSONObject(it).optString("loadStrategy", "instant") == "instant" }
+            .map { subscriptionHash(it, "*", "") }
+            .toSet()
     }
+
+    /**
+     * What the server is asked to follow of partial models: the lists the app loaded, and single
+     * rows (index `id`) that writes changed or a saved replica holds. Guarded by itself.
+     */
+    private val followed = LinkedHashSet(engine.heldSlices())
+
+    /** The lists being loaded. Guarded by `followed`. */
+    private val loading = HashMap<ReplicaSlice, Deferred<Unit>>()
+
+    /** Held by work that changes the confirmed rows (bootstraps, catch-ups, batches, loads), one at a time. */
+    private val replica = Mutex()
+
+    /** One WebSocket and the frames it received that were not read yet. */
+    private class Link : WebSocketListener() {
+        lateinit var socket: WebSocket
+
+        /** The last pending write this connection carried: the ones after it are to be sent. */
+        var sentThrough = 0uL
+        private val frames = Channel<Pair<Int, JSONObject>>(Channel.UNLIMITED)
+        private val waiting = AtomicLong()
+
+        /** The next frame. Throws once the connection is lost and every frame before that was read. */
+        suspend fun next(): JSONObject {
+            val (size, frame) = frames.receive()
+            waiting.addAndGet(-size.toLong())
+            return frame
+        }
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = add(webSocket, bytes.size) { decodeWireJson(bytes.toByteArray()) }
+
+        override fun onMessage(webSocket: WebSocket, text: String) = add(webSocket, text.length) { text }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
+            end(webSocket, IOException("the server closed the connection ($code $reason)"))
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = end(webSocket, t)
+
+        private fun add(from: WebSocket, size: Int, decode: () -> String) {
+            // Changes that pile up (during a long bootstrap) are read from the server again, in pages.
+            if (waiting.addAndGet(size.toLong()) > MAX_WAITING_BYTES) return end(from, IOException("too many unread changes"))
+            try {
+                frames.trySend(size to JSONObject(decode()))
+            } catch (e: Exception) {
+                end(from, e)
+            }
+        }
+
+        private fun end(of: WebSocket, cause: Throwable) {
+            frames.close(cause)
+            of.cancel()
+        }
+    }
+
+    /** The open connection, once the replica caught up on it. */
+    @Volatile
+    private var link: Link? = null
+
+    /** A connection is being made: its hello may name the subscriptions already. */
+    @Volatile
+    private var opening: CompletableDeferred<Unit>? = null
+
+    /** Keeps the client connected; `null` when disconnected. Guarded by `this`. */
+    private var connection: Job? = null
+
+    /** There may be writes to send. */
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    private val lastAckId = AtomicInteger()
+    private val subscribeAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
 
     private val _connectionState = MutableStateFlow(SyncbaseConnectionState.DISCONNECTED)
     val connectionState: StateFlow<SyncbaseConnectionState> = _connectionState.asStateFlow()
@@ -153,78 +309,508 @@ class SyncbaseClient(
     private val _headSeq = MutableStateFlow(engine.headSeq())
     val headSeq: StateFlow<ULong> = _headSeq.asStateFlow()
 
+    private val _partitionSeqs = MutableStateFlow(heldPartitions())
+    val partitionSeqs: StateFlow<Map<String, Long>> = _partitionSeqs.asStateFlow()
+
     private val _revision = MutableStateFlow(0L)
+
+    /** Changes whenever the replica does. */
     val revision: StateFlow<Long> = _revision.asStateFlow()
 
-    private val _pendingCount = MutableStateFlow(countPending())
+    private val _pendingCount = MutableStateFlow(engine.pendingCount().toInt())
 
     /** Local writes the server has not confirmed yet. */
     val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
 
     private val _rejections = MutableStateFlow(emptyList<SyncbaseRejection>())
 
-    /** Writes the server rejected, oldest first. */
+    /**
+     * Writes the server rejected, and unconfirmed ones that went with a row this client lost
+     * access to, oldest first.
+     */
     val rejections: StateFlow<List<SyncbaseRejection>> = _rejections.asStateFlow()
 
-    private val _lastError = MutableStateFlow<String?>(null)
+    private val _idClashes = MutableStateFlow(emptyList<SyncbaseIdClash>())
 
-    /** The last sync error (cleared by the next connection). */
-    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+    /** IDs two partitions share, as met since this client opened (up to 100). */
+    val idClashes: StateFlow<List<SyncbaseIdClash>> = _idClashes.asStateFlow()
 
-    @Volatile
-    private var webSocket: WebSocket? = null
+    private val _lastError = MutableStateFlow<Throwable?>(null)
 
-    @Volatile
-    private var disposed = false
+    /** The last sync error (cleared by the next successful connection). */
+    val lastError: StateFlow<Throwable?> = _lastError.asStateFlow()
 
-    /** Held by what brings server state into the replica: bootstraps, catch-ups and frames, in order. */
-    private val ingest = Mutex()
-
-    /** The writes this connection has carried. Its lock also orders local writes and sends. */
-    private val sent = mutableSetOf<String>()
+    // --- Connection ---
 
     /**
      * Load the server's state (a bootstrap, or the changes since the saved replica's head), then
-     * stay connected over the WebSocket. Throws if the first connection fails; one that is lost
-     * later is made again until [close].
+     * stay connected until [disconnect]. Throws when the first connection fails.
      */
-    suspend fun connect() = withContext(Dispatchers.IO) {
-        disposed = false
-        dropSocket()
-        _connectionState.value = SyncbaseConnectionState.CONNECTING
+    suspend fun connect() {
+        val opened = CompletableDeferred<Unit>()
+        val next = scope.launch(start = CoroutineStart.LAZY) { stayConnected(opened) }
+        val previous = synchronized(this) {
+            _connectionState.value = SyncbaseConnectionState.CONNECTING
+            connection.also { connection = next }
+        }
         try {
-            if (engine.headSeq() == 0uL) fetchBootstrap() else catchUpDelta()
-            openWebSocket()
+            previous?.cancelAndJoin()
+            next.start()
+            next.invokeOnCompletion { opened.completeExceptionally(IOException("disconnected")) }
+            opened.await()
         } catch (e: Throwable) {
-            dropSocket()
-            _connectionState.value = SyncbaseConnectionState.DISCONNECTED
-            _lastError.value = e.toString()
+            next.cancel()
+            setState(next, SyncbaseConnectionState.DISCONNECTED)
             throw e
         }
     }
 
+    /** Go offline: the replica stays readable, and writes wait for the next [connect]. */
+    fun disconnect() {
+        synchronized(this) {
+            connection?.cancel()
+            connection = null
+            _connectionState.value = SyncbaseConnectionState.DISCONNECTED
+        }
+    }
+
+    /** Disconnect for good and free the engine. */
     override fun close() {
-        disposed = true
-        dropSocket()
-        _connectionState.value = SyncbaseConnectionState.DISCONNECTED
+        disconnect()
+        scope.cancel()
+        engine.close()
     }
 
-    private fun dropSocket() {
-        val ws = webSocket
-        webSocket = null
-        ws?.close(1000, "client closed")
+    private fun setState(of: Job, state: SyncbaseConnectionState) = synchronized(this) {
+        if (connection === of) _connectionState.value = state
     }
 
-    private fun countPending(): Int = JSONArray(engine.pendingMutationsJson()).length()
+    private suspend fun stayConnected(opened: CompletableDeferred<Unit>) {
+        val self = currentCoroutineContext().job
+        var failures = 0
+        while (true) {
+            try {
+                runConnection {
+                    failures = 0
+                    _lastError.value = null
+                    setState(self, SyncbaseConnectionState.CONNECTED)
+                    opened.complete(Unit)
+                }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                _lastError.value = e
+                if (!opened.isCompleted || e is SyncbaseUpgradeRequiredException) {
+                    setState(self, SyncbaseConnectionState.DISCONNECTED)
+                    opened.completeExceptionally(e)
+                    return
+                }
+            }
+            setState(self, SyncbaseConnectionState.RECONNECTING)
+            failures = min(failures + 1, 6)
+            delay(250L shl failures)
+        }
+    }
 
-    /** The replica changed: observers read it again. */
-    private fun changed() {
+    /** One connection, from the hello to its loss, which throws. `opened` runs once the replica caught up. */
+    private suspend fun runConnection(opened: () -> Unit) = coroutineScope {
+        replica.withLock { if (!engine.isComplete()) bootstrap() }
+        val ready = CompletableDeferred<Unit>()
+        opening = ready
+        val link = openSocket()
+        try {
+            send(link, JSONObject().apply {
+                put("type", "hello")
+                put("clientId", clientId)
+                put("userId", config.userId)
+                put("syncGroups", JSONArray(config.syncGroups))
+                put("lastSeq", engine.headSeq().toLong())
+                put("partitionSeqs", JSONObject(heldPartitions()))
+                put("subscriptions", subscriptions())
+                put("schemaVersion", config.schemaVersion.toLong())
+            })
+            // Its answer comes also from a server that sends no `hello_ack`.
+            send(link, JSONObject().put("type", "subscribe").put("subscriptions", subscriptions()).put("ackId", 0))
+            val early = mutableListOf<JSONObject>()
+            val ack = try {
+                withTimeout(ANSWER_MS) { awaitHelloAck(link, early) }
+            } catch (_: TimeoutCancellationException) {
+                // A cancellation would pass for the caller's own.
+                throw IOException("the server did not answer the hello")
+            }
+            replica.withLock {
+                val vector = ack.optJSONObject("partitionSeqs")?.seqs()
+                val lost = vector != null && !vector.keys.containsAll(heldPartitions().keys)
+                // The user may have lost or gained groups since the replica was saved.
+                val lacks = JSONObject(engine.confirmGroups(ack.givenGroups())).getBoolean("lacks")
+                changed()
+                if (lost || lacks) bootstrap()
+                catchUp(if (ack.has("headSeq")) ack.getLong("headSeq") else null, vector)
+            }
+            early.forEach { receive(it) }
+            this@SyncbaseClient.link = link
+            ready.complete(Unit)
+            opened()
+            launch {
+                while (true) {
+                    sendPending(link)
+                    wake.receive()
+                }
+            }
+            while (true) receive(link.next())
+        } finally {
+            this@SyncbaseClient.link = null
+            link.socket.cancel()
+            // The next hello carries the whole set: nobody waits for an answer of this connection.
+            ready.complete(Unit)
+            subscribeAcks.values.forEach { it.complete(Unit) }
+        }
+    }
+
+    private suspend fun awaitHelloAck(link: Link, early: MutableList<JSONObject>): JSONObject {
+        while (true) {
+            val frame = link.next()
+            when (frame.optString("type")) {
+                "hello_ack" -> return frame
+                "upgrade_required" -> throw SyncbaseUpgradeRequiredException(frame.optString("reason"))
+                "subscribed" -> if (frame.optJSONArray("capabilities")?.strings()?.contains("hello_ack") != true) return frame
+                else -> early.add(frame)
+            }
+        }
+    }
+
+    private fun openSocket(): Link {
+        val url = url("sync/ws").newBuilder()
+            .apply { groupsParam.forEach { (k, v) -> addQueryParameter(k, v) } }
+            .addQueryParameter("clientId", clientId)
+            .addQueryParameter("lastSeq", engine.headSeq().toString())
+            .addQueryParameter("schemaVersion", config.schemaVersion.toString())
+            .addQueryParameter("user", config.userId)
+            .apply { config.token?.let { addQueryParameter("token", it) } }
+            .build()
+        return Link().also { it.socket = http.newWebSocket(Request.Builder().url(url).build(), it) }
+    }
+
+    private fun send(link: Link, message: JSONObject) {
+        if (!link.socket.send(encodeWireJson(message.toString()).toByteString())) throw IOException("the connection is closed")
+    }
+
+    // --- HTTP ---
+
+    private fun url(path: String): HttpUrl = "${config.baseUrl.trimEnd('/')}/$path".toHttpUrl()
+
+    /** `wholeMs`: a limit for the whole request. Without one, only silence ends it (OkHttp's read timeout). */
+    private suspend fun fetch(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        body: JSONObject? = null,
+        wholeMs: Long = 0,
+    ): JSONObject {
+        val url = url(path).newBuilder().apply { (groupsParam + query).forEach { (k, v) -> addQueryParameter(k, v) } }.build()
+        val request = Request.Builder().url(url)
+            .header("Accept", SBW1_MIME)
+            .header("x-syncbase-schema-version", config.schemaVersion.toString())
+            .header("x-user", config.userId)
+            .apply {
+                config.token?.let { header("Authorization", "Bearer $it") }
+                body?.let { post(it.toString().encodeUtf8().toRequestBody("application/json".toMediaType())) }
+            }
+            .build()
+        val call = http.newCall(request)
+        if (wholeMs > 0) call.timeout().timeout(wholeMs, TimeUnit.MILLISECONDS)
+        return suspendCancellableCoroutine { done ->
+            done.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = done.resumeWithException(e)
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching { response.use { decode(path, it) } }
+                    result.fold({ done.resume(it) }, { done.resumeWithException(it) })
+                }
+            })
+        }
+    }
+
+    private fun decode(path: String, response: Response): JSONObject {
+        val bytes = response.body?.bytes() ?: ByteArray(0)
+        if (response.code == 426) throw SyncbaseUpgradeRequiredException(bytes.toString(Charsets.UTF_8))
+        if (!response.isSuccessful) throw SyncbaseHttpException(response.code, path, bytes.toString(Charsets.UTF_8))
+        val binary = response.header("Content-Type")?.contains(SBW1_MIME) == true
+        return JSONObject(if (binary) decodeWireJson(bytes) else bytes.toString(Charsets.UTF_8))
+    }
+
+    /** Which of the groups asked for the user has, as the server says in an answer. */
+    private fun JSONObject.givenGroups() = optJSONArray("syncGroups")?.strings() ?: config.syncGroups
+
+    /** `groups` is for `syncbase-server --dev-auth`, which takes the user's groups from the client. */
+    private val groupsParam get() = config.syncGroups.joinToString(",").let {
+        if (it.isEmpty()) emptyMap() else mapOf("syncGroups" to it, "groups" to it)
+    }
+
+    // --- Sync (every function below runs with `replica` held) ---
+
+    /**
+     * Replace the confirmed rows with the server's: the instant models, and the rows of partial ones
+     * held here. In one step once all are read, so a failed read or a killed app leaves the old ones.
+     */
+    private suspend fun bootstrap() {
+        val instant = fetch("sync/bootstrap")
+        val slices = synchronized(followed) { (followed + engine.heldSlices()).toList() }
+        val rows = instant.getJSONArray("rows").objects() + fetchSlices(slices)
+        engine.replaceReplica(
+            engineRowsFromServer(JSONArray(rows).toString()),
+            instant.getLong("headSeq").toULong(),
+            (instant.optJSONObject("partitionSeqs") ?: JSONObject()).toString(),
+            instant.givenGroups(),
+            slices,
+        )
+        changed()
+    }
+
+    /** The rows of `slices`, as the server sends them. */
+    private suspend fun fetchSlices(slices: List<ReplicaSlice>): List<JSONObject> =
+        slices.chunked(SLICES_PER_REQUEST).flatMap { part ->
+            val requests = part.map {
+                JSONObject().put("model", it.model).put("indexName", it.index).put("keyValue", it.key)
+                    .put("syncGroups", JSONArray(config.syncGroups))
+            }
+            fetch("sync/partial-batch", body = JSONObject().put("requests", JSONArray(requests)))
+                .getJSONArray("results").objects().flatMap { it.getJSONArray("rows").objects() }
+        }
+
+    /** Read the server's changes in pages until the replica covers `vector`, or `head` without partitions, or all of them. */
+    private suspend fun catchUp(head: Long?, vector: Map<String, Long>? = null) {
+        fun covered() = when {
+            vector != null -> heldPartitions().let { held -> vector.all { (pid, seq) -> (held[pid] ?: 0) >= seq } }
+            else -> head != null && engine.headSeq().toLong() >= head
+        }
+        var replaced = false
+        while (!covered()) {
+            val before = heldPartitions()
+            val from = engine.headSeq().toLong()
+            val query = mutableMapOf<String, String>()
+            query["lastSeq"] = from.toString()
+            query["limit"] = DELTA_PAGE.toString()
+            if (vector != null || before.isNotEmpty()) query["partitionSeqs"] = JSONObject(before).toString()
+            if (head != null) {
+                query["through"] = JSONObject().put("headSeq", head).putOpt("partitionSeqs", vector?.let { JSONObject(it) }).toString()
+            }
+            // Servers refuse a URL over about 16 KB, so a large set goes in the body.
+            val hashes = subscriptions()
+            val body = if (hashes.length() > 500) JSONObject().put("subscriptions", hashes) else null
+            if (body == null) query["subscriptions"] = hashes.join(",")
+            val page = fetch("sync/delta", query, body, wholeMs = ANSWER_MS)
+            if (page.optBoolean("rebootstrapRequired") || (page.optJSONArray("rebootstrapPartitions")?.length() ?: 0) > 0) {
+                if (replaced) throw IOException("the server asked for a second bootstrap")
+                replaced = true
+                bootstrap()
+                if (head == null && vector == null) return
+            } else {
+                applyBatch(page)
+                if (!page.optBoolean("hasMore") && head == null && vector == null) return
+            }
+            if (covered()) return
+            val held = heldPartitions()
+            val progress = if (held.isEmpty()) engine.headSeq().toLong() > from else held.any { (pid, seq) -> seq > (before[pid] ?: 0) }
+            if (!progress) throw IOException("sync/delta made no progress after $from $before")
+        }
+    }
+
+    /** Apply a server batch (a `delta` frame or a `/sync/delta` page). */
+    private fun applyBatch(batch: JSONObject) {
+        engineBatchFromServer(batch.toString(), engine.headSeq())?.let { engine.applyServerBatch(it) }
+        val refused = batch.optJSONArray("rejected")?.objects().orEmpty()
+            .map { SyncbaseRejection(it.getString("clientEventId"), it.optString("reason")) }
+        changed(refused)
+    }
+
+    /** A live batch, after the changes it says came before it. */
+    private suspend fun applyLive(batch: JSONObject) {
+        val durable = batch.optLong("durableSeq", -1)
+        if (durable > engine.headSeq().toLong()) catchUp(durable)
+        // A frame sent before its events are durable may be taken back: they come again when they are.
+        if (durable >= 0 && durable < batch.optLong("headSeq")) return
+        val vector = batch.optJSONObject("prevPartitionSeqs")?.seqs()
+        val head = if (batch.has("prevSeq")) batch.getLong("prevSeq") else vector?.values?.maxOrNull() ?: 0
+        val held = heldPartitions()
+        if (vector != null && vector.any { (pid, seq) -> (held[pid] ?: 0) < seq }) catchUp(head, vector)
+        else if (head > engine.headSeq().toLong()) catchUp(head)
+        applyBatch(batch)
+    }
+
+    private suspend fun receive(frame: JSONObject) {
+        when (frame.optString("type")) {
+            "delta" -> frame.optJSONObject("batch")?.let { replica.withLock { applyLive(it) } }
+            "subscribed" -> subscribeAcks.remove(frame.optInt("ackId"))?.complete(Unit)
+            "revoke" -> frame.optJSONArray("removedGroups")?.let {
+                replica.withLock { engine.purgeUnauthorizedRows(config.syncGroups - it.strings().toSet()) }
+                changed()
+            }
+            "upgrade_required" -> throw SyncbaseUpgradeRequiredException(frame.optString("reason"))
+        }
+    }
+
+    private fun heldPartitions(): Map<String, Long> = JSONObject(engine.partitionSeqs()).seqs()
+
+    /** The replica changed: update what the app observes. */
+    @Synchronized
+    private fun changed(refused: List<SyncbaseRejection> = emptyList()) {
         _headSeq.value = engine.headSeq()
-        _pendingCount.value = countPending()
-        _revision.update { it + 1 }
+        _partitionSeqs.value = heldPartitions()
+        _pendingCount.value = engine.pendingCount().toInt()
+        val dropped = JSONArray(engine.takeDroppedWrites()).objects()
+            .map { SyncbaseRejection(it.getString("clientEventId"), "access to its row ended before the server confirmed it") }
+        if (refused.isNotEmpty() || dropped.isNotEmpty()) _rejections.value += refused + dropped
+        for (clash in JSONArray(engine.takeIdClashes()).objects()) {
+            val key = clash.getJSONObject("key")
+            val found = SyncbaseIdClash(key.getString("model"), key.getString("id"), clash.getString("shown"), clash.getString("hidden"))
+            val known = _idClashes.value
+            if (known.size < 100 && known.none { it.model == found.model && it.id == found.id }) _idClashes.value = known + found
+        }
+        _revision.value += 1
     }
 
-    // --- Local Indexed & Full-Text Queries ---
+    // --- Subscriptions & partial loading ---
+
+    /**
+     * Instant models (held whole), loaded slices and rows written here: the server sends this
+     * client the events of these and filters out the rest.
+     */
+    private fun subscriptions(): JSONArray {
+        val hashes = instantModelHashes + synchronized(followed) { followed.map { subscriptionHash(it.model, it.index, it.key) } }
+        return JSONArray(hashes.map { it.toLong() }.sorted())
+    }
+
+    /** Send the subscription set; returns once the server filters by it. Without a connection, the next hello carries it. */
+    private suspend fun syncSubscriptions() {
+        opening?.await()
+        val link = link ?: return
+        val ackId = lastAckId.incrementAndGet()
+        val answered = CompletableDeferred<Unit>()
+        subscribeAcks[ackId] = answered
+        val sent = runCatching { send(link, JSONObject().put("type", "subscribe").put("subscriptions", subscriptions()).put("ackId", ackId)) }.isSuccess
+        // A connection lost meanwhile answers nothing.
+        if (sent && this.link === link) answered.await()
+        subscribeAcks.remove(ackId)
+    }
+
+    /**
+     * Load a partial model's slice (`/sync/partial`): every row of `model` whose index `index` is
+     * `value`, kept current from then on.
+     */
+    suspend fun loadSlice(model: String, index: String, value: String) {
+        val slice = ReplicaSlice(model, index, value)
+        synchronized(followed) {
+            loading[slice] ?: if (followed.add(slice)) scope.async { load(slice) }.also { loading[slice] = it } else null
+        }?.await()
+    }
+
+    private suspend fun load(slice: ReplicaSlice) {
+        try {
+            // Subscribed first: an event committed after the rows were read arrives live, and waits
+            // for them (`replica`).
+            syncSubscriptions()
+            replica.withLock {
+                engine.hydrateSlice(slice, engineRowsFromServer(JSONArray(fetchSlices(listOf(slice))).toString()))
+                changed()
+            }
+        } catch (e: Throwable) {
+            // Unless a bootstrap brought it meanwhile.
+            synchronized(followed) { if (slice !in engine.heldSlices()) followed.remove(slice) }
+            throw e
+        } finally {
+            synchronized(followed) { loading.remove(slice) }
+        }
+    }
+
+    // --- Reads ---
+
+    /** A row as the replica holds it now: `{model, id, fields, crdt}` with plain values, or `null`. */
+    fun row(model: String, id: String): JSONObject? {
+        val row = engine.get(model, id) ?: return null
+        val key = JSONObject().put("model", model).put("id", id)
+        return JSONArray(clientRowsFromEngine("[[$key,$row]]")).getJSONObject(0)
+    }
+
+    /** Run a query (the web client's `QuerySpec`, plain values) on the replica: `{rows, hasNext, total?}`. */
+    fun query(spec: JSONObject): JSONObject =
+        JSONObject(clientQueryResultFromEngine(engine.queryJson(engineQuerySpecFromClient(spec.toString()), null), spec.getString("model")))
+
+    // --- Writes ---
+
+    /** Create (or replace) a row. Its sync groups default to the model's templates. Returns the write's `clientEventId`. */
+    fun create(model: String, id: String, fields: Map<String, Any?>, syncGroups: List<String>? = null): String {
+        val values = json(fields) as JSONObject
+        val groups = syncGroups ?: config.syncGroupTemplates[model]?.let {
+            JSONArray(evalSyncGroups(JSONArray(it).toString(), JSONObject(values.toString()).put("id", id).toString())).strings()
+        }
+        return write(op("put", model, id).put("fields", values).put("syncGroups", JSONArray(groups.orEmpty())))
+    }
+
+    /**
+     * Set some fields of a row (last writer wins per field). `partition`: where the row is, when
+     * writes must name it (`SyncbaseClientConfig.partitionOf`) and the replica does not hold the row.
+     */
+    fun update(model: String, id: String, fields: Map<String, Any?>, partition: String? = null): String =
+        write(op("patch", model, id).put("fields", json(fields)).putOpt("partition", partition))
+
+    fun delete(model: String, id: String, partition: String? = null): String =
+        write(op("delete", model, id).putOpt("partition", partition))
+
+    /** Send one of the app's commands: the server runs it, and its result is the one that commits. */
+    fun runCommand(name: String, model: String, id: String, payload: Any?, partition: String? = null): String =
+        write(op("command", model, id).put("name", name).put("payload", json(payload)).putOpt("partition", partition))
+
+    private fun op(kind: String, model: String, id: String) = JSONObject().put("op", kind).put("model", model).put("id", id)
+
+    /** Apply a client `MutationOp` (the web client's shape, plain values) and send it. Returns its `clientEventId`. */
+    fun write(op: JSONObject): String {
+        val clientEventId = newEventId()
+        engine.applyLocal(clientEventId, engineOp(op))
+        changed()
+        wake.trySend(Unit)
+        return clientEventId
+    }
+
+    private fun newEventId() = "$clientId:${UUID.randomUUID()}"
+
+    /** A client `MutationOp` as the engine takes it, with what finds its partition when it must name one. */
+    private fun engineOp(op: JSONObject): String {
+        validateGroups(op)
+        val partitionOf = config.partitionOf ?: return engineOpFromClient(op.toString())
+        val route = JSONObject().putOpt("partition", op.opt("partition"))
+        if (op.getString("op") == "put") {
+            val groups = op.optJSONArray("syncGroups")?.strings().orEmpty()
+            route.putOpt("dataPartition", partitionOf(op.getString("model"), op.optJSONObject("fields") ?: JSONObject(), groups))
+        }
+        return engineOpFromClient(JSONObject(op.toString()).put("route", route).toString())
+    }
+
+    /** Send the pending writes this connection has not carried: all of them after a reconnect (the server acknowledges ones it has). */
+    private suspend fun sendPending(link: Link) {
+        while (true) {
+            val next = JSONObject(engine.nextWrites(link.sentThrough))
+            val mutations = next.getJSONArray("mutations")
+            if (mutations.length() == 0) return
+            // The server sends a connection only the events it subscribes to, its own included: a
+            // row of a partial model is subscribed by id, so the write's confirmation comes back.
+            // Nothing is taken from the queue before the wait, so a later write cannot overtake it.
+            val rows = next.getJSONArray("rows").objects().map { ReplicaSlice(it.getString("model"), "id", it.getString("id")) }
+            if (synchronized(followed) { followed.addAll(rows) }) {
+                syncSubscriptions()
+                continue
+            }
+            // OkHttp closes a socket with more than 16 MB waiting.
+            while (link.socket.queueSize() > MAX_QUEUED_BYTES) delay(10)
+            link.sentThrough = next.getLong("through").toULong()
+            send(link, JSONObject().put("type", "mutate").put("mutations", mutations))
+        }
+    }
+
+    // --- Engine JSON ---
+    //
+    // The engine's own shapes (`{"t": "I64", "v": 3}` values). `specJson` is a `QuerySpec`;
+    // `filterJson` an optional `SyncFilter` (`null` = trusted). The `*InOverlay` variants read the
+    // named fork overlay `overlay`.
 
     fun getRaw(model: String, id: String): String? = engine.get(model, id)
 
@@ -259,12 +845,6 @@ class SyncbaseClient(
         query: String,
         limit: UInt? = null,
     ): String = engine.searchFullText(model, fieldName, query, limit)
-
-    // --- Declarative Queries ---
-    //
-    // `specJson` is a `QuerySpec`; `filterJson` an optional `SyncFilter`
-    // (`null` = trusted). Results use the same JSON shapes as the web client.
-    // The `*InOverlay` variants read the named fork overlay `overlay`.
 
     /** `QueryResult` JSON (`hits`, `hasNext`, optional `total` / `nextCursor`). */
     fun queryJson(specJson: String, filterJson: String? = null): String =
@@ -301,12 +881,12 @@ class SyncbaseClient(
         analyze: Boolean = false,
     ): String = engine.explainInOverlayJson(overlay, specJson, filterJson, analyze)
 
-    suspend fun mutate(opJson: String): String = withContext(Dispatchers.IO) {
-        val eventId = "$clientId:${UUID.randomUUID()}"
-        val res = synchronized(sent) { engine.applyLocal(eventId, opJson) }
+    /** Apply an engine `MutationOp` and send it. Returns `{"pending", "affected"}` JSON. */
+    fun mutate(opJson: String): String {
+        val res = engine.applyLocal(newEventId(), opJson)
         changed()
-        runCatching { flushPendingMutations() }
-        res
+        wake.trySend(Unit)
+        return res
     }
 
     fun flushL0(): String? = engine.flushL0()
@@ -324,23 +904,30 @@ class SyncbaseClient(
     /** Names of the named overlays, sorted. */
     fun listOverlays(): List<String> = engine.listOverlays()
 
-    /** Apply [opJson] (a `MutationOp`) to overlay [name] only. Returns `{"pending", "affected"}` JSON. */
+    /** Apply [opJson] (an engine `MutationOp`) to overlay [name] only. Returns `{"pending", "affected"}` JSON. */
     fun mutateInOverlay(name: String, opJson: String): String {
-        val eventId = "$clientId:${UUID.randomUUID()}"
-        val res = engine.applyLocalToOverlay(name, eventId, opJson)
+        val res = engine.applyLocalToOverlay(name, newEventId(), opJson)
         changed()
         return res
     }
 
+    /** Apply a client `MutationOp`, as [write] takes, to overlay [name] only. Returns its `clientEventId`. */
+    fun write(op: JSONObject, inOverlay: String): String {
+        val clientEventId = newEventId()
+        engine.applyLocalToOverlay(inOverlay, clientEventId, engineOp(op))
+        changed()
+        return clientEventId
+    }
+
     /**
      * Move overlay [name]'s mutations into the default optimistic overlay, remove
-     * the overlay, and push them to the server. Returns `{"pending", "affected"}` JSON.
+     * the overlay, and send them to the server. Returns `{"pending", "affected"}` JSON.
      */
-    suspend fun promoteOverlay(name: String): String = withContext(Dispatchers.IO) {
-        val res = synchronized(sent) { engine.promoteOverlay(name) }
+    fun promoteOverlay(name: String): String {
+        val res = engine.promoteOverlay(name)
         changed()
-        runCatching { flushPendingMutations() }
-        res
+        wake.trySend(Unit)
+        return res
     }
 
     /** Drop overlay [name] and its edits. Returns whether it existed. */
@@ -350,309 +937,39 @@ class SyncbaseClient(
         return existed
     }
 
-    fun subscribe(model: String, indexName: String, keyValue: String) {
-        val hash = subscriptionHash(model, indexName, keyValue)
-        if (activeSubscriptions.add(hash)) {
-            connected()?.let { sendSubscriptions(it) }
-        }
-    }
+    private companion object {
+        const val SBW1_MIME = "application/x-syncbase-bin"
 
-    // --- HTTP & WebSocket Sync ---
-
-    /** The URL of `sync/<path>` with the query parameters that every request has. */
-    private fun url(path: String): HttpUrl.Builder =
-        "${config.baseUrl.trimEnd('/')}/sync/$path".toHttpUrl().newBuilder()
-            .addQueryParameter("schemaVersion", config.schemaVersion.toString())
-            .apply {
-                // Only a server with `--dev-auth` asks the client for its groups.
-                if (config.syncGroups.isNotEmpty()) addQueryParameter("groups", config.syncGroups.joinToString(","))
-            }
-
-    /** GET `sync/<path>`: the answer as JSON. */
-    private fun fetch(path: String, url: HttpUrl): JSONObject {
-        val req = Request.Builder()
-            .url(url)
-            .header("Accept", SBW1_MIME)
-            .header("x-syncbase-schema-version", config.schemaVersion.toString())
-            .header("x-user", config.userId)
-        if (config.token != null) req.header("Authorization", "Bearer ${config.token}")
-        httpClient.newCall(req.build()).execute().use { resp ->
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
-            val binary = resp.header("Content-Type").orEmpty().contains(SBW1_MIME)
-            val text = if (binary) decodeWireJson(bytes) else bytes.toString(Charsets.UTF_8)
-            if (!resp.isSuccessful) throw SyncbaseHttpException(resp.code, "sync/$path", text)
-            return JSONObject(text)
-        }
-    }
-
-    /** Load every row of the instant models. */
-    suspend fun fetchBootstrap() = withContext(Dispatchers.IO) { ingest.withLock { bootstrap() } }
-
-    private fun bootstrap() {
-        val answer = fetch("bootstrap", url("bootstrap").build())
-        val rows = answer.getJSONArray("rows")
-        val head = answer.getLong("headSeq").toULong()
-        val engineRows = engineRowsFromServer(rows.toString())
-        // Local writes wait: one that came after `pending` was read would be lost.
-        synchronized(sent) {
-            // A replica that is too old to catch up: rows that the bootstrap does not carry were
-            // deleted, or this user may not see them any more, and nothing else will say so. (Of
-            // partial models it carries none.)
-            val pending = JSONArray(engine.pendingMutationsJson()).objects()
-            val gone = if (engine.headSeq() > 0uL) missingFrom(rows, pending) else JSONArray()
-            evict(gone)
-            engine.hydrateRows(engineRows, head)
-            if (gone.length() > 0) {
-                // The pending writes went with their rows: the server decides about them, not we.
-                for (m in pending) {
-                    val id = m.getString("clientEventId")
-                    try {
-                        engine.applyLocal(id, m.getJSONObject("op").toString())
-                    } catch (e: FfiException) {
-                        _rejections.update { it + SyncbaseRejection(id, e.message.orEmpty()) }
-                    }
-                }
-            }
-            // The answers to those sent before may be among what the replica skipped.
-            sent.clear()
-            sendPending()
-        }
-        changed()
-    }
-
-    /** The keys of the replica that are not among [rows], and all that [pending] writes touch. */
-    private fun missingFrom(rows: JSONArray, pending: List<JSONObject>): JSONArray {
-        fun key(o: JSONObject) = o.getString("model") to o.getString("id")
-        val keys = mutableSetOf<Pair<String, String>>()
-        for (model in models.keys) {
-            val stored = JSONArray(engine.scanModel(model))
-            for (i in 0 until stored.length()) keys += key(stored.getJSONArray(i).getJSONObject(0))
-        }
-        for (row in rows.objects()) keys -= key(row.getJSONObject("key"))
-        fun visit(op: JSONObject) {
-            if (op.has("model") && op.has("id")) keys += key(op)
-            op.optJSONArray("ops")?.objects()?.forEach { visit(it) }
-        }
-        for (m in pending) visit(m.getJSONObject("op"))
-        return JSONArray(keys.map { (model, id) -> JSONObject(mapOf("model" to model, "id" to id)) })
-    }
-
-    /** Fetch the changes since the replica's head, page by page. */
-    suspend fun catchUpDelta() = withContext(Dispatchers.IO) { ingest.withLock { catchUp() } }
-
-    private fun catchUp() {
-        while (true) {
-            val page = fetch(
-                "delta",
-                url("delta")
-                    .addQueryParameter("lastSeq", engine.headSeq().toString())
-                    .addQueryParameter("limit", "250")
-                    .build(),
-            )
-            if (page.optBoolean("rebootstrapRequired")) return bootstrap()
-            applyBatch(page)
-            if (!page.optBoolean("hasMore")) return
-        }
-    }
-
-    /** Apply a server batch: a `delta` frame or a `/sync/delta` page. */
-    internal fun applyBatch(batch: JSONObject) {
-        val late = isPast(batch)
-        engineBatchFromServer(batch.toString(), engine.headSeq())?.let { engine.applyServerBatch(it) }
-        // Rows that left this user's groups. After the events, which may have changed them before.
-        if (!late) evict(batch.optJSONArray("evictedKeys"))
-        for (r in batch.optJSONArray("rejected")?.objects().orEmpty()) {
-            val refused = SyncbaseRejection(r.getString("clientEventId"), r.optString("reason"))
-            _rejections.update { list -> list + refused }
-        }
-        changed()
-    }
-
-    /**
-     * Whether a catch-up has already gone past [msg]: it brought the evictions too, and a row
-     * that [msg] says is lost may have come back since.
-     */
-    private fun isPast(msg: JSONObject) = msg.has("headSeq") && msg.optLong("headSeq") < engine.headSeq().toLong()
-
-    private fun evict(keys: JSONArray?) {
-        if (keys != null && keys.length() > 0) engine.evictRows(keys.toString())
-    }
-
-    /**
-     * Send the pending writes that this connection has not carried yet. Without a connection
-     * they wait for the next one; the server acknowledges those it had already.
-     */
-    suspend fun flushPendingMutations() = withContext(Dispatchers.IO) { synchronized(sent) { sendPending() } }
-
-    /** Runs with the lock of [sent] held. */
-    private fun sendPending() {
-        val ws = connected() ?: return
-        val fresh = JSONArray(clientMutationsFromEngine(engine.pendingMutationsJson())).objects()
-            .filter { it.getString("clientEventId") !in sent }
-        if (fresh.isEmpty()) return
-        // The server sends a connection only the events it subscribes to, its own included:
-        // subscribe to a row of a partial model by id, so that the confirmation comes back.
-        val ids = fresh.map { it.getJSONObject("op") }
-            .filter { models[it.optString("model")] == false && it.has("id") }
-            .map { subscriptionHash(it.getString("model"), "id", it.getString("id")) }
-        if (activeSubscriptions.addAll(ids)) sendSubscriptions(ws)
-        if (ws.send(frame("mutate", "mutations" to JSONArray(fresh)))) {
-            fresh.mapTo(sent) { it.getString("clientEventId") }
-        }
-    }
-
-    private fun connected(): WebSocket? =
-        webSocket.takeIf { _connectionState.value == SyncbaseConnectionState.CONNECTED }
-
-    private fun frame(type: String, vararg entries: Pair<String, Any>): ByteString =
-        encodeWireJson(JSONObject(mapOf("type" to type, *entries)).toString()).toByteString()
-
-    private fun subscriptions() = JSONArray((activeSubscriptions + instantModelHashes).sorted().map { it.toLong() })
-
-    private fun sendSubscriptions(ws: WebSocket) {
-        ws.send(frame("subscribe", "subscriptions" to subscriptions()))
-    }
-
-    /** Connect the WebSocket; returns once it is open and has the pending writes. */
-    private suspend fun openWebSocket() {
-        val url = url("ws")
-            .addQueryParameter("clientId", clientId)
-            .addQueryParameter("user", config.userId)
-            .addQueryParameter("lastSeq", engine.headSeq().toString())
-            .apply { if (config.token != null) addQueryParameter("token", config.token) }
-            .build()
-        val opened = CompletableDeferred<Unit>()
-        // Done once `webSocket` is this one: its frames and its end may come sooner.
-        val current = CompletableDeferred<Unit>()
-        dropSocket()
-        val ws = httpClient.newWebSocket(
-            Request.Builder().url(url).build(),
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    // The server answers a binary hello in `SBW1` frames from then on.
-                    webSocket.send(
-                        frame(
-                            "hello",
-                            "clientId" to clientId,
-                            "userId" to config.userId,
-                            "syncGroups" to JSONArray(config.syncGroups),
-                            "lastSeq" to engine.headSeq().toLong(),
-                            "subscriptions" to subscriptions(),
-                            "schemaVersion" to config.schemaVersion.toLong(),
-                        ),
-                    )
-                    opened.complete(Unit)
-                }
-
-                // Frames wait on the reader's thread, so that they are applied in order.
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) =
-                    onFrame(webSocket) { decodeWireJson(bytes.toByteArray()) }
-
-                override fun onMessage(webSocket: WebSocket, text: String) = onFrame(webSocket) { text }
-
-                private fun onFrame(webSocket: WebSocket, text: () -> String) = runBlocking {
-                    current.await()
-                    ingest.withLock {
-                        if (this@SyncbaseClient.webSocket !== webSocket) return@withLock
-                        try {
-                            receive(JSONObject(text()))
-                        } catch (e: IOException) {
-                            // A catch-up failed: a new connection begins with one.
-                            webSocket.cancel()
-                            lost(webSocket, e.toString())
-                        } catch (e: Exception) {
-                            _lastError.value = e.toString()
-                        }
-                    }
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    webSocket.close(1000, null)
-                    ended(webSocket, "closed by the server ($code)")
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (!opened.completeExceptionally(t)) ended(webSocket, t.toString())
-                }
-
-                private fun ended(webSocket: WebSocket, why: String) = runBlocking {
-                    current.await()
-                    lost(webSocket, why)
-                }
-            },
-        )
-        webSocket = ws
-        current.complete(Unit)
-        opened.await()
-        synchronized(sent) {
-            if (disposed) dropSocket()
-            if (webSocket !== ws) return
-            sent.clear()
-            _connectionState.value = SyncbaseConnectionState.CONNECTED
-            _lastError.value = null
-            sendSubscriptions(ws)
-        }
-        flushPendingMutations()
-    }
-
-    /** Runs with [ingest] held. */
-    internal fun receive(msg: JSONObject) {
-        when (msg.optString("type")) {
-            "delta" -> {
-                val batch = msg.optJSONObject("batch") ?: return
-                // The stream skipped events (`prevSeq` past our head): fetch them first.
-                if (batch.optLong("prevSeq") > engine.headSeq().toLong()) catchUp()
-                applyBatch(batch)
-            }
-            "evict" -> {
-                if (isPast(msg)) return
-                evict(msg.optJSONArray("keys"))
-                changed()
-            }
-            "revoke" -> {
-                val groups = msg.optJSONArray("removedGroups") ?: return
-                val removed = (0 until groups.length()).map { groups.getString(it) }.toSet()
-                engine.purgeUnauthorizedRows(config.syncGroups.filterNot { it in removed })
-                changed()
-            }
-            "upgrade_required" -> {
-                close()
-                _lastError.value = "upgrade required: ${msg.optString("reason")}"
-            }
-        }
-    }
-
-    /** The connection [ws] is gone: catch up and connect again until that works. */
-    private fun lost(ws: WebSocket, why: String) {
-        synchronized(sent) {
-            if (webSocket !== ws) return
-            webSocket = null
-            _connectionState.value = SyncbaseConnectionState.RECONNECTING
-            _lastError.value = why
-        }
-        scope.launch {
-            var attempt = 0
-            while (true) {
-                attempt = min(attempt + 1, 6)
-                delay(config.reconnectBaseDelayMs shl attempt)
-                // Closed, or connected again by a call of `connect`.
-                if (_connectionState.value != SyncbaseConnectionState.RECONNECTING) return@launch
-                try {
-                    catchUpDelta()
-                    openWebSocket()
-                    return@launch
-                } catch (e: Exception) {
-                    _lastError.value = e.toString()
-                    if (e is SyncbaseHttpException && e.status == 426) return@launch close()
-                }
-            }
-        }
-    }
-
-    // With what Android's own `org.json` has, which is less than the library's.
-    private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
-
-    companion object {
-        private const val SBW1_MIME = "application/x-syncbase-bin"
+        /** How long the server may take to answer a hello, or a page of `/sync/delta`. */
+        const val ANSWER_MS = 10_000L
+        const val PING_MS = 20_000L
+        const val DELTA_PAGE = 250
+        const val SLICES_PER_REQUEST = 100
+        const val MAX_WAITING_BYTES = 16L shl 20
+        const val MAX_QUEUED_BYTES = 1L shl 20
     }
 }
+
+private fun validateGroups(groups: List<String>) =
+    require(groups.none { it.isEmpty() || it.contains(",") }) { "Sync group names must be non-empty and cannot contain commas" }
+
+private fun validateGroups(op: JSONObject) {
+    op.optJSONArray("syncGroups")?.let { validateGroups(it.strings()) }
+    op.optJSONArray("ops")?.objects()?.forEach { validateGroups(it) }
+}
+
+/** A Kotlin value as JSON: bytes as `{"$bytes": [..]}`. */
+private fun json(value: Any?): Any = when (value) {
+    null -> JSONObject.NULL
+    is ByteArray -> JSONObject().put("\$bytes", JSONArray(value.map { it.toInt() and 0xff }))
+    is Map<*, *> -> JSONObject().also { out -> value.forEach { (k, v) -> out.put(k.toString(), json(v)) } }
+    is Iterable<*> -> JSONArray().also { out -> value.forEach { out.put(json(it)) } }
+    else -> value
+}
+
+private fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }
+
+private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
+
+/** A `partitionSeqs` vector. */
+private fun JSONObject.seqs(): Map<String, Long> = keys().asSequence().associateWith { getLong(it) }

@@ -11,6 +11,11 @@ use syncbase_core::{
     ObjectStore, Result, RowKey, RowState, SchemaDescriptor, ServerBatch, SyncbaseEngine, Value, WalStore,
 };
 
+use ids::rid;
+
+#[path = "common/ids.rs"]
+mod ids;
+
 /// A WAL whose next append or manifest save fails, before or after the write.
 #[derive(Default)]
 struct Wal {
@@ -88,7 +93,7 @@ fn schema() -> SchemaDescriptor {
 fn put(id: &str, title: &str) -> MutationOp {
     MutationOp::Put {
         model: "Issue".into(),
-        id: id.into(),
+        id: rid(id),
         fields: [("title".to_string(), Value::String(title.into()))].into(),
         sync_groups: Vec::new(),
     }
@@ -96,7 +101,7 @@ fn put(id: &str, title: &str) -> MutationOp {
 
 fn title(e: &Engine, id: &str) -> Option<Value> {
     e.view()
-        .get("Issue", id)
+        .get("Issue", &rid(id))
         .expect("read")
         .and_then(|r| r.scalar_field("title").cloned())
 }
@@ -110,7 +115,7 @@ fn a_job_whose_save_landed_but_reported_a_failure_keeps_its_objects() {
         JobRequest::Checkpoint,
         JobRequest::Compact { tombstone_watermark: 0 },
         JobRequest::IndexMerge { force: true },
-        JobRequest::Evict { keys: [RowKey::new("Issue", "a")].into(), allowed_groups: None },
+        JobRequest::Evict { keys: [RowKey::new("Issue", rid("a"))].into(), allowed_groups: None },
     ];
     for job in jobs {
         let disk = Disk::default();
@@ -197,8 +202,10 @@ fn a_write_that_failed_but_is_in_the_log_blocks_writes_until_the_store_is_opened
             events: vec![CommittedEvent::new(2, None, put("c", "three"))],
             rejected: Vec::new(),
             head_seq: 2,
+            ..Default::default()
         };
         e.apply_server_batch(&batch).expect_err("its number is taken");
+        e.replace_replica(Vec::new(), 9, Default::default(), Default::default()).expect_err("the log would add to it");
         // Local writes, reads and jobs go on.
         e.apply_local("l1", put("d", "four")).unwrap();
         e.flush_l0().unwrap();
@@ -244,7 +251,7 @@ impl CommandHandler for Shout {
         let fields = |v: String| [("title".to_string(), Value::String(v))].into();
         Ok(vec![
             MutationOp::Patch { model: model.into(), id: id.into(), fields: fields(t.to_uppercase()), sync_groups: None },
-            MutationOp::Put { model: model.into(), id: "log".into(), fields: fields(id.into()), sync_groups: Vec::new() },
+            MutationOp::Put { model: model.into(), id: rid("log"), fields: fields(id.into()), sync_groups: Vec::new() },
         ])
     }
 }
@@ -253,7 +260,7 @@ fn shout(id: &str) -> MutationOp {
     MutationOp::Command {
         name: "Issue.shout".into(),
         model: "Issue".into(),
-        id: id.into(),
+        id: rid(id),
         payload: Value::Null,
         sync_groups: None,
     }
@@ -271,20 +278,19 @@ fn a_store_opens_without_the_commands_that_wrote_it() {
     assert_eq!(ev.op, shout("a"), "the caller gets the command");
     let mut ev = CommittedEvent::new(3, Some("c2".into()), MutationOp::Batch {
         model: "Issue".into(),
-        id: "a".into(),
+        id: rid("a"),
         ops: vec![put("b", "two"), shout("b")],
         sync_groups: Some(vec!["g:1".into()]),
     });
     ev.sync_groups = Some(vec!["g:2".into()]);
-    ev.coalesced_client_event_ids = Some(vec!["c3".into()]);
     ev.partition_id = Some("p".into());
-    e.apply_server_batch(&ServerBatch { events: vec![ev], rejected: Vec::new(), head_seq: 3 }).unwrap();
+    e.apply_server_batch(&ServerBatch { events: vec![ev], rejected: Vec::new(), head_seq: 3, ..Default::default() }).unwrap();
     let rows = e.export_confirmed_rows(true).unwrap();
     drop(e);
     let mut e = disk.open();
     assert_eq!(e.export_confirmed_rows(true).unwrap(), rows);
     let logged = disk.wal.read_from(2).unwrap();
-    assert_eq!(logged[0].confirmed_client_ids().collect::<Vec<_>>(), ["c2", "c3"]);
+    assert_eq!(logged[0].client_event_id.as_deref(), Some("c2"));
     e.commit_authoritative(None, put("c", "three")).unwrap();
 }
 
@@ -314,7 +320,7 @@ fn a_store_with_a_command_in_its_log_opens_and_waits_for_the_handler() {
     missing(e.hydrate_rows(&[], None).map(drop));
     missing(e.flush_l0().map(drop));
     missing(e.start_job(JobRequest::Checkpoint).map(drop));
-    missing(e.evict_rows(&[RowKey::new("Issue", "a")]).map(drop));
+    missing(e.evict_rows(&[RowKey::new("Issue", rid("a"))]).map(drop));
     e.register_command("Issue.other", Shout);
     assert_eq!(title(&e, "b"), None);
     e.register_command("Issue.shout", Shout);
