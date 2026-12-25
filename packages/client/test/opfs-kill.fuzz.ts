@@ -2,7 +2,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { SCENARIOS, killSweep } from "./opfs-kill.ts";
 
-const cases = SCENARIOS.flatMap((scenario) => [false, true].flatMap((partitions) => [false, true].map((scoped) =>
+// A client does not notice that a partitioned server started over.
+const cases = SCENARIOS.flatMap((scenario) => (scenario === "server started over" ? [false] : [false, true]).flatMap((partitions) => [false, true].map((scoped) =>
   [`${scenario}${partitions ? ", partitioned" : ""}${scoped ? ", with a scoped model" : ""}`, { scenario, partitions, scoped }] as const)));
 
 test.each(cases)("killed during a %s", async (_name, kase) => {

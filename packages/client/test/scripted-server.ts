@@ -335,7 +335,7 @@ export class ScriptedServer {
     const f = fold();
     for (const ev of page) f.push(ev);
     const evictedKeys = f.evictions();
-    return { events: f.events, rejected: [], headSeq: hasMore ? page.at(-1)!.seq : Math.max(lastSeq, end), hasMore, ...covers, ...(evictedKeys.length > 0 && { evictedKeys }) };
+    return { events: f.events, rejected: [], headSeq: hasMore ? page.at(-1)!.seq : end, hasMore, ...covers, ...(evictedKeys.length > 0 && { evictedKeys }) };
   }
 
   bootstrap(groups: SyncGroups, schema = this.schema): BootstrapResult {

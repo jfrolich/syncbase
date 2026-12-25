@@ -503,4 +503,19 @@ class SyncbaseSyncTest {
         assertEquals(ann.partitionSeqs.value, bob.partitionSeqs.value)
         assertEquals(emptyList(), ann.rejections.value + bob.rejections.value)
     }
+
+    @Test
+    fun aClientFollowsAServerThatStartedOver() = runBlocking {
+        val workspace = Workspace("standalone")
+        val ann = workspace.client("ann")
+        ann.connect()
+        repeat(5) { ann.task("t$it") }
+        until("the writes") { ann.pendingCount.value == 0 }
+        workspace.control("reset")
+        until("the empty workspace") { ann.connectionState.value == SyncbaseConnectionState.CONNECTED && ann.count("Task") == 0 }
+        val bob = workspace.client("bob")
+        bob.connect()
+        bob.task("new")
+        until("its first write") { ann.count("Task") == 1 }
+    }
 }

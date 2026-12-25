@@ -71,6 +71,8 @@ export interface AuthenticatedUser {
   syncGroups: string[];
   /** `createSyncbaseWorker`: may read every group. `syncGroups` names those in use, and a request may name others. */
   allSyncGroups?: boolean;
+  /** When the caller's credentials end, in ms since the epoch: a live connection closes then (4401). */
+  expiresAt?: number;
 }
 
 export interface SequencerWorkerClient {

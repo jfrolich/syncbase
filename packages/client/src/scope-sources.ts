@@ -259,7 +259,8 @@ export class ScopeSources {
             await snapshot();
             if (!target) return;
           }
-          await catchUp(target?.headSeq);
+          // A server that is behind this replica started over: only an answer without a target says so.
+          await catchUp(target && target.headSeq < cursor() ? undefined : target?.headSeq);
         },
         drained: () => drain(true),
       });

@@ -131,6 +131,64 @@ export class FileTransferError extends Error {
   }
 }
 
+/**
+ * A token, or a function that gets one from the app's backend. The function is called when a
+ * connection opens (unless a request just got one) and when the server refuses the token it gave last (HTTP 401).
+ */
+export type AuthToken = string | (() => string | Promise<string>);
+
+const TOKEN_TIMEOUT_MS = 10_000;
+
+class TokenSource {
+  private current?: string;
+  private asking?: Promise<string>;
+  /** A connection opened with `current`: the next one needs a new token. */
+  private spent = false;
+
+  constructor(private readonly source?: AuthToken) {
+    if (typeof source === "string") this.current = source;
+  }
+
+  /** The token for a new connection: a promise when the app must be asked. */
+  forConnection(): string | undefined | Promise<string> {
+    if (typeof this.source !== "function") return this.current;
+    const token = this.current !== undefined && !this.spent ? this.current : this.renew(this.source);
+    if (token instanceof Promise) return token.then((t) => { this.spent = true; return t; });
+    this.spent = true;
+    return token;
+  }
+
+  private renew(ask: () => string | Promise<string>): Promise<string> {
+    if (this.asking) return this.asking;
+    const asking: Promise<string> = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("token function timed out")), TOKEN_TIMEOUT_MS);
+      Promise.resolve().then(ask).then(resolve, reject).finally(() => clearTimeout(timer));
+    }).then((token) => {
+      if (this.asking === asking) {
+        this.spent = false;
+        this.current = token;
+      }
+      return token;
+    }).finally(() => { if (this.asking === asking) this.asking = undefined; });
+    return this.asking = asking;
+  }
+
+  /** The next request asks the function again: another user may have signed in. */
+  forget(): void {
+    if (typeof this.source === "function") this.current = this.asking = undefined;
+  }
+
+  /** `send` with the token, and once more with a new one if the server refuses it. */
+  async request(send: (token?: string) => Promise<Response>): Promise<Response> {
+    if (typeof this.source !== "function") return send(this.current);
+    const token = this.current ?? await this.renew(this.source);
+    const res = await send(token);
+    if (res.status !== 401) return res;
+    const next = this.current && this.current !== token ? this.current : await this.renew(this.source);
+    return next === token ? res : send(next);
+  }
+}
+
 function httpAuthHeaders(token?: string, userId?: string): Record<string, string> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
@@ -141,11 +199,18 @@ function httpAuthHeaders(token?: string, userId?: string): Record<string, string
 /** Direct HTTP transfers: only the id or metadata an app saves on a row goes through sync. */
 export class SyncbaseFiles {
   private readonly url: string;
-  private readonly headers: Record<string, string>;
+  private readonly token: TokenSource;
+  private readonly userId?: string;
 
-  constructor(options: { baseUrl: string; token?: string; userId?: string }) {
+  constructor(options: { baseUrl: string; token?: AuthToken; userId?: string }) {
     this.url = `${options.baseUrl.replace(/\/+$/, "")}/sync/files`;
-    this.headers = httpAuthHeaders(options.token, options.userId);
+    this.token = new TokenSource(options.token);
+    this.userId = options.userId;
+  }
+
+  /** Another user may have signed in: the next transfer asks for a token again. */
+  forgetToken(): void {
+    this.token.forget();
   }
 
   /** Upload a File, Blob or raw bytes. Private to the uploader unless given sync groups. */
@@ -186,7 +251,8 @@ export class SyncbaseFiles {
   }
 
   private async request(path: string, init: RequestInit): Promise<Response> {
-    const res = await fetch(this.url + path, { ...init, headers: { ...this.headers, ...init.headers } });
+    const res = await this.token.request((token) =>
+      fetch(this.url + path, { ...init, headers: { ...httpAuthHeaders(token, this.userId), ...init.headers } }));
     if (res.ok) return res;
     const body = await res.json().catch(() => null) as { error?: string } | null;
     throw new FileTransferError(res.status, body?.error ?? `File ${init.method} failed`);
@@ -322,6 +388,7 @@ type ConnectParams = Parameters<SyncTransport["connect"]>[0];
  * idle --connect()--> connecting --open--> open
  * connecting|open --close/error--> backoff --timer | online--> connecting
  *                                 (idle when auto-reconnect is off)
+ * (with a token function, `authorizing` comes before `connecting`)
  * any --close 4426 | upgrade_required | HTTP 426--> upgradeBlocked
  * any --disconnect()--> idle          any --connect()--> connecting
  * ```
@@ -329,6 +396,7 @@ type ConnectParams = Parameters<SyncTransport["connect"]>[0];
  */
 type SocketState =
   | { status: "idle" }
+  | { status: "authorizing"; cancel(): void }
   | { status: "connecting"; ws: WebSocket; attempt: number; cancel(): void }
   | { status: "open"; ws: WebSocket; cancel(): void }
   | { status: "backoff"; timer: ReturnType<typeof setTimeout>; attempt: number }
@@ -344,7 +412,7 @@ type SocketState =
 export interface WebSocketSyncTransportOptions {
   baseUrl: string;
   syncPathPrefix?: string;
-  token?: string;
+  token?: AuthToken;
   userId?: string;
   schemaVersion?: number;
   binary?: boolean;
@@ -363,7 +431,7 @@ export class SyncHttpError extends Error {
 export class WebSocketSyncTransport implements SyncTransport {
   readonly files: SyncbaseFiles;
   private readonly _baseUrl: string;
-  private readonly _token?: string;
+  private readonly _token: TokenSource;
   private readonly _userId?: string;
   private readonly _useBinary: boolean;
   private readonly _autoReconnect: boolean;
@@ -413,7 +481,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     const prefix = options.syncPathPrefix ?? "/sync";
     this._baseUrl = options.baseUrl.replace(/\/+$/, "") + prefix;
     this.scopeKey = decodeURIComponent(prefix.split("/").pop()!);
-    this._token = options.token;
+    this._token = new TokenSource(options.token);
     this._userId = options.userId;
     this._schemaVersion = options.schemaVersion ?? 1;
     this._useBinary = options.binary ?? true;
@@ -478,6 +546,23 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   private openSocket(params: ConnectParams, attempt: number): Promise<void> {
     this.emitConn("connecting");
+    const token = this._token.forConnection();
+    if (!(token instanceof Promise)) return this.openSocketWith(token, params, attempt);
+    return new Promise<void>((resolve, reject) => {
+      const authorizing: SocketState = { status: "authorizing", cancel: () => reject(new Error("connection cancelled")) };
+      this._socket = authorizing;
+      token.then(
+        (t) => { if (this._socket === authorizing) this.openSocketWith(t, params, attempt).then(resolve, reject); },
+        (err) => {
+          if (this._socket !== authorizing) return;
+          this.socketGone(attempt);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private openSocketWith(token: string | undefined, params: ConnectParams, attempt: number): Promise<void> {
     const wsUrl = this._baseUrl.replace(/^http/, "ws") + "/ws";
     const url = new URL(wsUrl);
     const schemaVer = params.schemaVersion ?? this._schemaVersion;
@@ -491,8 +576,8 @@ export class WebSocketSyncTransport implements SyncTransport {
     if (this._userId || params.userId) {
       url.searchParams.set("user", this._userId ?? params.userId);
     }
-    if (this._token) {
-      url.searchParams.set("token", this._token);
+    if (token) {
+      url.searchParams.set("token", token);
     }
 
     return new Promise<void>((resolve, reject) => {
@@ -720,7 +805,7 @@ export class WebSocketSyncTransport implements SyncTransport {
 
   /** The server requires a newer client schema: stop and never auto-reconnect. */
   private blockForUpgrade(): void {
-    const wasLive = this._socket.status === "connecting" || this._socket.status === "open";
+    const wasLive = ["authorizing", "connecting", "open"].includes(this._socket.status);
     this.teardownSocket();
     this._socket = { status: "upgradeBlocked" };
     if (wasLive) this.emitConn("disconnected");
@@ -742,6 +827,7 @@ export class WebSocketSyncTransport implements SyncTransport {
     const cur = this._socket;
     this._socket = { status: "idle" };
     if (cur.status === "backoff") clearTimeout(cur.timer);
+    if (cur.status === "authorizing") cur.cancel();
     if (cur.status === "connecting" || cur.status === "open") {
       cur.cancel();
       cur.ws.close();
@@ -763,8 +849,10 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   disconnect(): void {
-    const wasLive = this._socket.status === "connecting" || this._socket.status === "open";
+    const wasLive = ["authorizing", "connecting", "open"].includes(this._socket.status);
     this.teardownSocket();
+    this._token.forget();
+    this.files.forgetToken();
     if (this._onlineHandler && typeof window !== "undefined") {
       window.removeEventListener("online", this._onlineHandler);
       this._onlineHandler = null;
@@ -801,10 +889,9 @@ export class WebSocketSyncTransport implements SyncTransport {
   }
 
   async fetchBootstrap(syncGroups: SyncGroups, schemaVersion?: number, signal?: AbortSignal): Promise<BootstrapResult> {
-    const res = await fetchWhileReceiving(
-      `${this._baseUrl}/bootstrap?${new URLSearchParams(groupsParam(syncGroups))}`,
-      { headers: this.authHeaders(schemaVersion), signal }, this.handshakeTimeoutMs,
-    );
+    const url = `${this._baseUrl}/bootstrap?${new URLSearchParams(groupsParam(syncGroups))}`;
+    const res = await this._token.request((token) =>
+      fetchWhileReceiving(url, { headers: this.authHeaders(token, schemaVersion), signal }, this.handshakeTimeoutMs));
     signal?.throwIfAborted();
     await this.checkHttpOk(res, "Bootstrap");
     return this.decodeResponse<BootstrapResult>(res);
@@ -817,9 +904,9 @@ export class WebSocketSyncTransport implements SyncTransport {
       value: params.keyValue,
       ...groupsParam(params.syncGroups),
     });
-    const res = await fetchWhileReceiving(`${this._baseUrl}/partial?${qs.toString()}`, {
-      headers: this.authHeaders(params.schemaVersion), signal,
-    }, this.handshakeTimeoutMs);
+    const res = await this._token.request((token) => fetchWhileReceiving(`${this._baseUrl}/partial?${qs.toString()}`, {
+      headers: this.authHeaders(token, params.schemaVersion), signal,
+    }, this.handshakeTimeoutMs));
     signal?.throwIfAborted();
     await this.checkHttpOk(res, "Partial load");
     return this.decodeResponse<PartialLoadResult>(res);
@@ -837,16 +924,12 @@ export class WebSocketSyncTransport implements SyncTransport {
         ...askedGroups(r.syncGroups),
       })),
     };
-    const headers: Record<string, string> = {
-      ...this.authHeaders(schemaVersion),
-      "content-type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json",
-    };
-    const res = await fetchWhileReceiving(`${this._baseUrl}/partial-batch`, {
+    const res = await this._token.request((token) => fetchWhileReceiving(`${this._baseUrl}/partial-batch`, {
       method: "POST",
-      headers,
+      headers: { ...this.authHeaders(token, schemaVersion), "content-type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json" },
       signal,
       body: this._useBinary ? encodeWire(payload) : JSON.stringify(payload),
-    }, this.handshakeTimeoutMs);
+    }, this.handshakeTimeoutMs));
     signal?.throwIfAborted();
     if (res.status === 404) {
       // Backwards-compatible fallback when talking to an older server without /sync/partial-batch.
@@ -875,11 +958,11 @@ export class WebSocketSyncTransport implements SyncTransport {
     if (options?.partitionSeqs) {
       qs.set("partitionSeqs", JSON.stringify(options.partitionSeqs));
     }
-    const res = await fetch(`${this._baseUrl}/delta?${qs.toString()}`, {
+    const res = await this._token.request((token) => fetch(`${this._baseUrl}/delta?${qs.toString()}`, {
       ...(body && { method: "POST", body: this._useBinary ? encodeWire(body) : JSON.stringify(body) }),
-      headers: { ...this.authHeaders(options?.schemaVersion), ...(body && { "Content-Type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json" }) },
+      headers: { ...this.authHeaders(token, options?.schemaVersion), ...(body && { "Content-Type": this._useBinary ? SYNCBASE_BINARY_MIME : "application/json" }) },
       signal: options?.signal,
-    });
+    }));
     options?.signal?.throwIfAborted();
     await this.checkHttpOk(res, "Delta catchup");
     const batch = await this.decodeResponse<ServerBatch>(res);
@@ -926,12 +1009,12 @@ export class WebSocketSyncTransport implements SyncTransport {
     schemaVersion?: number,
     signal?: AbortSignal,
   ): Promise<T> {
-    const res = await fetch(`${this._baseUrl}${path}`, {
+    const res = await this._token.request((token) => fetch(`${this._baseUrl}${path}`, {
       signal,
       method: "POST",
-      headers: { ...this.authHeaders(schemaVersion), "content-type": "application/json" },
+      headers: { ...this.authHeaders(token, schemaVersion), "content-type": "application/json" },
       body: JSON.stringify(body),
-    });
+    }));
     if (res.status === 400) {
       let message = `${label} failed (400)`;
       try {
@@ -1024,9 +1107,9 @@ export class WebSocketSyncTransport implements SyncTransport {
     return JSON.parse(await res.text(), reviveBytes) as T;
   }
 
-  private authHeaders(schemaVersion?: number): Record<string, string> {
+  private authHeaders(token?: string, schemaVersion?: number): Record<string, string> {
     const h: Record<string, string> = {
-      ...httpAuthHeaders(this._token, this._userId),
+      ...httpAuthHeaders(token, this._userId),
       "x-syncbase-schema-version": String(schemaVersion ?? this._schemaVersion),
     };
     if (this._useBinary) h.accept = `${SYNCBASE_BINARY_MIME}, application/json`;

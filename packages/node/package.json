@@ -1,6 +1,6 @@
 {
   "name": "@syncbase/node",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Syncbase server for Bun: cluster and standalone servers, S3 and filesystem object stores",
   "license": "Apache-2.0",
   "homepage": "https://syncbase.org",

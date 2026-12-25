@@ -160,10 +160,14 @@ export function createJwtAuthenticator<TEnv>(options: {
     const claims = await verifySyncbaseToken(token, options.getSecret(env));
     if (!claims) return null;
 
+    // `exp` is the last second in which `verifySyncbaseToken` takes the token.
+    const expiresAt = claims.exp === undefined ? undefined : (Math.floor(claims.exp) + 1) * 1000;
     if (options.resolveUser) {
-      return options.resolveUser(claims, env);
+      const user = await options.resolveUser(claims, env);
+      return user && { expiresAt, ...user };
     }
     return {
+      expiresAt,
       workspaceId: claims.workspaceId,
       userId: claims.sub,
       syncGroups: claims.syncGroups,

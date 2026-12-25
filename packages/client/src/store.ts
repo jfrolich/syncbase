@@ -61,7 +61,7 @@ export interface SyncbaseHostConnection {
    * The upstream the host opens when it has none yet (`createBrowserSyncbase`): the first tab
    * configures the host's one connection.
    */
-  readonly transport?: { baseUrl: string; token?: string; userId?: string; binary?: boolean; autoReconnect?: boolean };
+  readonly transport?: { baseUrl: string; token?: import("./transport.ts").AuthToken; userId?: string; binary?: boolean; autoReconnect?: boolean };
 }
 
 export interface SyncedStoreOptions {
@@ -426,6 +426,7 @@ export class SyncedStore {
   /** The host's saved data is gone; it loads nothing before this tab connects again. */
   private forgetSaved(clearId: string | null): void {
     this._cache.client.setClearId(clearId, true);
+    this._files?.forgetToken();
     this._hostSlices.clear();
     this._hostOnline = this._connecting > 0;
     if (!this._hostOnline) this._port.goOffline();

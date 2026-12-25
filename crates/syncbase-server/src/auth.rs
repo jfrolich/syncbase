@@ -28,6 +28,8 @@ pub struct User {
     pub user_id: String,
     pub workspace_id: String,
     pub sync_groups: Vec<String>,
+    /// The last second in which the token is valid (`exp`); `None`: always.
+    pub expires_at: Option<u64>,
 }
 
 pub(crate) fn valid_group(group: &str) -> bool {
@@ -67,6 +69,7 @@ impl Auth {
                     user_id,
                     workspace_id,
                     sync_groups,
+                    expires_at: None,
                 })
             }
             Auth::Jwt { secret } => {
@@ -124,10 +127,10 @@ pub fn verify_token(token: &str, secret: &str, now: f64) -> Option<User> {
     if !sync_groups.iter().all(|g| valid_group(g)) {
         return None;
     }
+    let mut expires_at = None;
     if let Some(exp) = claims.get("exp") {
-        if exp.as_f64().is_none_or(|e| e < now) {
-            return None;
-        }
+        let exp = exp.as_f64().filter(|e| *e >= now)?;
+        expires_at = Some(exp as u64);
     }
     if claims.get("roles").is_some() {
         strings("roles")?;
@@ -136,6 +139,7 @@ pub fn verify_token(token: &str, secret: &str, now: f64) -> Option<User> {
         user_id,
         workspace_id,
         sync_groups,
+        expires_at,
     })
 }
 

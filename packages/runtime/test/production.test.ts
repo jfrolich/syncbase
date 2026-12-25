@@ -69,6 +69,7 @@ describe("@syncbase/cf production P0/P1 features (JWT, ACLs, revocation, reboots
       workspaceId: "ws-1",
       userId: "alice",
       syncGroups: ["team:eng", "team:ops"],
+      expiresAt: (claims!.exp! + 1) * 1000,
     });
   });
 
