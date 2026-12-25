@@ -6,17 +6,17 @@ pub enum Json {
     Missing, Null, Bool(bool), Number(Value), String(str), Array(Vec<Json>), Object(Vec<(str, Json)>)
 }
 /// The next value of `p`, `depth` lists and objects deep. A caller that wants an answer for bad JSON asks `Json.parse`.
-pub fn json_tree(mut p: std.json.Pull, depth: u64) -> Json fails { Error, std.json.Bad } {
-    match p.peek_kind()? {
+pub fn json_tree(mut p: JsonReader, depth: u64) -> Json fails { Error, std.json.Bad } {
+    match p.kind() {
         .Null => { p.read_null()?; .Null }
         .Bool => .Bool(p.read_bool()?)
-        .Number => .Number(number(p.read_raw()?, true)?)
+        .Number => .Number(number(p.read_number()?, true)?)
         .Str => .String(p.read_str()?)
         .Array => {
             if depth >= 127 { fail .Corrupt }
             p.enter_array()?
             let items: Vec<Json> = []
-            while p.next_elem_kind()?.is_some() { items.push(json_tree(mut p, depth+1)?) }
+            while p.next_item()? { items.push(json_tree(mut p, depth+1)?) }
             .Array(move items)
         }
         .Object => {
@@ -24,15 +24,15 @@ pub fn json_tree(mut p: std.json.Pull, depth: u64) -> Json fails { Error, std.js
             p.enter_object()?
             let items: Vec<(str, Json)> = []
             loop {
-                let .Some(raw) = p.next_field_key()? else { break }
-                items.push((std.json.key_str(raw)?, json_tree(mut p, depth+1)?))
+                let .Some(raw) = p.next_key()? else { break }
+                items.push((json_unquote(raw)?, json_tree(mut p, depth+1)?))
             }
             .Object(move items)
         }
     }
 }
 pub fn Json.parse(data: [u8]) -> Json fails { Error } {
-    let p = std.json.Pull.with_surrogates(data, .Reject)
+    let p = JsonReader.new(data)
     let result = json_tree(mut p, 0) catch { _ => fail .Corrupt }
     if !p.at_end() { fail .Corrupt }
     result

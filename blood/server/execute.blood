@@ -17,7 +17,7 @@ priv fn execute(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches
     let x = v.query(spec,.Some(filter),mut c)?
     if kind != "partial" { return query_result(x,head,binary)? }
     let rows = Items.new(binary)
-    for h in x.hits { if h.row is .Some(row) { rows.row(spec.model,h.id,row)? } }
+    for h in x.hits { if h.row is .Some(row) { rows.row(spec.model,h.id,row.view())? } }
     rows_result(rows,head,version,true,x.next_cursor)?
 }
 

@@ -18,18 +18,27 @@ pub fn Input.take(mut r: Input, n: u64) -> [u8] fails { Error } {
     r.data[start..r.pos]
 }
 
-pub fn Input.byte(mut r: Input) -> u8 fails { Error } { r.take(1)?[0] }
+// Not by way of `take`: a call is slow until the JavaScript engine has optimized the module.
+pub fn Input.byte(mut r: Input) -> u8 fails { Error } {
+    if r.pos >= r.data.len() { fail .Eof }
+    r.pos += 1
+    r.data[r.pos - 1]
+}
 
 pub fn Input.flag(mut r: Input) -> bool fails { Error } {
     match r.byte()? { 0 => false, 1 => true, _ => fail .InvalidTag }
 }
 
 pub fn Input.word(mut r: Input) -> u32 fails { Error } {
-    std.bytes.load_u32_le(r.take(4)?, 0)
+    if r.pos + 4 > r.data.len() { fail .Eof }
+    r.pos += 4
+    std.bytes.load_u32_le(r.data, r.pos - 4)
 }
 
 pub fn Input.long(mut r: Input) -> u64 fails { Error } {
-    std.bytes.load_u64_le(r.take(8)?, 0)
+    if r.pos + 8 > r.data.len() { fail .Eof }
+    r.pos += 8
+    std.bytes.load_u64_le(r.data, r.pos - 8)
 }
 
 pub fn Input.varint(mut r: Input) -> u64 fails { Error } {
@@ -50,9 +59,14 @@ pub fn Input.count(mut r: Input, min_size: u64) -> u64 fails { Error } {
 }
 
 pub fn Input.blob(mut r: Input) -> [u8] fails { Error } {
-    let n = r.word()?.to_u64()
+    // `word` and `take` in one: rows are read through this.
+    let start = r.pos + 4
+    if start > r.data.len() { fail .Eof }
+    let n = std.bytes.load_u32_le(r.data, r.pos).to_u64()
     if n > 67_108_864 { fail .Corrupt }
-    r.take(n)?
+    if n > r.data.len() - start { fail .Eof }
+    r.pos = start + n
+    r.data[start..r.pos]
 }
 
 pub fn utf8(data: [u8]) -> str fails { Error } {
@@ -66,8 +80,11 @@ pub fn write_blob(mut w: std.bytes.Bytes, b: [u8]) {
     w.push_bytes(b)
 }
 
-@derive(Eq, Ord)
+@derive(Eq)
 pub struct RowKey { model: str, id: str }
+
+// Not derived: that goes through several calls for each text.
+impl Ord for RowKey { fn cmp(a: RowKey, b: RowKey) -> Ordering { KeyRef.of(a).compare(KeyRef.of(b)) } fn unordered(_k: RowKey) -> bool { false } }
 
 pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
     let start = r.pos
@@ -78,6 +95,7 @@ pub fn Input.key(mut r: Input) -> RowKey fails { Error } {
 }
 
 /// Where the text at `at` ends, without checking that it is one.
+@inline(always)
 fn Input.text_end(r: Input, at: u64) -> u64 fails { Error } {
     if at > r.data.len() || r.data.len() - at < 4 { fail .Eof }
     let n = std.bytes.load_u32_le(r.data, at).to_u64()
@@ -190,10 +208,11 @@ pub fn Input.skip_scalar(mut r: Input) fails { Error } {
     }
 }
 
-// Unlike generic slice.to_vec(), push_bytes performs a bulk copy.
+/// Unlike `to_vec` this copies in bulk, and to a list of exactly that size: `with_capacity` makes it
+/// up to half as large again, and a memtable holds thousands of rows.
 pub fn copy_bytes(data: [u8]) -> Vec<u8> {
-    let w = std.bytes.Bytes.with_capacity(data.len())
-    w.push_bytes(data)
+    let w = std.bytes.Bytes.zeroed(data.len())
+    w.copy_from_slice(0, data, 0, data.len())
     w.into_vec()
 }
 

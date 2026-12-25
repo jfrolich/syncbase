@@ -151,8 +151,9 @@ pub fn RowState.scalar_field(a: RowState, name: str) -> Option<Value> fails { Er
 
 pub fn Packed.is_deleted(p: Packed) -> bool { !p.visible }
 pub fn Packed.as_bytes(p: Packed) -> [u8] { p.bytes[..] }
+pub fn RowView.as_bytes(p: RowView) -> [u8] from { p } { p.bytes }
 
-priv fn Packed.groups_reader(p: Packed) -> Input fails { Error } {
+priv fn RowView.groups_reader(p: RowView) -> Input fails { Error } {
     let r = Input { data: p.bytes }
     let _ = r.take(8)?
     let flags = r.byte()?
@@ -163,7 +164,8 @@ priv fn Packed.groups_reader(p: Packed) -> Input fails { Error } {
 }
 
 pub fn Packed.scalar_field(p: Packed, name: str) -> Option<Value> fails { Error } {
-    let r = p.groups_reader()?
+    let row = p.view()
+    let r = row.groups_reader()?
     let groups = r.count(4)?
     for _ in 0..groups { let _ = r.blob()? }
     let fields = r.count(14)?
@@ -185,7 +187,9 @@ pub fn Packed.scalar_field(p: Packed, name: str) -> Option<Value> fails { Error 
     .None
 }
 
-pub fn Packed.allows_sync_groups(p: Packed, allowed: Vec<str>) -> bool fails { Error } {
+pub fn Packed.allows_sync_groups(p: Packed, allowed: Vec<str>) -> bool fails { Error } { p.view().allows_sync_groups(allowed)? }
+
+pub fn RowView.allows_sync_groups(p: RowView, allowed: Vec<str>) -> bool fails { Error } {
     let r = p.groups_reader()?
     let n = r.count(4)?
     for _ in 0..n { if allowed.contains(r.text()?) { return true } }

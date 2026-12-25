@@ -390,9 +390,8 @@ priv fn index_op(op: u32, mut r: syncbase.core.Input) needs { Js, syncbase.core.
             } catch { _ => fail bad_json("segments") }
             let index = index_arg(arg(mut r)?)?
             let levels = levels_arg(arg(mut r)?)?
-            let _ = runs_of(index, levels)?
             let seq = whole(arg_f64(mut r)?)
-            put_json(index.to_manifest(levels, segments, seq, r.word()?)?)
+            put_json(index.to_manifest(levels, segments, seq, r.word()?) catch { _ => fail unresolved(index, levels) })
         }
         _ => checked_index(mut r)?
     }
@@ -893,7 +892,7 @@ priv fn execution_op(mut s: Server, op: u32, id: u32, mut r: syncbase.core.Input
 
 priv fn close_execution(mut s: Server, mut x: Execution) fails { Refused } {
     let c = take_caches(mut s, mut x)
-    x.p.close(mut s.layers, mut c.c)
+    x.p.release(mut s.layers, mut c.c)
     give_caches(mut s, mut x, move c)
     for store in x.stores { if store.1 { drop_store(mut s.footers, store.0) } }
     if x.shared is .Some(i) { release_caches(mut s, i)? }

@@ -164,7 +164,7 @@ priv fn TailRow.of(j: Json) -> TailRow fails { Error } {
 pub fn tail_rows_from_json(data: [u8]) -> Vec<TailRow> fails { Error } { [TailRow.of(x)? for x in Json.parse(data)?.array()?] }
 
 impl ToJson for TailRow {
-    fn write_json(x: TailRow, mut w: std.json.Writer) {
+    fn write_json(x: TailRow, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "key", x.key)
         put_field(mut w, "row", x.row)

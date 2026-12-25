@@ -76,8 +76,8 @@ fn ExecFile.of(f: IndexFileMeta, model: str, cache: CacheUse) -> ExecFile {
     out
 }
 
-/// `number` is what the cache of data blocks calls the segment.
-struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, seen: bool = false }
+/// `number` is what the cache of data blocks calls the segment, and `near` the block of the last row found.
+struct ExecSegment { id: str, min_key: Option<RowKey>, max_key: Option<RowKey>, byte_size: u64, loc: FooterLoc, footer: u64 = NO_PIN, number: u64 = 0, near: u64 = 0, seen: bool = false }
 
 /// Where a row is.
 @derive(Copy)
@@ -231,7 +231,8 @@ fn ExecIo.index_block(mut io: ExecIo, f: u64, b: u64, s: Supply, mut c: ReadCach
     let key = (f << 32) | b
     if io.index_blocks.find(key) is .Some(p) { return .Some(io.index_blocks.value(p).to_owned()) }
     let .Some(footer) = c.footers.index.at(io.files[f].footer) else { fail Error.Corrupt }
-    let w = Want { kind: .IndexBlock, at: f, offset: footer.blocks[b].offset, len: footer.blocks[b].size.to_u64() }
+    let e = footer.blocks.at(b)
+    let w = Want { kind: .IndexBlock, at: f, offset: e.offset, len: e.size.to_u64() }
     let name: Option<str> = if io.cache.blocks { .Some("$b:${io.files[f].name}") } else { .None }
     if name is .Some(n) && c.index_blocks.take_pin(n) is .Some(slot) {
         io.stats.block_cache_hits += 1
@@ -261,7 +262,8 @@ fn ExecIo.data_block(mut io: ExecIo, i: u64, b: u64, s: Supply, mut c: ReadCache
         return .Some(slot)
     }
     let .Some(footer) = c.footers.segments.at(io.segments[i].footer) else { fail Error.Corrupt }
-    let w = Want { kind: .DataBlock, at: i, offset: footer.blocks[b].offset, len: footer.blocks[b].size.to_u64() }
+    let e = footer.blocks.at(b)
+    let w = Want { kind: .DataBlock, at: i, offset: e.offset, len: e.size.to_u64() }
     let .Some(bytes) = s.get(w) else {
         io.want(w)
         return .None
@@ -283,24 +285,25 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
             ready = false
             continue
         }
-        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key) } else { .None }
+        let at: Option<u64> = if c.footers.segments.at(io.segments[i].footer) is .Some(f) { f.block_for(key, io.segments[i].near) } else { .None }
         let .Some(b) = at else { continue }
+        io.segments[i].near = b
         let .Some(slot) = io.data_block(i, b, s, mut c)? else {
             ready = false
             continue
         }
         let block = c.blocks.data.slots[slot].block
-        let pos = block.lower(key)?
-        if pos == block.rows.len() || block.compare(pos, key)? != .Equal { continue }
+        let pos = block.lower(key)
+        if pos == block.rows.len() || block.compare(pos, key) != .Equal { continue }
         if out is .Missing {
             out = .Block { slot, pos }
             continue
         }
         if joined.is_none() && out is .Block { slot: first, pos: at } {
-            joined = .Some(StoredRow { row: c.blocks.data.slots[first].block.rows[at].row.clone(), doc: c.blocks.data.slots[first].block.rows[at].doc })
+            joined = .Some(StoredRow { row: c.blocks.data.slots[first].block.row(at).to_packed(), doc: c.blocks.data.slots[first].block.rows[at].doc })
         }
         if std.mem.take(mut joined) is .Some(row) {
-            row.merge_from(block.rows[pos].row, block.rows[pos].doc)?
+            row.merge_from(block.row(pos), block.rows[pos].doc)?
             joined = .Some(move row)
         }
     }
@@ -315,10 +318,10 @@ fn ExecIo.find_row(mut io: ExecIo, key: RowKey, s: Supply, mut c: ReadCaches) ->
 
 /// The stored row at `f`, if it is one of a segment.
 @inline
-fn ExecIo.stored(io: ExecIo, f: Found, c: ReadCaches) -> Option<view Packed> from { io, c } {
+fn ExecIo.stored(io: ExecIo, f: Found, c: ReadCaches) -> Option<RowView> from { io, c } {
     match f {
         .Block { slot, pos } => .Some(c.blocks.data.row(slot, pos))
-        .Merged(i) => .Some(io.merged[i].row)
+        .Merged(i) => .Some(io.merged[i].row.view())
         _ => .None
     }
 }

@@ -15,11 +15,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BLOOD_VERSION="0.0.19"
 BINARYEN_VERSION="123"
-# The features of build-wasm.sh, and SIMD, which Blood's library uses. `-Oz` is 2% smaller than
-# `-O3`, and `bench:engine` shows no difference in speed. `-ocimfs` keeps large functions that have
-# one caller apart: JavaScript engines compile a function as a whole, and with all of them in one of
-# 440 KB the first queries waited for it.
-WASM_OPT_FLAGS=(-Oz -ocimfs 40 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
+# The features of build-wasm.sh, and SIMD, which Blood's library uses. Two passes for size leave room
+# under the size of Rust's module for one that inlines: a JavaScript engine interprets each function
+# before it compiles it, and then a call costs as much as hundreds of instructions. `-aimfs` and
+# `-fimfs` inline functions of up to that size. `-ocimfs` keeps large functions that have one caller
+# apart: engines compile a function as a whole, and with all of them in one of 440 KB the first
+# queries waited for it.
+WASM_FEATURES=(--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
+WASM_OPT_FLAGS=(-Oz -Oz -O3 -ocimfs 400 -aimfs 20 -fimfs 60 "${WASM_FEATURES[@]}")
+# Before that, the parts of the allocator (`__blood_wasm_*`) go into the functions that allocate and
+# free: each of those called five others. The functions named here stay as they are.
+ALLOCATOR_FLAGS=(--no-inline='blood$*' --no-inline='__blood_b*' --no-inline='__blood_d*' --no-inline='__blood_r*' --no-inline='__blood_s*'
+  --no-inline='__blood_t*' --no-inline='qfn*' --no-inline='mem*' --inlining -aimfs 3000 "${WASM_FEATURES[@]}")
 PKG_DIR="$ROOT_DIR/packages/wasm-blood/pkg"
 NAME="syncbase_wasm_bg.wasm"
 
@@ -81,8 +88,9 @@ trap 'rm -rf "$OUT_DIR"' EXIT
 echo "Building blood/wasm (wasm32-unknown-unknown --opt z)..."
 cd "$ROOT_DIR/blood"
 # For size: at `--opt s` the module is larger than Rust's.
-"$BLOOD_BIN" build syncbase.wasm --target wasm32-unknown-unknown --emit cdylib --opt z -o "$OUT_DIR/engine.wasm"
-"$WASM_OPT_BIN" "${WASM_OPT_FLAGS[@]}" -o "$OUT_DIR/$NAME" "$OUT_DIR/engine.wasm"
+"$BLOOD_BIN" build syncbase.wasm --target wasm32-unknown-unknown --emit cdylib --opt z --symbols -o "$OUT_DIR/engine.wasm"
+"$WASM_OPT_BIN" -g "${ALLOCATOR_FLAGS[@]}" -o "$OUT_DIR/allocator.wasm" "$OUT_DIR/engine.wasm"
+"$WASM_OPT_BIN" "${WASM_OPT_FLAGS[@]}" -o "$OUT_DIR/$NAME" "$OUT_DIR/allocator.wasm"
 
 SHA256="$(sha256_of "$OUT_DIR/$NAME")"
 SIZE_BYTES="$(wc -c < "$OUT_DIR/$NAME" | tr -d ' ')"

@@ -9,7 +9,7 @@ pub struct IndexWriter {
     priv transformer: Transformer
     priv out: std.bytes.Bytes
     priv packer: Packer = Packer.new()
-    priv blocks: Vec<IndexBlockEntry> = []
+    priv blocks: IndexTable = IndexTable {}
 
     // The open list, if `open`: its encoded frames, and the postings of the next one.
     priv open: bool = false
@@ -248,10 +248,7 @@ priv fn IndexWriter.close_block(mut w: IndexWriter) needs { BlockHost } fails { 
     let compressed = if size is .Some(n) { n * 8 <= raw.len() * 7 } else { false }
     let t = w.transformer
     let loc = if compressed { t.store(.IndexData, w.object, w.packer.packed(), mut w.out)? } else { t.store(.IndexData, w.object, raw, mut w.out)? }
-    w.blocks.push(IndexBlockEntry {
-        first: w.first.clone(), last: w.last.clone(), offset: loc.offset, size: loc.len, crc: loc.crc32,
-        compressed, postings: w.postings, bound: w.bound
-    })
+    w.blocks.push(w.first, w.last, loc, compressed, w.postings, w.bound)
     w.table.clear()
     w.headers.clear()
     w.body.clear()

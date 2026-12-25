@@ -10,6 +10,7 @@ priv fn unicode_props(cp: u32) -> u64 {
     UNICODE_RUNS[lo] >> 21
 }
 
+@inline(always)
 pub fn rust_alphanumeric(cp: u32) -> bool {
     if cp < 128 { return (cp >= 48 && cp <= 57) || ((cp | 32) >= 97 && (cp | 32) <= 122) }
     (unicode_props(cp) & 1) != 0

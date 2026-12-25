@@ -11,9 +11,9 @@ pub fn SyncbaseEngine.open(move schema: SchemaDescriptor, transformer: Transform
     for s in m.segments { caches.load_segment(s.id,m,transformer)? }
     let events = WalStore.read_events(m.replay_from())?
     let logged = events.len()
-    let unreplayed = Unreplayed { events: move events, records: m.replay.clone() }
+    let unreplayed: Option<Unreplayed> = if logged > 0 || !m.replay.is_empty() { .Some(Unreplayed { events: move events, records: m.replay.clone() }) } else { .None }
     let e = SyncbaseEngine { schema, manifest: move m, transformer, next_segment_num: num+1, deleted, caches: move caches,
-        replay_logged: logged, unreplayed: .Some(move unreplayed) }
+        replay_logged: logged, unreplayed: move unreplayed }
     // If it waits for a command, the caller registers that on the opened engine.
     let _ = replay_ready(mut e)?
     e

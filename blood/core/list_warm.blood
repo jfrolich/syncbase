@@ -40,7 +40,7 @@ pub fn ListWarm.step(mut w: ListWarm, meta: IndexFileMeta, footer: IndexFooter, 
     if w.first >= w.end { return false }
     let object = index_object_key(meta.id)
     if c.index_blocks.get_view("${w.first}:$object") is .Some(b) { w.list.add_block(w.req, b, mut w.frame)? } else {
-        let e = footer.blocks[w.first]
+        let e = footer.blocks.at(w.first)
         w.list.add_block(w.req, footer.read_block(w.first, ObjectStore.get_range(object, e.offset, e.size.to_u64())?, object, t)?, mut w.frame)?
     }
     w.first += 1

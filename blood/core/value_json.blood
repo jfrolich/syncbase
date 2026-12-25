@@ -116,17 +116,17 @@ priv fn render(v: Value) -> str {
     }
 }
 
-priv fn read_json(mut p: std.json.Pull, depth: u64, preserve_unsigned: bool) -> Value fails { Error, std.json.Bad } {
-    match p.peek_kind()? {
+priv fn read_json(mut p: JsonReader, depth: u64, preserve_unsigned: bool) -> Value fails { Error, std.json.Bad } {
+    match p.kind() {
         .Null => { p.read_null()?; .Null }
         .Bool => .Bool(p.read_bool()?)
-        .Number => number(p.read_raw()?, preserve_unsigned)?
+        .Number => number(p.read_number()?, preserve_unsigned)?
         .Str => .String(p.read_str()?)
         .Array => {
             if depth >= 127 { fail .Corrupt }
             p.enter_array()?
             let s: str = "["
-            while p.next_elem_kind()?.is_some() {
+            while p.next_item()? {
                 if s.len() != 1 { s.push(",") }
                 s.push(render(read_json(mut p, depth + 1, true)?))
             }
@@ -138,8 +138,8 @@ priv fn read_json(mut p: std.json.Pull, depth: u64, preserve_unsigned: bool) -> 
             p.enter_object()?
             let map = std.BTreeMap.new<str, str>()
             loop {
-                let .Some(raw) = p.next_field_key()? else { break }
-                let name = std.json.key_str(raw)?
+                let .Some(raw) = p.next_key()? else { break }
+                let name = json_unquote(raw)?
                 map.insert(move name, render(read_json(mut p, depth + 1, true)?))
             }
             let s: str = "{"
@@ -156,7 +156,7 @@ priv fn read_json(mut p: std.json.Pull, depth: u64, preserve_unsigned: bool) -> 
 }
 
 pub fn Value.from_json(data: [u8]) -> Value fails { Error } {
-    let p = std.json.Pull.with_surrogates(data, .Reject)
+    let p = JsonReader.new(data)
     let v = read_json(mut p, 0, false) catch { _ => fail .Corrupt }
     if !p.at_end() { fail .Corrupt }
     v
@@ -164,7 +164,7 @@ pub fn Value.from_json(data: [u8]) -> Value fails { Error } {
 
 pub fn Value.to_json(v: Value) -> str {
     if v is .Json(s) {
-        let p = std.json.Pull.with_surrogates(s, .Reject)
+        let p = JsonReader.new(s)
         let result: Option<Value> = try read_json(mut p, 0, true)
         let .Some(parsed) = result else { return std.json.encode(s) }
         if !p.at_end() { return std.json.encode(s) }

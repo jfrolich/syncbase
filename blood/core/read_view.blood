@@ -19,9 +19,23 @@ pub struct ReadView {
 
 /// Positions of the segments in read order: the deepest level first, then the oldest.
 pub fn ordered_segments(m: Manifest) -> Vec<u64> {
-    let out: Vec<u64> = [i for i in 0..m.segments.len()]
-    if out.len() > 1 { out.sort_by { a, b => m.segments[b].level.cmp(m.segments[a].level).then(m.segments[a].max_seq.cmp(m.segments[b].max_seq)).then(a.cmp(b)) } }
+    let n = m.segments.len()
+    let out = Vec.with_capacity<u64>(n)
+    // Every query asks, and most manifests have few segments, of one level or of two in turn.
+    let steps: u64 = 0
+    for i in 0..n {
+        let at = i
+        while at > 0 && steps < 4 * n && segment_order(m, out[at - 1], i) == .Greater { at -= 1; steps += 1 }
+        out.insert_copy(at, i) ?? ()
+    }
+    if steps >= 4 * n { out.sort_by { a, b => segment_order(m, a, b) } }
     out
+}
+priv fn segment_order(m: Manifest, a: u64, b: u64) -> Ordering {
+    let x: view SegmentMeta = m.segments[a]
+    let y: view SegmentMeta = m.segments[b]
+    if x.level != y.level { return y.level.cmp(x.level) }
+    if x.max_seq != y.max_seq { x.max_seq.cmp(y.max_seq) } else { a.cmp(b) }
 }
 
 /// Whether the keys the manifest gives for a segment allow it to hold `key`.
@@ -35,8 +49,8 @@ fn lies_between(lo: Option<RowKey>, hi: Option<RowKey>, key: RowKey) -> bool {
 }
 
 /// Join another version of the same row.
-pub fn StoredRow.merge_from(mut a: StoredRow, b: Packed, doc: Option<u64>) fails { Error } {
-    a.row = a.row.joined(b)?
+pub fn StoredRow.merge_from(mut a: StoredRow, b: RowView, doc: Option<u64>) fails { Error } {
+    a.row = a.row.view().joined(b)?
     if doc is .Some(d) { a.doc = .Some(std.num.max(d, a.doc ?? 0)) }
 }
 
@@ -53,12 +67,12 @@ pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut cache
         let .Some(index) = f.block_for(key) else { continue }
         let slot = caches.blocks.slot(s.id, f, index, t)?
         let b = caches.blocks.data.slots[slot].block
-        let pos = b.lower(key)?
-        if pos == b.rows.len() || b.compare(pos, key)? != .Equal { continue }
+        let pos = b.lower(key)
+        if pos == b.rows.len() || b.compare(pos, key) != .Equal { continue }
         if std.mem.take(mut out) is .Some(row) {
-            row.merge_from(b.rows[pos].row, b.rows[pos].doc)?
+            row.merge_from(b.row(pos), b.rows[pos].doc)?
             out = .Some(move row)
-        } else { out = .Some(StoredRow { row: b.rows[pos].row.clone(), doc: b.rows[pos].doc }) }
+        } else { out = .Some(StoredRow { row: b.row(pos).to_packed(), doc: b.rows[pos].doc }) }
     }
     out
 }
@@ -67,7 +81,7 @@ pub fn get_flushed_row_with_doc_id(manifest: Manifest, t: Transformer, mut cache
 pub fn get_confirmed_row(memtable: MemStack, manifest: Manifest, t: Transformer, mut caches: ReadCaches, key: RowKey) -> Option<Packed> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let held = memtable.get(key)
     let .Some(flushed) = get_flushed_row_with_doc_id(manifest, t, mut caches, key)? else { return if held is .Some(p) { .Some(p.to_owned()) } else { .None } }
-    if held is .Some(p) { flushed.merge_from(p, .None)? }
+    if held is .Some(p) { flushed.merge_from(p.view(), .None)? }
     .Some(move flushed.row)
 }
 
@@ -84,7 +98,7 @@ priv fn BlockCaches.slot_of(mut c: BlockCaches, number: u64, id: str, f: Segment
 }
 
 priv fn BlockCaches.load_block(mut c: BlockCaches, number: u64, id: str, f: SegmentFooter, index: u64, t: Transformer) -> u64 needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
-    let e = f.blocks[index]
+    let e = f.blocks.at(index)
     c.data.insert(.Main, number, index, f.read_block(index, ObjectStore.get_range(id, e.offset, e.size.to_u64())?, id, t)?)
 }
 
@@ -128,9 +142,11 @@ priv struct LayerWalk { model: u64, range: RowRange }
 /// Go to the next row of the segment that the scan wants, unless it is at one.
 priv fn SegmentWalk.fill(mut w: SegmentWalk, id: str, f: SegmentFooter, start: RowKey, end: Option<str>, t: Transformer, mut c: BlockCaches) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     while !w.ready && !w.done {
-        if w.index >= f.blocks.len() || f.blocks[w.index].first.model > start.model { w.done = true; return }
+        if w.index >= f.blocks.len() { w.done = true; return }
+        let first = f.blocks.at(w.index).first
+        let order = std.bytes.cmp(first.model, start.model)
         // A block past the end is not read.
-        if end is .Some(e) && f.blocks[w.index].first.model == start.model && f.blocks[w.index].first.id >= e { w.done = true; return }
+        if order == .Greater || (if end is .Some(e) { order == .Equal && std.bytes.cmp(first.id, e) != .Less } else { false }) { w.done = true; return }
         let slot: Option<u64> = if w.entered { c.data.find(w.number, w.index) } else { .None }
         w.peek(c.data.slots[slot ?? c.slot_of(w.number, id, f, w.index, t)?].block, start)?
         if !w.ready && !w.done { w.index += 1; w.pos = 0; w.entered = false }
@@ -139,7 +155,7 @@ priv fn SegmentWalk.fill(mut w: SegmentWalk, id: str, f: SegmentFooter, start: R
 }
 
 priv fn SegmentWalk.peek(mut w: SegmentWalk, b: Block, start: RowKey) fails { Error } {
-    if !w.entered { w.pos = b.lower(start)?; w.entered = true }
+    if !w.entered { w.pos = b.lower(start); w.entered = true }
     if w.pos == b.rows.len() { return }
     if b.models[b.rows[w.pos].model] != start.model { w.done = true; return }
     w.id = b.id(w.pos)?
@@ -149,7 +165,7 @@ priv fn SegmentWalk.peek(mut w: SegmentWalk, b: Block, start: RowKey) fails { Er
 /// Pass the live rows of `model` with ids from `start` up to but without `end` to `visit`,
 /// ascending: the first `limit` of those that `filter` lets the caller see. Blocks past the
 /// last one passed are not read.
-pub fn ReadView.visit_range(v: ReadView, model: str, start: Option<str>, end: Option<str>, limit: Option<u64>, filter: Option<SyncFilter>, mut caches: ReadCaches, visit: |str, Packed| -> ()) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
+pub fn ReadView.visit_range(v: ReadView, model: str, start: Option<str>, end: Option<str>, limit: Option<u64>, filter: Option<SyncFilter>, mut caches: ReadCaches, visit: |str, RowView| -> ()) needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     defer caches.blocks.data.drop_spare()
     let from = RowKey { model: model.clone(), id: start.clone() ?? "" }
     let left = limit ?? std.u64.MAX
@@ -196,19 +212,20 @@ pub fn ReadView.visit_range(v: ReadView, model: str, start: Option<str>, end: Op
         for i in 0..walks.len() { if walks[i].ready && walks[i].id == id { if hits == 0 { first = i }; hits += 1 } }
         let shown = false
         if top is .Some(i) && (over || hits == 0) {
-            shown = pass(id, layers[i].model_at(ranges[i].model).row(layers[i].model_at(ranges[i].model).slot_at(ranges[i].range.p)), filter, visit)?
+            shown = pass(id, layers[i].model_at(ranges[i].model).row(layers[i].model_at(ranges[i].model).slot_at(ranges[i].range.p)).view(), filter, visit)?
         } else if hits == 1 && top.is_none() {
             let slot = caches.walk_slot(walks[first], v)?
-            shown = pass(id, caches.blocks.data.slots[slot].block.rows[walks[first].pos].row, filter, visit)?
+            shown = pass(id, caches.blocks.data.slots[slot].block.row(walks[first].pos), filter, visit)?
         } else {
             let row = RowState.absent()
             for w in walks {
                 if !w.ready || w.id != id { continue }
                 let slot = caches.walk_slot(w, v)?
-                row.merge_from(caches.blocks.data.slots[slot].block.rows[w.pos].row.decode()?)?
+                row.merge_from(caches.blocks.data.slots[slot].block.row(w.pos).decode()?)?
             }
             if top is .Some(i) { row.merge_from(layers[i].model_at(ranges[i].model).row(layers[i].model_at(ranges[i].model).slot_at(ranges[i].range.p)).decode()?)? }
-            shown = pass(id, Packed.encode(row), filter, visit)?
+            let whole = Packed.encode(row)
+            shown = pass(id, whole.view(), filter, visit)?
         }
         if shown { left -= 1 }
         for w in mut walks { if w.ready && w.id == id { w.pos += 1; w.ready = false } }
@@ -237,7 +254,7 @@ priv fn ReadCaches.walk_slot(mut c: ReadCaches, w: SegmentWalk, v: ReadView) -> 
 }
 
 /// Show a row if it is live and the caller may see it.
-priv fn pass(id: str, row: Packed, filter: Option<SyncFilter>, visit: |str, Packed| -> ()) -> bool fails { Error } {
+priv fn pass(id: str, row: RowView, filter: Option<SyncFilter>, visit: |str, RowView| -> ()) -> bool fails { Error } {
     if !row.visible { return false }
     if filter is .Some(f) && !row.allows_sync_groups(f.sync_groups)? { return false }
     visit(id, row)
@@ -247,7 +264,7 @@ priv fn pass(id: str, row: Packed, filter: Option<SyncFilter>, visit: |str, Pack
 /// The rows that `visit_range` visits.
 pub fn ReadView.scan_range(v: ReadView, model: str, start: Option<str>, end: Option<str>, limit: Option<u64>, filter: Option<SyncFilter>, mut caches: ReadCaches) -> Vec<(RowKey, Packed)> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let out: Vec<(RowKey, Packed)> = []
-    v.visit_range(model, start, end, limit, filter, mut caches, { id, row => out.push((RowKey { model: model.clone(), id: id.clone() }, row.clone())) })?
+    v.visit_range(model, start, end, limit, filter, mut caches, { id, row => out.push((RowKey { model: model.clone(), id: id.clone() }, row.to_packed())) })?
     out
 }
 

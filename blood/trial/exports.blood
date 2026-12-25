@@ -26,7 +26,7 @@ pub fn TrialStore.add_segment(mut s: TrialStore, bytes: [u8]) fails { syncbase.c
         let id = "s$n"
         syncbase.core.ObjectStore.put(id, bytes)?
         let f = syncbase.core.read_segment_footer(id, syncbase.core.Transformer {})?
-        let ends: Option<(syncbase.core.RowKey, syncbase.core.RowKey)> = if f.blocks.is_empty() { .None } else { .Some((f.blocks[0].first.clone(), f.blocks[f.blocks.len() - 1].last.clone())) }
+        let ends: Option<(syncbase.core.RowKey, syncbase.core.RowKey)> = if f.blocks.is_empty() { .None } else { .Some((f.blocks.at(0).first.key()?, f.blocks.at(f.blocks.len() - 1).last.key()?)) }
         s.manifest.segments.push(syncbase.core.SegmentMeta {
             id: id.clone(), level: 0, min_seq: n + 1, max_seq: n + 1, min_key: if ends is .Some(e) { .Some(e.0.clone()) } else { .None }, max_key: if ends is .Some(e) { .Some(e.1.clone()) } else { .None },
             byte_size: bytes.len(), row_count: 0, sync_groups: [], schema_version: f.schema_version, footer: syncbase.core.FooterLoc { offset: 0, len: 0, crc32: 0 }

@@ -44,7 +44,7 @@ priv fn Json.value_as(v: Json, kind: Json) -> Value fails { Error } {
 }
 
 impl ToJson for Value {
-    fn write_json(x: Value, mut w: std.json.Writer) {
+    fn write_json(x: Value, mut w: JsonWriter) {
         w.begin_object()
         w.field_str("t", match x { .Null => "Null", .Bool(_) => "Bool", .I64(_) => "I64", .F64(_) => "F64", .String(_) => "String", .Bytes(_) => "Bytes", .Json(_) => "Json" })
         match x {
@@ -52,7 +52,7 @@ impl ToJson for Value {
             .Bool(v) => w.field_bool("v", v)
             .I64(v) => w.field_i64("v", v)
             // `float_text` writes a number, or null.
-            .F64(v) => { assert (try w.field_raw("v", float_text(v, true))).is_ok() }
+            .F64(v) => { w.field_raw("v", float_text(v, true)) }
             .String(v) | .Json(v) => w.field_str("v", v)
             .Bytes(v) => put_field(mut w, "v", v)
         }
@@ -113,7 +113,7 @@ pub fn FilterExpr.of(j: Json) -> FilterExpr fails { Error } {
 }
 
 impl ToJson for FilterExpr {
-    fn write_json(x: FilterExpr, mut w: std.json.Writer) {
+    fn write_json(x: FilterExpr, mut w: JsonWriter) {
         w.begin_object()
         w.field_str("type", match x {
             .All => "all", .Eq { .. } => "eq", .Ne { .. } => "ne", .In { .. } => "in", .NotIn { .. } => "notIn", .Range { .. } => "range",
@@ -172,7 +172,7 @@ priv fn SortField.of(j: Json) -> SortField fails { Error } {
 priv fn sort_fields(j: Json, key: str) -> Vec<SortField> fails { Error } { j.each(key, true, { f => SortField.of(f)? })? }
 
 impl ToJson for SortField {
-    fn write_json(x: SortField, mut w: std.json.Writer) {
+    fn write_json(x: SortField, mut w: JsonWriter) {
         w.begin_object()
         w.field_str("field", x.field)
         w.field_str("direction", match x.direction { .Asc => "asc", .Desc => "desc" })
@@ -205,7 +205,7 @@ priv fn ScoreStats.of(j: Json) -> ScoreStats fails { Error } {
 }
 
 impl ToJson for ScoreStats {
-    fn write_json(x: ScoreStats, mut w: std.json.Writer) {
+    fn write_json(x: ScoreStats, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "fields", x.fields)
         put_field(mut w, "df", x.df)
@@ -228,7 +228,7 @@ pub fn QueryCursor.of(j: Json) -> QueryCursor fails { Error } {
 }
 
 impl ToJson for QueryCursor {
-    fn write_json(x: QueryCursor, mut w: std.json.Writer) {
+    fn write_json(x: QueryCursor, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "version", x.version)
         w.field_str("model", x.model)
@@ -253,7 +253,7 @@ priv fn GroupKey.of(j: Json) -> GroupKey fails { Error } {
 }
 
 impl ToJson for GroupKey {
-    fn write_json(x: GroupKey, mut w: std.json.Writer) {
+    fn write_json(x: GroupKey, mut w: JsonWriter) {
         w.begin_object()
         w.field_str("name", x.name)
         w.field_str("field", x.field)
@@ -274,7 +274,7 @@ priv fn measure_kind(s: str) -> MeasureKind fails { Error } {
 }
 
 impl ToJson for MeasureSpec {
-    fn write_json(x: MeasureSpec, mut w: std.json.Writer) {
+    fn write_json(x: MeasureSpec, mut w: JsonWriter) {
         w.begin_object()
         w.field_str("name", x.name)
         w.field_str("kind", match x.kind { .CountAll => "countAll", .Count => "count", .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max" })
@@ -296,7 +296,7 @@ priv fn AggregateSpec.of(j: Json) -> AggregateSpec fails { Error } {
 }
 
 impl ToJson for AggregateSpec {
-    fn write_json(x: AggregateSpec, mut w: std.json.Writer) {
+    fn write_json(x: AggregateSpec, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "groups", x.groups)
         put_field(mut w, "measures", x.measures)
@@ -322,7 +322,7 @@ pub fn QuerySpec.of(j: Json) -> QuerySpec fails { Error } {
 }
 
 impl ToJson for QuerySpec {
-    fn write_json(x: QuerySpec, mut w: std.json.Writer) {
+    fn write_json(x: QuerySpec, mut w: JsonWriter) {
         w.begin_object()
         w.field_str("model", x.model)
         if x.distinct_by is .Some(f) { w.field_str("distinctBy", f) }

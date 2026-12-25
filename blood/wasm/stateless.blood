@@ -55,7 +55,7 @@ priv fn hex(x: u32) -> str {
 }
 
 priv fn check_crc(data: [u8], want: u32) fails { Refused } {
-    let got = std.hash.crc32(data)
+    let got = syncbase.core.crc32(data)
     if got != want { fail Refused { text: "checksum mismatch: expected ${hex(want)}, got ${hex(got)}" } }
 }
 
@@ -77,7 +77,7 @@ priv fn segment_trailer(data: [u8]) needs { Js } fails { Refused, syncbase.core.
 
 /// As Rust's `SegmentFooter` serializes.
 priv fn footer_json(f: syncbase.core.SegmentFooter) -> std.bytes.Bytes fails { syncbase.core.Error } {
-    let w = std.json.Writer.new()
+    let w = syncbase.core.JsonWriter.new()
     w.begin_object()
     w.field_u64("version", SEGMENT_VERSION.to_u64())
     w.field_u64("min_seq", f.min_seq)
@@ -85,10 +85,11 @@ priv fn footer_json(f: syncbase.core.SegmentFooter) -> std.bytes.Bytes fails { s
     w.field_u64("row_count", f.row_count)
     w.key("data_blocks")
     w.begin_array()
-    for b in f.blocks {
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
         w.begin_object()
-        syncbase.core.put_field(mut w, "min_key", b.first)
-        syncbase.core.put_field(mut w, "max_key", b.last)
+        syncbase.core.put_field(mut w, "min_key", b.first.key()?)
+        syncbase.core.put_field(mut w, "max_key", b.last.key()?)
         w.field_u64("offset", b.offset)
         w.field_u64("len", b.size.to_u64())
         w.field_u64("crc32", b.crc.to_u64())
@@ -142,11 +143,11 @@ priv fn bloom_probe(mut r: syncbase.core.Input) needs { Js } fails { syncbase.co
     put_flag(b.bloom()?.may_contain(key))
 }
 
-priv fn write_block(b: syncbase.core.Block, mut w: std.json.Writer) fails { syncbase.core.Error } {
+priv fn write_block(b: syncbase.core.Block, mut w: syncbase.core.JsonWriter) fails { syncbase.core.Error } {
     for i in 0..b.rows.len() {
         w.begin_array()
         syncbase.core.ToJson.write_json(b.key(i)?, mut w)
-        syncbase.core.ToJson.write_json(b.rows[i].row, mut w)
+        syncbase.core.ToJson.write_json(b.row(i).to_packed(), mut w)
         if b.rows[i].doc is .Some(id) { w.u64(id) } else { w.null() }
         w.end_array()
     }
@@ -159,8 +160,8 @@ priv fn data_block(mut r: syncbase.core.Input) needs { Js } fails { Refused, syn
     let data = arg(mut r)?
     check_crc(data, crc)?
     if version is .Some(v) { check_version(v.to_u32())? }
-    let block = if packed { syncbase.core.decode_block(syncbase.core.unpack(data)?)? } else { syncbase.core.decode_block(data)? }
-    let w = std.json.Writer.new()
+    let block = syncbase.core.decode_block(if packed { syncbase.core.unpack(data)? } else { std.bytes.Bytes.from_vec(syncbase.core.copy_bytes(data)) })?
+    let w = syncbase.core.JsonWriter.new()
     w.begin_array()
     write_block(block, mut w)?
     w.end_array()
@@ -178,7 +179,7 @@ priv fn whole_segment(data: [u8], rows: bool) needs { Js } fails { Refused, sync
             put_text_bytes(footer_json(s.footer)?)
             return
         }
-        let w = std.json.Writer.new()
+        let w = syncbase.core.JsonWriter.new()
         w.begin_array()
         for i in 0..s.footer.blocks.len() { write_block(s.load(i)?, mut w)? }
         w.end_array()

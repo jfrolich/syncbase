@@ -126,7 +126,8 @@ priv fn put_engine(h: u64, id: u32, move s: Box<Engine>) {
 
 priv fn shared_schema(h: u64, data: [u8]) -> syncbase.core.SchemaDescriptor fails { Refused } {
     let (held, root) = lease(h)
-    if root.schema.is_empty() || root.schema[0].0 != data {
+    // `==` compares slices byte by byte.
+    if root.schema.is_empty() || !std.bytes.eq(root.schema[0].0, data) {
         let read = try schema_arg(data)
         match move read {
             .Ok(x) => { root.schema = [(data.to_vec(), move x)] }

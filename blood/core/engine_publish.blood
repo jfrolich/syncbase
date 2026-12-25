@@ -2,22 +2,33 @@ namespace syncbase.core
 
 // Assemble the block from the frozen rows rather than reading back a
 // file we have just written. All ids here are restart keys (shared = 0).
-priv fn warm_frozen(f: Frozen, j: FlushJob, i: u64, footer: SegmentFooter, mut caches: ReadCaches) {
-    let entry = footer.blocks[i]
-    let at = f.mem.seek(entry.first)
+priv fn warm_frozen(f: Frozen, j: FlushJob, i: u64, footer: SegmentFooter, mut caches: ReadCaches) fails { Error } {
+    let entry = footer.blocks.at(i)
+    let at = f.mem.seek(entry.first.key()?)
     let block = Block {}
+    let size: u64 = 0
     while !f.mem.at_end(at) {
         let key = f.mem.key_at(at)
-        if key > entry.last { break }
+        if KeyRef.of(key).compare(entry.last) == .Greater { break }
         let n = block.models.len()
         if n == 0 || block.models[n-1] != key.model { block.models.push(key.model.clone()) }
         let row = f.mem.row_at(at)
         block.weight += row.bytes.len()+key.id.len()+key.model.len()+16
         let doc = j.ids.get_cloned(key)
-        block.rows.push(Record { model: block.models.len()-1, suffix: move key.id, shared: 0, parent: 0, row: row.to_owned(), doc })
+        let id = block.ids.len().to_u32()
+        block.ids.push_str(key.id)
+        block.rows.push(Record { model: (block.models.len()-1).to_u32(), id, id_end: block.ids.len().to_u32(), shared: 0, parent: 0, at: size.to_u32(), len: row.bytes.len().to_u32(), visible: row.visible, crdts: row.crdts, doc })
+        size += row.bytes.len()
         at = f.mem.next(at)
     }
     if block.rows.len() == entry.rows.to_u64() {
+        // Again for the rows, once their size is known.
+        block.text = std.bytes.Bytes.zeroed(size)
+        at = f.mem.seek(entry.first.key()?)
+        for rec in block.rows {
+            block.text.copy_from_slice(rec.at.to_u64(),f.mem.row_at(at).bytes,0,rec.len.to_u64())
+            at = f.mem.next(at)
+        }
         let number = caches.blocks.number(j.id,footer.blocks.len())
         let _ = caches.blocks.data.insert(.Main,number,i,move block)
     }
@@ -45,8 +56,8 @@ priv fn step_flush(mut e: SyncbaseEngine, mut j: FlushJob, mut budget: StepBudge
         while j.warm_at < j.warm.len() {
             let i = pair.1.seek(j.warm[j.warm_at])
             if i >= pair.1.blocks.len() { break }
-            if e.frozen is .Some(f) { warm_frozen(f.view(),j,i,pair.1,mut e.caches) }
-            while j.warm_at < j.warm.len() && j.warm[j.warm_at] <= pair.1.blocks[i].last { j.warm_at += 1 }
+            if e.frozen is .Some(f) { warm_frozen(f.view(),j,i,pair.1,mut e.caches)? }
+            while j.warm_at < j.warm.len() && KeyRef.of(j.warm[j.warm_at]).compare(pair.1.blocks.at(i).last) != .Greater { j.warm_at += 1 }
             if j.warm_at < j.warm.len() && !budget.spend(1) { return .None }
         }
         j.phase = .Lists

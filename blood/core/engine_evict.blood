@@ -126,7 +126,7 @@ priv fn evict_files(mut e: SyncbaseEngine, mut j: EvictJob, mut budget: StepBudg
             if j.rewritten[i].1 is .Some(pair) {
                 for key in j.warm {
                     let block = pair.1.seek(key)
-                    if block < pair.1.blocks.len() && pair.1.blocks[block].first <= key { j.warm_blocks.push((i,block)) }
+                    if block < pair.1.blocks.len() && pair.1.blocks.at(block).first.compare(KeyRef.of(key)) != .Greater { j.warm_blocks.push((i,block)) }
                 }
             }
         }

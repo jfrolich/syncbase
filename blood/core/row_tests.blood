@@ -109,6 +109,8 @@ test "packed rows join like decoded ones" {
                 let n = name.len() + bits + seq
                 if n % 3 != 0 { row.fields.push(FieldEntry { name: name.clone(), seq: n % 4, scalar: [2, (bits % 5).to_u8(), 0, 0, 0, 0, 0, 0, 0] }) }
             }
+            if bits == 21 { row.fields.insert(0, FieldEntry { name: "0", seq, crdt: CrdtFieldState { updates: [Update { seq, bytes: [2] }] } })? }
+            if bits == 42 { row.fields.push(FieldEntry { name: "d", seq: 2, scalar: [1, 1] }) }
             if bits == 63 { row.fields.push(FieldEntry { name: "d", seq, crdt: CrdtFieldState { covered: seq, checkpoint: [1], updates: [] } }) }
             rows.push(move row)
         }
@@ -119,11 +121,36 @@ test "packed rows join like decoded ones" {
             let both = a.clone()
             both.merge_from(b)?
             let want = Packed.encode(both)
-            let got = left.joined(Packed.encode(b))?
+            let got = left.view().joined(Packed.encode(b).view())?
             assert got.bytes == want.bytes && got.visible == want.visible && got.crdts == want.crdts
-            let changed = left.changed_scalars(Packed.encode(b))?
+            let changed = left.view().changed_scalars(Packed.encode(b).view())?
             assert changed.is_some() == (a.groups == b.groups)
-            if changed is .Some(names) { for name in ["a", "ab", "b", "c", "d"] { assert names.contains(name) != a.same_scalar(b, name) } }
+            if changed is .Some(names) { for name in ["0", "a", "ab", "b", "c", "d"] { assert names.contains(name) != a.same_scalar(b, name) } }
+        }
+    }
+}
+
+test "packed CRDT fields join like decoded ones" {
+    let states: Vec<CrdtFieldState> = []
+    for covered in 0..4 {
+        for bits in 0..32 {
+            let c = CrdtFieldState { covered, checkpoint: if bits & 1 != 0 { [covered.to_u8(), 1] } else { [] } }
+            if bits & 2 != 0 { c.updates.push(Update { seq: 2, bytes: [1] }) }
+            if bits & 4 != 0 { c.updates.push(Update { seq: 2, bytes: [1, 0] }) }
+            if bits & 8 != 0 { c.updates.push(Update { seq: 3, bytes: [] }) }
+            // Out of order, and with bit 2 also twice.
+            if bits & 16 != 0 { c.updates.push(Update { seq: 2, bytes: [1] }) }
+            states.push(move c)
+        }
+    }
+    for i in 0..states.len() {
+        let a = RowState { fields: [FieldEntry { name: "c", seq: i % 3, crdt: states[i].clone() }] }
+        for j in 0..states.len() {
+            let b = RowState { fields: [FieldEntry { name: "c", seq: j % 5, crdt: states[j].clone() }] }
+            let both = a.clone()
+            both.merge_from(b)?
+            let got = Packed.encode(a).view().joined(Packed.encode(b).view())?
+            assert got.bytes == encode_row(both) && got.crdts
         }
     }
 }
@@ -136,7 +163,7 @@ test "a NaN counts as a changed scalar" {
         value.push_byte(3)
         value.push_u64_le(x.to_bits())
         let row = Packed.encode(RowState { fields: [FieldEntry { name: "n", seq: 1, scalar: value.into_vec() }] })
-        let changed = row.changed_scalars(row)? ?? []
+        let changed = row.view().changed_scalars(row.view())? ?? []
         assert changed.len() == (if differs { 1 } else { 0 })
     }
 }
@@ -147,7 +174,7 @@ test "the parts of a packed row are those of the decoded one" {
         FieldEntry { name: "x", seq: 5, scalar: [1, 1] }
     ] }
     let p = Packed.encode(row)
-    let x = p.parts()?
+    let x = p.view().parts()?
     assert x.updated == 9 && x.deleted && x.deleted_at == 7 && x.recreated == 3 && x.groups_seq == 4
     assert [utf8(p.bytes[g.0..g.1])? for g in x.groups] == row.groups
     assert [utf8(p.bytes[f.name.0..f.name.1])? for f in x.fields] == ["c", "x"]

@@ -93,7 +93,7 @@ fn Out.batch(mut o: Out, b: Batch) {
 }
 
 /// A stored row, from its bytes.
-fn Out.row(mut o: Out, p: syncbase.core.Packed) fails { syncbase.core.Error } {
+fn Out.row(mut o: Out, p: syncbase.core.RowView) fails { syncbase.core.Error } {
     let r = syncbase.core.Input.new(p.as_bytes())
     let updated = r.long()?
     let flags = r.byte()?
@@ -173,7 +173,7 @@ fn Out.cursor(mut o: Out, c: syncbase.core.QueryCursor) fails { syncbase.core.Er
     o.end()
 }
 
-fn Items.row(mut list: Items, model: str, id: str, row: syncbase.core.Packed) fails { syncbase.core.Error } {
+fn Items.row(mut list: Items, model: str, id: str, row: syncbase.core.RowView) fails { syncbase.core.Error } {
     list.n += 1
     list.out.object(2)
     list.out.key("key")
@@ -215,7 +215,7 @@ priv fn Out.hit(mut o: Out, h: syncbase.core.QueryHit) fails { syncbase.core.Err
         o.end()
     } else { o.columns(h.fields) }
     if score is .Some(s) { o.key("score"); o.float(s) }
-    if h.row is .Some(row) { o.key("row"); o.row(row)? }
+    if h.row is .Some(row) { o.key("row"); o.row(row.view())? }
     o.end()
 }
 fn query_result(x: syncbase.core.QueryResult, head: u64, binary: bool) -> Out fails { syncbase.core.Error } {

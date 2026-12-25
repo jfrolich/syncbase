@@ -159,7 +159,7 @@ priv fn changed_fields(old: Option<Packed>, now: Option<Packed>) -> Option<Vec<s
     let .Some(a) = old else { return .None }
     let .Some(b) = now else { return .None }
     if a.visible != b.visible { return .None }
-    let .Ok(changed) = try a.changed_scalars(b) else { return .None }
+    let .Ok(changed) = try a.view().changed_scalars(b.view()) else { return .None }
     changed
 }
 /// Whether a changed row is as it was to those that depend on the fields `reads` alone.

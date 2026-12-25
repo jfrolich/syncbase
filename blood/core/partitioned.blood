@@ -154,6 +154,11 @@ pub fn PartitionedExecution.step(mut p: PartitionedExecution, requests: Vec<Bloc
 /// Let go of the rows and of what is held in the caches. Call it at the end, after a failure too.
 pub fn PartitionedExecution.close(mut p: PartitionedExecution, mut h: HostLayers, mut c: ReadCaches) {
     if p.last.is_none() { p.last = .Some(p.explain()) }
+    p.release(mut h, mut c)
+}
+
+/// `close` for an execution that nobody asks for its report any more.
+pub fn PartitionedExecution.release(mut p: PartitionedExecution, mut h: HostLayers, mut c: ReadCaches) {
     p.finished = true
     for x in mut p.parts {
         x.exec.close(mut c)
@@ -309,7 +314,7 @@ priv fn PartitionedExecution.merge(mut p: PartitionedExecution, h: HostLayers, m
     p.matched = .Some(rows.len())
     let .Some(a) = p.spec.aggregate else { fail QueryError.Invalid }
     let fold = AggregateFold.new()
-    for r in rows { fold.push_row(a, p.limits, r.0.id, r.1)? }
+    for r in rows { fold.push_row(a, p.limits, r.0.id, r.1.view())? }
     let result = fold.finish(a, p.limits)?
     p.returned = .Some(result.groups.len())
     .Some(.Aggregate { result })

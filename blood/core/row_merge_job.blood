@@ -63,7 +63,7 @@ pub struct RowMergeSpec {
 pub struct RowMergeMeta { segment: SegmentMeta, system: bool }
 
 impl ToJson for RowMergeMeta {
-    fn write_json(x: RowMergeMeta, mut w: std.json.Writer) {
+    fn write_json(x: RowMergeMeta, mut w: JsonWriter) {
         w.begin_object()
         put_field(mut w, "id", x.segment.id)
         put_field(mut w, "level", x.segment.level)
@@ -324,7 +324,7 @@ priv fn RowMergeJob.absorb(mut j: RowMergeJob, p: RowPending, move bytes: Vec<u8
         .Footer(loc) => {
             let f = SegmentFooter.read(bytes, loc, j.chains[c].files[at].object, j.spec.options.transformer)?
             f.check_layout(loc.offset)?
-            j.chains[c].next_block = if j.spec.resume_after is .Some(done) { f.blocks.view_of().partition_point { b => b.last <= done } } else { 0 }
+            j.chains[c].next_block = if j.spec.resume_after is .Some(done) { f.blocks.below(KeyRef.of(done), true) } else { 0 }
             j.chains[c].footer = .Some(f)
         }
         .Window { first, end } => {
@@ -343,7 +343,8 @@ priv fn RowMergeJob.absorb(mut j: RowMergeJob, p: RowPending, move bytes: Vec<u8
 /// read and taken apart by their offsets.
 pub fn SegmentFooter.check_layout(f: SegmentFooter, end: u64) fails { Error } {
     let at: u64 = 8
-    for b in f.blocks {
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
         if b.offset < at || b.offset > end || b.size.to_u64() > end - b.offset { fail .Corrupt }
         at = b.offset + b.size.to_u64()
     }
@@ -392,10 +393,10 @@ priv fn RowMergeJob.prepare(mut j: RowMergeJob, i: u64) needs { BlockHost } fail
 priv fn RowMergeJob.ask_rows(mut j: RowMergeJob, i: u64) {
     let .Some(f) = j.chains[i].footer else { return }
     let first = j.chains[i].next_block
-    let offset = f.blocks[first].offset
+    let offset = f.blocks.at(first).offset
     let end = first + 1
-    while end < f.blocks.len() && f.blocks[end].offset + f.blocks[end].size.to_u64() - offset <= j.spec.read_ahead_bytes { end += 1 }
-    let len = f.blocks[end - 1].offset + f.blocks[end - 1].size.to_u64() - offset
+    while end < f.blocks.len() && f.blocks.at(end).offset + f.blocks.at(end).size.to_u64() - offset <= j.spec.read_ahead_bytes { end += 1 }
+    let len = f.blocks.at(end - 1).offset + f.blocks.at(end - 1).size.to_u64() - offset
     j.pending.push(RowPending { chain: i, what: .Window { first, end }, offset, len })
     j.chains[i].next_block = end
 }
@@ -403,13 +404,13 @@ priv fn RowMergeJob.ask_rows(mut j: RowMergeJob, i: u64) {
 /// Decode the next block of the window, and free the window after its last.
 priv fn RowChain.decode_next(mut c: RowChain, spec: RowMergeSpec) needs { BlockHost } fails { Error, StoreError } {
     let .Some(f) = c.footer else { fail Error.Corrupt }
-    let e = f.blocks[c.ahead]
+    let e = f.blocks.at(c.ahead)
     let from = e.offset - c.window_offset
     let b = f.read_block(c.ahead, c.window.view_range(from, from + e.size.to_u64()), c.files[c.at].object, spec.options.transformer)?
     c.pos = 0
     if spec.resume_after is .Some(done) {
-        c.pos = b.lower(done)?
-        if c.pos < b.rows.len() && b.compare(c.pos, done)? == .Equal { c.pos += 1 }
+        c.pos = b.lower(done)
+        if c.pos < b.rows.len() && b.compare(c.pos, done) == .Equal { c.pos += 1 }
     }
     c.current = b
     c.ahead += 1
@@ -418,7 +419,7 @@ priv fn RowChain.decode_next(mut c: RowChain, spec: RowMergeSpec) needs { BlockH
 
 /// Take the row at the head out.
 priv fn RowChain.take(mut c: RowChain) -> StoredRow fails { Error } {
-    let r = c.current.take_row(c.pos)
+    let r = c.current.stored_row(c.pos)
     c.head = .None
     c.pos += 1
     if c.pos < c.current.rows.len() { c.head = .Some(c.current.key(c.pos)?) }

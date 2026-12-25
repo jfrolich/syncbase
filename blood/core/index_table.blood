@@ -1,0 +1,171 @@
+namespace syncbase.core
+
+/// The place of a posting within a buffer that holds its key encoded.
+@derive(Copy)
+pub struct PosRef { model: [u8], index: [u8], key: [u8], doc: u64 }
+
+@inline
+pub fn PosRef.of(k: PostingKey, doc: u64 = 0) -> PosRef from { k } { PosRef { model: k.model, index: k.index, key: k.key, doc } }
+
+pub fn PosRef.key(p: PosRef) -> PostingKey fails { Error } { PostingKey { model: utf8(p.model)?, index: utf8(p.index)?, key: utf8(p.key)? } }
+
+pub fn PosRef.compare_key(a: PosRef, b: PosRef) -> Ordering {
+    let order = text_order(a.model, b.model)
+    if order != .Equal { return order }
+    order = text_order(a.index, b.index)
+    if order == .Equal { text_order(a.key, b.key) } else { order }
+}
+
+pub fn PosRef.compare(a: PosRef, b: PosRef) -> Ordering {
+    let order = a.compare_key(b)
+    if order == .Equal { a.doc.cmp(b.doc) } else { order }
+}
+
+/// What the footer of an index file says of one block.
+@derive(Copy)
+pub struct IndexBlockEntry {
+    first: PosRef
+    last: PosRef
+    offset: u64
+    size: u32
+    crc: u32
+    compressed: bool
+    postings: u32
+    /// Present when the block holds one full-text list only.
+    bound: Option<ScoreBound>
+}
+
+/// The blocks of an index file, ascending by posting, as its footer has them (see
+/// `BlockTable`).
+@derive(Default)
+pub struct IndexTable {
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each block starts in `raw`.
+    priv starts: Vec<u32> = []
+}
+
+@inline
+pub fn IndexTable.len(t: IndexTable) -> u64 { t.starts.len() }
+
+/// The posting at `at`, which `Input.index_table` has checked, and where it ends.
+priv fn pos_at(raw: [u8], at: u64) -> (PosRef, u64) from { raw } {
+    let b = at + 4 + std.bytes.load_u32_le(raw, at).to_u64()
+    let c = b + 4 + std.bytes.load_u32_le(raw, b).to_u64()
+    let d = c + 4 + std.bytes.load_u32_le(raw, c).to_u64()
+    (PosRef { model: raw[at + 4..b], index: raw[b + 4..c], key: raw[c + 4..d], doc: std.bytes.load_u64_le(raw, d) }, d + 8)
+}
+
+/// How the postings at `x` and `y` are ordered, as `pos_at` finds them.
+@overflow(wrap)
+priv fn order_at(raw: [u8], x: u64, y: u64) -> Ordering {
+    let (a, b) = (x, y)
+    for _ in 0..3 {
+        let (c, d) = (a + 4 + std.bytes.load_u32_le(raw, a).to_u64(), b + 4 + std.bytes.load_u32_le(raw, b).to_u64())
+        let order = text_order(raw[a + 4..c], raw[b + 4..d])
+        if order != .Equal { return order }
+        a = c
+        b = d
+    }
+    std.bytes.load_u64_le(raw, a).cmp(std.bytes.load_u64_le(raw, b))
+}
+
+/// The entry at `start`.
+priv fn entry_at(raw: [u8], start: u64) -> IndexBlockEntry from { raw } {
+    let (first, mid) = pos_at(raw, start)
+    let (last, at) = pos_at(raw, mid)
+    let flags = raw[at + 16]
+    let bound: Option<ScoreBound> = if flags & BLOCK_BOUND != 0 { .Some(ScoreBound { max_tf: std.bytes.load_u32_le(raw, at + 21), min_len_code: raw[at + 25] }) } else { .None }
+    IndexBlockEntry {
+        first, last, offset: std.bytes.load_u64_le(raw, at), size: std.bytes.load_u32_le(raw, at + 8), crc: std.bytes.load_u32_le(raw, at + 12),
+        compressed: flags & BLOCK_LZ4 != 0, postings: std.bytes.load_u32_le(raw, at + 17), bound
+    }
+}
+
+pub fn IndexTable.at(t: IndexTable, i: u64) -> IndexBlockEntry {
+    entry_at(t.raw, t.starts[i].to_u64())
+}
+
+pub fn IndexTable.push(mut t: IndexTable, first: PostingPos, last: PostingPos, loc: FooterLoc, compressed: bool, postings: u32, bound: Option<ScoreBound>) {
+    t.starts.push(t.raw.len().to_u32())
+    first.key.encode(mut t.raw)
+    t.raw.push_u64_le(first.doc)
+    last.key.encode(mut t.raw)
+    t.raw.push_u64_le(last.doc)
+    t.raw.push_u64_le(loc.offset)
+    t.raw.push_u32_le(loc.len)
+    t.raw.push_u32_le(loc.crc32)
+    t.raw.push_byte((if compressed { BLOCK_LZ4 } else { 0 }) | (if bound.is_some() { BLOCK_BOUND } else { 0 }))
+    t.raw.push_u32_le(postings)
+    if bound is .Some(b) {
+        t.raw.push_u32_le(b.max_tf)
+        t.raw.push_byte(b.min_len_code)
+    }
+}
+
+/// The number of blocks for whose first or last posting `before` holds; it holds for those
+/// that come first.
+pub fn IndexTable.count_while(t: IndexTable, of_last: bool, before: |PosRef| -> bool) -> u64 {
+    let raw = t.raw.view_of()
+    let lo: u64 = 0
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (p, next) = pos_at(raw, t.starts[mid].to_u64())
+        if of_last { p = pos_at(raw, next).0 }
+        if before(p) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where the posting at `at` ends, whose texts are checked.
+priv fn Input.pos_end(r: Input, at: u64) -> u64 fails { Error } {
+    let b = r.text_end(at)?
+    let c = r.text_end(b)?
+    let d = r.text_end(c)?
+    if r.data.len() - d < 8 { fail .Eof }
+    // With the lengths of the texts, which are ASCII too but for long ones.
+    if !is_ascii(r.data[at + 4..d]) {
+        for text in [r.data[at + 4..b], r.data[b + 4..c], r.data[c + 4..d]] {
+            if !std.bytes.is_valid_utf8(text) { fail .Corrupt }
+        }
+    }
+    d + 8
+}
+
+/// Read `n` blocks and check them: each lies above the one before it, and follows it in the
+/// file from its start to `offset`.
+pub fn Input.index_table(mut r: Input, n: u64, offset: u64) -> IndexTable fails { Error } {
+    let data = r.data
+    let from = r.pos
+    let at = from
+    let starts: Vec<u32> = Vec.with_capacity(n)
+    // Where the last posting of the block before starts.
+    let above: u64 = 0
+    let file: u64 = 8
+    for _ in 0..n {
+        starts.push((at - from).to_u32())
+        let last = r.pos_end(at)?
+        let end = r.pos_end(last)?
+        let rest = data.len() - end
+        if rest < 17 { fail .Eof }
+        let flags = data[end + 16]
+        if flags > 3 { fail .Corrupt }
+        if rest < 21 || (flags & BLOCK_BOUND != 0 && rest < 26) { fail .Eof }
+        let size = std.bytes.load_u32_le(data, end + 8).to_u64()
+        if order_at(data, last, at) == .Less { fail .Corrupt }
+        if above > 0 && order_at(data, at, above) != .Greater { fail .Corrupt }
+        // `file` grows by less than 2^32 for each entry read, so it cannot overflow.
+        if std.bytes.load_u64_le(data, end) != file || size == 0 || std.bytes.load_u32_le(data, end + 17) == 0 { fail .Corrupt }
+        if flags & BLOCK_BOUND != 0 {
+            let first = pos_at(data, at).0
+            if first.compare_key(pos_at(data, last).0) != .Equal || !std.bytes.starts_with(first.index, FULL_TEXT_PREFIX) { fail .Corrupt }
+        }
+        file += size
+        above = last
+        at = end + (if flags & BLOCK_BOUND != 0 { 26 } else { 21 })
+    }
+    if at != data.len() || file != offset { fail .Corrupt }
+    let raw = std.bytes.Bytes.from_vec(copy_bytes(data[from..at]))
+    r.pos = at
+    IndexTable { raw, starts }
+}

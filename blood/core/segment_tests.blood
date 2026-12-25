@@ -102,14 +102,14 @@ test "prefix may split a UTF-8 codepoint, but reconstructed keys must ascend and
     b.resize(44, 0)
     b.push_bytes(b"\x02\x01\xa9")
     b.resize(81, 0)
-    assert decode_block(b)?.id(1)? == "é"
+    assert decode_block(exact_copy(b))?.id(1)? == "é"
     let bytes = b.into_vec()
     bytes[46] = 0xa8
-    assert (try decode_block(bytes)).is_err()
+    assert (try decode_block(exact_copy(bytes))).is_err()
     bytes[46] = 0xff
-    assert (try decode_block(bytes)).is_err()
+    assert (try decode_block(exact_copy(bytes))).is_err()
     bytes[44] = 4
-    assert (try decode_block(bytes)).is_err()
+    assert (try decode_block(exact_copy(bytes))).is_err()
 }
 
 test "long prefix chains share earlier suffixes and validate the split codepoint" {
@@ -123,11 +123,11 @@ test "long prefix chains share earlier suffixes and validate the split codepoint
     b.resize(b.len() + 34, 0)
     b.push_bytes(b"\x1b\x01b")
     b.resize(b.len() + 34, 0)
-    let block = decode_block(b)?
+    let block = decode_block(exact_copy(b))?
     assert block.id(3)? == "abcdefghijklmnopqrstuvwxéb"
     let bytes = b.into_vec()
     bytes[split] = 0xc4
-    assert (try decode_block(bytes)).is_err()
+    assert (try decode_block(exact_copy(bytes))).is_err()
 }
 
 test "bounded LZ4 overlaps and hostile lengths" {
@@ -136,7 +136,7 @@ test "bounded LZ4 overlaps and hostile lengths" {
     assert (try unpack(b"\xff\xff\xff\xff\x00")).is_err()
     // As in Rust, the size prefix is an upper bound and bytes after the last row are ignored.
     assert std.bytes.cmp(unpack(b"\x02\x00\x00\x00\x10a")?, "a") == .Equal
-    assert decode_block(b"\x00\x00\x00\x00x")?.rows.len() == 0
+    assert decode_block(exact_copy(b"\x00\x00\x00\x00x"))?.rows.len() == 0
     assert (try unpack(b"\x01\x00\x00\x00\x10a\x00")).is_err()
     assert (try unpack(b"\x10\x00\x00\x00\x00\x00\x00")).is_err()
     let r = Input { data: b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02" }
@@ -166,9 +166,22 @@ test "a row merge takes exactly the ranges it asked for, and is over after a fai
         // Windows are taken apart by the offsets of the footer.
         let f = file.footer
         assert (try f.check_layout(loc.offset)).is_ok()
-        f.blocks[0].offset = 7
+        f.blocks.raw.put_u64_le(f.blocks.raw.len() - 21, 7)
         assert (try f.check_layout(loc.offset)).is_err()
-        f.blocks[0].offset = std.u64.MAX
+        f.blocks.raw.put_u64_le(f.blocks.raw.len() - 21, std.u64.MAX)
         assert (try f.check_layout(loc.offset)).is_err()
+    }
+}
+
+test "a hint does not change which block may hold a key" {
+    let t = BlockTable {}
+    for i in 1u64..5 { t.push(RowKey { model: "m", id: "${i}b" }, RowKey { model: "m", id: "${i}d" }, FooterLoc { offset: 0, len: 0, crc32: 0 }, 1, false) }
+    let f = SegmentFooter { min_seq: 0, max_seq: 0, row_count: 4, blocks: t, sync_groups: [], schema_version: 1, bloom: .None }
+    for i in 0u64..6 {
+        for end in ["a", "b", "c", "d", "e"] {
+            let key = RowKey { model: "m", id: "$i$end" }
+            let want: Option<u64> = if i > 0 && i < 5 && end != "a" && end != "e" { .Some(i - 1) } else { .None }
+            for near in 0u64..6 { assert f.block_for(key, near) == want }
+        }
     }
 }

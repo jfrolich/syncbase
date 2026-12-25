@@ -55,7 +55,7 @@ priv fn tail_rows(layers: Vec<view MemLayer>, model: str) -> TailRows {
 }
 
 @inline(always)
-fn TailRows.row(t: TailRows, doc: u64) -> view Packed { t.models[tail_layer(doc)].row(tail_slot(doc)) }
+fn TailRows.row(t: TailRows, doc: u64) -> RowView from { t } { t.models[tail_layer(doc)].row(tail_slot(doc)).view() }
 @inline(always)
 fn TailRows.id(t: TailRows, doc: u64) -> view str { t.models[tail_layer(doc)].id(tail_slot(doc)) }
 

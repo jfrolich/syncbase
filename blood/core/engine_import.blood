@@ -33,7 +33,7 @@ priv fn stage_incoming(bytes: [u8], id: str, level: u8, schema: SchemaDescriptor
         let block = ext.load(i)?
         for pos in 0..block.rows.len() {
             let key = block.key(pos)?
-            let item = block.take_row(pos)
+            let item = block.stored_row(pos)
             rows.insert(move key,move item.row)
         }
     }

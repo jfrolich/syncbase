@@ -111,9 +111,10 @@ priv fn dump_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
     w.push_u64_le(f.row_count)
     w.push_u32_le(f.schema_version)
     for g in f.sync_groups { put_str(mut w, g) }
-    for b in f.blocks {
-        b.first.encode(mut w)
-        b.last.encode(mut w)
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
+        b.first.key()?.encode(mut w)
+        b.last.key()?.encode(mut w)
         w.push_u32_le(b.rows)
     }
     if f.bloom is .Some(b) { b.encode(mut w) }
@@ -124,7 +125,7 @@ priv fn dump_segment(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs {
         while c.fill(s)? {
             let row = c.block().rows[c.pos]
             c.block().key(c.pos)?.encode(mut w)
-            w.push_bytes(row.row.bytes)
+            w.push_bytes(c.block().row(c.pos).bytes)
             put_doc(mut w, row.doc)
             c.pos += 1
         }
@@ -324,10 +325,11 @@ priv fn dump_index(mut r: syncbase.core.Input, mut w: std.bytes.Bytes) needs { s
     let transformer = syncbase.core.Transformer { id: r.word()? }
     let object = r.text()?
     let f = syncbase.core.IndexFile.read(r.blob()?, object, transformer)?
-    for b in f.footer.blocks {
-        b.first.key.encode(mut w)
+    for i in 0..f.footer.blocks.len() {
+        let b = f.footer.blocks.at(i)
+        b.first.key()?.encode(mut w)
         w.push_u64_le(b.first.doc)
-        b.last.key.encode(mut w)
+        b.last.key()?.encode(mut w)
         w.push_u64_le(b.last.doc)
         w.push_u32_le(b.postings)
         put_bound(mut w, b.bound)
@@ -740,7 +742,7 @@ priv fn Bench.run(b: Bench) -> u64 needs { syncbase.core.BlockHost } fails { syn
         2 | 3 => {
             // The file's first list, from its stored blocks: whole, or every 500th document.
             let f = syncbase.core.IndexFile.read(b.files[0])?
-            let key = f.footer.blocks[0].first.key
+            let key = f.footer.blocks.at(0).first.key()?
             let blocks: Vec<syncbase.core.IndexBlock> = []
             for i in 0..f.footer.blocks.len() { blocks.push(f.load(i)?) }
             let c = syncbase.core.ListCursor.new(key, blocks)

@@ -31,6 +31,7 @@ priv fn Body.end(mut b: Body, close: u8) {
     b.more = true
 }
 /// Before each item of an array.
+@inline(always)
 priv fn Body.item(mut b: Body) {
     if b.more && !b.wire { b.w.push_byte(',') }
     b.more = true
@@ -68,10 +69,44 @@ priv fn Body.wire_blob(mut b: Body, s: [u8], loose: bool = false) {
 
 priv const HEX: str = "0123456789abcdef"
 
+/// Whether JSON writes a byte of `s` in another way. In one function, for the short texts of rows.
+@overflow(wrap)
+priv fn needs_escape(s: [u8]) -> bool {
+    let ones: u64 = 0x0101_0101_0101_0101
+    let n = s.len()
+    if n < 8 {
+        for c in s { if c < 0x20 || c == '"' || c == '\\' { return true } }
+        return false
+    }
+    let at: u64 = 0
+    loop {
+        let x = std.bytes.load_u64_le(s, at)
+        let (q, b) = (x ^ (ones * 0x22), x ^ (ones * 0x5c))
+        if (((x - ones * 0x20) & ~x) | ((q - ones) & ~q) | ((b - ones) & ~b)) & (ones * 0x80) != 0 { return true }
+        if at + 8 == n { return false }
+        // The last eight may have been seen in part.
+        at = std.num.min(at + 8, n - 8)
+    }
+}
+
+test "texts that need an escape are found" {
+    for n in 0..40 {
+        let s: Vec<u8> = Vec.filled(n, 0xc3)
+        assert !needs_escape(s)
+        for i in 0..n {
+            for c in 0..256 {
+                s[i] = c.to_u8()
+                assert needs_escape(s) == (c < 0x20 || c == 0x22 || c == 0x5c)
+            }
+            s[i] = 0x7f
+        }
+    }
+}
+
 /// `QuoteJSONString`. `s` is UTF-8 that may hold surrogates that are not a pair.
 priv fn Body.quote(mut b: Body, s: [u8], loose: bool = false) {
     b.w.push_byte('"')
-    if std.json.find_escape(s, 0) == s.len() && (!loose || !may_hold_surrogate(s)) {
+    if (if s.len() < 40 { !needs_escape(s) } else { std.json.find_escape(s, 0) == s.len() }) && (!loose || !may_hold_surrogate(s)) {
         b.w.push_bytes(s)
         b.w.push_byte('"')
         return
@@ -473,7 +508,7 @@ priv fn Body.hit(mut b: Body, h: syncbase.core.QueryHit) {
     let order: Vec<u64> = []
     if h.row is .Some(p) {
         // Stored rows were checked when they were read, so this finds every part.
-        row = try p.parts()
+        row = try p.view().parts()
         if row is .Some(x) {
             let indexes: Vec<(u32, u64)> = []
             for i in 0..x.fields.len() { if array_index(p.bytes[x.fields[i].name.0..x.fields[i].name.1]) is .Some(n) { indexes.push((n, i)) } }
