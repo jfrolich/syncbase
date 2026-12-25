@@ -39,6 +39,14 @@ priv fn PinCache.find<V>(c: PinCache<V>, k: str) -> Option<u64> {
 
 pub fn PinCache.get_view<V>(c: PinCache<V>, k: str) -> Option<view V> { c.at(c.find(k)?) }
 
+/// The same with fewer calls, for a read that takes a fraction of a microsecond.
+pub fn PinCache.peek<V>(c: PinCache<V>, k: str) -> Option<view V> {
+    if c.table.is_empty() { return .None }
+    let p = c.table[0].names.find_text(k)?
+    let slot: u32 = c.table[0].names.value(p).to_owned()
+    c.at(slot.to_u64())
+}
+
 /// The value in a slot that the caller has pinned.
 @inline
 pub fn PinCache.at<V>(c: PinCache<V>, slot: u64) -> Option<view V> {

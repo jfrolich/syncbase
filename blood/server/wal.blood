@@ -179,9 +179,13 @@ pub fn ServerWal.read_history(mut log: ServerWal, after: u64) -> Vec<History> ne
     out
 }
 
-/// The files that may hold events after `after`, to read without the lock of the log.
+/// Whether the event after `after` is no longer here, or not yet.
+fn ServerWal.begins_after(log: ServerWal, after: u64) -> bool { log.files.is_empty() || log.files[0].0 > after.saturating_add(1) }
+/// The files that may hold events after `after`, to read without the lock of the log. None if the
+/// first of those events is missing: the others are of no use without it.
 fn ServerWal.files_after(log: ServerWal, after: u64) -> Vec<(u64,str)> {
     let out: Vec<(u64,str)> = []
+    if log.begins_after(after) { return out }
     for i in 0..log.files.len() {
         if i+1 < log.files.len() && log.files[i+1].0 <= after+1 { continue }
         out.push(log.files[i].clone())

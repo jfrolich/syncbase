@@ -129,7 +129,7 @@ fn writer(l: Lane, post: Post, opts: Options) needs { std.sys.Fs } {
 fn write_group(s: Space, mut requests: Vec<Commit>, opts: Options) -> (Option<Applied>,Option<LogFile>,bool) needs { std.sys.Fs } {
     if s.failed.load(.Acquire) { return (.None,.None,false) }
     s.urgent.store(true,.Release)
-    let result = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } { s.apply(mut requests,opts) }
+    let result = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } { s.apply(mut requests,opts) }
     s.urgent.store(false,.Release)
     let .Some((applied,due)) = move result else { return (.None,.None,false) }
     let file: Option<LogFile> = if applied.records.is_empty() { .None } else { s.log.with { mut w => w.to_sync() } }

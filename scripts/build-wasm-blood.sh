@@ -23,8 +23,10 @@ BINARYEN_VERSION="123"
 # queries waited for it.
 WASM_FEATURES=(--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd)
 # At the end functions go in the order of their names: the copies of one generic function then lie
-# side by side, where gzip finds them, and it takes an eighth less.
-WASM_OPT_FLAGS=(-Oz -Oz -O3 -ocimfs 400 -aimfs 20 -fimfs 60 --reorder-functions-by-name "${WASM_FEATURES[@]}")
+# side by side, where gzip finds them, and it takes an eighth less. `--low-memory-unused` puts an added
+# number below 1024 into the load or store: it is right where nothing uses the first 1024 bytes, which
+# are here the far end of the stack.
+WASM_OPT_FLAGS=(--low-memory-unused -Oz -Oz -O3 -ocimfs 400 -aimfs 20 -fimfs 60 --reorder-functions-by-name "${WASM_FEATURES[@]}")
 # Before that, the parts of the allocator (`__blood_wasm_*`) go into the functions that allocate and
 # free: each of those called five others. The functions named here stay as they are.
 ALLOCATOR_FLAGS=(--no-inline='blood$*' --no-inline='__blood_b*' --no-inline='__blood_d*' --no-inline='__blood_r*' --no-inline='__blood_s*'

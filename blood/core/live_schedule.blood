@@ -84,6 +84,7 @@ pub fn LiveTable.take_update_within(mut l: LiveTable, e: SyncbaseEngine, tab: u3
     -> Option<Vec<u8>> needs { ObjectStore, BlockHost, CommandHost, StepClock } fails { Error } {
     let .Some(t) = l.tabs.remove(tab) else { return .None }
     let d = Delivery { header: UpdateHeader { epoch: l.epoch, applied_local_seq: t.sent } }
+    t.updates = t.updates.wrapping_add(1)
     let order = schedule(t)
     t.resume_after = .None
     for i in order {
@@ -96,7 +97,7 @@ pub fn LiveTable.take_update_within(mut l: LiveTable, e: SyncbaseEngine, tab: u3
     l.stats.reruns += d.reruns
     l.stats.changed_results += d.changed
     let result = try finish_delivery(mut t,move d)
-    let _ = l.tabs.insert(tab,move t)
+    l.tabs.insert(tab,move t)
     match move result { .Ok(bytes) => bytes, .Err(err) => fail err }
 }
 pub fn LiveTable.take_update(mut l: LiveTable, e: SyncbaseEngine, tab: u32, mut c: ReadCaches)

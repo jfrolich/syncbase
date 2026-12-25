@@ -340,6 +340,35 @@ fn state_vectors_may_have_more_behind_them() {
     finish();
 }
 
+/// What peers lack of a document of few and of many clients, for good vectors and damaged ones.
+#[test]
+fn diffs_of_documents_are_the_same() {
+    let Some(l) = libs() else { return };
+    let whole = with_lib(l[0], YrsDocument::new);
+    for clients in 1..40 {
+        // The same bytes for both, as each new document takes a client id of its own.
+        let (known, vector) = with_lib(l[0], || {
+            let vector = whole.encode_state_vector();
+            let more = YrsDocument::new();
+            more.insert_text("t".into(), 0, format!("client {clients}"));
+            if clients % 3 == 0 { more.delete_text("t".into(), 1, 2); }
+            whole.apply_update(more.encode_state_as_update()).unwrap();
+            (whole.encode_state_as_update(), vector)
+        });
+        let e = l.map(|l| with_lib(l, || YrsDocument::from_update(known.clone()).unwrap()));
+        let ask = |v: Vec<u8>| same(&format!("{clients} clients: {v:?}"), shown(&e[0].try_encode_diff(v.clone())), shown(&e[1].try_encode_diff(v.clone())));
+        let all = with_lib(l[0], || whole.encode_state_vector());
+        for v in [vec![], vec![0], vec![0, 7], vec![1, 5, 3], vec![1, 128, 128, 128, 128, 16, 1], vec![200], vector, all.clone(), [&all[..], b"more"].concat()] { ask(v) }
+        for n in (0..all.len()).step_by(1 + all.len() / 12) {
+            ask(all[..n].to_vec());
+            let mut other = all.clone();
+            other[n] ^= 1;
+            ask(other);
+        }
+    }
+    finish();
+}
+
 fn after_bold(index: u32) -> String {
     let d = YrsDocument::new();
     d.xml_insert_nodes_json("f".into(), vec![], 0, "[{\"kind\":\"text\",\"deltas\":[{\"insert\":\"bold\",\"attrs\":{\"b\":{}}}]}]".into()).unwrap();

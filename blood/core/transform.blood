@@ -34,11 +34,27 @@ pub service BlockHost {
     /// Append the transformed `data` to `out`, or answer false: a wrong key, or a
     /// block that fails authentication. Reading must invert writing at the same place.
     fn transform(id: u32, write: bool, kind: BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool;
+    /// Whether the host keeps decoded blocks of segments for all its readers. If not, the blocks
+    /// are in the `ReadCaches` of each, and the next three are never called.
+    fn shares_blocks() -> bool;
+    /// Look for a row in a block that the host keeps. Rows are copied out, since the host may
+    /// drop the block at any time.
+    fn find_row(segment: str, index: u64, key: RowKey) -> BlockRow;
+    /// A copy of a block of at most `most` bytes, if the host has it.
+    fn copy_block(segment: str, index: u64, most: u64) -> Option<Block>;
+    /// Offer a block that was not there.
+    fn keep_block(segment: str, index: u64, move block: Block);
 }
+/// What a look into a block for a row found.
+pub enum BlockRow { NoBlock, NoRow, Row(StoredRow) }
 
 /// A host without transformers: every number but the identity fails.
 pub layer BlockHost.None: BlockHost {
     fn transform(id: u32, write: bool, kind: BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool { false }
+    fn shares_blocks() -> bool { false }
+    fn find_row(segment: str, index: u64, key: RowKey) -> BlockRow { .NoBlock }
+    fn copy_block(segment: str, index: u64, most: u64) -> Option<Block> { .None }
+    fn keep_block(segment: str, index: u64, move block: Block) {}
 }
 
 /// A transformer's number. 0 stores blocks as they are and never calls the host.

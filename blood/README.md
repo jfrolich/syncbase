@@ -91,6 +91,8 @@ differs is a bug.
   with the mergers registered on the engine. Rust uses the built-in ones.
 - A failed read of the store is reported as one. After it, jobs may read blocks again that Rust has
   in its cache, and counters in file names may differ.
+- A read of a row in memory does not look at its flushed version, which it contains. If the segment
+  of that is damaged or cannot be read, the read can fail in Rust and not in Blood.
 - A store of files writes the new manifest beside the old one before it syncs the log, and puts it
   in place after. Rust writes it after the sync. A crash in between leaves a `manifest.json%t` file,
   which nothing reads.
@@ -139,3 +141,5 @@ Both follow Yjs in what an update does, and `yrs` in where an edit made here goe
 - `--lanes` groups of threads share the workspaces. In Rust each workspace has its own threads.
 - As many threads as there are cores, at most 8, read the requests and answer the short ones.
   `--threads` is the most that do the rest; they start when they are needed.
+- Of `--cache-mb`, half is for blocks of rows, which all threads of a workspace share, and the rest
+  for caches that each reader has of its own. In Rust all of it is one shared cache.

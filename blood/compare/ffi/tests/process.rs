@@ -71,11 +71,13 @@ fn buffers_are_freed() {
     let whole = SyncbaseNativeEngine::open(schema(), None).unwrap();
     whole.replace_replica("[]".into(), 1, format!("{{\"{big}\":1}}"), vec![big.clone()], vec![]).unwrap();
     let slice = |key: &str| ReplicaSlice { model: "Issue".into(), index: "id".into(), key: key.into() };
-    let steps: [(&str, &dyn Fn()); 12] = [
+    let steps: [(&str, &dyn Fn()); 14] = [
         ("an argument and an error", &|| assert!(e.query_json(list.clone(), None).is_err())),
         // It has a way of its own through the C part.
         ("the arguments of `get`", &|| assert!(e.get("Issue".into(), big.clone()).unwrap().is_none())),
         ("an answer", &|| assert_eq!(d.get_text("t".into()).len(), big.len())),
+        ("a state vector", &|| assert!(d.encode_diff(vec![0; 1 << 20]).unwrap().len() > big.len())),
+        ("a bad state vector", &|| assert!(d.try_encode_diff(vec![255; 1 << 20]).is_err())),
         ("a list and bytes", &|| { let _ = merge_yrs_updates(vec![vec![255; 1 << 20]]).is_err(); }),
         ("an optional argument", &|| assert!(e.query_json("{}".into(), Some(list.clone())).is_err())),
         ("a function's answer", &|| assert_eq!(eval_sync_groups(list.clone(), "{}".into()).unwrap().len(), list.len())),

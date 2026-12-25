@@ -50,6 +50,13 @@ pub fn StoredSegment.slot(s: StoredSegment, i: u64, mut cache: BlockCache, role:
 /// A version of a row, and the document id stored with it.
 pub struct StoredRow { row: Packed, doc: Option<u64> }
 
+/// A copy of the row of `key`.
+pub fn Block.find(b: Block, key: RowKey) -> BlockRow {
+    let pos = b.lower(key)
+    if pos == b.rows.len() || b.compare(pos, key) != .Equal { return .NoRow }
+    .Row(b.stored_row(pos))
+}
+
 pub fn StoredSegment.get(s: StoredSegment, key: RowKey, mut cache: BlockCache, role: CacheRole = .Main) -> Option<StoredRow> needs { ObjectStore, BlockHost } fails { Error, StoreError, ObjectError } {
     let .Some(i) = s.footer.block_for(key) else { return .None }
     let slot = s.slot(i, mut cache, role)?

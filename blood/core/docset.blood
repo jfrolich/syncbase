@@ -94,6 +94,7 @@ priv fn DocContainer.seek(c: DocContainer, from: u16) -> ContainerCursor {
     }
 }
 
+@inline
 priv fn DocContainer.next(c: DocContainer, mut p: ContainerCursor) -> Option<u16> {
     match c.kind {
         .Array => {
@@ -615,6 +616,7 @@ pub fn DocSet.seek(s: DocSet, from: u32) -> DocCursor {
     DocCursor { chunk, at: s.chunks[chunk].set.seek(low) }
 }
 
+@inline
 pub fn DocSet.next(s: DocSet, mut c: DocCursor) -> Option<u32> {
     while c.chunk < s.chunks.len() {
         if s.chunks[c.chunk].set.next(mut c.at) is .Some(low) { return .Some((s.chunks[c.chunk].key.to_u32() << 16) | low.to_u32()) }

@@ -185,3 +185,44 @@ test "a hint does not change which block may hold a key" {
         }
     }
 }
+
+priv fn version(field: str, seq: u64) -> Packed { Packed.encode(RowState { updated: seq, fields: [FieldEntry { name: field.clone(), seq, scalar: [0] }] }) }
+/// A host that has the blocks of segment "b" and no others.
+priv layer BlocksOfB: BlockHost {
+    fn transform(id: u32, write: bool, kind: BlockKind, object: str, offset: u64, data: [u8], mut out: std.bytes.Bytes) -> bool { false }
+    fn shares_blocks() -> bool { true }
+    fn find_row(segment: str, index: u64, key: RowKey) -> BlockRow { if segment == "b" { .Row(StoredRow { row: version("b", 2), doc: .Some(7) }) } else { .NoBlock } }
+    fn copy_block(segment: str, index: u64, most: u64) -> Option<Block> { .None }
+    fn keep_block(segment: str, index: u64, move block: Block) {}
+}
+
+test "a row joins its versions in a block of the reader and in one that the host shares" {
+    provide { BlocksOfB } {
+        let key = RowKey { model: "M", id: "x" }
+        let files: Vec<SegmentFile> = []
+        for name in ["a", "b"] {
+            let w = SegmentWriter.new(name)
+            w.push(key, version(name, files.len() + 1), .Some(7))?
+            files.push(w.finish()?)
+        }
+        let io = ExecIo { cache: CacheUse {}, transformer: Transformer {}, files: [], segments: [] }
+        for f in files { io.segments.push(ExecSegment { id: f.meta.id.clone(), min_key: .Some(key.clone()), max_key: .Some(key.clone()), byte_size: f.bytes.len(), loc: f.meta.footer }) }
+        let c = ReadCaches.new()
+        let asked: Vec<Want> = []
+        let found: Found = .Unknown
+        for _ in 0..4 {
+            let parts: Vec<Vec<u8>> = [copy_bytes(files[w.at].bytes.view_range(w.offset, w.offset + w.len)) for w in asked]
+            let wants: Vec<(Want, u64)> = []
+            for w in asked { wants.push((w, wants.len())) }
+            found = io.find_row(key, .None, Supply { wants, bytes: slices(parts) }, mut c)?
+            if !(found is .Unknown) { break }
+            asked = std.mem.take(mut io.missing)
+            asked.sort()
+        }
+        // The block of "a" came from its file and is the reader's now.
+        let none: Vec<Vec<u8>> = []
+        found = io.find_row(key, .None, Supply { wants: [], bytes: slices(none) }, mut c)?
+        let .Merged(at) = found else { assert false; return }
+        assert [f.name.clone() for f in io.merged[at].row.decode()?.fields] == ["a", "b"]
+    }
+}

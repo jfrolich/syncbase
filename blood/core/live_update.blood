@@ -94,9 +94,8 @@ priv fn write_result(x: SubResult, mut w: JsonWriter) {
     if x.error.is_some() { put_field(mut w,"error",x.error) }
     w.end_object()
 }
-pub fn UpdateHeader.encode(x: UpdateHeader) -> std.bytes.Bytes {
-    let w = JsonWriter.new()
-    w.begin_object(); w.field_u64("epoch",x.epoch); w.field_u64("appliedLocalSeq",x.applied_local_seq)
+@inline(never)
+priv fn write_more(x: UpdateHeader, mut w: JsonWriter) {
     live_items(mut w,"rejects",x.rejects); live_items(mut w,"confirmed",x.confirmed)
     if !x.results.is_empty() {
         w.key("results"); w.begin_array()
@@ -104,7 +103,14 @@ pub fn UpdateHeader.encode(x: UpdateHeader) -> std.bytes.Bytes {
         w.end_array()
     }
     live_items(mut w,"removed",x.removed); live_items(mut w,"reads",x.reads)
-    live_items(mut w,"rowViews",x.row_views); live_items(mut w,"crdtDeltas",x.crdt_deltas)
+}
+pub fn UpdateHeader.encode(x: UpdateHeader) -> std.bytes.Bytes {
+    let w = JsonWriter.new()
+    w.begin_object(); w.field_u64("epoch",x.epoch); w.field_u64("appliedLocalSeq",x.applied_local_seq)
+    // Mostly there are rows alone.
+    if !x.rejects.is_empty() || !x.confirmed.is_empty() || !x.results.is_empty() || !x.removed.is_empty() || !x.reads.is_empty() { write_more(x,mut w) }
+    live_items(mut w,"rowViews",x.row_views)
+    if !x.crdt_deltas.is_empty() { live_items(mut w,"crdtDeltas",x.crdt_deltas) }
     w.end_object(); w.finish_bytes()
 }
 

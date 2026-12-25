@@ -97,7 +97,7 @@ pub fn ModelPostings.slot_at(m: ModelPostings, p: Place) -> u32 { m.ids.value(p)
 
 /// The slot of row `id`.
 pub fn ModelPostings.slot(m: ModelPostings, id: str) -> Option<u32> {
-    let p = m.ids.find(id)?
+    let p = m.ids.find_text(id)?
     .Some(m.slot_at(p))
 }
 
@@ -171,7 +171,7 @@ priv fn add_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
 }
 
 priv fn KeyLists.add(mut l: KeyLists, key: str, slot: u32) {
-    let (p, found) = l.keys.search(key)
+    let (p, found) = l.keys.search_text(key)
     if found { let _ = l.keys.chunks[p.chunk].values[p.at].insert(slot) } else { l.keys.insert_at(p, key.clone(), DocSet.of(slot)) }
 }
 
@@ -182,7 +182,7 @@ priv fn drop_key(mut lists: Vec<KeyLists>, index: str, key: str, slot: u32) {
 }
 
 priv fn KeyLists.drop(mut l: KeyLists, key: str, slot: u32) {
-    let .Some(p) = l.keys.find(key) else { return }
+    let .Some(p) = l.keys.find_text(key) else { return }
     let _ = l.keys.chunks[p.chunk].values[p.at].remove(slot)
     if l.keys.value(p).is_empty() { let _ = l.keys.remove_at(p) }
 }
@@ -422,7 +422,7 @@ pub fn MemLayer.put(mut l: MemLayer, key: RowKey, old: Option<RowState>, row: Ro
     }
     l.touch()
     let i = l.ensure_model(key.model)
-    let p = l.models[i].ids.seek(key.id)
+    let (p, _) = l.models[i].ids.search_text(key.id)
     let packed = Packed.encode(row)
     let slot: u32 = 0
     if old.is_some() {

@@ -16,17 +16,29 @@ priv fn remove_base(mut bases: FlushedBases, key: RowKey) {
 
 priv fn insert_base(mut bases: FlushedBases, schema: SchemaDescriptor, move key: RowKey,
     move doc: Option<(RowState,u64)>) fails { Error } {
+    let entry = base_entry(schema,key,move doc)?
+    remove_base(mut bases,key)
+    add_base(mut bases,bases.entries.seek(key),move key,move entry)
+}
+priv fn base_entry(schema: SchemaDescriptor, key: RowKey, move doc: Option<(RowState,u64)>) -> BaseEntry fails { Error } {
     let entry = BaseEntry { doc }
     if entry.doc is .Some(pair) { entry.lens = full_text_lens(schema,key.model,pair.0)? }
-    remove_base(mut bases,key)
+    entry
+}
+/// Add the base of a key that has none, at the place `seek` answers for it.
+priv fn add_base(mut bases: FlushedBases, at: Place, move key: RowKey, move entry: BaseEntry) {
     if entry.doc is .Some(pair) { bases.masks.apply(key.model,pair.1,entry.lens,true) }
-    let _ = bases.entries.insert(move key,move entry)
+    bases.entries.insert_at(at,move key,move entry)
 }
 
 priv fn commit_bases(mut bases: FlushedBases, schema: SchemaDescriptor,
-    move staged: std.BTreeMap<RowKey,Option<(RowState,u64)>>) fails { Error } {
-    while staged.pop_first() is .Some(item) {
-        if !bases.entries.contains(item.0) { insert_base(mut bases,schema,move item.0,move item.1)? }
+    move staged: Vec<(RowKey,Option<(RowState,u64)>)>) fails { Error } {
+    if staged.len() > 1 { staged.sort_by({ a,b => std.Ord.cmp(a.0,b.0) }) }
+    for item in move staged {
+        let (at,held) = bases.entries.search(item.0)
+        if held { continue }
+        let entry = base_entry(schema,item.0,move item.1)?
+        add_base(mut bases,at,move item.0,move entry)
     }
 }
 

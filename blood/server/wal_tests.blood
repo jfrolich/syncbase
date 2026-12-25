@@ -30,7 +30,7 @@ test "group recovery, zero fill, torn tail and fresh file on reopen" {
         e.seq = 2
         log.append([e])?
         log.trim_up_to(1)?
-        assert log.files_after(0)[0].0 == 2
+        assert log.files_after(0).is_empty() && log.files_after(1)[0].0 == 2
         assert log.read_history(0)?.len() == 1
     }
 }

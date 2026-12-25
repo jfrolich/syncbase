@@ -61,24 +61,17 @@ priv fn live_affected(s: Sub, id: str, old: Option<RowState>, now: Option<RowSta
 priv enum Change { Local, Server, Held }
 pub struct Probe {
     keys: Keys
-    priv old: std.BTreeMap<(LiveView,RowKey),Option<Packed>> = std.BTreeMap.new<(LiveView,RowKey),Option<Packed>>()
     priv views: Vec<LiveView> = []
+    /// The rows before the write, in the order of `views` (by place) and then of `keys`.
+    priv old: Vec<(u64,RowKey,Option<Packed>)> = []
 }
 priv fn live_views(l: LiveTable) -> Vec<LiveView> {
-    let views = std.BTreeSet.new<LiveView>()
-    l.tabs.for_each { _,t =>
-        for s in t.subs { let _ = views.insert(s.which.clone()) }
-        for v in move t.held_counts.keys_cloned() { let _ = views.insert(move v) }
+    let views: Vec<LiveView> = []
+    for t in l.tabs.list {
+        for s in t.1.subs { if !views.contains(s.which) { views.push(s.which.clone()) } }
+        for v in t.1.held_counts { if !views.contains(v.0) { views.push(v.0.clone()) } }
     }
-    views.to_vec_cloned()
-}
-priv fn held_anywhere(l: LiveTable, hk: (LiveView,RowKey), remote: bool) -> bool {
-    let found = false
-    l.tabs.for_each { _,t =>
-        if remote { if t.remote_rows.contains(hk) { found = true } }
-        else if t.held.contains(hk) { found = true }
-    }
-    found
+    views
 }
 priv fn probe_row(v: ReadView, mut c: ReadCaches, k: RowKey) -> Option<RowState> needs { ObjectStore, BlockHost } {
     let .Ok(row) = raw_lookup(v,mut c,k) else { return .None }
@@ -95,14 +88,13 @@ priv fn unpacked(row: Option<Packed>) -> Option<RowState> {
 pub fn LiveTable.probe(l: LiveTable, e: SyncbaseEngine, move keys: Keys, mut c: ReadCaches) -> Probe needs { ObjectStore, BlockHost } {
     let p = Probe { keys, views: live_views(l) }
     if p.keys is .Known(set) {
-        let models = std.BTreeSet.new<str>()
-        l.tabs.for_each { _,t => for s in t.subs { let _ = models.insert(s.req.spec.model.clone()) } }
-        let selected = set.to_vec_cloned()
-        for which in p.views {
+        let models: Vec<str> = []
+        for t in l.tabs.list { for s in t.1.subs { if !models.contains(s.req.spec.model) { models.push(s.req.spec.model.clone()) } } }
+        for i in 0..p.views.len() {
+            let which = p.views[i]
             let .Ok(v) = try e.tail_view(which) else { continue }
-            for k in selected {
-                let hk = (which.clone(),k.clone())
-                if models.contains(k.model) || held_anywhere(l,hk,false) { p.old.insert(move hk,probe_packed(v,mut c,k)) }
+            for k in set {
+                if models.contains(k.model) || l.tabs.list.any({ t => t.1.held.contains((which.clone(),k.clone())) }) { p.old.push((i,k.clone(),probe_packed(v,mut c,k))) }
             }
         }
     }
@@ -131,9 +123,8 @@ priv struct SubGroup {
 /// Whether a change need not look at the subscription: it runs anyway. A kept result may end with
 /// the change, and a window's count follows every one.
 priv fn is_marked(s: Sub) -> bool { s.dirty && !keeps_result(s) && !counts_window(s) }
-/// The index of the subscriptions not marked yet. Without `by_value` all are `loose`: for a few rows,
-/// comparing each key costs less than a map of them.
-priv fn index_subs(tabs: Vec<(u32,Tab)>, by_value: bool) -> Vec<SubGroup> {
+/// The index of the subscriptions not marked yet.
+priv fn index_subs(tabs: Vec<(u32,Tab)>) -> Vec<SubGroup> {
     let groups: Vec<SubGroup> = []
     for i in 0..tabs.len() {
         for k in 0..tabs[i].1.subs.len() {
@@ -142,7 +133,7 @@ priv fn index_subs(tabs: Vec<(u32,Tab)>, by_value: bool) -> Vec<SubGroup> {
             let at = SubAt { tab: i, sub: k }
             let g = groups.find_index({ x => x.model == s.req.spec.model && x.which == s.which }) ?? groups.len()
             if g == groups.len() { groups.push(SubGroup { which: s.which.clone(), model: s.req.spec.model.clone() }) }
-            if by_value && s.key is .Some(pair) && !s.scored {
+            if s.key is .Some(pair) && !s.scored {
                 let f = groups[g].fields.find_index({ x => x.0 == pair.0 }) ?? groups[g].fields.len()
                 if f == groups[g].fields.len() { groups[g].fields.push((pair.0.clone(),std.BTreeMap.new<str,Vec<SubAt>>())) }
                 let list = groups[g].fields[f].1.remove(pair.1) ?? []
@@ -165,8 +156,13 @@ priv fn changed_fields(old: Option<Packed>, now: Option<Packed>) -> Option<Vec<s
     let .Ok(changed) = try a.view().changed_scalars(b.view()) else { return .None }
     changed
 }
-/// Whether a changed row is as it was to those that depend on the fields `reads` alone.
-priv fn is_untouched(reads: Option<Vec<str>>, changed: Option<Vec<str>>) -> bool {
+/// Whether a changed row is as it was to those that depend on the fields `reads` alone. `changed` is what
+/// `changed_fields` gives, once someone asks.
+priv fn is_untouched(reads: Option<Vec<str>>, old: Option<Packed>, now: Option<Packed>, mut asked: Option<Option<Vec<str>>>) -> bool {
+    if reads is .None { return false }
+    if reads is .Some(fields) && fields.is_empty() { return old is .Some(a) && now is .Some(b) && a.visible == b.visible && (try a.view().same_groups(b.view())) is .Ok(true) }
+    if asked is .None { asked = .Some(changed_fields(old,now)) }
+    let .Some(changed) = asked else { return false }
     if reads is .Some(fields) && changed is .Some(names) { return !names.any({ n => fields.contains(n) }) }
     false
 }
@@ -190,9 +186,9 @@ priv fn mark_models(mut l: LiveTable, move models: std.BTreeSet<str>, affected: 
     for tab in l.tabs.keys_cloned() {
         let .Some(t) = l.tabs.remove(tab) else { continue }
         for s in mut t.subs { if models.contains(s.req.spec.model) { s.dirty = true; marked += 1 } }
-        for hk in move t.held.keys_cloned() { if models.contains(hk.1.model) { let _ = t.touched.insert(move hk) } }
+        for hk in move t.held.keys_cloned() { if models.contains(hk.1.model) { touch(mut t,hk) } }
         if kind == .Local { run_kept(mut t,some) }
-        let _ = l.tabs.insert(tab,move t)
+        l.tabs.insert(tab,move t)
     }
     marked
 }
@@ -203,14 +199,14 @@ priv fn misses_key(s: Sub, key: RowKey, old: Option<Packed>, now: Option<Packed>
 }
 /// Mark subscription `i` if the change affects it; whether it was not marked before.
 priv fn mark_sub(mut t: Tab, i: u64, id: str, known: bool, old: Option<RowState>, now: Option<RowState>,
-    kind: Change, schema: SchemaDescriptor, affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) -> bool {
+    kind: Change, schema: SchemaDescriptor) -> bool {
     if is_marked(t.subs[i]) { return false }
     let s = t.subs[i]
     let dirty = true
     let entered: i64 = 0
     let uncounted = false
     if known {
-        let delta = affected(s,id,old,now,schema)
+        let delta = live_affected(s,id,old,now,schema)
         dirty = delta.0
         let unheld = if old is .Some(r) { r.incomplete } else { true }
         if delta.1 != 0 && kind != .Held && counts_window(s) { if kind == .Server && unheld { uncounted = true } else { entered = delta.1 } }
@@ -222,8 +218,41 @@ priv fn mark_sub(mut t: Tab, i: u64, id: str, known: bool, old: Option<RowState>
     if kind == .Local { t.subs[i].asked = false; run_again(mut t,i) } else { t.subs[i].dirty = true }
     fresh
 }
-priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes: Vec<AffectedRow>, kind: Change, mut c: ReadCaches,
-    affected: |Sub,str,Option<RowState>,Option<RowState>,SchemaDescriptor| -> (bool,i64)) needs { ObjectStore, BlockHost } {
+/// Mark the subscriptions on the row of `key` in the view `which`, found by their index; how many were not
+/// marked before.
+@inline(never)
+priv fn mark_indexed(mut tabs: Vec<(u32,Tab)>, mut groups: Vec<SubGroup>, which: LiveView, key: RowKey, known: bool, old: Option<Packed>, now: Option<Packed>,
+    kind: Change, schema: SchemaDescriptor) -> u64 {
+    let fresh: u64 = 0
+    let changed: Option<Option<Vec<str>>> = .None
+    // Decoded for the first query that may have to run again.
+    let rows: Option<(Option<RowState>,Option<RowState>)> = if known { .None } else { .Some((.None,.None)) }
+    let .Some(g) = groups.find_index({ x => x.model == key.model && x.which == which }) else { return 0 }
+    let keyed = groups[g].keyed(key,known,old,now)
+    for x in mut groups[g].loose {
+        if known && is_untouched(x.reads,old,now,mut changed) { continue }
+        let before = fresh
+        for at in x.subs {
+            let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
+            if mark_sub(mut tabs[at.tab].1,at.sub,key.id,known,both.0,both.1,kind,schema) { fresh += 1 }
+            rows = .Some(move both)
+        }
+        // The next rows need not look at those that will run again.
+        if fresh > before {
+            let left: Vec<SubAt> = []
+            for at in x.subs { if !is_marked(tabs[at.tab].1.subs[at.sub]) { left.push(at) } }
+            x.subs = move left
+        }
+    }
+    for at in keyed {
+        if known && is_untouched(tabs[at.tab].1.subs[at.sub].reads,old,now,mut changed) { continue }
+        let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
+        if mark_sub(mut tabs[at.tab].1,at.sub,key.id,known,both.0,both.1,kind,schema) { fresh += 1 }
+        rows = .Some(move both)
+    }
+    fresh
+}
+priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes: Vec<AffectedRow>, kind: Change, mut c: ReadCaches) needs { ObjectStore, BlockHost } {
     if l.tabs.is_empty() { return }
     let subs = l.subscription_count()
     let marked: u64 = 0
@@ -234,66 +263,62 @@ priv fn observe_keys(mut l: LiveTable, e: SyncbaseEngine, move p: Probe, changes
                 for tab in l.tabs.keys_cloned() {
                     let .Some(t) = l.tabs.remove(tab) else { continue }
                     run_kept(mut t,.None)
-                    let _ = l.tabs.insert(tab,move t)
+                    l.tabs.insert(tab,move t)
                 }
             }
             marked = subs
         }
         .Models(models) => marked = mark_models(mut l,move models,changes,kind)
         .Known(keys) => {
-            for a in changes { let _ = keys.insert(a.key.clone()) }
+            // Mostly the write changed what was foreseen.
+            let foreseen = keys.len() == changes.len()
+            for i in 0..keys.len() { if !foreseen { break }; foreseen = keys[i] == changes[i].key }
+            if !foreseen {
+                for a in changes { keys.push(a.key.clone()) }
+                order_keys(mut keys)
+            }
             for v in move live_views(l) { if !p.views.contains(v) { p.views.push(move v) } }
-            let selected = keys.to_vec_cloned()
-            let tabs: Vec<(u32,Tab)> = []
-            while l.tabs.pop_last() is .Some(pair) { tabs.push(move pair) }
-            tabs.reverse()
-            let groups = index_subs(tabs,selected.len() > 8)
+            let tabs = std.mem.take(mut l.tabs.list)
+            // For a few rows, looking at each subscription costs less than an index of them.
+            let groups = if keys.len() > 8 { index_subs(tabs) } else { [] }
             let remote = tabs.any({ t => !t.1.remote_rows.is_empty() })
             let any = false
-            for which in p.views {
+            let at: u64 = 0
+            for w in 0..p.views.len() {
+                let which = p.views[w]
+                while at < p.old.len() && p.old[at].0 < w { at += 1 }
                 let .Ok(v) = try e.tail_view(which) else {
                     for t in mut tabs { for s in mut t.1.subs { if s.which == which && !s.dirty { s.dirty = true; marked += 1 } } }
                     continue
                 }
-                for key in selected {
+                for key in keys {
                     let hk = (which.clone(),key.clone())
                     let now = probe_packed(v,mut c,key)
-                    let found = p.old.remove(hk)
-                    let known = found.is_some()
-                    let old: Option<Packed> = found ?? .None
+                    let known = at < p.old.len() && p.old[at].0 == w && p.old[at].1 == key
+                    let old: Option<Packed> = .None
+                    if known { old = p.old[at].2.take(); at += 1 }
                     if known && !(remote && tabs.any({ t => t.1.remote_rows.contains(hk) })) && same_live_row(old,now) { continue }
                     any = true
-                    for t in mut tabs { if t.1.held.contains(hk) { let _ = t.1.touched.insert(hk.clone()) } }
-                    let .Some(g) = groups.find_index({ x => x.model == key.model && x.which == which }) else { continue }
-                    let keyed = groups[g].keyed(key,known,old,now)
-                    let changed: Option<Vec<str>> = if known { changed_fields(old,now) } else { .None }
-                    // Decoded for the first query that may have to run again.
-                    let rows: Option<(Option<RowState>,Option<RowState>)> = if known { .None } else { .Some((.None,.None)) }
-                    for x in mut groups[g].loose {
-                        if known && is_untouched(x.reads,changed) { continue }
-                        let before = marked
-                        for at in x.subs {
-                            if known && misses_key(tabs[at.tab].1.subs[at.sub],key,old,now) { continue }
-                            let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
-                            if mark_sub(mut tabs[at.tab].1,at.sub,key.id,known,both.0,both.1,kind,e.schema,affected) { marked += 1 }
-                            rows = .Some(move both)
+                    for t in mut tabs { touch(mut t.1,hk) }
+                    if keys.len() > 8 { marked += mark_indexed(mut tabs,mut groups,which,key,known,old,now,kind,e.schema) }
+                    else {
+                        let changed: Option<Option<Vec<str>>> = .None
+                        // Decoded for the first query that may have to run again.
+                        let rows: Option<(Option<RowState>,Option<RowState>)> = if known { .None } else { .Some((.None,.None)) }
+                        for x in 0..tabs.len() {
+                            for i in 0..tabs[x].1.subs.len() {
+                                let s = tabs[x].1.subs[i]
+                                if s.which != which || s.req.spec.model != key.model || is_marked(s) { continue }
+                                if known && (is_untouched(s.reads,old,now,mut changed) || misses_key(s,key,old,now)) { continue }
+                                let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
+                                if mark_sub(mut tabs[x].1,i,key.id,known,both.0,both.1,kind,e.schema) { marked += 1 }
+                                rows = .Some(move both)
+                            }
                         }
-                        // The next rows need not look at those that will run again.
-                        if marked > before {
-                            let left: Vec<SubAt> = []
-                            for at in x.subs { if !is_marked(tabs[at.tab].1.subs[at.sub]) { left.push(at) } }
-                            x.subs = move left
-                        }
-                    }
-                    for at in keyed {
-                        if known && is_untouched(tabs[at.tab].1.subs[at.sub].reads,changed) { continue }
-                        let both = std.mem.take(mut rows) ?? (unpacked(old),unpacked(now))
-                        if mark_sub(mut tabs[at.tab].1,at.sub,key.id,known,both.0,both.1,kind,e.schema,affected) { marked += 1 }
-                        rows = .Some(move both)
                     }
                 }
             }
-            for t in move tabs { let _ = l.tabs.insert(t.0,move t.1) }
+            l.tabs.list = move tabs
             if !any && marked == 0 { return }
             l.epoch += 1
         }

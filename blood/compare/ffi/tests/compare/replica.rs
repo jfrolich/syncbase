@@ -360,6 +360,62 @@ fn refusals_in_a_draft_speak_of_its_rows() {
     assert!(shown(&refused).contains("already exists in partition 'p1'"), "{}", shown(&refused));
 }
 
+/// Of several faults in a write, the first is told, also with commands before and after it.
+#[test]
+fn the_first_fault_of_a_write_is_told() {
+    let Some(l) = libs() else { return };
+    let dirs = [room(), room()];
+    let e = [0, 1].map(|k| with_lib(l[k], || open(dirs[k].path()).unwrap()));
+    let crdt = |update: Vec<u8>| json!({ "op": "crdtUpdate", "model": "Board", "id": rid("b"), "field": "body", "update": update });
+    let make = |other: &str| json!({ "op": "command", "name": "make", "model": "Card", "id": rid("a"), "payload": { "t": "Json", "v": json!({ "by": 2, "other": other, "fail": null }).to_string() } });
+    let good = rid("m1");
+    let parts = [crdt(vec![1, 2, 3]), crdt(vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, 97, 1, 33, 0]), make("short"), make(&good), crdt(vec![0, 0])];
+    let mut told = std::collections::BTreeSet::new();
+    let mut n = 0;
+    for a in 0..parts.len() { for b in 0..parts.len() { for c in 0..parts.len() {
+        let inner = json!({ "op": "batch", "model": "Card", "id": rid("a"), "ops": [parts[b], parts[c]] });
+        // With an old number, the commands of the writes before it run again.
+        for number in [None, Some(1)] {
+            let mut w = json!({ "op": "batch", "model": "Card", "id": rid("a"), "ops": [parts[a], inner] });
+            if let Some(number) = number { w["localSeq"] = json!(number) }
+            n += 1;
+            let [x, y] = [0, 1].map(|k| shown(&e[k].try_apply_local(format!("w{n}"), w.to_string())));
+            if x.starts_with("error") { told.insert(x.clone()); }
+            same(&format!("{a} {b} {c} {number:?}"), x, y);
+        }
+    } } }
+    finish();
+    assert_eq!(told.len(), 3, "{told:?}");
+}
+
+/// A draft does not look into a write to a row that it shows in another partition. The main view does
+/// when the draft is promoted, if it lacks that row.
+#[test]
+fn a_draft_that_cannot_be_promoted_says_why() {
+    let Some(l) = libs() else { return };
+    for update in [vec![1, 2, 3], vec![1, 1, 128, 128, 128, 128, 16, 0, 4, 1, 1, 97, 1, 33, 0]] { for command in [false, true] {
+        let dirs = [room(), room()];
+        let e = [0, 1].map(|k| with_lib(l[k], || open(dirs[k].path()).unwrap()));
+        let on = |what: &str, f: &dyn Fn(&SyncbaseNativeEngine) -> String| { let (a, b) = (f(&e[0]), f(&e[1])); same(what, a, b.clone()); b };
+        let put = json!({ "op": "put", "model": "Board", "id": rid("b"), "fields": {}, "sync_groups": [], "partition": "p1" }).to_string();
+        let make = json!({ "op": "command", "name": "make", "model": "Card", "id": rid("a"), "payload": { "t": "Json", "v": json!({ "by": 2, "other": rid("m1"), "fail": null }).to_string() } });
+        let edit = json!({ "op": "crdtUpdate", "model": "Board", "id": rid("b"), "field": "body", "update": update });
+        let ops = if command { vec![make.clone(), edit] } else { vec![edit] };
+        let bad = json!({ "op": "batch", "model": "Board", "id": rid("b"), "ops": ops, "partition": "p2" }).to_string();
+        on("put", &|e| shown(&e.try_apply_local("w1".into(), put.clone())));
+        on("fork", &|e| shown(&e.try_create_overlay("draft".into(), true)));
+        on("command", &|e| shown(&e.try_apply_local_to_overlay("draft".into(), "w2".into(), make.to_string())));
+        let taken = on("edit", &|e| shown(&e.try_apply_local_to_overlay("draft".into(), "w3".into(), bad.clone())));
+        assert!(taken.starts_with("ok"), "{taken}");
+        let reject = json!({ "events": [], "rejected": [{ "clientEventId": "w1", "reason": "no" }], "headSeq": 0 }).to_string();
+        let gone = on("reject", &|e| shown(&e.try_apply_server_batch(reject.clone())));
+        assert!(gone.starts_with("ok"), "{gone}");
+        let why = on("promote", &|e| shown(&e.try_promote_overlay("draft".into())));
+        assert!(why.starts_with("error"), "{why}");
+    } }
+    finish();
+}
+
 /// Blood keeps the answer of `partitionSeqs` ready where it is short and simple.
 #[test]
 fn positions_of_odd_partitions_are_the_same() {
