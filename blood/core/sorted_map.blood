@@ -96,29 +96,36 @@ pub fn SortedMap.search<K: std.Ord, V>(m: SortedMap<K, V>, k: K) -> (Place, bool
 }
 
 /// Whether `k` is there.
-pub fn SortedMap.has_text<V>(m: SortedMap<str, V>, k: [u8]) -> bool { m.find_text(k).is_some() }
+pub fn SortedMap.has_text<V>(m: SortedMap<str, V>, k: [u8]) -> bool { m.search_text(k).1 }
 
-/// The entry of `k`, whose bytes it reads where they are; they are not known to be text.
+/// The entry of `k`.
 pub fn SortedMap.find_text<V>(m: SortedMap<str, V>, k: [u8]) -> Option<Place> {
+    let (p, found) = m.search_text(k)
+    if found { .Some(p) } else { .None }
+}
+
+/// `search` with fewer calls, for the maps that every write goes through. It reads the bytes of
+/// `k` where they are; they are not known to be text.
+pub fn SortedMap.search_text<V>(m: SortedMap<str, V>, k: [u8]) -> (Place, bool) {
     let (lo, hi) = (0u64, m.lows.len())
     while lo < hi {
         let mid = (lo + hi) >> 1
         if text_order(m.lows[mid], k) != .Greater { lo = mid + 1 } else { hi = mid }
     }
     let n = lo
-    if n == 0 { return .None }
+    if n == 0 { return (Place { chunk: 0, at: 0 }, false) }
     let keys = m.chunks[n - 1].keys
     lo = 0
     hi = keys.len()
     while lo < hi {
         let mid = (lo + hi) >> 1
         match text_order(keys[mid], k) {
-            .Equal => return .Some(Place { chunk: n - 1, at: mid })
+            .Equal => return (Place { chunk: n - 1, at: mid }, true)
             .Less => lo = mid + 1
             .Greater => hi = mid
         }
     }
-    .None
+    (m.place(n - 1, lo), false)
 }
 
 /// The entry of `k`.
@@ -260,7 +267,7 @@ priv fn split_off<T>(mut xs: Vec<T>, at: u64) -> Vec<T> {
 test "a key is found by its bytes" {
     let m = SortedMap.new<str, u64>()
     for i in 0..3000 { let _ = m.insert("key ${(i * 7919) % 3000 * 2}", i) }
-    for i in 0..6000 { assert m.find_text("key $i") == m.find("key $i") }
+    for i in 0..6000 { assert m.search_text("key $i") == m.search("key $i") }
     for k in ["", "key", "zzz"] { assert !m.has_text(k) }
     assert !SortedMap.new<str, u64>().has_text("a")
 }
