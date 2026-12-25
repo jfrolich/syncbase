@@ -125,7 +125,7 @@ pub unsafe extern "C" fn sb_engine_drop(h: u64) {
 pub fn local_write(r: &mut BinReader<'_>) -> Result<LocalWrite> {
     LocalWrite::from_json(&r.read_str()?).map_err(|e| Error::Serialization(e.to_string()))
 }
-fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
+pub fn pending(w: &mut BinWriter, list: &[PendingMutation]) {
     w.write_u32(list.len() as u32);
     for p in list {
         w.write_u64(p.local_seq);

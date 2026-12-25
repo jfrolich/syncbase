@@ -35,7 +35,7 @@ priv fn write_local(mut e: SyncbaseEngine, move cid: str, move op: MutationOp, o
     if overlay is .Some(name) { e.apply_local_to_overlay(name,move cid,LocalWrite { op })? } else { e.apply_local(move cid,LocalWrite { op })? }
 }
 priv fn write_batch(mut e: SyncbaseEngine, batch: ServerBatch, mut c: ReadCaches) -> Vec<AffectedRow>
-    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     std.mem.swap(mut c,mut e.caches)
     defer std.mem.swap(mut c,mut e.caches)
     e.apply_server_batch(batch)?
@@ -107,7 +107,7 @@ pub fn LiveTable.mutate(mut l: LiveTable, mut e: SyncbaseEngine, tab: u32, seq: 
     out
 }
 pub fn LiveTable.apply_server_batch(mut l: LiveTable, mut e: SyncbaseEngine, batch: ServerBatch, mut c: ReadCaches) -> Vec<AffectedRow>
-    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
+    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     if l.tabs.is_empty() { return write_batch(mut e,batch,mut c)? }
     let predicted = std.BTreeSet.new<RowKey>()
     let unknown = false

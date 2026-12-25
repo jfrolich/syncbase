@@ -12,6 +12,9 @@ priv struct EvictJob {
     /// The keys, ascending, if there is a segment to read.
     order: Vec<RowKey> = []
     replacement: Option<Vec<(RowKey,RowState)>> = .None
+    /// The head and the cursors of partitions to save with it.
+    cursors: Option<(u64,std.BTreeMap<str,u64>)> = .None
+    coverage: Option<Coverage> = .None
     generation: u64, changes: DocChanges
     phase: EvictPhase = .Scan
     todo: Vec<(StoredSegment,u8)> = []
@@ -151,17 +154,34 @@ priv fn op_has_command(op: MutationOp) -> bool {
     false
 }
 priv fn evict_pending(mut ov: OptimisticOverlay, keys: std.BTreeSet<RowKey>, allowed: Option<Vec<str>>, replacing: bool,
-    mut touched: Vec<RowKey>) -> bool {
+    mut touched: Vec<RowKey>, mut dropped: Vec<PendingMutation>) -> bool {
     let rebase = replacing
     keys.for_each { key => if ov.materialized.contains_key(key) { touched.push(key.clone()); rebase = true } }
-    if !replacing && ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }).len() != 0 { rebase = true }
+    if !replacing {
+        for p in move ov.drop_pending_where({ p => op_evicts(p.op,keys,allowed) }) {
+            rebase = true
+            // A draft forked from the default view holds copies of its writes.
+            if !dropped.any({ d => d.client_event_id == p.client_event_id }) { dropped.push(move p) }
+        }
+    }
     rebase || ov.pending.any({ p => op_has_command(p.op) })
 }
 
 priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>)
     needs { ObjectStore, WalStore } fails { Error, ObjectError } {
-    if j.rewritten.is_empty() && in_mem.is_empty() && j.replacement.is_none() { return }
+    // A revocation of groups does not name its partitions. Their cursors, and the groups that the
+    // replica holds, go in the same save, even when no row was of such a group.
+    let revoke = j.allowed.is_some() && (!e.manifest.partition_seqs.is_empty() || e.manifest.coverage.groups.is_some())
+    if j.rewritten.is_empty() && in_mem.is_empty() && j.replacement.is_none() && !revoke { return }
     let next = e.manifest.clone()
+    if revoke && j.allowed is .Some(allowed) {
+        next.partition_seqs.clear()
+        if next.coverage.groups.take() is .Some(held) {
+            let left = std.BTreeSet.new<str>()
+            while held.pop_first() is .Some(g) { if allowed.contains(g) { let _ = left.insert(move g) } }
+            next.coverage.groups = .Some(move left)
+        }
+    }
     if j.rewritten.is_empty() { next.generation += 1 } else {
         let ids: Vec<str> = []
         let adds: Vec<SegmentMeta> = []
@@ -192,8 +212,13 @@ priv fn evict_manifest(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKe
             ObjectStore.put(object,encode_rows(rows))?
             next.replay.push(ReplayRecord { seq: next.head_seq, kind: .Rows, object, count: rows.len() })
         }
-        for pair in rows { next.head_seq = std.num.max(next.head_seq,pair.1.updated) }
+        if j.coverage.is_none() { for pair in rows { next.head_seq = std.num.max(next.head_seq,pair.1.updated) } }
     }
+    if j.cursors.take() is .Some(cursors) {
+        next.head_seq = std.num.max(next.head_seq,cursors.0)
+        next.partition_seqs = move cursors.1
+    }
+    if j.coverage.take() is .Some(coverage) { next.coverage = move coverage }
     save_files(next,mut j.written)?
     e.manifest = move next
     if !j.rewritten.is_empty() { extend_delete_sets(mut e.deleted,j.changes.deleted()) }
@@ -212,10 +237,10 @@ priv fn evict_memory(mut e: SyncbaseEngine, mut j: EvictJob, in_mem: Vec<RowKey>
             mem_upsert(mut e,pair.0,pair.1)?
         }
     }
-    let rebase = evict_pending(mut e.overlay,j.keys,j.allowed,replacing,mut j.touched)
+    let rebase = evict_pending(mut e.overlay,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped)
     for name in move e.named.keys_cloned() {
         let .Some(ov) = e.named.remove(name) else { fail .Corrupt }
-        if evict_pending(mut ov,j.keys,j.allowed,replacing,mut j.touched) { rebase = true }
+        if evict_pending(mut ov,j.keys,j.allowed,replacing,mut j.touched,mut e.dropped) { rebase = true }
         let _ = e.named.insert(move name,move ov)
     }
     rebase

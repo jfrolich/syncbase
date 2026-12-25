@@ -1,7 +1,7 @@
 /** bun compare/engine.ts --rust rust.wasm --blood trial.wasm --seeds 20000 [--live no]: without live queries */
 import { arg, Engine, frame as rowsFrame, keyed, rid, rng, type Rng, row, same, W } from "./shared";
 import { misshapen, routed } from "./programs";
-import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, reusedImport } from "./histories";
+import { cachedReads, failedCommits, flushCursor, histories, keptFooters, lateSaves, loggedCommands, refusedSave, oddPages, reusedImport } from "./histories";
 import { liveHistories, manyRemote, repeatedKey, repeatedResult, unknownInBatch } from "./live_histories";
 import { applyCrdtDelta, type LiveResult, type LiveUpdateHeader } from "../../packages/client/src/host";
 import { decodeUpdateFrame, encodeRow } from "../../packages/client/src/row-codec";
@@ -100,14 +100,14 @@ function history(seed: number, r: Rng) {
   }
   function send(op: object, eventId: string, fault=-1) {
     const seq = head+1;
-    const event = {seq,clientEventId:eventId,op,partitionId:undefined};
+    const event = {seq,clientEventId:eventId,op,partitionId:r.pick(["p0","p1",undefined])};
     const batch = {events:[event,event,{...event,seq:seq-1}],headSeq:seq,rejected:[{clientEventId:"rejected",reason:"no"}]};
     run("server",2,new W().str(JSON.stringify(batch)),fault);
   }
   const title = {t:"String",v:`title ${seed}`}, put = {model:"m",id:a,op:"put",fields:{title}};
   const key = () => new W().str("m").str(r.pick(ids));
   const local = (id: string) => run("local",1,new W().str(id).str(JSON.stringify(routed(r,mutation(r,asked(r,r.pick(ids))),9))));
-  const hydrate = () => rowsFrame(ids.map(id=>keyed("m",id,row(r, []))));
+  const hydrate = () => rowsFrame(ids.map(id=>keyed("m",id,row(r))));
   if (seed%7===0) {
     run("emptyName",5,new W().str("").u8(0));
     run("missingDraft",7,new W().str(draft));
@@ -285,7 +285,7 @@ function liveHistory(seed: number, r: Rng) {
   subscribe(2,req(9,"rows",{},{confirmed:true}));
   run("holdRows",43,tab(2).u32(9));
   run("remoteRows",45,tab(2).u32(9).str(JSON.stringify({subId:9,ids:["remote"]}))
-    .bytes(rowsFrame([keyed("m","remote",row(r, [])),keyed("other","remote",row(r, []))])));
+    .bytes(rowsFrame([keyed("m","remote",row(r)),keyed("other","remote",row(r))])));
   drain(false);
   run("unsubscribeRemote",33,tab(2).u32(9)); tabs[1]!.requests.delete(9);
   run("hold",43,tab(2).u32(5));
@@ -299,7 +299,7 @@ function liveHistory(seed: number, r: Rng) {
   run("unsubscribe",33,tab(3).u32(3)); tabs[2]!.requests.delete(3);
   run(seed%2?"liveDiscard":"livePromote",seed%2?50:51,tab(3).str("draft"),true);
   run("liveEvict",39,tab(1).str("m").str(r.pick(ids)),true);
-  run("liveHydrate",38,tab(2).bytes(rowsFrame([keyed("m","x",row(r, []))])),true);
+  run("liveHydrate",38,tab(2).bytes(rowsFrame([keyed("m","x",row(r))])),true);
   run("invalidate",48,tab(1)); drain();
   run("liveStats",53,tab(1));
   for (const t of tabs) run("disconnect",31,tab(t.id));
@@ -326,21 +326,21 @@ for (let seed = start; seed < start + seeds; seed++) {
   };
   const frame = new W().str(JSON.stringify(header)).u32(n);
   for (let i=0;i<n;i++) frame.u32(r.int(4096)); // decoder ignores offsets, encoder recomputes them
-  for (let i=0;i<n;i++) frame.str("m").str(`${id}${i}`).raw(row(r, []));
+  for (let i=0;i<n;i++) frame.str("m").str(`${id}${i}`).raw(row(r));
   check(seed,"frames",1,frame.done());
   check(seed,"truncated",1,frame.done().subarray(0,r.int(frame.size)));
   const stages = new W().u8(seed%2).u8(6);
   for (let i=0; i<6; i++) {
     const seq = 3*i+1;
     const event = (seq: number) => ({seq, op:mutation(r,rid(r.pick(["a","b","c"]))),
-      partitionId:undefined, syncGroups:r.pick([undefined,["g"],[]])});
+      partitionId:r.pick([undefined,"p0","p1"]), syncGroups:r.pick([undefined,["g"],[]])});
     const first = event(seq);
     const events = [first,event(seq+1),first,event(seq),event(seq+2)];
     stages.str(JSON.stringify({events,headSeq:seq+r.int(5)}));
     count("stagedBatches");
   }
   check(seed,"staging",3,stages.done());
-  const event = {seq:1,clientEventId:"c",op:mutation(r,rid("a")),syncGroups:["g"]};
+  const event = {seq:1,clientEventId:"c",op:mutation(r,rid("a")),partitionId:"p",syncGroups:["g"]};
   const odd = misshapen({events:[event],headSeq:1,rejected:[{clientEventId:"x",reason:"no"}]},r);
   check(seed,"misshapen",3,new W().u8(0).u8(1).str(odd).done());
   check(seed,"overlays",2,overlay(r));
@@ -348,6 +348,7 @@ for (let seed = start; seed < start + seeds; seed++) {
   if (live) liveHistory(seed,r);
   if (seed%4===0) flushCursor(both,count,seed);
   histories(both,count,seed);
+  oddPages(both,count,seed);
   if (live) liveHistories(both,count,seed);
 }
 console.log(`same answers over ${seeds} seeds:`, JSON.stringify(counts));

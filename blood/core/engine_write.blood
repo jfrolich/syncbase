@@ -90,12 +90,13 @@ priv fn push_over(mut ov: OptimisticOverlay, mem: MemStack, m: Manifest, t: Tran
     ov.push_local(move id,move write,m.head_seq,schema,commands,{ key => pending_base(mem,m,t,mut c,key,mut broken) })?
 }
 priv fn stage_batch_over(batch: ServerBatch, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor, commands: CommandRegistry,
-    unlogged: bool, mut broken: Option<ObjectError>) -> StagedBatch needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
-    stage_batch(batch,m,unlogged,schema,commands,{ key => resolve_write(mem,m,t,mut c,key,mut broken) })?
+    how: Staging, mut broken: Option<ObjectError>) -> StagedBatch needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
+    stage_batch(batch,m,how,schema,commands,{ key => resolve_write(mem,m,t,mut c,key,mut broken) })?
 }
 priv fn stage_event_over(mut staged: StagedRows, ev: CommittedEvent, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, schema: SchemaDescriptor,
     commands: CommandRegistry, mut broken: Option<ObjectError>) -> Vec<MutationOp> needs { ObjectStore, BlockHost, CommandHost, CrdtHost } fails { Error } {
-    stage_event(mut staged,ev,schema,commands,m.replica,{ key => resolve_write(mem,m,t,mut c,key,mut broken) })?
+    let clashes = Clashes {}
+    stage_event(mut staged,ev,schema,commands,m.replica,mut clashes,{ key => resolve_write(mem,m,t,mut c,key,mut broken) })?
 }
 priv fn hydration_over(rows: Vec<(RowKey,RowState)>, mem: MemStack, m: Manifest, t: Transformer, mut c: ReadCaches, mut broken: Option<ObjectError>) -> Vec<ResolvedRow>
     needs { ObjectStore, BlockHost } fails { Error } {
@@ -184,20 +185,6 @@ pub fn SyncbaseEngine.promote_overlay(mut e: SyncbaseEngine, name: str) -> (Vec<
     (move promoted,affected_rows(mut e,.None,move touched)?)
 }
 
-pub fn SyncbaseEngine.apply_server_batch(mut e: SyncbaseEngine, batch: ServerBatch) -> Vec<AffectedRow>
-    needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
-    e.finish_replay()?
-    check_log(e)?
-    let broken: Option<ObjectError> = .None
-    let result = try stage_batch_over(batch,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,e.schema,e.commands,e.unlogged,mut broken)
-    let .Ok(staged) = move result else { store_failure(broken)?; fail Error.Corrupt }
-    if staged.log is .Some(log) { save_head(mut e,staged.head,log)? }
-    else { save_head(mut e,staged.head,batch.events)? }
-    let touched = commit_staged(mut e,move staged.changes)?
-    rebase_overlays(mut e,mut touched,staged.settled)?
-    affected_rows(mut e,.None,move touched)?
-}
-
 pub fn SyncbaseEngine.commit_authoritative(mut e: SyncbaseEngine, move id: Option<str>, move op: MutationOp) -> CommittedEvent
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError } {
     e.finish_replay()?
@@ -219,11 +206,22 @@ priv fn hydrate_decoded(mut e: SyncbaseEngine, move rows: Vec<(RowKey,RowState)>
     needs { ObjectStore, BlockHost, CommandHost, WalStore, CrdtHost } fails { Error, ObjectError, StoreError } {
     e.finish_replay()?
     for (key,row) in rows { if !CrdtHost.accepts_row(e.schema,key.model,row) { fail Error.Corrupt } }
+    let given = rows.len()
+    let clashes = Clashes {}
+    let (merging,replacing) = settle_clashes(mut e,move rows,mut clashes)?
+    let whole: Option<[u8]> = if merging.len() == given { frame } else { .None }
+    let extra: Vec<RowKey> = []
+    if !replacing.is_empty() {
+        e.finish_jobs()?
+        for row in move publish_rows(mut e,[],move replacing,.None,.None)? { extra.push(move row.key) }
+    }
+    e.clashes.report(move clashes)
     let broken: Option<ObjectError> = .None
-    let result = try hydration_over(rows,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,mut broken)
+    let result = try hydration_over(merging,mem_stack(e.frozen,e.memtable),e.manifest,e.transformer,mut e.caches,mut broken)
     let .Ok(bases) = move result else { store_failure(broken)?; fail Error.Corrupt }
-    let touched = log_hydration(mut e,rows,frame,head,advance)?
-    merge_hydrated(mut e,move rows,move bases)?
+    let touched = log_hydration(mut e,merging,whole,head,advance)?
+    touched.append_cloned(extra)
+    merge_hydrated(mut e,move merging,move bases)?
     run_due_jobs(mut e)?
     after_rebase(mut e,move touched)?
 }

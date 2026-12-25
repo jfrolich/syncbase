@@ -55,7 +55,8 @@ priv fn replay_in(mut e: SyncbaseEngine, mut left: Unreplayed, mut cache: ReadCa
         let staged = StagedRows {}
         let mem = mem_stack(e.frozen,e.memtable)
         // What is stored is stored: a store of the Rust version opens with all it holds.
-        provide { CrdtHost.None } { let _ = stage_event(mut staged,event,e.schema,e.commands,e.manifest.replica,{ key =>
+        let clashes = Clashes {}
+        provide { CrdtHost.None } { let _ = stage_event(mut staged,event,e.schema,e.commands,e.manifest.replica,mut clashes,{ key =>
             resolve_write(mem,e.manifest,e.transformer,mut cache,key,mut broken)
         })? }
         let _ = commit_staged(mut e,move staged)?

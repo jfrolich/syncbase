@@ -29,6 +29,9 @@ pub struct SyncbaseEngine {
     unlogged: bool = false
     followup: Option<JobRequest> = .None
     defer_jobs: bool = false
+    priv clashes: Clashes = Clashes {}
+    /// Pending writes that went with their row.
+    priv dropped: Vec<PendingMutation> = []
 }
 
 pub fn SyncbaseEngine.set_rows_only(mut e: SyncbaseEngine, rows_only: bool) fails { Error } {
@@ -50,6 +53,8 @@ pub fn SyncbaseEngine.is_replica(e: SyncbaseEngine) -> bool { e.manifest.replica
 pub fn SyncbaseEngine.head_seq(e: SyncbaseEngine) -> u64 { e.manifest.head_seq }
 pub fn SyncbaseEngine.schema_version(e: SyncbaseEngine) -> u32 { e.manifest.schema_version }
 pub fn SyncbaseEngine.set_schema_version(mut e: SyncbaseEngine, version: u32) needs { WalStore } fails { ObjectError } {
+    // The rows are of the old schema: the server sends them again.
+    if e.manifest.schema_version != std.num.max(version,1) { e.manifest.coverage.groups = .None }
     e.manifest.schema_version = std.num.max(version,1)
     WalStore.save_manifest(e.manifest)?
 }

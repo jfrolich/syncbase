@@ -138,7 +138,7 @@ pub fn LocalWrite.parse(j: Json) -> LocalWrite fails { Error } {
         if !(r is .Object(_)) { fail .Corrupt }
         w.route = .Some(Route { partition: optional_string(r, "partition")?, data_partition: optional_string(r, "dataPartition")? })
     }
-    if j.lend("localSeq")? is .Some(n) && !(n is .Null) { w.local_seq = .Some(n.unsigned()?) }
+    w.local_seq = optional_count(j, "localSeq")?
     w
 }
 pub fn CommittedEvent.to_json(e: CommittedEvent) -> str {
@@ -154,6 +154,27 @@ pub fn CommittedEvent.parse(j: Json) -> CommittedEvent fails { Error } {
     CommittedEvent { seq: j.member("seq")?.unsigned()?, client_event_id: optional_string(j, "clientEventId")?,
         op: MutationOp.parse(j.need("op")?)?, sync_groups: optional_strings(j, "syncGroups")?,
         partition_id: optional_string(j, "partitionId")? }
+}
+priv fn optional_count(j: Json, key: str) -> Option<u64> fails { Error } {
+    if j.lend(key)? is .Some(x) && !(x is .Null) { .Some(x.unsigned()?) } else { .None }
+}
+pub fn ServerBatch.parse(j: Json) -> ServerBatch fails { Error } {
+    let b = ServerBatch { head_seq: j.member("headSeq")?.unsigned()?
+        events: j.each("events", false, { e => CommittedEvent.parse(e)? })?
+        rejected: j.each("rejected", true, { x => RejectedEvent { client_event_id: x.string_field("clientEventId")?, reason: x.string_field("reason")? } })?
+        evicted_keys: j.each("evictedKeys", true, { x => Eviction { key: RowKey { model: x.string_field("model")?, id: x.string_field("id")? },
+            partition_id: optional_string(x, "partitionId")?, seq: optional_count(x, "seq")? } })? }
+    if j.lend("sourceFiltered")? is .Some(x) {
+        let .Bool(on) = x else { fail .Corrupt }
+        b.source_filtered = on
+    }
+    if j.lend("partitionSeqs")? is .Some(x) && !(x is .Null) {
+        let .Object(entries) = x else { fail .Corrupt }
+        let seqs = std.BTreeMap.new<str,u64>()
+        for pair in entries { seqs.insert(pair.0.clone(), pair.1.unsigned()?) }
+        b.partition_seqs = .Some(move seqs)
+    }
+    b
 }
 pub struct EpochWalBatch {
     batch_id: str, epoch: u64, batch_num: u64, first_seq: u64, last_seq: u64, events: Vec<CommittedEvent>
