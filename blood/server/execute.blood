@@ -23,7 +23,7 @@ priv fn execute(e: syncbase.core.SyncbaseEngine, mut c: syncbase.core.ReadCaches
 
 fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<str>, analyze: bool, version: u32, binary: bool) -> Answer needs { std.sys.Fs, std.sys.Clock } {
     let head: u64 = 0
-    let answer = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+    let answer = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
         s.look { e,mut c => head = e.head_seq(); try { Answer.of(execute(e,mut c,kind,spec,groups,analyze,version,binary)?) } catch {
             syncbase.core.QueryError.Invalid | syncbase.core.QueryError.Limit | syncbase.core.QueryError.UnknownModel => Answer.refuse(400,"invalid query")
             syncbase.core.Error.Corrupt | syncbase.core.Error.Eof | syncbase.core.Error.InvalidTag | syncbase.core.Error.Checksum |
@@ -37,7 +37,7 @@ fn Space.read(s: Space, kind: str, spec: syncbase.core.QuerySpec, groups: Vec<st
 fn Space.read_now(s: Space, kind: str, body: ReadBody, groups: Vec<str>, version: u32, binary: bool) -> Option<Out> {
     if s.failed.load(.Acquire) { return .None }
     let head: u64 = 0
-    let got: Option<Option<Option<Out>>> = provide { InMemory, syncbase.core.BlockHost.None } {
+    let got: Option<Option<Option<Out>>> = provide { InMemory, SharedBlocks(s.blocks) } {
         s.caches.try_lend { mut c => s.engine.try_read { e =>
             c.settle(e.manifest)
             head = e.head_seq()

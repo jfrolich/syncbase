@@ -28,11 +28,17 @@ priv fn slice(s: Space, mut e: syncbase.core.SyncbaseEngine, opts: Options, mut 
         if req == .Flush { force = false }
         provide { NoCommands } { if !e.start_job(move req)? { return false } }
     }
+    let generation = e.manifest.generation
+    let before: Vec<str> = [g.id.clone() for g in e.manifest.segments]
     let now = std.sys.Clock.now()
     let end = now+std.num.min((std.u64.MAX-now)/1000,std.num.max(opts.job_step_us,1u64))*1000
     let budget = syncbase.core.StepBudget.timed(end)
     provide { EngineWal(s.log), NoCommands, syncbase.core.CrdtHost.Yjs, Deadline(s.urgent,if whole { end } else { now+(end-now)/2 }) } {
         let _ = e.step_job(mut budget)?
+    }
+    if e.manifest.generation != generation {
+        let left: Vec<str> = [g.id.clone() for g in e.manifest.segments]
+        for id in before { if !left.contains(id) { s.blocks.forget(id) } }
     }
     let _ = e.reclaim_step(256)?
     true
@@ -47,7 +53,7 @@ fn Space.step(s: Space, opts: Options, mut force: bool) -> Option<bool> needs { 
         std.sys.Clock.sleep(std.time.Duration { ns: 20000 })
         late = std.sys.Clock.now() >= until
     }
-    let more = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+    let more = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
         s.engine.write { mut e =>
             let result: Option<bool> = try slice(s,mut e,opts,mut force,late)
             result

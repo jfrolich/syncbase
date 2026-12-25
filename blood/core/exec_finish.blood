@@ -110,7 +110,11 @@ fn IndexExecution.unknown_ids(e: IndexExecution, c: ReadCaches) -> DocSet64 {
 
 /// Where a document's row id is: a place in a table, or a row in memory.
 @derive(Copy)
-struct IdPlace { table: u64, pos: u64 }
+struct IdPlace {
+    table: u64, pos: u64
+    /// The first bytes in which the ids of a list differ, if `mark_starts` was there, or 0.
+    start: u64 = 0
+}
 const IN_MEMORY: u64 = std.u64.MAX
 
 @inline
@@ -123,10 +127,41 @@ fn IndexExecution.id_place(e: IndexExecution, doc: u64, mut hints: Vec<u64>, c: 
 @inline
 priv fn id_at(p: IdPlace, t: TailRows, c: ReadCaches) -> view str from { t, c } { if p.table == IN_MEMORY { t.id(p.pos) } else { c.doc_id(p.table, p.pos) } }
 
+/// The first eight bytes of an id as a number that orders as they do.
+@inline
+fn id_start(b: [u8]) -> u64 {
+    if b.len() >= 8 { return std.bytes.load_u64_le(b, 0).swap_bytes() }
+    let out: u64 = 0
+    for i in 0..b.len() { out |= b[i].to_u64() << (56 - 8 * i) }
+    out
+}
+/// How many of the first `most` bytes are the same in both.
+@inline
+fn same_start(a: [u8], b: [u8], most: u64) -> u64 {
+    let n = std.num.min(most, std.num.min(a.len(), b.len()))
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// Prepare documents for a sort by id. To look up two ids for every comparison takes longer, and
+/// many ids begin alike, for instance with the time.
+priv fn mark_starts(mut list: Vec<Known>, t: TailRows, c: ReadCaches) {
+    if list.len() < 16 { return }
+    let first: [u8] = id_at(list[0].id, t, c)
+    let same = first.len()
+    for k in list { same = same_start(first, id_at(k.id, t, c), same) }
+    for k in mut list {
+        let id: [u8] = id_at(k.id, t, c)
+        k.id.start = id_start(id[same..])
+    }
+}
+
 /// The order of two row ids. The ids of a table that is one run ascend with their places.
 @inline
 priv fn compare_ids(a: IdPlace, b: IdPlace, t: TailRows, c: ReadCaches) -> Ordering {
     if a.table == b.table && a.table != IN_MEMORY && c.tables.at(a.table) is .Some(x) && x.runs.len() == 1 { return a.pos.cmp(b.pos) }
+    if a.start != b.start && a.start != 0 && b.start != 0 { return a.start.cmp(b.start) }
     id_at(a, t, c).cmp(id_at(b, t, c))
 }
 
@@ -227,6 +262,7 @@ fn IndexExecution.rank_known(e: IndexExecution, docs: DocSet64, keep: u64, t: Ta
         let k = e.known(d, id, mut h)
         if e.is_after(k, t, c) { best.push(k, { a, b => e.compare_known(a, b, t, c) }) }
     }
+    if by_id { mark_starts(mut best.items, t, c) }
     best.finish({ a, b => e.compare_known(a, b, t, c) })
 }
 

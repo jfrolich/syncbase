@@ -1,6 +1,7 @@
 namespace syncbase.server
 
-/// The caches of one reader, and the segments they may hold blocks of.
+/// The caches of one reader, and the segments they may hold blocks of. Half may go to index blocks and
+/// half to lists, since the blocks of rows are in `Blocks` but for those of scans.
 struct Cached {
     reads: syncbase.core.ReadCaches
     bytes: u64
@@ -10,13 +11,13 @@ struct Cached {
     home: u64 = 0
     strangers: u64 = 0
 }
-fn Cached.new(bytes: u64) -> Cached { Cached { reads: syncbase.core.ReadCaches.pooled(bytes), bytes } }
+fn Cached.new(bytes: u64) -> Cached { Cached { reads: syncbase.core.ReadCaches.pooled(bytes,2), bytes } }
 
 /// Forget the segments that left the store since these caches were last used.
 fn Cached.settle(mut c: Cached, m: syncbase.core.Manifest) {
     if m.generation == c.generation { return }
     // A read that failed may have left entries pinned.
-    if c.reads.pinned() > 0 { c.reads = syncbase.core.ReadCaches.pooled(c.bytes) }
+    if c.reads.pinned() > 0 { c.reads = syncbase.core.ReadCaches.pooled(c.bytes,2) }
     let live: Vec<str> = [s.id.clone() for s in m.segments]
     for id in c.segments { if !live.contains(id) { let _ = c.reads.forget_segment(id) } }
     c.reads.footers.prune(m)

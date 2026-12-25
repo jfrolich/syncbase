@@ -104,7 +104,7 @@ layer InMemory: syncbase.core.ObjectStore {
 /// A point read that waits for nothing, or `None`.
 fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u32, binary: bool) -> Option<Out> {
     if s.failed.load(.Acquire) { return .None }
-    let seen: Option<Option<(Option<syncbase.core.Packed>,u64)>> = provide { InMemory, syncbase.core.BlockHost.None } {
+    let seen: Option<Option<(Option<syncbase.core.Packed>,u64)>> = provide { InMemory, SharedBlocks(s.blocks) } {
         let got = s.caches.try_lend { mut c => s.engine.try_read { e =>
             c.settle(e.manifest)
             let row: Option<Option<syncbase.core.Packed>> = try e.confirmed_view().get(model,id,mut c.reads)
@@ -116,12 +116,15 @@ fn Space.point_here(s: Space, model: str, id: str, groups: Vec<str>, version: u3
     let value = point_value(s,(seen?)?,model,id,groups,version,binary,mut head)
     if s.head() < head { .None } else { value }
 }
-/// What `Space.delta` tells a client that has every event, or `None`.
-fn Space.nothing_after(s: Space, after: u64, binary: bool) -> Option<Out> {
+/// What `Space.delta` tells a client that has every event, or one whose next event neither memory
+/// nor the log has any more. `None` for others, or if a lock is taken.
+fn Space.no_events_after(s: Space, after: u64, binary: bool) -> Option<Out> {
     let head = s.head()
-    if after < head || s.failed.load(.Acquire) { return .None }
+    if s.failed.load(.Acquire) { return .None }
+    let lost = after < head
+    if lost && !((s.recent.try_read { r => after < r.covered })? && (s.log.try_with { mut w => w.begins_after(after) })?) { return .None }
     let b = Batch.new(binary,head)
-    b.delta = .Some((false,false))
+    b.delta = .Some((lost,false))
     let o = Out.message(binary)
     o.batch(b)
     .Some(o)
@@ -134,12 +137,12 @@ fn read_call(s: Space, user: User, call: Call, binary: bool, opts: Options) -> A
             let batch: Option<Batch> = try s.delta(after,through,user.sync_groups,slices,limit,binary)
             if batch is .Some(b) { let o = Out.message(binary); o.batch(b); .Some(o) } else { .None }
         }
-        .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+        .Bootstrap(models) => provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
             s.look { e,mut c => { head = e.head_seq(); let o: Option<Out> = try bootstrap(e,mut c,models,user.sync_groups,opts.schema_version,binary); o } }
         }
         .Point(model,id) => {
             // Decode and format the row after others have the engine again.
-            let found: Option<(Option<syncbase.core.Packed>,u64)> = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), syncbase.core.BlockHost.None } {
+            let found: Option<(Option<syncbase.core.Packed>,u64)> = provide { syncbase.native_store.FsObjectStore(s.objects.clone()), SharedBlocks(s.blocks) } {
                 s.look { e,mut c =>
                     let row: Option<Option<syncbase.core.Packed>> = try e.confirmed_view().get(model,id,mut c)
                     if move row is .Some(r) { .Some((move r,e.head_seq())) } else { .None }

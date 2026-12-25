@@ -36,7 +36,10 @@ fn Recent.each_after(r: Recent, after: u64, head: u64, most: u64, f: |History| -
 struct Space {
     id: str
     objects: str
-    /// Decoded blocks: one set per reader, since a read changes them.
+    /// Decoded blocks of rows, for the writer, the jobs and all readers. Their locks are held for a
+    /// moment, under any of the others.
+    blocks: Blocks
+    /// What else reads keep, and the blocks of scans: one set per reader, since a read changes them.
     caches: Caches
     /// Only the writer uses these two.
     known: std.sync.Mutex<Known>
@@ -76,7 +79,7 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     syncbase.native_store.sync_dir(path)?
     let engine = recover(log,objects,opts)?
     engine.set_defer_jobs(true)
-    engine.set_block_cache_bytes(opts.cache_bytes/4)
+    engine.set_block_cache_bytes(opts.cache_bytes/16)
     let replayed = log.with { mut w => try w.read_history(0) }
     let .Ok(events) = move replayed else { fail .Storage }
     let head = engine.head_seq()
@@ -88,12 +91,13 @@ fn Space.open(root: str, id: str, opts: Options) -> Space from {} needs { std.sy
     old.each(head) { id => known.add_id(id) }
     log.with { mut w => for h in events { w.ids.keep(h.event) } }
     for h in move events { known.add(h.event); recent.remember(move h,opts.delta_retain) }
-    Space { id: id.clone(), objects, caches: Caches.new(opts.readers,opts.cache_bytes/8*5),
-        known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/8)),
+    Space { id: id.clone(), objects, blocks: Blocks.new(opts.cache_bytes/2), caches: Caches.new(opts.readers,opts.cache_bytes/8*3),
+        known: std.sync.Mutex.new(move known), warm: std.sync.Mutex.new(Cached.new(opts.cache_bytes/16)),
         engine: Gate.new(move engine), log, recent: Gate.new(move recent), settled: std.sync.Atomic.new(head) }
 }
 fn Space.close(move s: Space) needs { std.sys.Fs } {
-    match s { Space { caches, known, warm, engine, log, syncer, recent, .. } => {
+    match s { Space { blocks, caches, known, warm, engine, log, syncer, recent, .. } => {
+        blocks.close()
         caches.close()
         let _ = known.into_inner()
         let _ = warm.into_inner()

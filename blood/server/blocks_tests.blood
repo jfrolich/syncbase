@@ -1,0 +1,62 @@
+namespace syncbase.server
+
+priv fn block_of(name: str, weight: u64) -> syncbase.core.Block {
+    let id = std.bytes.Bytes.new()
+    id.push_str(name)
+    let end = id.len().to_u32()
+    let row = syncbase.core.Packed.encode(syncbase.core.RowState.absent())
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(row.bytes)
+    let rec = syncbase.core.Record { model: 0, id: 0, id_end: end, shared: 0, parent: 0, at: 0, len: row.bytes.len().to_u32(), visible: false, crdts: false, doc: .Some(7) }
+    syncbase.core.Block { models: ["m"], rows: [rec], weight, text, ids: id }
+}
+priv fn has(b: Blocks, segment: str, i: u64) -> bool { !(b.find(segment,i,syncbase.core.RowKey { model: "m", id: "r$i" }) is .NoBlock) }
+
+test "shared blocks stay within their budget, are found by name, and go with their segment" {
+    let b = Blocks.new(16*100)
+    defer b.close()
+    for i in 0..400u64 {
+        b.keep("a",i,block_of("r$i",10))
+        // Whoever comes second changes nothing.
+        b.keep("a",i,block_of("other",10))
+        assert b.find("a",i,syncbase.core.RowKey { model: "m", id: "r$i" }) is .Row(_)
+        assert b.find("a",i,syncbase.core.RowKey { model: "m", id: "zz" }) is .NoRow
+        assert !has(b,"b",i)
+    }
+    b.keep("a",1000,block_of("big",101))
+    assert !has(b,"a",1000)
+    let n: u64 = 0
+    for i in 0..400u64 { if has(b,"a",i) { n += 1 } }
+    assert n > 100 && n <= 160
+    b.keep("b",1,block_of("r1",10))
+    b.forget("a")
+    for i in 0..400u64 { assert !has(b,"a",i) }
+    assert has(b,"b",1)
+    let weight: u64 = 0
+    for i in 0..b.shelves.len() { weight += b.shelves[i].with { mut s => { assert s.places.len() == s.list.len(); s.weight } } }
+    assert weight == 10
+}
+test "blocks used since the last round outlive others" {
+    let b = Blocks.new(16*20)
+    defer b.close()
+    // Two that share a shelf, and then others on it.
+    let same: Vec<u64> = []
+    for i in 0..200u64 { if hash_of("a",i) % SHELVES == hash_of("a",0) % SHELVES { same.push(i) } }
+    b.keep("a",same[0],block_of("r${same[0]}",10))
+    b.keep("a",same[1],block_of("r${same[1]}",10))
+    assert has(b,"a",same[0])
+    b.keep("a",same[2],block_of("r${same[2]}",10))
+    assert has(b,"a",same[0]) && !has(b,"a",same[1]) && has(b,"a",same[2])
+}
+test "a block with the hash of another is not taken for it" {
+    let b = Blocks.new(16*100)
+    defer b.close()
+    b.keep("a",0,block_of("r0",10))
+    let shelf = hash_of("a",0) % SHELVES
+    let other: u64 = 1
+    while hash_of("a",other) % SHELVES != shelf { other += 1 }
+    // As if both had the same hash.
+    b.shelves[shelf].with { mut s => s.places.insert(hash_of("a",other),0) }
+    assert b.find("a",0,syncbase.core.RowKey { model: "m", id: "r0" }) is .Row(_)
+    assert b.find("a",other,syncbase.core.RowKey { model: "m", id: "r0" }) is .NoBlock
+}
