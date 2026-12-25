@@ -1107,6 +1107,13 @@ export class SharedSyncbaseHost {
     this._asks.add(asking);
   }
 
+  /** `askWindow` for a view that shows a result: offline it keeps that for as long as it waits for an answer. */
+  private askAgain(tab: TabSession, w: WaitingSub): void {
+    if (this._sync.wantsOnline()) return this.askWindow(tab, w);
+    w.due = true;
+    this.answerWithin(tab, w);
+  }
+
   /** The view shows what the replica gives instead of waiting for an answer. */
   private unanswered(tab: TabSession, w: WaitingSub): void {
     if (tab.remoteSubs.get(w.req.subId) === w && tab.liveTab !== undefined) this._opfsHost?.engine?.liveUnanswered?.(tab.liveTab, w.req.subId);
@@ -1174,7 +1181,7 @@ export class SharedSyncbaseHost {
         if (!w.catchUp) continue;
         w.catchUp = false;
         if (this._opfsHost && this._sync.sliceLoaded(this._opfsHost, w.slice)) ready.push(w.slice);
-        else this.askWindow(tab, w);
+        else this.askAgain(tab, w);
       }
     }
     if (ready.length > 0) this.slicesReady(ready);
@@ -1210,12 +1217,7 @@ export class SharedSyncbaseHost {
         // Its rows left the replica: no page continues from it until the server answered it again.
         w.page = undefined;
         tab.remoteSubs.set(subId, w);
-        if (this._sync.wantsOnline()) this.askWindow(tab, w);
-        else {
-          // Asked once a tab is online again.
-          w.due = true;
-          this.answerWithin(tab, w);
-        }
+        this.askAgain(tab, w);
       }
     }
   }

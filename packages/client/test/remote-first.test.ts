@@ -1101,6 +1101,37 @@ describe("views of partial models never download their slice (RFC 0004 section 6
     close();
   }, 60_000);
 
+  test("a view keeps its rows while the new host of an offline tab loads the replica again", async () => {
+    const { srv, opfs, host, store, quiet, close } = setup();
+    await store.connect();
+    await quiet();
+    const view = watch(() => engView(store)().length);
+    await quiet();
+    await store.flushPersistence();
+    store.disconnect();
+    await quiet();
+    // The server's log no longer reaches back to the replica.
+    srv.commit([put(rid("later"), "des", 9)]);
+    srv.trimmedBelow = srv.seq;
+    host.host.dispose();
+    const next = open(srv, opfs);
+    store._rebindHost(next.host.connect());
+    await next.quiet();
+    await next.host.host.sync.loadPartial([{ model: "Issue", indexName: "teamId", keyValue: "des" }]);
+    for (let i = 0; i < 3; i++) {
+      await next.quiet();
+      await store.settled();
+    }
+    expect(next.transport.calls.bootstrap).toBe(1);
+    await store.connect();
+    await next.quiet();
+    await store.settled();
+    expect(new Set(view.values.filter((v) => v !== "pending"))).toEqual(new Set([10]));
+    view.stop();
+    next.close();
+    close();
+  });
+
   test("a where() collection is a page of its slice: loadMore() grows it, and the slice is never downloaded", async () => {
     const { srv, transport, store, quiet, held, close } = setup();
     await store.connect();
