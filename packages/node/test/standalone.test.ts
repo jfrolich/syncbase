@@ -138,6 +138,36 @@ describe("@syncbase/node standalone self-hosted server", () => {
     }
   });
 
+  test("syncGroupTemplates keep a row from users outside its group", async () => {
+    @model({ name: "TeamNote", syncGroupTemplates: ["team:{teamId}"] })
+    class TeamNote extends Model {
+      @field() accessor teamId = "";
+    }
+    const dir = mkdtempSync(path.join(os.tmpdir(), "syncbase-templates-"));
+    const srv = await createStandaloneSyncbaseServer({
+      workspaceId: "org", models: [TeamNote], dataDir: dir, port: 0,
+      authenticate: (req) => {
+        const team = req.headers.get("x-user") ?? new URL(req.url).searchParams.get("user")!;
+        return { workspaceId: "org", userId: team, syncGroups: [`team:${team}`] };
+      },
+    });
+    const store = transportStore({
+      models: [TeamNote], transport: new WebSocketSyncTransport({ baseUrl: srv.url, userId: "eng" }), userId: "eng", syncGroups: ["team:eng"],
+    });
+    const ids = async (team: string) => (await new WebSocketSyncTransport({ baseUrl: srv.url, userId: team }).fetchBootstrap([`team:${team}`])).rows.map((r) => r.key.id);
+    try {
+      await store.connect();
+      await store.create(TeamNote, { teamId: "eng" }, { id: rid("note") }).save();
+      await until(() => store.pendingCount === 0, "commit", 1000);
+      expect(await ids("eng")).toEqual([rid("note")]);
+      expect(await ids("sales")).toEqual([]);
+    } finally {
+      store.dispose();
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a browser on another origin may send every header the client sends", async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "syncbase-node-test-"));
     const secret = "node-adapter-test-secret";
