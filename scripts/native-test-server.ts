@@ -7,7 +7,8 @@
  * closes its sockets, `/:id/flush` moves the log to segments (a client behind it must bootstrap
  * again), `/:id/revoke?user=&group=` takes a group away, `/:id/groups?user=&groups=` sets the
  * groups a user has from the next request on, without telling the ones connected; with `&once=`
- * only for the next request whose path ends so.
+ * only for the next request whose path ends so. `/:id/disconnect?user=` ends a user's connections;
+ * with `&refuse=1` the server refuses the user from then on.
  *
  * A standalone workspace has a room for each `Chat`, with its `Line` rows. The command `ask`
  * on a line starts a job that streams `He`, `Hell` and commits `Hello` once `/:id/finish` is
@@ -67,14 +68,14 @@ const resolver: PartitionResolver = {
   partitionsForUser: () => PARTITIONS,
 };
 /** The groups of each user, when not both teams. */
-type Members = Map<string, string[]> & { once?: { user: string; path: string; groups: string[] } };
+type Members = Map<string, string[]> & { once?: { user: string; path: string; groups: string[] }; refused?: string };
 /** `outsider` is unknown. */
 const authenticator = (members: Members) => (req: Request): AuthenticatedUser | null => {
   const query = new URL(req.url).searchParams;
   const userId = query.get("user") ?? req.headers.get("x-user");
   const until = (query.get("token") ?? req.headers.get("authorization") ?? "").split("until:")[1];
   const expiresAt = until ? Number(until) : undefined;
-  if (!userId || userId === "outsider" || (expiresAt && expiresAt <= Date.now())) return null;
+  if (!userId || userId === "outsider" || userId === members.refused || (expiresAt && expiresAt <= Date.now())) return null;
   const once = members.once?.user === userId && new URL(req.url).pathname.endsWith(members.once.path) ? members.once.groups : undefined;
   if (once) members.once = undefined;
   return { workspaceId: "ws", userId, syncGroups: once ?? members.get(userId) ?? GROUPS, expiresAt };
@@ -176,6 +177,11 @@ const control = Bun.serve({
     if (action === "cut") workspace.fanout().closeAllSockets();
     else if (action === "flush") await workspace.flush();
     else if (action === "revoke") await workspace.fanout().revokeSyncGroups(url.searchParams.get("user")!, [url.searchParams.get("group")!]);
+    else if (action === "disconnect") {
+      const user = url.searchParams.get("user")!;
+      if (url.searchParams.has("refuse")) workspace.members.refused = user;
+      workspace.fanout().disconnectUser(user);
+    }
     else if (action === "groups") {
       const user = url.searchParams.get("user")!, groups = url.searchParams.get("groups")!.split(",").filter(Boolean), path = url.searchParams.get("once");
       if (path) workspace.members.once = { user, path, groups };

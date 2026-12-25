@@ -458,6 +458,11 @@ class SyncbaseSyncTest {
         control("revoke?user=carl&group=team:b")
         until("the rows of a group taken away leave") { bob.count("Task") == 0 }
         assertEquals(2, ann.count("Task"))
+        control("disconnect?user=ann")
+        until("all rows leave") { ann.count("Task") == 0 }
+        until("the server still accepts ann: they come back") { ann.count("Task") == 2 }
+        control("disconnect?user=ann&refuse=1")
+        until("the server refuses ann") { ann.count("Task") == 0 && ann.lastError.value.toString().contains("401") }
     }
 
     @Test
