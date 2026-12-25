@@ -33,6 +33,7 @@ Mac, use Xcode 16.4 or newer: 16.0 cannot link what Blood builds. `.agents/setup
 cd blood && blood check && blood lint && blood test
 bun run test:blood                          # every comparison with Rust; needs both toolchains
 bun run test:blood engine --seeds 2000      # one part, longer
+bun blood/compare/binding.ts                # the two WebAssembly packages as JavaScript sees them
 
 scripts/build-wasm-blood.sh                 # packages/wasm-blood/pkg
 SYNCBASE_ENGINE=blood bun run test          # the TypeScript tests on that module
@@ -67,6 +68,8 @@ differs is a bug.
 **Queries and live queries**
 
 - A partitioned execution must be closed, also after an error, or its cache entries stay in use.
+- With a bound on the rows a tab holds, Rust picks among rows that a tab got at once, from a result
+  it kept from another host, in a random order. Blood takes them by id.
 
 **Input**
 

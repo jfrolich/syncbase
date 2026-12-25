@@ -214,6 +214,28 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       if (r.int(3) === 0) run("asked", 55, w);
     }
   }
+  /** A page that the host asks the server for again, while rows leave and enter it, until something ends the wait. */
+  function shortPage() {
+    const t = r.pick(tabs), id = sub(), w = () => new W().u32(t).u32(id), all = 1 + r.int(4);
+    const q = { subId: id, mode: r.pick(["rows", "rows", "ids", "count"]), spec: { model: "m", sort: [{ field: "n" }], limit: all, includeTotal: r.int(2) === 1 } };
+    run("subscribe", 32, new W().u32(t).str(json(q)));
+    subs.set(`${t}/${id}`, q);
+    const facts = () => json({ ...result(id), total: r.int(9), count: r.int(9), hasNext: r.int(4) > 0, nextCursor: undefined });
+    run("window", 44, w().str(facts()));
+    while (take(t, 0));
+    for (let i = 1 + r.int(3); i > 0; i--) {
+      if (r.int(5)) run("asked", 55, w());
+      if (r.int(4) === 0) run("hold", 43, w());
+      const at = r.pick(ids), base = { model: "m", id: at };
+      const leaves = r.pick([{ ...base, op: "delete" }, { ...base, op: "patch", fields: { n: number(r) } }, { ...base, op: "put", fields: { n: number(r) } }]);
+      if (r.int(3)) run("server", 37, new W().u32(1).str(json({ events: [{ seq: ++head, clientEventId: null, op: leaves }], headSeq: head, rejected: [] }))); else server();
+      take(t, 0);
+      run("waits", 59, w());
+      r.pick([() => run("unanswered", 56, w()), () => run("window", 44, w().str(facts())), () => run("mutate", 36, new W().u32(t).u64(++writes).str(`w${writes}`).str("").str(json(op()))), () => run("goLocal", 46, w()),
+        () => run("page", 58, new W().u32(1).str(json({ events: [], headSeq: ++head, rejected: [], evictedKeys: [{ model: "m", id: at, seq: head }] })).bytes(frame([]))), () => run("purge", 57, new W().u32(t).u8(1).str("g")), () => {}])();
+      take(t, 0);
+    }
+  }
   function server() {
     const many = r.int(150) === 0 ? 4097 : 0; // more keys than are probed
     const events = many ? [{ seq: ++head, clientEventId: null, op: { op: "batch", model: "m", id: ids[0], ops: Array.from({ length: many }, (_, i) => ({ op: "put", model: "m", id: `k${i}`, fields: {} })) } }]
@@ -227,7 +249,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
   for (const t of tabs) run("connect", 30, new W().u32(t));
   if (bounded) run("bound", 42, new W().u32(1).u32(1 + r.int(4)).u32(1 + r.int(3)));
   for (let i = 0, n = 30 + r.int(40); i < n; i++) {
-    switch (r.int(31)) {
+    switch (r.int(33)) {
       case 0: case 1: case 2: case 3: {
         const t = r.pick(tabs), mode = r.pick(["rows", "rows", "ids", "count", "aggregate", "get"]);
         const q = { subId: sub(), mode, spec: spec(r, ids, mode, cursors.at(-1)), ...(mode === "get" ? { ids: ids.filter(() => r.int(3) === 0) } : {}), ...(r.int(4) === 0 ? { confirmed: true } : {}),
@@ -255,6 +277,7 @@ function liveHistories(engines: [Engine, Engine], count: Count, seed: number) {
       case 28: run("keep", 54, target().w); break;
       case 29: { const groups = r.pick([["g"], ["g", "g:1"], ["h", "g:2"], ["g", "h", "g:1", "g:2", "u:é"], []]), w = tab().u8(groups.length); for (const g of groups) w.str(g); run("purge", 57, w); break; }
       case 30: rebound(r.pick(tabs)); break;
+      case 31: case 32: shortPage(); break;
       case 22: r.int(3) ? run("unsubscribe", 33, tab().u32(sub())) : r.int(3) ? run("invalidate", 48, tab()) : run("reconnect", 30, tab()); break;
       default: run("stats", 53, tab());
     }
